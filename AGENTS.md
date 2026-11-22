@@ -98,6 +98,9 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
 
 ## Workflow rules
 
+- Keep the todo list updated as progress happens (mark items completed
+  immediately after the work is verified, not in bulk at the end) — the
+  user explicitly asked for this.
 - Commit small, push to `origin` (https://git.app.da4.org/dmb/rustrepeater.git)
   after every verified milestone — the user asked for regular pushes.
 - Keep `cargo fmt --all` + `cargo clippy --workspace` warning-free.
