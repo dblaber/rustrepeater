@@ -63,6 +63,11 @@ All in PLAN.md §1.3; highlights that bite hardest:
    TxDone/RxDone/HdrErr/CrcErr bits) on this bridge — treat Timeout by
    masking bit 9 first, and do not count 0x63 alone as RF activity.
 
+11. Channel crypto (CTR nonce, XOR hash, Data proto) is **cross-validated
+    byte-exact against corruptedmesh/meshmonitor + Node.js**; don't
+    re-audit it, extend it. Local PSK config: `examples/config.local.toml`
+    (gitignored, contains the user's dmb channel PSK).
+
 ## Code map
 
 - `crates/rr-ch341/src/lib.rs` — libusb transport. `spi_frame` (stream,

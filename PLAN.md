@@ -124,7 +124,12 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
    (reg 0x08B5 |= 0x01) once in bring-up.
 10. Local mesh runs **EU_868, Meshtastic 2.6 LongFast = 869.618 MHz**
     SF11/250/CR5 (not the old 869.525 centre, and not US 906.875).
-11. RX on the dev bench hears nothing even via openhop's own driver
+11. Channel crypto is byte-exact cross-validated: rr-core AES-128/256-CTR +
+    XOR channel hash + `Data` protobuf match Node.js `createCipheriv`
+    (gateway-side impls, per corruptedmesh/meshmonitor reference) on live
+    frames — "no gateway heard my TX" is range, not crypto. Monitor
+    decrypts configured channels on RX.
+12. RX on the dev bench hears nothing even via openhop's own driver
     (cross-checked 2026-11-22 on US 906.875 LongFast: both stacks, 90 s,
     zero real packets; the only IRQs are the RX-timeout flag carrying
     stray 0x63 bits — TxDone|RxDone|HdrErr|CrcErr always arrive glued to

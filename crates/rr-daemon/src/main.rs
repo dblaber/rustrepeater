@@ -5,6 +5,12 @@
 
 mod config;
 
+mod hex {
+    pub fn encode(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+}
+
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -246,6 +252,15 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     let (window, pct) = cfg.duty.budget();
     let mut budget = DutyBudget::new(window, pct);
     let mut queue = TxQueue::new(cfg.relay.queue_depth);
+    let chan = match &cfg.channel {
+        Some(c) => {
+            let psk = c.psk()?;
+            let h = rr_core::wire::meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk);
+            println!("channel {:?} hash={h:02X} — RX decryption armed", c.name);
+            Some((h, psk))
+        }
+        None => None,
+    };
     let mut stats = Stats::default();
     let started = Instant::now();
     let mut last_report = started;
@@ -328,9 +343,8 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                         stats.rx += 1;
                         handle_rx(
                             cfg,
-                            &mut radio,
-                            irq_pin,
                             my_id,
+                            chan.as_ref(),
                             &mut seen,
                             &mut budget,
                             &mut queue,
@@ -356,9 +370,8 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn handle_rx(
     cfg: &Config,
-    _radio: &mut Sx1262<Ch341Bus>,
-    _irq_pin: Pin,
     my_id: Option<u32>,
+    chan: Option<&(u8, Vec<u8>)>,
     seen: &mut SeenCache,
     budget: &mut DutyBudget,
     queue: &mut TxQueue,
@@ -384,6 +397,16 @@ fn handle_rx(
         rssi,
         f64::from(snr4) / 4.0,
     );
+    if let Some((hash, psk)) = chan {
+        if h.channel_hash == *hash && frame.len() > HEADER_LEN {
+            use rr_core::wire::meshtastic::crypto::{data_decode, encrypt_channel};
+            let plain = encrypt_channel(psk, h.from, h.id, &frame[HEADER_LEN..]);
+            if let Some((portnum, payload)) = data_decode(&plain) {
+                let text = String::from_utf8_lossy(&payload);
+                println!("    dec portnum={portnum} {:?}", text.trim_end());
+            }
+        }
+    }
     if monitor {
         return;
     }
@@ -466,6 +489,9 @@ fn tx_test(cfg: &Config) -> Result<()> {
         "tx from={my:08X} id={id:08X} len={} airtime={airtime:?}",
         frame.len()
     );
+    if std::env::var("RR_DEBUG_HEX").is_ok() {
+        println!("frame: {}", hex::encode(&frame));
+    }
     tx_frame(&mut radio, irq_pin, &frame, airtime).context("tx")?;
     println!("TxDone — listening 5 s for echo...");
     radio.set_rx(5000).context("rx")?;

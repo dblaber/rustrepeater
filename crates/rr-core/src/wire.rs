@@ -215,6 +215,60 @@ pub mod meshtastic {
             out
         }
 
+        /// Minimal `mesh.proto.Data` decoder for decryption validation:
+        /// reads top-level varint/bytes fields; returns `Some((portnum,
+        /// payload))` when field 1 (portnum) parses, `None` when the buffer
+        /// is not a plausible Data message (wrong key check).
+        pub fn data_decode(buf: &[u8]) -> Option<(u32, Vec<u8>)> {
+            let mut portnum = None;
+            let mut payload = Vec::new();
+            let mut i = 0;
+            while i < buf.len() {
+                let tag = buf[i];
+                i += 1;
+                let field = tag >> 3;
+                match tag & 7 {
+                    0 => {
+                        let (v, n) = varint(&buf[i..])?;
+                        i += n;
+                        if field == 1 {
+                            portnum = Some(v as u32);
+                        }
+                    }
+                    2 => {
+                        let (l, n) = varint(&buf[i..])?;
+                        let l = l as usize;
+                        i += n;
+                        let end = i.checked_add(l)?;
+                        if end > buf.len() {
+                            return None;
+                        }
+                        if field == 2 {
+                            payload = buf[i..end].to_vec();
+                        }
+                        i = end;
+                    }
+                    5 => i += 4,
+                    1 => i += 8,
+                    _ => return None,
+                }
+            }
+            portnum.map(|p| (p, payload))
+        }
+
+        fn varint(mut b: &[u8]) -> Option<(u64, usize)> {
+            let mut v: u64 = 0;
+            for (k, &byte) in b.iter().enumerate().take(10) {
+                b = &b[1..];
+                v |= u64::from(byte & 0x7f) << (7 * k);
+                if byte & 0x80 == 0 {
+                    return Some((v, k + 1));
+                }
+                let _ = b;
+            }
+            None
+        }
+
         #[cfg(test)]
         mod tests {
             use super::*;
@@ -236,6 +290,35 @@ pub mod meshtastic {
                     let back = encrypt_channel(&k, 0xDEAD, 0xBEEF, &ct);
                     assert_eq!(back, plain);
                 }
+            }
+
+            /// Byte-exact vectors produced by Node.js `createCipheriv` with
+            /// the same IV layout (gateway-side cross-validation).
+            #[test]
+            fn matches_node_aes_ctr_vectors() {
+                let key = b"0123456789abcdef0123456789abcdef";
+                let plain = data_packet(1, b"cross vector test 12345678901234567890");
+                let ct = encrypt_channel(key, 0x1122_3344, 0xAABB_CCDD, &plain);
+                assert_eq!(
+                    hex(&ct),
+                    "fc14019a6d52b2da1f16d2de51e4794f5f85a5450681133f0402e157dd361fab638a6c013accd6a18699"
+                );
+                let ct128 = encrypt_channel(b"0123456789abcdef", 0x1122_3344, 0xAABB_CCDD, &plain);
+                assert_eq!(
+                    hex(&ct128),
+                    "bca394e688e978af117acc18bcb222dd51ba4f98c598d4b2659d284c0b6e6ae98e7cf035071aba4862a0"
+                );
+            }
+
+            fn hex(b: &[u8]) -> String {
+                b.iter().map(|x| format!("{x:02x}")).collect()
+            }
+
+            #[test]
+            fn data_decode_roundtrip_and_rejects_garbage() {
+                let enc = data_packet(1, b"hello");
+                assert_eq!(data_decode(&enc), Some((1, b"hello".to_vec())));
+                assert_eq!(data_decode(&[0xFF, 0xFF, 0xFF]), None);
             }
 
             #[test]
