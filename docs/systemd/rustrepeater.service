@@ -1,0 +1,16 @@
+[Unit]
+Description=rustrepeater LoRa repeater
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rustrepeater run /etc/rustrepeater/config.toml
+Restart=on-failure
+RestartSec=5
+User=rustrepeater
+# Realtime scheduling helps the 1 ms DIO1 poll loop on loaded hosts.
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=10
+
+[Install]
+WantedBy=multi-user.target

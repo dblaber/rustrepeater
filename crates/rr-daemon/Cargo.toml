@@ -1,0 +1,18 @@
+[package]
+name = "rr-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rustrepeater Phase-1 repeater daemon: single radio, Meshtastic LongFast relay"
+
+[[bin]]
+name = "rustrepeater"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde.workspace = true
+toml.workspace = true
+rr-ch341.workspace = true
+rr-sx1262.workspace = true
+rr-core.workspace = true

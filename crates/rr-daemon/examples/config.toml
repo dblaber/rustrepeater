@@ -1,0 +1,26 @@
+# rustrepeater Phase-1 config: one CH341/MeshToad, Meshtastic LongFast.
+[device]
+name = "rustrepeater"
+# node_id = "0xDEADBEEF"   # stamps relay_node on forwarded packets
+
+[radio]
+backend = "ch341"
+# usb = { vid = 0x1a86, pid = 0x5512, bus = 3, address = 8 }  # auto-detect if omitted
+# pins default to the MeshToad V3 map: cs=0 reset=2 busy=4 irq=6 rxen=1
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 869_618_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+backoff_ms = 200
+seen_ttl_s = 600
+rx_timeout_s = 10

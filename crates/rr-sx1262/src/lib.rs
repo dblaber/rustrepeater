@@ -430,6 +430,9 @@ impl<B: LoraBus> Sx1262<B> {
 
     /// RX with timeout in ms; pass u32::MAX for continuous RX.
     pub fn set_rx(&mut self, timeout_ms: u32) -> Result<()> {
+        // Standby resets the RX gain reg to power-saving (deaf); re-boost it
+        // on every RX entry (matches openhop LoRaRF::request()).
+        self.set_rx_gain_boosted()?;
         if timeout_ms == u32::MAX {
             return self.cmd(OP_SET_RX, &[0xFF, 0xFF, 0xFF]);
         }
@@ -440,6 +443,12 @@ impl<B: LoraBus> Sx1262<B> {
             &[(ticks >> 16) as u8, (ticks >> 8) as u8, ticks as u8],
         )?;
         Ok(())
+    }
+
+    /// (payload_len, rx_offset) of the last received packet.
+    pub fn rx_buffer_status(&mut self) -> Result<(u8, u8)> {
+        let d = self.cmd_read(OP_GET_RX_BUFFER_STATUS, &[], 4)?;
+        Ok((d[2], d[3]))
     }
 
     /// (rssi_dbm, snr_db_scaled_by_4) from the last received packet.
@@ -466,6 +475,23 @@ impl<B: LoraBus> Sx1262<B> {
 
     pub fn read_register(&mut self, addr: u16, len: usize) -> Result<Vec<u8>> {
         self.cmd_read(OP_READ_REGISTER, &[(addr >> 8) as u8, addr as u8], len)
+    }
+
+    /// Semtech RX sensitivity errata workaround (RC64 trim, register 0x08B5
+    /// bit 0). RadioLib/openhop both apply it in begin(); without it SX1262
+    /// modules can be effectively deaf in RX.
+    pub fn fix_rx_sensitivity(&mut self) -> Result<()> {
+        let cur = self.read_register(0x08B5, 1)?;
+        let fixed = cur[0] | 0x01;
+        self.write_register(0x08B5, &[fixed])
+    }
+
+    /// Boosted RX LNA gain (reg 0x08AC = 0x96, retention write to 0x029F).
+    /// Standby resets 0x08AC to the power-saving value, which leaves the
+    /// front end deaf, so this is re-applied inside [`Self::set_rx`].
+    pub fn set_rx_gain_boosted(&mut self) -> Result<()> {
+        self.write_register(0x08AC, &[0x96])?;
+        self.write_register(0x029F, &[0x01, 0x08, 0xAC])
     }
 
     pub fn cad_start(&mut self) -> Result<()> {

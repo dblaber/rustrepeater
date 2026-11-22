@@ -12,16 +12,24 @@ WebUI later.
 ## Current phase
 
 Phase 0 (hardware bring-up) **complete** — all `rr-spike` probes pass on
-the dev host. Phase 1 (daemon skeleton: config loader, radio task loop,
-slot scheduler, frame codec crates) is next. Check PLAN.md §4 for the
-roadmap before starting anything.
+the dev host. Phase 1 (single-radio Meshtastic relay daemon) **code
+complete 2026-11-22**: `rr-core` (header codec, dedup, queue, airtime)
+and `rr-daemon` (`run`/`monitor`/`tx-test`) build clean, 12 unit tests,
+TX verified on hardware (TxDone + correct 895 ms SF11 airtime).
+**Open: live RX verification** — the bench hears zero packets, and
+openhop's own driver hears zero too (§1.3-11), so it is an antenna/RF
+question, not code. Ask the user about the bench antenna or a second TX
+node before debugging the RX path. Check PLAN.md §4 for the roadmap.
 
 ## Commands
 
 ```sh
 cargo fmt --all && cargo clippy --workspace   # must be clean before commit
+cargo test --workspace                        # rr-core codec/dedup/queue tests
 cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml
+cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
 ```
 
 The CH341 on the dev host is USB bus 3, address 8, VID:PID `1a86:5512`
@@ -46,6 +54,11 @@ All in PLAN.md §1.3; highlights that bite hardest:
    aborts TX. openhop works because it (accidentally) never runs it.
 6. **No SPI reads while in RX mode** — garbage; enter standby first.
 7. GetVersion (0x01) unimplemented on this chip; use GetStatus mode bits.
+8. **RX gain reg 0x08AC resets to power-saving (0x94) on every standby** —
+   deaf RX unless boosted (0x96 + retention 0x029F=01 08 AC) before *every*
+   SetRx; `set_rx()` does it. RC64 errata (0x08B5 |= 0x01) in bring-up too.
+9. Local mesh is **EU_868 / Meshtastic 2.6 LongFast = 869.618 MHz**
+   SF11/250/CR5.
 
 ## Code map
 

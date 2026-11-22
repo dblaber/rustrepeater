@@ -16,6 +16,8 @@ Design, roadmap and — critically — the verified hardware findings live in
 |---|---|
 | `rr-ch341` | libusb driver for the CH341 USB→SPI/GPIO bridge (stream mode + UIO bit-bang fallback) |
 | `rr-sx1262` | SX1262 Semtech driver on a generic bus trait |
+| `rr-core` | protocol-agnostic repeater engine: Meshtastic header codec, dedup, TX queue, airtime/duty budget |
+| `rr-daemon` | the `rustrepeater` binary: `run` (relay) / `monitor` / `tx-test` |
 | `rr-spike` | bring-up probe / hardware lab notebook; every known-good init sequence lives here |
 
 ## Quick start
@@ -26,6 +28,8 @@ cargo run -p rr-spike          # full bring-up probe (reset/TCXO/FIFO/TX/RX)
 cargo run -p rr-spike -- --tcxo   # DIO3 TCXO voltage sweep
 cargo run -p rr-spike -- --modes  # mode/IRQ/error raw-stream diagnostics
 cargo run -p rr-spike -- --scan   # opcode scan (chip identity / bus debugging)
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml
+cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
 ```
 
 The probe needs the CH341 attached (VID `1a86:5512`) and permission to
@@ -36,7 +40,11 @@ claim it (udev rule or run once with elevated rights).
 Phase 0 **complete**: single-radio bring-up verified on real hardware —
 TX one-shot with TxDone IRQ, RX entry, FIFO integrity, oscillator/TCXO
 requirements, and all CH341 quirks worked around in `rr-ch341`.
-Next: Phase 1 daemon skeleton (config + radio task loop + slot scheduler).
+
+Phase 1 **code complete** (2026-11-22): single-slot Meshtastic LongFast
+relay (`rr-daemon`) with dedup, airtime-budgeted TX queue and systemd
+unit; TX verified on hardware. Live RX verification pending — the bench
+antenna hears no traffic (openhop's driver hears none either).
 
 ## License
 

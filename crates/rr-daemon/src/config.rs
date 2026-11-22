@@ -1,0 +1,180 @@
+//! TOML configuration (subset of PLAN.md §3 sketch — single radio/slot for
+//! Phase 1; extra keys are rejected to catch typos early).
+
+use serde::Deserialize;
+use std::time::Duration;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub device: Device,
+    pub radio: Radio,
+    pub slot: Slot,
+    #[serde(default)]
+    pub duty: Duty,
+    #[serde(default)]
+    pub relay: Relay,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Device {
+    pub name: String,
+    /// Own node id as hex string ("0x12345678"); stamps relay_node on
+    /// forwarded packets. Optional in Phase 1.
+    pub node_id: Option<String>,
+}
+
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            name: "rustrepeater".into(),
+            node_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Radio {
+    /// "ch341" (only backend so far).
+    pub backend: String,
+    #[serde(default)]
+    pub usb: Usb,
+    #[serde(default)]
+    pub pins: Pins,
+    #[serde(default = "default_power")]
+    pub tx_power_dbm: u8,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Usb {
+    pub vid: Option<u16>,
+    pub pid: Option<u16>,
+    pub bus: Option<u8>,
+    pub address: Option<u8>,
+}
+
+impl Default for Usb {
+    fn default() -> Self {
+        Self {
+            vid: Some(0x1A86),
+            pid: Some(0x5512),
+            bus: None,
+            address: None,
+        }
+    }
+}
+
+/// CH341 GPIO numbers (MeshToad wiring).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pins {
+    pub cs: u8,
+    pub reset: u8,
+    pub busy: u8,
+    pub irq: u8,
+    pub rxen: u8,
+}
+
+impl Default for Pins {
+    fn default() -> Self {
+        Self {
+            cs: 0,
+            reset: 2,
+            busy: 4,
+            irq: 6,
+            rxen: 1,
+        }
+    }
+}
+
+fn default_power() -> u8 {
+    22
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    #[serde(default)]
+    pub name: String,
+    /// "meshtastic" (Phase 1) | "meshcore" (Phase 2).
+    pub protocol: String,
+    pub freq_hz: u32,
+    pub bw_khz: u32,
+    pub sf: u8,
+    pub cr: u8,
+    #[serde(default = "default_preamble")]
+    pub preamble: u16,
+}
+
+fn default_preamble() -> u16 {
+    16
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Duty {
+    pub window_s: u64,
+    pub budget_pct: u8,
+}
+
+impl Default for Duty {
+    fn default() -> Self {
+        Self {
+            window_s: 3600,
+            budget_pct: 30,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Relay {
+    /// Delay before retransmitting a relayed packet (collision spread).
+    pub backoff_ms: u64,
+    pub seen_ttl_s: u64,
+    pub seen_capacity: usize,
+    /// RX re-arm timeout; USB IRQ polling makes long continuous RX risky.
+    pub rx_timeout_s: u64,
+    pub queue_depth: usize,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self {
+            backoff_ms: 200,
+            seen_ttl_s: 600,
+            seen_capacity: 160,
+            rx_timeout_s: 10,
+            queue_depth: 16,
+        }
+    }
+}
+
+impl Duty {
+    pub fn budget(&self) -> (Duration, u8) {
+        (Duration::from_secs(self.window_s), self.budget_pct)
+    }
+}
+
+pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+    let cfg: Config = toml::from_str(&text)?;
+    if cfg.radio.backend != "ch341" {
+        anyhow::bail!(
+            "backend {:?} not implemented (only ch341)",
+            cfg.radio.backend
+        );
+    }
+    if cfg.slot.protocol != "meshtastic" {
+        anyhow::bail!(
+            "protocol {:?} not implemented yet (Phase 1 = meshtastic only)",
+            cfg.slot.protocol
+        );
+    }
+    Ok(cfg)
+}

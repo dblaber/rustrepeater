@@ -116,6 +116,18 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
 7. SX1262 IRQ map: TxDone=0x0001, RxDone=0x0002, Timeout=0x0200.
 8. GetVersion (0x01) is not implemented on this chip — use GetStatus mode
    bits for presence detection.
+9. **RX LNA gain register 0x08AC resets to the power-saving value (0x94)
+   whenever the chip leaves RX** — the front end is effectively deaf. Write
+   boosted gain 0x96 + the retention sequence (reg 0x029F = 01 08 AC) before
+   *every* SetRx. openhop/LoRaRF re-applies it inside `request()`; the driver
+   does it inside `set_rx()`. Also apply the RC64 sensitivity errata
+   (reg 0x08B5 |= 0x01) once in bring-up.
+10. Local mesh runs **EU_868, Meshtastic 2.6 LongFast = 869.618 MHz**
+    SF11/250/CR5 (not the old 869.525 centre, and not US 906.875).
+11. RX on the dev bench hears nothing even via openhop's own driver
+    (cross-checked 2026-11-22: both stacks, 40 s, zero events) — bench
+    antenna/RF situation, not a software fault. Needs an antenna check or a
+    second TX node for live RX verification.
 
 ---
 
@@ -251,10 +263,15 @@ for the UI (openhop pattern).
   TX→loopback RX of own frame, IRQ/BUSY latency measurements. Two-adapter
   concurrent-open test (USB bandwidth: SPI polled-over-USB, keep ≤~1 MHz equiv.).
 
-**Phase 1 — single MeshToad, single Meshtastic slot**
+**Phase 1 — single MeshToad, single Meshtastic slot** *(in progress 2026-11-22)*
+- Clean-room `rr-core` (header codec, dedup, TX queue, airtime/duty budget) +
+  `rr-daemon` (config, bring-up, run/monitor/tx-test, systemd unit example).
+  TX verified on hardware (TxDone); RX path parity-checked against openhop but
+  not yet verified live — bench hears zero traffic (see §1.3-11).
 - Vendored/dep `yayrf-core` engine loop in a tokio task; config load; LongFast
   RX: decode 16-byte header, dedup history, relay; TX queue w/ CAD + airtime
-  budget; systemd unit. **Exit: it repeats LongFast.**
+  budget; systemd unit. **Exit: it repeats LongFast.** (clean-room decision
+  supersedes yayrf-core vendoring: MIT/Apache-2.0 only.)
 
 **Phase 2 — multi-slot single radio (YayRF parity)**
 - Slot scan (CAD dwell), MeshCore slot (adverts, flood relays, seen-ring,
