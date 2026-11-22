@@ -9,8 +9,7 @@ members = [
     "crates/rr-meshcore",
     "crates/rr-radio",
     "crates/rr-daemon",
-    "crates/rr-send",
-    "crates/rr-listen",
+    "crates/rr-cli",
 ]
 
 [workspace.package]

@@ -32,8 +32,8 @@ cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
-cargo run -p rr-send -- "hello mesh"   # one-shot TX, --help for flags
-cargo run -p rr-listen -- --seconds 30 # one-shot RX dump, --help for flags
+cargo run -p rr-cli -- send "hello mesh"    # one-shot TX, send --help
+cargo run -p rr-cli -- listen --seconds 30  # one-shot RX dump, listen --help
 ```
 
 The CH341 on the dev host is USB bus 3, address 8, VID:PID `1a86:5512`
@@ -111,12 +111,12 @@ All in PLAN.md §1.3; highlights that bite hardest:
 - `crates/rr-daemon/src/` — `main.rs` (CLI), `config.rs` (TOML + mapping
   to `rr_radio::RadioSpec`), `engine.rs` (relay/monitor loop, handle_rx),
   `txtest.rs`.
-- `crates/rr-send/src/main.rs` — one-shot TX CLI ("runs and dies"):
-  all params via flags, defaults US LongFast + firmware default PSK.
-  `rr-send "text"` just works.
-- `crates/rr-listen/src/main.rs` — one-shot RX CLI for slot debugging:
-  same flag style, `--seconds/--count/--from/--raw/--psk`; single slot
-  today, repeatable `--slot` (MT+MC round-robin) is the future hook.
+- `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), subcommands
+  `send` (Meshtastic TX; defaults US LongFast + firmware default PSK, so
+  `rr-cli send "text"` just works) and `listen` (slot-debug RX:
+  `--seconds/--count/--from/--raw/--psk`). Shared flag/radio plumbing in
+  `args.rs`; single slot today, repeatable `--slot` (MT+MC round-robin) is
+  the future hook.
 - `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the
   full bring-up in the *verified order*; the other flags are diagnostics.
   When you learn something new about the chip, add a probe here first.

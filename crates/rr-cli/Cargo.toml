@@ -1,12 +1,12 @@
 [package]
-name = "rr-send"
+name = "rr-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "One-shot Meshtastic text transmitter for the MeshToad: everything via CLI flags, sends once and exits"
+description = "One-shot MeshToad CLI: `rr-cli send` transmits a Meshtastic frame, `rr-cli listen` dumps/decrypts a slot; everything via flags, runs and exits"
 
 [[bin]]
-name = "rr-send"
+name = "rr-cli"
 path = "src/main.rs"
 
 [dependencies]
@@ -14,3 +14,4 @@ anyhow = "1"
 base64.workspace = true
 rr-radio.workspace = true
 rr-meshtastic.workspace = true
+rr-sx1262.workspace = true

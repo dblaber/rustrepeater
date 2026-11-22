@@ -183,6 +183,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rr-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "rr-meshtastic",
+ "rr-radio",
+ "rr-sx1262",
+]
+
+[[package]]
 name = "rr-core"
 version = "0.1.0"
 
@@ -200,17 +211,6 @@ dependencies = [
  "rr-sx1262",
  "serde",
  "toml",
-]
-
-[[package]]
-name = "rr-listen"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "rr-meshtastic",
- "rr-radio",
- "rr-sx1262",
 ]
 
 [[package]]
@@ -233,16 +233,6 @@ dependencies = [
  "rr-ch341",
  "rr-core",
  "rr-sx1262",
-]
-
-[[package]]
-name = "rr-send"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "rr-meshtastic",
- "rr-radio",
 ]
 
 [[package]]
