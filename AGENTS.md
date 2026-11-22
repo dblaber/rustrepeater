@@ -105,6 +105,12 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   when `rr-spike` behavior is in question (`oh_trace.py` logs every SPI
   byte). Never vendor GPL code; ideas only. License stays MIT OR
   Apache-2.0.
+- Local sibling projects (user-owned, authoritative references):
+  `/home/dmb/Projects/corruptedmesh` (yaymesh client + meshmonitor
+  gateway-side decrypt/decode reference) and
+  `/home/dmb/Projects/ramble` (Kotlin Multiplatform Meshtastic+MeshCore
+  chat client, hand-in-hand with yaymesh — client-side framing/handshake
+  ideas for both protocols). Ideas only; mind licenses.
 - `docs/meshtoad/` (committed): MeshToad schematic PDF/txt + bbox.
 
 ## Workflow rules

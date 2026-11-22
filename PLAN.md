@@ -8,6 +8,12 @@ multiple slots per radio, with a web UI.
 References studied:
 - `/home/dmb/Projects/yaymesh-firmware` ("YayRF") — Rust, GPL-3.0-or-later.
 - `/home/dmb/Projects/openhop_repeater` — Python MeshCore repeater daemon.
+- `/home/dmb/Projects/corruptedmesh` — yaymesh client + meshmonitor
+  (gateway-side Meshtastic decrypt/decode reference; crypto cross-validated
+  against it, §1.3-14).
+- `/home/dmb/Projects/ramble` — Kotlin Multiplatform Meshtastic+MeshCore
+  chat client (pairs with yaymesh); client-side framing/handshake for both
+  protocols. Ideas only.
 
 ---
 
