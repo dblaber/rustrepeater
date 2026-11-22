@@ -146,6 +146,16 @@ pub fn packet_hash(payload_type: u8, payload: &[u8]) -> [u8; 8] {
     out
 }
 
+/// Encode a flood-routed MeshCore air frame (initial sender TX: empty
+/// path, payload ver 1). Mirrors `Packet::writeTo` with `path_len = 0`.
+pub fn build_flood_frame(payload_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.push((payload_type << 2) | ROUTE_FLOOD);
+    out.push(0x00); // path_len: 0 hashes, size-1 field = 0
+    out.extend_from_slice(payload);
+    out
+}
+
 /// Group-channel crypto: AES-128-ECB + 2-byte HMAC-SHA256 MAC.
 ///
 /// A channel secret is 16 bytes (older meshes) or 32 bytes; the AES key is
@@ -235,6 +245,25 @@ pub mod channel {
         })
     }
 
+    /// Assemble the TX payload for a group text message:
+    /// `timestamp(4 LE) || txt_type(1) || "name: text"` → zero-pad →
+    /// AES-128-ECB → `[hash(1)][mac(2)][ciphertext]`.
+    pub fn build_group_txt(secret: &[u8], sender_name: &str, text: &str, ts: u32) -> Vec<u8> {
+        let mut plain = Vec::with_capacity(5 + sender_name.len() + 2 + text.len());
+        plain.extend_from_slice(&ts.to_le_bytes());
+        plain.push(0x00); // TXT_TYPE_PLAIN
+        plain.extend_from_slice(sender_name.as_bytes());
+        plain.extend_from_slice(b": ");
+        plain.extend_from_slice(text.as_bytes());
+        let ct = encrypt_ecb(secret, &plain).expect("secret length validated by caller");
+        let mac = calc_mac(secret, &ct);
+        let mut payload = Vec::with_capacity(PREFIX_LEN + ct.len());
+        payload.push(channel_hash(&secret[..AES_KEY_LEN.min(secret.len())]));
+        payload.extend_from_slice(&mac);
+        payload.extend_from_slice(&ct);
+        payload
+    }
+
     /// ECB-encrypt (monitor test helper; mirrors firmware `Utils::encrypt`).
     pub fn encrypt_ecb(secret: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
         if secret.len() < AES_KEY_LEN {
@@ -258,6 +287,7 @@ pub mod channel {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::{build_flood_frame, Frame, PT_GRP_TXT};
 
         #[test]
         fn known_hash_vectors() {
@@ -309,6 +339,22 @@ pub mod channel {
             let secret = [0xABu8; 16];
             assert!(decrypt_group_txt(&secret, &[0u8; 4]).is_none());
             assert!(decrypt_group_txt(&secret, &[0u8; 19]).is_none());
+        }
+
+        #[test]
+        fn builder_roundtrips_through_parser_and_decoder() {
+            let secret = [0x77u8; 16];
+            let payload = build_group_txt(&secret, "rustrepeater", "mc tx test", 1_700_000_000);
+            assert_eq!(payload[0], channel_hash(&secret));
+            let frame = build_flood_frame(PT_GRP_TXT, &payload);
+            let f = Frame::parse(&frame).unwrap();
+            assert!(f.is_flood());
+            assert_eq!(f.payload_type(), PT_GRP_TXT);
+            assert_eq!(f.payload_ver(), 0);
+            let msg = decrypt_group_txt(&secret, f.payload).unwrap();
+            assert_eq!(msg.timestamp, 1_700_000_000);
+            assert_eq!(msg.text, "rustrepeater: mc tx test");
+            assert!(msg.mac_ok);
         }
 
         fn hex(b: &[u8]) -> String {
