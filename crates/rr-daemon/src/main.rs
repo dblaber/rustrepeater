@@ -148,6 +148,7 @@ fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
         .map_err(|e| anyhow::anyhow!("rxen: {e}"))?;
     let mut radio = Sx1262::new(bus, pins.cs, pins.reset, pins.busy)
         .map_err(|e| anyhow::anyhow!("radio init: {e}"))?;
+    radio.sf_bias = cfg.radio.sf_bias;
     radio.reset().context("reset")?;
     radio.standby_rc().context("standby")?;
     radio.set_lora().context("packet type")?;
@@ -330,8 +331,17 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
             stats.crc_err += 1;
             let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+            let (blen, bptr) = radio.rx_buffer_status().unwrap_or((0, 0));
+            let dump = if blen > 0 {
+                radio
+                    .read_buffer(bptr, blen as usize)
+                    .map(|v| hex::encode(&v))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             println!(
-                "  phy-err irq={irq:#06X} rssi={rssi} snr={:.2}",
+                "  phy-err irq={irq:#06X} rssi={rssi} snr={:.2} buf={blen}@{bptr:#04X} {dump}",
                 f64::from(snr4) / 4.0
             );
         } else if irq & IRQ_RX_DONE != 0 {

@@ -63,7 +63,13 @@ All in PLAN.md §1.3; highlights that bite hardest:
    TxDone/RxDone/HdrErr/CrcErr bits) on this bridge — treat Timeout by
    masking bit 9 first, and do not count 0x63 alone as RF activity.
 
-11. Channel crypto (CTR nonce, XOR hash, Data proto) is **cross-validated
+11. **Bench E22 module runs SF = byte−1** (clone/SX1261-class). Set
+    `[radio] sf_bias = 1` (driver `sf_bias`). TX airtime fingerprint:
+    SF11/255B ≈ 3.7 s + ~310 ms fixed CH341 GPIO-poll overhead. BW bytes
+    standard above 10.4k (0x05=250k). Probes: `rr-spike --airtime`
+    (+RR_SF_BYTE/RR_BW_BYTE/RR_SF_BIAS/RR_SF). Shadow-register readback is
+    NOT reliable on this chip — fingerprint airtime instead.
+12. Channel crypto (CTR nonce, XOR hash, Data proto) is **cross-validated
     byte-exact against corruptedmesh/meshmonitor + Node.js**; don't
     re-audit it, extend it. Local PSK config: `examples/config.local.toml`
     (gitignored, contains the user's dmb channel PSK).

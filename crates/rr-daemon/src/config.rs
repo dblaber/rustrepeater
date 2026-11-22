@@ -72,6 +72,11 @@ pub struct Radio {
     pub pins: Pins,
     #[serde(default = "default_power")]
     pub tx_power_dbm: u8,
+    /// SetModulationParams SF byte offset. The bench E22 module runs one SF
+    /// lower than written (clone-class silicon); use 1 to restore true SF.
+    /// 0 = genuine Semtech SX1262.
+    #[serde(default)]
+    pub sf_bias: i8,
 }
 
 #[derive(Debug, Deserialize)]

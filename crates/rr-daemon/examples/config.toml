@@ -5,6 +5,9 @@ name = "rustrepeater"
 
 [radio]
 backend = "ch341"
+# E22 module quirk (measured, PLAN §1.3-13): chip runs one SF lower
+# than the SetModulationParams byte; +1 restores true SF11 for LongFast.
+sf_bias = 1
 # usb = { vid = 0x1a86, pid = 0x5512, bus = 3, address = 8 }  # auto-detect if omitted
 # pins default to the MeshToad V3 map: cs=0 reset=2 busy=4 irq=6 rxen=1
 

@@ -208,6 +208,7 @@ name = "rr-spike"
 version = "0.1.0"
 dependencies = [
  "rr-ch341",
+ "rr-core",
  "rr-sx1262",
 ]
 

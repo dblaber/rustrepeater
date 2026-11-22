@@ -124,7 +124,13 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
    (reg 0x08B5 |= 0x01) once in bring-up.
 10. Local mesh runs **EU_868, Meshtastic 2.6 LongFast = 869.618 MHz**
     SF11/250/CR5 (not the old 869.525 centre, and not US 906.875).
-11. Channel crypto is byte-exact cross-validated: rr-core AES-128/256-CTR +
+13. **Bench E22 module is not genuine SX1262 behavior**: measured TX-airtime
+    ladders show it runs SF = (SetModulationParams byte − 1); write SF byte+1
+    for true SF. Verified: SF11/255B measured 4018−310(USB poll)≈3708 ms =
+    formula 3697. BW byte map otherwise standard (0x04=125k, 0x05=250k,
+    0x06=500k; ladders measured via rr-spike --airtime RR_BW_BYTE/RR_SF_BYTE).
+    Driver: `Sx1262::sf_bias` + `[radio] sf_bias = 1` in configs.
+14. Channel crypto is byte-exact cross-validated: rr-core AES-128/256-CTR +
     XOR channel hash + `Data` protobuf match Node.js `createCipheriv`
     (gateway-side impls, per corruptedmesh/meshmonitor reference) on live
     frames — "no gateway heard my TX" is range, not crypto. Monitor

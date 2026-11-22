@@ -511,6 +511,8 @@ fn main() {
     let hyb = args.iter().any(|a| a == "--hyb");
     let tsw = args.iter().any(|a| a == "--tcxo");
     let modes = args.iter().any(|a| a == "--modes");
+    let regs = args.iter().any(|a| a == "--regs");
+    let air = args.iter().any(|a| a == "--airtime");
 
     println!("== rustrepeater MeshToad bring-up probe ==");
 
@@ -560,6 +562,191 @@ fn main() {
         bus.gpio_dir(1, true).ok();
         bus.gpio_write(1, true).ok();
         spi_experiments(&mut bus);
+        return;
+    }
+    if air {
+        bus.gpio_dir(1, true).ok();
+        bus.gpio_write(1, true).ok();
+        let mut r = Sx1262::new(&mut bus, 0, 2, 4).expect("radio");
+        r.sf_bias = std::env::var("RR_SF_BIAS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        r.reset().ok();
+        r.standby_xtal().ok();
+        r.set_dio3_tcxo_voltage(0x06).ok();
+        std::thread::sleep(Duration::from_millis(150));
+        r.set_lora().ok();
+        r.set_buffer_base(0x00, 0x80).ok();
+        r.set_rf_frequency(906_875_000).ok();
+        let mut p = LoRaParams {
+            freq_hz: 906_875_000,
+            bw_khz: 250,
+            sf: 11,
+            cr: 5,
+            preamble: 16,
+            payload_len: 255,
+            crc: true,
+            invert_iq: false,
+        };
+        r.set_lora_params(&p).ok();
+        r.set_pa_hp22().ok();
+        r.set_irq(rr_sx1262::IRQ_TX_DONE | rr_sx1262::IRQ_TIMEOUT)
+            .ok();
+        r.clear_irq(rr_sx1262::IRQ_ALL).ok();
+        let payload: Vec<u8> = (0..255u8).map(|i| i.wrapping_add(0x41)).collect();
+        // scratch LSB sensitivity probes on the bang write path:
+        r.write_register(0x0903, &[0x01]).ok();
+        let a = r.read_register(0x0903, 1).unwrap_or_default();
+        r.write_register(0x0903, &[0x0F, 0x01, 0x0F]).ok();
+        let b = r.read_register(0x0903, 3).unwrap_or_default();
+        println!("bangLSB probe: [01]->{a:02X?}  [0F 01 0F]->{b:02X?}");
+        let sf_ov: Option<u8> = std::env::var("RR_SF").ok().and_then(|v| v.parse().ok());
+        if let Some(sf) = sf_ov {
+            p.sf = sf;
+            println!("SF override: {sf}");
+        }
+        if let Some(v) = std::env::var("RR_SF_BYTE")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+        {
+            let mut q = p;
+            q.payload_len = 128;
+            q.sf = v;
+            r.set_lora_params(&q).ok();
+            r.write_buffer(0, &payload[..128]).ok();
+            r.clear_irq(rr_sx1262::IRQ_ALL).ok();
+            let t0 = Instant::now();
+            r.set_tx(10_000_000).expect("set_tx");
+            while !r.bus().gpio_read(6).unwrap_or(false) && t0.elapsed().as_secs() < 40 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            println!(
+                "sfbyte={v} bw0x05 128B measured {} ms",
+                t0.elapsed().as_millis()
+            );
+            r.standby_rc().ok();
+            return;
+        }
+        if let Some(v) = std::env::var("RR_BW_BYTE")
+            .ok()
+            .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        {
+            let mut q = p;
+            q.payload_len = 128;
+            r.set_lora_params(&q).ok();
+            r.set_modulation_raw(p.sf, v, p.cr - 4, p.ldro_auto() as u8)
+                .ok();
+            r.write_buffer(0, &payload[..128]).ok();
+            r.clear_irq(rr_sx1262::IRQ_ALL).ok();
+            let t0 = Instant::now();
+            r.set_tx(10_000_000).expect("set_tx");
+            while !r.bus().gpio_read(6).unwrap_or(false) && t0.elapsed().as_secs() < 30 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            println!(
+                "bwbyte={v:#04X} SF{} 128B measured {} ms",
+                p.sf,
+                t0.elapsed().as_millis()
+            );
+            r.standby_rc().ok();
+            return;
+        }
+        for pl in [255usize, 128usize] {
+            let mut q = p;
+            q.payload_len = pl as u8;
+            r.set_lora_params(&q).ok();
+            r.write_buffer(0, &payload[..pl]).ok();
+            r.clear_irq(rr_sx1262::IRQ_ALL).ok();
+            let ap = rr_core::airtime::AirtimeParams {
+                sf: 11,
+                bw_khz: 250,
+                cr: 5,
+                preamble: 16,
+                crc: true,
+                ldro: p.ldro_auto(),
+                explicit_header: true,
+            };
+            println!(
+                "pl={pl} expected(SF11/250/CR45)={:.0}ms",
+                rr_core::airtime::airtime_ms(pl, &ap)
+            );
+            let t0 = Instant::now();
+            r.set_tx(10_000_000).expect("set_tx");
+            let mut done = false;
+            while t0.elapsed().as_secs() < 30 {
+                if r.bus().gpio_read(6).unwrap_or(false) {
+                    done = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ms = t0.elapsed().as_millis();
+            r.standby_rc().ok();
+            let irq = r.irq_status().unwrap_or(0);
+            println!("pl={pl} measured: {ms} ms, done={done} irq={irq:#06X}");
+        }
+        return;
+    }
+    if regs {
+        bus.gpio_dir(1, true).ok();
+        bus.gpio_write(1, true).ok();
+        let mut r = Sx1262::new(&mut bus, 0, 2, 4).expect("radio");
+        r.reset().ok();
+        r.standby_rc().ok();
+        let d0 = r.read_register(0x088B, 3).unwrap_or_default();
+        let d0m = r.read_register(0x0907, 4).unwrap_or_default();
+        println!("POST-RESET: 0x088B={d0:02X?} 0x0907={d0m:02X?}");
+        r.write_register(0x088B, &[0x01, 0xB0, 0x6E]).ok();
+        let d1 = r.read_register(0x088B, 3).unwrap_or_default();
+        println!("after WriteRegister(0x088B) manual: {d1:02X?}");
+        r.standby_xtal().ok();
+        r.set_dio3_tcxo_voltage(0x06).ok();
+        std::thread::sleep(Duration::from_millis(150));
+        r.set_lora().ok();
+        r.set_rf_frequency(906_875_000).ok();
+        let d2 = r.read_register(0x088B, 3).unwrap_or_default();
+        println!("after SetRfFrequency cmd: {d2:02X?}");
+        let p = LoRaParams {
+            freq_hz: 906_875_000,
+            bw_khz: 250,
+            sf: 11,
+            cr: 5,
+            preamble: 16,
+            payload_len: 64,
+            crc: true,
+            invert_iq: false,
+        };
+        r.set_lora_params(&p).ok();
+        r.standby_rc().ok();
+        let frf = r.read_register(0x088B, 3).unwrap_or_default();
+        let frf_val = if frf.len() == 3 {
+            (frf[0] as u32) << 16 | (frf[1] as u32) << 8 | frf[2] as u32
+        } else {
+            0
+        };
+        let modp = r.read_register(0x0907, 4).unwrap_or_default();
+        let pkt = r.read_register(0x0903, 4).unwrap_or_default();
+        println!("FRF 0x088B: {frf:02X?} -> {} Hz", u64::from(frf_val) * 32);
+        println!(
+            "MOD 0x0907: {modp:02X?} (sf={:#04X} bw={:#04X} cr={:#04X} ldro={:#04X})",
+            modp.first().copied().unwrap_or(0),
+            modp.get(1).copied().unwrap_or(0),
+            modp.get(2).copied().unwrap_or(0),
+            modp.get(3).copied().unwrap_or(0)
+        );
+        println!(
+            "PKT 0x0903: {pkt:02X?} (len={} hdr/crc/iq={:#04X} pre_hi={:#04X} pre_lo={:#04X})",
+            pkt.first().copied().unwrap_or(0),
+            pkt.get(1).copied().unwrap_or(0),
+            pkt.get(2).copied().unwrap_or(0),
+            pkt.get(3).copied().unwrap_or(0)
+        );
+        r.write_register(0x0903, &[0xAA, 0xBB, 0xCC, 0xDD]).ok();
+        let rt = r.read_register(0x0903, 4).unwrap_or_default();
+        println!("scratch 0x0903 write AABBCCDD read: {rt:02X?}");
+        let rt1 = r.read_register(0x0903, 1).unwrap_or_default();
+        println!("scratch single-byte read: {rt1:02X?}");
         return;
     }
 

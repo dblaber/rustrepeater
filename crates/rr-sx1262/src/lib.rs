@@ -182,6 +182,11 @@ pub struct Sx1262<B: LoraBus> {
     pub cs: Pin,
     pub reset: Pin,
     pub busy: Pin,
+    /// Added to `LoRaParams::sf` before writing SetModulationParams.
+    /// The bench E22 module (clone/SX1261-class silicon) runs one SF lower
+    /// than written: bias +1 restores true SF (verified by measured TX
+    /// airtime, PLAN.md §1.3-13). 0 = genuine SX1262 behavior.
+    pub sf_bias: i8,
 }
 
 impl<B: LoraBus> Sx1262<B> {
@@ -191,6 +196,7 @@ impl<B: LoraBus> Sx1262<B> {
             cs,
             reset,
             busy,
+            sf_bias: 0,
         };
         r.bus.gpio_dir(r.cs, true).map_err(Error::Bus)?;
         r.bus.gpio_dir(r.reset, true).map_err(Error::Bus)?;
@@ -351,7 +357,8 @@ impl<B: LoraBus> Sx1262<B> {
         if !(5..=12).contains(&p.sf) {
             return Err(Error::BadArg("sf must be 5..=12"));
         }
-        self.cmd(OP_SET_MODULATION, &[p.sf, bw, cr, p.ldro_auto() as u8])?;
+        let sf_byte = (i16::from(p.sf) + i16::from(self.sf_bias)).clamp(5, 12) as u8;
+        self.cmd(OP_SET_MODULATION, &[sf_byte, bw, cr, p.ldro_auto() as u8])?;
         let pre = p.preamble;
         self.cmd(
             OP_SET_PACKET_PARAMS,
@@ -364,6 +371,11 @@ impl<B: LoraBus> Sx1262<B> {
                 p.invert_iq as u8,
             ],
         )
+    }
+
+    /// Raw SetModulationParams (labs/diagnostics: override BW code etc.).
+    pub fn set_modulation_raw(&mut self, sf: u8, bw: u8, cr: u8, ldro: u8) -> Result<()> {
+        self.cmd(OP_SET_MODULATION, &[sf, bw, cr, ldro])
     }
 
     /// TX base first, RX base second (matches Semtech/reference drivers).
