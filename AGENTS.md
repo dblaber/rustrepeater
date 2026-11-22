@@ -88,12 +88,18 @@ All in PLAN.md §1.3; highlights that bite hardest:
 
 ## Code map
 
-- `crates/rr-ch341/src/lib.rs` — libusb transport. `spi_frame` (stream,
-  bit-reversed bytes, +1 pad), `bit_bang_bytes` (UIO GPIO, MSB-first),
-  GPIO via UIO/`0xA0`.
-- `crates/rr-sx1262/src/lib.rs` — driver. Opcode constants + IRQ map
-  verified vs SX1262 datasheet / MeshCore. `frame()` routes bang-vs-stream
-  by opcode LSB; `cmd`/`cmd_read` + `wait_busy` (GPIO4).
+- `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
+  UIO plumbing), `spi.rs` (`spi_frame`: CS-bracketed 0xA8 stream,
+  bit-reversed bytes, 0x00 pads, exact `out+read+1` IN clocking),
+  `gpio.rs` (UIO pins + retired `bit_bang_bytes`), `raw.rs` (lab replay).
+  Everything re-exported from `lib.rs`.
+- `crates/rr-sx1262/src/` — driver. `bus.rs` (`LoraBus` trait), `ops.rs`
+  (opcode/IRQ constants, datasheet-verified), `radio.rs` (`Sx1262`:
+  `cmd`/`cmd_read` + `wait_busy` (GPIO4), md-exact Get* framing).
+  Re-exported from `lib.rs`.
+- `crates/rr-daemon/src/` — `main.rs` (CLI), `config.rs`, `radio.rs`
+  (Ch341Bus adapter + bring-up sequence + enter_rx/tx_frame), `engine.rs`
+  (relay/monitor loop, handle_rx), `txtest.rs`.
 - `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the
   full bring-up in the *verified order*; the other flags are diagnostics.
   When you learn something new about the chip, add a probe here first.
