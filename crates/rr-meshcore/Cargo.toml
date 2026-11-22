@@ -1,0 +1,8 @@
+[package]
+name = "rr-meshcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MeshCore protocol slot support (Phase 2 scaffold: framing/relay rules TBD from PLAN §4)"
+
+[dependencies]

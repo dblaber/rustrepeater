@@ -1,0 +1,10 @@
+[package]
+name = "rr-meshtastic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Meshtastic 2.x air-frame codec: radio header, rebroadcast verdicts, channel crypto (AES-CTR), minimal Data proto"
+
+[dependencies]
+aes.workspace = true
+ctr.workspace = true

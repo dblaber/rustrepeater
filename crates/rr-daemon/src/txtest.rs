@@ -4,18 +4,19 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rr_core::wire::meshtastic::{RadioHeader, BROADCAST};
+use rr_meshtastic::{crypto, RadioHeader, BROADCAST};
 
 use crate::config::Config;
 use crate::hex;
-use crate::radio::{airtime_of, enter_rx, node_id, open_radio, tx_frame};
+use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
 use rr_sx1262::{IRQ_RX_DONE, IRQ_TIMEOUT};
 
 pub fn tx_test(cfg: &Config) -> Result<()> {
-    let mut radio = open_radio(cfg)?;
+    let spec = cfg.radio_spec();
+    let mut radio = open_radio(&spec)?;
     let irq_pin = cfg.radio.pins.irq;
     let rxen_pin = cfg.radio.pins.rxen;
-    let my = node_id(cfg).unwrap_or(0xF00D_1A2B);
+    let my = cfg.node_id().unwrap_or(0xF00D_1A2B);
     let id = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u32)
@@ -25,16 +26,16 @@ pub fn tx_test(cfg: &Config) -> Result<()> {
         Some(ch) => {
             let psk = ch.psk()?;
             let text = std::env::var("RR_TEXT").unwrap_or_else(|_| "rustrepeater bench tx".into());
-            let plain = rr_core::wire::meshtastic::crypto::data_packet(1, text.as_bytes());
+            let plain = crypto::data_packet(1, text.as_bytes());
             println!(
                 "encrypted channel {:?} hash={:02X} (psk {}B)",
                 ch.name,
-                rr_core::wire::meshtastic::crypto::channel_hash(ch.name.as_bytes(), &psk),
+                crypto::channel_hash(ch.name.as_bytes(), &psk),
                 psk.len()
             );
             (
-                rr_core::wire::meshtastic::crypto::channel_hash(ch.name.as_bytes(), &psk),
-                rr_core::wire::meshtastic::crypto::encrypt_channel(&psk, my, id, &plain),
+                crypto::channel_hash(ch.name.as_bytes(), &psk),
+                crypto::encrypt_channel(&psk, my, id, &plain),
             )
         }
         None => (0x52, b"rustrepeater-loopback-test".to_vec()),
@@ -51,7 +52,7 @@ pub fn tx_test(cfg: &Config) -> Result<()> {
     };
     let mut frame = h.encode().to_vec();
     frame.extend_from_slice(&payload);
-    let airtime = airtime_of(cfg, frame.len());
+    let airtime = airtime_of(&spec, frame.len());
     println!(
         "tx from={my:08X} id={id:08X} len={} airtime={airtime:?}",
         frame.len()

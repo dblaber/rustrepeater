@@ -6,12 +6,12 @@ use anyhow::{Context, Result};
 use rr_core::airtime::DutyBudget;
 use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
-use rr_core::wire::meshtastic::{rebroadcast_verdict, RadioHeader, Verdict, HEADER_LEN};
+use rr_meshtastic::{rebroadcast_verdict, RadioHeader, Verdict, HEADER_LEN};
 use rr_sx1262::{IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
 
 use crate::config::Config;
 use crate::hex;
-use crate::radio::{airtime_of, enter_rx, node_id, open_radio, tx_frame};
+use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
 
 #[derive(Default)]
 pub struct Stats {
@@ -25,10 +25,11 @@ pub struct Stats {
 }
 
 pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
-    let mut radio = open_radio(cfg)?;
+    let spec = cfg.radio_spec();
+    let mut radio = open_radio(&spec)?;
     let irq_pin = cfg.radio.pins.irq;
     let rxen_pin = cfg.radio.pins.rxen;
-    let my_id = node_id(cfg);
+    let my_id = cfg.node_id();
     let mut seen = SeenCache::new(
         cfg.relay.seen_capacity,
         Duration::from_secs(cfg.relay.seen_ttl_s),
@@ -39,7 +40,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     let chan = match &cfg.channel {
         Some(c) => {
             let psk = c.psk()?;
-            let h = rr_core::wire::meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk);
+            let h = rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk);
             println!("channel {:?} hash={h:02X} — RX decryption armed", c.name);
             Some((h, psk))
         }
@@ -163,7 +164,8 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                     Ok(frame) => {
                         stats.rx += 1;
                         handle_rx(
-                            cfg,
+                            &spec,
+                            cfg.relay.backoff_ms,
                             my_id,
                             chan.as_ref(),
                             &mut seen,
@@ -190,7 +192,8 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_rx(
-    cfg: &Config,
+    spec: &rr_radio::RadioSpec,
+    backoff_ms: u64,
     my_id: Option<u32>,
     chan: Option<&(u8, Vec<u8>)>,
     seen: &mut SeenCache,
@@ -220,7 +223,7 @@ fn handle_rx(
     );
     if let Some((hash, psk)) = chan {
         if h.channel_hash == *hash && frame.len() > HEADER_LEN {
-            use rr_core::wire::meshtastic::crypto::{data_decode, encrypt_channel};
+            use rr_meshtastic::crypto::{data_decode, encrypt_channel};
             let plain = encrypt_channel(psk, h.from, h.id, &frame[HEADER_LEN..]);
             if let Some((portnum, payload)) = data_decode(&plain) {
                 let text = String::from_utf8_lossy(&payload);
@@ -247,7 +250,7 @@ fn handle_rx(
                 ..h
             };
             out[..HEADER_LEN].copy_from_slice(&relay.encode());
-            let airtime = airtime_of(cfg, out.len());
+            let airtime = airtime_of(spec, out.len());
             if !budget.try_consume(airtime, now) {
                 stats.budget_drops += 1;
                 return;
@@ -256,7 +259,7 @@ fn handle_rx(
                 priority: Priority::Relay,
                 frame: out,
                 airtime,
-                not_before: now + Duration::from_millis(cfg.relay.backoff_ms),
+                not_before: now + Duration::from_millis(backoff_ms),
             });
         }
     }

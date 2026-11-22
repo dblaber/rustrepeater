@@ -9,3 +9,4 @@ description = "Phase-0 bring-up probe: CH341 + SX1262 (MeshToad) sanity tests"
 rr-ch341.workspace = true
 rr-sx1262.workspace = true
 rr-core.workspace = true
+rr-meshtastic.workspace = true

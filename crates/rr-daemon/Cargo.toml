@@ -16,4 +16,7 @@ toml.workspace = true
 rr-ch341.workspace = true
 rr-sx1262.workspace = true
 rr-core.workspace = true
+rr-meshtastic.workspace = true
+rr-meshcore.workspace = true
+rr-radio.workspace = true
 base64.workspace = true

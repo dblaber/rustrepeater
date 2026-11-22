@@ -5,7 +5,11 @@ members = [
     "crates/rr-sx1262",
     "crates/rr-spike",
     "crates/rr-core",
+    "crates/rr-meshtastic",
+    "crates/rr-meshcore",
+    "crates/rr-radio",
     "crates/rr-daemon",
+    "crates/rr-send",
 ]
 
 [workspace.package]
@@ -26,6 +30,9 @@ base64 = "0.22"
 rr-ch341 = { path = "crates/rr-ch341" }
 rr-sx1262 = { path = "crates/rr-sx1262" }
 rr-core = { path = "crates/rr-core" }
+rr-meshtastic = { path = "crates/rr-meshtastic" }
+rr-meshcore = { path = "crates/rr-meshcore" }
+rr-radio = { path = "crates/rr-radio" }
 
 [profile.release]
 lto = true

@@ -185,10 +185,6 @@ dependencies = [
 [[package]]
 name = "rr-core"
 version = "0.1.0"
-dependencies = [
- "aes",
- "ctr",
-]
 
 [[package]]
 name = "rr-daemon"
@@ -198,9 +194,44 @@ dependencies = [
  "base64",
  "rr-ch341",
  "rr-core",
+ "rr-meshcore",
+ "rr-meshtastic",
+ "rr-radio",
  "rr-sx1262",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "rr-meshcore"
+version = "0.1.0"
+
+[[package]]
+name = "rr-meshtastic"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "ctr",
+]
+
+[[package]]
+name = "rr-radio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rr-ch341",
+ "rr-core",
+ "rr-sx1262",
+]
+
+[[package]]
+name = "rr-send"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "rr-meshtastic",
+ "rr-radio",
 ]
 
 [[package]]
@@ -209,6 +240,7 @@ version = "0.1.0"
 dependencies = [
  "rr-ch341",
  "rr-core",
+ "rr-meshtastic",
  "rr-sx1262",
 ]
 

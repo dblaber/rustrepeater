@@ -1,7 +1,8 @@
-//! Radio plumbing: CH341->LoraBus adapter, verified bring-up sequence,
-//! RX/TX entry helpers. Mirrors the meshtasticd/RadioLib wire trace
-//! byte-for-byte (PLAN §1.3-15/16); do not "clean up" the raw_cmd calls —
-//! this exact sequence is the only one proven mesh-audible on this bench.
+//! MeshToad board layer: CH341->LoraBus adapter, verified bring-up
+//! sequence, RX/TX entry helpers. Mirrors the meshtasticd/RadioLib wire
+//! trace byte-for-byte (PLAN §1.3-15/16); do not "clean up" the raw_cmd
+//! calls — this exact sequence is the only one proven mesh-audible on this
+//! bench. Config-agnostic: callers hand in a [`RadioSpec`].
 
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,6 @@ use anyhow::{Context, Result};
 use rr_ch341::{Ch341, Pin};
 use rr_core::airtime::{airtime_ms, AirtimeParams};
 use rr_sx1262::{BusError, LoRaParams, LoraBus, Sx1262, IRQ_ALL};
-
-use crate::config::Config;
 
 pub struct Ch341Bus {
     dev: Ch341,
@@ -47,40 +46,95 @@ impl LoraBus for Ch341Bus {
     }
 }
 
-pub fn node_id(cfg: &Config) -> Option<u32> {
-    cfg.device.node_id.as_deref().map(|s| {
-        u32::from_str_radix(
-            s.trim().trim_start_matches("0x").trim_start_matches("X"),
-            16,
-        )
-        .unwrap_or(0)
-    })
+/// CH341 GPIO numbers (MeshToad wiring).
+#[derive(Debug, Clone, Copy)]
+pub struct Pins {
+    pub cs: u8,
+    pub reset: u8,
+    pub busy: u8,
+    pub irq: u8,
+    pub rxen: u8,
 }
 
-pub fn lora_params(cfg: &Config) -> LoRaParams {
-    LoRaParams {
-        freq_hz: cfg.slot.freq_hz,
-        bw_khz: cfg.slot.bw_khz,
-        sf: cfg.slot.sf,
-        cr: cfg.slot.cr,
-        preamble: cfg.slot.preamble,
-        payload_len: 0xFF,
-        crc: true,
-        invert_iq: false,
-        sync_word: cfg.slot.sync_word,
+impl Default for Pins {
+    fn default() -> Self {
+        Self {
+            cs: 0,
+            reset: 2,
+            busy: 4,
+            irq: 6,
+            rxen: 1,
+        }
     }
 }
 
-pub fn airtime_of(cfg: &Config, frame_len: usize) -> Duration {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsbMatch {
+    pub vid: Option<u16>,
+    pub pid: Option<u16>,
+    pub bus: Option<u8>,
+    pub address: Option<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SlotSpec {
+    pub freq_hz: u32,
+    pub bw_khz: u32,
+    pub sf: u8,
+    pub cr: u8,
+    pub preamble: u16,
+    /// LoRa sync word: Meshtastic public 0x344, private 0x142.
+    pub sync_word: u16,
+}
+
+impl Default for SlotSpec {
+    /// US LongFast (AGENTS.md §Verified facts 9).
+    fn default() -> Self {
+        Self {
+            freq_hz: 906_875_000,
+            bw_khz: 250,
+            sf: 11,
+            cr: 5,
+            preamble: 16,
+            sync_word: 0x344,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RadioSpec {
+    pub usb: UsbMatch,
+    pub pins: Pins,
+    pub tx_power_dbm: u8,
+    /// SetModulationParams SF byte offset. Keep 0 (§1.3-13 retracted).
+    pub sf_bias: i8,
+    pub slot: SlotSpec,
+}
+
+pub fn lora_params(spec: &RadioSpec) -> LoRaParams {
+    LoRaParams {
+        freq_hz: spec.slot.freq_hz,
+        bw_khz: spec.slot.bw_khz,
+        sf: spec.slot.sf,
+        cr: spec.slot.cr,
+        preamble: spec.slot.preamble,
+        payload_len: 0xFF,
+        crc: true,
+        invert_iq: false,
+        sync_word: spec.slot.sync_word,
+    }
+}
+
+pub fn airtime_of(spec: &RadioSpec, frame_len: usize) -> Duration {
     let ms = airtime_ms(
         frame_len,
         &AirtimeParams {
-            sf: cfg.slot.sf,
-            bw_khz: cfg.slot.bw_khz,
-            cr: cfg.slot.cr,
-            preamble: cfg.slot.preamble,
+            sf: spec.slot.sf,
+            bw_khz: spec.slot.bw_khz,
+            cr: spec.slot.cr,
+            preamble: spec.slot.preamble,
             crc: true,
-            ldro: (1_000_000u64 << cfg.slot.sf) / (cfg.slot.bw_khz as u64 * 1000) >= 16_000,
+            ldro: (1_000_000u64 << spec.slot.sf) / (spec.slot.bw_khz as u64 * 1000) >= 16_000,
             explicit_header: true,
         },
     );
@@ -92,11 +146,11 @@ pub fn airtime_of(cfg: &Config, frame_len: usize) -> Duration {
 /// with no datasheet mapping; they are kept verbatim because this exact
 /// sequence is the only one proven to produce mesh-audible TX on this
 /// bench. Unknown opcodes are no-ops on genuine Semtech silicon.
-pub fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
-    if cfg.radio.tx_power_dbm > 22 {
+pub fn open_radio(spec: &RadioSpec) -> Result<Sx1262<Ch341Bus>> {
+    if spec.tx_power_dbm > 22 {
         anyhow::bail!("tx_power_dbm must be <= 22 for the HP PA");
     }
-    let usb = &cfg.radio.usb;
+    let usb = &spec.usb;
     let dev = Ch341::open(
         usb.vid.unwrap_or(0x1A86),
         usb.pid.unwrap_or(0x5512),
@@ -104,7 +158,7 @@ pub fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
         usb.address,
     )
     .context("opening CH341")?;
-    let pins = cfg.radio.pins.clone();
+    let pins = spec.pins;
     let mut bus = Ch341Bus { dev };
     // RXEN (FEM RX-enable): output, LOW through bring-up and TX; HIGH is
     // only asserted by enter_rx (§1.3-15).
@@ -116,7 +170,7 @@ pub fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
     radio.sf_bias = std::env::var("RR_SF_BIAS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(cfg.radio.sf_bias);
+        .unwrap_or(spec.sf_bias);
     radio.reset().context("reset")?;
     radio.standby_rc().context("standby")?;
     radio.raw_cmd(0x00, &[]).ok(); // trace line 6: bare 0x00 byte, verbatim
@@ -154,7 +208,7 @@ pub fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
     radio.set_modulation_raw(11, 0x05, 1, 0).context("mod2")?; // LongFast
     radio.raw_cmd(0x98, &[0xE1, 0xE9]).ok(); // CalibImage 902-928 MHz (never gate)
     radio
-        .set_rf_frequency(cfg.slot.freq_hz)
+        .set_rf_frequency(spec.slot.freq_hz)
         .context("frequency")?;
     let _ = radio.read_register(0x08D8, 2);
     radio.write_register(0x08D8, &[0xDE]).ok();
@@ -172,7 +226,7 @@ pub fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
     radio.standby_rc().ok();
     radio.standby_rc().ok();
     radio
-        .set_lora_params(&lora_params(cfg))
+        .set_lora_params(&lora_params(spec))
         .context("modem params")?;
     Ok(radio)
 }

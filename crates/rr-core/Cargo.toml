@@ -3,8 +3,6 @@ name = "rr-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Protocol-agnostic repeater core: airframes codec, dedup, airtime budget, TX queue"
+description = "Protocol-agnostic repeater core: dedup, airtime budget, TX queue"
 
 [dependencies]
-aes.workspace = true
-ctr.workspace = true

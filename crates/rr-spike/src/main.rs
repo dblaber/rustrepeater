@@ -1028,7 +1028,7 @@ fn main() {
 // commands, RXEN-off during TX, etc). RR_PSK_HEX required.
 // ---------------------------------------------------------------------------
 fn probe_replay(path: &str) {
-    use rr_core::wire::meshtastic::{crypto, RadioHeader, BROADCAST};
+    use rr_meshtastic::{crypto, RadioHeader, BROADCAST};
 
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,

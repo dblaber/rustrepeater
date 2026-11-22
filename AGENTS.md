@@ -32,6 +32,7 @@ cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
+cargo run -p rr-send -- "hello mesh"   # one-shot TX, --help for flags
 ```
 
 The CH341 on the dev host is USB bus 3, address 8, VID:PID `1a86:5512`
@@ -97,9 +98,21 @@ All in PLAN.md §1.3; highlights that bite hardest:
   (opcode/IRQ constants, datasheet-verified), `radio.rs` (`Sx1262`:
   `cmd`/`cmd_read` + `wait_busy` (GPIO4), md-exact Get* framing).
   Re-exported from `lib.rs`.
-- `crates/rr-daemon/src/` — `main.rs` (CLI), `config.rs`, `radio.rs`
-  (Ch341Bus adapter + bring-up sequence + enter_rx/tx_frame), `engine.rs`
-  (relay/monitor loop, handle_rx), `txtest.rs`.
+- `crates/rr-core/src/` — protocol-agnostic: `airtime.rs`, `dedup.rs`,
+  `queue.rs`. (Meshtastic wire codec moved to `rr-meshtastic`.)
+- `crates/rr-meshtastic/src/lib.rs` — Meshtastic 2.x air frames: header
+  codec, rebroadcast verdicts, channel crypto (AES-CTR, Node-validated
+  vectors). `rr-meshcore` is the Phase-2 scaffold (empty).
+- `crates/rr-radio/src/lib.rs` — MeshToad board layer shared by daemon and
+  CLI tools: `Ch341Bus`, `RadioSpec` (plain struct, no config dep),
+  `open_radio` (the *verified* bring-up sequence — do not clean up),
+  `enter_rx`, `tx_frame`.
+- `crates/rr-daemon/src/` — `main.rs` (CLI), `config.rs` (TOML + mapping
+  to `rr_radio::RadioSpec`), `engine.rs` (relay/monitor loop, handle_rx),
+  `txtest.rs`.
+- `crates/rr-send/src/main.rs` — one-shot TX CLI ("runs and dies"):
+  all params via flags, defaults US LongFast + firmware default PSK.
+  `rr-send "text"` just works.
 - `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the
   full bring-up in the *verified order*; the other flags are diagnostics.
   When you learn something new about the chip, add a probe here first.

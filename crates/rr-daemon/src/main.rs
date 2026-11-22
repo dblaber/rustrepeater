@@ -5,7 +5,6 @@
 
 mod config;
 mod engine;
-mod radio;
 mod txtest;
 
 pub mod hex {

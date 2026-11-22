@@ -1,4 +1,8 @@
-//! Over-the-air frame codecs.
+//! Meshtastic 2.x air frames: header codec, rebroadcast verdicts, channel
+//! crypto. Crypto is cross-validated byte-exact against firmware/Node.js
+//! vectors — extend, don't re-audit (AGENTS.md §Verified facts 12).
+
+pub use meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 
 /// Meshtastic LoRa radio frame (2.x).
 ///

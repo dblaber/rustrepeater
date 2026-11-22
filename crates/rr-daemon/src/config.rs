@@ -198,6 +198,48 @@ impl Duty {
     }
 }
 
+impl Config {
+    /// Board bring-up parameters for `rr-radio` (verified sequence lives
+    /// there, not here).
+    pub fn radio_spec(&self) -> rr_radio::RadioSpec {
+        rr_radio::RadioSpec {
+            usb: rr_radio::UsbMatch {
+                vid: self.radio.usb.vid,
+                pid: self.radio.usb.pid,
+                bus: self.radio.usb.bus,
+                address: self.radio.usb.address,
+            },
+            pins: rr_radio::Pins {
+                cs: self.radio.pins.cs,
+                reset: self.radio.pins.reset,
+                busy: self.radio.pins.busy,
+                irq: self.radio.pins.irq,
+                rxen: self.radio.pins.rxen,
+            },
+            tx_power_dbm: self.radio.tx_power_dbm,
+            sf_bias: self.radio.sf_bias,
+            slot: rr_radio::SlotSpec {
+                freq_hz: self.slot.freq_hz,
+                bw_khz: self.slot.bw_khz,
+                sf: self.slot.sf,
+                cr: self.slot.cr,
+                preamble: self.slot.preamble,
+                sync_word: self.slot.sync_word,
+            },
+        }
+    }
+
+    pub fn node_id(&self) -> Option<u32> {
+        self.device.node_id.as_deref().map(|s| {
+            u32::from_str_radix(
+                s.trim().trim_start_matches("0x").trim_start_matches("X"),
+                16,
+            )
+            .unwrap_or(0)
+        })
+    }
+}
+
 pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
