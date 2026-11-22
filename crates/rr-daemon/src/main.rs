@@ -432,18 +432,35 @@ fn tx_test(cfg: &Config) -> Result<()> {
         .map(|d| d.as_nanos() as u32)
         .unwrap_or(42))
     .swap_bytes();
+    let (hash, payload) = match &cfg.channel {
+        Some(ch) => {
+            let psk = ch.psk()?;
+            let plain = rr_core::wire::meshtastic::crypto::data_packet(1, b"rustrepeater bench tx");
+            println!(
+                "encrypted channel {:?} hash={:02X} (psk {}B)",
+                ch.name,
+                rr_core::wire::meshtastic::crypto::channel_hash(ch.name.as_bytes(), &psk),
+                psk.len()
+            );
+            (
+                rr_core::wire::meshtastic::crypto::channel_hash(ch.name.as_bytes(), &psk),
+                rr_core::wire::meshtastic::crypto::encrypt_channel(&psk, my, id, &plain),
+            )
+        }
+        None => (0x52, b"rustrepeater-loopback-test".to_vec()),
+    };
     let h = RadioHeader {
         to: BROADCAST,
         from: my,
         id,
         hop_limit: 3,
         hop_start: 3,
-        channel_hash: 0x52,
+        channel_hash: hash,
         next_hop: 0,
         relay_node: my as u8,
     };
     let mut frame = h.encode().to_vec();
-    frame.extend_from_slice(b"rustrepeater-loopback-test");
+    frame.extend_from_slice(&payload);
     let airtime = airtime_of(cfg, frame.len());
     println!(
         "tx from={my:08X} id={id:08X} len={} airtime={airtime:?}",

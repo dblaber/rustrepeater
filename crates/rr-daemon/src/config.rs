@@ -15,6 +15,32 @@ pub struct Config {
     pub duty: Duty,
     #[serde(default)]
     pub relay: Relay,
+    /// Optional channel used by `tx-test` (kept in local, gitignored configs
+    /// when it carries a PSK).
+    #[serde(default)]
+    pub channel: Option<Channel>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Channel {
+    /// Channel name; XOR-hashed with the PSK to stamp the radio header.
+    pub name: String,
+    /// PSK as base64 (16 or 32 bytes).
+    pub psk_b64: String,
+}
+
+impl Channel {
+    pub fn psk(&self) -> anyhow::Result<Vec<u8>> {
+        use base64::Engine as _;
+        let k = base64::engine::general_purpose::STANDARD
+            .decode(self.psk_b64.trim())
+            .map_err(|e| anyhow::anyhow!("channel.psk_b64: {e}"))?;
+        if k.len() != 16 && k.len() != 32 {
+            anyhow::bail!("channel.psk_b64 must decode to 16 or 32 bytes");
+        }
+        Ok(k)
+    }
 }
 
 #[derive(Debug, Deserialize)]

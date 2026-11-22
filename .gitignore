@@ -1,3 +1,4 @@
 references/
 .tavily/
 target/
+crates/rr-daemon/examples/config.local.toml

@@ -19,6 +19,9 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 tracing = "0.1"
+aes = "0.8"
+ctr = "0.9"
+base64 = "0.22"
 
 rr-ch341 = { path = "crates/rr-ch341" }
 rr-sx1262 = { path = "crates/rr-sx1262" }
