@@ -25,7 +25,6 @@ const STM_OUT: u8 = 0x80;
 const STM_DIR: u8 = 0x40;
 const STM_END: u8 = 0x20;
 /// Max payload bytes per 0xA8 packet (32-byte packets, first byte is command).
-const MAX_PAYLOAD: usize = 31;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// GPIO pin numbers as seen by the UIO interface. In sync-serial mode these
@@ -130,16 +129,6 @@ impl Ch341 {
         }
     }
 
-    /// The CH341 answers EVERY EP2 OUT packet with an equal-length IN echo
-    /// (§1.3-15). Unread echoes eventually stall the bridge, so every write
-    /// path must drain its own response.
-    fn drain_len(&self, n: usize) {
-        let mut buf = vec![0u8; n];
-        let _ = self
-            .handle
-            .read_bulk(EP_IN, &mut buf, Duration::from_millis(50));
-    }
-
     fn write_all(&self, payload: &[u8]) -> Result<()> {
         let mut off = 0;
         while off < payload.len() {
@@ -193,7 +182,7 @@ impl Ch341 {
         }
         cmd.push(STM_END);
         self.write_all(&cmd)?;
-        self.drain_len(cmd.len());
+        // (probe --inlen) UIO writes produce NO IN bytes; never read here.
         Ok(())
     }
 
@@ -202,8 +191,15 @@ impl Ch341 {
     /// Byte-exact lab replay of another stack's bus traffic (PLAN §1.3).
     pub fn raw_out(&self, wire: &[u8], drain: usize) -> Result<()> {
         self.write_all(wire)?;
-        if drain > 0 {
-            let mut buf = vec![0u8; drain];
+        // Cap the drain at what the bridge actually returns for this class
+        // (0xA8 -> len-1, 0xAB -> 0), probe --inlen.
+        let cap = match wire.first() {
+            Some(0xa8) => wire.len().saturating_sub(1),
+            _ => 0,
+        };
+        let n = drain.min(cap);
+        if n > 0 {
+            let mut buf = vec![0u8; n];
             let _ = self
                 .handle
                 .read_bulk(EP_IN, &mut buf, Duration::from_millis(50));
@@ -211,10 +207,26 @@ impl Ch341 {
         Ok(())
     }
 
-    /// Raw EP2 write returning the equal-length CH341 echo/MISO response.
+    /// Raw EP2 write; a 0xA8 stream yields wire_len-1 IN bytes (probe
+    /// --inlen), other streams (e.g. 0xAB) yield none.
     pub fn raw_xfer(&self, wire: &[u8]) -> Result<Vec<u8>> {
         self.write_all(wire)?;
-        let mut buf = vec![0u8; wire.len()];
+        let n = if wire.first() == Some(&0xa8) {
+            wire.len().saturating_sub(1)
+        } else {
+            0
+        };
+        let mut buf = vec![0u8; n];
+        if n > 0 {
+            self.read_exact(&mut buf)?;
+        }
+        Ok(buf)
+    }
+
+    /// Read `n` raw IN bytes (companion to `raw_out` for trace replay of
+    /// submitted-but-unwritten reads, e.g. UIO `a0` polls).
+    pub fn raw_read_in(&self, n: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
         self.read_exact(&mut buf)?;
         Ok(buf)
     }
@@ -276,30 +288,44 @@ impl Ch341 {
     }
 
     fn spi_frame_inner(&self, out: &[u8], read_len: usize) -> Result<Vec<u8>> {
-        let mut miso: Vec<u8> = Vec::with_capacity(out.len() + read_len);
-        // The chip returns one stale/undriven byte (0xAA) at the start of the
-        // MISO stream; clock one extra filler byte so real data aligns.
-        let pad = if read_len > 0 { read_len + 1 } else { 0 };
-        let mut wleft = out.len();
-        let mut rleft = pad;
-        let mut widx = 0;
-        while wleft > 0 || rleft > 0 {
-            let wnow = wleft.min(MAX_PAYLOAD);
-            let rnow = rleft.min(MAX_PAYLOAD - wnow);
-            let mut packet = Vec::with_capacity(1 + wnow + rnow);
+        // Empirical bridge semantics (probe --inlen, PLAN §1.3-16): a 0xA8
+        // stream of L wire bytes yields exactly L-1 IN bytes of sampled MISO
+        // (the header byte consumes one); UIO writes yield none. So clock
+        // `out` + `read_len` filler bytes and read wire_len-1: the last
+        // `read_len` bytes are the MISO response.
+        let mut stream: Vec<u8> = out.iter().copied().map(rev_byte).collect();
+        // The clone answers starting two clocks into the stream: IN =
+        // [stale, status, data...]. meshtasticd's GetIRQ wire clocks
+        // opcode + 3 dummies for a 4-byte IN ([a8 48 00 00 00], §1.3-16).
+        // Fillers are 0x00 like meshtasticd: with 0xFF fillers this clone
+        // never enables MISO in RX mode (reads echo prior MOSI bytes).
+        if read_len > 0 {
+            stream.resize(out.len() + read_len + 1, 0x00u8);
+        }
+        let mut miso: Vec<u8> = Vec::with_capacity(stream.len());
+        let mut off = 0;
+        while off < stream.len() {
+            // The 0xA8 stream command carries at most 30 payload bytes per
+            // EP2 packet (MAX_PAYLOAD-1 header byte).
+            let now = (stream.len() - off).min(30);
+            let mut packet = Vec::with_capacity(1 + now);
             packet.push(CMD_SPI_STREAM);
-            packet.extend(out[widx..widx + wnow].iter().copied().map(rev_byte));
-            packet.resize(packet.len() + rnow, 0xFFu8);
+            packet.extend_from_slice(&stream[off..off + now]);
             self.write_all(&packet)?;
-            let mut resp = vec![0u8; wnow + rnow];
+            let mut resp = vec![0u8; packet.len() - 1];
             self.read_exact(&mut resp)?;
             miso.extend(resp.into_iter().map(rev_byte));
-            widx += wnow;
-            wleft -= wnow;
-            rleft -= rnow;
+            off += now;
         }
         if read_len > 0 {
-            Ok(miso[out.len() + 1..out.len() + 1 + read_len].to_vec())
+            let off = out.len() + 1;
+            if miso.len() < off + read_len {
+                return Err(Error::ShortTransfer {
+                    expected: read_len,
+                    got: miso.len().saturating_sub(off),
+                });
+            }
+            Ok(miso[off..off + read_len].to_vec())
         } else {
             Ok(miso)
         }
@@ -335,5 +361,26 @@ impl Ch341 {
 impl Drop for Ch341 {
     fn drop(&mut self) {
         let _ = self.handle.release_interface(0);
+    }
+}
+
+impl Ch341 {
+    /// Lab helpers: measure IN production per command class.
+    pub fn drain_all_pub(&self) {
+        self.drain_in();
+    }
+    pub fn raw_try_read_pub(&self, n: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        match self
+            .handle
+            .read_bulk(EP_IN, &mut buf, Duration::from_millis(40))
+        {
+            Ok(k) => {
+                buf.truncate(k);
+                Ok(buf)
+            }
+            Err(rusb::Error::Timeout) => Ok(Vec::new()),
+            Err(e) => Err(Error::Usb(e)),
+        }
     }
 }

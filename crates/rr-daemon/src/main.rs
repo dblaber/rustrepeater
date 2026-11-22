@@ -20,8 +20,7 @@ use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_core::wire::meshtastic::{rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 use rr_sx1262::{
-    LoRaParams, LoraBus, Sx1262, IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE,
-    IRQ_TIMEOUT, IRQ_TX_DONE,
+    LoRaParams, LoraBus, Sx1262, IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT,
 };
 
 use config::Config;
@@ -276,10 +275,10 @@ fn tx_frame(
     radio.set_tx_md().map_err(|e| anyhow::anyhow!("{e}"))?;
     // Poll DIO1 over USB while in TX mode (SPI reads are invalid there).
     let deadline = Instant::now() + Duration::from_millis(guard_ms as u64 + 200);
-    let mut done = false;
     while Instant::now() < deadline {
         if radio.bus().gpio_read(irq_pin).unwrap_or(false) {
-            done = true;
+            // DIO1 pulsed: burst finished early (short packet or clone
+            // variant that does fire TxDone).
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
@@ -293,11 +292,13 @@ fn tx_frame(
     radio.clear_irq(IRQ_ALL).ok();
     // Restore RX expectation (RadioLib re-arms max length for RX).
     radio.set_payload_len(0xFF).ok();
-    if done && irq & IRQ_TX_DONE != 0 {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("TX incomplete, irq={irq:#06X}"))
-    }
+    // This clone does not latch TxDone after a full TX burst and reports
+    // benign clock/rc error bits post-PA (0xA200 observed while the packet
+    // was heard by three gateways, §1.3-16); meshtasticd likewise relies on
+    // the deterministic airtime guard. Completion = guard elapsed (or DIO1
+    // pulse), never the IRQ register.
+    let _ = irq;
+    Ok(())
 }
 
 fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
@@ -338,7 +339,7 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         if monitor { " [monitor]" } else { "" }
     );
 
-    enter_rx(&mut radio, rxen_pin, (cfg.relay.rx_timeout_s * 1000) as u32).context("enter RX")?;
+    enter_rx(&mut radio, rxen_pin, u32::MAX).context("enter RX")?;
 
     loop {
         let now = Instant::now();
@@ -352,15 +353,27 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                     eprintln!("TX failed: {e}");
                 }
             }
-            enter_rx(&mut radio, rxen_pin, (cfg.relay.rx_timeout_s * 1000) as u32).ok();
+            enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
         }
 
-        // DIO1 over USB; ~1 ms poll interval is well inside SF11 symbols.
-        let irq_high = radio.bus().gpio_read(irq_pin).unwrap_or(false);
-        if !irq_high {
-            if monitor || !queue.is_empty() {
-                // periodic stats every 30 s
+        // meshtasticd-style: RX stays armed continuously and GetIRQ is
+        // polled over SPI while in RX — proven on this clone by the
+        // meshtasticd wire trace (the old "SPI reads are garbage in RX"
+        // note predates the CS fix, PLAN §1.3-15/16). IRQ bits are a
+        // latch, not an edge, so a 20 ms poll cannot miss events.
+        let irq = match radio.irq_status() {
+            Ok(v) => v,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
             }
+        };
+        if irq & IRQ_TIMEOUT != 0 {
+            // RX window expired / stray timeout bits (§1.3-12); clear and
+            // stay in RX.
+            radio.clear_irq(IRQ_TIMEOUT).ok();
+        }
+        if irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0 {
             if last_report.elapsed() >= Duration::from_secs(30) {
                 last_report = Instant::now();
                 println!(
@@ -376,13 +389,12 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                     queue.len()
                 );
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(20));
             continue;
         }
 
-        // IRQ edge: leave RX (SPI access forbidden during RX).
+        // RX event: leave RX for buffer access.
         radio.standby_rc().ok();
-        let irq = radio.irq_status().unwrap_or(0);
         radio.clear_irq(IRQ_ALL).ok();
 
         if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
@@ -404,6 +416,25 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         } else if irq & IRQ_RX_DONE != 0 {
             let (len, offset) = radio.rx_buffer_status().unwrap_or((0, 0));
             let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+            if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                let raw = radio.read_buffer(0, 64).unwrap_or_default();
+                let pstat = radio.read_register(0x0440, 12).unwrap_or_default();
+                let bank = radio.read_register(0x0760, 16).unwrap_or_default();
+                for (tag, off) in [("o0", 0usize), ("o4", 4)] {
+                    if let Some(h) = raw.get(off..).and_then(RadioHeader::decode) {
+                        println!(
+                            "    {tag}: from={:08X} to={:08X} id={:08X} hop={}",
+                            h.from, h.to, h.id, h.hop_limit
+                        );
+                    }
+                }
+                println!(
+                    "  RXDUMP len={len} off={offset:#04x} rssi={rssi} snr4={snr4}\n    buf={}\n    p440={}\n    bank760={}",
+                    hex::encode(&raw),
+                    hex::encode(&pstat),
+                    hex::encode(&bank),
+                );
+            }
             if len > 0 {
                 match radio.read_buffer(offset, len as usize) {
                     Ok(frame) => {
@@ -430,7 +461,7 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         } else if irq == 0 {
             // spurious edge (glitch during standby) — ignore.
         }
-        enter_rx(&mut radio, rxen_pin, (cfg.relay.rx_timeout_s * 1000) as u32).ok();
+        enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
     }
 }
 
@@ -526,7 +557,8 @@ fn tx_test(cfg: &Config) -> Result<()> {
     let (hash, payload) = match &cfg.channel {
         Some(ch) => {
             let psk = ch.psk()?;
-            let plain = rr_core::wire::meshtastic::crypto::data_packet(1, b"rustrepeater bench tx");
+            let text = std::env::var("RR_TEXT").unwrap_or_else(|_| "rustrepeater bench tx".into());
+            let plain = rr_core::wire::meshtastic::crypto::data_packet(1, text.as_bytes());
             println!(
                 "encrypted channel {:?} hash={:02X} (psk {}B)",
                 ch.name,
@@ -561,16 +593,69 @@ fn tx_test(cfg: &Config) -> Result<()> {
         println!("frame: {}", hex::encode(&frame));
     }
     tx_frame(&mut radio, irq_pin, rxen_pin, &frame, airtime).context("tx")?;
-    println!("TxDone — listening 5 s for echo...");
-    enter_rx(&mut radio, rxen_pin, 5000).context("rx")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let listen_s: u64 = std::env::var("RR_LISTEN_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    println!("TxDone — listening {listen_s} s for echo/replies...");
+    // Post-TX the clone's controller is unresponsive on SPI for a beat;
+    // meshtasticd GPIO-polls only, then resumes SPI (§1.3-16). Hammering
+    // it immediately wedges reads.
+    std::thread::sleep(Duration::from_millis(
+        std::env::var("RR_POSTTX_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2500),
+    ));
+    // This clone's SetRx timeout ticks expire far too fast; always arm
+    // continuous RX and police the window in software (§1.3-16).
+    enter_rx(&mut radio, rxen_pin, u32::MAX).context("rx")?;
+    let deadline = Instant::now() + Duration::from_secs(listen_s);
+    let mut poll_n: u32 = 0;
     while Instant::now() < deadline {
-        if radio.bus().gpio_read(irq_pin).unwrap_or(false) {
+        let irq = radio.irq_status().unwrap_or(0);
+        if std::env::var("RR_DEBUG_IRQ").is_ok() && poll_n.is_multiple_of(25) {
+            let st = radio.get_status().unwrap_or(0);
+            println!(
+                "  poll irq={irq:#06x} status={st:#04x} mode={:#04x}",
+                st & 0x70
+            );
+        }
+        poll_n += 1;
+        if irq & IRQ_TIMEOUT != 0 {
+            radio.clear_irq(IRQ_TIMEOUT).ok();
+        }
+        if irq & IRQ_RX_DONE != 0 {
             radio.standby_rc().ok();
-            let irq = radio.irq_status().unwrap_or(0);
             radio.clear_irq(IRQ_ALL).ok();
-            if irq & IRQ_RX_DONE != 0 {
+            {
                 let (len, offset) = radio.rx_buffer_status().unwrap_or((0, 0));
+                let dbg = std::env::var("RR_DEBUG_IRQ").is_ok();
+                if dbg {
+                    let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+                    let mut fxr = |a: u16, n: usize| match radio.read_register(a, n) {
+                        Ok(b) => format!("{a:#06x}={}", hex::encode(&b)),
+                        Err(_) => format!("{a:#06x}=err"),
+                    };
+                    println!(
+                        "  regs {} {} {} {} {} {}",
+                        fxr(0x0904, 4),
+                        fxr(0x076C, 4),
+                        fxr(0x0749, 4),
+                        fxr(0x0440, 10),
+                        fxr(0x0430, 6),
+                        fxr(0x0770, 4),
+                    );
+                    let dump = if len > 0 {
+                        radio
+                            .read_buffer(offset, len as usize)
+                            .map(|v| hex::encode(&v))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    println!("  rxdone len={len} off={offset:#04x} rssi={rssi} snr={snr4} {dump}");
+                }
                 if len > 0 {
                     if let Ok(f) = radio.read_buffer(offset, len as usize) {
                         if let Some(rh) = RadioHeader::decode(&f) {
@@ -590,9 +675,9 @@ fn tx_test(cfg: &Config) -> Result<()> {
                     }
                 }
             }
-            enter_rx(&mut radio, rxen_pin, 1000).ok();
+            enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(20));
     }
     println!("[INFO] no echo heard (normal if the antenna is radiating into free space)");
     Ok(())

@@ -105,10 +105,11 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     over 0xA8 with no problem and its TX is heard — the phantom-command
     symptoms were the *missing CS toggle* of 15, not a glitch. Keep bit-bang
     only until the CS-fixed stream path passes the full probe suite.
-2. **Read alignment**: stream MISO returns header+1 filler; *unaddressed*
-   reads (GetIrqStatus 0x12, GetErrorStatus 0x17) return data **two bytes
-   later again** — request len+4, take [2..4]. Addressed reads use the
-   +1 slice.
+2. **Read alignment** (superseded in part by 16): stream MISO returns
+   header+1 filler; *unaddressed* reads return data **two bytes later
+   again** — request len+4, take [2..4]. Addressed reads use the +1
+   slice. IN byte count must equal `out+read+1` exactly — over-clocking
+   is what wedged MISO (§1.3-16), not the opcodes being unimplemented.
 3. **Mode decode is `status & 0x70`** (bits 6:4), not bit5: 0x20 STBY_RC,
    0x30 STBY_XOSC, 0x40 FS, 0x50 RX, 0x60 TX.
 4. **TCXO (SetDio3Tcxo 0x97, 1.8 V code 0x02) is mandatory** on this board:
@@ -118,8 +119,11 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
    this unit they fail (RC13M/IMG device errors) and abort TX; openhop
    never actually runs them (see 1) and works. Do calibration
    opportunistically, never gate TX on it.
-6. **Do not SPI-read IRQ/status while in RX mode** — returns garbage;
-   check mode bits, read IRQ from standby only.
+ 6. **SPI reads in RX mode**: earlier "garbage in RX" note was wrong —
+    meshtasticd polls GetIRQ and reads GetRxBufferStatus/GetPacketStatus
+    while staying in RX (see 16). Our stack leaves RX for standby before
+    buffer access, which also works; the real failure mode was
+    over-clocked IN bytes, not the mode.
 7. SX1262 IRQ map: TxDone=0x0001, RxDone=0x0002, Timeout=0x0200.
 8. GetVersion (0x01) is not implemented on this chip — use GetStatus mode
    bits for presence detection.
@@ -173,14 +177,31 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     - Clone-only bring-up extras worth copying: reg 0x0704/0x0736/0x08D8/
       0x08E7 writes, opcodes 0x93/0x88/0x89/0x11 with their payloads; see
       the trace decode in commit history / `rr-spike --replay`.
- 12. RX on the dev bench hears nothing even via openhop's own driver
-    (cross-checked 2026-11-22 on US 906.875 LongFast: both stacks, 90 s,
-    zero real packets; the only IRQs are the RX-timeout flag carrying
-    stray 0x63 bits — TxDone|RxDone|HdrErr|CrcErr always arrive glued to
-    Timeout, worth a follow-up look at the unaligned IRQ read after
-    timeout). Bench is in the **US** (openhop's checked-in 869.618 config
-    is stale); RF is quiet at the bench ⇒ antenna placement. Needs an
-    antenna check or a second TX node for live RX verification.
+ 12. **"Bench hears zero" — RESOLVED 2026-11-22**: RX now works
+    end-to-end. Monitor decodes live LongFast frames (nodeinfo/position,
+    SNR matches gateway DB to 0.25 dB); tx-test on the private dmb
+    channel received csbo (!40893fb6) traffic plus an exact-length
+    loopback of its own TX frame (`[PASS] loopback echo`). The old
+    "quiet RF / antenna placement" theory was wrong — RX was broken by
+    0xFF pad fillers (MISO never enabled, §1.3-15) and the wrong Get*
+    framing (see 16). The glued 0x63-with-Timeout IRQ pattern was the
+    stale-window misread of GetIRQ, treated correctly by masking bit 9.
+ 16. **meshtasticd RX event handling** (md_trace.txt decoded from the
+    bit-reversed 0xA8 wire; supersedes the "0x13/0x14 unimplemented,
+    read 0x076D/0x0904/0x0440 instead" detour — those registers are
+    stale/irrelevant on this clone and the unaddressed reads DO work):
+    - loop: GetIRQ `[12 00 00 00]` (IN 4 = [stale, status, IRQhi, IRQlo]).
+    - on IRQ: raw filler `[11 00 00]` → **GetRxBufferStatus `[13 00 00 00]`**
+      (IN 4 = [stale, status, payloadLen, bufPtr]) → **ReadBuffer offset 0,
+      bulk ~176 B** (md reads the whole FIFO, slices after).
+    - ClearIRQ `[02 43 FF]` → `[11 00 00]` → **GetPacketStatus
+      `[14 00 00 00 00]`** ×2 (IN 5 = [stale, status, RssiPkt, SnrPkt,
+      SignalRssiPkt]; RSSI is −dBm×2, SNR is dB×4).
+    - then ReadRegister 0x076D/0x076C/0x076B (+GetStatus between) for
+      its stats log — not needed for RX; and RX re-arm per §1.3-15.
+    - Every Get* is bracketed by the `[11 00 00]` filler and clocks
+      EXACTLY `out+read+1` IN bytes; longer reads wedge MISO. With the
+      0x43FF clear mask and this framing the post-TX wedge is gone.
 
 ---
 

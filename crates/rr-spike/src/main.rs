@@ -477,6 +477,15 @@ fn main() {
     let modes = args.iter().any(|a| a == "--modes");
     let regs = args.iter().any(|a| a == "--regs");
     let air = args.iter().any(|a| a == "--airtime");
+    if std::env::args().any(|a| a == "--inlen") {
+        probe_inlen();
+        return;
+    }
+    let rx_secs = args
+        .iter()
+        .position(|a| a == "--rx")
+        .and_then(|i| args.get(i + 1).and_then(|s| s.parse::<u64>().ok()))
+        .unwrap_or(0);
 
     if let Some(i) = args.iter().position(|a| a == "--replay") {
         let p = args
@@ -484,6 +493,14 @@ fn main() {
             .cloned()
             .unwrap_or_else(|| "/home/dmb/shim/md_tx_trace.txt".into());
         probe_replay(&p);
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--rxdiff") {
+        let p = args
+            .get(i + 1)
+            .cloned()
+            .unwrap_or_else(|| "/home/dmb/shim/md_tx_trace.txt".into());
+        probe_rxdiff(&p);
         return;
     }
 
@@ -815,6 +832,126 @@ fn main() {
         println!("[FAIL] set_lora_params: {e}");
         std::process::exit(1);
     }
+    if rx_secs > 0 {
+        radio.set_payload_len(0xFF).ok();
+        let md_fmt = std::env::var("RR_MD_FMT").is_ok();
+        println!("== RX probe: continuous RX, GetIRQ poll for {rx_secs} s ==");
+        let t0 = Instant::now();
+        let mut last_irq = 0xFFFFu16;
+        let mut n = 0u32;
+        let mut pcount: u32 = 0;
+        if let Err(e) = radio.set_rx(u32::MAX) {
+            println!("[FAIL] set_rx: {e}");
+            return;
+        }
+        while t0.elapsed() < Duration::from_secs(rx_secs) {
+            let irq = radio.irq_status().unwrap_or(0xFFFF);
+            // meshtasticd-exact GetIRQ framing for comparison (§1.3-16):
+            // CS-bracketed raw [a8 48 00 00 00], 5-byte IN.
+            if md_fmt && pcount.is_multiple_of(25) {
+                let b = radio.bus();
+                b.gpio_write(0, false).ok();
+                let r = b.dev.raw_xfer(&[0xa8, 0x48, 0x00, 0x00, 0x00]);
+                b.gpio_write(0, true).ok();
+                println!(
+                    "  mdfmt irq raw: {}",
+                    r.map(|v| v.iter().map(|x| format!("{x:02x}")).collect::<String>())
+                        .unwrap_or_else(|e| format!("ERR {e}"))
+                );
+            }
+            if irq != last_irq {
+                println!("t={:5.1}s irq={irq:#06x}", t0.elapsed().as_secs_f32());
+                last_irq = irq;
+            }
+            if irq
+                & (rr_sx1262::IRQ_RX_DONE
+                    | rr_sx1262::IRQ_CRC_ERROR
+                    | rr_sx1262::IRQ_HEADER_ERROR
+                    | rr_sx1262::IRQ_HEADER_VALID)
+                != 0
+            {
+                radio.standby_rc().ok();
+                std::thread::sleep(Duration::from_millis(50));
+                // RXEN-low bracket experiment (md ab84/85 pattern, §1.3-16)
+                radio.bus().gpio_write(1, false).ok();
+                let raw_st_rxenlow = radio.raw_read(0xC0, 8).unwrap_or_default();
+                radio.bus().gpio_write(1, true).ok();
+                println!(
+                    "  rxenlow st={}",
+                    raw_st_rxenlow
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                );
+                let irq2 = radio.irq_status().unwrap_or(0xFFFF);
+                let raw_bs = radio.raw_read(0x13, 8).unwrap_or_default();
+                let raw_bs2 = radio.raw_read(0x13, 8).unwrap_or_default();
+                let raw_st = radio.raw_read(0xC0, 8).unwrap_or_default();
+                println!(
+                    "  lagtest bs1={} bs2={} st={}",
+                    raw_bs
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                    raw_bs2
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                    raw_st
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                );
+                let raw_ps = radio.raw_read(0x14, 8).unwrap_or_default();
+                // Clone register map discovery (§1.3-16): IRQ 0x076B,
+                // RxStatus 0x076D, candidate PacketStatus 0x0440/0x0430.
+                let fx0 = |v: &Result<Vec<u8>, rr_sx1262::Error>| match v {
+                    Ok(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+                    Err(_) => "err".to_string(),
+                };
+                let r76b = radio.read_register(0x076B, 4);
+                let r749 = radio.read_register(0x0749, 4);
+                let r76d = radio.read_register(0x076D, 4);
+                let r440 = radio.read_register(0x0440, 8);
+                let r430 = radio.read_register(0x0430, 8);
+                println!(
+                    "  regs 76B={} 749={} 76D={} 440={} 430={}",
+                    fx0(&r76b),
+                    fx0(&r749),
+                    fx0(&r76d),
+                    fx0(&r440),
+                    fx0(&r430),
+                );
+                let (len, off) = radio.rx_buffer_status().unwrap_or((0, 0));
+                let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+                let fx = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                let dump = if len > 0 {
+                    radio
+                        .read_buffer(off, len as usize)
+                        .map(|v| fx(&v))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  ev {:5.1}s irq={irq:#06x}/{irq2:#06x} bufraw={} pstatraw={} len={len} off={off:#04x} rssi={rssi} snr4={snr4} {dump}",
+                    t0.elapsed().as_secs_f32(),
+                    fx(&raw_bs),
+                    fx(&raw_ps)
+                );
+                n += 1;
+                radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+                radio.set_rx(u32::MAX).ok();
+                last_irq = 0xFFFF;
+            } else if irq & rr_sx1262::IRQ_TIMEOUT != 0 {
+                radio.clear_irq(rr_sx1262::IRQ_TIMEOUT).ok();
+            }
+            pcount += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("== RX probe done: {n} events ==");
+        return;
+    }
     radio.write_buffer(0, &probe).ok();
     radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
     radio
@@ -826,7 +963,7 @@ fn main() {
         .set_tx(if long { 60_000 } else { 1_000 })
         .expect("set_tx");
     let mut status = 0;
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(2_500);
     let mut last_mode = 0xFFu8;
     while Instant::now() < deadline {
         status = radio.irq_status().unwrap_or(0);
@@ -1068,4 +1205,154 @@ fn probe_replay(path: &str) {
     bus.raw_out(&[0xab, 0x87, 0x6f, 0x20], 0).ok();
     println!("GetIRQ xfer resp: {resp:02X?}");
     println!("done — ask the gateways if they heard id={id:08X}");
+}
+
+// ---------------------------------------------------------------------------
+// --rxdiff: byte-exact replay of a meshtasticd trace INCLUDING its IN reads,
+// to see what GetIRQ/GetStatus/UIO reads actually return while md sits in RX.
+// ---------------------------------------------------------------------------
+fn probe_rxdiff(path: &str) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("[FAIL] read trace {path}: {e}");
+            return;
+        }
+    };
+    let dev = match Ch341::open_default() {
+        Ok(d) => d,
+        Err(e) => {
+            println!("[FAIL] open CH341: {e}");
+            return;
+        }
+    };
+    let bus = Ch341Bus { dev };
+    // (OUT wire, paired IN len)
+    let mut ops: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
+    for l in text.lines() {
+        if let Some((_, hexv)) = l.strip_prefix("O ep02").and_then(|s| s.rsplit_once(':')) {
+            let b: Vec<u8> = hexv
+                .split_whitespace()
+                .filter_map(|x| u8::from_str_radix(x, 16).ok())
+                .collect();
+            if !b.is_empty() && matches!(b[0], 0xa8 | 0xab | 0xa0) {
+                ops.push((b, None));
+            }
+        } else if let Some(s) = l.strip_prefix("I ep82 len") {
+            if let Ok(n) = s.trim().parse::<usize>() {
+                if let Some(last) = ops.last_mut() {
+                    if last.1.is_none() {
+                        last.1 = Some(n);
+                    }
+                }
+            }
+        }
+    }
+    println!("replaying {} ops from {path}", ops.len());
+    let mut shown_irq = 0u32;
+    let mut shown_st = 0u32;
+    // RXDIFF_STOP=N: stop replaying N ops after the FIRST SetRx, then take
+    // over with our own reads (bisect which stack kills RX reads).
+    let stop_after: Option<usize> = std::env::var("RXDIFF_STOP")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let stop_idx = stop_after.map(|n| {
+        ops.iter()
+            .position(|o| o.0.starts_with(&[0xa8, 0x41, 0xff, 0xff, 0xff]))
+            .map(|i| (i + n).min(ops.len()))
+            .unwrap_or(ops.len())
+    });
+    let mut uio_seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for (oi, (wire, inlen)) in ops.iter().enumerate() {
+        if let Some(si) = stop_idx {
+            if oi >= si {
+                break;
+            }
+        }
+        let resp = match inlen {
+            Some(n) => {
+                bus.dev.raw_out(wire, 0).ok();
+                bus.dev.raw_read_in(*n).unwrap_or_default()
+            }
+            None => {
+                bus.dev.raw_out(wire, wire.len()).ok();
+                Vec::new()
+            }
+        };
+        if wire.starts_with(&[0xa8, 0x48]) && shown_irq < 40 {
+            println!(
+                "  GETIRQ resp: {}",
+                resp.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            shown_irq += 1;
+        }
+        if wire.starts_with(&[0xa8, 0x03]) && shown_st < 10 {
+            println!(
+                "  GETSTAT resp: {}",
+                resp.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            shown_st += 1;
+        }
+        if wire.starts_with(&[0xa0]) {
+            let k = resp.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            *uio_seen.entry(k).or_default() += 1;
+        }
+    }
+    if stop_idx.is_some() {
+        println!("== takeover: raw md-style GetIRQ reads (ab86/87 bracket, RXEN high), 8 s ==");
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            bus.dev.raw_out(&[0xab, 0x86, 0x6f, 0x20], 4).ok();
+            let r = bus.dev.raw_xfer(&[0xa8, 0x48, 0x00, 0x00, 0x00]);
+            bus.dev.raw_out(&[0xab, 0x87, 0x6f, 0x20], 4).ok();
+            println!(
+                "  t={:4.1} irq raw: {}",
+                t0.elapsed().as_secs_f32(),
+                r.map(|v| v.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                    .unwrap_or_else(|e| format!("ERR {e}"))
+            );
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    }
+    let mut uio: Vec<_> = uio_seen.into_iter().collect();
+    uio.sort_by_key(|(_, c)| *c);
+    for (k, c) in uio.iter().rev().take(8) {
+        println!("  UIO read {k} x{c}");
+    }
+    println!("done.");
+}
+
+// --inlen: empirically measure how many IN bytes each command class yields.
+fn probe_inlen() {
+    let dev = match Ch341::open_default() {
+        Ok(d) => d,
+        Err(e) => {
+            println!("[FAIL] open: {e}");
+            return;
+        }
+    };
+    let bus = Ch341Bus { dev };
+    for (name, wire) in [
+        ("uio-ab", vec![0xabu8, 0x87, 0x6f, 0x20]),
+        ("getirq", vec![0xa8, 0x48, 0x00, 0x00, 0x00]),
+        ("getstatus", vec![0xa8, 0x03, 0x00, 0x00]),
+        ("uio-a0", vec![0xa0]),
+        ("gpio-w", vec![0xa8, 0x48, 0x00, 0x00, 0x00]),
+    ] {
+        bus.dev.drain_all_pub();
+        let t0 = Instant::now();
+        bus.dev.raw_out(&wire, 0).ok();
+        let mut got: Vec<u8> = Vec::new();
+        while t0.elapsed() < Duration::from_millis(120) {
+            match bus.dev.raw_try_read_pub(64) {
+                Ok(v) if !v.is_empty() => got.extend(v),
+                _ => break,
+            }
+        }
+        println!(
+            "{name}: wrote {}, got {} IN: {got:02X?}",
+            wire.len(),
+            got.len()
+        );
+    }
 }

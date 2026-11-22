@@ -116,7 +116,9 @@ pub const IRQ_CRC_ERROR: u16 = 1 << 6;
 pub const IRQ_CAD_DONE: u16 = 1 << 7;
 pub const IRQ_CAD_DETECTED: u16 = 1 << 8;
 pub const IRQ_TIMEOUT: u16 = 1 << 9;
-pub const IRQ_ALL: u16 = 0x3FF;
+/// Clear mask, meshtasticd-exact `[0x43, 0xFF]` — this clone only
+/// releases its latch when bit 14 is written too (§1.3-16).
+pub const IRQ_ALL: u16 = 0x43FF;
 
 pub const CALIB_ALL: u8 = 0xFF;
 
@@ -281,7 +283,7 @@ impl<B: LoraBus> Sx1262<B> {
     /// The MeshToad module does not answer GetVersion, so this is the
     /// identity/liveness check instead.
     pub fn get_status(&mut self) -> Result<u8> {
-        let d = self.cmd_read(OP_GET_STATUS, &[], 2)?;
+        let d = self.cmd_read(OP_GET_STATUS, &[], 1)?;
         Ok(d.first().copied().unwrap_or(0))
     }
 
@@ -460,11 +462,22 @@ impl<B: LoraBus> Sx1262<B> {
         )
     }
 
+    /// Raw unaddressed-read bytes (lab diagnostics for the §1.3-2 offset).
+    pub fn raw_read(&mut self, opcode: u8, len: usize) -> Result<Vec<u8>> {
+        self.cmd_read(opcode, &[], len)
+    }
+
     pub fn irq_status(&mut self) -> Result<u16> {
-        // Unaddressed reads: chip drives data two bytes past frame()'s
-        // +1 slice (empirically on CH341 stream; see TxDone traces).
-        let d = self.cmd_read(OP_GET_IRQ_STATUS, &[], 4)?;
-        Ok(u16::from_be_bytes([d[2], d[3]]))
+        // This SX1261-class clone does NOT implement GetIRQ (0x12): it
+        // returns stale status/echo bytes and repeated 0x12 pounding wedges
+        // MISO (§1.3-12/16). meshtasticd instead reads the IRQ flags from
+        // registers 0x076B/0x076C via ReadRegister — addressed reads stay
+        // alive in RX mode. That is the only working IRQ path.
+        // GetIRQ with meshtasticd's EXACT framing: opcode + 2 dummies,
+        // 4 IN bytes [stale, status, hi, lo] (§1.3-16). Longer clocks on
+        // this clone return repeated status only.
+        let d = self.cmd_read(OP_GET_IRQ_STATUS, &[], 2)?;
+        Ok(u16::from_be_bytes([d[0], d[1]]))
     }
 
     pub fn clear_irq(&mut self, mask: u16) -> Result<()> {
@@ -492,12 +505,25 @@ impl<B: LoraBus> Sx1262<B> {
         // on every RX entry (matches openhop LoRaRF::request()).
         self.set_rx_gain_boosted()?;
         // RadioLib RX-arm preamble, byte-exact from the meshtasticd wire
-        // trace (PLAN §1.3-15): DIO1 mask 0x0276/0x0200, buffer base 0/0,
-        // ClearIRQ 0x43FF, then the 0x11 filler command.
-        self.cmd(OP_SET_DIO_IRQ_PARAMS, &[0x02, 0x76, 0x00, 0x02, 0, 0, 0, 0])?;
+        // trace (PLAN §1.3-15): ClearIRQ 0x43FF, buffer base 0/0, the 0x11
+        // filler. RadioLib leaves the DIO1 output mask 0 and polls GetIRQ
+        // over SPI; we route the IRQ mask (RxDone|HdrErr|CrcErr|ValidHdr|
+        // PreambleDet|Timeout) to DIO1 instead so the loop can edge-detect.
+        self.cmd(
+            OP_SET_DIO_IRQ_PARAMS,
+            &[0x02, 0x76, 0x00, 0x02, 0x02, 0x76, 0x00, 0x00],
+        )?;
         self.cmd(OP_SET_BUFFER_BASE_ADDR, &[0x00, 0x00])?;
         self.cmd(OP_CLEAR_IRQ_STATUS, &[0x43, 0xFF])?;
+        // Clone-only 0x88 with the RE-ARM parameters from the meshtasticd RX
+        // window ([03 16] at init, [02 18] at every RX re-arm). Without it
+        // the clone wedges MISO dead once armed in RX (all reads echo 0xA8).
+        self.cmd(0x88, &[0x02, 0x18, 0x0A, 0x00, 0x00, 0x00, 0x00])?;
         self.cmd(0x11, &[0x00, 0x00])?;
+        // md RX window: WriteReg(0x0736, 0x0D) + readback immediately before
+        // SetRx on every RX entry (PLAN §1.3-16).
+        self.cmd(0x0D, &[0x07, 0x36, 0x0D])?;
+        self.cmd_read(0x1D, &[0x07, 0x36], 1).ok();
         if timeout_ms == u32::MAX {
             return self.cmd(OP_SET_RX, &[0xFF, 0xFF, 0xFF]);
         }
@@ -510,16 +536,33 @@ impl<B: LoraBus> Sx1262<B> {
         Ok(())
     }
 
-    /// (payload_len, rx_offset) of the last received packet.
-    pub fn rx_buffer_status(&mut self) -> Result<(u8, u8)> {
-        let d = self.cmd_read(OP_GET_RX_BUFFER_STATUS, &[], 4)?;
-        Ok((d[2], d[3]))
+    /// meshtasticd brackets every unaddressed Get* read with the raw
+    /// `[11 00 00]` filler command and clocks EXACTLY `out+read+1` IN bytes;
+    /// over-clocking is what wedged MISO earlier (§1.3-16 re-revised: the
+    /// unaddressed reads are implemented, our framing was wrong).
+    fn md_spacer(&mut self) -> Result<()> {
+        self.cmd(0x11, &[0x00, 0x00])
     }
 
-    /// (rssi_dbm, snr_db_scaled_by_4) from the last received packet.
+    /// (payload_len, rx_buffer_ptr) of the last received packet.
+    /// GetRxBufferStatus: meshtasticd sends `[13 00 00 00]` (IN = 4 =
+    /// [stale, status, payloadLen, bufPtr]) right after GetIRQ — mirrored
+    /// byte-for-byte via the transport's `out+read+1` IN equivalence.
+    pub fn rx_buffer_status(&mut self) -> Result<(u8, u8)> {
+        self.md_spacer()?;
+        let d = self.cmd_read(0x13, &[], 2)?;
+        Ok((d[0], d[1]))
+    }
+
+    /// (rssi_dbm, snr_db_scaled_by_4, signal_snr) from the last packet.
+    /// GetPacketStatus: meshtasticd sends `[14 00 00 00 00]` (IN = 5 =
+    /// [stale, status, rssi, snr, signalSnr]) after ClearIRQ; the 0x0440
+    /// register mirror is stale garbage on this clone.
     pub fn packet_status(&mut self) -> Result<(i8, i8, u8)> {
-        let d = self.cmd_read(OP_GET_PACKET_STATUS, &[], 4)?;
-        Ok((d[0] as i8, d[1] as i8, d[2]))
+        self.md_spacer()?;
+        let d = self.cmd_read(0x14, &[], 3)?;
+        // RssiPkt is reported as -RSSI_dBm * 2 (datasheet); SNRs are dB/4.
+        Ok(((-(d[0] as i16) / 2) as i8, d[1] as i8, d[2]))
     }
 
     pub fn error_status(&mut self) -> Result<u16> {

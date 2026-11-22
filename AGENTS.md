@@ -12,18 +12,16 @@ WebUI later.
 ## Current phase
 
 Phase 0 (hardware bring-up) **complete** — all `rr-spike` probes pass on
-the dev host. Phase 1 (single-radio Meshtastic relay daemon) **code
-complete 2026-11-22**: `rr-core` (header codec, dedup, queue, airtime)
-and `rr-daemon` (`run`/`monitor`/`tx-test`) build clean, 12 unit tests,
-TX verified on hardware (TxDone + correct 895 ms SF11 airtime).
-**2026-11-22 breakthrough:** a byte-exact replay of a meshtasticd USB wire
-trace (`rr-spike --replay`) got !f00d1a2b heard directly by 3 gateways —
-root causes were the missing per-command **CS toggle** and unread **CH341
-IN echoes** (§1.3-15). Both landed in the transport, and the driver/daemon
-now mirror the RadioLib sequences (6-byte SetPacketParams + per-frame
-length!) — `tx-test` is heard mesh-side too (6 direct, 3 gateways).
-Next: live RX verification (bench still hears zero — §1.3-12), then the
-approved modular refactor. Check PLAN.md §4 for the roadmap.
+the dev host. Phase 1 (single-radio Meshtastic relay daemon): **TX AND RX
+both verified on air 2026-11-22.** Monitor decodes live LongFast frames
+(SNR matches gateway DB); tx-test heard csbo (!40893fb6) on the private
+dmb channel plus an exact-length loopback of its own frame
+(`[PASS] loopback echo`). RX fixes were: `0x00` pad fillers (0xFF kept
+MISO disabled in RX), meshtasticd-exact unaddressed-read framing
+(`[11 00 00]` spacer + exactly `out+read+1` IN bytes — 0x13/0x14 ARE
+implemented; the old "unimplemented/wedge" verdict was our over-clocked
+framing), IRQ clear mask 0x43FF, RSSI = −raw/2. Post-TX wedge is gone.
+Next: the approved modular refactor. Check PLAN.md §4 for the roadmap.
 
 ## Commands
 
@@ -50,16 +48,22 @@ All in PLAN.md §1.3; highlights that bite hardest:
     stall the bridge. The old "LSB glitch / bit-bang odd opcodes" theory
     is RETRACTED; the bit-bang routing is retired (2026-11-22) — all
     commands go through the CS-bracketed 0xA8 stream path now.
-2. **Unaddressed reads** (GetIrqStatus/GetErrorStatus) return data two
-   bytes deeper than addressed reads; `rr-sx1262` pads +4 and slices
-   `[2..4]` for those. Addressed reads use the +1 pad + slice.
+ 2. **Unaddressed Get* reads WORK but need meshtasticd-exact framing**
+    (§1.3-16): bracket with `[11 00 00]` filler and clock EXACTLY
+    `out+read+1` IN bytes — longer clocks wedge MISO (that, not
+    "unimplemented opcodes", was the earlier wedge). Data at `miso[2]`
+    (`[stale, status, data...]`); GetRxBufferStatus 0x13 read2 →
+    `[payloadLen, bufPtr]`; GetPacketStatus 0x14 read3 → rssi=−raw/2,
+    snr=dB×4. Do NOT use the 0x076D/0x0904/0x0440 register mirrors —
+    stale/irrelevant on this clone.
 3. **Mode bits are `status & 0x70`** (0x20 RC, 0x30 XOSC, 0x40 FS,
    0x50 RX, 0x60 TX), not `>>5`.
 4. **TCXO is mandatory** here (SetDio3Tcxo 0x97, voltage code 0x02,
    ~100 ms settle) — without it SetTx/SetRx/Standby(XTN) are ignored.
 5. **Never gate on calibration** (0x89/0x98): fails on this unit and
    aborts TX. openhop works because it (accidentally) never runs it.
-6. **No SPI reads while in RX mode** — garbage; enter standby first.
+ 6. SPI reads are fine in RX mode when meshtasticd-framed (§1.3-16);
+    meshtasticd polls GetIRQ in-RX. Our stack readies standby-first too.
 7. GetVersion (0x01) unimplemented on this chip; use GetStatus mode bits.
 8. **RX gain reg 0x08AC resets to power-saving (0x94) on every standby** —
    deaf RX unless boosted (0x96 + retention 0x029F=01 08 AC) before *every*
