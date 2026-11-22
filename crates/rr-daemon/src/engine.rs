@@ -9,9 +9,10 @@ use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_meshtastic::{rebroadcast_verdict, RadioHeader, Verdict, HEADER_LEN};
 use rr_sx1262::{IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
 
-use crate::config::Config;
+use crate::config::{Config, Slot};
 use crate::hex;
 use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
+use rr_sx1262::LoRaParams;
 
 #[derive(Default)]
 pub struct Stats {
@@ -22,6 +23,33 @@ pub struct Stats {
     pub budget_drops: u64,
     pub tx_err: u64,
     pub crc_err: u64,
+    pub mc_raw: u64,
+    pub slot_switches: u64,
+}
+
+fn slot_params(s: &Slot) -> LoRaParams {
+    LoRaParams {
+        freq_hz: s.freq_hz,
+        bw_khz: s.bw_khz,
+        sf: s.sf,
+        cr: s.cr,
+        preamble: s.preamble,
+        payload_len: 0xFF,
+        crc: true,
+        invert_iq: false,
+        sync_word: s.sync_word,
+    }
+}
+
+/// Re-apply one slot's air parameters and arm RX (time-sliced scan; CAD
+/// is dead on this clone, §1.3-17). ~10-15 ms over USB incl. freq lock.
+fn apply_slot(radio: &mut rr_sx1262::Sx1262<rr_radio::Ch341Bus>, rxen: u8, s: &Slot) -> Result<()> {
+    radio.standby_rc().context("slot standby")?;
+    radio.set_rf_frequency(s.freq_hz).context("slot freq")?;
+    radio
+        .set_lora_params(&slot_params(s))
+        .context("slot params")?;
+    enter_rx(radio, rxen, u32::MAX).context("slot rx")
 }
 
 pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
@@ -50,6 +78,8 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     let started = Instant::now();
     let mut last_report = started;
 
+    let plan = cfg.scan_plan();
+    let multi = plan.len() > 1;
     println!(
         "[{}] {} MHz SF{}/{}k CR{} — relay backoff {} ms, budget {}%/{} s{}",
         cfg.slot.name,
@@ -62,13 +92,32 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         cfg.duty.window_s,
         if monitor { " [monitor]" } else { "" }
     );
+    if multi {
+        let list: Vec<String> = plan
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}@{} SF{}/{}k sw={:#05X} {}/{}ms",
+                    s.name, s.freq_hz, s.sf, s.bw_khz, s.sync_word, s.protocol, s.dwell_ms
+                )
+            })
+            .collect();
+        println!("scan: {}", list.join(" | "));
+    }
 
-    enter_rx(&mut radio, rxen_pin, u32::MAX).context("enter RX")?;
+    let mut idx = 0usize;
+    if multi {
+        apply_slot(&mut radio, rxen_pin, plan[0]).context("enter slot 0")?;
+    } else {
+        enter_rx(&mut radio, rxen_pin, u32::MAX).context("enter RX")?;
+    }
+    let mut slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms);
 
     loop {
         let now = Instant::now();
 
-        // TX first: queued relays whose backoff elapsed.
+        // TX first: queued relays whose backoff elapsed. Transmitting keeps
+        // the current slot hot; the dwell is extended by the airtime cost.
         if let Some(item) = queue.pop_ready(now) {
             match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
                 Ok(()) => stats.relayed += 1,
@@ -78,6 +127,8 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                 }
             }
             enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+            slot_deadline += item.airtime + Duration::from_millis(cfg.relay.backoff_ms);
+            continue;
         }
 
         // meshtasticd-style: RX stays armed continuously and GetIRQ is
@@ -101,17 +152,31 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
             if last_report.elapsed() >= Duration::from_secs(30) {
                 last_report = Instant::now();
                 println!(
-                    "t={}s rx={} crc={} relayed={} dup={} skip={} budget_drops={} tx_err={} q={}",
+                    "t={}s slot={} rx={} crc={} mc={} relayed={} dup={} skip={} budget_drops={} tx_err={} q={} sw={}",
                     started.elapsed().as_secs(),
+                    plan[idx].name,
                     stats.rx,
                     stats.crc_err,
+                    stats.mc_raw,
                     stats.relayed,
                     stats.dup,
                     stats.skipped,
                     stats.budget_drops,
                     stats.tx_err,
-                    queue.len()
+                    queue.len(),
+                    stats.slot_switches
                 );
+            }
+            // Time-sliced scan: switch on dwell expiry while the slot is
+            // idle (never mid-packet — we only get here with no IRQ event).
+            if multi && Instant::now() >= slot_deadline {
+                idx = (idx + 1) % plan.len();
+                stats.slot_switches += 1;
+                apply_slot(&mut radio, rxen_pin, plan[idx])?;
+                slot_deadline = Instant::now() + Duration::from_millis(plan[idx].dwell_ms);
+                if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                    println!("  slot-> {} ({})", plan[idx].name, plan[idx].protocol);
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
             continue;
@@ -168,6 +233,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             cfg.relay.backoff_ms,
                             my_id,
                             chan.as_ref(),
+                            &plan[idx].protocol,
                             &mut seen,
                             &mut budget,
                             &mut queue,
@@ -177,6 +243,12 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             snr4,
                             monitor,
                         );
+                        // Caught a frame: extend this slot's dwell to catch
+                        // the rest of a burst before scanning away.
+                        if multi {
+                            slot_deadline =
+                                Instant::now() + Duration::from_millis(plan[idx].dwell_ms);
+                        }
                     }
                     Err(e) => eprintln!("read_buffer: {e}"),
                 }
@@ -196,6 +268,7 @@ fn handle_rx(
     backoff_ms: u64,
     my_id: Option<u32>,
     chan: Option<&(u8, Vec<u8>)>,
+    protocol: &str,
     seen: &mut SeenCache,
     budget: &mut DutyBudget,
     queue: &mut TxQueue,
@@ -205,6 +278,18 @@ fn handle_rx(
     snr4: i8,
     monitor: bool,
 ) {
+    if protocol == "meshcore" {
+        // Phase-2c stub: MeshCore framing lands in rr-meshcore; until then
+        // log raw so dwell/params experiments can see MC frames.
+        stats.mc_raw += 1;
+        let head = hex::encode(&frame[..frame.len().min(40)]);
+        println!(
+            "  mc {} B rssi={rssi} snr={:.2} {head}",
+            frame.len(),
+            f64::from(snr4) / 4.0
+        );
+        return;
+    }
     let Some(h) = RadioHeader::decode(frame) else {
         println!("  rx {} B rssi={rssi} (no header)", frame.len());
         return;

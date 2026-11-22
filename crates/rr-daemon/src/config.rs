@@ -10,7 +10,12 @@ pub struct Config {
     #[serde(default)]
     pub device: Device,
     pub radio: Radio,
+    /// Primary slot (Phase-1 shape; also the first slot when `[[slots]]`
+    /// is empty).
     pub slot: Slot,
+    /// Additional scanned slots (Phase 2). Round-robin after the primary.
+    #[serde(default)]
+    pub slots: Vec<Slot>,
     #[serde(default)]
     pub duty: Duty,
     #[serde(default)]
@@ -142,6 +147,13 @@ pub struct Slot {
     /// LoRa sync word: Meshtastic public 0x344, private 0x142.
     #[serde(default = "default_sync_word")]
     pub sync_word: u16,
+    /// RX dwell before switching to the next slot (Phase 2 scan loop).
+    #[serde(default = "default_dwell_ms")]
+    pub dwell_ms: u64,
+}
+
+fn default_dwell_ms() -> u64 {
+    1500
 }
 
 fn default_preamble() -> u16 {
@@ -238,6 +250,13 @@ impl Config {
             .unwrap_or(0)
         })
     }
+
+    /// Effective scan order: primary `[slot]` first, then `[[slots]]`.
+    pub fn scan_plan(&self) -> Vec<&Slot> {
+        std::iter::once(&self.slot)
+            .chain(self.slots.iter())
+            .collect()
+    }
 }
 
 pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
@@ -250,11 +269,11 @@ pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
             cfg.radio.backend
         );
     }
-    if cfg.slot.protocol != "meshtastic" {
-        anyhow::bail!(
-            "protocol {:?} not implemented yet (Phase 1 = meshtastic only)",
-            cfg.slot.protocol
-        );
+    for s in cfg.scan_plan() {
+        match s.protocol.as_str() {
+            "meshtastic" | "meshcore" => {}
+            other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
+        }
     }
     Ok(cfg)
 }
