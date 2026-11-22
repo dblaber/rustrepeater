@@ -13,7 +13,10 @@ use rr_core::airtime::{airtime_ms, AirtimeParams, DutyBudget};
 use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_core::wire::meshtastic::{rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
-use rr_sx1262::{LoRaParams, LoraBus, Sx1262, IRQ_ALL, IRQ_RX_DONE, IRQ_TIMEOUT, IRQ_TX_DONE};
+use rr_sx1262::{
+    LoRaParams, LoraBus, Sx1262, IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE,
+    IRQ_TIMEOUT, IRQ_TX_DONE,
+};
 
 use config::Config;
 
@@ -155,9 +158,16 @@ fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
     radio.set_pa_hp22().context("pa")?;
     radio.set_lora_params(&lora_params(cfg)).context("modem")?;
     radio.fix_rx_sensitivity().context("rx sensitivity fix")?;
+    if let Ok(sw) = std::env::var("RR_SYNC") {
+        let v = u16::from_str_radix(&sw, 16).unwrap_or(0);
+        radio
+            .write_register(0x0944, &[(v >> 8) as u8, v as u8])
+            .context("sync word")?;
+        println!("sync word set to {v:#06X}");
+    }
     radio.clear_irq(IRQ_ALL).ok();
     radio
-        .set_irq(IRQ_RX_DONE | IRQ_TX_DONE | IRQ_TIMEOUT)
+        .set_irq(IRQ_RX_DONE | IRQ_TX_DONE | IRQ_TIMEOUT | IRQ_CRC_ERROR | IRQ_HEADER_ERROR)
         .context("irq mask")?;
     Ok(radio)
 }
@@ -174,6 +184,7 @@ struct Stats {
     skipped: u64,
     budget_drops: u64,
     tx_err: u64,
+    crc_err: u64,
 }
 
 fn airtime_of(cfg: &Config, frame_len: usize) -> Duration {
@@ -280,9 +291,10 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
             if last_report.elapsed() >= Duration::from_secs(30) {
                 last_report = Instant::now();
                 println!(
-                    "t={}s rx={} relayed={} dup={} skip={} budget_drops={} tx_err={} q={}",
+                    "t={}s rx={} crc={} relayed={} dup={} skip={} budget_drops={} tx_err={} q={}",
                     started.elapsed().as_secs(),
                     stats.rx,
+                    stats.crc_err,
                     stats.relayed,
                     stats.dup,
                     stats.skipped,
@@ -300,7 +312,14 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         let irq = radio.irq_status().unwrap_or(0);
         radio.clear_irq(IRQ_ALL).ok();
 
-        if irq & IRQ_RX_DONE != 0 {
+        if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
+            stats.crc_err += 1;
+            let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+            println!(
+                "  phy-err irq={irq:#06X} rssi={rssi} snr={:.2}",
+                f64::from(snr4) / 4.0
+            );
+        } else if irq & IRQ_RX_DONE != 0 {
             let (len, offset) = radio.rx_buffer_status().unwrap_or((0, 0));
             let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
             if len > 0 {

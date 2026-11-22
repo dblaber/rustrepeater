@@ -57,8 +57,11 @@ All in PLAN.md §1.3; highlights that bite hardest:
 8. **RX gain reg 0x08AC resets to power-saving (0x94) on every standby** —
    deaf RX unless boosted (0x96 + retention 0x029F=01 08 AC) before *every*
    SetRx; `set_rx()` does it. RC64 errata (0x08B5 |= 0x01) in bring-up too.
-9. Local mesh is **EU_868 / Meshtastic 2.6 LongFast = 869.618 MHz**
-   SF11/250/CR5.
+9. Bench is in the **US**: LongFast = **906.875 MHz** SF11/250/CR5
+   (openhop's checked-in 869.618 config is stale — do not trust it).
+10. RX-timeout IRQs arrive as 0x0263 (Timeout glued to stray
+   TxDone/RxDone/HdrErr/CrcErr bits) on this bridge — treat Timeout by
+   masking bit 9 first, and do not count 0x63 alone as RF activity.
 
 ## Code map
 

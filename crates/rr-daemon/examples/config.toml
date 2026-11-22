@@ -11,7 +11,7 @@ backend = "ch341"
 [slot]
 name = "longfast"
 protocol = "meshtastic"
-freq_hz = 869_618_000
+freq_hz = 906_875_000
 bw_khz = 250
 sf = 11
 cr = 5

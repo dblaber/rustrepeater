@@ -125,9 +125,13 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
 10. Local mesh runs **EU_868, Meshtastic 2.6 LongFast = 869.618 MHz**
     SF11/250/CR5 (not the old 869.525 centre, and not US 906.875).
 11. RX on the dev bench hears nothing even via openhop's own driver
-    (cross-checked 2026-11-22: both stacks, 40 s, zero events) — bench
-    antenna/RF situation, not a software fault. Needs an antenna check or a
-    second TX node for live RX verification.
+    (cross-checked 2026-11-22 on US 906.875 LongFast: both stacks, 90 s,
+    zero real packets; the only IRQs are the RX-timeout flag carrying
+    stray 0x63 bits — TxDone|RxDone|HdrErr|CrcErr always arrive glued to
+    Timeout, worth a follow-up look at the unaligned IRQ read after
+    timeout). Bench is in the **US** (openhop's checked-in 869.618 config
+    is stale); RF is quiet at the bench ⇒ antenna placement. Needs an
+    antenna check or a second TX node for live RX verification.
 
 ---
 
