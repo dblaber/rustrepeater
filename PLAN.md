@@ -98,12 +98,13 @@ ESP32 running a **KISS modem** firmware over serial.
 Full bring-up passing on this host: reset, TCXO, FIFO round-trip, **TX
 one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
 
-1. **CH341 stream LSB glitch (host-specific)**: on the dev host, 0xA8 stream
-   writes present the first byte's LSB as 0 to the chip → all odd-LSB
-   opcodes (0x01, 0x0D, 0x1D, 0x89, 0x8B, 0x95, 0x97, 0x9D…) silently
-   execute as even opcodes. Fix: `Ch341Bus::frame` bit-bangs any odd opcode
-   via UIO GPIO, streams the rest. (openhop suffers the same bug here; its
-   "working" setup on this host silently skips calibration for this reason.)
+ 1. **"CH341 stream LSB glitch" — RETRACTED (see 15)**: odd-LSB opcodes were
+    believed to silently run as even over the 0xA8 stream (hence the UIO
+    bit-bang workaround in `Ch341Bus::frame`). A byte-level meshtasticd USB
+    trace shows RadioLib streams odd-wire opcodes (SetTx 0xC1, SetTCXO 0xE9)
+    over 0xA8 with no problem and its TX is heard — the phantom-command
+    symptoms were the *missing CS toggle* of 15, not a glitch. Keep bit-bang
+    only until the CS-fixed stream path passes the full probe suite.
 2. **Read alignment**: stream MISO returns header+1 filler; *unaddressed*
    reads (GetIrqStatus 0x12, GetErrorStatus 0x17) return data **two bytes
    later again** — request len+4, take [2..4]. Addressed reads use the
@@ -128,20 +129,40 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
    *every* SetRx. openhop/LoRaRF re-applies it inside `request()`; the driver
    does it inside `set_rx()`. Also apply the RC64 sensitivity errata
    (reg 0x08B5 |= 0x01) once in bring-up.
-10. Local mesh runs **EU_868, Meshtastic 2.6 LongFast = 869.618 MHz**
-    SF11/250/CR5 (not the old 869.525 centre, and not US 906.875).
-13. **Bench E22 module is not genuine SX1262 behavior**: measured TX-airtime
-    ladders show it runs SF = (SetModulationParams byte − 1); write SF byte+1
-    for true SF. Verified: SF11/255B measured 4018−310(USB poll)≈3708 ms =
-    formula 3697. BW byte map otherwise standard (0x04=125k, 0x05=250k,
-    0x06=500k; ladders measured via rr-spike --airtime RR_BW_BYTE/RR_SF_BYTE).
-    Driver: `Sx1262::sf_bias` + `[radio] sf_bias = 1` in configs.
+ 10. Bench mesh runs **US, Meshtastic LongFast = 906.875 MHz** SF11/250/CR5
+     (the earlier EU_868/869.618 note was from openhop's stale config).
+ 13. **"SF = byte − 1" quirk — RETRACTED (superseded by 15)**: the airtime
+     ladder that produced this theory is fully explained by standard SF =
+     written byte + ~310 ms CH341 poll overhead (4018 ms ≈ 3697 + 310 for
+     SF11/255B). meshtasticd writes SF byte 11 for LongFast and is heard
+     mesh-side. Keep `sf_bias = 0`. BW byte map standard (0x04=125k,
+     0x05=250k, 0x06=500k).
 14. Channel crypto is byte-exact cross-validated: rr-core AES-128/256-CTR +
     XOR channel hash + `Data` protobuf match Node.js `createCipheriv`
     (gateway-side impls, per corruptedmesh/meshmonitor reference) on live
     frames — "no gateway heard my TX" is range, not crypto. Monitor
     decrypts configured channels on RX.
-12. RX on the dev bench hears nothing even via openhop's own driver
+ 15. **meshtasticd USB wire trace = ground truth** (LD_PRELOAD shim
+    `/home/dmb/shim/usbtrace.so`; traces `/home/dmb/shim/md_*.txt`; replayed
+    byte-exactly by `rr-spike --replay`, which produced the first-ever
+    rustrepeater TX heard: 3 direct gateway receptions of !f00d1a2b):
+    - **CS is GPIO0 and RadioLib toggles it around EVERY command packet**
+      (`ab 87 6f 20` = CS high, `ab 86 6f 20` = CS low; the command is
+      clocked with CS low and latched by the next CS-high packet). Our
+      stack never touched CS ⇒ no command ever latched — all previous
+      "phantom command" / "LSB glitch" symptoms trace back to this.
+    - **The CH341 returns an IN echo for EVERY EP2 OUT packet** (len-in =
+      len-out). Any unread echo stalls the bridge; drain it (even after
+      0xAB UIO writes). `rr-ch341::raw_out/raw_xfer` implement this.
+    - **RXEN (GPIO1) is driven LOW during TX** (RadioLib pair `ab 85/84`),
+      high in RX idle — it is the FEM RX-enable, not "hold high".
+    - RadioLib writes PA `[04 07 00 01]` + ramp `0x04` verbatim (clone
+      tolerates and needs it); SF byte is the true SF (see 13); LDRO off
+      at SF11/250 (symbol time 8.2 ms < 16 ms).
+    - Clone-only bring-up extras worth copying: reg 0x0704/0x0736/0x08D8/
+      0x08E7 writes, opcodes 0x93/0x88/0x89/0x11 with their payloads; see
+      the trace decode in commit history / `rr-spike --replay`.
+ 12. RX on the dev bench hears nothing even via openhop's own driver
     (cross-checked 2026-11-22 on US 906.875 LongFast: both stacks, 90 s,
     zero real packets; the only IRQs are the RX-timeout flag carrying
     stray 0x63 bits — TxDone|RxDone|HdrErr|CrcErr always arrive glued to

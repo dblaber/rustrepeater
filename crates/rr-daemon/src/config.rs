@@ -72,9 +72,9 @@ pub struct Radio {
     pub pins: Pins,
     #[serde(default = "default_power")]
     pub tx_power_dbm: u8,
-    /// SetModulationParams SF byte offset. The bench E22 module runs one SF
-    /// lower than written (clone-class silicon); use 1 to restore true SF.
-    /// 0 = genuine Semtech SX1262.
+    /// SetModulationParams SF byte offset. Keep 0: the "runs one SF low"
+    /// theory was disproven against a meshtasticd wire trace (§1.3-13) —
+    /// RadioLib writes the true SF and is heard fine.
     #[serde(default)]
     pub sf_bias: i8,
 }
@@ -139,10 +139,17 @@ pub struct Slot {
     pub cr: u8,
     #[serde(default = "default_preamble")]
     pub preamble: u16,
+    /// LoRa sync word: Meshtastic public 0x344, private 0x142.
+    #[serde(default = "default_sync_word")]
+    pub sync_word: u16,
 }
 
 fn default_preamble() -> u16 {
     16
+}
+
+fn default_sync_word() -> u16 {
+    0x344
 }
 
 #[derive(Debug, Deserialize)]

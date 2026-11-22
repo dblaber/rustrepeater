@@ -185,6 +185,28 @@ impl Ch341 {
         self.write_all(&cmd)
     }
 
+    /// Emit raw EP2 bytes verbatim (no header, no byte reversal), then drain
+    /// up to `drain` bytes of the CH341 echo/response without validating.
+    /// Byte-exact lab replay of another stack's bus traffic (PLAN §1.3).
+    pub fn raw_out(&self, wire: &[u8], drain: usize) -> Result<()> {
+        self.write_all(wire)?;
+        if drain > 0 {
+            let mut buf = vec![0u8; drain];
+            let _ = self
+                .handle
+                .read_bulk(EP_IN, &mut buf, Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    /// Raw EP2 write returning the equal-length CH341 echo/MISO response.
+    pub fn raw_xfer(&self, wire: &[u8]) -> Result<Vec<u8>> {
+        self.write_all(wire)?;
+        let mut buf = vec![0u8; wire.len()];
+        self.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
     /// Set an output pin value (pins 0..=5 are output-capable).
     pub fn gpio_set(&mut self, pin: Pin, value: bool) -> Result<()> {
         if pin > 5 {

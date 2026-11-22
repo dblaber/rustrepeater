@@ -514,6 +514,15 @@ fn main() {
     let regs = args.iter().any(|a| a == "--regs");
     let air = args.iter().any(|a| a == "--airtime");
 
+    if let Some(i) = args.iter().position(|a| a == "--replay") {
+        let p = args
+            .get(i + 1)
+            .cloned()
+            .unwrap_or_else(|| "/home/dmb/shim/md_tx_trace.txt".into());
+        probe_replay(&p);
+        return;
+    }
+
     println!("== rustrepeater MeshToad bring-up probe ==");
 
     // 1. open adapter
@@ -588,6 +597,7 @@ fn main() {
             payload_len: 255,
             crc: true,
             invert_iq: false,
+            sync_word: 0x344,
         };
         r.set_lora_params(&p).ok();
         r.set_pa_hp22().ok();
@@ -716,6 +726,7 @@ fn main() {
             payload_len: 64,
             crc: true,
             invert_iq: false,
+            sync_word: 0x344,
         };
         r.set_lora_params(&p).ok();
         r.standby_rc().ok();
@@ -830,6 +841,7 @@ fn main() {
         payload_len: probe.len() as u8,
         crc: true,
         invert_iq: false,
+        sync_word: 0x344,
     };
     if let Err(e) = radio.set_rf_frequency(params.freq_hz) {
         println!("[FAIL] radio.set_rf_frequency(params.freq_hz): {e}");
@@ -905,4 +917,191 @@ fn main() {
     radio.standby_rc().ok();
 
     println!("done.");
+}
+
+// ---------------------------------------------------------------------------
+// --replay: byte-exact replay of a captured meshtasticd USB trace
+// (/home/dmb/shim/usbtrace.so format: "O ep02 len: <hex>"), with only our
+// own WriteBuf payload swapped in. Probes whether the chip works when driven
+// exactly like RadioLib (CS toggling via 0xAB UIO writes, clone-only
+// commands, RXEN-off during TX, etc). RR_PSK_HEX required.
+// ---------------------------------------------------------------------------
+fn probe_replay(path: &str) {
+    use rr_core::wire::meshtastic::{crypto, RadioHeader, BROADCAST};
+
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("[FAIL] read trace {path}: {e}");
+            return;
+        }
+    };
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for l in text.lines() {
+        let Some(rest) = l
+            .strip_prefix("O ep02")
+            .and_then(|s| s.rsplit_once(':'))
+            .map(|(_, v)| v)
+        else {
+            continue;
+        };
+        let b: Vec<u8> = rest
+            .split_whitespace()
+            .filter_map(|x| u8::from_str_radix(x, 16).ok())
+            .collect();
+        if !b.is_empty() && matches!(b[0], 0xa8 | 0xab | 0xa0) {
+            all.push(b);
+        }
+    }
+    if all.is_empty() {
+        println!("[FAIL] no O ep02 packets in trace");
+        return;
+    }
+    let stop = all
+        .iter()
+        .position(|w| w.starts_with(&[0xa8, 0x41, 0xff, 0xff, 0xff]))
+        .unwrap_or(all.len());
+    let tx0 = match all
+        .iter()
+        .position(|w| w.starts_with(&[0xa8, 0x10, 0x40, 0x80, 0x00, 0x80]))
+    {
+        Some(i) => i,
+        None => {
+            println!("[FAIL] TX SetIRQ not in trace (send a text while tracing)");
+            return;
+        }
+    };
+    let tx1 = match all[tx0..]
+        .iter()
+        .position(|w| w.starts_with(&[0xa8, 0xc1]))
+        .map(|i| tx0 + i)
+    {
+        Some(i) => i,
+        None => {
+            println!("[FAIL] SetTx not in trace");
+            return;
+        }
+    };
+
+    // Our own dmb frame.
+    let psk_hex = std::env::var("RR_PSK_HEX").expect("RR_PSK_HEX");
+    let psk: Vec<u8> = (0..psk_hex.len() / 2)
+        .map(|i| u8::from_str_radix(&psk_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let from: u32 = 0xF00D_1A2B;
+    let id: u32 = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u32)
+        .unwrap_or(42))
+    .swap_bytes();
+    let plain = crypto::data_packet(1, b"rr replay probe");
+    let ct = crypto::encrypt_channel(&psk, from, id, &plain);
+    let h = RadioHeader {
+        to: BROADCAST,
+        from,
+        id,
+        hop_limit: 3,
+        hop_start: 3,
+        channel_hash: crypto::channel_hash(b"dmb", &psk),
+        next_hop: 0,
+        relay_node: from as u8,
+    };
+    let mut frame = h.encode().to_vec();
+    frame.extend_from_slice(&ct);
+    println!("frame from={from:08X} id={id:08X} len={}", frame.len());
+
+    // TX burst lines, with our WriteBuf payload swapped in and a
+    // CS-wrapped SetPacketParams(len) inserted after the original WriteBuf.
+    let mut tx: Vec<Vec<u8>> = all[tx0..=tx1 + 1].to_vec();
+    let wb = tx
+        .iter()
+        .position(|w| w.starts_with(&[0xa8, 0x70, 0x00]))
+        .expect("WriteBuf in TX window");
+    let ours: Vec<u8> = std::iter::once(0xa8u8)
+        .chain([0x70, 0x00])
+        .chain(frame.iter().map(|b| b.reverse_bits()))
+        .collect();
+    tx[wb] = ours;
+    let mut pp: Vec<u8> = vec![
+        0xa8,
+        0x31,
+        0x00,
+        0x08,
+        0x00,
+        (frame.len() as u8).reverse_bits(),
+        0x80,
+    ];
+    pp.push(0x00);
+    let wrap: Vec<Vec<u8>> = vec![
+        vec![0xab, 0x87, 0x6f, 0x20],
+        vec![0xa0],
+        vec![0xa0],
+        vec![0xab, 0x86, 0x6f, 0x20],
+        pp,
+    ];
+    for (k, w) in wrap.into_iter().enumerate() {
+        tx.insert(wb + 1 + k, w);
+    }
+
+    let bus = match Ch341::open_default() {
+        Ok(d) => d,
+        Err(e) => {
+            println!("[FAIL] open CH341: {e}");
+            return;
+        }
+    };
+
+    println!("replaying init window ({} packets)...", stop);
+    for w in &all[..stop] {
+        let drain = if w[0] == 0xa0 { 6 } else { w.len() };
+        if let Err(e) = bus.raw_out(w, drain) {
+            println!("[FAIL] init replay {:02x?}: {e}", w);
+            return;
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    println!("replaying TX burst ({} packets)...", tx.len());
+    let t0 = std::time::Instant::now();
+    for w in &tx {
+        let drain = if w[0] == 0xa0 { 6 } else { w.len() };
+        if let Err(e) = bus.raw_out(w, drain) {
+            println!("[FAIL] tx replay {:02x?}: {e}", w);
+            return;
+        }
+    }
+
+    // DIO1 (GPIO6) is an input; poll like the daemon does.
+    let mut edge_ms = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    while std::time::Instant::now() < deadline {
+        if bus.gpio_get(6).unwrap_or(false) {
+            edge_ms = Some(t0.elapsed().as_millis());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    println!("DIO1 edge: {edge_ms:?} ms (LongFast 41B airtime ~895 ms)");
+
+    // Standby + GetIRQ, CS-wrapped exactly like the trace.
+    let seq: [Vec<u8>; 5] = [
+        vec![0xab, 0x87, 0x6f, 0x20],
+        vec![0xab, 0x86, 0x6f, 0x20],
+        vec![0xa8, 0x01, 0x00],
+        vec![0xab, 0x87, 0x6f, 0x20],
+        vec![0xa8, 0x01, 0x00],
+    ];
+    for w in &seq {
+        bus.raw_out(w, w.len()).ok();
+    }
+    let girq = all
+        .iter()
+        .find(|w| w.starts_with(&[0xa8, 0x48]))
+        .cloned()
+        .unwrap_or_else(|| vec![0xa8, 0x48, 0x80, 0x80, 0x80, 0x80]);
+    bus.raw_out(&[0xab, 0x86, 0x6f, 0x20], 0).ok();
+    let resp = bus.raw_xfer(&girq).unwrap_or_default();
+    bus.raw_out(&[0xab, 0x87, 0x6f, 0x20], 0).ok();
+    println!("GetIRQ xfer resp: {resp:02X?}");
+    println!("done — ask the gateways if they heard id={id:08X}");
 }

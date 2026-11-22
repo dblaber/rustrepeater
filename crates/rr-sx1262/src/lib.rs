@@ -143,6 +143,8 @@ pub struct LoRaParams {
     pub payload_len: u8,
     pub crc: bool,
     pub invert_iq: bool,
+    /// LoRa sync word; Meshtastic public network = 0x344, private = 0x142.
+    pub sync_word: u16,
 }
 
 impl LoRaParams {
@@ -338,8 +340,12 @@ impl<B: LoraBus> Sx1262<B> {
     }
 
     pub fn set_pa_hp22(&mut self) -> Result<()> {
-        // HP PA, 22 dBm max, LUT path (Semtech init values).
-        self.cmd(OP_SET_PA_CONFIG, &[0x04, 0x07, 0x01, 0x01])?;
+        // Byte-exact from the meshtasticd USB wire trace (PLAN §1.3-13):
+        // PA duty 0x04, hpMax 7, deviceVer 0x00 (SX1261's 0x01 silently
+        // caps ~10 dBm), txBurst 0x01 — datasheet says 0 for SX1262, but
+        // this clone only gets heard with RadioLib's exact bytes.
+        // Ramp 0x04 likewise (meshtasticd writes it verbatim).
+        self.cmd(OP_SET_PA_CONFIG, &[0x04, 0x07, 0x00, 0x01])?;
         self.cmd(OP_SET_TX_PARAMS, &[22, 0x04])
     }
 
@@ -359,7 +365,20 @@ impl<B: LoraBus> Sx1262<B> {
         }
         let sf_byte = (i16::from(p.sf) + i16::from(self.sf_bias)).clamp(5, 12) as u8;
         self.cmd(OP_SET_MODULATION, &[sf_byte, bw, cr, p.ldro_auto() as u8])?;
+        self.set_packet_params(p)
+    }
+
+    /// SetPacketParams only (no modulation change).
+    /// Datasheet layout: preamble(2) hdr_type(1) payload_len(1) CR(1)
+    /// CRC(1) IQ_invert(1) sync_word(2).  Missing the CR byte and the
+    /// sync word made every frame invisible to the mesh (chip default
+    /// 0x12 vs Meshtastic's 0x142).
+    pub fn set_packet_params(&mut self, p: &LoRaParams) -> Result<()> {
         let pre = p.preamble;
+        let cr = match p.cr {
+            5..=8 => p.cr - 4,
+            _ => return Err(Error::BadArg("cr must be 5..=8")),
+        };
         self.cmd(
             OP_SET_PACKET_PARAMS,
             &[
@@ -367,8 +386,11 @@ impl<B: LoraBus> Sx1262<B> {
                 pre as u8,
                 HeaderType::Explicit as u8,
                 p.payload_len,
+                cr,
                 p.crc as u8,
                 p.invert_iq as u8,
+                (p.sync_word >> 8) as u8,
+                p.sync_word as u8,
             ],
         )
     }

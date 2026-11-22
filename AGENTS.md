@@ -16,10 +16,12 @@ the dev host. Phase 1 (single-radio Meshtastic relay daemon) **code
 complete 2026-11-22**: `rr-core` (header codec, dedup, queue, airtime)
 and `rr-daemon` (`run`/`monitor`/`tx-test`) build clean, 12 unit tests,
 TX verified on hardware (TxDone + correct 895 ms SF11 airtime).
-**Open: live RX verification** — the bench hears zero packets, and
-openhop's own driver hears zero too (§1.3-11), so it is an antenna/RF
-question, not code. Ask the user about the bench antenna or a second TX
-node before debugging the RX path. Check PLAN.md §4 for the roadmap.
+**2026-11-22 breakthrough:** a byte-exact replay of a meshtasticd USB wire
+trace (`rr-spike --replay`) got !f00d1a2b heard directly by 3 gateways —
+root causes were the missing per-command **CS toggle** and unread **CH341
+IN echoes** (§1.3-15). Landing those in the transport + driver is the
+current task; re-verify with `tx-test` + gateway DB, then live RX (bench
+still hears zero — §1.3-12). Check PLAN.md §4 for the roadmap.
 
 ## Commands
 
@@ -39,10 +41,13 @@ The CH341 on the dev host is USB bus 3, address 8, VID:PID `1a86:5512`
 
 All in PLAN.md §1.3; highlights that bite hardest:
 
-1. **CH341 LSB glitch (dev host)**: 0xA8 stream corrupts the LSB of the
-   first byte of every transaction → odd opcodes silently run as even.
-   `rr-ch341::frame` bit-bangs odd opcodes over UIO GPIO — keep this
-   routing even after the glitch host is swapped out.
+ 1. **CS toggle per command + IN-echo drain are mandatory** (§1.3-15):
+    CS=GPIO0 must go low→high around every 0xA8 stream packet (commands
+    latch on the rising edge; our stack never touched CS → nothing ever
+    latched), and the CH341 echoes every EP2 OUT on IN — unread echoes
+    stall the bridge. The old "LSB glitch / bit-bang odd opcodes" theory
+    is RETRACTED; retire the bit-bang routing once the CS-fixed stream
+    path passes the probe suite.
 2. **Unaddressed reads** (GetIrqStatus/GetErrorStatus) return data two
    bytes deeper than addressed reads; `rr-sx1262` pads +4 and slices
    `[2..4]` for those. Addressed reads use the +1 pad + slice.
@@ -63,12 +68,13 @@ All in PLAN.md §1.3; highlights that bite hardest:
    TxDone/RxDone/HdrErr/CrcErr bits) on this bridge — treat Timeout by
    masking bit 9 first, and do not count 0x63 alone as RF activity.
 
-11. **Bench E22 module runs SF = byte−1** (clone/SX1261-class). Set
-    `[radio] sf_bias = 1` (driver `sf_bias`). TX airtime fingerprint:
-    SF11/255B ≈ 3.7 s + ~310 ms fixed CH341 GPIO-poll overhead. BW bytes
-    standard above 10.4k (0x05=250k). Probes: `rr-spike --airtime`
-    (+RR_SF_BYTE/RR_BW_BYTE/RR_SF_BIAS/RR_SF). Shadow-register readback is
-    NOT reliable on this chip — fingerprint airtime instead.
+ 11. **SF quirk RETRACTED** (§1.3-13/15): write the true SF byte
+     (`sf_bias = 0`); the byte−1 theory was mis-derived airtime. Airtime
+     fingerprint still useful: SF11/255B ≈ 3.7 s + ~310 ms CH341 poll
+     overhead. BW bytes standard (0x05=250k). PA/ramp must be RadioLib's
+     exact `[04 07 00 01]` + `[22 04]` (`set_pa_hp22`). RXEN (GPIO1) is
+     the FEM RX-enable: LOW during TX, HIGH in RX — not "hold high".
+     Shadow-register readback is NOT reliable — fingerprint airtime.
 12. Channel crypto (CTR nonce, XOR hash, Data proto) is **cross-validated
     byte-exact against corruptedmesh/meshmonitor + Node.js**; don't
     re-audit it, extend it. Local PSK config: `examples/config.local.toml`
@@ -88,7 +94,7 @@ All in PLAN.md §1.3; highlights that bite hardest:
 
 ## Pin map (MeshToad V3, `ch341-usb-sx1262`)
 
-GPIO0 CS · GPIO1 RXEN (hold high) · GPIO2 NRST · GPIO3 SCK · GPIO4 BUSY ·
+GPIO0 CS (toggle per command!) · GPIO1 RXEN (FEM RX-en: low in TX) · GPIO2 NRST · GPIO3 SCK · GPIO4 BUSY ·
 GPIO5 MOSI · GPIO6 DIO1/IRQ (input) · GPIO7 MISO. DIO2 drives the RF
 switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
 `/home/dmb/Projects/openhop_repeater/radio-settings.json`.

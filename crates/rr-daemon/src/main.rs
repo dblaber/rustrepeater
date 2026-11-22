@@ -124,6 +124,7 @@ fn lora_params(cfg: &Config) -> LoRaParams {
         payload_len: 0,
         crc: true,
         invert_iq: false,
+        sync_word: cfg.slot.sync_word,
     }
 }
 
@@ -148,7 +149,10 @@ fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
         .map_err(|e| anyhow::anyhow!("rxen: {e}"))?;
     let mut radio = Sx1262::new(bus, pins.cs, pins.reset, pins.busy)
         .map_err(|e| anyhow::anyhow!("radio init: {e}"))?;
-    radio.sf_bias = cfg.radio.sf_bias;
+    radio.sf_bias = std::env::var("RR_SF_BIAS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(cfg.radio.sf_bias);
     radio.reset().context("reset")?;
     radio.standby_rc().context("standby")?;
     radio.set_lora().context("packet type")?;
