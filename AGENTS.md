@@ -28,8 +28,11 @@ so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). 2b multi-slot
 engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 is deliberately NOT enabled (flood-forward risk on live MC nets). On-air
-MC validation pending — USA preset 910.525/SF7/62.5/CR5 heard nothing
-yet; need local MC net params. Check PLAN.md §4 for the roadmap.
+MC validation BLOCKED: 9+ min across sync 0x344/0x34 at 910.525/SF7/62.5
+(plus SF11/250 control) heard zero frames while 906.875 decoded 26/120 s
+— no MC RF at the bench; the user's "in range" traffic is internet-bridged.
+Verify MC RX/TX only when a physical MC node sits next to the bench.
+Check PLAN.md §4 for the roadmap.
 
 ## Commands
 

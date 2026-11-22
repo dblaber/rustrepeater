@@ -378,8 +378,9 @@ for the UI (openhop pattern).
   byte = sha256(secret16)[0]; packet dedup hash = sha256(type||payload)[..8].
   USA preset (api.meshcore.nz, 2026-11): 910.525 MHz SF7/62.5k/CR5.
   RX path + unit tests landed (`rr-meshcore`, engine `mc` lines,
-  `rr-cli listen --protocol meshcore`); on-air MC validation pending —
-  no traffic heard on the USA preset yet (120 s clean sweep); relay TX
+  `rr-cli listen --protocol meshcore`); on-air MC validation BLOCKED —
+  zero frames at 910.525 SF7/62.5 (sync 0x344 and 0x34) or SF11/250
+  while 906.875 decoded normally: no MC RF at the bench, relay TX
   deliberately NOT enabled (flood-forward risk), see AGENTS.
 
 **Phase 3 — multi-radio fabric**
