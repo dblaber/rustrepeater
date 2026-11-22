@@ -22,6 +22,7 @@ const WITH_VALUE: &[&str] = &[
     "--from",
     "--protocol",
     "--mc-secret",
+    "--sync-word",
 ];
 
 const USAGE: &str = "\
