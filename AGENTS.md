@@ -68,12 +68,17 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
 
 ## Reference material
 
-- `references/` (gitignored, ~260 MB of cloned firmware/mesh repos) and
-  openhop's Python stack live in `/tmp/opencode/` on the dev host and are
-  **ephemeral**. openhop wheel `openhop_core-1.1.3` + pyusb in a venv is
-  the byte-level ground truth for SX1262 sequences when needed — rebuild
-  it if missing; its MeshToad preset matches the pin map above.
-- Never vendor GPL code; ideas only. License stays MIT OR Apache-2.0.
+- Run `./scripts/get-references.sh` after a fresh clone/boot: it restores
+  everything under `references/` (gitignored): the three GPL mesh repos
+  (pinned SHAs) **and** the openhop venv (`references/ohvenv`, MIT
+  `openhop-core==1.1.3` from PyPI + pyusb). Nothing in `/tmp` is trusted
+    to survive anymore.
+- `tools/openhop-lab/` (committed): scripts that drive the same board via
+  openhop's own driver — the byte-level ground truth for SX1262 sequences
+  when `rr-spike` behavior is in question (`oh_trace.py` logs every SPI
+  byte). Never vendor GPL code; ideas only. License stays MIT OR
+  Apache-2.0.
+- `docs/meshtoad/` (committed): MeshToad schematic PDF/txt + bbox.
 
 ## Workflow rules
 

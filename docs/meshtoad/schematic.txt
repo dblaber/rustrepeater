@@ -1,0 +1,254 @@
+                     1                                                      2                                                                 3                                                4                                             5                                                6
+
+
+
+
+                                                        U6            VCC                                                                                                                                                                                                                GND
+                                                                                                                                                         AO3401A
+                   BLM18PG121SN1D                                                                                                             +5V
+                                                             Vout 2                                                                                            Q3
+                                         +5V
+                              L1                                                                                                                                                             VRADIO
+A                                                   3 Vin                       C14                                                                                                                                                              GND                   GND                                        A
+      VUSB
+                                                                                22uF                                                                 C12              C13            C15                                                             U4                                C1         C2
+                                                                                 GND
+                                                 C8                                                                                                  100nF            100nF          220uF                                                                                             22uF       22uF
+                                                             GND 1                                                                                  R8
+                                                                                                                                                                                                                                                  12
+                                                                                                                                                                                                                                                      GND          GND
+                                                                                                                                                                                                                                                                       11
+                                                                                                                                        GND
+                                                 22uF                                                                                                                                                                                             13                   10
+                                                                                                                                                                                                                              IRQ                     DIO1         VCC                                   VRADIO
+                                                        XC6206P332MR-G                                                                                                                                                                            14                   9
+                                                                                                                                                    200kΩ                                                                   BUSY                      BUSY         VCC
+                                                                                                                                                                                                                            NRST                  15                   8
+                                                                                                                                                                               GND                                                                    NRST        DIO2                  TXEN
+                                                                                                                                                                                                                             MISO                 16                   7
+                                                                                                                                                                                                                                                      MISO     T/RCTRL
+                                                                                                                                                                                                                                                                                VCC
+                                         GND                                                                                                                                                                                                      17                   6
+                                                                                                                                                                                                                             MOSI                     MOSI          EN
+                                                                                                                                                                                                                           SPI_CK                 18                   5
+                                                                                                                                                                                                                                                      SCK          GND
+                                                                                                                                                                                                                           SPI_CS                 19                   4
+                                                                                                                                                                                                                                                      NSS          GND
+                                                                                                                                                                                                                                       GND
+                                                                                                                                                                                                                                                  20                   3
+                                                                                                                                                                                                                  BESDU0603-14                        GND          GND
+                                                                                                                                                                                                                                                  21                   2
+                                                                                                                                                                                                                                                      ANT          GND
+                                                                                                                                                                                                                                                  22                   1
+                                                                                                                                                                                                                                                      GND          GND
+                                                                                                                                                                                                                         D3 1    5     2            E22P-915M30S
+                                                                                                                                                         GND
+                                                                                                                                                                                                                                                                       GND
+                                                                                                       SW1                                                                                                                   3         4
+                                                                                                                        R7
+                                                                                       GND
+                                                                                                   1                2
+                                                                                                                                   U1                            C6
+                                                                                             TS-1088-AR02016            2kΩ                                                                        1
+                                                                                                                                                      29         100nF                                               GND               GND
+                                                                                                                                                  EP
+B
+                                                                                                        GND
+                                                                                                                    C11           1
+                                                                                                                                  2
+                                                                                                                                    ACT#
+                                                                                                                                    RSTI
+                                                                                                                                                 VCC
+                                                                                                                                                TEN#
+                                                                                                                                                      28
+                                                                                                                                                      27        VCC                           .P                                                                                                                  B
+
+
+                                                                                                                    220nF
+                                                                                                                                  3
+                                                                                                                                  4
+                                                                                                                                    IN7
+                                                                                                                                    ROV#
+                                                                                                                                               TNOW
+                                                                                                                                                RDY#
+                                                                                                                                                      26
+                                                                                                                                                      25
+                                                                                                                                                                                      ic 1                                       RF1
+                                                                                                                                                                                                                                 -
+                                                                                                                                  5                   24
+                                                                                                                                  6
+                                                                                                                                  7
+                                                                                                                                    TXD
+                                                                                                                                    RXD
+                                                                                                                                                 SCL
+                                                                                                                                                 SDA
+                                                                                                                                                      23
+                                                                                                                                                      22
+                                                                                                                                                                      SCL
+                                                                                                                                                                      SDA
+                                                                                                                                                                                 at
+                             D1                                                                        C5 100nF VCC               8
+                                                                                                                                    INT#
+                                                                                                                                    IN3
+                                                                                                                                                SLP#
+                                                                                                                                                RTS#
+                                                                                                                                                      21
+                                                                                                                                                                      MISO
+                                                                                                                                                                      IRQ em
+                                                                                             GND
+                                                                                                                                  9                   20              MOSI
+                         1          10                                                                                              V3          DTR#
+                                                                                                                                 10                   19
+     UD-                                           UD-                                                         UD+
+                                                                                                               UD-               11
+                                                                                                                                    UD+
+                                                                                                                                    UD-
+                                                                                                                                                OUT#
+                                                                                                                                                DCD#
+                                                                                                                                                      18              ch
+                                                                                                                                                                      BUSY
+                                                                                                                                                                      SPI_CK
+                                                                                                        GND
+                         2          9                                                                                            12                   17
+     UD+                                           UD+
+                                                                                                                                 13
+                                                                                                                                    GND
+                                                                                                                                    XI
+                                                                                                                                                  RI#
+                                                                                                                                                DSR#
+                                                                                                                                                      16       0S     NRST
+                                                                                                                                                                      RXEN
+             GND                           GND
+                         3          8                                                                                            14                   15
+                                                                                                                                    XO          CTS#                  SPI_CS                                                                                     VCC
+
+    VUSB
+                         4          7                                                                         GND
+                                                                                                                                   CH341F
+                                                                                                                                                             3.                                                                                                      C7 100nF
+                                                                                                                                                                                                                                                     U2
+                         5          6                                                                            X1                                      d                                                                                         1             8
+                                                                                                                                                                                                                                                                                 GND
+    VUSB                                                                                                     4               3                                                                                                                        NC     VCC
+                                                                                                         C9
+                                                                                                         20pF1               2     C10
+                                                                                                                                               oa                                                                                                  2
+                                                                                                                                                                                                                                                   3
+                                                                                                                                                                                                                                                      NC
+                                                                                                                                                                                                                                                      E2
+                                                                                                                                                                                                                                                             WC#
+                                                                                                                                                                                                                                                             SCL
+                                                                                                                                                                                                                                                                 7
+                                                                                                                                                                                                                                                                 6           SCL
+C
+                             H5VU25U
+                                                                                                                 12MHz
+                                                                                                                                   20pF  hT                                                                                                        4
+                                                                                                                                                                                                                                                      VSS    SDA
+                                                                                                                                                                                                                                                    M24C08-RDW6TP
+                                                                                                                                                                                                                                                                 5           SDA
+                                                                                                                                                                                                                                                                                                                  C
+
+
+                                                                                                                             GND es                                                                                                              GND
+
+                                         GND                                                                                 M
+                   GND
+                                                    C4
+                       U3
+                                                     100nF
+                     1                  B1A12                      VUSB
+                        SHELL       GND
+                     2                  B4A9
+                        SHELL      VBUS                       R5
+                                                                                GND
+                                        B5
+                                    CC2
+                                        A8                   5.1kΩ
+                                   SBU1
+                                        B6                                                                                                                                                                                                                   Create at       2025-12-13
+                                    DP2
+                                    DN1
+                                        A7
+                                                         UD+
+                                                         UD-
+                                                                                                                                        Schematic                                                     Schematic1                                             Update at       2026-01-25
+                                        A6               UD+
+                                    DP1
+                                        B7               UD- R6
+                                    DN2                                                                                                 Board                                                            Board1                                              Page            P1
+                                                                                GND
+                                        A5
+                                    CC1
+                                        B8                    5.1kΩ
+                     3
+                                   SBU2
+                                        A4B9                   VUSB
+                                                                                                                                        Drawn
+                       SHELL       VBUS
+D                    4                  A1B12                                                                                                                                                                                                                                                                     D
+                       SHELL        GND                 C3                                                                              Reviewed                                                                                       MeshToad 3.0
+                      GT-USB-7010ASV                    100nF
+                   GND
+
+                                                                                                                                                                                                      Version         Size                                     Page 1 Total 2
+                                         GND
+
+                                                                                                                                                                                                       V1.0            A4                                        EasyEDA.com
+                     1                                                      2                                                                 3                                                4                                             5                                                6
+    1                2                               3                               4                        5                         6
+
+
+
+
+A                                                                                                                                            A
+
+
+
+
+                     VCC                                 VCC
+
+
+                           LED1                                LED2
+                           KT-0805G                            NCD0805R1
+                                                                                         2
+B                          R2
+                           1kΩ
+                                                               R4
+                                                               1kΩ
+                                                                                     .P                                                      B
+
+                             Q1
+                            BSS138W
+                                                                 Q2
+                                                                BSS138W
+                                                                                 ic 1
+               R1                            R3
+        RXEN
+               1kΩ
+                                      TXEN
+                                             1kΩ
+                                                                                at
+                                                                            em
+                     GND                                 GND               ch
+                                                                      0S
+                                                                  3.
+                                                               d
+                                                     oa
+C                                                 hT                                                                                         C
+
+                                             es
+                                             M
+
+                                                                                                                    Create at   2026-01-14
+                                                  Schematic                              Schematic1                 Update at   2026-01-25
+                                                  Board                                      Board1                 Page        P2
+                                                  Drawn
+D                                                                                                                                            D
+                                                  Reviewed                                                   MeshToad 3.0
+
+                                                                                         Version      Size            Page 2 Total 2
+
+                                                                                          V1.0        A4               EasyEDA.com
+    1                2                               3                               4                        5                         6
+
