@@ -14,29 +14,88 @@ use rr_sx1262::{Sx1262, IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, I
 use crate::args::{self, parse_hex_u32, RADIO_FLAGS};
 
 const VALUELESS: &[&str] = &["--raw", "--debug-phy", "--no-decrypt"];
-const WITH_VALUE: &[&str] = &["--seconds", "--count", "--channel", "--psk", "--from"];
+const WITH_VALUE: &[&str] = &[
+    "--seconds",
+    "--count",
+    "--channel",
+    "--psk",
+    "--from",
+    "--protocol",
+    "--mc-secret",
+];
 
 const USAGE: &str = "\
 usage: rr-cli listen [flags]
+  --protocol <p>     meshtastic | meshcore       (default: meshtastic)
   --seconds <n>      listen duration             (default: 30)
   --count <n>        exit after N shown frames   (default: 0 = no early exit)
   --channel <name>   channel name for the hash   (default: LongFast)
   --psk <base64>     16 or 32 byte PSK           (default: firmware default)
+  --mc-secret <b64>  MeshCore group secret to decrypt (name=b64 also accepted)
   --no-decrypt       skip channel decryption
-  --from <hex>       only show frames from this node
+  --from <hex>       only show frames from this node (meshtastic only)
   --raw              hex-dump every frame
   --debug-phy        also print phy-err (CRC/header) frames, not just count
-  --freq <hz> --sf <n> --bw <khz> --cr <n>       (default: 906875000/11/250/5)
+  --freq <hz> --sf <n> --bw <khz> --cr <n>       (default MT: 906875000/11/250/5,
+                                                 default MC: 910525000/7/62/5)
   --sync-word <hex>  LoRa sync word              (default: 0x344)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning";
 
-struct Dec {
-    hash: u8,
-    psk: Vec<u8>,
+enum Dec {
+    Mt {
+        hash: u8,
+        psk: Vec<u8>,
+    },
+    Mc {
+        name: String,
+        secret: Vec<u8>,
+        hashes: [u8; 2],
+    },
 }
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn show_mc(frame: &[u8], dec: Option<&Dec>, rssi: i8, snr: f64) {
+    match rr_meshcore::Frame::parse(frame) {
+        Some(f) => {
+            let route = if f.is_flood() { "flood" } else { "direct" };
+            println!(
+                "  mc {} {route} hops={} ver={} len={} rssi={rssi} snr={snr:.2}",
+                f.type_name(),
+                f.path_hops(),
+                f.payload_ver(),
+                frame.len(),
+            );
+            if f.payload_type() == rr_meshcore::PT_GRP_TXT {
+                if let (
+                    Some(&hb),
+                    Some(Dec::Mc {
+                        name,
+                        secret,
+                        hashes,
+                    }),
+                ) = (f.payload.first(), dec)
+                {
+                    if hashes.contains(&hb) {
+                        if let Some(msg) =
+                            rr_meshcore::channel::decrypt_group_txt(secret, f.payload)
+                        {
+                            println!(
+                                "    dec [{}] {:?} (mac={}, ts={})",
+                                name,
+                                msg.text.trim_end(),
+                                if msg.mac_ok { "ok" } else { "bad" },
+                                msg.timestamp
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        None => println!("  mc {} B unparseable rssi={rssi}", frame.len()),
+    }
 }
 
 fn show_frame(radio: &mut Sx1262<rr_radio::Ch341Bus>, dec: Option<&Dec>, raw: bool) -> bool {
@@ -49,6 +108,13 @@ fn show_frame(radio: &mut Sx1262<rr_radio::Ch341Bus>, dec: Option<&Dec>, raw: bo
     };
     let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
     let snr = f64::from(snr4) / 4.0;
+    if matches!(dec, Some(Dec::Mc { .. })) {
+        if raw {
+            println!("    {}", hex(&frame));
+        }
+        show_mc(&frame, dec, rssi, snr);
+        return true;
+    }
     let Some(h) = RadioHeader::decode(&frame) else {
         println!(
             "  rx {} B rssi={rssi} snr={snr:.2} (no header)",
@@ -70,9 +136,9 @@ fn show_frame(radio: &mut Sx1262<rr_radio::Ch341Bus>, dec: Option<&Dec>, raw: bo
     if raw {
         println!("    {}", hex(&frame));
     }
-    if let Some(d) = dec {
-        if h.channel_hash == d.hash && frame.len() > HEADER_LEN {
-            let plain = crypto::encrypt_channel(&d.psk, h.from, h.id, &frame[HEADER_LEN..]);
+    if let Some(Dec::Mt { hash, psk }) = dec {
+        if h.channel_hash == *hash && frame.len() > HEADER_LEN {
+            let plain = crypto::encrypt_channel(psk, h.from, h.id, &frame[HEADER_LEN..]);
             if let Some((portnum, payload)) = crypto::data_decode(&plain) {
                 let text = String::from_utf8_lossy(&payload);
                 let shown = if text
@@ -109,17 +175,59 @@ pub fn run() -> Result<()> {
     let debug_phy = a.has("--debug-phy");
     let from_filter = a.flag("--from").map(|s| parse_hex_u32(&s)).transpose()?;
 
+    let protocol = a.flag("--protocol").unwrap_or_else(|| "meshtastic".into());
+    let is_mc = match protocol.as_str() {
+        "meshtastic" | "mt" => false,
+        "meshcore" | "mc" => true,
+        other => anyhow::bail!("--protocol: unknown {other:?} (meshtastic|meshcore)"),
+    };
+
     let dec = if a.has("--no-decrypt") {
         None
+    } else if is_mc {
+        match a.flag("--mc-secret") {
+            Some(s) => {
+                let (name, b64) = s.split_once('=').unwrap_or(("mc", s.as_str()));
+                use base64::Engine as _;
+                let secret = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .context("--mc-secret: bad base64")?;
+                if secret.len() != 16 && secret.len() != 32 {
+                    anyhow::bail!("--mc-secret must decode to 16 or 32 bytes");
+                }
+                let (a16, full) = rr_meshcore::channel::channel_hash_variants(&secret);
+                println!("mc channel {name:?} hash={a16:02X} — decryption armed");
+                Some(Dec::Mc {
+                    name: name.to_string(),
+                    hashes: [a16, full.unwrap_or(a16)],
+                    secret,
+                })
+            }
+            None => None,
+        }
     } else {
         let psk = args::psk_from(&a.flags)?;
         let channel = a.flag("--channel").unwrap_or_else(|| "LongFast".into());
         let hash = crypto::channel_hash(channel.as_bytes(), &psk);
         println!("channel {channel:?} hash={hash:02X} — decryption armed");
-        Some(Dec { hash, psk })
+        Some(Dec::Mt { hash, psk })
     };
 
     let mut spec = args::radio_spec(&a)?;
+    if is_mc {
+        if a.flag("--freq").is_none() {
+            spec.slot.freq_hz = 910_525_000;
+        }
+        if a.flag("--sf").is_none() {
+            spec.slot.sf = 7;
+        }
+        if a.flag("--bw").is_none() {
+            spec.slot.bw_khz = 62;
+        }
+        if a.flag("--cr").is_none() {
+            spec.slot.cr = 5;
+        }
+    }
     if let Some(sw) = a.flag("--sync-word") {
         spec.slot.sync_word = u16::from_str_radix(sw.trim().trim_start_matches("0x"), 16)
             .context("--sync-word: bad hex")?;
@@ -164,15 +272,16 @@ pub fn run() -> Result<()> {
                 }
             } else {
                 rx += 1;
-                let keep = from_filter.is_none_or(|f| {
-                    radio
-                        .rx_buffer_status()
-                        .ok()
-                        .filter(|(len, _)| *len > 0)
-                        .and_then(|(len, off)| radio.read_buffer(off, len as usize).ok())
-                        .and_then(|fr| RadioHeader::decode(&fr).map(|h| h.from == f))
-                        .unwrap_or(false)
-                });
+                let keep = is_mc
+                    || from_filter.is_none_or(|f| {
+                        radio
+                            .rx_buffer_status()
+                            .ok()
+                            .filter(|(len, _)| *len > 0)
+                            .and_then(|(len, off)| radio.read_buffer(off, len as usize).ok())
+                            .and_then(|fr| RadioHeader::decode(&fr).map(|h| h.from == f))
+                            .unwrap_or(false)
+                    });
                 if keep && show_frame(&mut radio, dec.as_ref(), raw) {
                     shown += 1;
                 }

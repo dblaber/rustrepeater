@@ -3,6 +3,9 @@ name = "rr-meshcore"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "MeshCore protocol slot support (Phase 2 scaffold: framing/relay rules TBD from PLAN §4)"
+description = "MeshCore (T2x3/T3x3) air-frame codec: packet framing, dedup hashes, AES-128-ECB group channels"
 
 [dependencies]
+aes.workspace = true
+sha2.workspace = true
+hmac.workspace = true

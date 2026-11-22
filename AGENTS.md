@@ -24,8 +24,12 @@ framing), IRQ clear mask 0x43FF, RSSI = −raw/2. Post-TX wedge is gone.
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD is not implemented on this clone (fact 13),
-so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). Check PLAN.md §4
-for the roadmap.
+so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). 2b multi-slot
+engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
+hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
+is deliberately NOT enabled (flood-forward risk on live MC nets). On-air
+MC validation pending — USA preset 910.525/SF7/62.5/CR5 heard nothing
+yet; need local MC net params. Check PLAN.md §4 for the roadmap.
 
 ## Commands
 
@@ -111,7 +115,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `queue.rs`. (Meshtastic wire codec moved to `rr-meshtastic`.)
 - `crates/rr-meshtastic/src/lib.rs` — Meshtastic 2.x air frames: header
   codec, rebroadcast verdicts, channel crypto (AES-CTR, Node-validated
-  vectors). `rr-meshcore` is the Phase-2 scaffold (empty).
+  vectors). `rr-meshcore` = MeshCore air frames: `Frame::parse`,
+  `packet_hash`, `channel::{channel_hash_variants, calc_mac,
+  decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC).
 - `crates/rr-radio/src/lib.rs` — MeshToad board layer shared by daemon and
   CLI tools: `Ch341Bus`, `RadioSpec` (plain struct, no config dep),
   `open_radio` (the *verified* bring-up sequence — do not clean up),

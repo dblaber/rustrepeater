@@ -74,6 +74,11 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         }
         None => None,
     };
+    let mc_chans = load_mc_channels(cfg)?;
+    if !mc_chans.is_empty() {
+        let names: Vec<&str> = mc_chans.iter().map(|c| c.name.as_str()).collect();
+        println!("mc channels armed for RX decrypt: {}", names.join(", "));
+    }
     let mut stats = Stats::default();
     let started = Instant::now();
     let mut last_report = started;
@@ -233,6 +238,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             cfg.relay.backoff_ms,
                             my_id,
                             chan.as_ref(),
+                            &mc_chans,
                             &plan[idx].protocol,
                             &mut seen,
                             &mut budget,
@@ -262,12 +268,38 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     }
 }
 
+/// A [`McChannel`] resolved for RX: secret bytes plus the 1–2 plausible
+/// on-air hash bytes (16-byte key hash, and for 32-byte secrets also the
+/// full-secret hash).
+struct McChan {
+    name: String,
+    secret: Vec<u8>,
+    hashes: [u8; 2],
+}
+
+fn load_mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
+    cfg.mc_channels
+        .iter()
+        .map(|c| {
+            let secret = c.secret()?;
+            let (a, full) = rr_meshcore::channel::channel_hash_variants(&secret);
+            let b = full.unwrap_or(a);
+            Ok(McChan {
+                name: c.name.clone(),
+                secret,
+                hashes: [a, b],
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_rx(
     spec: &rr_radio::RadioSpec,
     backoff_ms: u64,
     my_id: Option<u32>,
     chan: Option<&(u8, Vec<u8>)>,
+    mc_chans: &[McChan],
     protocol: &str,
     seen: &mut SeenCache,
     budget: &mut DutyBudget,
@@ -279,15 +311,44 @@ fn handle_rx(
     monitor: bool,
 ) {
     if protocol == "meshcore" {
-        // Phase-2c stub: MeshCore framing lands in rr-meshcore; until then
-        // log raw so dwell/params experiments can see MC frames.
         stats.mc_raw += 1;
-        let head = hex::encode(&frame[..frame.len().min(40)]);
-        println!(
-            "  mc {} B rssi={rssi} snr={:.2} {head}",
-            frame.len(),
-            f64::from(snr4) / 4.0
-        );
+        match rr_meshcore::Frame::parse(frame) {
+            Some(f) => {
+                let route = if f.is_flood() { "flood" } else { "direct" };
+                println!(
+                    "  mc {} {route} hops={} ver={} len={} rssi={rssi} snr={:.2}",
+                    f.type_name(),
+                    f.path_hops(),
+                    f.payload_ver(),
+                    frame.len(),
+                    f64::from(snr4) / 4.0
+                );
+                if f.payload_type() == rr_meshcore::PT_GRP_TXT {
+                    if let Some(&hb) = f.payload.first() {
+                        for mc in mc_chans {
+                            if mc.hashes.contains(&hb) {
+                                if let Some(msg) =
+                                    rr_meshcore::channel::decrypt_group_txt(&mc.secret, f.payload)
+                                {
+                                    println!(
+                                        "    dec [{}] {:?} (mac={}, ts={})",
+                                        mc.name,
+                                        msg.text.trim_end(),
+                                        if msg.mac_ok { "ok" } else { "bad" },
+                                        msg.timestamp
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                let head = hex::encode(&frame[..frame.len().min(24)]);
+                println!("  mc {} B unparseable rssi={rssi} {head}", frame.len());
+            }
+        }
         return;
     }
     let Some(h) = RadioHeader::decode(frame) else {

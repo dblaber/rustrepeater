@@ -367,6 +367,20 @@ for the UI (openhop pattern).
   relays, seen-ring, loop-detect, regions), PSK config, yayrf CLI over
   local socket, state persist.
   Use `yayrf-sim` as regression harness (inject→expect).
+  2c MeshCore facts (verified against upstream docs/Packet.h + the ramble
+  Kotlin client): on-air blob `[header][tcode?][path_len][path][payload]`
+  with radio HW-CRC (stripped by SX1262 — payload delivered CRC-free);
+  sync word never set by MC's SX1262 wrapper → RadioLib default 0x344
+  (same as Meshtastic; slots are distinguished by freq/SF/BW, not sync);
+  preamble 32 chips for SF≤8 else 16; group channels = AES-128-ECB over
+  zero-padded plaintext, HMAC-SHA256(secret-zpad-32, ct)[..2] MAC, payload
+  `[hash1][mac2][ct]`, plaintext `ts4||txttype||"name: msg"`; channel hash
+  byte = sha256(secret16)[0]; packet dedup hash = sha256(type||payload)[..8].
+  USA preset (api.meshcore.nz, 2026-11): 910.525 MHz SF7/62.5k/CR5.
+  RX path + unit tests landed (`rr-meshcore`, engine `mc` lines,
+  `rr-cli listen --protocol meshcore`); on-air MC validation pending —
+  no traffic heard on the USA preset yet (120 s clean sweep); relay TX
+  deliberately NOT enabled (flood-forward risk), see AGENTS.
 
 **Phase 3 — multi-radio fabric**
 - 2nd/3rd radio tasks; CH341 by bus/address; explicit bridge policy (freq-shift

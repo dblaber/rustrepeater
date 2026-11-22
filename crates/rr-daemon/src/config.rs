@@ -24,6 +24,30 @@ pub struct Config {
     /// when it carries a PSK).
     #[serde(default)]
     pub channel: Option<Channel>,
+    /// MeshCore group channels to decrypt in monitor output (RX only).
+    #[serde(default)]
+    pub mc_channels: Vec<McChannel>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McChannel {
+    pub name: String,
+    /// Group secret as base64 (16 or 32 bytes).
+    pub secret_b64: String,
+}
+
+impl McChannel {
+    pub fn secret(&self) -> anyhow::Result<Vec<u8>> {
+        use base64::Engine as _;
+        let k = base64::engine::general_purpose::STANDARD
+            .decode(self.secret_b64.trim())
+            .map_err(|e| anyhow::anyhow!("mc_channels[{}].secret_b64: {e}", self.name))?;
+        if k.len() != 16 && k.len() != 32 {
+            anyhow::bail!("mc_channels secret must decode to 16 or 32 bytes");
+        }
+        Ok(k)
+    }
 }
 
 #[derive(Debug, Deserialize)]
