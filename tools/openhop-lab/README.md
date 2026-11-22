@@ -20,3 +20,6 @@ references/ohvenv/bin/python tools/openhop-lab/oh_test2.py
 Findings these produced are in PLAN.md §1.3 (e.g. openhop's calibration
 commands never execute on a CH341-LSB-glitch host — which is why it
 "works" there).
+
+- `oh_rx.py` — 40 s continuous-RX dump (ground truth for rr-daemon monitor).
+- `oh_rssi.py` — 30 s instantaneous-RSSI stats (antenna sanity probe; dBm = -value/2).
