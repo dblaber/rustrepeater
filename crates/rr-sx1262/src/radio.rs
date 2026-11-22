@@ -493,14 +493,37 @@ impl<B: LoraBus> Sx1262<B> {
         self.write_register(0x029F, &[0x01, 0x08, 0xAC])
     }
 
-    pub fn cad_start(&mut self) -> Result<()> {
-        // CAD on 8 symbols, exit to standby RC.
+    /// Enter CAD mode (SetCADParams + SetCAD, datasheet §13.5). `exit_mode`:
+    /// 0x00 = exit to RX on preamble detect, 0x01 = exit to RX on sync-word
+    /// valid, 0x02 = restart CAD, 0x03 = none (standby). Duty bytes are
+    /// wake/sleep ratios in units of the CAD period (0 = always listening);
+    /// `exit_timeout` is the 24-bit RX-on-detection timeout (16 µs ticks?
+    /// treat as opaque until probed, 0 = infinite). RX LNA gain is re-boosted
+    /// first — CAD uses the same front end and standby resets it (§1.3-8).
+    pub fn enter_cad(
+        &mut self,
+        sym_num: u8,
+        exit_mode: u8,
+        duty_pre: u8,
+        duty_sync: u8,
+        exit_timeout: u32,
+    ) -> Result<()> {
+        self.set_rx_gain_boosted()?;
         self.cmd(
             OP_SET_CAD_PARAMS,
-            &[0x08, 0x49, 0x05, 0x00, 0x00, 0x00, 0x00],
+            &[
+                sym_num,
+                exit_mode,
+                duty_pre,
+                duty_sync,
+                (exit_timeout >> 16) as u8,
+                (exit_timeout >> 8) as u8,
+                exit_timeout as u8,
+            ],
         )?;
         self.set_irq(IRQ_CAD_DONE | IRQ_CAD_DETECTED)?;
-        self.cmd(OP_SET_RX, &[0xFF, 0xFF, 0xFF])
+        self.clear_irq(IRQ_ALL)?;
+        self.cmd(OP_SET_CAD, &[])
     }
 
     pub fn sleep(&mut self) -> Result<()> {

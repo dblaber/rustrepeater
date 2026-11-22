@@ -10,6 +10,8 @@ pub const OP_SET_RF_FREQUENCY: u8 = 0x86;
 pub const OP_SET_STANDBY: u8 = 0x80;
 pub const OP_SET_TX: u8 = 0x83;
 pub const OP_SET_RX: u8 = 0x82;
+/// Start channel activity detection (datasheet §13.5; enters CAD mode).
+pub const OP_SET_CAD: u8 = 0xC1;
 pub const OP_SET_SLEEP: u8 = 0x84;
 pub const OP_SET_PA_CONFIG: u8 = 0x95;
 pub const OP_SET_RX_DUTY_CYCLE: u8 = 0x94;

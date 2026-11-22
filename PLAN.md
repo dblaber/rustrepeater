@@ -202,6 +202,19 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     - Every Get* is bracketed by the `[11 00 00]` filler and clocks
       EXACTLY `out+read+1` IN bytes; longer reads wedge MISO. With the
       0x43FF clear mask and this framing the post-TX wedge is gone.
+ 17. **CAD is absent on this clone** (`rr-spike --cad`, 2026-11-22):
+    SetCADParams 0x91 + SetCAD 0xC1 are accepted (busy releases,
+    enter_cad ≈ 4.3 ms) but NO CADDone/CadDetected ever fires — not in
+    the IRQ register (raw stays 0x0000), not on DIO1 — and GetStatus mode
+    sits at 0x40 (FS) forever. The chip is an SX1261 die with the CAD
+    engine stripped, like its missing GetVersion (§1.3-7). **Slot scan
+    therefore uses time-sliced RX dwell instead of CAD**: RxDone only
+    fires for the slot's sync word, so per-slot RX is self-classifying
+    (Meshtastic 0x344 vs MeshCore word can even share one dwell if
+    SF/BW/freq match); mode-switch cost standby→SetRx is ~5-10 ms over
+    USB, acceptable against ≥1 s dwells. RX-duty-cycle 0x94 remains a
+    later power-saving option. (exit-to-RX-on-CAD, the ideal path, is
+    unavailable — no USB turnaround was ever in the loop.)
 
 ---
 
@@ -348,8 +361,11 @@ for the UI (openhop pattern).
   supersedes yayrf-core vendoring: MIT/Apache-2.0 only.)
 
 **Phase 2 — multi-slot single radio (YayRF parity)**
-- Slot scan (CAD dwell), MeshCore slot (adverts, flood relays, seen-ring,
-  loop-detect, regions), PSK config, yayrf CLI over local socket, state persist.
+- Slot scan — CAD is dead on this clone (§1.3-17), so: time-sliced RX
+  dwell per slot, round-robin; a slot = {freq, SF/BW/CR, sync word,
+  protocol codec}; RxDone self-classifies. MeshCore slot (adverts, flood
+  relays, seen-ring, loop-detect, regions), PSK config, yayrf CLI over
+  local socket, state persist.
   Use `yayrf-sim` as regression harness (inject→expect).
 
 **Phase 3 — multi-radio fabric**

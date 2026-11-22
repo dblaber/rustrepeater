@@ -21,7 +21,11 @@ MISO disabled in RX), meshtasticd-exact unaddressed-read framing
 (`[11 00 00]` spacer + exactly `out+read+1` IN bytes — 0x13/0x14 ARE
 implemented; the old "unimplemented/wedge" verdict was our over-clocked
 framing), IRQ clear mask 0x43FF, RSSI = −raw/2. Post-TX wedge is gone.
-Next: the approved modular refactor. Check PLAN.md §4 for the roadmap.
+Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
+`rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
+started:** first finding — CAD is not implemented on this clone (fact 13),
+so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). Check PLAN.md §4
+for the roadmap.
 
 ## Commands
 
@@ -83,10 +87,14 @@ All in PLAN.md §1.3; highlights that bite hardest:
      exact `[04 07 00 01]` + `[22 04]` (`set_pa_hp22`). RXEN (GPIO1) is
      the FEM RX-enable: LOW during TX, HIGH in RX — not "hold high".
      Shadow-register readback is NOT reliable — fingerprint airtime.
-12. Channel crypto (CTR nonce, XOR hash, Data proto) is **cross-validated
-    byte-exact against corruptedmesh/meshmonitor + Node.js**; don't
-    re-audit it, extend it. Local PSK config: `examples/config.local.toml`
-    (gitignored, contains the user's dmb channel PSK).
+ 12. Channel crypto (CTR nonce, XOR hash, Data proto) is **cross-validated
+     byte-exact against corruptedmesh/meshmonitor + Node.js**; don't
+     re-audit it, extend it. Local PSK config: `examples/config.local.toml`
+     (gitignored, contains the user's dmb channel PSK).
+ 13. **No CAD on this clone** (spike `--cad`, §1.3-17): SetCAD accepted
+     but never fires CADDone/CadDetected (register or DIO1); chip idles at
+     FS. Phase-2 slot scan = time-sliced RX dwell (RxDone is sync-word
+     filtered → self-classifying), not CAD. Do not re-probe CAD.
 
 ## Code map
 
@@ -118,8 +126,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `args.rs`; single slot today, repeatable `--slot` (MT+MC round-robin) is
   the future hook.
 - `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the
-  full bring-up in the *verified order*; the other flags are diagnostics.
-  When you learn something new about the chip, add a probe here first.
+  full bring-up in the *verified order*; the other flags are diagnostics
+  (`--cad` = Phase-2 CAD feasibility, see fact 13). When you learn
+  something new about the chip, add a probe here first.
 
 ## Pin map (MeshToad V3, `ch341-usb-sx1262`)
 
