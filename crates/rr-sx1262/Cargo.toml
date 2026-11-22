@@ -1,0 +1,9 @@
+[package]
+name = "rr-sx1262"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SX1261/SX1262/SX1268 LoRa radio driver over an abstract bus (SPI + out-of-band CS/RESET/BUSY)"
+
+[dependencies]
+thiserror.workspace = true

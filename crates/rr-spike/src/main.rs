@@ -1,0 +1,721 @@
+//! Phase-0 bring-up probe for MeshToad (CH341 + SX1262).
+//!
+//! Runs a sequence of checks and prints PASS/FAIL per step:
+//! 1. open CH341, init GPIO
+//! 2. hardware reset
+//! 3. GetVersion (expect SX1262 revision bytes)
+//! 4. FIFO write/read round-trip
+//! 5. calib + LoRa setup, TX one-shot, expect TxDone IRQ
+//! 6. enter continuous RX, expect clean (no) IRQ, report errors register
+
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+use rr_ch341::{Ch341, Pin};
+use rr_sx1262::{LoRaParams, LoraBus, Sx1262};
+
+/// Wires a Ch341 to the LoraBus trait with MeshToad's default pin map
+/// (CS=GPIO0, RESET=GPIO1, BUSY=GPIO2).
+struct Ch341Bus {
+    dev: Ch341,
+}
+
+impl LoraBus for Ch341Bus {
+    fn delay_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn gpio_dir(&mut self, pin: Pin, output: bool) -> Result<(), rr_sx1262::BusError> {
+        self.dev
+            .gpio_set_dir(pin, output)
+            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+    }
+
+    fn gpio_write(&mut self, pin: Pin, value: bool) -> Result<(), rr_sx1262::BusError> {
+        self.dev
+            .gpio_set(pin, value)
+            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+    }
+
+    fn gpio_read(&mut self, pin: Pin) -> Result<bool, rr_sx1262::BusError> {
+        self.dev
+            .gpio_get(pin)
+            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+    }
+
+    fn frame(
+        &mut self,
+        cs: Pin,
+        out: &[u8],
+        read_len: usize,
+    ) -> Result<Vec<u8>, rr_sx1262::BusError> {
+        // CH341 0xA8 stream mode corrupts the last bit of the first clocked
+        // byte on this host, which breaks every SX126x opcode with LSB set.
+        // Odd opcodes therefore go bit-bang (slow, USB-per-edge); even
+        // opcodes keep the fast stream path. MISO from the chip appears one
+        // clock late, so bit-bang reads discard the first sample.
+        const SCK: Pin = 3;
+        const MOSI: Pin = 5;
+        const MISO: Pin = 7;
+        // 0xC0 GetStatus also uses the stream path's +1 alignment, which this
+        // bridge violates (replies on time); bit-bang keeps the read on-time.
+        let bang = out.first().is_some_and(|b| b & 1 != 0 || *b == 0xC0);
+        self.gpio_write(cs, false)?;
+        let r = if !bang {
+            self.dev
+                .spi_frame(out, read_len)
+                .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+        } else {
+            let w = self
+                .dev
+                .bit_bang_bytes(SCK, MOSI, out)
+                .map_err(|e| rr_sx1262::BusError::Io(e.to_string()));
+            match w {
+                Ok(()) if read_len == 0 => Ok(Vec::new()),
+                Ok(()) => {
+                    let mut raw = Vec::with_capacity(read_len + 1);
+                    for _ in 0..read_len + 1 {
+                        let mut byte = 0u8;
+                        for i in (0..8).rev() {
+                            self.gpio_write(SCK, true)?;
+                            if self.gpio_read(MISO)? {
+                                byte |= 1 << i;
+                            }
+                            self.gpio_write(SCK, false)?;
+                        }
+                        raw.push(byte);
+                    }
+                    Ok(raw[1..].to_vec())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        self.gpio_write(cs, true)?;
+        r
+    }
+}
+
+fn print_pins(bus: &mut Ch341Bus) {
+    let mut line = String::from("pin levels: ");
+    for p in 0..8u8 {
+        match bus.gpio_read(p) {
+            Ok(v) => line.push_str(&format!("{p}={} ", v as u8)),
+            Err(e) => line.push_str(&format!("{p}=ERR({e}) ")),
+        }
+    }
+    println!("{line}");
+}
+
+fn spi_experiments(bus: &mut Ch341Bus) {
+    use std::thread::sleep;
+    let _ = &sleep; // keep import simple
+                    // reset radio
+    bus.gpio_dir(0, true).ok();
+    bus.gpio_dir(1, true).ok();
+    bus.gpio_dir(2, true).ok();
+    bus.gpio_write(0, true).ok();
+    bus.gpio_write(2, false).ok();
+    std::thread::sleep(Duration::from_millis(2));
+    bus.gpio_write(2, true).ok();
+    std::thread::sleep(Duration::from_millis(5));
+    // wait busy low
+    for _ in 0..50 {
+        if !bus.gpio_read(4).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let csx = |b: &mut Ch341Bus, h: &[u8], r: usize| {
+        b.gpio_write(0, false).ok();
+        let res = b.dev.spi_frame(h, r);
+        b.gpio_write(0, true).ok();
+        res
+    };
+    // A: GetVersion, all clocked MISO (write-mode returns full stream)
+    let r = csx(bus, &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 0);
+    println!(
+        "A GetVersion full-stream      : {:?}",
+        r.map(|v| v.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>())
+            .map(|v| v.join(" "))
+    );
+    // B: GetStatus (0xC0), full stream
+    let r = csx(bus, &[0xC0, 0xFF, 0xFF], 0);
+    println!(
+        "B GetStatus full-stream       : {:?}",
+        r.map(|v| v.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>())
+            .map(|v| v.join(" "))
+    );
+    // C: WriteBuffer 5 bytes then ReadBuffer (known-good pattern, control)
+    let wb = vec![0x0E, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x11];
+    let r = csx(bus, &wb, 0);
+    println!("C WriteBuffer ack             : {:?}", r);
+    let mut rb = vec![0x1E, 0x00];
+    let r = csx(
+        bus,
+        &{
+            rb.extend(vec![0xFF; 5]);
+            rb
+        },
+        0,
+    );
+    println!(
+        "C ReadBuffer full-stream      : {:?}",
+        r.map(|v| v.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>())
+            .map(|v| v.join(" "))
+    );
+    // D: GetVersion again right after traffic
+    let r = csx(bus, &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 0);
+    println!(
+        "D GetVersion after traffic    : {:?}",
+        r.map(|v| v.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>())
+            .map(|v| v.join(" "))
+    );
+    // E: WriteRegister test + ReadRegister back (3-byte headers)
+    let r = csx(bus, &[0x0D, 0x08, 0xD7, 0x42], 0);
+    println!("E WriteRegister               : {:?}", r);
+    let r = csx(bus, &[0x1D, 0x08, 0xD7, 0xFF], 0);
+    println!(
+        "E ReadRegister full-stream    : {:?}",
+        r.map(|v| v.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>())
+            .map(|v| v.join(" "))
+    );
+    // F: GetVersion with header padded (opcode + 0x00 addr byte first)
+    let r = csx(bus, &[0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF], 0);
+    println!(
+        "F GetVersion w/ extra byte    : {:?}",
+        r.map(|v| v.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>())
+            .map(|v| v.join(" "))
+    );
+}
+
+fn tcxo_sweep(bus: &mut Ch341Bus) {
+    use std::time::Duration;
+    bus.gpio_dir(1, true).ok();
+    bus.gpio_write(1, true).ok();
+    let mut radio = Sx1262::new(bus, 0, 2, 4).expect("radio");
+    for v in [0u8, 0x02, 0x03, 0x04, 0x05, 0x06] {
+        radio.reset().ok();
+        radio.standby_rc().ok();
+        radio.set_lora().ok();
+        if v != 0 {
+            radio.set_dio3_tcxo_voltage(v).ok();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        radio.standby_xtal().ok();
+        std::thread::sleep(Duration::from_millis(50));
+        let st = radio.get_status().unwrap_or(0);
+        let err = {
+            let b = radio.bus();
+            b.gpio_write(0, false).ok();
+            let r = b.dev.spi_frame(&[0x17], 3);
+            b.gpio_write(0, true).ok();
+            r.unwrap_or_default()
+        };
+        println!(
+            "voltage {v:#04X}: status {st:#04X} mode={} err_raw {err:?}",
+            mode_of(st)
+        );
+    }
+}
+
+fn mode_of(st: u8) -> u8 {
+    (st >> 4) & 7
+}
+
+fn mode_name(st: u8) -> &'static str {
+    match st & 0x70 {
+        0x20 => "STBY_RC",
+        0x30 => "STBY_XOSC",
+        0x40 => "FS",
+        0x50 => "RX",
+        0x60 => "TX",
+        0x10 => "SLEEP",
+        _ => "??",
+    }
+}
+
+fn raw_read(radio: &mut Sx1262<&mut Ch341Bus>, op: u8, n: usize) -> Vec<u8> {
+    let b = radio.bus();
+    b.gpio_write(0, false).ok();
+    let r = b.dev.spi_frame(&[op], n);
+    b.gpio_write(0, true).ok();
+    r.unwrap_or_default()
+}
+
+fn modes_probe(radio: &mut Sx1262<&mut Ch341Bus>) {
+    use std::time::Duration;
+    radio.standby_rc().ok();
+    radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+    println!("ERR after clear: {:?}", raw_read(radio, 0x17, 4));
+    println!("IRQ after clear: {:?}", raw_read(radio, 0x12, 4));
+    radio.standby_xtal().ok();
+    let st = radio.get_status().unwrap_or(0);
+    println!("standby_xtal: {st:#04X} {}", mode_name(st));
+    println!("ERR in XOSC: {:?}", raw_read(radio, 0x17, 4));
+    radio.set_rf_frequency(906_875_000).ok();
+    radio.set_lora().ok();
+    radio.set_rx(0xFF_FFFF).ok();
+    std::thread::sleep(Duration::from_millis(5));
+    let st = radio.get_status().unwrap_or(0);
+    println!("set_rx: {st:#04X} {}", mode_name(st));
+    let r1 = radio.read_register(0x015C, 1);
+    std::thread::sleep(Duration::from_millis(120));
+    let r2 = radio.read_register(0x015C, 1);
+    println!("RSSI reg samples: {r1:?} then {r2:?}");
+    println!("IRQ in RX: {:?}", raw_read(radio, 0x12, 4));
+    println!("ERR in RX: {:?}", raw_read(radio, 0x17, 4));
+    radio.standby_rc().ok();
+    radio.set_tx(100).ok();
+    for t in (0..200).step_by(10) {
+        std::thread::sleep(Duration::from_millis(10));
+        let st = radio.get_status().unwrap_or(0);
+        let irq = raw_read(radio, 0x12, 4);
+        println!("t={t:>3}ms {st:#04X} {:<10} irqraw {irq:?}", mode_name(st));
+    }
+    println!("ERR post-TX: {:?}", raw_read(radio, 0x17, 4));
+    radio.standby_rc().ok();
+}
+
+fn hybrid(bus: &mut Ch341Bus) {
+    const CS: u8 = 0;
+    const MISO: u8 = 7;
+    const RST: u8 = 2;
+    const BUSY: u8 = 4;
+    const SCK: u8 = 3;
+    const MOSI: u8 = 5;
+    bus.gpio_dir(CS, true).ok();
+    bus.gpio_dir(1, true).ok();
+    bus.gpio_dir(RST, true).ok();
+    bus.gpio_write(CS, true).ok();
+    bus.gpio_write(1, true).ok();
+    bus.gpio_write(RST, false).ok();
+    std::thread::sleep(Duration::from_millis(2));
+    bus.gpio_write(RST, true).ok();
+    std::thread::sleep(Duration::from_millis(10));
+    for _ in 0..50 {
+        if !bus.gpio_read(BUSY).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let hexs = |v: &Result<Vec<u8>, _>| match v {
+        Ok(v) => v
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        Err(e) => format!("ERR {e}"),
+    };
+    // header bit-banged, pads streamed
+    let csx = |b: &mut Ch341Bus, hdr: &[u8], rd: usize| {
+        b.gpio_write(CS, false).ok();
+        let pre = b.dev.bit_bang_bytes(SCK, MOSI, hdr);
+        let r = pre.and_then(|()| b.dev.spi_frame(&[], rd));
+        b.gpio_write(CS, true).ok();
+        r
+    };
+    // T0: full bit-bang incl. readback by UIO MISO sampling (no SPI engine at all)
+    let t0 = |b: &mut Ch341Bus, hdr: &[u8], rd: usize| -> Vec<u8> {
+        b.gpio_write(CS, false).ok();
+        for &byte in hdr {
+            for i in (0..8).rev() {
+                b.gpio_write(SCK, false).ok();
+                b.gpio_write(MOSI, (byte >> i) & 1 != 0).ok();
+                b.gpio_write(SCK, true).ok();
+            }
+        }
+        b.gpio_write(SCK, false).ok();
+        let mut out = Vec::new();
+        for _ in 0..rd {
+            let mut byte = 0u8;
+            for i in (0..8).rev() {
+                b.gpio_write(SCK, true).ok();
+                if b.gpio_read(MISO).unwrap_or(false) {
+                    byte |= 1 << i;
+                }
+                b.gpio_write(SCK, false).ok();
+            }
+            out.push(byte);
+        }
+        b.gpio_write(CS, true).ok();
+        out
+    };
+    let t3 = |b: &mut Ch341Bus, hdr: &[u8]| {
+        b.gpio_write(CS, false).ok();
+        for &byte in hdr {
+            for i in (0..8).rev() {
+                b.gpio_write(SCK, false).ok();
+                b.gpio_write(MOSI, (byte >> i) & 1 != 0).ok();
+                b.gpio_write(SCK, true).ok();
+            }
+        }
+        b.gpio_write(SCK, false).ok();
+        b.gpio_write(CS, true).ok();
+    };
+    let s0 = t0(bus, &[0xC0], 2);
+    println!("T0 pure-UIO GetStatus:     {:02X?} (want ~2X)", s0);
+    let v0 = t0(bus, &[0x01], 6);
+    println!(
+        "T1 pure-UIO GetVersion:    {:02X?} (want 00 00 3x/6x xx)",
+        v0
+    );
+    // T2: ReadRegister of reset-value reg 0x08D7 (42 at reset), no writes yet
+    for (hi, lo) in [(0x08u8, 0xD7u8), (0x08, 0xD8), (0x08, 0x89), (0x08, 0x88)] {
+        let r = t0(bus, &[0x1D, hi, lo], 4);
+        println!("T2 ReadReg {hi:02X}{lo:02X}:       {:02X?} (4 reads)", r);
+    }
+    // T3: write then read
+    t3(bus, &[0x0D, 0x08, 0xD7, 0x27]);
+    std::thread::sleep(Duration::from_millis(5));
+    let r3 = t0(bus, &[0x1D, 0x08, 0xD7], 4);
+    println!("T3 ReadReg 08D7:         {:02X?} (want 27)", r3);
+    // T5: even control: standby_rc then GetStatus mode bits must change
+    t3(bus, &[0x80, 0x00]);
+    let m = t0(bus, &[0xC0], 1);
+    println!(
+        "T5 status after STBY_RC:   {:02X?} (mode bits=001 => 0x2X)",
+        m
+    );
+    let v = csx(bus, &[0x01], 6);
+    println!("H1 GetVersion stream-miso: {}", hexs(&v));
+    let s = csx(bus, &[0xC0], 3);
+    println!("H2 GetStatus:              {}", hexs(&s));
+    csx(bus, &[0x0D, 0x08, 0xD7, 0x42], 0).ok();
+    std::thread::sleep(Duration::from_millis(5));
+    let r = csx(bus, &[0x1D, 0x08, 0xD7], 3);
+    println!("H3 ReadRegister 08D7:      {} (want 42)", hexs(&r));
+    // even-opcode pure-stream sanity
+    bus.gpio_write(CS, false).ok();
+    bus.dev
+        .spi_write(&[0x0E, 0x00, 0xDE, 0xAD, 0xBE, 0xEF])
+        .ok();
+    bus.gpio_write(CS, true).ok();
+    bus.gpio_write(CS, false).ok();
+    let f = bus.dev.spi_read(&[0x1E, 0x00], 5);
+    bus.gpio_write(CS, true).ok();
+    println!("H4 FIFO round-trip:        {} (want DE AD BE EF)", hexs(&f));
+}
+
+fn opcode_scan(bus: &mut Ch341Bus) {
+    bus.gpio_dir(0, true).ok();
+    bus.gpio_dir(1, true).ok();
+    bus.gpio_dir(2, true).ok();
+    bus.gpio_write(0, true).ok();
+    bus.gpio_write(1, true).ok();
+    bus.gpio_write(2, false).ok();
+    std::thread::sleep(Duration::from_millis(2));
+    bus.gpio_write(2, true).ok();
+    std::thread::sleep(Duration::from_millis(5));
+    for _ in 0..50 {
+        if !bus.gpio_read(4).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let csx = |b: &mut Ch341Bus, h: &[u8]| {
+        b.gpio_write(0, false).ok();
+        let res = b.dev.spi_frame(h, 0);
+        b.gpio_write(0, true).ok();
+        res
+    };
+    let hexs = |r: &Result<Vec<u8>, _>| match r {
+        Ok(v) => v
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        Err(e) => format!("ERR {e}"),
+    };
+    for op in 0x00u8..=0xFF {
+        let hdr = [op, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let r = csx(bus, &hdr);
+        let h = hexs(&r);
+        // quiet = all A8/AA = chip silent
+        let quiet = h.split(' ').all(|b| b == "A8" || b == "AA");
+        if !quiet {
+            println!("op {op:02X}: {h}");
+        }
+        // keep chip from drifting: restore standby occasionally
+        if op % 32 == 31 {
+            let _ = csx(bus, &[0x80, 0x00]);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    println!("scan done");
+}
+
+fn step(name: &str, ok: bool) {
+    println!("[{}] {}", if ok { "PASS" } else { "FAIL" }, name);
+    io::stdout().flush().ok();
+}
+
+fn diag_reset(bus: &mut Ch341Bus) {
+    use std::thread::sleep;
+    println!("-- diag: reset/pin trace --");
+    for p in 0..6u8 {
+        bus.gpio_dir(p, p == 0 || p == 1 || p == 2).ok();
+    }
+    bus.gpio_write(0, true).ok();
+    bus.gpio_write(1, true).ok();
+    bus.gpio_write(2, true).ok();
+    println!("idle       : {}", pinline(bus));
+    bus.gpio_write(2, false).ok();
+    println!("reset low  : {}", pinline(bus));
+    sleep(Duration::from_millis(2));
+    println!("reset low+2: {}", pinline(bus));
+    bus.gpio_write(2, true).ok();
+    for d in [0u64, 1, 2, 4, 8, 16, 32, 64, 128] {
+        sleep(Duration::from_millis(d));
+        println!("post-reset @~{d}ms: {}", pinline(bus));
+    }
+    // raw GetVersion ignoring busy
+    let mut hdr = vec![0x01u8];
+    hdr.extend_from_slice(&[0xFF; 4]);
+    let v = {
+        bus.gpio_write(0, false).ok();
+        let r = bus.dev.spi_frame(&hdr, 0);
+        bus.gpio_write(0, true).ok();
+        r
+    };
+    println!("raw GetVersion (busy ignored): {v:?}");
+    // same via read-back of all clocked bytes
+    let mut hdr2 = vec![0x01u8, 0, 0, 0, 0, 0];
+    let r = {
+        bus.gpio_write(0, false).ok();
+        let r = bus.dev.spi_frame(&hdr2, 0);
+        bus.gpio_write(0, true).ok();
+        r
+    };
+    println!("raw version all-miso: {r:?}");
+    hdr2.clear();
+}
+
+fn pinline(bus: &mut Ch341Bus) -> String {
+    let mut line = String::new();
+    for p in 0..8u8 {
+        let v = match bus.gpio_read(p) {
+            Ok(v) => (v as u8).to_string(),
+            Err(_) => "x".into(),
+        };
+        line.push_str(&format!("{p}:{v} "));
+    }
+    line
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let long = args.iter().any(|a| a == "--tx");
+    let diag = args.iter().any(|a| a == "--diag");
+    let spi = args.iter().any(|a| a == "--spi");
+    let scan = args.iter().any(|a| a == "--scan");
+    let hyb = args.iter().any(|a| a == "--hyb");
+    let tsw = args.iter().any(|a| a == "--tcxo");
+    let modes = args.iter().any(|a| a == "--modes");
+
+    println!("== rustrepeater MeshToad bring-up probe ==");
+
+    // 1. open adapter
+    let dev = match Ch341::open_default() {
+        Ok(d) => d,
+        Err(e) => {
+            println!("[FAIL] open CH341: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (bus_nr, addr) = dev.bus_address();
+    println!("CH341 open: usb bus {bus_nr} address {addr}");
+    step("open + gpio init", true);
+
+    let mut bus = Ch341Bus { dev };
+
+    if diag {
+        diag_reset(&mut bus);
+        return;
+    }
+    if tsw {
+        tcxo_sweep(&mut bus);
+        return;
+    }
+    if hyb {
+        hybrid(&mut bus);
+        return;
+    }
+    if scan {
+        opcode_scan(&mut bus);
+        return;
+    }
+    if modes {
+        bus.gpio_dir(1, true).ok();
+        bus.gpio_write(1, true).ok();
+        let mut r = Sx1262::new(&mut bus, 0, 2, 4).expect("radio");
+        r.reset().ok();
+        r.standby_rc().ok();
+        r.set_lora().ok();
+        r.set_dio3_tcxo_voltage(0x06).ok();
+        std::thread::sleep(Duration::from_millis(1000));
+        modes_probe(&mut r);
+        return;
+    }
+    if spi {
+        bus.gpio_dir(1, true).ok();
+        bus.gpio_write(1, true).ok();
+        spi_experiments(&mut bus);
+        return;
+    }
+
+    // 2. reset the radio. MeshToad pin map (V3 schematic):
+    // GPIO0=SPI_CS, GPIO1=RXEN, GPIO2=NRST, GPIO4=BUSY, GPIO6=IRQ(DIO1).
+    bus.gpio_dir(1, true).expect("rxen dir");
+    bus.gpio_write(1, true).expect("rxen on");
+    let mut radio = Sx1262::new(&mut bus, 0, 2, 4).expect("gpio setup");
+    match radio.reset() {
+        Ok(()) => step("hw reset + busy released", true),
+        Err(e) => {
+            println!("[FAIL] reset: {e}");
+            print_pins(&mut bus);
+            std::process::exit(1);
+        }
+    }
+
+    // Reference-proven init order (openhop SX1262Radio.begin on this board):
+    // standby -> SetPacketType -> TCXO -> regulator -> calib -> calib image
+    // -> DIO2 -> clamp fix -> (FIFO) -> freq -> buffer base -> PA.
+    if let Err(e) = radio.standby_rc() {
+        println!("[FAIL] standby_rc: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = radio.set_lora() {
+        println!("[FAIL] set_lora: {e}");
+        std::process::exit(1);
+    }
+    radio.set_dio3_tcxo_voltage(0x02).ok();
+    std::thread::sleep(Duration::from_millis(100));
+    if let Err(e) = radio.set_regulator_dc_dc() {
+        println!("[FAIL] regulator_dc_dc: {e}");
+        std::process::exit(1);
+    }
+    // calib skipped (see note above).
+    radio.set_dio2_rf_switch().ok();
+    radio.fix_resistance_antenna().ok();
+    match radio.standby_xtal().and_then(|()| radio.get_status()) {
+        Ok(st) => {
+            println!("status after standby_xtal: {st:#04X} {}", mode_name(st));
+            step("oscillator up (mode != RC)", (st & 0x70) != 0x20);
+        }
+        Err(e) => step(&format!("GetStatus err {e}"), false),
+    }
+
+    // 4. FIFO round-trip
+    let probe: Vec<u8> = (0..=41u8).collect();
+    radio.set_buffer_base(0x00, 0x80).ok();
+    if let Err(e) = radio.write_buffer(0, &probe) {
+        println!("[FAIL] write_buffer: {e}");
+        std::process::exit(1);
+    }
+    let back = radio.read_buffer(0, probe.len());
+    match back {
+        Ok(b) if b == probe => step("FIFO round-trip (42 bytes)", true),
+        Ok(b) => {
+            println!("[FAIL] FIFO round-trip: got {:02X?}", &b[..b.len().min(48)]);
+            std::process::exit(1);
+        }
+        Err(e) => {
+            println!("[FAIL] read_buffer: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    // 5. LoRa config + TX one-shot (LongFast-ish, antenna may be absent)
+    if let Err(e) = radio.set_rf_frequency(906_875_000) {
+        println!("[FAIL] set_rf_frequency: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = radio.set_pa_hp22() {
+        println!("[FAIL] set_pa_hp22: {e}");
+        std::process::exit(1);
+    }
+    let params = LoRaParams {
+        freq_hz: 906_875_000,
+        bw_khz: 250,
+        sf: 11,
+        cr: 5,
+        preamble: 16,
+        payload_len: probe.len() as u8,
+        crc: true,
+        invert_iq: false,
+    };
+    if let Err(e) = radio.set_rf_frequency(params.freq_hz) {
+        println!("[FAIL] radio.set_rf_frequency(params.freq_hz): {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = radio.set_lora_params(&params) {
+        println!("[FAIL] set_lora_params: {e}");
+        std::process::exit(1);
+    }
+    radio.write_buffer(0, &probe).ok();
+    radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+    radio
+        .set_irq(rr_sx1262::IRQ_TX_DONE | rr_sx1262::IRQ_TIMEOUT)
+        .ok();
+
+    let t0 = Instant::now();
+    radio
+        .set_tx(if long { 60_000 } else { 1_000 })
+        .expect("set_tx");
+    let mut status = 0;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut last_mode = 0xFFu8;
+    while Instant::now() < deadline {
+        status = radio.irq_status().unwrap_or(0);
+        if status & (rr_sx1262::IRQ_TX_DONE | rr_sx1262::IRQ_TIMEOUT) != 0 {
+            break;
+        }
+        let st = radio.get_status().unwrap_or(0);
+        if st != last_mode {
+            println!(
+                "  t={}ms status={st:#04X} mode={} irq={status:#06X}",
+                t0.elapsed().as_millis(),
+                mode_of(st)
+            );
+            last_mode = st;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    println!(
+        "post-TX raw: irq {:?} err {:?} dio1_pin {:?}",
+        raw_read(&mut radio, 0x12, 8),
+        raw_read(&mut radio, 0x17, 8),
+        radio.bus().dev.gpio_get(6),
+    );
+    radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+    radio.standby_rc().ok();
+    println!(
+        "TX irq status 0x{status:04X} after {:?} (TxDone bit {})",
+        t0.elapsed(),
+        if status & rr_sx1262::IRQ_TX_DONE != 0 {
+            1
+        } else {
+            0
+        }
+    );
+    step("TX one-shot TxDone", status & rr_sx1262::IRQ_TX_DONE != 0);
+
+    // 6. continuous RX sanity
+    radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+    radio.set_irq(rr_sx1262::IRQ_ALL).ok();
+    if let Err(e) = radio.set_rx(u32::MAX) {
+        println!("[FAIL] set_rx: {e}");
+        std::process::exit(1);
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let st = radio.get_status().unwrap_or(0);
+    println!("RX mode: {st:#04X} {}", mode_name(st));
+    radio.standby_rc().ok();
+    std::thread::sleep(Duration::from_millis(10));
+    let rx_irq = radio.irq_status().unwrap_or(0xFFFF);
+    println!("after RX window: irq 0x{rx_irq:04X}");
+    step("RX continuous entry", (st & 0x70) == 0x50);
+    radio.standby_rc().ok();
+
+    println!("done.");
+}

@@ -1,0 +1,10 @@
+[package]
+name = "rr-ch341"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Userspace CH341 USB-to-SPI/GPIO driver (UIO/SPI stream protocol) via rusb"
+
+[dependencies]
+rusb = "0.9"
+thiserror.workspace = true

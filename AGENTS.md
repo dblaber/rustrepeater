@@ -1,0 +1,87 @@
+# AGENTS.md — working notes for AI sessions
+
+Read this first, then PLAN.md (design + roadmap + the verified-hardware
+findings in §1.3). Do not re-derive what is written here; it cost hours.
+
+## Project in one line
+
+Linux LoRa repeater daemon: host-side SX1262 control over CH341 USB radios
+(MeshToad), Meshtastic+MeshCore airframes, multi-slot CAD scheduler, axum
+WebUI later.
+
+## Current phase
+
+Phase 0 (hardware bring-up) **complete** — all `rr-spike` probes pass on
+the dev host. Phase 1 (daemon skeleton: config loader, radio task loop,
+slot scheduler, frame codec crates) is next. Check PLAN.md §4 for the
+roadmap before starting anything.
+
+## Commands
+
+```sh
+cargo fmt --all && cargo clippy --workspace   # must be clean before commit
+cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
+cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
+```
+
+The CH341 on the dev host is USB bus 3, address 8, VID:PID `1a86:5512`
+(`lsusb` to confirm; address changes per replug — the probe auto-scans).
+
+## Verified hardware facts (do not re-debug)
+
+All in PLAN.md §1.3; highlights that bite hardest:
+
+1. **CH341 LSB glitch (dev host)**: 0xA8 stream corrupts the LSB of the
+   first byte of every transaction → odd opcodes silently run as even.
+   `rr-ch341::frame` bit-bangs odd opcodes over UIO GPIO — keep this
+   routing even after the glitch host is swapped out.
+2. **Unaddressed reads** (GetIrqStatus/GetErrorStatus) return data two
+   bytes deeper than addressed reads; `rr-sx1262` pads +4 and slices
+   `[2..4]` for those. Addressed reads use the +1 pad + slice.
+3. **Mode bits are `status & 0x70`** (0x20 RC, 0x30 XOSC, 0x40 FS,
+   0x50 RX, 0x60 TX), not `>>5`.
+4. **TCXO is mandatory** here (SetDio3Tcxo 0x97, voltage code 0x02,
+   ~100 ms settle) — without it SetTx/SetRx/Standby(XTN) are ignored.
+5. **Never gate on calibration** (0x89/0x98): fails on this unit and
+   aborts TX. openhop works because it (accidentally) never runs it.
+6. **No SPI reads while in RX mode** — garbage; enter standby first.
+7. GetVersion (0x01) unimplemented on this chip; use GetStatus mode bits.
+
+## Code map
+
+- `crates/rr-ch341/src/lib.rs` — libusb transport. `spi_frame` (stream,
+  bit-reversed bytes, +1 pad), `bit_bang_bytes` (UIO GPIO, MSB-first),
+  GPIO via UIO/`0xA0`.
+- `crates/rr-sx1262/src/lib.rs` — driver. Opcode constants + IRQ map
+  verified vs SX1262 datasheet / MeshCore. `frame()` routes bang-vs-stream
+  by opcode LSB; `cmd`/`cmd_read` + `wait_busy` (GPIO4).
+- `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the
+  full bring-up in the *verified order*; the other flags are diagnostics.
+  When you learn something new about the chip, add a probe here first.
+
+## Pin map (MeshToad V3, `ch341-usb-sx1262`)
+
+GPIO0 CS · GPIO1 RXEN (hold high) · GPIO2 NRST · GPIO3 SCK · GPIO4 BUSY ·
+GPIO5 MOSI · GPIO6 DIO1/IRQ (input) · GPIO7 MISO. DIO2 drives the RF
+switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
+`/home/dmb/Projects/openhop_repeater/radio-settings.json`.
+
+## Reference material
+
+- `references/` (gitignored, ~260 MB of cloned firmware/mesh repos) and
+  openhop's Python stack live in `/tmp/opencode/` on the dev host and are
+  **ephemeral**. openhop wheel `openhop_core-1.1.3` + pyusb in a venv is
+  the byte-level ground truth for SX1262 sequences when needed — rebuild
+  it if missing; its MeshToad preset matches the pin map above.
+- Never vendor GPL code; ideas only. License stays MIT OR Apache-2.0.
+
+## Workflow rules
+
+- Commit small, push to `origin` (https://git.app.da4.org/dmb/rustrepeater.git)
+  after every verified milestone — the user asked for regular pushes.
+- Keep `cargo fmt --all` + `cargo clippy --workspace` warning-free.
+- `rr-spike` prints `[PASS]`/`[FAIL]` steps; a change to driver code is
+  only real when the full probe still prints 6× `[PASS]` on hardware.
+- Update PLAN.md (and this file) whenever a hardware assumption changes.
+- The user's client sometimes re-sends stale messages in a loop; do not
+  redo finished work when that happens — continue the current phase.

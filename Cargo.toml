@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rr-ch341",
+    "crates/rr-sx1262",
+    "crates/rr-spike",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://git.app.da4.org/dmb/rustrepeater.git"
+
+[workspace.dependencies]
+thiserror = "2"
+tracing = "0.1"
+
+rr-ch341 = { path = "crates/rr-ch341" }
+rr-sx1262 = { path = "crates/rr-sx1262" }
+
+[profile.release]
+lto = true
