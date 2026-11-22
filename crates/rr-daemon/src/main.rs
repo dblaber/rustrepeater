@@ -56,47 +56,17 @@ impl LoraBus for Ch341Bus {
 
     fn frame(
         &mut self,
-        cs: Pin,
+        _cs: Pin,
         out: &[u8],
         read_len: usize,
     ) -> Result<Vec<u8>, rr_sx1262::BusError> {
-        // CH341 0xA8 stream mode corrupts the first byte's LSB on hosts with
-        // the glitch, so odd opcodes (and GetStatus, which answers one clock
-        // early) go through UIO bit-bang; everything else streams. Reads via
-        // bit-bang discard the first (stale) sample.
-        const SCK: Pin = 3;
-        const MOSI: Pin = 5;
-        const MISO: Pin = 7;
-        let bang = out.first().is_some_and(|b| b & 1 != 0 || *b == 0xC0);
-        self.gpio_write(cs, false)?;
-        let r = if !bang {
-            self.dev
-                .spi_frame(out, read_len)
-                .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
-        } else {
-            self.dev
-                .bit_bang_bytes(SCK, MOSI, out)
-                .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))?;
-            if read_len == 0 {
-                Ok(Vec::new())
-            } else {
-                let mut raw = Vec::with_capacity(read_len + 1);
-                for _ in 0..read_len + 1 {
-                    let mut byte = 0u8;
-                    for i in (0..8).rev() {
-                        self.gpio_write(SCK, true)?;
-                        if self.gpio_read(MISO)? {
-                            byte |= 1 << i;
-                        }
-                        self.gpio_write(SCK, false)?;
-                    }
-                    raw.push(byte);
-                }
-                Ok(raw[1..].to_vec())
-            }
-        };
-        self.gpio_write(cs, true)?;
-        r
+        // CS is owned by the transport: rr-ch341::spi_frame brackets every
+        // frame with a GPIO0 low->high toggle (commands latch on the CS
+        // rising edge, PLAN §1.3-15). The bit-bang detour for odd opcodes
+        // is retired — the "LSB glitch" was really the missing toggle.
+        self.dev
+            .spi_frame(out, read_len)
+            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
     }
 }
 
@@ -121,15 +91,18 @@ fn lora_params(cfg: &Config) -> LoRaParams {
         sf: cfg.slot.sf,
         cr: cfg.slot.cr,
         preamble: cfg.slot.preamble,
-        payload_len: 0,
+        payload_len: 0xFF,
         crc: true,
         invert_iq: false,
         sync_word: cfg.slot.sync_word,
     }
 }
 
-/// Bring-up order verified on this board (see PLAN.md §1.3): no calibration,
-/// TCXO 1.8 V + settle before any RF mode.
+/// Bring-up mirroring the meshtasticd/RadioLib wire trace byte-for-byte
+/// (PLAN §1.3-15). The odd `raw_cmd` entries are RadioLib/clone commands
+/// with no datasheet mapping; they are kept verbatim because this exact
+/// sequence is the only one proven to produce mesh-audible TX on this
+/// bench. Unknown opcodes are no-ops on genuine Semtech silicon.
 fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
     if cfg.radio.tx_power_dbm > 22 {
         anyhow::bail!("tx_power_dbm must be <= 22 for the HP PA");
@@ -144,8 +117,10 @@ fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
     .context("opening CH341")?;
     let pins = cfg.radio.pins.clone();
     let mut bus = Ch341Bus { dev };
+    // RXEN (FEM RX-enable): output, LOW through bring-up and TX; HIGH is
+    // only asserted by enter_rx (§1.3-15).
     bus.gpio_dir(pins.rxen, true)
-        .and_then(|()| bus.gpio_write(pins.rxen, true))
+        .and_then(|()| bus.gpio_write(pins.rxen, false))
         .map_err(|e| anyhow::anyhow!("rxen: {e}"))?;
     let mut radio = Sx1262::new(bus, pins.cs, pins.reset, pins.busy)
         .map_err(|e| anyhow::anyhow!("radio init: {e}"))?;
@@ -155,32 +130,81 @@ fn open_radio(cfg: &Config) -> Result<Sx1262<Ch341Bus>> {
         .unwrap_or(cfg.radio.sf_bias);
     radio.reset().context("reset")?;
     radio.standby_rc().context("standby")?;
-    radio.set_lora().context("packet type")?;
-    radio.set_dio3_tcxo_voltage(0x02).context("dio3 tcxo")?;
+    radio.raw_cmd(0x00, &[]).ok(); // trace line 6: bare 0x00 byte, verbatim
+    radio.standby_rc().context("standby2")?;
+    let _ = radio.read_register(0x0320, 16); // GetDeviceVersions (info)
+    let _ = radio.error_status();
+    radio.raw_cmd(0x07, &[0x00, 0x00]).context("0x07")?;
+    // SetDio3TcxoMode verbatim RadioLib bytes; TCXO is mandatory here (§1.3-4).
+    radio
+        .raw_cmd(0x97, &[0x02, 0x00, 0x01, 0x40])
+        .context("tcxo")?;
     std::thread::sleep(Duration::from_millis(100)); // oscillator settle
+    radio.set_buffer_base(0x00, 0x00).context("buf base")?;
+    radio.set_lora().context("packet type")?;
+    radio.raw_cmd(0x93, &[0x20]).ok(); // clone-only (trace line 42)
+    radio.raw_cmd(0x88, &[0x03, 0x16, 0x0A, 0, 0, 0, 0]).ok(); // clone-only (45)
+    radio.raw_cmd(0x02, &[0x43, 0xFF]).ok(); // ClearIRQ, RadioLib mask
+    radio.set_irq(0).context("irq clear")?;
+    radio.raw_cmd(0x89, &[0x7F]).ok(); // Calib — never gate bring-up on it (§1.3-5)
     radio.set_regulator_dc_dc().context("regulator")?;
-    radio.set_dio2_rf_switch().context("dio2 rf switch")?;
-    radio.fix_resistance_antenna().ok();
-    radio.standby_xtal().context("standby xtal")?;
+    let filler = |r: &mut Sx1262<Ch341Bus>| r.raw_cmd(0x11, &[0x00, 0x00]);
+    filler(&mut radio).ok(); // 0x11 spam — RadioLib emits it between ops
+    radio.set_modulation_raw(9, 0x06, 1, 0).context("mod1")?;
+    filler(&mut radio).ok();
+    radio
+        .write_register(0x0740, &[0x24, 0xB4])
+        .context("reg740")?;
+    filler(&mut radio).ok();
+    radio_pkt_cycle(&mut radio)?;
+    radio.write_register(0x08E7, &[0x18]).context("reg8E7")?;
+    radio.set_dio2_rf_switch().context("dio2")?;
+    radio_pkt_cycle(&mut radio)?;
+    radio.set_modulation_raw(11, 0x06, 1, 0).ok();
+    filler(&mut radio).ok();
+    radio.set_modulation_raw(11, 0x05, 1, 0).context("mod2")?; // LongFast
+    radio.raw_cmd(0x98, &[0xE1, 0xE9]).ok(); // CalibImage 902-928 MHz (never gate)
     radio
         .set_rf_frequency(cfg.slot.freq_hz)
         .context("frequency")?;
-    radio.set_buffer_base(0x00, 0x80).context("buffer base")?;
+    let _ = radio.read_register(0x08D8, 2);
+    radio.write_register(0x08D8, &[0xDE]).ok();
+    let _ = radio.read_register(0x08E7, 2);
     radio.set_pa_hp22().context("pa")?;
-    radio.set_lora_params(&lora_params(cfg)).context("modem")?;
-    radio.fix_rx_sensitivity().context("rx sensitivity fix")?;
-    if let Ok(sw) = std::env::var("RR_SYNC") {
-        let v = u16::from_str_radix(&sw, 16).unwrap_or(0);
-        radio
-            .write_register(0x0944, &[(v >> 8) as u8, v as u8])
-            .context("sync word")?;
-        println!("sync word set to {v:#06X}");
-    }
-    radio.clear_irq(IRQ_ALL).ok();
+    radio.write_register(0x08E7, &[0x18]).ok();
+    radio.write_register(0x08E7, &[0x38]).ok();
+    radio.set_dio2_rf_switch().ok();
+    radio.set_rx_gain_boosted().context("rx gain")?;
+    let _ = radio.read_register(0x08B5, 2);
+    radio.write_register(0x08B5, &[0x05]).ok(); // RC64 errata (§1.3-8)
+    let _ = radio.read_register(0x08B5, 2);
+    filler(&mut radio).ok();
+    radio_pkt_cycle(&mut radio)?;
+    radio.standby_rc().ok();
+    radio.standby_rc().ok();
     radio
-        .set_irq(IRQ_RX_DONE | IRQ_TX_DONE | IRQ_TIMEOUT | IRQ_CRC_ERROR | IRQ_HEADER_ERROR)
-        .context("irq mask")?;
+        .set_lora_params(&lora_params(cfg))
+        .context("modem params")?;
     Ok(radio)
+}
+
+/// The 0x0736 read/write + SetPacketParams(255) cycle RadioLib repeats
+/// several times during bring-up (§1.3-15).
+fn radio_pkt_cycle(r: &mut Sx1262<Ch341Bus>) -> Result<()> {
+    r.raw_cmd(0x11, &[0x00, 0x00]).ok();
+    let _ = r.read_register(0x0736, 2);
+    r.write_register(0x0736, &[0x0D]).ok();
+    r.raw_cmd(0x8C, &[0x00, 0x10, 0x00, 0xFF, 0x01, 0x00]).ok(); // preamble 16, explicit, len 255, CRC on, IQ normal
+    Ok(())
+}
+
+/// Enter RX with the FEM switched to the RX port (RXEN high).
+fn enter_rx(radio: &mut Sx1262<Ch341Bus>, rxen: Pin, timeout_ms: u32) -> Result<()> {
+    radio
+        .bus()
+        .gpio_write(rxen, true)
+        .map_err(|e| anyhow::anyhow!("rxen rx: {e}"))?;
+    radio.set_rx(timeout_ms).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +231,7 @@ fn airtime_of(cfg: &Config, frame_len: usize) -> Duration {
             cr: cfg.slot.cr,
             preamble: cfg.slot.preamble,
             crc: true,
-            ldro: cfg.slot.sf >= 11, // LDRO when symbols >= 16 ms (LongFast)
+            ldro: (1_000_000u64 << cfg.slot.sf) / (cfg.slot.bw_khz as u64 * 1000) >= 16_000,
             explicit_header: true,
         },
     );
@@ -217,29 +241,59 @@ fn airtime_of(cfg: &Config, frame_len: usize) -> Duration {
 fn tx_frame(
     radio: &mut Sx1262<Ch341Bus>,
     irq_pin: Pin,
+    rxen_pin: Pin,
     frame: &[u8],
     airtime: Duration,
 ) -> Result<()> {
+    // TX burst, byte-exact vs the meshtasticd wire trace (§1.3-15).
     radio
-        .clear_irq(IRQ_ALL)
+        .raw_cmd(0x08, &[0x02, 0x01, 0x00, 0x01, 0, 0, 0, 0]) // SetIRQ: TxDone|Timeout
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    radio
+        .set_buffer_base(0x00, 0x00)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    radio
+        .set_payload_len(frame.len() as u8)
+        .map_err(|e| anyhow::anyhow!("pkt len: {e}"))?;
     radio
         .write_buffer(0x00, frame)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    radio
+        .raw_cmd(0x02, &[0x43, 0xFF]) // ClearIRQ, RadioLib mask
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _ = radio.read_register(0x0889, 2); // PA ramp read (RadioLib)
+    let _ = radio.get_status();
+    radio.raw_cmd(0x11, &[0x00, 0x00]).ok();
+    radio.write_register(0x0889, &[0x04]).ok(); // PA ramp write
+                                                // RXEN (GPIO1) is the FEM RX-enable: RadioLib drives it LOW for the TX
+                                                // burst, high again in RX idle (§1.3-15) — the FEM otherwise feeds the
+                                                // PA into the RX port.
+    radio
+        .bus()
+        .gpio_write(rxen_pin, false)
+        .map_err(|e| anyhow::anyhow!("rxen tx: {e}"))?;
     let guard_ms = (airtime.as_millis() as u32) + 500;
-    radio.set_tx(guard_ms).map_err(|e| anyhow::anyhow!("{e}"))?;
+    radio.set_tx_md().map_err(|e| anyhow::anyhow!("{e}"))?;
     // Poll DIO1 over USB while in TX mode (SPI reads are invalid there).
     let deadline = Instant::now() + Duration::from_millis(guard_ms as u64 + 200);
+    let mut done = false;
     while Instant::now() < deadline {
         if radio.bus().gpio_read(irq_pin).unwrap_or(false) {
+            done = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    radio
+        .bus()
+        .gpio_write(rxen_pin, true)
+        .map_err(|e| anyhow::anyhow!("rxen rx: {e}"))?;
     radio.standby_rc().map_err(|e| anyhow::anyhow!("{e}"))?;
     let irq = radio.irq_status().map_err(|e| anyhow::anyhow!("{e}"))?;
     radio.clear_irq(IRQ_ALL).ok();
-    if irq & IRQ_TX_DONE != 0 {
+    // Restore RX expectation (RadioLib re-arms max length for RX).
+    radio.set_payload_len(0xFF).ok();
+    if done && irq & IRQ_TX_DONE != 0 {
         Ok(())
     } else {
         Err(anyhow::anyhow!("TX incomplete, irq={irq:#06X}"))
@@ -249,6 +303,7 @@ fn tx_frame(
 fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     let mut radio = open_radio(cfg)?;
     let irq_pin = cfg.radio.pins.irq;
+    let rxen_pin = cfg.radio.pins.rxen;
     let my_id = node_id(cfg);
     let mut seen = SeenCache::new(
         cfg.relay.seen_capacity,
@@ -283,23 +338,21 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         if monitor { " [monitor]" } else { "" }
     );
 
-    radio
-        .set_rx((cfg.relay.rx_timeout_s * 1000) as u32)
-        .context("enter RX")?;
+    enter_rx(&mut radio, rxen_pin, (cfg.relay.rx_timeout_s * 1000) as u32).context("enter RX")?;
 
     loop {
         let now = Instant::now();
 
         // TX first: queued relays whose backoff elapsed.
         if let Some(item) = queue.pop_ready(now) {
-            match tx_frame(&mut radio, irq_pin, &item.frame, item.airtime) {
+            match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
                 Ok(()) => stats.relayed += 1,
                 Err(e) => {
                     stats.tx_err += 1;
                     eprintln!("TX failed: {e}");
                 }
             }
-            radio.set_rx((cfg.relay.rx_timeout_s * 1000) as u32).ok();
+            enter_rx(&mut radio, rxen_pin, (cfg.relay.rx_timeout_s * 1000) as u32).ok();
         }
 
         // DIO1 over USB; ~1 ms poll interval is well inside SF11 symbols.
@@ -377,7 +430,7 @@ fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         } else if irq == 0 {
             // spurious edge (glitch during standby) — ignore.
         }
-        radio.set_rx((cfg.relay.rx_timeout_s * 1000) as u32).ok();
+        enter_rx(&mut radio, rxen_pin, (cfg.relay.rx_timeout_s * 1000) as u32).ok();
     }
 }
 
@@ -463,6 +516,7 @@ fn handle_rx(
 fn tx_test(cfg: &Config) -> Result<()> {
     let mut radio = open_radio(cfg)?;
     let irq_pin = cfg.radio.pins.irq;
+    let rxen_pin = cfg.radio.pins.rxen;
     let my = node_id(cfg).unwrap_or(0xF00D_1A2B);
     let id = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -506,9 +560,9 @@ fn tx_test(cfg: &Config) -> Result<()> {
     if std::env::var("RR_DEBUG_HEX").is_ok() {
         println!("frame: {}", hex::encode(&frame));
     }
-    tx_frame(&mut radio, irq_pin, &frame, airtime).context("tx")?;
+    tx_frame(&mut radio, irq_pin, rxen_pin, &frame, airtime).context("tx")?;
     println!("TxDone — listening 5 s for echo...");
-    radio.set_rx(5000).context("rx")?;
+    enter_rx(&mut radio, rxen_pin, 5000).context("rx")?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if radio.bus().gpio_read(irq_pin).unwrap_or(false) {
@@ -536,7 +590,7 @@ fn tx_test(cfg: &Config) -> Result<()> {
                     }
                 }
             }
-            radio.set_rx(1000).ok();
+            enter_rx(&mut radio, rxen_pin, 1000).ok();
         }
         std::thread::sleep(Duration::from_millis(1));
     }

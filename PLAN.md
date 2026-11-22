@@ -159,6 +159,17 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     - RadioLib writes PA `[04 07 00 01]` + ramp `0x04` verbatim (clone
       tolerates and needs it); SF byte is the true SF (see 13); LDRO off
       at SF11/250 (symbol time 8.2 ms < 16 ms).
+    - **SetPacketParams layout is `[Preamble(2), HeaderType, PayloadLen,
+      CRC, IQ]`** — 6 bytes, NO CR byte (CR belongs to SetModulationParams;
+      inserting one shifts CRC into the IQ slot and the sync, silently
+      killing TX), and no sync word (POR default 0x344 stands). The length
+      must be re-issued with the real frame size before *every* WriteBuf;
+      0xFF is for RX only.
+    - The native stack (rr-sx1262 + rr-daemon), rebuilt on this ground
+      truth (CS toggle, drain, 6-byte PktP + per-frame length, RadioLib
+      bring-up/TX ordering incl. the unknown 0x00/0x07/0x11/0x88/0x89/0x93
+      commands and reg writes 0x0740/0x0736/0x08E7/0x0889), is now heard
+      mesh-side too: 6 direct receptions across 3 gateways, 2026-11-22.
     - Clone-only bring-up extras worth copying: reg 0x0704/0x0736/0x08D8/
       0x08E7 writes, opcodes 0x93/0x88/0x89/0x11 with their payloads; see
       the trace decode in commit history / `rr-spike --replay`.

@@ -45,53 +45,17 @@ impl LoraBus for Ch341Bus {
 
     fn frame(
         &mut self,
-        cs: Pin,
+        _cs: Pin,
         out: &[u8],
         read_len: usize,
     ) -> Result<Vec<u8>, rr_sx1262::BusError> {
-        // CH341 0xA8 stream mode corrupts the last bit of the first clocked
-        // byte on this host, which breaks every SX126x opcode with LSB set.
-        // Odd opcodes therefore go bit-bang (slow, USB-per-edge); even
-        // opcodes keep the fast stream path. MISO from the chip appears one
-        // clock late, so bit-bang reads discard the first sample.
-        const SCK: Pin = 3;
-        const MOSI: Pin = 5;
-        const MISO: Pin = 7;
-        // 0xC0 GetStatus also uses the stream path's +1 alignment, which this
-        // bridge violates (replies on time); bit-bang keeps the read on-time.
-        let bang = out.first().is_some_and(|b| b & 1 != 0 || *b == 0xC0);
-        self.gpio_write(cs, false)?;
-        let r = if !bang {
-            self.dev
-                .spi_frame(out, read_len)
-                .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
-        } else {
-            let w = self
-                .dev
-                .bit_bang_bytes(SCK, MOSI, out)
-                .map_err(|e| rr_sx1262::BusError::Io(e.to_string()));
-            match w {
-                Ok(()) if read_len == 0 => Ok(Vec::new()),
-                Ok(()) => {
-                    let mut raw = Vec::with_capacity(read_len + 1);
-                    for _ in 0..read_len + 1 {
-                        let mut byte = 0u8;
-                        for i in (0..8).rev() {
-                            self.gpio_write(SCK, true)?;
-                            if self.gpio_read(MISO)? {
-                                byte |= 1 << i;
-                            }
-                            self.gpio_write(SCK, false)?;
-                        }
-                        raw.push(byte);
-                    }
-                    Ok(raw[1..].to_vec())
-                }
-                Err(e) => Err(e),
-            }
-        };
-        self.gpio_write(cs, true)?;
-        r
+        // CS is owned by the transport: rr-ch341::spi_frame brackets every
+        // frame with a GPIO0 low->high toggle (commands latch on the CS
+        // rising edge, PLAN §1.3-15). The bit-bang detour for odd opcodes
+        // is retired — the "LSB glitch" was really the missing toggle.
+        self.dev
+            .spi_frame(out, read_len)
+            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
     }
 }
 

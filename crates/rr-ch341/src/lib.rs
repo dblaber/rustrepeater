@@ -130,6 +130,16 @@ impl Ch341 {
         }
     }
 
+    /// The CH341 answers EVERY EP2 OUT packet with an equal-length IN echo
+    /// (§1.3-15). Unread echoes eventually stall the bridge, so every write
+    /// path must drain its own response.
+    fn drain_len(&self, n: usize) {
+        let mut buf = vec![0u8; n];
+        let _ = self
+            .handle
+            .read_bulk(EP_IN, &mut buf, Duration::from_millis(50));
+    }
+
     fn write_all(&self, payload: &[u8]) -> Result<()> {
         let mut off = 0;
         while off < payload.len() {
@@ -182,7 +192,9 @@ impl Ch341 {
             cmd.push(STM_DIR | (d as u8 & 0x3F));
         }
         cmd.push(STM_END);
-        self.write_all(&cmd)
+        self.write_all(&cmd)?;
+        self.drain_len(cmd.len());
+        Ok(())
     }
 
     /// Emit raw EP2 bytes verbatim (no header, no byte reversal), then drain
@@ -251,13 +263,19 @@ impl Ch341 {
         })
     }
 
-    /// One SPI transaction: clock `out`, then clock `read_len` extra bytes
-    /// while capturing MISO. Returns the reversed bytes read during the
-    /// padding phase (or, when `read_len == 0`, the reversed MISO for `out`).
-    ///
-    /// Chip select is NOT managed here; callers assert CS around the whole
-    /// sequence (SX1262 tolerates clock pauses between USB packets).
+    /// One SPI transaction bracketed by a CS (GPIO0) low→high toggle: the
+    /// SX1262 latches commands on the CS rising edge, so every frame must be
+    /// clocked with CS low and released after (§1.3-15). Clocks `out`, then
+    /// `read_len` extra bytes while capturing MISO; returns the reversed MISO
+    /// from the padding phase (or of `out` when `read_len == 0`).
     pub fn spi_frame(&self, out: &[u8], read_len: usize) -> Result<Vec<u8>> {
+        self.uio_stream(Some(self.gpio_out & !1), Some(self.gpio_dir))?;
+        let r = self.spi_frame_inner(out, read_len);
+        self.uio_stream(Some(self.gpio_out | 1), Some(self.gpio_dir))?;
+        r
+    }
+
+    fn spi_frame_inner(&self, out: &[u8], read_len: usize) -> Result<Vec<u8>> {
         let mut miso: Vec<u8> = Vec::with_capacity(out.len() + read_len);
         // The chip returns one stale/undriven byte (0xAA) at the start of the
         // MISO stream; clock one extra filler byte so real data aligns.
@@ -288,8 +306,8 @@ impl Ch341 {
     }
 
     /// Clock `bytes` MSB-first by toggling `sck`/`mosi` pins directly.
-    /// Slower than [`spi_frame`] but avoids the first-byte stream-mode glitch
-    /// on some hosts. CS must be asserted by the caller around the sequence.
+    /// Legacy lab tool from the (retracted, §1.3-1) "LSB glitch" era; the
+    /// CS-fixed `spi_frame` stream path is the supported one.
     pub fn bit_bang_bytes(&mut self, sck: Pin, mosi: Pin, bytes: &[u8]) -> Result<()> {
         self.gpio_set(sck, false)?;
         for &b in bytes {

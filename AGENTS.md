@@ -19,9 +19,11 @@ TX verified on hardware (TxDone + correct 895 ms SF11 airtime).
 **2026-11-22 breakthrough:** a byte-exact replay of a meshtasticd USB wire
 trace (`rr-spike --replay`) got !f00d1a2b heard directly by 3 gateways —
 root causes were the missing per-command **CS toggle** and unread **CH341
-IN echoes** (§1.3-15). Landing those in the transport + driver is the
-current task; re-verify with `tx-test` + gateway DB, then live RX (bench
-still hears zero — §1.3-12). Check PLAN.md §4 for the roadmap.
+IN echoes** (§1.3-15). Both landed in the transport, and the driver/daemon
+now mirror the RadioLib sequences (6-byte SetPacketParams + per-frame
+length!) — `tx-test` is heard mesh-side too (6 direct, 3 gateways).
+Next: live RX verification (bench still hears zero — §1.3-12), then the
+approved modular refactor. Check PLAN.md §4 for the roadmap.
 
 ## Commands
 
@@ -46,8 +48,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
     latch on the rising edge; our stack never touched CS → nothing ever
     latched), and the CH341 echoes every EP2 OUT on IN — unread echoes
     stall the bridge. The old "LSB glitch / bit-bang odd opcodes" theory
-    is RETRACTED; retire the bit-bang routing once the CS-fixed stream
-    path passes the probe suite.
+    is RETRACTED; the bit-bang routing is retired (2026-11-22) — all
+    commands go through the CS-bracketed 0xA8 stream path now.
 2. **Unaddressed reads** (GetIrqStatus/GetErrorStatus) return data two
    bytes deeper than addressed reads; `rr-sx1262` pads +4 and slices
    `[2..4]` for those. Addressed reads use the +1 pad + slice.

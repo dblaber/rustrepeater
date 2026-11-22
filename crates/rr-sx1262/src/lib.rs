@@ -185,10 +185,13 @@ pub struct Sx1262<B: LoraBus> {
     pub reset: Pin,
     pub busy: Pin,
     /// Added to `LoRaParams::sf` before writing SetModulationParams.
-    /// The bench E22 module (clone/SX1261-class silicon) runs one SF lower
-    /// than written: bias +1 restores true SF (verified by measured TX
-    /// airtime, PLAN.md §1.3-13). 0 = genuine SX1262 behavior.
+    /// Keep 0 — the "runs one SF low" theory was disproven against the
+    /// meshtasticd wire trace (§1.3-13 retracted, §1.3-15).
     pub sf_bias: i8,
+    /// Last params passed to [`Self::set_lora_params`], so per-frame
+    /// payload-length updates can re-issue SetPacketParams (TX requires
+    /// the length — RadioLib rewrites it before every WriteBuf).
+    params: Option<LoRaParams>,
 }
 
 impl<B: LoraBus> Sx1262<B> {
@@ -199,6 +202,7 @@ impl<B: LoraBus> Sx1262<B> {
             reset,
             busy,
             sf_bias: 0,
+            params: None,
         };
         r.bus.gpio_dir(r.cs, true).map_err(Error::Bus)?;
         r.bus.gpio_dir(r.reset, true).map_err(Error::Bus)?;
@@ -210,6 +214,18 @@ impl<B: LoraBus> Sx1262<B> {
 
     pub fn bus(&mut self) -> &mut B {
         &mut self.bus
+    }
+
+    /// Exposes raw opcodes for the commands RadioLib emits that the clean
+    /// driver API does not model (clone-only set, PLAN §1.3-15).
+    pub fn raw_cmd(&mut self, opcode: u8, args: &[u8]) -> Result<()> {
+        self.cmd(opcode, args)
+    }
+
+    /// TX one-shot exactly as RadioLib sends it: timeout field 0x000000
+    /// (§1.3-15); completion is detected via DIO1, as everywhere else.
+    pub fn set_tx_md(&mut self) -> Result<()> {
+        self.cmd(OP_SET_TX, &[0x00, 0x00, 0x00])
     }
 
     fn cmd(&mut self, opcode: u8, args: &[u8]) -> Result<()> {
@@ -365,34 +381,42 @@ impl<B: LoraBus> Sx1262<B> {
         }
         let sf_byte = (i16::from(p.sf) + i16::from(self.sf_bias)).clamp(5, 12) as u8;
         self.cmd(OP_SET_MODULATION, &[sf_byte, bw, cr, p.ldro_auto() as u8])?;
+        self.params = Some(LoRaParams {
+            payload_len: p.payload_len,
+            ..*p
+        });
         self.set_packet_params(p)
     }
 
-    /// SetPacketParams only (no modulation change).
-    /// Datasheet layout: preamble(2) hdr_type(1) payload_len(1) CR(1)
-    /// CRC(1) IQ_invert(1) sync_word(2).  Missing the CR byte and the
-    /// sync word made every frame invisible to the mesh (chip default
-    /// 0x12 vs Meshtastic's 0x142).
+    /// Re-issue SetPacketParams with a new payload length (call before every
+    /// TX WriteBuf; leave RX at 0xFF).
+    pub fn set_payload_len(&mut self, len: u8) -> Result<()> {
+        let mut p = self.params.ok_or(Error::BadArg("set_lora_params first"))?;
+        p.payload_len = len;
+        self.set_packet_params(&p)
+    }
+
+    /// SetPacketParams only (no modulation change; CR lives in
+    /// SetModulationParams, NOT here). Byte-exact vs the meshtasticd wire
+    /// trace (§1.3-15): `[Preamble(2), HeaderType, PayloadLen, CRC, IQ]`,
+    /// optional trailing sync word — RadioLib sends 6 bytes and leaves the
+    /// POR default sync 0x344 in place. An inserted CR byte shifts CRC into
+    /// the IQ slot (inverted IQ!) and the sync, making TX invisible.
     pub fn set_packet_params(&mut self, p: &LoRaParams) -> Result<()> {
         let pre = p.preamble;
-        let cr = match p.cr {
-            5..=8 => p.cr - 4,
-            _ => return Err(Error::BadArg("cr must be 5..=8")),
-        };
-        self.cmd(
-            OP_SET_PACKET_PARAMS,
-            &[
-                (pre >> 8) as u8,
-                pre as u8,
-                HeaderType::Explicit as u8,
-                p.payload_len,
-                cr,
-                p.crc as u8,
-                p.invert_iq as u8,
-                (p.sync_word >> 8) as u8,
-                p.sync_word as u8,
-            ],
-        )
+        let mut buf = vec![
+            (pre >> 8) as u8,
+            pre as u8,
+            HeaderType::Explicit as u8,
+            p.payload_len,
+            p.crc as u8,
+            p.invert_iq as u8,
+        ];
+        if p.sync_word != 0x0344 {
+            buf.push((p.sync_word >> 8) as u8);
+            buf.push(p.sync_word as u8);
+        }
+        self.cmd(OP_SET_PACKET_PARAMS, &buf)
     }
 
     /// Raw SetModulationParams (labs/diagnostics: override BW code etc.).
@@ -467,6 +491,13 @@ impl<B: LoraBus> Sx1262<B> {
         // Standby resets the RX gain reg to power-saving (deaf); re-boost it
         // on every RX entry (matches openhop LoRaRF::request()).
         self.set_rx_gain_boosted()?;
+        // RadioLib RX-arm preamble, byte-exact from the meshtasticd wire
+        // trace (PLAN §1.3-15): DIO1 mask 0x0276/0x0200, buffer base 0/0,
+        // ClearIRQ 0x43FF, then the 0x11 filler command.
+        self.cmd(OP_SET_DIO_IRQ_PARAMS, &[0x02, 0x76, 0x00, 0x02, 0, 0, 0, 0])?;
+        self.cmd(OP_SET_BUFFER_BASE_ADDR, &[0x00, 0x00])?;
+        self.cmd(OP_CLEAR_IRQ_STATUS, &[0x43, 0xFF])?;
+        self.cmd(0x11, &[0x00, 0x00])?;
         if timeout_ms == u32::MAX {
             return self.cmd(OP_SET_RX, &[0xFF, 0xFF, 0xFF]);
         }
