@@ -32,14 +32,14 @@ usage: rr-cli listen [flags]
   --count <n>        exit after N shown frames   (default: 0 = no early exit)
   --channel <name>   channel name for the hash   (default: LongFast)
   --psk <base64>     16 or 32 byte PSK           (default: firmware default)
-  --mc-secret <b64>  MeshCore group secret to decrypt (name=b64 also accepted)
+  --mc-secret <s>    MeshCore group secret, hex or b64 (name= prefix ok)
   --no-decrypt       skip channel decryption
   --from <hex>       only show frames from this node (meshtastic only)
   --raw              hex-dump every frame
   --debug-phy        also print phy-err (CRC/header) frames, not just count
   --freq <hz> --sf <n> --bw <khz> --cr <n>       (default MT: 906875000/11/250/5,
                                                  default MC: 910525000/7/62/5)
-  --sync-word <hex>  LoRa sync word              (default: 0x344)
+  --sync-word <hex>  LoRa sync word              (default: 0x344 — MC SX1262 nets use it too)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning";
 
 enum Dec {
@@ -188,14 +188,7 @@ pub fn run() -> Result<()> {
     } else if is_mc {
         match a.flag("--mc-secret") {
             Some(s) => {
-                let (name, b64) = s.split_once('=').unwrap_or(("mc", s.as_str()));
-                use base64::Engine as _;
-                let secret = base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .context("--mc-secret: bad base64")?;
-                if secret.len() != 16 && secret.len() != 32 {
-                    anyhow::bail!("--mc-secret must decode to 16 or 32 bytes");
-                }
+                let (name, secret) = args::parse_channel_secret(&s)?;
                 let (a16, full) = rr_meshcore::channel::channel_hash_variants(&secret);
                 println!("mc channel {name:?} hash={a16:02X} — decryption armed");
                 Some(Dec::Mc {

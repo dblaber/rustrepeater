@@ -24,6 +24,7 @@ freq_hz = 910_525_000
 bw_khz = 62
 sf = 7
 cr = 5
+sync_word = 836         # 0x344 (POR default; MC SX1262 nets keep it)
 dwell_ms = 1500
 
 [duty]

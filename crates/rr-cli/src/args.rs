@@ -61,6 +61,34 @@ pub fn parse_hex_u32(s: &str) -> Result<u32> {
     u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).with_context(|| format!("{s:?}"))
 }
 
+/// Parse `name=<hex-or-b64>` (name optional) into (name, 16/32-byte key).
+/// Hex is tried first: hex strings are valid base64 alphabet, and only the
+/// correct interpretation yields 16/32 bytes.
+pub fn parse_channel_secret(s: &str) -> Result<(String, Vec<u8>)> {
+    let (name, mat) = s.split_once('=').unwrap_or(("mc", s));
+    let mat = mat.trim().trim_start_matches("0x");
+    let from_hex = if mat.len() % 2 == 0 {
+        (0..mat.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&mat[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .filter(|v| v.len() == 16 || v.len() == 32)
+    } else {
+        None
+    };
+    let raw = match from_hex {
+        Some(v) => v,
+        None => base64::engine::general_purpose::STANDARD
+            .decode(mat)
+            .context("secret: not b64 or hex")?,
+    };
+    if raw.len() != 16 && raw.len() != 32 {
+        anyhow::bail!("secret must decode to 16 or 32 bytes");
+    }
+    Ok((name.to_string(), raw))
+}
+
 pub fn psk_from(flags: &HashMap<String, String>) -> Result<Vec<u8>> {
     let b64 = flags
         .get("--psk")

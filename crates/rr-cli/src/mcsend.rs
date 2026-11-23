@@ -5,7 +5,6 @@
 //! model as the firmware. Flood-routed, payload ver 1, empty path.
 
 use anyhow::{Context, Result};
-use base64::Engine as _;
 use rr_meshcore::{build_flood_frame, channel};
 use rr_radio::{airtime_of, open_radio, tx_frame, RadioSpec, SlotSpec};
 
@@ -28,29 +27,10 @@ usage: rr-cli mc-send [flags] <text...>
   --count <n>        frames to send, unique timestamps (default: 2)
   --gap-ms <n>       gap between frames                  (default: 500)
   --freq <hz> --sf <n> --bw <khz> --cr <n>               (default: 910525000/7/62/5)
-  --sync-word <hex>  LoRa sync word            (default: 0x344; SX127x nets: 0x34)
+  --sync-word <hex>  LoRa sync word      (default: 0x34 — net-verified; SX1262-only nets: 0x344)
   --preamble <n>     preamble chips            (default: 32 — MC SF<=8 value)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning
   --debug-hex        print the on-air frame";
-
-fn parse_secret(s: &str) -> Result<(String, Vec<u8>)> {
-    let (name, mat) = s.split_once('=').unwrap_or(("mc", s));
-    let raw = match base64::engine::general_purpose::STANDARD.decode(mat.trim()) {
-        Ok(v) => v,
-        Err(_) => {
-            let h = mat.trim().trim_start_matches("0x");
-            (0..h.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&h[i..i + 2], 16))
-                .collect::<Result<Vec<_>, _>>()
-                .context("--mc-secret: not b64 or hex")?
-        }
-    };
-    if raw.len() != 16 && raw.len() != 32 {
-        anyhow::bail!("--mc-secret must decode to 16 or 32 bytes");
-    }
-    Ok((name.to_string(), raw))
-}
 
 pub fn run() -> Result<()> {
     let mut with_value: Vec<&str> = WITH_VALUE.to_vec();
@@ -63,7 +43,7 @@ pub fn run() -> Result<()> {
     let secret_s = a
         .flag("--mc-secret")
         .context("--mc-secret is required\n{USAGE}")?;
-    let (_chan_name, secret) = parse_secret(&secret_s)?;
+    let (_chan_name, secret) = args::parse_channel_secret(&secret_s)?;
     let sender = a.flag("--mc-name").unwrap_or_else(|| "rustrepeater".into());
 
     let spec = RadioSpec {
@@ -85,7 +65,7 @@ pub fn run() -> Result<()> {
                 .flag("--sync-word")
                 .map(|s| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16))
                 .transpose()?
-                .unwrap_or(0x344),
+                .unwrap_or(0x34),
         },
         ..args::radio_spec(&a)?
     };
