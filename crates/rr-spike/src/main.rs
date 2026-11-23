@@ -587,6 +587,7 @@ fn main() {
             payload_len: 255,
             crc: true,
             invert_iq: false,
+            ldro_override: None,
             sync_word: 0x344,
         };
         r.set_lora_params(&p).ok();
@@ -716,6 +717,7 @@ fn main() {
             payload_len: 64,
             crc: true,
             invert_iq: false,
+            ldro_override: None,
             sync_word: 0x344,
         };
         r.set_lora_params(&p).ok();
@@ -832,6 +834,7 @@ fn main() {
         crc: true,
         invert_iq: false,
         sync_word: 0x344,
+        ldro_override: None,
     };
     if let Err(e) = radio.set_rf_frequency(params.freq_hz) {
         println!("[FAIL] radio.set_rf_frequency(params.freq_hz): {e}");

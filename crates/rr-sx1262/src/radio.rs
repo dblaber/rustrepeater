@@ -42,6 +42,10 @@ pub struct LoRaParams {
     pub invert_iq: bool,
     /// LoRa sync word; Meshtastic public network = 0x344, private = 0x142.
     pub sync_word: u16,
+    /// Force LDRO on/off regardless of symbol time (None = auto ≥16 ms).
+    /// MeshCore nets run LDRO-OFF (RadioLib never auto-sets it) even at
+    /// SF11/62.5k — bench-verified 2026-11-22.
+    pub ldro_override: Option<bool>,
 }
 
 impl LoRaParams {
@@ -277,7 +281,8 @@ impl<B: LoraBus> Sx1262<B> {
             return Err(Error::BadArg("sf must be 5..=12"));
         }
         let sf_byte = (i16::from(p.sf) + i16::from(self.sf_bias)).clamp(5, 12) as u8;
-        self.cmd(OP_SET_MODULATION, &[sf_byte, bw, cr, p.ldro_auto() as u8])?;
+        let ldro = p.ldro_override.unwrap_or_else(|| p.ldro_auto());
+        self.cmd(OP_SET_MODULATION, &[sf_byte, bw, cr, ldro as u8])?;
         self.params = Some(LoRaParams {
             payload_len: p.payload_len,
             ..*p

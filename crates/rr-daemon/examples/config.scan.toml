@@ -22,9 +22,10 @@ name = "meshcore-us"
 protocol = "meshcore"
 freq_hz = 910_525_000
 bw_khz = 62
-sf = 7
+sf = 11
 cr = 5
-sync_word = 836         # 0x344 (POR default; MC SX1262 nets keep it)
+ldro = "off"            # MeshCore/RadioLib nets never set LDRO — bench-verified
+sync_word = 836         # 0x344 (POR default; clone ignores sync writes anyway)
 dwell_ms = 1500
 
 [duty]

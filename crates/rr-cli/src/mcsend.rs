@@ -26,9 +26,9 @@ usage: rr-cli mc-send [flags] <text...>
   --mc-name <name>   sender name shown in the message (default: rustrepeater)
   --count <n>        frames to send, unique timestamps (default: 2)
   --gap-ms <n>       gap between frames                  (default: 500)
-  --freq <hz> --sf <n> --bw <khz> --cr <n>               (default: 910525000/7/62/5)
+  --freq <hz> --sf <n> --bw <khz> --cr <n>               (default: 910525000/11/62/5 — the bench-verified local net)
   --sync-word <hex>  LoRa sync word      (default: 0x34 — net-verified; SX1262-only nets: 0x344)
-  --preamble <n>     preamble chips            (default: 32 — MC SF<=8 value)
+  --preamble <n>     preamble chips  (default: 16 — MC preambleLengthForSF(SF>8))
   --usb <bus:addr>   pin the CH341 instead of auto-scanning
   --debug-hex        print the on-air frame";
 
@@ -54,18 +54,24 @@ pub fn run() -> Result<()> {
                 .transpose()?
                 .unwrap_or(910_525_000),
             bw_khz: a.flag("--bw").map(|s| s.parse()).transpose()?.unwrap_or(62),
-            sf: a.flag("--sf").map(|s| s.parse()).transpose()?.unwrap_or(7),
+            sf: a.flag("--sf").map(|s| s.parse()).transpose()?.unwrap_or(11),
             cr: a.flag("--cr").map(|s| s.parse()).transpose()?.unwrap_or(5),
             preamble: a
                 .flag("--preamble")
                 .map(|s| s.parse())
                 .transpose()?
-                .unwrap_or(32),
+                .unwrap_or(16),
             sync_word: a
                 .flag("--sync-word")
                 .map(|s| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16))
                 .transpose()?
-                .unwrap_or(0x34),
+                .unwrap_or(0x344),
+            ldro: match a.flag("--ldro").map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("on") | Some("1") | Some("true") => Some(true),
+                Some("auto") => None,
+                Some("off") | Some("0") | Some("false") | None => Some(false),
+                Some(other) => anyhow::bail!("--ldro: want on|off|auto, got {other:?}"),
+            },
         },
         ..args::radio_spec(&a)?
     };

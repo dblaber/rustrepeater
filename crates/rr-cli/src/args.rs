@@ -11,7 +11,7 @@ use rr_radio::{Pins, RadioSpec, SlotSpec, UsbMatch};
 /// Firmware default PSK for the primary channel: bytes 0x01..=0x10.
 pub const DEFAULT_PSK_B64: &str = "AQIDBAUGBwgJCgsMDQ4PEA==";
 
-pub const RADIO_FLAGS: &[&str] = &["--freq", "--sf", "--bw", "--cr", "--usb"];
+pub const RADIO_FLAGS: &[&str] = &["--freq", "--sf", "--bw", "--cr", "--ldro", "--usb"];
 
 pub struct Args {
     pub flags: HashMap<String, String>,
@@ -145,6 +145,18 @@ pub fn radio_spec(args: &Args) -> Result<RadioSpec> {
                 .unwrap_or(5),
             preamble: 16,
             sync_word: 0x344,
+            ldro: match args
+                .flag("--ldro")
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("on") | Some("1") | Some("true") => Some(true),
+                Some("off") | Some("0") | Some("false") => Some(false),
+                Some("auto") | None => None,
+                Some(other) => {
+                    anyhow::bail!("--ldro: want on|off|auto, got {other:?}");
+                }
+            },
         },
     })
 }

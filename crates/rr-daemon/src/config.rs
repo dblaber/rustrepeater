@@ -171,9 +171,35 @@ pub struct Slot {
     /// LoRa sync word: Meshtastic public 0x344, private 0x142.
     #[serde(default = "default_sync_word")]
     pub sync_word: u16,
+    /// LDRO policy: "auto" (default), "on", "off". MeshCore slots default
+    /// to "off" (RadioLib nets never set LDRO; bench-verified SF11/62.5k).
+    #[serde(default)]
+    pub ldro: Option<String>,
     /// RX dwell before switching to the next slot (Phase 2 scan loop).
     #[serde(default = "default_dwell_ms")]
     pub dwell_ms: u64,
+}
+
+impl Slot {
+    /// Effective LDRO for this slot: explicit setting, else protocol
+    /// default (meshcore = off, meshtastic = auto).
+    pub fn ldro(&self) -> Option<bool> {
+        match self.ldro.as_deref() {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            Some("auto") | None => {
+                if self.protocol == "meshcore" {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Some(other) => {
+                eprintln!("slot {:?}: unknown ldro {other:?} (auto|on|off)", self.name);
+                None
+            }
+        }
+    }
 }
 
 fn default_dwell_ms() -> u64 {
@@ -261,6 +287,7 @@ impl Config {
                 cr: self.slot.cr,
                 preamble: self.slot.preamble,
                 sync_word: self.slot.sync_word,
+                ldro: self.slot.ldro(),
             },
         }
     }

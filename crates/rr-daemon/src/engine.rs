@@ -38,6 +38,7 @@ fn slot_params(s: &Slot) -> LoRaParams {
         crc: true,
         invert_iq: false,
         sync_word: s.sync_word,
+        ldro_override: s.ldro(),
     }
 }
 

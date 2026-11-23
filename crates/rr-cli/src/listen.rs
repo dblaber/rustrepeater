@@ -38,7 +38,7 @@ usage: rr-cli listen [flags]
   --raw              hex-dump every frame
   --debug-phy        also print phy-err (CRC/header) frames, not just count
   --freq <hz> --sf <n> --bw <khz> --cr <n>       (default MT: 906875000/11/250/5,
-                                                 default MC: 910525000/7/62/5)
+                                                 default MC: 910525000/11/62/5, LDRO off)
   --sync-word <hex>  LoRa sync word              (default: 0x344 — MC SX1262 nets use it too)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning";
 
@@ -213,13 +213,16 @@ pub fn run() -> Result<()> {
             spec.slot.freq_hz = 910_525_000;
         }
         if a.flag("--sf").is_none() {
-            spec.slot.sf = 7;
+            spec.slot.sf = 11;
         }
         if a.flag("--bw").is_none() {
             spec.slot.bw_khz = 62;
         }
         if a.flag("--cr").is_none() {
             spec.slot.cr = 5;
+        }
+        if a.flag("--sync-word").is_none() && a.flag("--ldro").is_none() {
+            spec.slot.ldro = Some(false); // MC nets never set LDRO (bench-verified)
         }
     }
     if let Some(sw) = a.flag("--sync-word") {

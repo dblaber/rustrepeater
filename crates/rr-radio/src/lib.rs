@@ -85,6 +85,10 @@ pub struct SlotSpec {
     pub preamble: u16,
     /// LoRa sync word: Meshtastic public 0x344, private 0x142.
     pub sync_word: u16,
+    /// LDRO policy: None = auto (symbol ≥16 ms); MeshCore slots force
+    /// Some(false) — RadioLib-based MC nets never set LDRO, even at
+    /// SF11/62.5k (bench-verified: LDRO-on RX = preamble+hdr-err only).
+    pub ldro: Option<bool>,
 }
 
 impl Default for SlotSpec {
@@ -97,6 +101,7 @@ impl Default for SlotSpec {
             cr: 5,
             preamble: 16,
             sync_word: 0x344,
+            ldro: None,
         }
     }
 }
@@ -122,6 +127,7 @@ pub fn lora_params(spec: &RadioSpec) -> LoRaParams {
         crc: true,
         invert_iq: false,
         sync_word: spec.slot.sync_word,
+        ldro_override: spec.slot.ldro,
     }
 }
 
@@ -134,7 +140,9 @@ pub fn airtime_of(spec: &RadioSpec, frame_len: usize) -> Duration {
             cr: spec.slot.cr,
             preamble: spec.slot.preamble,
             crc: true,
-            ldro: (1_000_000u64 << spec.slot.sf) / (spec.slot.bw_khz as u64 * 1000) >= 16_000,
+            ldro: spec.slot.ldro.unwrap_or(
+                (1_000_000u64 << spec.slot.sf) / (spec.slot.bw_khz as u64 * 1000) >= 16_000,
+            ),
             explicit_header: true,
         },
     );
