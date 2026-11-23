@@ -28,11 +28,10 @@ so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). 2b multi-slot
 engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 is deliberately NOT enabled (flood-forward risk on live MC nets). On-air
-MC validation BLOCKED: 9+ min across sync 0x344/0x34 at 910.525/SF7/62.5
-(plus SF11/250 control) heard zero frames while 906.875 decoded 26/120 s
-— no MC RF at the bench; the user's "in range" traffic is internet-bridged.
-Verify MC RX/TX only when a physical MC node sits next to the bench.
-Check PLAN.md §4 for the roadmap.
+MC RX params validated: SF11/62.5k LDRO-off decodes the local net
+(openhop ref capture); our stack matches it since 7e99e8e — final
+user-side RX/TX confirmation with `rr-cli listen/mc-send` pending (user
+asleep). Check PLAN.md §4 for the roadmap.
 
 ## Commands
 
@@ -102,6 +101,24 @@ All in PLAN.md §1.3; highlights that bite hardest:
      but never fires CADDone/CadDetected (register or DIO1); chip idles at
      FS. Phase-2 slot scan = time-sliced RX dwell (RxDone is sync-word
      filtered → self-classifying), not CAD. Do not re-probe CAD.
+
+ 14. **Clone IGNORES the sync-word bytes of SetPacketParams** (§1.3-18):
+     every TX/RX runs on POR sync 0x3444 regardless of the requested word
+     (bad-sync 0x142 still decoded 26/180 s live MT frames). The 0x0740
+     register write (bring-up `[24 B4]`) is likewise ineffective — the
+     clone is sync-locked to 0x3444. SX1276-era nets (0x34 → 0x3434 on
+     air) are therefore UNREACHABLE for RX on this clone.
+ 15. **Clone HONORS the LDRO bit** (SMP byte3, §1.3-19): openhop control
+     at SF11/250 — LDRO-forced-on heard only preamble+hdr-err (0x0024)
+     vs 26 decodes with LDRO-off. Our `ldro_auto()` encoding (byte3=1
+     when symbol ≥16 ms) matches openhop's `LDRO_ON=0x01`.
+ 16. **MeshCore nets run LDRO-OFF even at SF11/62.5k** (RadioLib never
+     auto-sets LDRO; §4): bench-verified 2026-11-22 — the local net is
+     910.525/SF11/62.5/CR5 LDRO-off, sync 0x3444; first MeshCore frames
+     decoded on-air (openhop ref-driver capture: two GRP_TXT flood
+     frames, dmb hash 0x4D). LDRO-on RX on the same net = preamble-only.
+     The earlier "SF7 net" / "net on 0x34" reports were stale-echo
+     artifacts — retract them.
 
 ## Code map
 

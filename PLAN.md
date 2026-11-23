@@ -378,10 +378,15 @@ for the UI (openhop pattern).
   byte = sha256(secret16)[0]; packet dedup hash = sha256(type||payload)[..8].
   USA preset (api.meshcore.nz, 2026-11): 910.525 MHz SF7/62.5k/CR5.
   RX path + unit tests landed (`rr-meshcore`, engine `mc` lines,
-  `rr-cli listen --protocol meshcore`); on-air MC validation BLOCKED —
-  zero frames at 910.525 SF7/62.5 (sync 0x344 and 0x34) or SF11/250
-  while 906.875 decoded normally: no MC RF at the bench, relay TX
-  deliberately NOT enabled (flood-forward risk), see AGENTS.
+  `rr-cli listen --protocol meshcore`); on-air MC validation done in
+  two stages: (1) zero frames at 910.525 SF7/62.5 — the "SF7" preset
+  was a stale-echo artifact, the local net is **SF11/62.5 LDRO-OFF**
+  (RadioLib never auto-sets LDRO; LDRO-on RX = preamble+hdr-err only);
+  (2) first MeshCore frames decoded on-air 2026-11-22 via the openhop
+  ref driver at those params (two GRP_TXT flood frames, dmb hash 4D);
+  our stack runs the identical modem config since 7e99e8e (`ldro`
+  slot policy, `--ldro` flag) — final user-side RX/TX confirm pending.
+  Relay TX deliberately NOT enabled (flood-forward risk), see AGENTS.
 
 **Phase 3 — multi-radio fabric**
 - 2nd/3rd radio tasks; CH341 by bus/address; explicit bridge policy (freq-shift
