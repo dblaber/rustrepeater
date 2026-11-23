@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const LOG_CAP: usize = 200;
 
 /// One captured event (RX line, TX line, state change).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogEvent {
     pub ts: u64,
     pub kind: String,
@@ -94,6 +94,19 @@ impl Shared {
 
     pub fn set_stats(&self, s: StatsView) {
         *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = s;
+    }
+
+    /// Last `n` events, oldest first (for state persistence).
+    pub fn log_snapshot(&self, n: usize) -> Vec<LogEvent> {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        log.iter()
+            .rev()
+            .take(n)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
     }
 
     pub fn park_tx(&self, req: TxRequest) {

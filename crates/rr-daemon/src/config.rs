@@ -30,6 +30,16 @@ pub struct Config {
     /// Companion socket (disabled when absent).
     #[serde(default)]
     pub server: ServerConf,
+    /// State persistence (disabled when absent).
+    #[serde(default)]
+    pub state: StateConf,
+}
+
+/// State persistence config: `path` absent → disabled.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct StateConf {
+    pub path: Option<String>,
 }
 
 /// Companion socket config: `port` absent → server disabled.

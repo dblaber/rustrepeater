@@ -67,6 +67,16 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         cfg.relay.seen_capacity,
         Duration::from_secs(cfg.relay.seen_ttl_s),
     );
+    if let Some(path) = &cfg.state.path {
+        let st = crate::state::load(path);
+        let unix = crate::state::unix_now();
+        seen.restore(&st.seen, Instant::now(), unix);
+        println!(
+            "state restored from {path}: {} seen entries, {} events",
+            st.seen.len(),
+            st.log.len()
+        );
+    }
     let (window, pct) = cfg.duty.budget();
     let mut budget = DutyBudget::new(window, pct);
     let mut queue = TxQueue::new(cfg.relay.queue_depth);
@@ -209,6 +219,15 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                     queue.len(),
                     stats.slot_switches
                 );
+                if let Some(path) = &cfg.state.path {
+                    let st = crate::state::StateFile {
+                        seen: seen.snapshot(),
+                        log: shared.map(|s| s.log_snapshot(100)).unwrap_or_default(),
+                    };
+                    if let Err(e) = crate::state::save(path, &st) {
+                        eprintln!("state save failed: {e}");
+                    }
+                }
             }
             // Time-sliced scan: switch on dwell expiry while the slot is
             // idle (never mid-packet — we only get here with no IRQ event).

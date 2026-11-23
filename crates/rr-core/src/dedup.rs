@@ -9,6 +9,8 @@ struct Entry {
     from: u32,
     id: u32,
     at: Instant,
+    /// Wall-clock seconds the packet was heard, for state persistence.
+    unix: u64,
 }
 
 pub struct SeenCache {
@@ -28,12 +30,23 @@ impl SeenCache {
 
     /// True if this packet has *not* been seen recently (and records it).
     pub fn check_and_record(&mut self, from: u32, id: u32, now: Instant) -> bool {
+        self.check_and_record_unix(from, id, now, unix_now())
+    }
+
+    /// As [`Self::check_and_record`], with an explicit wall-clock stamp so
+    /// persisted state survives process restarts.
+    pub fn check_and_record_unix(&mut self, from: u32, id: u32, now: Instant, unix: u64) -> bool {
         for e in &self.ring {
             if e.from == from && e.id == id && now.duration_since(e.at) <= self.ttl {
                 return false;
             }
         }
-        let entry = Entry { from, id, at: now };
+        let entry = Entry {
+            from,
+            id,
+            at: now,
+            unix,
+        };
         if self.ring.len() < self.ring.capacity() {
             self.ring.push(entry);
         } else {
@@ -50,11 +63,62 @@ impl SeenCache {
     pub fn is_empty(&self) -> bool {
         self.ring.is_empty()
     }
+
+    /// `(from, id, unix-secs)` snapshot for state persistence.
+    pub fn snapshot(&self) -> Vec<(u32, u32, u64)> {
+        self.ring.iter().map(|e| (e.from, e.id, e.unix)).collect()
+    }
+
+    /// Restore a snapshot persisted by a previous run; drops anything
+    /// older than the TTL at load time (clocks provided by the caller).
+    pub fn restore(&mut self, entries: &[(u32, u32, u64)], now: Instant, unix_now: u64) {
+        let stale = self.ttl.as_secs();
+        self.ring.clear();
+        self.next = 0;
+        for &(from, id, unix) in entries {
+            if unix_now.saturating_sub(unix) <= stale {
+                self.ring.push(Entry {
+                    from,
+                    id,
+                    at: now,
+                    unix,
+                });
+            }
+        }
+        self.next = 0; // fresh start; ring fills in order
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_restore_roundtrip() {
+        use crate::dedup::unix_now;
+        let mut c = SeenCache::new(4, Duration::from_secs(600));
+        c.check_and_record(1, 10, Instant::now());
+        c.check_and_record(2, 20, Instant::now());
+        let snap = c.snapshot();
+        let mut d = SeenCache::new(4, Duration::from_secs(600));
+        d.restore(&snap, Instant::now(), unix_now());
+        assert_eq!(d.len(), 2);
+        assert!(!d.check_and_record(1, 10, Instant::now()));
+        let mut e = SeenCache::new(4, Duration::from_secs(600));
+        e.restore(
+            &[(9, 9, unix_now().saturating_sub(601))],
+            Instant::now(),
+            unix_now(),
+        );
+        assert!(e.is_empty());
+    }
 
     #[test]
     fn dedups_recent_and_admits_old() {

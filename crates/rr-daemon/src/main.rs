@@ -6,6 +6,7 @@
 mod config;
 mod engine;
 mod server;
+mod state;
 mod txtest;
 
 pub mod hex {
