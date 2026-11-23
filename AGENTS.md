@@ -143,14 +143,20 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `open_radio` (the *verified* bring-up sequence — do not clean up),
   `enter_rx`, `tx_frame`.
 - `crates/rr-daemon/src/` — `main.rs` (CLI), `config.rs` (TOML + mapping
-  to `rr_radio::RadioSpec`), `engine.rs` (relay/monitor loop, handle_rx),
-  `txtest.rs`.
+  to `rr_radio::RadioSpec`, `[[slots]]`/`[[mc_channels]]`/`ldro`),
+  `engine.rs` (relay/monitor scan loop, handle_rx, companion-socket TX
+  between dwells), `server.rs` (newline-JSON companion socket on
+  127.0.0.1 — `[server] port`; status/packets/send; `rr-cli ctl`
+  client), `txtest.rs`.
 - `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), subcommands
   `send` (Meshtastic TX; defaults US LongFast + firmware default PSK, so
-  `rr-cli send "text"` just works) and `listen` (slot-debug RX:
-  `--seconds/--count/--from/--raw/--psk`). Shared flag/radio plumbing in
-  `args.rs`; single slot today, repeatable `--slot` (MT+MC round-robin) is
-  the future hook.
+  `rr-cli send "text"` just works), `listen` (slot-debug RX:
+  `--seconds/--count/--from/--raw/--psk`), `mc-send` (MeshCore group
+  TX; defaults the bench-verified net: 910.525/SF11/62.5/CR5, LDRO
+  off) and `ctl` (client for the daemon companion socket: `status`,
+  `packets --n`, `send [--protocol]`). Shared flag/radio plumbing in
+  `args.rs`; single slot today, repeatable `--slot` (MT+MC round-robin)
+  is the future hook.
 - `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the
   full bring-up in the *verified order*; the other flags are diagnostics
   (`--cad` = Phase-2 CAD feasibility, see fact 13). When you learn

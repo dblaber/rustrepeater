@@ -365,7 +365,9 @@ for the UI (openhop pattern).
   dwell per slot, round-robin; a slot = {freq, SF/BW/CR, sync word,
   protocol codec}; RxDone self-classifies. MeshCore slot (adverts, flood
   relays, seen-ring, loop-detect, regions), PSK config, yayrf CLI over
-  local socket, state persist.
+  local socket (LANDED: companion socket `server.rs` — `[server] port`,
+  newline-JSON status/packets/send, TX executed between dwells by the
+  engine; `rr-cli ctl` client), state persist.
   Use `yayrf-sim` as regression harness (inject→expect).
   2c MeshCore facts (verified against upstream docs/Packet.h + the ramble
   Kotlin client): on-air blob `[header][tcode?][path_len][path][payload]`

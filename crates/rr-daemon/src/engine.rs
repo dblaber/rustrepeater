@@ -1,18 +1,22 @@
 //! Relay engine: the run/monitor main loop and per-frame RX handling.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rr_core::airtime::DutyBudget;
 use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
-use rr_meshtastic::{rebroadcast_verdict, RadioHeader, Verdict, HEADER_LEN};
+use rr_meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 use rr_sx1262::{IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
 
 use crate::config::{Config, Slot};
 use crate::hex;
+use crate::server;
+use rr_radio::Ch341Bus;
 use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
 use rr_sx1262::LoRaParams;
+use rr_sx1262::Sx1262;
 
 #[derive(Default)]
 pub struct Stats {
@@ -80,11 +84,19 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         let names: Vec<&str> = mc_chans.iter().map(|c| c.name.as_str()).collect();
         println!("mc channels armed for RX decrypt: {}", names.join(", "));
     }
+    let plan = cfg.scan_plan();
+    let shared = Arc::new(server::Shared::new(
+        plan.iter().map(|s| slot_row(s)).collect(),
+    ));
+    if let Some(port) = cfg.server.port {
+        server::start(port, shared.clone())
+            .unwrap_or_else(|e| eprintln!("companion socket disabled: {e}"));
+    }
+    let shared: Option<&server::Shared> = Some(&shared);
     let mut stats = Stats::default();
     let started = Instant::now();
     let mut last_report = started;
 
-    let plan = cfg.scan_plan();
     let multi = plan.len() > 1;
     println!(
         "[{}] {} MHz SF{}/{}k CR{} — relay backoff {} ms, budget {}%/{} s{}",
@@ -121,6 +133,31 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
 
     loop {
         let now = Instant::now();
+
+        // Companion-socket queued TX: one-shot frames between dwells
+        // (the radio belongs to the engine; see server.rs).
+        if let Some(req) = shared.as_ref().and_then(|s| s.take_tx()) {
+            let line = tx_from_socket(cfg, &mut radio, rxen_pin, &req);
+            match &line {
+                Ok(l) => {
+                    if let Some(s) = shared {
+                        s.push_tx("tx", l);
+                    }
+                    println!("{l}");
+                }
+                Err(e) => {
+                    stats.tx_err += 1;
+                    let line = format!("  tx-err {}: {e}", req.protocol);
+                    eprintln!("{line}");
+                    if let Some(s) = shared {
+                        s.push_tx("tx-err", &line);
+                    }
+                }
+            }
+            enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+            slot_deadline += Duration::from_millis(500);
+            continue;
+        }
 
         // TX first: queued relays whose backoff elapsed. Transmitting keeps
         // the current slot hot; the dwell is extended by the airtime cost.
@@ -204,9 +241,13 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
             } else {
                 String::new()
             };
-            println!(
-                "  phy-err irq={irq:#06X} rssi={rssi} snr={:.2} buf={blen}@{bptr:#04X} {dump}",
-                f64::from(snr4) / 4.0
+            emit(
+                shared,
+                "phy",
+                format!(
+                    "  phy-err irq={irq:#06X} rssi={rssi} snr={:.2} buf={blen}@{bptr:#04X} {dump}",
+                    f64::from(snr4) / 4.0
+                ),
             );
         } else if irq & IRQ_RX_DONE != 0 {
             let (len, offset) = radio.rx_buffer_status().unwrap_or((0, 0));
@@ -240,6 +281,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             my_id,
                             chan.as_ref(),
                             &mc_chans,
+                            shared,
                             &plan[idx].protocol,
                             &mut seen,
                             &mut budget,
@@ -250,6 +292,18 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             snr4,
                             monitor,
                         );
+                        if let Some(s) = shared {
+                            s.set_stats(server::StatsView {
+                                rx: stats.rx,
+                                mc_raw: stats.mc_raw,
+                                dup: stats.dup,
+                                skip: stats.skipped,
+                                relayed: stats.relayed,
+                                tx_err: stats.tx_err,
+                                crc_err: stats.crc_err,
+                                slot_switches: stats.slot_switches,
+                            });
+                        }
                         // Caught a frame: extend this slot's dwell to catch
                         // the rest of a burst before scanning away.
                         if multi {
@@ -278,6 +332,23 @@ struct McChan {
     hashes: [u8; 2],
 }
 
+fn slot_row(s: &Slot) -> server::SlotRow {
+    server::SlotRow {
+        name: s.name.clone(),
+        protocol: s.protocol.clone(),
+        freq_hz: s.freq_hz,
+        sf: s.sf,
+        bw_khz: s.bw_khz,
+        cr: s.cr,
+        ldro: match s.ldro() {
+            Some(true) => "on".into(),
+            Some(false) => "off".into(),
+            None => "auto".into(),
+        },
+        dwell_ms: s.dwell_ms,
+    }
+}
+
 fn load_mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
     cfg.mc_channels
         .iter()
@@ -301,6 +372,7 @@ fn handle_rx(
     my_id: Option<u32>,
     chan: Option<&(u8, Vec<u8>)>,
     mc_chans: &[McChan],
+    sink: Option<&server::Shared>,
     protocol: &str,
     seen: &mut SeenCache,
     budget: &mut DutyBudget,
@@ -316,13 +388,17 @@ fn handle_rx(
         match rr_meshcore::Frame::parse(frame) {
             Some(f) => {
                 let route = if f.is_flood() { "flood" } else { "direct" };
-                println!(
-                    "  mc {} {route} hops={} ver={} len={} rssi={rssi} snr={:.2}",
-                    f.type_name(),
-                    f.path_hops(),
-                    f.payload_ver(),
-                    frame.len(),
-                    f64::from(snr4) / 4.0
+                emit(
+                    sink,
+                    "rx-mc",
+                    format!(
+                        "  mc {} {route} hops={} ver={} len={} rssi={rssi} snr={:.2}",
+                        f.type_name(),
+                        f.path_hops(),
+                        f.payload_ver(),
+                        frame.len(),
+                        f64::from(snr4) / 4.0
+                    ),
                 );
                 if f.payload_type() == rr_meshcore::PT_GRP_TXT {
                     if let Some(&hb) = f.payload.first() {
@@ -331,12 +407,16 @@ fn handle_rx(
                                 if let Some(msg) =
                                     rr_meshcore::channel::decrypt_group_txt(&mc.secret, f.payload)
                                 {
-                                    println!(
-                                        "    dec [{}] {:?} (mac={}, ts={})",
-                                        mc.name,
-                                        msg.text.trim_end(),
-                                        if msg.mac_ok { "ok" } else { "bad" },
-                                        msg.timestamp
+                                    emit(
+                                        sink,
+                                        "dec-mc",
+                                        format!(
+                                            "    dec [{}] {:?} (mac={}, ts={})",
+                                            mc.name,
+                                            msg.text.trim_end(),
+                                            if msg.mac_ok { "ok" } else { "bad" },
+                                            msg.timestamp
+                                        ),
                                     );
                                 }
                                 break;
@@ -347,26 +427,38 @@ fn handle_rx(
             }
             None => {
                 let head = hex::encode(&frame[..frame.len().min(24)]);
-                println!("  mc {} B unparseable rssi={rssi} {head}", frame.len());
+                emit(
+                    sink,
+                    "rx-mc",
+                    format!("  mc {} B unparseable rssi={rssi} {head}", frame.len()),
+                );
             }
         }
         return;
     }
     let Some(h) = RadioHeader::decode(frame) else {
-        println!("  rx {} B rssi={rssi} (no header)", frame.len());
+        emit(
+            sink,
+            "rx-mt",
+            format!("  rx {} B rssi={rssi} (no header)", frame.len()),
+        );
         return;
     };
-    println!(
-        "  rx from={:08X} to={:08X} id={:08X} hop={}/{} ch={:02X} len={} rssi={} snr={:.2}",
-        h.from,
-        h.to,
-        h.id,
-        h.hop_limit,
-        h.hop_start,
-        h.channel_hash,
-        frame.len(),
-        rssi,
-        f64::from(snr4) / 4.0,
+    emit(
+        sink,
+        "rx-mt",
+        format!(
+            "  rx from={:08X} to={:08X} id={:08X} hop={}/{} ch={:02X} len={} rssi={} snr={:.2}",
+            h.from,
+            h.to,
+            h.id,
+            h.hop_limit,
+            h.hop_start,
+            h.channel_hash,
+            frame.len(),
+            rssi,
+            f64::from(snr4) / 4.0,
+        ),
     );
     if let Some((hash, psk)) = chan {
         if h.channel_hash == *hash && frame.len() > HEADER_LEN {
@@ -374,7 +466,11 @@ fn handle_rx(
             let plain = encrypt_channel(psk, h.from, h.id, &frame[HEADER_LEN..]);
             if let Some((portnum, payload)) = data_decode(&plain) {
                 let text = String::from_utf8_lossy(&payload);
-                println!("    dec portnum={portnum} {:?}", text.trim_end());
+                emit(
+                    sink,
+                    "dec-mt",
+                    format!("    dec portnum={portnum} {:?}", text.trim_end()),
+                );
             }
         }
     }
@@ -409,5 +505,105 @@ fn handle_rx(
                 not_before: now + Duration::from_millis(backoff_ms),
             });
         }
+    }
+}
+
+/// Print a line and, when the companion socket is on, mirror it into the
+/// shared event log.
+fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
+    println!("{line}");
+    if let Some(s) = sink {
+        s.push(kind, &line);
+    }
+}
+
+/// Execute a companion-socket TX request: retune to the right slot, build
+/// the frame (Meshtastic channel text or MeshCore group text), transmit.
+fn tx_from_socket(
+    cfg: &Config,
+    radio: &mut Sx1262<Ch341Bus>,
+    rxen: u8,
+    req: &server::TxRequest,
+) -> Result<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    match req.protocol.as_str() {
+        "meshcore" => {
+            let mc = cfg
+                .mc_channels
+                .first()
+                .context("no [[mc_channels]] configured for meshcore send")?;
+            let secret = mc.secret()?;
+            let slot = cfg
+                .scan_plan()
+                .into_iter()
+                .find(|s| s.protocol == "meshcore")
+                .context("no meshcore slot in the plan")?;
+            let payload =
+                rr_meshcore::channel::build_group_txt(&secret, "rustrepeater", &req.text, now);
+            let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+            let spec = cfg.slot_radio_spec(slot);
+            let airtime = airtime_of(&spec, frame.len());
+            radio.standby_rc().context("tx standby")?;
+            radio.set_rf_frequency(slot.freq_hz).context("tx freq")?;
+            radio
+                .set_lora_params(&slot_params(slot))
+                .context("tx params")?;
+            tx_frame(radio, cfg.radio.pins.irq, rxen, &frame, airtime)?;
+            Ok(format!(
+                "  tx mc GRP_TXT [{}] {:?} len={} airtime={:?}",
+                mc.name,
+                req.text,
+                frame.len(),
+                airtime
+            ))
+        }
+        "meshtastic" => {
+            let ch = cfg
+                .channel
+                .as_ref()
+                .context("no [channel] configured for meshtastic send")?;
+            let psk = ch.psk()?;
+            let spec = cfg.radio_spec();
+            let slot = &cfg.slot;
+            let my = cfg.node_id().unwrap_or(0xF00D_1A2B);
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u32)
+                .unwrap_or(42)
+                .swap_bytes();
+            let plain = crypto::data_packet(1, req.text.as_bytes());
+            let payload = crypto::encrypt_channel(&psk, my, id, &plain);
+            let h = RadioHeader {
+                to: BROADCAST,
+                from: my,
+                id,
+                hop_limit: 3,
+                hop_start: 3,
+                channel_hash: crypto::channel_hash(ch.name.as_bytes(), &psk),
+                next_hop: 0,
+                relay_node: my as u8,
+            };
+            let mut frame = h.encode().to_vec();
+            frame.extend_from_slice(&payload);
+            let airtime = airtime_of(&spec, frame.len());
+            radio.standby_rc().context("tx standby")?;
+            radio.set_rf_frequency(slot.freq_hz).context("tx freq")?;
+            radio
+                .set_lora_params(&slot_params(slot))
+                .context("tx params")?;
+            tx_frame(radio, cfg.radio.pins.irq, rxen, &frame, airtime)?;
+            Ok(format!(
+                "  tx mt ch={:?} hash={:02X} id={id:08X} {:?} len={} airtime={:?}",
+                ch.name,
+                h.channel_hash,
+                req.text,
+                frame.len(),
+                airtime
+            ))
+        }
+        other => anyhow::bail!("tx_from_socket: unknown protocol {other:?}"),
     }
 }

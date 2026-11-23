@@ -27,6 +27,16 @@ pub struct Config {
     /// MeshCore group channels to decrypt in monitor output (RX only).
     #[serde(default)]
     pub mc_channels: Vec<McChannel>,
+    /// Companion socket (disabled when absent).
+    #[serde(default)]
+    pub server: ServerConf,
+}
+
+/// Companion socket config: `port` absent → server disabled.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConf {
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,7 +273,21 @@ impl Duty {
 impl Config {
     /// Board bring-up parameters for `rr-radio` (verified sequence lives
     /// there, not here).
-    pub fn radio_spec(&self) -> rr_radio::RadioSpec {
+    /// SlotSpec for any configured slot (primary slot = scan_plan()[0]).
+    pub fn slot_spec(s: &Slot) -> rr_radio::SlotSpec {
+        rr_radio::SlotSpec {
+            freq_hz: s.freq_hz,
+            bw_khz: s.bw_khz,
+            sf: s.sf,
+            cr: s.cr,
+            preamble: s.preamble,
+            sync_word: s.sync_word,
+            ldro: s.ldro(),
+        }
+    }
+
+    /// RadioSpec for any configured slot (primary slot = scan_plan()[0]).
+    pub fn slot_radio_spec(&self, s: &Slot) -> rr_radio::RadioSpec {
         rr_radio::RadioSpec {
             usb: rr_radio::UsbMatch {
                 vid: self.radio.usb.vid,
@@ -280,16 +304,13 @@ impl Config {
             },
             tx_power_dbm: self.radio.tx_power_dbm,
             sf_bias: self.radio.sf_bias,
-            slot: rr_radio::SlotSpec {
-                freq_hz: self.slot.freq_hz,
-                bw_khz: self.slot.bw_khz,
-                sf: self.slot.sf,
-                cr: self.slot.cr,
-                preamble: self.slot.preamble,
-                sync_word: self.slot.sync_word,
-                ldro: self.slot.ldro(),
-            },
+            slot: Self::slot_spec(s),
         }
+    }
+
+    /// Primary slot's RadioSpec (same as `slot_radio_spec(scan_plan()[0])`).
+    pub fn radio_spec(&self) -> rr_radio::RadioSpec {
+        self.slot_radio_spec(&self.slot)
     }
 
     pub fn node_id(&self) -> Option<u32> {
