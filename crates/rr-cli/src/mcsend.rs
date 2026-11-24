@@ -3,32 +3,30 @@
 //! Group texts carry no sender identity (unverified channel messages),
 //! so anyone holding the channel secret can originate one — same trust
 //! model as the firmware. Flood-routed, payload ver 1, empty path.
+//!
+//! MeshCore *relay* TX stays deliberately off in the daemon (flood-forward
+//! risk on live nets); this one-shot command is the audited way to put an
+//! MC frame on the air from the bench.
 
 use anyhow::{Context, Result};
 use rr_meshcore::{build_flood_frame, channel};
-use rr_radio::{airtime_of, open_radio, tx_frame, RadioSpec, SlotSpec};
+use rr_radio::{airtime_of, open_radio, slot_line, tx_frame};
 
-use crate::args::{self, RADIO_FLAGS};
+use crate::args::{self, Proto, RADIO_FLAGS};
 
 const VALUELESS: &[&str] = &["--debug-hex"];
-const WITH_VALUE: &[&str] = &[
-    "--mc-secret",
-    "--mc-name",
-    "--count",
-    "--gap-ms",
-    "--sync-word",
-    "--preamble",
-];
+const WITH_VALUE: &[&str] = &["--mc-secret", "--mc-name", "--count", "--gap-ms"];
 
 const USAGE: &str = "\
 usage: rr-cli mc-send [flags] <text...>
-  --mc-secret <s>    group secret b64 (or hex), optional name= prefix (required)
+  --mc-secret <s>    group secret b64 or hex, `name=` prefix optional (required)
   --mc-name <name>   sender name shown in the message (default: rustrepeater)
   --count <n>        frames to send, unique timestamps (default: 2)
   --gap-ms <n>       gap between frames                  (default: 500)
-  --freq <hz> --sf <n> --bw <khz> --cr <n>               (default: 910525000/11/62/5 — the bench-verified local net)
-  --sync-word <hex>  sync register 0x0740 value (default: 0x1424 = MC private sync)
-  --preamble <n>     preamble chips  (default: 16 — MeshCore SF>8 default)
+  --freq <hz> --sf <n> --bw <khz> --cr <n>       (default: 910525000/11/62/5)
+  --preamble <n>     preamble symbols            (default: 16 = MC preambleLengthForSF(SF>8))
+  --sync-word <hex>  sync register 0x0740 value  (default: 0x1424 = MC byte 0x12)
+  --ldro <on|off|auto>                           (default: auto = ON at SF11/62.5k)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning
   --debug-hex        print the on-air frame";
 
@@ -42,39 +40,11 @@ pub fn run() -> Result<()> {
     }
     let secret_s = a
         .flag("--mc-secret")
-        .context("--mc-secret is required\n{USAGE}")?;
-    let (_chan_name, secret) = args::parse_channel_secret(&secret_s)?;
+        .with_context(|| format!("--mc-secret is required\n{USAGE}"))?;
+    let (chan_name, secret) = args::parse_channel_secret(&secret_s)?;
     let sender = a.flag("--mc-name").unwrap_or_else(|| "rustrepeater".into());
 
-    let spec = RadioSpec {
-        slot: SlotSpec {
-            freq_hz: a
-                .flag("--freq")
-                .map(|s| s.parse())
-                .transpose()?
-                .unwrap_or(910_525_000),
-            bw_khz: a.flag("--bw").map(|s| s.parse()).transpose()?.unwrap_or(62),
-            sf: a.flag("--sf").map(|s| s.parse()).transpose()?.unwrap_or(11),
-            cr: a.flag("--cr").map(|s| s.parse()).transpose()?.unwrap_or(5),
-            preamble: a
-                .flag("--preamble")
-                .map(|s| s.parse())
-                .transpose()?
-                .unwrap_or(16),
-            sync_word: a
-                .flag("--sync-word")
-                .map(|s| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16))
-                .transpose()?
-                .unwrap_or(0x1424),
-            ldro: match a.flag("--ldro").map(|s| s.to_ascii_lowercase()).as_deref() {
-                Some("on") | Some("1") | Some("true") => Some(true),
-                Some("auto") | None => None,
-                Some("off") | Some("0") | Some("false") => Some(false),
-                Some(other) => anyhow::bail!("--ldro: want on|off|auto, got {other:?}"),
-            },
-        },
-        ..args::radio_spec(&a)?
-    };
+    let spec = args::radio_spec(&a, Proto::MeshCore)?;
 
     let count: u32 = a
         .flag("--count")
@@ -95,25 +65,21 @@ pub fn run() -> Result<()> {
     let mut radio = open_radio(&spec)?;
     let irq_pin = spec.pins.irq;
     let rxen_pin = spec.pins.rxen;
+    println!("tx MC ch {chan_name:?} — slot {}", slot_line(&spec));
 
     for i in 0..count {
         let payload = channel::build_group_txt(&secret, &sender, &text, now + i);
         let frame = build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
         let airtime = airtime_of(&spec, frame.len());
         println!(
-            "tx GRP_TXT ch hash={:02X} ts={} len={} airtime={airtime:?} slot={} MHz SF{}/{}k CR{} sync={:#05X}",
+            "  GRP_TXT hash={:02X} ts={} len={} airtime={airtime:?}",
             payload[0],
             now + i,
             frame.len(),
-            spec.slot.freq_hz,
-            spec.slot.sf,
-            spec.slot.bw_khz,
-            spec.slot.cr,
-            spec.slot.sync_word,
         );
         if a.has("--debug-hex") {
             println!(
-                "  {}",
+                "    {}",
                 frame.iter().map(|x| format!("{x:02x}")).collect::<String>()
             );
         }
@@ -122,6 +88,6 @@ pub fn run() -> Result<()> {
             std::thread::sleep(gap);
         }
     }
-    println!("[OK] sent {count} frame(s) — confirm on an MC device on channel {_chan_name:?}");
+    println!("[OK] sent {count} frame(s) — confirm on an MC device on channel {chan_name:?}");
     Ok(())
 }

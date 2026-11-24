@@ -147,6 +147,15 @@ pub fn lora_params(spec: &RadioSpec) -> LoRaParams {
     }
 }
 
+/// Effective LDRO for a slot: explicit override, else RadioLib's auto rule
+/// (symbols ≥ 16 ms, i.e. SF11/62.5k ⇒ on, SF11/250k ⇒ off).
+pub fn ldro_of(spec: &RadioSpec) -> bool {
+    spec.slot.ldro.unwrap_or({
+        let sym_us = (1_000_000u64 << spec.slot.sf) / (spec.slot.bw_khz as u64 * 1000);
+        sym_us >= 16_000
+    })
+}
+
 pub fn airtime_of(spec: &RadioSpec, frame_len: usize) -> Duration {
     let ms = airtime_ms(
         frame_len,
@@ -156,13 +165,25 @@ pub fn airtime_of(spec: &RadioSpec, frame_len: usize) -> Duration {
             cr: spec.slot.cr,
             preamble: spec.slot.preamble,
             crc: true,
-            ldro: spec.slot.ldro.unwrap_or(
-                (1_000_000u64 << spec.slot.sf) / (spec.slot.bw_khz as u64 * 1000) >= 16_000,
-            ),
+            ldro: ldro_of(spec),
             explicit_header: true,
         },
     );
     Duration::from_secs_f64(ms / 1000.0)
+}
+
+/// One-line description of the airframe settings, for TX/RX banners.
+pub fn slot_line(spec: &RadioSpec) -> String {
+    format!(
+        "{} MHz SF{}/{}k CR{} pre{} sync={:#05X} ldro={}",
+        spec.slot.freq_hz,
+        spec.slot.sf,
+        spec.slot.bw_khz,
+        spec.slot.cr,
+        spec.slot.preamble,
+        spec.slot.sync_word,
+        if ldro_of(spec) { "on" } else { "off" },
+    )
 }
 
 /// Bring-up mirroring the meshtasticd/RadioLib wire trace byte-for-byte

@@ -1,17 +1,20 @@
-//! rr-cli listen: one-shot RX for debugging arbitrary slot parameters.
-//! Prints each decoded frame, exits after --seconds or --count.
+//! rr-cli listen / mt-listen / mc-listen: one-shot RX dump for slot debugging.
+//! Prints each decoded frame, exits after `--seconds` or `--count`.
+//!
+//! `--protocol meshtastic|meshcore` picks the airframe preset (aliases
+//! `mt-listen` / `mc-listen`); every slot flag still overrides it.
 //!
 //! Future (multi-slot phases): repeatable `--slot` entries with round-robin
-//! dwell across MT/MC parameters; today this is deliberately a single slot.
+//! dwell across MT/MC parameters — the daemon's engine already does this.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::{Duration, Instant};
 
 use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
-use rr_radio::{enter_rx, open_radio};
+use rr_radio::{enter_rx, open_radio, slot_line};
 use rr_sx1262::{Sx1262, IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
 
-use crate::args::{self, parse_hex_u32, RADIO_FLAGS};
+use crate::args::{self, parse_hex_u32, Proto, RADIO_FLAGS};
 
 const VALUELESS: &[&str] = &["--raw", "--debug-phy", "--no-decrypt"];
 const WITH_VALUE: &[&str] = &[
@@ -22,38 +25,37 @@ const WITH_VALUE: &[&str] = &[
     "--from",
     "--protocol",
     "--mc-secret",
-    "--sync-word",
-    "--preamble",
 ];
 
 const USAGE: &str = "\
-usage: rr-cli listen [flags]
-  --protocol <p>     meshtastic | meshcore       (default: meshtastic)
-  --preamble <n>     preamble chips             (meshcore default: 16)
+usage: rr-cli listen [flags]     (aliases: rr-cli mt-listen, rr-cli mc-listen)
+  --protocol <p>     meshtastic|mt | meshcore|mc   (default: meshtastic)
   --seconds <n>      listen duration             (default: 30)
   --count <n>        exit after N shown frames   (default: 0 = no early exit)
-  --channel <name>   channel name for the hash   (default: LongFast)
-  --psk <base64>     16 or 32 byte PSK           (default: firmware default)
-  --mc-secret <s>    MeshCore group secret, hex or b64 (name= prefix ok)
+  --channel <name>   MT channel name for the hash (default: LongFast)
+  --psk <b64>        MT 16/32-byte PSK            (default: firmware default)
+  --mc-secret <s>    MC group secret(s) hex or b64, `name=` prefix ok,
+                     comma-separated to arm several channels
   --no-decrypt       skip channel decryption
   --from <hex>       only show frames from this node (meshtastic only)
   --raw              hex-dump every frame
   --debug-phy        also print phy-err (CRC/header) frames, not just count
-  --freq <hz> --sf <n> --bw <khz> --cr <n>       (default MT: 906875000/11/250/5,
-                                                 default MC: 910525000/11/62/5, LDRO auto)
-  --sync-word <hex>  sync register 0x0740 value  (MC default: 0x1424; MT: 0x24B4)
+  --freq <hz> --sf <n> --bw <khz> --cr <n>        (default MT: 906875000/11/250/5,
+                                                  default MC: 910525000/11/62/5)
+  --preamble <n>     preamble symbols            (default: 16 both presets)
+  --sync-word <hex>  sync register 0x0740 value  (default MT 0x24B4, MC 0x1424)
+  --ldro <on|off|auto>                            (default: auto = symbols ≥16 ms)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning";
 
+struct McChan {
+    name: String,
+    secret: Vec<u8>,
+    hashes: [u8; 2],
+}
+
 enum Dec {
-    Mt {
-        hash: u8,
-        psk: Vec<u8>,
-    },
-    Mc {
-        name: String,
-        secret: Vec<u8>,
-        hashes: [u8; 2],
-    },
+    Mt { hash: u8, psk: Vec<u8> },
+    Mc { chans: Vec<McChan> },
 }
 
 fn hex(b: &[u8]) -> String {
@@ -61,43 +63,51 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn show_mc(frame: &[u8], dec: Option<&Dec>, rssi: i8, snr: f64) {
-    match rr_meshcore::Frame::parse(frame) {
-        Some(f) => {
-            let route = if f.is_flood() { "flood" } else { "direct" };
-            println!(
-                "  mc {} {route} hops={} ver={} len={} rssi={rssi} snr={snr:.2}",
-                f.type_name(),
-                f.path_hops(),
-                f.payload_ver(),
-                frame.len(),
-            );
-            if f.payload_type() == rr_meshcore::PT_GRP_TXT {
-                if let (
-                    Some(&hb),
-                    Some(Dec::Mc {
-                        name,
-                        secret,
-                        hashes,
-                    }),
-                ) = (f.payload.first(), dec)
-                {
-                    if hashes.contains(&hb) {
-                        if let Some(msg) =
-                            rr_meshcore::channel::decrypt_group_txt(secret, f.payload)
-                        {
-                            println!(
-                                "    dec [{}] {:?} (mac={}, ts={})",
-                                name,
-                                msg.text.trim_end(),
-                                if msg.mac_ok { "ok" } else { "bad" },
-                                msg.timestamp
-                            );
-                        }
+    let Some(f) = rr_meshcore::Frame::parse(frame) else {
+        println!("  mc {} B unparseable rssi={rssi}", frame.len());
+        return;
+    };
+    let route = if f.is_flood() { "flood" } else { "direct" };
+    println!(
+        "  mc {} {route} hops={} ver={} len={} rssi={rssi} snr={snr:.2}",
+        f.type_name(),
+        f.path_hops(),
+        f.payload_ver(),
+        frame.len(),
+    );
+    let Some(Dec::Mc { chans }) = dec else {
+        return;
+    };
+    match f.payload_type() {
+        rr_meshcore::PT_GRP_TXT => {
+            if let Some(&hb) = f.payload.first() {
+                if let Some(mc) = chans.iter().find(|c| c.hashes.contains(&hb)) {
+                    if let Some(msg) =
+                        rr_meshcore::channel::decrypt_group_txt(&mc.secret, f.payload)
+                    {
+                        println!(
+                            "    dec [{}] {:?} (mac={}, ts={})",
+                            mc.name,
+                            msg.text.trim_end(),
+                            if msg.mac_ok { "ok" } else { "bad" },
+                            msg.timestamp
+                        );
                     }
                 }
             }
         }
-        None => println!("  mc {} B unparseable rssi={rssi}", frame.len()),
+        rr_meshcore::PT_ADVERT => {
+            if let Some(a) = rr_meshcore::relay::parse_advert(f.payload) {
+                println!(
+                    "    adv {} name={:?} lat={:?} lon={:?}",
+                    rr_meshcore::relay::adv_type_name(a.adv_type),
+                    a.name.as_deref(),
+                    a.lat,
+                    a.lon
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -160,6 +170,11 @@ fn show_frame(radio: &mut Sx1262<rr_radio::Ch341Bus>, dec: Option<&Dec>, raw: bo
 }
 
 pub fn run() -> Result<()> {
+    run_with(Proto::Meshtastic)
+}
+
+/// `default` is only the fallback: an explicit `--protocol` still wins.
+pub fn run_with(default: Proto) -> Result<()> {
     let mut with_value: Vec<&str> = WITH_VALUE.to_vec();
     with_value.extend(RADIO_FLAGS);
     let a = args::parse(VALUELESS, &with_value, USAGE)?;
@@ -178,26 +193,33 @@ pub fn run() -> Result<()> {
     let debug_phy = a.has("--debug-phy");
     let from_filter = a.flag("--from").map(|s| parse_hex_u32(&s)).transpose()?;
 
-    let protocol = a.flag("--protocol").unwrap_or_else(|| "meshtastic".into());
-    let is_mc = match protocol.as_str() {
-        "meshtastic" | "mt" => false,
-        "meshcore" | "mc" => true,
-        other => anyhow::bail!("--protocol: unknown {other:?} (meshtastic|meshcore)"),
+    let proto = match a.flag("--protocol") {
+        Some(p) => Proto::parse(&p)?,
+        None => default,
     };
+    let is_mc = proto == Proto::MeshCore;
 
     let dec = if a.has("--no-decrypt") {
         None
     } else if is_mc {
         match a.flag("--mc-secret") {
             Some(s) => {
-                let (name, secret) = args::parse_channel_secret(&s)?;
-                let (a16, full) = rr_meshcore::channel::channel_hash_variants(&secret);
-                println!("mc channel {name:?} hash={a16:02X} — decryption armed");
-                Some(Dec::Mc {
-                    name: name.to_string(),
-                    hashes: [a16, full.unwrap_or(a16)],
-                    secret,
-                })
+                let chans = args::parse_channel_secrets(&s)?
+                    .into_iter()
+                    .map(|(name, secret)| {
+                        let (a16, full) = rr_meshcore::channel::channel_hash_variants(&secret);
+                        println!("mc channel {name:?} hash={a16:02X} — decryption armed");
+                        Ok(McChan {
+                            name,
+                            hashes: [a16, full.unwrap_or(a16)],
+                            secret,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if chans.is_empty() {
+                    anyhow::bail!("--mc-secret: no channel given");
+                }
+                Some(Dec::Mc { chans })
             }
             None => None,
         }
@@ -209,44 +231,13 @@ pub fn run() -> Result<()> {
         Some(Dec::Mt { hash, psk })
     };
 
-    let mut spec = args::radio_spec(&a)?;
-    if is_mc {
-        if a.flag("--freq").is_none() {
-            spec.slot.freq_hz = 910_525_000;
-        }
-        if a.flag("--sf").is_none() {
-            spec.slot.sf = 11;
-        }
-        if a.flag("--bw").is_none() {
-            spec.slot.bw_khz = 62;
-        }
-        if a.flag("--cr").is_none() {
-            spec.slot.cr = 5;
-        }
-        if a.flag("--preamble").is_none() {
-            // MeshCore/RadioLib: preambleLengthForSF(SF>8) = 16 symbols.
-            spec.slot.preamble = 16;
-        }
-        if a.flag("--sync-word").is_none() {
-            // Stock MeshCore uses the private sync byte 0x12 -> 0x1424.
-            spec.slot.sync_word = 0x1424;
-        }
-        // LDRO stays auto (None): RadioLib enables it at SF11/62.5k.
-    }
-    if let Some(sw) = a.flag("--sync-word") {
-        spec.slot.sync_word = u16::from_str_radix(sw.trim().trim_start_matches("0x"), 16)
-            .context("--sync-word: bad hex")?;
-    }
-
+    let spec = args::radio_spec(&a, proto)?;
     let mut radio = open_radio(&spec)?;
     enter_rx(&mut radio, spec.pins.rxen, u32::MAX)?;
     println!(
-        "listening {} MHz SF{}/{}k CR{} sync={:#05X} for {seconds}s{}",
-        spec.slot.freq_hz,
-        spec.slot.sf,
-        spec.slot.bw_khz,
-        spec.slot.cr,
-        spec.slot.sync_word,
+        "listening {} [{}] for {seconds}s{}",
+        slot_line(&spec),
+        proto.as_str(),
         from_filter.map_or(String::new(), |f| format!(" — only from {f:08X}")),
     );
 

@@ -1,10 +1,10 @@
-//! rr-cli send: transmit one Meshtastic frame and exit.
+//! rr-cli send / mt-send: transmit one Meshtastic frame and exit.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rr_meshtastic::{crypto, RadioHeader, BROADCAST};
-use rr_radio::{airtime_of, open_radio, tx_frame};
+use rr_radio::{airtime_of, open_radio, slot_line, tx_frame};
 
-use crate::args::{self, packet_id, parse_hex_u32, RADIO_FLAGS};
+use crate::args::{self, packet_id, parse_hex_u32, Proto, RADIO_FLAGS};
 
 const VALUELESS: &[&str] = &["--debug-hex"];
 const WITH_VALUE: &[&str] = &[
@@ -14,11 +14,10 @@ const WITH_VALUE: &[&str] = &[
     "--node",
     "--hop-limit",
     "--portnum",
-    "--sync-word",
 ];
 
 const USAGE: &str = "\
-usage: rr-cli send [flags] <text...>
+usage: rr-cli send [flags] <text...>          (alias: rr-cli mt-send)
   --channel <name>   channel name for the hash   (default: LongFast)
   --psk <base64>     16 or 32 byte PSK           (default: firmware default)
   --to <hex>         destination node            (default: broadcast)
@@ -26,7 +25,9 @@ usage: rr-cli send [flags] <text...>
   --hop-limit <n>    0..7                        (default: 3)
   --portnum <n>      Data proto portnum          (default: 1 = TEXT)
   --freq <hz> --sf <n> --bw <khz> --cr <n>       (default: 906875000/11/250/5)
-  --sync-word <hex>  sync register 0x0740 value  (default: 0x24B4 = Meshtastic 0x2B)
+  --preamble <n>     preamble symbols            (default: 16)
+  --sync-word <hex>  sync register 0x0740 value  (default: 0x24B4 = MT byte 0x2B)
+  --ldro <on|off|auto>                           (default: auto = off at SF11/250k)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning
   --debug-hex        print the on-air frame";
 
@@ -66,11 +67,7 @@ pub fn run() -> Result<()> {
         .transpose()?
         .unwrap_or(1);
 
-    let mut spec = args::radio_spec(&a)?;
-    if let Some(sw) = a.flag("--sync-word") {
-        spec.slot.sync_word = u16::from_str_radix(sw.trim().trim_start_matches("0x"), 16)
-            .context("--sync-word: bad hex")?;
-    }
+    let spec = args::radio_spec(&a, Proto::Meshtastic)?;
 
     let id = packet_id();
     let plain = crypto::data_packet(portnum, text.as_bytes());
@@ -90,10 +87,11 @@ pub fn run() -> Result<()> {
 
     let airtime = airtime_of(&spec, frame.len());
     println!(
-        "tx from={node:08X} to={to:08X} ch={channel:?} hash={:02X} id={id:08X} len={} airtime={airtime:?}",
+        "tx MT from={node:08X} to={to:08X} ch={channel:?} hash={:02X} id={id:08X} len={} airtime={airtime:?}",
         h.channel_hash,
         frame.len()
     );
+    println!("   slot {}", slot_line(&spec));
     if a.has("--debug-hex") {
         println!(
             "frame: {}",
@@ -102,6 +100,6 @@ pub fn run() -> Result<()> {
     }
     let mut radio = open_radio(&spec)?;
     tx_frame(&mut radio, spec.pins.irq, spec.pins.rxen, &frame, airtime)?;
-    println!("[OK] frame transmitted");
+    println!("[OK] frame transmitted — check a Meshtastic node on {channel:?}");
     Ok(())
 }
