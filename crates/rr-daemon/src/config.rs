@@ -186,10 +186,13 @@ impl Default for Device {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Radio {
-    /// "ch341" (only backend so far).
+    /// "ch341" (proven) or "spidev" (untested on hardware).
     pub backend: String,
     #[serde(default)]
     pub usb: Usb,
+    /// Used when `backend = "spidev"`.
+    #[serde(default)]
+    pub spi: Spi,
     #[serde(default)]
     pub pins: Pins,
     #[serde(default = "default_power")]
@@ -201,13 +204,25 @@ pub struct Radio {
     pub sf_bias: i8,
 }
 
+/// Which CH341 adapter to claim. With one radio on the host all fields may
+/// stay unset. With two, `port` is the stable one: `bus`/`address` are
+/// assigned at enumeration and move on every replug and reboot.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Usb {
     pub vid: Option<u16>,
     pub pid: Option<u16>,
+    /// lsusb bus number (changes on replug).
     pub bus: Option<u8>,
+    /// Device address on that bus (changes on replug).
     pub address: Option<u8>,
+    /// Physical topology, e.g. `"3-2.4"` (bus 3, hub port 2, port 4). A bare
+    /// `"2.4"` matches the same socket chain on any bus. `rr-cli devices`
+    /// prints it for every adapter present.
+    pub port: Option<String>,
+    /// `iSerialNumber`, when the adapter exposes one (bare CH341 parts,
+    /// MeshToad included, do not).
+    pub serial: Option<String>,
 }
 
 impl Default for Usb {
@@ -217,6 +232,41 @@ impl Default for Usb {
             pid: Some(0x5512),
             bus: None,
             address: None,
+            port: None,
+            serial: None,
+        }
+    }
+}
+
+/// `backend = "spidev"` transport: `/dev/spidevX.Y` plus gpio-cdev lines.
+/// UNTESTED on hardware — see `crates/rr-spidev`.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Spi {
+    pub device: String,
+    pub gpio_chip: String,
+    pub speed_hz: u32,
+    /// gpiochip line per radio signal; omit (or `null`) for signals the board
+    /// does not wire. `cs` omitted = use the spidev node's own hardware CS.
+    pub cs: Option<u32>,
+    pub rxen: Option<u32>,
+    pub reset: Option<u32>,
+    pub busy: Option<u32>,
+    pub irq: Option<u32>,
+}
+
+impl Default for Spi {
+    fn default() -> Self {
+        Self {
+            device: "/dev/spidev0.0".into(),
+            gpio_chip: "/dev/gpiochip0".into(),
+            speed_hz: rr_spidev::DEFAULT_SPEED_HZ,
+            // No guessed header lines: [radio.spi] must say what is wired.
+            cs: None,
+            rxen: None,
+            reset: None,
+            busy: None,
+            irq: None,
         }
     }
 }
@@ -373,12 +423,7 @@ impl Config {
     /// RadioSpec for any configured slot (primary slot = scan_plan()[0]).
     pub fn slot_radio_spec(&self, s: &Slot) -> rr_radio::RadioSpec {
         rr_radio::RadioSpec {
-            usb: rr_radio::UsbMatch {
-                vid: self.radio.usb.vid,
-                pid: self.radio.usb.pid,
-                bus: self.radio.usb.bus,
-                address: self.radio.usb.address,
-            },
+            backend: self.backend(),
             pins: rr_radio::Pins {
                 cs: self.radio.pins.cs,
                 reset: self.radio.pins.reset,
@@ -389,6 +434,40 @@ impl Config {
             tx_power_dbm: self.radio.tx_power_dbm,
             sf_bias: self.radio.sf_bias,
             slot: Self::slot_spec(s),
+        }
+    }
+
+    /// Transport selector for `[radio]`.
+    pub fn backend(&self) -> rr_radio::Backend {
+        if self.radio.backend == "spidev" {
+            return rr_radio::Backend::Spi(self.backend_spi());
+        }
+        rr_radio::Backend::Ch341(rr_radio::UsbMatch {
+            vid: self.radio.usb.vid,
+            pid: self.radio.usb.pid,
+            bus: self.radio.usb.bus,
+            address: self.radio.usb.address,
+            port: self.radio.usb.port.clone(),
+            serial: self.radio.usb.serial.clone(),
+        })
+    }
+
+    /// `[radio.spi]` as the transport crate's config (used by `backend()` and
+    /// by `validate()`, which needs to ask it what is unwired).
+    fn backend_spi(&self) -> rr_spidev::SpiConfig {
+        use std::collections::BTreeMap;
+        let sp = &self.radio.spi;
+        let mut pins = BTreeMap::new();
+        pins.insert(0u8, sp.cs); // radio CS: None = spidev node's own CS
+        pins.insert(1u8, sp.rxen);
+        pins.insert(2u8, sp.reset);
+        pins.insert(4u8, sp.busy);
+        pins.insert(6u8, sp.irq);
+        rr_spidev::SpiConfig {
+            spidev: sp.device.clone().into(),
+            gpio_chip: sp.gpio_chip.clone().into(),
+            speed_hz: sp.speed_hz,
+            pins,
         }
     }
 
@@ -437,17 +516,246 @@ pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
     let cfg: Config = toml::from_str(&text)?;
-    if cfg.radio.backend != "ch341" {
-        anyhow::bail!(
-            "backend {:?} not implemented (only ch341)",
-            cfg.radio.backend
-        );
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+impl Config {
+    /// Cross-field checks a plain deserialise cannot express.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self.radio.backend.as_str() {
+            // ch341 is the only backend ever run on hardware; spidev compiles
+            // and is selectable but has never clocked a byte here.
+            "ch341" | "spidev" => {}
+            other => anyhow::bail!("backend {other:?} unknown (ch341 | spidev)"),
+        }
+        if self.radio.backend == "spidev" {
+            let missing = self.backend_spi().missing_required();
+            if !missing.is_empty() {
+                anyhow::bail!(
+                    "[radio.spi]: {} line(s) not set — BUSY/IRQ reads cannot be \
+                     faked, so nothing is guessed. Set them from your hat's \
+                     pinout (cs and rxen stay optional; omit cs to use the \
+                     spidev node's own hardware CS)",
+                    missing.join(", ")
+                );
+            }
+        }
+        for s in self.scan_plan() {
+            match s.protocol.as_str() {
+                "meshtastic" | "meshcore" => {}
+                other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
+            }
+        }
+        Ok(())
     }
-    for s in cfg.scan_plan() {
-        match s.protocol.as_str() {
-            "meshtastic" | "meshcore" => {}
-            other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+
+    fn parse(extra: &str) -> Config {
+        let text = format!("{BASE}{extra}");
+        let cfg: Config = toml::from_str(&text).expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    #[test]
+    fn usb_defaults_to_the_meshtoad_ids_and_no_pin() {
+        let cfg = parse("");
+        let b = cfg.backend();
+        match b {
+            rr_radio::Backend::Ch341(m) => {
+                assert_eq!((m.vid, m.pid), (Some(0x1A86), Some(0x5512)));
+                assert_eq!((m.bus, m.address), (None, None));
+                assert_eq!((m.port.as_deref(), m.serial.as_deref()), (None, None));
+            }
+            other => panic!("expected ch341 backend, got {other:?}"),
         }
     }
-    Ok(cfg)
+
+    #[test]
+    fn usb_port_and_serial_reach_the_backend_selector() {
+        let cfg = parse(
+            r#"
+[radio.usb]
+port = "3-2.4"
+serial = "ABC123"
+"#,
+        );
+        match cfg.backend() {
+            rr_radio::Backend::Ch341(m) => {
+                assert_eq!(m.port.as_deref(), Some("3-2.4"));
+                assert_eq!(m.serial.as_deref(), Some("ABC123"));
+                assert_eq!(m.bus, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        // and through the spec every caller uses
+        match cfg.radio_spec().backend {
+            rr_radio::Backend::Ch341(m) => assert_eq!(m.port.as_deref(), Some("3-2.4")),
+            _ => panic!("radio_spec lost the port"),
+        }
+    }
+
+    #[test]
+    fn spidev_section_builds_the_pin_map() {
+        let doc = r#"
+[radio]
+backend = "spidev"
+[radio.spi]
+device = "/dev/spidev1.0"
+gpio_chip = "/dev/gpiochip1"
+speed_hz = 500000
+reset = 22
+busy = 17
+irq = 27
+rxen = 24
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+        let cfg: Config = toml::from_str(doc).unwrap();
+        cfg.validate().unwrap();
+        match cfg.backend() {
+            rr_radio::Backend::Spi(sp) => {
+                assert_eq!(sp.spidev.to_str(), Some("/dev/spidev1.0"));
+                assert_eq!(sp.gpio_chip.to_str(), Some("/dev/gpiochip1"));
+                assert_eq!(sp.speed_hz, 500_000);
+                assert_eq!(sp.pins.get(&2).copied().flatten(), Some(22));
+                assert_eq!(sp.pins.get(&4).copied().flatten(), Some(17));
+                assert_eq!(sp.pins.get(&6).copied().flatten(), Some(27));
+                assert_eq!(sp.pins.get(&1).copied().flatten(), Some(24));
+                assert_eq!(
+                    sp.pins.get(&0).copied().flatten(),
+                    None,
+                    "cs omitted = controller's own CS"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn spidev_without_busy_or_irq_is_rejected() {
+        let doc = r#"
+[radio]
+backend = "spidev"
+[radio.spi]
+reset = 22
+irq = 27
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+        let cfg: Config = toml::from_str(doc).expect("parses");
+        let e = cfg.validate().expect_err("must be rejected");
+        let msg = e.to_string();
+        assert!(msg.contains("busy"), "{msg}");
+        assert!(!msg.contains("reset"), "reset is set: {msg}");
+    }
+
+    #[test]
+    fn unknown_backend_names_the_two_valid_ones() {
+        let doc = r#"
+[radio]
+backend = "kissserial"
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+        let cfg: Config = toml::from_str(doc).unwrap();
+        let e = cfg.validate().err().unwrap();
+        assert!(e.to_string().contains("ch341 | spidev"), "{e}");
+    }
+
+    /// The shipped spidev example is documentation the user is meant to copy,
+    /// so it has to actually load and validate.
+    #[test]
+    fn shipped_spidev_example_validates() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.spidev.toml");
+        let cfg = load(std::path::Path::new(path)).expect("example config must load");
+        match cfg.backend() {
+            rr_radio::Backend::Spi(sp) => {
+                assert_eq!(sp.spidev.to_str().unwrap(), "/dev/spidev0.0");
+                assert!(
+                    sp.missing_required().is_empty(),
+                    "{:?}",
+                    sp.missing_required()
+                );
+            }
+            other => panic!("expected spidev backend, got {other:?}"),
+        }
+    }
+
+    /// ...and so does the default ch341 example, with no device pinned.
+    #[test]
+    fn shipped_ch341_example_selects_nothing_by_default() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.toml");
+        let cfg = load(std::path::Path::new(path)).expect("example config must load");
+        match cfg.backend() {
+            rr_radio::Backend::Ch341(m) => {
+                assert!(
+                    rr_radio::selector_of(&m).is_open(),
+                    "the default example must not pin a device"
+                );
+                assert_eq!(
+                    (m.bus, m.address, m.port, m.serial),
+                    (None, None, None, None)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn usb_selectors_parse_every_documented_form() {
+        let cases = [
+            "3:7",
+            "bus=3,addr=7",
+            "3-2.4",
+            "port=3-2.4",
+            "2.4",
+            "serial=ABC",
+            "vid=0x1a86,pid=0x5512,port=2.4",
+        ];
+        for c in cases {
+            let m = rr_radio::parse_usb_selector(c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+            let s = rr_radio::selector_of(&m);
+            // every form ends up constraining something
+            assert!(!s.is_open(), "{c:?} constrains nothing");
+        }
+        assert!(rr_radio::parse_usb_selector("nonsense").is_err());
+        assert!(rr_radio::parse_usb_selector("bus=abc").is_err());
+        assert!(rr_radio::parse_usb_selector("mode=3").is_err());
+    }
 }

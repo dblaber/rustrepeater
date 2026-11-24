@@ -20,4 +20,5 @@ rr-core.workspace = true
 rr-meshtastic.workspace = true
 rr-meshcore.workspace = true
 rr-radio.workspace = true
+rr-spidev.workspace = true
 base64.workspace = true

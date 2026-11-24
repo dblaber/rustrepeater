@@ -11,7 +11,7 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use rr_ch341::{Ch341, Pin};
+use rr_ch341::{Ch341, Pin, Selector};
 use rr_sx1262::{LoRaParams, LoraBus, Sx1262};
 
 /// Wires a Ch341 to the LoraBus trait with MeshToad's default pin map
@@ -466,6 +466,20 @@ fn pinline(bus: &mut Ch341Bus) -> String {
     line
 }
 
+/// Opens the adapter `--usb <selector>` names (see `rr-cli devices`), or the
+/// only one present. Two radios on the bench means every tool has to be able
+/// to say which one it drives.
+fn open_adapter() -> Result<Ch341, rr_ch341::Error> {
+    let argv: Vec<String> = std::env::args().collect();
+    match argv.iter().position(|a| a == "--usb") {
+        Some(i) => {
+            let sel = argv.get(i + 1).cloned().unwrap_or_default();
+            Ch341::open_selector(&Selector::parse(&sel)?)
+        }
+        None => Ch341::open_default(),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let long = args.iter().any(|a| a == "--tx");
@@ -516,15 +530,14 @@ fn main() {
     println!("== rustrepeater MeshToad bring-up probe ==");
 
     // 1. open adapter
-    let dev = match Ch341::open_default() {
+    let dev = match open_adapter() {
         Ok(d) => d,
         Err(e) => {
             println!("[FAIL] open CH341: {e}");
             std::process::exit(1);
         }
     };
-    let (bus_nr, addr) = dev.bus_address();
-    println!("CH341 open: usb bus {bus_nr} address {addr}");
+    println!("CH341 open: {}", dev.info());
     step("open + gpio init", true);
 
     let mut bus = Ch341Bus { dev };
@@ -1160,7 +1173,7 @@ fn probe_replay(path: &str) {
         tx.insert(wb + 1 + k, w);
     }
 
-    let bus = match Ch341::open_default() {
+    let bus = match open_adapter() {
         Ok(d) => d,
         Err(e) => {
             println!("[FAIL] open CH341: {e}");
@@ -1235,7 +1248,7 @@ fn probe_rxdiff(path: &str) {
             return;
         }
     };
-    let dev = match Ch341::open_default() {
+    let dev = match open_adapter() {
         Ok(d) => d,
         Err(e) => {
             println!("[FAIL] open CH341: {e}");
@@ -1340,7 +1353,7 @@ fn probe_rxdiff(path: &str) {
 
 // --inlen: empirically measure how many IN bytes each command class yields.
 fn probe_inlen() {
-    let dev = match Ch341::open_default() {
+    let dev = match open_adapter() {
         Ok(d) => d,
         Err(e) => {
             println!("[FAIL] open: {e}");

@@ -287,8 +287,8 @@ web (axum: REST + WS + static SPA)      cli (local)      mqtt (later)
 |---|---|
 | `rr-core` | glue: fabric, bridge policy, shared dedup, metrics structs |
 | `rr-radio-sx1262` | re-export/vendor `yayrf-sx1262` w/ Linux HAL adapters |
-| `rr-backend-ch341` | libusb CH341 SPI+GPIO (vid/pid/bus/addr select) |
-| `rr-backend-spidev` | linux-embedded-hal backend (RPi hats etc.) |
+| `rr-ch341` *(built)* | libusb CH341 SPI+GPIO; adapter discovery + selectors by bus/addr, USB port path or serial |
+| `rr-spidev` *(built, UNTESTED)* | `/dev/spidevX.Y` + `/dev/gpiochipN` backend for SBC SPI hats |
 | `rr-backend-kiss` | KISS serial modem (stretch) |
 | `rr-daemon` | tokio supervisor, config, web (axum+ws), cli |
 | `rr-web` | SPA (leptos or react, TBD) |
@@ -304,7 +304,7 @@ role = "router"            # meshtastic role; meshcore advert type repeater
 [[radio]]
 id = "local"
 backend = "ch341"          # ch341 | spidev | kiss | null
-usb = { vid = 0x1a86, pid = 0x5512, bus = 1, address = 5 }  # or spidev = "/dev/spidev1.0"
+usb = { vid = 0x1a86, pid = 0x5512, port = "1-2.1" }  # port path = stable; bus/address move
 pins = { cs = 0, reset = 1, busy = 2, irq = 3 }             # ch341 gpio numbers
 tx_power_dbm = 22
 
@@ -397,18 +397,38 @@ for the UI (openhop pattern).
   received our sync-0x1424 LDRO-on TX, and our RX decoded 7 GRP_TXT
   frames (6 MAC-ok, dmb hash 4D, RSSI −22..−28 dBm). Relay TX
   deliberately NOT enabled (flood-forward risk), see AGENTS.
+  2e Device selection + SPI backend LANDED (2026-11-24): `rr-cli devices` /
+  `rustrepeater devices` list every CH341 with the selector that picks it;
+  `--usb bus:addr|port=<path>|serial=<s>` (CLI) and `[radio.usb]
+  bus/address/port/serial` (daemon, also overridable with `--usb`) make two
+  attached radios unambiguous — ambiguous or unmatched opens now print the
+  adapter list instead of "ambiguous". `rr-spike --usb <sel>` targets one
+  board. New `rr-spidev` crate implements `LoraBus` over `/dev/spidevX.Y` +
+  `/dev/gpiochipN` and is selectable via `[radio] backend = "spidev"`
+  (+ `--spi`), but **has never clocked a byte**: there is no SPI hardware on
+  this bench, so it ships marked untested and refuses to guess reset/busy/irq
+  lines.
   2d Test surface + docs LANDED (2026-11-24): `rr-cli` is symmetric per
   airframe (`mt-send`/`mc-send`, `mt-listen`/`mc-listen`, preset-driven by
   `args::Proto`, `--mc-secret` accepts several channels), README.md
   documents usage, `docs/low-level-radio.md` is the long-form radio
-  reference. **Remaining Phase 2:** live MT+MC round-robin verify on one
-  radio (`monitor examples/config.scan.toml`), per-slot airtime/duty
-  accounting enforcement, MC adverts → neighbour table, MC relay TX behind
-  an explicit opt-in with `flood_would_loop` armed, and the `yayrf-sim`
-  inject→expect regression harness.
+  reference. Also landed since: per-slot duty/airtime accounting with
+  radio-wide budget (`SlotBudgets`, per-slot `rx/tx/tx_ms/duty` in
+  `ctl status` + the 30 s report), neighbour table from MT headers and MC
+  adverts (`ctl nodes`), opt-in `[mc_relay]` cross-slot forwarding
+  (dedup + `flood_would_loop` + never back out of the ingress slot), and the
+  radio-free `rustrepeater replay <cfg> <script.hexl>` inject→expect harness
+  with its committed fixture (`examples/airframes.hexl`) kept green by the
+  test suite. **Remaining Phase 2:** live MT+MC round-robin verify on one
+  radio (`monitor examples/config.scan.toml` — per-slot counters seen live,
+  MC decode inside the scan loop still unproven for want of MC traffic),
+  MC relay TX default-off review once `flood_would_loop` has been armed on
+  air, `yayrf-sim` cross-check, and a first run of the spidev backend on real
+  SPI hardware.
 
 **Phase 3 — multi-radio fabric**
-- 2nd/3rd radio tasks; CH341 by bus/address; explicit bridge policy (freq-shift
+- 2nd/3rd radio tasks (adapter selectors already exist — see 2e above);
+  explicit bridge policy (freq-shift
   Meshtastic repeater; MC multi-port advert); cross-radio dedup; per-radio
   duty/airtime accounting; `rr-backend-spidev`.
 

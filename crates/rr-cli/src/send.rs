@@ -28,7 +28,8 @@ usage: rr-cli send [flags] <text...>          (alias: rr-cli mt-send)
   --preamble <n>     preamble symbols            (default: 16)
   --sync-word <hex>  sync register 0x0740 value  (default: 0x24B4 = MT byte 0x2B)
   --ldro <on|off|auto>                           (default: auto = off at SF11/250k)
-  --usb <bus:addr>   pin the CH341 instead of auto-scanning
+  --usb <sel>        which radio: 3:7 | port=3-2.4 | serial=ABC (see `devices`)
+  --spi <node>       use an SBC SPI radio instead (/dev/spidev0.0)
   --debug-hex        print the on-air frame";
 
 pub fn run() -> Result<()> {

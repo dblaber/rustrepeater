@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use rusb::{DeviceHandle, GlobalContext};
 
+use crate::enumerate::{self, DeviceInfo, Selector};
 use crate::error::{Error, Result};
 
 pub const DEFAULT_VID: u16 = 0x1A86;
@@ -29,8 +30,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2000);
 /// An open CH341 adapter with shadow GPIO state.
 pub struct Ch341 {
     pub(crate) handle: DeviceHandle<GlobalContext>,
-    bus_number: u8,
-    device_address: u8,
+    info: DeviceInfo,
     pub(crate) gpio_dir: u16,
     pub(crate) gpio_out: u16,
     pub(crate) timeout: Duration,
@@ -40,37 +40,30 @@ impl Ch341 {
     /// Open the only CH341 with the default VID/PID, or the one matching
     /// `bus`/`address` when given.
     pub fn open(vid: u16, pid: u16, bus: Option<u8>, address: Option<u8>) -> Result<Self> {
-        let mut matches = Vec::new();
-        for dev in rusb::devices()?.iter() {
-            let desc = dev.device_descriptor()?;
-            if desc.vendor_id() == vid && desc.product_id() == pid {
-                if bus.is_some_and(|b| dev.bus_number() != b) {
-                    continue;
-                }
-                if address.is_some_and(|a| dev.address() != a) {
-                    continue;
-                }
-                matches.push(dev);
-            }
-        }
-        let dev = match matches.len() {
-            0 => return Err(Error::NotFound { vid, pid }),
-            1 => matches.pop().unwrap(),
-            _ if bus.is_none() || address.is_none() => return Err(Error::Ambiguous),
-            _ => return Err(Error::NotFound { vid, pid }),
-        };
+        Self::open_selector(&Selector {
+            vid: Some(vid),
+            pid: Some(pid),
+            bus,
+            address,
+            port: None,
+            serial: None,
+        })
+    }
 
+    /// Open the one adapter a [`Selector`] picks out. With two radios on the
+    /// bench this is the call that decides which one you get; the error
+    /// messages name every adapter that is present.
+    pub fn open_selector(sel: &Selector) -> Result<Self> {
+        let (info, dev) = enumerate::find(sel)?;
         let handle = dev.open()?;
         if handle.kernel_driver_active(0).unwrap_or(false) {
             handle.detach_kernel_driver(0)?;
         }
         handle.claim_interface(0)?;
 
-        let (bus_number, device_address) = (dev.bus_number(), dev.address());
         let this = Self {
             handle,
-            bus_number,
-            device_address,
+            info,
             // Match reference bring-up: CS0/SCK/MOSI outputs, all idle high.
             gpio_dir: (1 << 0) | (1 << 3) | (1 << 5),
             gpio_out: (1 << 0) | (1 << 3) | (1 << 5),
@@ -82,11 +75,17 @@ impl Ch341 {
     }
 
     pub fn open_default() -> Result<Self> {
-        Self::open(DEFAULT_VID, DEFAULT_PID, None, None)
+        Self::open_selector(&Selector::default())
     }
 
     pub fn bus_address(&self) -> (u8, u8) {
-        (self.bus_number, self.device_address)
+        (self.info.bus, self.info.address)
+    }
+
+    /// Which adapter this is (bus/address/port path/strings) — worth logging
+    /// so a bench with two radios is never ambiguous again.
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
     }
 
     pub(crate) fn drain_in(&self) {
@@ -171,5 +170,41 @@ impl Ch341 {
 impl Drop for Ch341 {
     fn drop(&mut self) {
         let _ = self.handle.release_interface(0);
+    }
+}
+
+impl std::fmt::Debug for Ch341 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ch341")
+            .field("info", &self.info)
+            .field("gpio_dir", &self.gpio_dir)
+            .field("gpio_out", &self.gpio_out)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selector_open_and_default_agree_on_the_ids() {
+        // No hardware required: both must fail the same way on a host with no
+        // matching adapter, which also proves the delegating path compiles.
+        let a = Ch341::open(0xDEAD, 0xBEAF, None, None)
+            .err()
+            .map(|e| e.to_string());
+        let b = Ch341::open_selector(&Selector {
+            vid: Some(0xDEAD),
+            pid: Some(0xBEAF),
+            ..Default::default()
+        })
+        .err()
+        .map(|e| e.to_string());
+        assert_eq!(a, b);
+        assert!(
+            a.unwrap_or_default().to_lowercase().contains("dead"),
+            "error should name the ids that were asked for"
+        );
     }
 }

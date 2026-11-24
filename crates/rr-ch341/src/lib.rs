@@ -3,13 +3,16 @@
 //!
 //! See [`device`] for USB facts and lifecycle; [`spi`] for the CS-bracketed
 //! 0xA8 stream framing; [`gpio`] for UIO pins; [`raw`] for byte-exact lab
-//! replay. Everything is re-exported here for dependents.
+//! replay; [`enumerate`] for finding one adapter among several. Everything is
+//! re-exported here for dependents.
 
 mod device;
+mod enumerate;
 mod error;
 mod gpio;
 mod raw;
 mod spi;
 
 pub use device::{Ch341, DEFAULT_PID, DEFAULT_VID};
+pub use enumerate::{list as list_devices, DeviceInfo, Selector};
 pub use error::{Error, Pin, Result};

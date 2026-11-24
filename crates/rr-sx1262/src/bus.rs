@@ -53,3 +53,28 @@ impl<B: LoraBus + ?Sized> LoraBus for &mut B {
         (**self).frame(cs, out, read_len)
     }
 }
+
+/// Runtime-selected transports (`[radio] backend` decides at startup, so the
+/// radio is `Sx1262<Box<dyn LoraBus>>`).
+impl LoraBus for Box<dyn LoraBus> {
+    fn delay_ms(&mut self, ms: u64) {
+        (**self).delay_ms(ms)
+    }
+    fn gpio_dir(&mut self, pin: Pin, output: bool) -> std::result::Result<(), BusError> {
+        (**self).gpio_dir(pin, output)
+    }
+    fn gpio_write(&mut self, pin: Pin, value: bool) -> std::result::Result<(), BusError> {
+        (**self).gpio_write(pin, value)
+    }
+    fn gpio_read(&mut self, pin: Pin) -> std::result::Result<bool, BusError> {
+        (**self).gpio_read(pin)
+    }
+    fn frame(
+        &mut self,
+        cs: Pin,
+        out: &[u8],
+        read_len: usize,
+    ) -> std::result::Result<Vec<u8>, BusError> {
+        (**self).frame(cs, out, read_len)
+    }
+}

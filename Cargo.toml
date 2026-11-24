@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rr-ch341",
+    "crates/rr-spidev",
     "crates/rr-sx1262",
     "crates/rr-spike",
     "crates/rr-core",
@@ -31,6 +32,7 @@ serde_json = "1"
 base64 = "0.22"
 
 rr-ch341 = { path = "crates/rr-ch341" }
+rr-spidev = { path = "crates/rr-spidev" }
 rr-sx1262 = { path = "crates/rr-sx1262" }
 rr-core = { path = "crates/rr-core" }
 rr-meshtastic = { path = "crates/rr-meshtastic" }

@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rr_ch341::{Ch341, Pin};
+use rr_ch341::{Ch341, Pin, Selector};
 use rr_core::airtime::{airtime_ms, AirtimeParams};
 use rr_sx1262::{BusError, LoRaParams, LoraBus, Sx1262, IRQ_ALL};
 
@@ -81,13 +81,82 @@ impl Default for Pins {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Which USB adapter to claim. With one radio on the host every field can
+/// stay `None`; with two, `port` is the one that survives a replug (bus and
+/// address are assigned at enumeration time and move).
+#[derive(Debug, Clone, Default)]
 pub struct UsbMatch {
     pub vid: Option<u16>,
     pub pid: Option<u16>,
     pub bus: Option<u8>,
     pub address: Option<u8>,
+    /// Physical topology, e.g. `"3-2.4"`; a bare `"2.4"` matches any bus.
+    pub port: Option<String>,
+    pub serial: Option<String>,
 }
+
+/// Which transport drives the SX1262. Chosen by `[radio] backend` (daemon)
+/// or `--spi`/`--usb` (CLI); `Ch341` is the only one proven on hardware.
+#[derive(Debug, Clone)]
+pub enum Backend {
+    /// CH341 USB→SPI bridge (MeshToad). The default, and the only backend
+    /// ever run on hardware here.
+    Ch341(UsbMatch),
+    /// Linux spidev + gpio-cdev (SBC header / SPI hat). UNTESTED on hardware.
+    Spi(rr_spidev::SpiConfig),
+}
+
+impl Default for Backend {
+    fn default() -> Self {
+        Backend::Ch341(UsbMatch::default())
+    }
+}
+
+impl Backend {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Backend::Ch341(_) => "ch341",
+            Backend::Spi(_) => "spidev",
+        }
+    }
+}
+
+/// Parses a one-shot device selector (the CLI's `--usb`, the daemon's
+/// `--usb` override) into our config-side match spec. The grammar itself
+/// lives with the transport, in [`rr_ch341::Selector::parse`].
+pub fn parse_usb_selector(spec: &str) -> Result<UsbMatch> {
+    let s = Selector::parse(spec)?;
+    Ok(UsbMatch {
+        vid: Some(s.vid()),
+        pid: Some(s.pid()),
+        bus: s.bus,
+        address: s.address,
+        port: s.port,
+        serial: s.serial,
+    })
+}
+
+/// rr-ch341's adapter selector, from our config-side match spec.
+pub fn selector_of(m: &UsbMatch) -> Selector {
+    Selector {
+        vid: m.vid,
+        pid: m.pid,
+        bus: m.bus,
+        address: m.address,
+        port: m.port.clone(),
+        serial: m.serial.clone(),
+    }
+}
+
+/// Every CH341 adapter this host can see (bus, address, port path, strings).
+/// With two radios on the bench, this is how you learn which is which.
+pub fn list_adapters() -> Result<Vec<rr_ch341::DeviceInfo>> {
+    rr_ch341::list_devices(None, None).map_err(|e| anyhow::anyhow!("enumerating CH341: {e}"))
+}
+
+/// The radio handle every caller passes around: the bus is boxed because the
+/// backend is a runtime (config) choice.
+pub type Radio = Sx1262<Box<dyn LoraBus>>;
 
 #[derive(Debug, Clone)]
 pub struct SlotSpec {
@@ -124,7 +193,7 @@ impl Default for SlotSpec {
 
 #[derive(Debug, Clone, Default)]
 pub struct RadioSpec {
-    pub usb: UsbMatch,
+    pub backend: Backend,
     pub pins: Pins,
     pub tx_power_dbm: u8,
     /// SetModulationParams SF byte offset. Keep 0 (§1.3-13 retracted).
@@ -191,26 +260,33 @@ pub fn slot_line(spec: &RadioSpec) -> String {
 /// with no datasheet mapping; they are kept verbatim because this exact
 /// sequence is the only one proven to produce mesh-audible TX on this
 /// bench. Unknown opcodes are no-ops on genuine Semtech silicon.
-pub fn open_radio(spec: &RadioSpec) -> Result<Sx1262<Ch341Bus>> {
+pub fn open_radio(spec: &RadioSpec) -> Result<Radio> {
     if spec.tx_power_dbm > 22 {
         anyhow::bail!("tx_power_dbm must be <= 22 for the HP PA");
     }
-    let usb = &spec.usb;
-    let dev = Ch341::open(
-        usb.vid.unwrap_or(0x1A86),
-        usb.pid.unwrap_or(0x5512),
-        usb.bus,
-        usb.address,
-    )
-    .context("opening CH341")?;
+    let mut bus: Box<dyn LoraBus> = match &spec.backend {
+        Backend::Ch341(m) => {
+            let dev = Ch341::open_selector(&selector_of(m)).context("opening CH341")?;
+            eprintln!("[radio] ch341  {}", dev.info());
+            Box::new(Ch341Bus { dev })
+        }
+        Backend::Spi(cfg) => {
+            let bus = rr_spidev::SpiBus::open(cfg.clone())?;
+            eprintln!("[radio] spi    {}", bus.describe());
+            eprintln!(
+                "[radio] note: the spidev backend has never run on hardware here; \
+                 the bring-up below is the CH341/clone-proven sequence"
+            );
+            Box::new(bus)
+        }
+    };
     let pins = spec.pins;
-    let mut bus = Ch341Bus { dev };
     // RXEN (FEM RX-enable): output, LOW through bring-up and TX; HIGH is
     // only asserted by enter_rx (§1.3-15).
     bus.gpio_dir(pins.rxen, true)
         .and_then(|()| bus.gpio_write(pins.rxen, false))
         .map_err(|e| anyhow::anyhow!("rxen: {e}"))?;
-    let mut radio = Sx1262::new(bus, pins.cs, pins.reset, pins.busy)
+    let mut radio: Radio = Sx1262::new(bus, pins.cs, pins.reset, pins.busy)
         .map_err(|e| anyhow::anyhow!("radio init: {e}"))?;
     radio.sf_bias = std::env::var("RR_SF_BIAS")
         .ok()
@@ -236,7 +312,7 @@ pub fn open_radio(spec: &RadioSpec) -> Result<Sx1262<Ch341Bus>> {
     radio.set_irq(0).context("irq clear")?;
     radio.raw_cmd(0x89, &[0x7F]).ok(); // Calib — never gate bring-up on it (§1.3-5)
     radio.set_regulator_dc_dc().context("regulator")?;
-    let filler = |r: &mut Sx1262<Ch341Bus>| r.raw_cmd(0x11, &[0x00, 0x00]);
+    let filler = |r: &mut Radio| r.raw_cmd(0x11, &[0x00, 0x00]);
     filler(&mut radio).ok(); // 0x11 spam — RadioLib emits it between ops
     radio.set_modulation_raw(9, 0x06, 1, 0).context("mod1")?;
     filler(&mut radio).ok();
@@ -278,7 +354,7 @@ pub fn open_radio(spec: &RadioSpec) -> Result<Sx1262<Ch341Bus>> {
 
 /// The 0x0736 read/write + SetPacketParams(255) cycle RadioLib repeats
 /// several times during bring-up (§1.3-15).
-fn radio_pkt_cycle(r: &mut Sx1262<Ch341Bus>) -> Result<()> {
+fn radio_pkt_cycle(r: &mut Radio) -> Result<()> {
     r.raw_cmd(0x11, &[0x00, 0x00]).ok();
     let _ = r.read_register(0x0736, 2);
     r.write_register(0x0736, &[0x0D]).ok();
@@ -287,7 +363,7 @@ fn radio_pkt_cycle(r: &mut Sx1262<Ch341Bus>) -> Result<()> {
 }
 
 /// Enter RX with the FEM switched to the RX port (RXEN high).
-pub fn enter_rx(radio: &mut Sx1262<Ch341Bus>, rxen: Pin, timeout_ms: u32) -> Result<()> {
+pub fn enter_rx(radio: &mut Radio, rxen: Pin, timeout_ms: u32) -> Result<()> {
     radio
         .bus()
         .gpio_write(rxen, true)
@@ -296,7 +372,7 @@ pub fn enter_rx(radio: &mut Sx1262<Ch341Bus>, rxen: Pin, timeout_ms: u32) -> Res
 }
 
 pub fn tx_frame(
-    radio: &mut Sx1262<Ch341Bus>,
+    radio: &mut Radio,
     irq_pin: Pin,
     rxen_pin: Pin,
     frame: &[u8],

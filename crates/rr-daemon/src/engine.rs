@@ -20,10 +20,8 @@ use crate::hex;
 use crate::neighbours::{self, Table as Neighbours};
 use crate::server;
 use crate::state::unix_now;
-use rr_radio::Ch341Bus;
 use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
 use rr_sx1262::LoRaParams;
-use rr_sx1262::Sx1262;
 
 /// Radio-wide counters (per-slot breakdown lives in [`SlotCount`]).
 #[derive(Default)]
@@ -69,7 +67,7 @@ fn slot_params(s: &Slot) -> LoRaParams {
 /// is dead on this clone, §1.3-17). ~10-15 ms over USB incl. freq lock.
 /// `set_lora_params` re-writes sync-word register 0x0740, so each switch
 /// re-asserts the protocol's sync word (MT 0x24B4 / MC 0x1424, §1.3-18).
-fn apply_slot(radio: &mut rr_sx1262::Sx1262<rr_radio::Ch341Bus>, rxen: u8, s: &Slot) -> Result<()> {
+fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot) -> Result<()> {
     radio.standby_rc().context("slot standby")?;
     radio.set_rf_frequency(s.freq_hz).context("slot freq")?;
     radio
@@ -839,7 +837,7 @@ fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
 /// Returns the log line plus the slot it went out on.
 fn tx_from_socket(
     cfg: &Config,
-    radio: &mut Sx1262<Ch341Bus>,
+    radio: &mut rr_radio::Radio,
     rxen: u8,
     req: &server::TxRequest,
     run: &mut Run,

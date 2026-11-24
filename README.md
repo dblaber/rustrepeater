@@ -28,15 +28,19 @@ radio, time-sliced across slots, with a WebUI planned later.
 | `rr-core` | protocol-agnostic pieces: airtime math, seen-cache/dedup, TX queue |
 | `rr-meshtastic` | Meshtastic 2.x air frames: header codec, channel crypto (AES-CTR), rebroadcast verdicts |
 | `rr-meshcore` | MeshCore air frames: framing, dedup hash, AES-128-ECB group channels + MAC, advert parse, flood loop-guard |
-| `rr-radio` | MeshToad board layer shared by daemon and CLI: `open_radio` (verified bring-up), `enter_rx`, `tx_frame` |
+| `rr-radio` | board layer shared by daemon and CLI: `open_radio` (verified bring-up), `enter_rx`, `tx_frame`, backend choice + adapter selectors |
+| `rr-spidev` | optional `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — **never run on hardware** |
 | `rr-daemon` | the `rustrepeater` binary: `run` (relay) / `monitor` / `tx-test` + companion socket |
 | `rr-cli` | one-shot test tools: `mt-send`, `mc-send`, `mt-listen`, `mc-listen`, `ctl` |
 | `rr-spike` | hardware lab notebook: full bring-up probe + `--cad`/`--modes`/`--tcxo`/`--scan`/`--hyb` |
 
 ## Requirements
 
-- A CH341-based SX1262 board (MeshToad V3) — VID:PID `1a86:5512`.
-  Bus/address change on every replug; everything auto-scans.
+- A CH341-based SX1262 board (MeshToad V3) — VID:PID `1a86:5512`. With one
+  adapter nothing has to be configured; bus/address change on every replug, so
+  pin a second adapter by its USB port (`rr-cli devices`, see
+  [Choosing which radio](#choosing-which-radio)). An SPI hat works in principle
+  (`backend = "spidev"`) but has never been tested here.
 - Permission to claim the device (udev rule, or run once with elevated
   rights):
 
@@ -53,7 +57,8 @@ radio, time-sliced across slots, with a WebUI planned later.
 Always sanity-check the radio first:
 
 ```sh
-cargo run -p rr-spike            # expect 6x [PASS]
+cargo run -p rr-spike                         # expect 6x [PASS]
+cargo run -p rr-spike -- --usb port=5-2.1     # with two adapters, which one to probe
 ```
 
 ## `rr-cli` — testing one thing at a time
@@ -69,7 +74,8 @@ still be overridden by a flag.
 | `rr-cli mt-listen` | RX dump on the Meshtastic slot (alias: `listen`) |
 | `rr-cli mc-listen` | RX dump on the MeshCore slot |
 | `rr-cli listen --protocol <mt\|mc>` | same as the two listen aliases |
-| `rr-cli ctl <status\|packets\|send>` | talk to a running daemon's socket |
+| `rr-cli ctl <status\|packets\|nodes\|send>` | talk to a running daemon's socket |
+| `rr-cli devices` | list the radios present + the flag that picks each one |
 
 Presets:
 
@@ -79,8 +85,11 @@ Presets:
 | MeshCore (local net) | 910 525 000 | 11 | 62.5 kHz | 5 | 16 | `0x1424` (`0x12`) | **on** (32.8 ms symbols) |
 
 Shared slot flags (all subcommands): `--freq <hz> --sf <n> --bw <khz>
---cr <n> --preamble <n> --sync-word <hex> --ldro auto|on|off --usb <bus:addr>`.
-`rr-cli <cmd> --help` lists the per-command flags.
+--cr <n> --preamble <n> --sync-word <hex> --ldro auto|on|off`. Device
+selection: `--usb <bus:addr|port=<path>|serial=<s>>`, or `--spi
+<node> [--spi-chip <chip>] [--pins reset=..,busy=..,irq=..]` (see
+[Choosing which radio](#choosing-which-radio)). `rr-cli <cmd> --help` lists
+the per-command flags.
 
 ### Meshtastic
 
@@ -122,12 +131,69 @@ If TX is not heard, check in this order: **sync word (`--sync-word`), then
 LDRO (`--ldro`), then payload length/BW** — those are the settings that have
 actually caused deafness on this bench ([docs/low-level-radio.md §7](docs/low-level-radio.md)).
 
+## Choosing which radio
+
+One adapter needs no addressing; two need exactly one line of config, so the
+rule is: **ask the tools what is plugged in, then pin the socket it is in.**
+
+```sh
+cargo run -p rr-cli -- devices
+# CH341 adapters (2):
+#   1. bus 5 addr 4 port 5-2.1 1a86:5512 "USB2.0-Serial"
+#      select with:  --usb 5:4   or   --usb port=5-2.1
+#   2. bus 5 addr 6 port 5-2.2 1a86:5512 "USB2.0-Serial"
+#      select with:  --usb 5:6   or   --usb port=5-2.2
+#   note: bus/address move when a cable moves — prefer port=
+```
+
+| Selector | Example | Stable across |
+|---|---|---|
+| *(nothing)* | — | only while exactly one adapter is plugged in |
+| `bus:addr` | `--usb 5:4` | nothing: both are assigned at enumeration, so a replug or reboot moves them |
+| `port=<path>` | `--usb port=5-2.1` | **replugs and reboots**, as long as the cable stays in the same physical socket (a bare `2.1` also matches, ignoring the bus number) |
+| `serial=<s>` | `--usb serial=20003089` | the adapter itself, when it reports `iSerialNumber` |
+| `vid=/pid=` | `--usb vid=0x1a86,pid=0x5512,port=2.1` | combinable with any of the above |
+
+In the daemon it is the same selector in config form, and both flags work as
+one-off overrides on its command line too:
+
+```toml
+[radio]
+backend = "ch341"          # ch341 (proven) | spidev (never run on hardware)
+
+[radio.usb]
+port = "5-2.1"             # preferred: survives replug/reboot
+# bus = 5                  # lsusb numbers: fine for a one-off, they move
+# address = 4
+# serial = "20003089"      # if the adapter reports one
+```
+
+```sh
+cargo run -p rr-daemon -- monitor my.toml --usb port=5-2.1   # override, no edit
+cargo run -p rr-daemon -- run spi.toml --spi /dev/spidev1.0  # node override; pins stay in config
+```
+
+Two adapters are two daemons (one per radio), each with its own config, its
+own companion-socket port and its own state file; the pairing/frequency-shift
+logic is Phase 3.
+
+**SPI boards** (`backend = "spidev"`, `/dev/spidev0.0` + `/dev/gpiochip0`)
+compile and are selectable, but **have never clocked a byte here** — the bench
+has no SPI hardware, and the bring-up sequence those paths run is the one
+proven on the CH341 clone. `reset`, `busy` and `irq` lines must be stated
+explicitly (nothing is guessed, because reading a floating BUSY line would
+silently blind the driver); omit `cs` to use the spidev node's own hardware
+CS. A worked config ships as
+[`examples/config.spidev.toml`](crates/rr-daemon/examples/config.spidev.toml);
+the transport itself is [`crates/rr-spidev`](crates/rr-spidev/src/lib.rs).
+
 ## `rustrepeater` daemon
 
 ```sh
 cargo run -p rr-daemon -- monitor  crates/rr-daemon/examples/config.toml   # RX dump, no TX
 cargo run -p rr-daemon -- tx-test  crates/rr-daemon/examples/config.toml   # TX + echo listen
 cargo run -p rr-daemon -- run      crates/rr-daemon/examples/config.toml   # relay (production mode)
+cargo run -p rr-daemon -- devices                                        # radios present
 ```
 
 Minimal config (`examples/config.toml`): `[device]`, `[radio]`, `[slot]`,

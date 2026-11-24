@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use rr_radio::{Pins, RadioSpec, SlotSpec, UsbMatch};
+use rr_radio::{Backend, Pins, RadioSpec, SlotSpec};
 
 /// Firmware default PSK for the primary channel: bytes 0x01..=0x10.
 pub const DEFAULT_PSK_B64: &str = "AQIDBAUGBwgJCgsMDQ4PEA==";
@@ -21,6 +21,10 @@ pub const RADIO_FLAGS: &[&str] = &[
     "--preamble",
     "--sync-word",
     "--usb",
+    "--spi",
+    "--spi-chip",
+    "--spi-hz",
+    "--pins",
 ];
 
 /// Which airframe's preset fills in whatever the user did not override.
@@ -185,20 +189,63 @@ pub fn psk_from(flags: &HashMap<String, String>) -> Result<Vec<u8>> {
     Ok(psk)
 }
 
-/// Slot = the protocol preset with every provided flag overriding it.
-pub fn radio_spec(args: &Args, proto: Proto) -> Result<RadioSpec> {
-    let usb = match args.flag("--usb") {
-        Some(s) => {
-            let (b, a) = s.split_once(':').context("--usb wants bus:addr")?;
-            UsbMatch {
-                vid: None,
-                pid: None,
-                bus: Some(b.parse().context("--usb bus")?),
-                address: Some(a.parse().context("--usb addr")?),
+/// Which radio to talk to: `--spi <node>` (spidev, untested on hardware) or
+/// the CH341 chosen by `--usb` (default: the only CH341 present).
+pub fn backend_of(args: &Args) -> Result<Backend> {
+    if let Some(dev) = args.flag("--spi") {
+        let mut cfg = rr_spidev::SpiConfig::new(
+            dev,
+            args.flag("--spi-chip")
+                .as_deref()
+                .unwrap_or("/dev/gpiochip0"),
+        );
+        if let Some(hz) = args.flag("--spi-hz") {
+            cfg.speed_hz = hz.trim().parse().context("--spi-hz: Hz")?;
+        }
+        if let Some(pins) = args.flag("--pins") {
+            for (k, v) in pins.split(',').filter_map(|t| t.split_once('=')) {
+                let line = match v.trim().to_ascii_lowercase().as_str() {
+                    "none" | "off" | "-" => None,
+                    n => Some(
+                        n.parse::<u32>()
+                            .with_context(|| format!("--pins {k}={v}"))?,
+                    ),
+                };
+                let pin = match k.trim().to_ascii_lowercase().as_str() {
+                    "cs" => 0,
+                    "rxen" => 1,
+                    "reset" | "nrst" => 2,
+                    "busy" => 4,
+                    "irq" | "dio" | "dio1" => 6,
+                    other => {
+                        anyhow::bail!("--pins: unknown signal {other:?} (cs|rxen|reset|busy|irq)")
+                    }
+                };
+                cfg.pins.insert(pin, line);
             }
         }
-        None => UsbMatch::default(),
-    };
+        // Refuse to guess header lines: without BUSY/IRQ the driver would
+        // clock commands blind.
+        let missing = cfg.missing_required();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "--spi: no gpiochip line for {} — pass --pins reset=..,busy=..,irq=.. \
+                 (`gpioinfo` lists the chip's lines); cs and rxen stay optional",
+                missing.join(", ")
+            );
+        }
+        Ok(Backend::Spi(cfg))
+    } else {
+        match args.flag("--usb") {
+            Some(s) => Ok(Backend::Ch341(rr_radio::parse_usb_selector(&s)?)),
+            None => Ok(Backend::default()),
+        }
+    }
+}
+
+/// Slot = the protocol preset with every provided flag overriding it.
+pub fn radio_spec(args: &Args, proto: Proto) -> Result<RadioSpec> {
+    let backend = backend_of(args)?;
     let mut slot = proto.preset();
     if let Some(v) = args.flag("--freq") {
         slot.freq_hz = v.trim().parse().context("--freq: Hz")?;
@@ -229,7 +276,7 @@ pub fn radio_spec(args: &Args, proto: Proto) -> Result<RadioSpec> {
         Some(other) => anyhow::bail!("--ldro: want on|off|auto, got {other:?}"),
     };
     Ok(RadioSpec {
-        usb,
+        backend,
         pins: Pins::default(),
         tx_power_dbm: 22,
         sf_bias: 0,

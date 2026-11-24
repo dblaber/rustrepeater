@@ -21,8 +21,14 @@ gitignored local config, never here.
 MeshToad V3 (`ch341-usb-sx1262`) on the dev host:
 
 - USB: CH341 bridge, VID:PID `1a86:5512`. Bus/address changes on every
-  replug; never hardcode it in tools. The stack auto-scans; `--usb b:a`
-  exists only to pin a known device.
+  replug; never hardcode it in tools. The stack auto-scans, and one adapter
+  needs no selector at all. `rr-cli devices` (or `rustrepeater devices`) lists
+  what is present with the flag that selects it; with two radios on the bench,
+  pin one by **physical topology** — `--usb port=3-2` /
+  `[radio.usb] port = "3-2"` — because that survives replugs and reboots while
+  bus/address do not. This unit also answers `iSerialNumber`
+  (`--usb serial=20003089`), so a serial selector works here even though bare
+  CH341 parts usually expose none.
 - Radio: SX1262-class die. This unit answers the version-string register
   with `SX1261 V2D 2D02`; do **not** trust the marketing name. It behaves
   like a stripped SX1261/SX1262 clone.
@@ -42,6 +48,36 @@ MeshToad V3 (`ch341-usb-sx1262`) on the dev host:
 
 Reference settings for the same board via openhop’s driver:
 `/home/dmb/Projects/openhop_repeater/radio-settings.json`.
+
+---
+
+## 2a. Transport backends: one contract, two implementations
+
+`Sx1262<B: LoraBus>` sits on a four-method contract (`rr-sx1262::bus`):
+`gpio_dir/gpio_write/gpio_read` plus `frame(cs, out, read_len)`. A frame is
+**one** CS-bracketed transaction with a fixed shape:
+
+```
+out bytes … , one status byte , read_len payload bytes     (read_len > 0)
+out bytes …                                                (read_len == 0)
+```
+
+`frame` returns only the `read_len` payload bytes — the status byte is
+skipped — so `rr-sx1262`'s Get* helpers are identical on both transports.
+The CS rising edge is what latches a command (§1.3-15), so a frame must never
+be split across transactions that release CS.
+
+| Backend | Proven? | Notes |
+|---|---|---|
+| `rr-ch341` (`[radio] backend = "ch341"`) | **yes** — everything in this document | Every byte is bit-reversed by the bridge (it shifts LSB-first), CS is GPIO0 toggled around each 0xA8 stream, and IN is clocked `out+read+1` (§1.3-16) |
+| `rr-spidev` (`backend = "spidev"`) | **no — never run on hardware** | `/dev/spidevX.Y` + `/dev/gpiochipN`, mode 0, MSB-first (no bit reversal), one `transfer()` per frame so the kernel holds CS. `reset`/`busy`/`irq` lines must be configured: an unmapped BUSY/IRQ read is an error rather than a silent `false`, because a blind busy-wait reproduces the “commands never latch” failure this file already documents |
+
+The bring-up sequence `open_radio` runs is the CH341/clone-proven one, and it
+is what an SPI board would receive too. Several verified facts are
+board-specific (TCXO voltage code, RX-gain retention, the clone's
+unimplemented `GetVersion`, never gating on calibration) and may or may not
+apply to genuine silicon — treat a first SPI run as bring-up, and start with
+`rr-spike`-equivalent steps under `RR_SPI_TRACE=1`.
 
 ---
 

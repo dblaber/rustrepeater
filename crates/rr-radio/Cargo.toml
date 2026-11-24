@@ -8,5 +8,6 @@ description = "MeshToad (CH341 + SX1262 clone) board bring-up and TX/RX plumbing
 [dependencies]
 anyhow = "1"
 rr-ch341.workspace = true
+rr-spidev.workspace = true
 rr-sx1262.workspace = true
 rr-core.workspace = true

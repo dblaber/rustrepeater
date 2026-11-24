@@ -10,16 +10,32 @@ pub type Pin = u8;
 pub enum Error {
     #[error("usb: {0}")]
     Usb(#[from] rusb::Error),
-    #[error("no CH341 device found (vid={vid:04x} pid={pid:04x})")]
+    #[error("no CH341 device found (vid={vid:04x} pid={pid:04x}): is it plugged in, and may this user claim it (udev/`dialout`)?")]
     NotFound { vid: u16, pid: u16 },
-    #[error("multiple CH341 devices present, select by bus/address")]
-    Ambiguous,
+    #[error("{count} CH341 adapters are present, and this call did not say which one:\n{list}\n  pick one: --usb port=<port> or --usb bus:addr (rr-cli), [radio.usb] port/bus/address (daemon) — `rr-cli devices` prints all of it")]
+    Ambiguous { count: usize, list: String },
+    #[error("no CH341 adapter matched [{want}]; adapters present:\n{list}")]
+    NoMatch { want: String, list: String },
+    #[error("{msg}")]
+    Detailed { msg: String },
     #[error("usb transfer timeout")]
     Timeout,
     #[error("short usb transfer (expected {expected}, got {got})")]
     ShortTransfer { expected: usize, got: usize },
     #[error("invalid pin {0} (must be 0..=15)")]
     BadPin(u8),
+    #[error("bad device selector: {0}")]
+    BadSelector(String),
+}
+
+impl Error {
+    /// Keep this message and append a line of guidance (used when a selector
+    /// still leaves more than one adapter standing).
+    pub fn with_hint(self, hint: impl AsRef<str>) -> Self {
+        Error::Detailed {
+            msg: format!("{self}\n  hint: {}", hint.as_ref()),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

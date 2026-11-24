@@ -58,7 +58,17 @@ cargo run -p rr-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
 cargo run -p rr-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
 cargo run -p rr-cli -- ctl status | packets | send                # daemon socket
 cargo run -p rr-cli -- <cmd> --help                               # all flags
+cargo run -p rr-cli -- devices              # radios present + how to pick one
+cargo run -p rr-daemon -- devices           # same, from the daemon binary
 ```
+
+Device selection (two radios on the bench): `--usb <bus:addr|port=<path>|
+serial=<s>>` on any rr-cli command and on the daemon (`monitor cfg.toml --usb
+port=3-2`), or `[radio.usb] port = "3-2"` in config. bus/address move on every
+replug/reboot — **port path is the stable one**; ambiguous/unmatched opens
+print the adapter list. `rr-spike --usb <sel>` probes one board. SPI: `[radio]
+backend = "spidev"` (+ `[radio.spi]` device/chip/pins) or `rr-cli --spi
+<node> --pins reset=..,busy=..,irq=..` — compiles, never tested on hardware.
 
 The CH341 on the dev host is VID:PID `1a86:5512` (currently bus 3, address
 3 — bus/address change on every replug/reboot, the tools auto-scan;
@@ -146,8 +156,13 @@ All in PLAN.md §1.3; highlights that bite hardest:
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
   UIO plumbing), `spi.rs` (`spi_frame`: CS-bracketed 0xA8 stream,
   bit-reversed bytes, 0x00 pads, exact `out+read+1` IN clocking),
-  `gpio.rs` (UIO pins + retired `bit_bang_bytes`), `raw.rs` (lab replay).
-  Everything re-exported from `lib.rs`.
+  `gpio.rs` (UIO pins + retired `bit_bang_bytes`), `enumerate.rs` (adapter
+  list + `Selector::parse` for `--usb`, port-path matching), `raw.rs` (lab
+  replay). Everything re-exported from `lib.rs`.
+- `crates/rr-spidev/src/lib.rs` — `LoraBus` over `/dev/spidevX.Y` +
+  `/dev/gpiochipN` (SBC hats). **UNTESTED on hardware**; one spidev
+  `transfer()` per frame so CS stays held, MSB-first (no bit-reversal), and
+  unmapped reset/busy/irq lines are a hard error rather than a fake read.
 - `crates/rr-sx1262/src/` — driver. `bus.rs` (`LoraBus` trait), `ops.rs`
   (opcode/IRQ constants, datasheet-verified), `radio.rs` (`Sx1262`:
   `cmd`/`cmd_read` + `wait_busy` (GPIO4), md-exact Get* framing).
@@ -160,10 +175,11 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `packet_hash`, `channel::{channel_hash_variants, calc_mac,
   decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC), `relay`
   (SeenRing packet-hash dedup, flood_would_loop guard, parse_advert).
-- `crates/rr-radio/src/lib.rs` — MeshToad board layer shared by daemon and
-  CLI tools: `Ch341Bus`, `RadioSpec` (plain struct, no config dep),
-  `open_radio` (the *verified* bring-up sequence — do not clean up),
-  `enter_rx`, `tx_frame`.
+- `crates/rr-radio/src/lib.rs` — board layer shared by daemon and CLI tools:
+  `Ch341Bus`, `Backend` (`Ch341(UsbMatch)` | `Spi(SpiConfig)`), `RadioSpec`
+  (plain struct, no config dep), `Radio = Sx1262<Box<dyn LoraBus>>`,
+  `list_adapters`, `parse_usb_selector`, `open_radio` (the *verified* bring-up
+  sequence — do not clean up), `enter_rx`, `tx_frame`.
 - `crates/rr-daemon/src/` — `main.rs` (CLI), `config.rs` (TOML + mapping
   to `rr_radio::RadioSpec`, `[[slots]]`/`[[mc_channels]]`/`ldro`),
   `engine.rs` (relay/monitor scan loop, handle_rx, companion-socket TX

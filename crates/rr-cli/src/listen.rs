@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
 use rr_radio::{enter_rx, open_radio, slot_line};
-use rr_sx1262::{Sx1262, IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
+use rr_sx1262::{IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
 
 use crate::args::{self, parse_hex_u32, Proto, RADIO_FLAGS};
 
@@ -45,7 +45,11 @@ usage: rr-cli listen [flags]     (aliases: rr-cli mt-listen, rr-cli mc-listen)
   --preamble <n>     preamble symbols            (default: 16 both presets)
   --sync-word <hex>  sync register 0x0740 value  (default MT 0x24B4, MC 0x1424)
   --ldro <on|off|auto>                            (default: auto = symbols ≥16 ms)
-  --usb <bus:addr>   pin the CH341 instead of auto-scanning";
+  --usb <sel>        which radio: 3:7 | port=3-2.4 | serial=ABC (see `devices`)
+  --spi <node>       use an SBC SPI radio instead (/dev/spidev0.0)
+  --spi-chip <path>  gpiochip for a --spi radio   (default: /dev/gpiochip0)
+  --spi-hz <n>       SPI clock for a --spi radio  (default: 1000000)
+  --pins <list>      --spi pin map, e.g. reset=22,busy=17,irq=27,cs=none,rxen=none";
 
 struct McChan {
     name: String,
@@ -111,7 +115,7 @@ fn show_mc(frame: &[u8], dec: Option<&Dec>, rssi: i8, snr: f64) {
     }
 }
 
-fn show_frame(radio: &mut Sx1262<rr_radio::Ch341Bus>, dec: Option<&Dec>, raw: bool) -> bool {
+fn show_frame(radio: &mut rr_radio::Radio, dec: Option<&Dec>, raw: bool) -> bool {
     let (len, offset) = radio.rx_buffer_status().unwrap_or((0, 0));
     if len == 0 {
         return false;
