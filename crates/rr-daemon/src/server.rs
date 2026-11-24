@@ -49,6 +49,7 @@ pub struct SlotRow {
 pub struct StatsView {
     pub rx: u64,
     pub mc_raw: u64,
+    pub mc_dup: u64,
     pub dup: u64,
     pub skip: u64,
     pub relayed: u64,

@@ -28,6 +28,7 @@ pub struct Stats {
     pub tx_err: u64,
     pub crc_err: u64,
     pub mc_raw: u64,
+    pub mc_dup: u64,
     pub slot_switches: u64,
 }
 
@@ -67,6 +68,8 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         cfg.relay.seen_capacity,
         Duration::from_secs(cfg.relay.seen_ttl_s),
     );
+    let mut mc_seen =
+        rr_meshcore::relay::SeenRing::new(cfg.relay.seen_capacity, cfg.relay.seen_ttl_s);
     if let Some(path) = &cfg.state.path {
         let st = crate::state::load(path);
         let unix = crate::state::unix_now();
@@ -205,12 +208,13 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
             if last_report.elapsed() >= Duration::from_secs(30) {
                 last_report = Instant::now();
                 println!(
-                    "t={}s slot={} rx={} crc={} mc={} relayed={} dup={} skip={} budget_drops={} tx_err={} q={} sw={}",
+                    "t={}s slot={} rx={} crc={} mc={} mc_dup={} relayed={} dup={} skip={} budget_drops={} tx_err={} q={} sw={}",
                     started.elapsed().as_secs(),
                     plan[idx].name,
                     stats.rx,
                     stats.crc_err,
                     stats.mc_raw,
+                    stats.mc_dup,
                     stats.relayed,
                     stats.dup,
                     stats.skipped,
@@ -300,6 +304,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             my_id,
                             chan.as_ref(),
                             &mc_chans,
+                            &mut mc_seen,
                             shared,
                             &plan[idx].protocol,
                             &mut seen,
@@ -315,6 +320,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             s.set_stats(server::StatsView {
                                 rx: stats.rx,
                                 mc_raw: stats.mc_raw,
+                                mc_dup: stats.mc_dup,
                                 dup: stats.dup,
                                 skip: stats.skipped,
                                 relayed: stats.relayed,
@@ -391,6 +397,7 @@ fn handle_rx(
     my_id: Option<u32>,
     chan: Option<&(u8, Vec<u8>)>,
     mc_chans: &[McChan],
+    mc_seen: &mut rr_meshcore::relay::SeenRing,
     sink: Option<&server::Shared>,
     protocol: &str,
     seen: &mut SeenCache,
@@ -407,6 +414,19 @@ fn handle_rx(
         match rr_meshcore::Frame::parse(frame) {
             Some(f) => {
                 let route = if f.is_flood() { "flood" } else { "direct" };
+                // Packet-hash seen-ring = upstream `_tables->wasSeen(pkt)`:
+                // suppress repeat hearings (flood propagation, re-heard
+                // bursts) and count them instead of decoding again.
+                let hash = rr_meshcore::packet_hash(f.payload_type(), f.payload);
+                if !mc_seen.check_and_record(hash, crate::state::unix_now()) {
+                    stats.mc_dup += 1;
+                    emit(
+                        sink,
+                        "rx-mc",
+                        format!("  mc dup {route} len={} rssi={rssi}", frame.len()),
+                    );
+                    return;
+                }
                 emit(
                     sink,
                     "rx-mc",
@@ -441,6 +461,20 @@ fn handle_rx(
                                 break;
                             }
                         }
+                    }
+                } else if f.payload_type() == rr_meshcore::PT_ADVERT {
+                    if let Some(a) = rr_meshcore::relay::parse_advert(f.payload) {
+                        emit(
+                            sink,
+                            "dec-mc",
+                            format!(
+                                "    adv {} name={:?} lat={:?} lon={:?}",
+                                rr_meshcore::relay::adv_type_name(a.adv_type),
+                                a.name.as_deref(),
+                                a.lat,
+                                a.lon
+                            ),
+                        );
                     }
                 }
             }

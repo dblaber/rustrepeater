@@ -425,3 +425,194 @@ mod tests {
         assert_eq!(&packet_hash(PT_ADVERT, &[0x01])[..2], &want[..2]);
     }
 }
+
+/// RX-side relay machinery: pure decision/analysis helpers for the daemon.
+/// The actual MC retransmission layer stays deliberately disabled (see
+/// AGENTS: flood-forward risk on live nets).
+pub mod relay {
+    use std::collections::VecDeque;
+
+    /// Packet-hash dedup ring with a TTL: `check_and_record` returns true
+    /// for a first (or TTL-expired) sighting. Keyed on
+    /// [`packet_hash`] (sha256(type||payload)[..8]).
+    pub struct SeenRing {
+        ring: VecDeque<([u8; 8], u64)>,
+        cap: usize,
+        ttl_s: u64,
+    }
+
+    impl SeenRing {
+        pub fn new(cap: usize, ttl_s: u64) -> Self {
+            Self {
+                ring: VecDeque::with_capacity(cap),
+                cap,
+                ttl_s,
+            }
+        }
+
+        pub fn check_and_record(&mut self, hash: [u8; 8], unix_now: u64) -> bool {
+            let seen = self
+                .ring
+                .iter()
+                .any(|(h, at)| *h == hash && unix_now.saturating_sub(*at) <= self.ttl_s);
+            if seen {
+                return false;
+            }
+            self.ring.push_back((hash, unix_now));
+            while self.ring.len() > self.cap {
+                self.ring.pop_front();
+            }
+            true
+        }
+
+        pub fn len(&self) -> usize {
+            self.ring.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.ring.is_empty()
+        }
+    }
+
+    /// Flood-loop guard: is our node-hash prefix already among the path
+    /// entries? `path` holds `count * path_hash_size` bytes and `own` is
+    /// the same-length prefix of our node hash — mirrors upstream
+    /// `Identity::isHashMatch` over each entry (live flood relays are
+    /// primarily suppressed by the packet-hash seen-table, [`SeenRing`]).
+    pub fn flood_would_loop(path: &[u8], path_hash_size: usize, own: &[u8]) -> bool {
+        if path_hash_size == 0 || own.len() != path_hash_size {
+            return false;
+        }
+        path.chunks_exact(path_hash_size).any(|h| h == own)
+    }
+
+    /// Parsed `PAYLOAD_TYPE_ADVERT` blob (flags-first layout; see
+    /// `AdvertDataHelpers`): type, optional lat/lon (deg*1e6 i32 LE),
+    /// optional extra u16s, name in the remainder.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Advert {
+        pub adv_type: u8,
+        pub name: Option<String>,
+        pub lat: Option<i32>,
+        pub lon: Option<i32>,
+    }
+
+    pub const ADV_TYPE_CHAT: u8 = 1;
+    pub const ADV_TYPE_REPEATER: u8 = 2;
+    pub const ADV_TYPE_ROOM: u8 = 3;
+    pub const ADV_TYPE_SENSOR: u8 = 4;
+
+    /// Human name for the low 4 bits of the advert flags byte.
+    pub fn adv_type_name(t: u8) -> &'static str {
+        match t {
+            ADV_TYPE_CHAT => "chat",
+            ADV_TYPE_REPEATER => "repeater",
+            ADV_TYPE_ROOM => "room",
+            ADV_TYPE_SENSOR => "sensor",
+            _ => "none",
+        }
+    }
+
+    const ADV_LATLON_MASK: u8 = 0x10;
+    const ADV_FEAT1_MASK: u8 = 0x20;
+    const ADV_FEAT2_MASK: u8 = 0x40;
+    const ADV_NAME_MASK: u8 = 0x80;
+
+    pub fn parse_advert(blob: &[u8]) -> Option<Advert> {
+        let (&flags, rest) = blob.split_first()?;
+        let mut i = 0usize;
+        let (lat, lon) = if flags & ADV_LATLON_MASK != 0 {
+            let lat = i32::from_le_bytes(rest.get(i..i + 4)?.try_into().ok()?);
+            let lon = i32::from_le_bytes(rest.get(i + 4..i + 8)?.try_into().ok()?);
+            i += 8;
+            (Some(lat), Some(lon))
+        } else {
+            (None, None)
+        };
+        for (mask, size) in [(ADV_FEAT1_MASK, 2usize), (ADV_FEAT2_MASK, 2usize)] {
+            if flags & mask != 0 {
+                i += size; // extras unused for RX logging
+            }
+        }
+        if blob.len() < 1 + i {
+            return None;
+        }
+        let name = if flags & ADV_NAME_MASK != 0 {
+            let raw = rest.get(i..)?;
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let s = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        };
+        Some(Advert {
+            adv_type: flags & 0x0F,
+            name,
+            lat,
+            lon,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn seen_ring_dedups_within_ttl() {
+            let mut r = SeenRing::new(4, 600);
+            let h1 = [1u8, 2, 3, 4, 5, 6, 7, 8];
+            assert!(r.check_and_record(h1, 1000));
+            assert!(!r.check_and_record(h1, 1300));
+            assert!(r.check_and_record(h1, 999_999_000)); // TTL expired
+            assert_eq!(r.len(), 2);
+        }
+
+        #[test]
+        fn seen_ring_caps() {
+            let mut r = SeenRing::new(2, 600);
+            for i in 0..6u64 {
+                r.check_and_record([i as u8; 8], 1000 + i);
+            }
+            assert_eq!(r.len(), 2);
+        }
+
+        #[test]
+        fn flood_loop_detects_own_hash() {
+            assert!(flood_would_loop(&[0xAA, 0xBB], 1, &[0xAA]));
+            assert!(!flood_would_loop(&[0xAA, 0xBB], 1, &[0xCC]));
+            // 2-byte path hashes: whole-entry prefix compare
+            assert!(flood_would_loop(
+                &[0x34, 0xAA, 0x12, 0xBB],
+                2,
+                &[0x12, 0xBB]
+            ));
+            assert!(!flood_would_loop(
+                &[0x34, 0xAA, 0x12, 0xBB],
+                2,
+                &[0xAA, 0xBB]
+            ));
+            assert!(!flood_would_loop(&[], 1, &[0xAA]));
+            assert!(!flood_would_loop(&[0xAA], 0, &[0xAA])); // size byte: no match
+            assert!(!flood_would_loop(&[0xAA, 0xBB], 2, &[0xAA])); // own len mismatch
+        }
+
+        #[test]
+        fn parses_advert_blob() {
+            // chat advert with name only: flags = 0x81, name "n1"
+            let a = parse_advert(&[0x81, b'n', b'1']).unwrap();
+            assert_eq!(a.adv_type, ADV_TYPE_CHAT);
+            assert_eq!(a.name.as_deref(), Some("n1"));
+            // repeater advert with lat/lon + zero-terminated name
+            let mut blob = vec![ADV_TYPE_REPEATER | ADV_LATLON_MASK | ADV_NAME_MASK];
+            blob.extend_from_slice(&123_456_789i32.to_le_bytes());
+            blob.extend_from_slice(&(-98_765_432i32).to_le_bytes());
+            blob.extend_from_slice(b"relay\0");
+            let a = parse_advert(&blob).unwrap();
+            assert_eq!(a.adv_type, ADV_TYPE_REPEATER);
+            assert_eq!(a.name.as_deref(), Some("relay"));
+            assert_eq!(a.lat, Some(123_456_789));
+            assert_eq!(a.lon, Some(-98_765_432));
+            assert!(parse_advert(&[0x11, 1, 2, 3]).is_none()); // latlon truncated
+        }
+    }
+}
