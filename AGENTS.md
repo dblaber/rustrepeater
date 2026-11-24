@@ -29,14 +29,19 @@ engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 is deliberately NOT enabled (flood-forward risk on live MC nets). MC params
 are now live-confirmed bidirectionally (2026-11-24): 910.525 MHz /
-SF11 / BW62.5 / CR5, sync **0x1424**, preamble **16**, **LDRO ON**.
+SF11 / BW62.5 / CR5, sync **0x1424**, preamble **16**, **LDRO ON**
+(fixes `9f14b20`; long-form radio doc `docs/low-level-radio.md`).
 Phase-2 infra
 landed: companion socket `f153ce2` (newline-JSON status/packets/send +
 `rr-cli ctl`), state persistence `fd1a9d2` (seen-cache + event-log tail,
 atomic flush, restore at start), MC RX-side relay helpers `ecc1734`
 (seen-ring dedup + advert logging in the engine; flood loop-guard
-helper). Final user-side RX/TX confirmation with `rr-cli listen/mc-send`
-— do it live. Check PLAN.md §4 for the roadmap.
+helper). User-side RX/TX confirmation is DONE live on both airframes; the
+CLI is now symmetric per protocol (`mt-send`/`mc-send`,
+`mt-listen`/`mc-listen`, presets in `args::Proto`) and README.md documents
+usage. Remaining Phase-2 items are listed in PLAN.md §4 (round-robin
+MT+MC live verify, per-slot duty accounting, MC adverts→neighbours, MC
+relay TX behind an opt-in, yayrf-sim harness).
 
 ## Commands
 
@@ -47,12 +52,17 @@ cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
-cargo run -p rr-cli -- send "hello mesh"    # one-shot TX, send --help
-cargo run -p rr-cli -- listen --seconds 30  # one-shot RX dump, listen --help
+cargo run -p rr-cli -- mt-send "hello mesh"                       # Meshtastic TX
+cargo run -p rr-cli -- mc-send --mc-secret 'name=<b64>' "hello"   # MeshCore TX
+cargo run -p rr-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
+cargo run -p rr-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
+cargo run -p rr-cli -- ctl status | packets | send                # daemon socket
+cargo run -p rr-cli -- <cmd> --help                               # all flags
 ```
 
-The CH341 on the dev host is USB bus 3, address 8, VID:PID `1a86:5512`
-(`lsusb` to confirm; address changes per replug — the probe auto-scans).
+The CH341 on the dev host is VID:PID `1a86:5512` (currently bus 3, address
+3 — bus/address change on every replug/reboot, the tools auto-scan;
+`lsusb` to confirm).
 
 ## Verified hardware facts (do not re-debug)
 
@@ -160,16 +170,15 @@ All in PLAN.md §1.3; highlights that bite hardest:
   between dwells), `server.rs` (newline-JSON companion socket on
   127.0.0.1 — `[server] port`; status/packets/send; `rr-cli ctl`
   client), `txtest.rs`.
-- `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), subcommands
-  `send` (Meshtastic TX; defaults US LongFast + firmware default PSK, so
-  `rr-cli send "text"` just works), `listen` (slot-debug RX:
-  `--seconds/--count/--from/--raw/--psk`), `mc-send` (MeshCore group
-  TX; defaults the live-confirmed net: 910.525/SF11/62.5/CR5, sync
-  0x1424, preamble 16, LDRO auto/on) and `ctl` (client for the daemon
-  companion socket: `status`,
-  `packets --n`, `send [--protocol]`). Shared flag/radio plumbing in
-  `args.rs`; single slot today, repeatable `--slot` (MT+MC round-robin)
-  is the future hook.
+- `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
+  airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`
+  (alias `listen`) and `mc-listen` for RX (`listen --protocol mt|mc` is the
+  generic form), plus `ctl` for the daemon companion socket (`status`,
+  `packets --n`, `send [--protocol]`). `args.rs` holds the tiny flag parser
+  and `args::Proto` — the two live-confirmed presets (MT 906.875/SF11/250/
+  0x24B4, MC 910.525/SF11/62/0x1424) that every `--freq/--sf/--bw/--cr/
+  --preamble/--sync-word/--ldro/--usb` flag can override. Repeatable
+  multi-slot listening is still the daemon's job.
 - `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the
   full bring-up in the *verified order*; the other flags are diagnostics
   (`--cad` = Phase-2 CAD feasibility, see fact 13). When you learn
@@ -200,6 +209,11 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   `/home/dmb/Projects/ramble` (Kotlin Multiplatform Meshtastic+MeshCore
   chat client, hand-in-hand with yaymesh — client-side framing/handshake
   ideas for both protocols). Ideas only; mind licenses.
+- `docs/low-level-radio.md` (committed): the long-form hardware behaviour
+  document — CH341 transport rules, proven bring-up/RX/TX byte sequences,
+  SetModulation/SetPacket/sync encodings, register errata, failure→cause
+  table. Read it before touching `rr-ch341`/`rr-sx1262`/`rr-radio`; update
+  it when you learn something new (probe it in `rr-spike` first).
 - `docs/meshtoad/` (committed): MeshToad schematic PDF/txt + bbox.
 
 ## Workflow rules

@@ -386,7 +386,8 @@ for the UI (openhop pattern).
   zero-padded plaintext, HMAC-SHA256(secret-zpad-32, ct)[..2] MAC, payload
   `[hash1][mac2][ct]`, plaintext `ts4||txttype||"name: msg"`; channel hash
   byte = sha256(secret16)[0]; packet dedup hash = sha256(type||payload)[..8].
-  USA preset (api.meshcore.nz, 2026-11): 910.525 MHz SF7/62.5k/CR5.
+  USA preset list (api.meshcore.nz) says 910.525 MHz SF7/62.5k/CR5 — the
+  local net actually runs **SF11** at that frequency.
   RX path + unit tests landed (`rr-meshcore`, engine `mc` lines,
   `rr-cli listen --protocol meshcore`); on-air MC validation is now
   bidirectional (2026-11-24): local net is **SF11/62.5 LDRO-ON**
@@ -396,6 +397,15 @@ for the UI (openhop pattern).
   received our sync-0x1424 LDRO-on TX, and our RX decoded 7 GRP_TXT
   frames (6 MAC-ok, dmb hash 4D, RSSI −22..−28 dBm). Relay TX
   deliberately NOT enabled (flood-forward risk), see AGENTS.
+  2d Test surface + docs LANDED (2026-11-24): `rr-cli` is symmetric per
+  airframe (`mt-send`/`mc-send`, `mt-listen`/`mc-listen`, preset-driven by
+  `args::Proto`, `--mc-secret` accepts several channels), README.md
+  documents usage, `docs/low-level-radio.md` is the long-form radio
+  reference. **Remaining Phase 2:** live MT+MC round-robin verify on one
+  radio (`monitor examples/config.scan.toml`), per-slot airtime/duty
+  accounting enforcement, MC adverts → neighbour table, MC relay TX behind
+  an explicit opt-in with `flood_would_loop` armed, and the `yayrf-sim`
+  inject→expect regression harness.
 
 **Phase 3 — multi-radio fabric**
 - 2nd/3rd radio tasks; CH341 by bus/address; explicit bridge policy (freq-shift
