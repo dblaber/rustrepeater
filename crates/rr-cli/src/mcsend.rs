@@ -27,8 +27,8 @@ usage: rr-cli mc-send [flags] <text...>
   --count <n>        frames to send, unique timestamps (default: 2)
   --gap-ms <n>       gap between frames                  (default: 500)
   --freq <hz> --sf <n> --bw <khz> --cr <n>               (default: 910525000/11/62/5 — the bench-verified local net)
-  --sync-word <hex>  LoRa sync word      (default: 0x34 — net-verified; SX1262-only nets: 0x344)
-  --preamble <n>     preamble chips  (default: 16 — MC preambleLengthForSF(SF>8))
+  --sync-word <hex>  sync register 0x0740 value (default: 0x1424 = MC private sync)
+  --preamble <n>     preamble chips  (default: 16 — MeshCore SF>8 default)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning
   --debug-hex        print the on-air frame";
 
@@ -65,11 +65,11 @@ pub fn run() -> Result<()> {
                 .flag("--sync-word")
                 .map(|s| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16))
                 .transpose()?
-                .unwrap_or(0x344),
+                .unwrap_or(0x1424),
             ldro: match a.flag("--ldro").map(|s| s.to_ascii_lowercase()).as_deref() {
                 Some("on") | Some("1") | Some("true") => Some(true),
-                Some("auto") => None,
-                Some("off") | Some("0") | Some("false") | None => Some(false),
+                Some("auto") | None => None,
+                Some("off") | Some("0") | Some("false") => Some(false),
                 Some(other) => anyhow::bail!("--ldro: want on|off|auto, got {other:?}"),
             },
         },

@@ -23,11 +23,13 @@ const WITH_VALUE: &[&str] = &[
     "--protocol",
     "--mc-secret",
     "--sync-word",
+    "--preamble",
 ];
 
 const USAGE: &str = "\
 usage: rr-cli listen [flags]
   --protocol <p>     meshtastic | meshcore       (default: meshtastic)
+  --preamble <n>     preamble chips             (meshcore default: 16)
   --seconds <n>      listen duration             (default: 30)
   --count <n>        exit after N shown frames   (default: 0 = no early exit)
   --channel <name>   channel name for the hash   (default: LongFast)
@@ -38,8 +40,8 @@ usage: rr-cli listen [flags]
   --raw              hex-dump every frame
   --debug-phy        also print phy-err (CRC/header) frames, not just count
   --freq <hz> --sf <n> --bw <khz> --cr <n>       (default MT: 906875000/11/250/5,
-                                                 default MC: 910525000/11/62/5, LDRO off)
-  --sync-word <hex>  LoRa sync word              (default: 0x344 — MC SX1262 nets use it too)
+                                                 default MC: 910525000/11/62/5, LDRO auto)
+  --sync-word <hex>  sync register 0x0740 value  (MC default: 0x1424; MT: 0x24B4)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning";
 
 enum Dec {
@@ -221,9 +223,15 @@ pub fn run() -> Result<()> {
         if a.flag("--cr").is_none() {
             spec.slot.cr = 5;
         }
-        if a.flag("--sync-word").is_none() && a.flag("--ldro").is_none() {
-            spec.slot.ldro = Some(false); // MC nets never set LDRO (bench-verified)
+        if a.flag("--preamble").is_none() {
+            // MeshCore/RadioLib: preambleLengthForSF(SF>8) = 16 symbols.
+            spec.slot.preamble = 16;
         }
+        if a.flag("--sync-word").is_none() {
+            // Stock MeshCore uses the private sync byte 0x12 -> 0x1424.
+            spec.slot.sync_word = 0x1424;
+        }
+        // LDRO stays auto (None): RadioLib enables it at SF11/62.5k.
     }
     if let Some(sw) = a.flag("--sync-word") {
         spec.slot.sync_word = u16::from_str_radix(sw.trim().trim_start_matches("0x"), 16)

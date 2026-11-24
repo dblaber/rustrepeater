@@ -40,10 +40,23 @@ impl LoraBus for Ch341Bus {
         // frame with a GPIO0 low->high toggle (commands latch on the CS
         // rising edge, PLAN §1.3-15). The bit-bang detour for odd opcodes
         // is retired — the "LSB glitch" was really the missing toggle.
-        self.dev
-            .spi_frame(out, read_len)
-            .map_err(|e| BusError::Io(e.to_string()))
+        let r = self.dev.spi_frame(out, read_len);
+        if std::env::var_os("RR_SPI_TRACE").is_some() {
+            match &r {
+                Ok(inb) => eprintln!("spi out={} read={read_len} in={}", hexs(out), hexs(inb)),
+                Err(e) => eprintln!("spi out={} read={read_len} ERR {e}", hexs(out)),
+            }
+        }
+        r.map_err(|e| BusError::Io(e.to_string()))
     }
+}
+
+/// Hex dump helper for the `RR_SPI_TRACE` lab mode (byte-diff vs openhop).
+fn hexs(b: &[u8]) -> String {
+    b.iter()
+        .map(|x| format!("{x:02X}"))
+        .collect::<Vec<String>>()
+        .concat()
 }
 
 /// CH341 GPIO numbers (MeshToad wiring).
@@ -83,11 +96,13 @@ pub struct SlotSpec {
     pub sf: u8,
     pub cr: u8,
     pub preamble: u16,
-    /// LoRa sync word: Meshtastic public 0x344, private 0x142.
+    /// LoRa sync-word register value written to 0x0740 (two bytes).
+    /// Meshtastic = 0x24B4 (sync byte 0x2B); MeshCore = 0x1424
+    /// (stock MeshCore/RadioLib private sync byte 0x12).
     pub sync_word: u16,
-    /// LDRO policy: None = auto (symbol ≥16 ms); MeshCore slots force
-    /// Some(false) — RadioLib-based MC nets never set LDRO, even at
-    /// SF11/62.5k (bench-verified: LDRO-on RX = preamble+hdr-err only).
+    /// LDRO policy: None = auto (symbol ≥16 ms), matching RadioLib's
+    /// default `ldroAuto = true`. MeshCore at SF11/62.5k is therefore
+    /// LDRO-**on** (32.8 ms symbols); confirmed by on-air receipt.
     pub ldro: Option<bool>,
 }
 
@@ -100,7 +115,8 @@ impl Default for SlotSpec {
             sf: 11,
             cr: 5,
             preamble: 16,
-            sync_word: 0x344,
+            // Meshtastic firmware sync byte 0x2B -> register 0x24B4.
+            sync_word: 0x24B4,
             ldro: None,
         }
     }
@@ -203,9 +219,9 @@ pub fn open_radio(spec: &RadioSpec) -> Result<Sx1262<Ch341Bus>> {
     filler(&mut radio).ok(); // 0x11 spam — RadioLib emits it between ops
     radio.set_modulation_raw(9, 0x06, 1, 0).context("mod1")?;
     filler(&mut radio).ok();
-    radio
-        .write_register(0x0740, &[0x24, 0xB4])
-        .context("reg740")?;
+    // The clone resets with sync 0x1424 and honours 0x0740 writes. MT runs
+    // on 0x24B4 (Meshtastic 0x2B); a MeshCore slot must write 0x1424.
+    radio.set_sync_word(spec.slot.sync_word).context("reg740")?;
     filler(&mut radio).ok();
     radio_pkt_cycle(&mut radio)?;
     radio.write_register(0x08E7, &[0x18]).context("reg8E7")?;

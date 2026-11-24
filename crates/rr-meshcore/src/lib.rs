@@ -5,9 +5,10 @@
 //! - On-air frame = `[header][transport_codes?][path_len][path][payload]`,
 //!   LoRa explicit header + hardware CRC (the radio strips the CRC, so the
 //!   RX payload is exactly this blob).
-//! - SX1262 wrapper never sets a sync word → RadioLib default private word
-//!   **0x344**, same as Meshtastic; preamble 32 chips for SF≤8 else 16.
-//! - US community preset: 910.525 MHz / SF7 / BW 62.5 kHz / CR 5.
+//! - MeshCore/RadioLib private sync is **0x1424** (sync byte 0x12) — not
+//!   Meshtastic's 0x24B4 (0x2B). Preamble is 32 symbols for SF≤8, else 16.
+//! - Local net: 910.525 MHz / SF11 / BW 62.5 kHz / CR 5, LDRO ON
+//!   (RadioLib auto-LDRO; 32.8 ms symbols).
 //! - Group channels: AES-128-ECB over zero-padded plaintext,
 //!   HMAC-SHA256(zero-padded-32B secret, ciphertext) truncated to 2 bytes.
 

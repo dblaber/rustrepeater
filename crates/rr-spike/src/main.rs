@@ -588,7 +588,7 @@ fn main() {
             crc: true,
             invert_iq: false,
             ldro_override: None,
-            sync_word: 0x344,
+            sync_word: 0x24B4,
         };
         r.set_lora_params(&p).ok();
         r.set_pa_hp22().ok();
@@ -718,7 +718,7 @@ fn main() {
             crc: true,
             invert_iq: false,
             ldro_override: None,
-            sync_word: 0x344,
+            sync_word: 0x24B4,
         };
         r.set_lora_params(&p).ok();
         r.standby_rc().ok();
@@ -833,7 +833,7 @@ fn main() {
         payload_len: probe.len() as u8,
         crc: true,
         invert_iq: false,
-        sync_word: 0x344,
+        sync_word: 0x24B4,
         ldro_override: None,
     };
     if let Err(e) = radio.set_rf_frequency(params.freq_hz) {

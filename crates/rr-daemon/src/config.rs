@@ -188,11 +188,12 @@ pub struct Slot {
     pub cr: u8,
     #[serde(default = "default_preamble")]
     pub preamble: u16,
-    /// LoRa sync word: Meshtastic public 0x344, private 0x142.
+    /// LoRa sync-word register value (0x0740, two bytes).
+    /// Meshtastic = 0x24B4 (sync byte 0x2B); MeshCore = 0x1424 (byte 0x12).
     #[serde(default = "default_sync_word")]
     pub sync_word: u16,
-    /// LDRO policy: "auto" (default), "on", "off". MeshCore slots default
-    /// to "off" (RadioLib nets never set LDRO; bench-verified SF11/62.5k).
+    /// LDRO policy: "auto" (default), "on", "off". MeshCore/RadioLib uses
+    /// auto LDRO: SF11/62.5k has 32.8 ms symbols, so LDRO is ON on air.
     #[serde(default)]
     pub ldro: Option<String>,
     /// RX dwell before switching to the next slot (Phase 2 scan loop).
@@ -201,19 +202,13 @@ pub struct Slot {
 }
 
 impl Slot {
-    /// Effective LDRO for this slot: explicit setting, else protocol
-    /// default (meshcore = off, meshtastic = auto).
+    /// Effective LDRO for this slot: explicit setting, else auto
+    /// (RadioLib/MeshCore enables LDRO automatically when symbols ≥16 ms).
     pub fn ldro(&self) -> Option<bool> {
         match self.ldro.as_deref() {
             Some("on") => Some(true),
             Some("off") => Some(false),
-            Some("auto") | None => {
-                if self.protocol == "meshcore" {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
+            Some("auto") | None => None,
             Some(other) => {
                 eprintln!("slot {:?}: unknown ldro {other:?} (auto|on|off)", self.name);
                 None
@@ -231,7 +226,8 @@ fn default_preamble() -> u16 {
 }
 
 fn default_sync_word() -> u16 {
-    0x344
+    // Meshtastic firmware sync byte 0x2B -> 0x0740 = 0x24B4.
+    0x24B4
 }
 
 #[derive(Debug, Deserialize)]

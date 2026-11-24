@@ -40,11 +40,15 @@ pub struct LoRaParams {
     pub payload_len: u8,
     pub crc: bool,
     pub invert_iq: bool,
-    /// LoRa sync word; Meshtastic public network = 0x344, private = 0x142.
+    /// LoRa sync-word register value (2 bytes, register 0x0740).
+    /// Meshtastic = 0x24B4 (sync byte 0x2B), MeshCore = 0x1424
+    /// (private sync byte 0x12, the stock MeshCore/RadioLib setting).
+    /// This is NOT part of SetPacketParams: SX126x sync lives in registers
+    /// 0x0740/0x0741, and this clone honours those writes.
     pub sync_word: u16,
-    /// Force LDRO on/off regardless of symbol time (None = auto ≥16 ms).
-    /// MeshCore nets run LDRO-OFF (RadioLib never auto-sets it) even at
-    /// SF11/62.5k — bench-verified 2026-11-22.
+    /// Force LDRO on/off regardless of symbol time (None = auto ≥16 ms,
+    /// matching RadioLib's `ldroAuto = true`). MeshCore at SF11/62.5k is
+    /// therefore LDRO-on: 2^11 / 62.5k = 32.8 ms symbols.
     pub ldro_override: Option<bool>,
 }
 
@@ -280,6 +284,10 @@ impl<B: LoraBus> Sx1262<B> {
         if !(5..=12).contains(&p.sf) {
             return Err(Error::BadArg("sf must be 5..=12"));
         }
+        // Sync word belongs to the LoRa modem, not the packet-params command.
+        // Re-assert it on every slot/TX retune: the daemon switches between
+        // Meshtastic (0x24B4) and MeshCore (0x1424) slots on one radio.
+        self.set_sync_word(p.sync_word)?;
         let sf_byte = (i16::from(p.sf) + i16::from(self.sf_bias)).clamp(5, 12) as u8;
         let ldro = p.ldro_override.unwrap_or_else(|| p.ldro_auto());
         self.cmd(OP_SET_MODULATION, &[sf_byte, bw, cr, ldro as u8])?;
@@ -299,14 +307,13 @@ impl<B: LoraBus> Sx1262<B> {
     }
 
     /// SetPacketParams only (no modulation change; CR lives in
-    /// SetModulationParams, NOT here). Byte-exact vs the meshtasticd wire
-    /// trace (§1.3-15): `[Preamble(2), HeaderType, PayloadLen, CRC, IQ]`,
-    /// optional trailing sync word — RadioLib sends 6 bytes and leaves the
-    /// POR default sync 0x344 in place. An inserted CR byte shifts CRC into
-    /// the IQ slot (inverted IQ!) and the sync, making TX invisible.
+    /// SetModulationParams, NOT here). RadioLib 7's exact 6-byte payload:
+    /// `[Preamble(2), HeaderType, PayloadLen, CRC, IQ]`. An inserted CR byte
+    /// shifts CRC into the IQ slot (inverted IQ!) and makes TX invisible.
+    /// Sync word is NOT part of this command — see [`Self::set_sync_word`].
     pub fn set_packet_params(&mut self, p: &LoRaParams) -> Result<()> {
         let pre = p.preamble;
-        let mut buf = vec![
+        let buf = [
             (pre >> 8) as u8,
             pre as u8,
             HeaderType::Explicit as u8,
@@ -314,11 +321,16 @@ impl<B: LoraBus> Sx1262<B> {
             p.crc as u8,
             p.invert_iq as u8,
         ];
-        if p.sync_word != 0x0344 {
-            buf.push((p.sync_word >> 8) as u8);
-            buf.push(p.sync_word as u8);
-        }
         self.cmd(OP_SET_PACKET_PARAMS, &buf)
+    }
+
+    /// Write the LoRa sync word (register 0x0740) as two bytes.
+    /// RadioLib/MeshCore values: private 0x12 -> register 0x1424,
+    /// Meshtastic 0x2B -> register 0x24B4, public 0x34 -> 0x3444.
+    /// This clone's reset value is 0x1424 and it DOES honour the write, so
+    /// each slot must re-assert its own sync word before TX/RX.
+    pub fn set_sync_word(&mut self, sync_word: u16) -> Result<()> {
+        self.write_register(0x0740, &[(sync_word >> 8) as u8, sync_word as u8])
     }
 
     /// Raw SetModulationParams (labs/diagnostics: override BW code etc.).

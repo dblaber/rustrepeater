@@ -144,7 +144,8 @@ pub fn radio_spec(args: &Args) -> Result<RadioSpec> {
                 .transpose()?
                 .unwrap_or(5),
             preamble: 16,
-            sync_word: 0x344,
+            // Meshtastic firmware sync byte 0x2B -> 0x0740 = 0x24B4.
+            sync_word: 0x24B4,
             ldro: match args
                 .flag("--ldro")
                 .map(|s| s.to_ascii_lowercase())

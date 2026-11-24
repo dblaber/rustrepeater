@@ -26,7 +26,7 @@ usage: rr-cli send [flags] <text...>
   --hop-limit <n>    0..7                        (default: 3)
   --portnum <n>      Data proto portnum          (default: 1 = TEXT)
   --freq <hz> --sf <n> --bw <khz> --cr <n>       (default: 906875000/11/250/5)
-  --sync-word <hex>  LoRa sync word              (default: 0x344)
+  --sync-word <hex>  sync register 0x0740 value  (default: 0x24B4 = Meshtastic 0x2B)
   --usb <bus:addr>   pin the CH341 instead of auto-scanning
   --debug-hex        print the on-air frame";
 
