@@ -25,6 +25,7 @@
 //! on deaf silicon" failure this project already spent days chasing.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -311,28 +312,158 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// What SPI/GPIO device nodes exist — the spidev half of `rr-cli devices`.
-pub fn list_nodes() -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let scan = |prefix: &str| -> Vec<PathBuf> {
-        let Ok(rd) = std::fs::read_dir("/dev") else {
-            return Vec::new();
-        };
-        let mut v: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(prefix))
-            })
-            .collect();
-        v.sort();
-        v
+/// One `/dev/spidevX.Y` node, with whatever the host can say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeInfo {
+    pub path: PathBuf,
+    /// Sysfs/controller hint (e.g. the `spi_master` it hangs off), when readable.
+    pub hint: Option<String>,
+    /// Opening it would work: the node is readable *and* writable by us.
+    pub usable: bool,
+    /// Why not, when `usable` is false (`Permission denied` is the common one
+    /// on a fresh SBC — the node exists but only root may claim it).
+    pub error: Option<String>,
+}
+
+/// One `/dev/gpiochipN`, same shape as [`NodeInfo`]: a node that exists but
+/// cannot be opened is not a usable pin map, and saying so here beats failing
+/// halfway through a bring-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChipInfo {
+    pub path: PathBuf,
+    pub hint: Option<String>,
+    pub usable: bool,
+    pub error: Option<String>,
+}
+
+/// Everything SPI-shaped on this host, for the `devices` listing.
+pub fn list_spi_nodes() -> Vec<NodeInfo> {
+    scan_nodes("spidev", |p| sysfs_hint(p, &["max_speed_hz"]))
+}
+
+pub fn list_gpio_chips() -> Vec<ChipInfo> {
+    scan_nodes("gpiochip", |p| sysfs_hint(p, &["label"]))
+        .into_iter()
+        .map(|n| ChipInfo {
+            path: n.path,
+            hint: n.hint,
+            usable: n.usable,
+            error: n.error,
+        })
+        .collect()
+}
+
+fn scan_nodes(prefix: &str, hint: impl Fn(&Path) -> Option<String>) -> Vec<NodeInfo> {
+    let Ok(rd) = std::fs::read_dir("/dev") else {
+        return Vec::new();
     };
-    (scan("spidev"), scan("gpiochip"))
+    let mut v: Vec<NodeInfo> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))
+        })
+        .map(|path| {
+            let (usable, error) = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e.to_string())),
+            };
+            NodeInfo {
+                hint: hint(&path),
+                path,
+                usable,
+                error,
+            }
+        })
+        .collect();
+    v.sort_by(|a, b| a.path.cmp(&b.path));
+    v
+}
+
+/// What a char device is attached to, from sysfs: the first of `files` that
+/// exists under the node's device directory, else the parent device's name
+/// (on the dev host that turns `/dev/gpiochip0` into `AMDIF031:00`, which is
+/// how you tell two chips apart without guessing from numbers).
+fn sysfs_hint(node: &Path, files: &[&str]) -> Option<String> {
+    let dir = sysfs_dir(node)?;
+    for f in files {
+        if let Ok(v) = std::fs::read_to_string(dir.join(f)) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    let name = dir.parent()?.file_name()?.to_string_lossy().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// `/sys/dev/char/<major>:<minor>`, resolved. Char devices carry their numbers
+/// in `st_rdev`; the decode is the kernel's `MKDEV` layout (glibc's makedev).
+fn sysfs_dir(node: &Path) -> Option<PathBuf> {
+    let md = std::fs::metadata(node).ok()?;
+    let rdev = md.rdev();
+    if rdev == 0 {
+        return None;
+    }
+    let major = ((rdev >> 8) & 0x0fff) | ((rdev >> 32) & !0x0fff);
+    let minor = (rdev & 0x00ff) | ((rdev >> 12) & !0x00ff);
+    std::fs::read_link(format!("/sys/dev/char/{major}:{minor}")).ok()
+}
+
+/// Paths only — what `open_radio` and the CLI flags actually need.
+pub fn list_nodes() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    (
+        list_spi_nodes().into_iter().map(|n| n.path).collect(),
+        list_gpio_chips().into_iter().map(|c| c.path).collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `devices` listing must work on any Linux host, including one with no
+    /// SPI at all (this bench): no nodes, no panic, and no claim of usability.
+    #[test]
+    fn spi_listing_is_safe_without_hardware() {
+        for n in list_spi_nodes() {
+            assert!(n.path.starts_with("/dev/spidev"), "{}", n.path.display());
+            if !n.usable {
+                assert!(n.error.is_some(), "unusable needs a reason");
+            }
+        }
+        for c in list_gpio_chips() {
+            assert!(
+                c.path.to_string_lossy().starts_with("/dev/gpiochip"),
+                "{}",
+                c.path.display()
+            );
+        }
+        let (spi, chips) = list_nodes();
+        assert_eq!(spi.len(), list_spi_nodes().len());
+        assert_eq!(chips.len(), list_gpio_chips().len());
+    }
+
+    /// Node hints come from the char-device sysfs link, so the decode of
+    /// `st_rdev` has to be right; /dev/null (1:3) is the portable fixture.
+    #[test]
+    fn char_device_numbers_decode_to_their_sysfs_dir() {
+        let null = Path::new("/dev/null");
+        if !null.exists() {
+            return;
+        }
+        let dir = sysfs_dir(null).expect("/dev/null is a char device");
+        assert!(dir.to_string_lossy().contains("null"), "{}", dir.display());
+        assert!(sysfs_hint(null, &["nope"]).is_some());
+        // A path that is not a device node has no sysfs dir.
+        assert!(sysfs_dir(Path::new("/nonexistent-chardev")).is_none());
+    }
 
     #[test]
     fn default_wires_nothing_and_reports_what_is_missing() {

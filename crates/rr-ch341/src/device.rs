@@ -47,6 +47,7 @@ impl Ch341 {
             address,
             port: None,
             serial: None,
+            any_ids: false,
         })
     }
 
@@ -54,6 +55,16 @@ impl Ch341 {
     /// bench this is the call that decides which one you get; the error
     /// messages name every adapter that is present.
     pub fn open_selector(sel: &Selector) -> Result<Self> {
+        if sel.any_ids {
+            // A listing scan is not an address: without an id filter `find`
+            // would treat a webcam as a candidate radio.
+            return Err(Error::Detailed {
+                msg: "this selector scans every USB device (any-ids); name a vid/pid \
+                      (or bus:addr / port= / serial=) to open one — `rr-cli devices` \
+                      lists them"
+                    .into(),
+            });
+        }
         let (info, dev) = enumerate::find(sel)?;
         let handle = dev.open()?;
         if handle.kernel_driver_active(0).unwrap_or(false) {

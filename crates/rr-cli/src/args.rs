@@ -192,55 +192,61 @@ pub fn psk_from(flags: &HashMap<String, String>) -> Result<Vec<u8>> {
 /// Which radio to talk to: `--spi <node>` (spidev, untested on hardware) or
 /// the CH341 chosen by `--usb` (default: the only CH341 present).
 pub fn backend_of(args: &Args) -> Result<Backend> {
-    if let Some(dev) = args.flag("--spi") {
-        let mut cfg = rr_spidev::SpiConfig::new(
-            dev,
-            args.flag("--spi-chip")
-                .as_deref()
-                .unwrap_or("/dev/gpiochip0"),
-        );
-        if let Some(hz) = args.flag("--spi-hz") {
-            cfg.speed_hz = hz.trim().parse().context("--spi-hz: Hz")?;
-        }
-        if let Some(pins) = args.flag("--pins") {
-            for (k, v) in pins.split(',').filter_map(|t| t.split_once('=')) {
-                let line = match v.trim().to_ascii_lowercase().as_str() {
-                    "none" | "off" | "-" => None,
-                    n => Some(
-                        n.parse::<u32>()
-                            .with_context(|| format!("--pins {k}={v}"))?,
-                    ),
-                };
-                let pin = match k.trim().to_ascii_lowercase().as_str() {
-                    "cs" => 0,
-                    "rxen" => 1,
-                    "reset" | "nrst" => 2,
-                    "busy" => 4,
-                    "irq" | "dio" | "dio1" => 6,
-                    other => {
-                        anyhow::bail!("--pins: unknown signal {other:?} (cs|rxen|reset|busy|irq)")
-                    }
-                };
-                cfg.pins.insert(pin, line);
-            }
-        }
-        // Refuse to guess header lines: without BUSY/IRQ the driver would
-        // clock commands blind.
-        let missing = cfg.missing_required();
-        if !missing.is_empty() {
-            anyhow::bail!(
-                "--spi: no gpiochip line for {} — pass --pins reset=..,busy=..,irq=.. \
-                 (`gpioinfo` lists the chip's lines); cs and rxen stay optional",
-                missing.join(", ")
-            );
-        }
-        Ok(Backend::Spi(cfg))
-    } else {
-        match args.flag("--usb") {
+    match args.flag("--spi") {
+        Some(node) => spi_backend(args, &node),
+        None => match args.flag("--usb") {
             Some(s) => Ok(Backend::Ch341(rr_radio::parse_usb_selector(&s)?)),
             None => Ok(Backend::default()),
+        },
+    }
+}
+
+/// `--spi <node>` plus `--spi-chip`/`--spi-hz`/`--pins` → an SPI backend. Also
+/// what `devices --spi …` probes with, so both paths describe the hat the same
+/// way and share the refusal to guess lines.
+pub fn spi_backend(args: &Args, node: &str) -> Result<Backend> {
+    let mut cfg = rr_spidev::SpiConfig::new(
+        node,
+        args.flag("--spi-chip")
+            .as_deref()
+            .unwrap_or("/dev/gpiochip0"),
+    );
+    if let Some(hz) = args.flag("--spi-hz") {
+        cfg.speed_hz = hz.trim().parse().context("--spi-hz: Hz")?;
+    }
+    if let Some(pins) = args.flag("--pins") {
+        for (k, v) in pins.split(',').filter_map(|t| t.split_once('=')) {
+            let line = match v.trim().to_ascii_lowercase().as_str() {
+                "none" | "off" | "-" => None,
+                n => Some(
+                    n.parse::<u32>()
+                        .with_context(|| format!("--pins {k}={v}"))?,
+                ),
+            };
+            let pin = match k.trim().to_ascii_lowercase().as_str() {
+                "cs" => 0,
+                "rxen" => 1,
+                "reset" | "nrst" => 2,
+                "busy" => 4,
+                "irq" | "dio" | "dio1" => 6,
+                other => {
+                    anyhow::bail!("--pins: unknown signal {other:?} (cs|rxen|reset|busy|irq)")
+                }
+            };
+            cfg.pins.insert(pin, line);
         }
     }
+    // Refuse to guess header lines: without BUSY/IRQ the driver would
+    // clock commands blind.
+    let missing = cfg.missing_required();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "--spi: no gpiochip line for {} — pass --pins reset=..,busy=..,irq=.. \
+             (`gpioinfo` lists the chip's lines); cs and rxen stay optional",
+            missing.join(", ")
+        );
+    }
+    Ok(Backend::Spi(cfg))
 }
 
 /// Slot = the protocol preset with every provided flag overriding it.

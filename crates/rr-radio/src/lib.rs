@@ -11,6 +11,13 @@ use rr_ch341::{Ch341, Pin, Selector};
 use rr_core::airtime::{airtime_ms, AirtimeParams};
 use rr_sx1262::{BusError, LoRaParams, LoraBus, Sx1262, IRQ_ALL};
 
+pub mod probe;
+
+pub use probe::{discover, probe, probe_adapter, probe_with, DeviceQuery, ProbeReport};
+/// Re-exported so a listing (rr-cli/daemon `devices`) does not need to depend
+/// on the transport crate just to print an adapter.
+pub use rr_ch341::{DeviceInfo, DEFAULT_PID, DEFAULT_VID};
+
 pub struct Ch341Bus {
     dev: Ch341,
 }
@@ -136,6 +143,19 @@ pub fn parse_usb_selector(spec: &str) -> Result<UsbMatch> {
     })
 }
 
+/// Our config-side match spec, from a transport selector (the reverse of
+/// [`selector_of`]) — the listing's probe path builds one per adapter.
+pub fn usb_match_of(s: &Selector) -> UsbMatch {
+    UsbMatch {
+        vid: s.vid,
+        pid: s.pid,
+        bus: s.bus,
+        address: s.address,
+        port: s.port.clone(),
+        serial: s.serial.clone(),
+    }
+}
+
 /// rr-ch341's adapter selector, from our config-side match spec.
 pub fn selector_of(m: &UsbMatch) -> Selector {
     Selector {
@@ -145,13 +165,15 @@ pub fn selector_of(m: &UsbMatch) -> Selector {
         address: m.address,
         port: m.port.clone(),
         serial: m.serial.clone(),
+        any_ids: false,
     }
 }
 
 /// Every CH341 adapter this host can see (bus, address, port path, strings).
-/// With two radios on the bench, this is how you learn which is which.
+/// With two radios on the bench, this is how you learn which is which. Use
+/// [`discover`] to widen or change the id filter.
 pub fn list_adapters() -> Result<Vec<rr_ch341::DeviceInfo>> {
-    rr_ch341::list_devices(None, None).map_err(|e| anyhow::anyhow!("enumerating CH341: {e}"))
+    discover(&DeviceQuery::default())
 }
 
 /// The radio handle every caller passes around: the bus is boxed because the

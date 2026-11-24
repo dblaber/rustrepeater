@@ -29,9 +29,68 @@ pub struct Selector {
     /// `iSerialNumber`, when the chip exposes one (bare CH341 parts usually
     /// do not, MeshToad boards included — then use `port`).
     pub serial: Option<String>,
+    /// Listing-only: match **any** vendor/product instead of the CH341 ids
+    /// ([`Selector::any_usb`]), so a board with a bridge chip that answers a
+    /// different `pid` can still be found. Opening with this set is refused:
+    /// "any USB device" is not a radio.
+    pub any_ids: bool,
+}
+
+/// WCH's USB ids for the CH34x family, used only to annotate a
+/// [`Selector::any_ids`] listing. Only `1a86:5512` is a bridge this project
+/// drives; the rest are here so `--all-usb` can say *why* an adapter is not
+/// usable rather than just omitting it. Annotated from WCH's published
+/// numbering, not from this bench.
+pub const KNOWN_IDS: &[(u16, u16, &str)] = &[
+    (
+        0x1A86,
+        0x5512,
+        "CH341 in USB→SPI/parallel mode (what this stack drives)",
+    ),
+    (
+        0x1A86,
+        0x7523,
+        "CH341/CH340 USB-serial — a UART, not an SPI bus",
+    ),
+    (0x1A86, 0x5523, "CH341 USB-printer class — not an SPI bus"),
+    (
+        0x1A86,
+        0x7522,
+        "CH342/CH343 USB-serial — a UART, not an SPI bus",
+    ),
+    (0x1A86, 0x8012, "CH32 USB bootloader/HID — not a bridge"),
+];
+
+/// What a vendor/product pair is, if this table knows it.
+pub fn known_id(vid: u16, pid: u16) -> Option<&'static str> {
+    KNOWN_IDS
+        .iter()
+        .find(|(v, p, _)| *v == vid && *p == pid)
+        .map(|(_, _, what)| *what)
 }
 
 impl Selector {
+    /// Every USB device the host can see, for `devices --all-usb`.
+    pub fn any_usb() -> Selector {
+        Selector {
+            any_ids: true,
+            ..Default::default()
+        }
+    }
+
+    /// Pins exactly this adapter by enumeration numbers — the listing's
+    /// "probe this one" path, where bus/address are correct because they were
+    /// just read from the same enumeration.
+    pub fn for_device(dev: &DeviceInfo) -> Selector {
+        Selector {
+            vid: Some(dev.vid),
+            pid: Some(dev.pid),
+            bus: Some(dev.bus),
+            address: Some(dev.address),
+            ..Default::default()
+        }
+    }
+
     pub fn vid(&self) -> u16 {
         self.vid.unwrap_or(DEFAULT_VID)
     }
@@ -163,7 +222,7 @@ fn is_port_path(s: &str) -> bool {
 }
 
 /// A visible adapter, as the `devices` listing shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub bus: u8,
     pub address: u8,
@@ -175,6 +234,9 @@ pub struct DeviceInfo {
     /// descriptor is absent (true of most CH341s).
     pub product: Option<String>,
     pub serial: Option<String>,
+    /// What this vendor/product pair is, from [`KNOWN_IDS`] (`None` = unknown
+    /// to us, which on an `--all-usb` scan simply means "not a CH341 we know").
+    pub family: Option<&'static str>,
 }
 
 impl std::fmt::Display for DeviceInfo {
@@ -215,14 +277,31 @@ pub fn port_path(bus: u8, ports: &[u8]) -> String {
 
 /// All adapters matching `vid`/`pid` (defaults when `None`), best-effort
 /// enriched with product/serial strings. Order is libusb's (bus, address).
+/// To list devices with *other* ids too, use [`list_any`].
 pub fn list(vid: Option<u16>, pid: Option<u16>) -> Result<Vec<DeviceInfo>> {
-    let (vid, pid) = (vid.unwrap_or(DEFAULT_VID), pid.unwrap_or(DEFAULT_PID));
+    scan(
+        Some(vid.unwrap_or(DEFAULT_VID)),
+        Some(pid.unwrap_or(DEFAULT_PID)),
+    )
+}
+
+/// Every USB device the host exposes, with [`DeviceInfo::family`] annotating
+/// the ids this project recognises. This is what `devices --all-usb` prints:
+/// the way to find a bridge chip that answers a product id we do not default
+/// to, instead of concluding "nothing is plugged in".
+pub fn list_any() -> Result<Vec<DeviceInfo>> {
+    scan(None, None)
+}
+
+/// `None` on either id means "do not filter on it".
+fn scan(vid: Option<u16>, pid: Option<u16>) -> Result<Vec<DeviceInfo>> {
     let mut out = Vec::new();
     for dev in rusb::devices()?.iter() {
         let Ok(desc) = dev.device_descriptor() else {
             continue; // no permission to read the descriptor: not ours to list
         };
-        if desc.vendor_id() != vid || desc.product_id() != pid {
+        let (v, p) = (desc.vendor_id(), desc.product_id());
+        if vid.is_some_and(|w| w != v) || pid.is_some_and(|w| w != p) {
             continue;
         }
         let ports = dev.port_numbers().unwrap_or_default();
@@ -244,10 +323,11 @@ pub fn list(vid: Option<u16>, pid: Option<u16>) -> Result<Vec<DeviceInfo>> {
             bus: dev.bus_number(),
             address: dev.address(),
             port: port_path(dev.bus_number(), &ports),
-            vid,
-            pid,
+            vid: v,
+            pid: p,
             product,
             serial,
+            family: known_id(v, p),
         });
     }
     Ok(out)
@@ -330,6 +410,9 @@ pub(crate) fn find(sel: &Selector) -> Result<(DeviceInfo, Device<GlobalContext>)
 
 fn describe(sel: &Selector) -> String {
     let mut bits = Vec::new();
+    if sel.any_ids {
+        bits.push("any-ids".to_string());
+    }
     if let Some(b) = sel.bus {
         bits.push(format!("bus={b}"));
     }
@@ -378,6 +461,52 @@ mod tests {
     }
 
     #[test]
+    fn known_ids_explain_the_family_the_defaults_come_from() {
+        let bridge = known_id(DEFAULT_VID, DEFAULT_PID).expect("the default id is documented");
+        assert!(bridge.contains("SPI"), "{bridge}");
+        assert!(known_id(0x1A86, 0x7523).is_some(), "CH341-as-UART known");
+        assert!(
+            known_id(0x2341, 0x0059).is_none(),
+            "unknown ids stay unknown"
+        );
+    }
+
+    #[test]
+    fn any_usb_listing_scans_without_filtering_ids() {
+        // Hardware-free: whatever the host has, the scan must not fail and must
+        // report the descriptor's own ids (that is the point of --all-usb).
+        for d in list_any().unwrap() {
+            assert!(!d.port.is_empty());
+            assert_eq!(d.family, known_id(d.vid, d.pid));
+        }
+    }
+
+    #[test]
+    fn for_device_pins_one_exact_adapter() {
+        let info = DeviceInfo {
+            bus: 5,
+            address: 4,
+            port: "5-2.1".into(),
+            vid: 0x1A86,
+            pid: 0x5512,
+            product: None,
+            serial: None,
+            family: None,
+        };
+        let sel = Selector::for_device(&info);
+        assert_eq!(
+            (sel.vid(), sel.pid(), sel.bus, sel.address),
+            (0x1A86, 0x5512, Some(5), Some(4))
+        );
+        assert!(
+            !sel.any_ids,
+            "probing one listed device is not an any-ids scan"
+        );
+        assert!(!sel.is_open());
+        assert!(matches(&sel, &info));
+    }
+
+    #[test]
     fn listing_never_fails_on_a_host_without_ch341() {
         // No hardware needed: an empty (or busy-enumerated) host is fine.
         let v = list(Some(0xDEAD), Some(0xBEAF)).unwrap();
@@ -398,6 +527,7 @@ mod tests {
             pid: DEFAULT_PID,
             product: None,
             serial: None,
+            family: known_id(DEFAULT_VID, DEFAULT_PID),
         };
         assert!(matches(&sel("3-2.4"), &info));
         assert!(matches(&sel("2.4"), &info), "ports-only matches any bus");
@@ -467,6 +597,7 @@ mod tests {
             pid: DEFAULT_PID,
             product: Some("USB2.0-Serial".into()),
             serial: None,
+            family: None,
         };
         let s = render(&[info.clone(), info]);
         assert_eq!(s.lines().count(), 2, "{s}");

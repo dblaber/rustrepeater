@@ -28,7 +28,10 @@ MeshToad V3 (`ch341-usb-sx1262`) on the dev host:
   `[radio.usb] port = "3-2"` — because that survives replugs and reboots while
   bus/address do not. This unit also answers `iSerialNumber`
   (`--usb serial=20003089`), so a serial selector works here even though bare
-  CH341 parts usually expose none.
+  CH341 parts usually expose none. `rr-cli devices` prints all of this;
+  `--all-usb` widens the scan to every device and annotates the WCH ids, which
+  is how you find a bridge that answers a `pid` other than 5512 (a CH341 left in
+  serial mode answers `7523` and is not an SPI bus at all).
 - Radio: SX1262-class die. This unit answers the version-string register
   with `SX1261 V2D 2D02`; do **not** trust the marketing name. It behaves
   like a stripped SX1261/SX1262 clone.
@@ -522,6 +525,24 @@ only as a later power-saving option.
 ---
 
 ## 15. Diagnostic recipes
+
+### Presence probe (`rr-cli probe`, `rustrepeater devices --probe`)
+
+Three bring-up steps, no frequency: reset → GetStatus → SetDio3Tcxo + SetStandby(XTN)
+→ GetStatus. The healthy fingerprint on this board is
+
+```
+probe: bus 3 addr 3 port 3-2 1a86:5512: radio alive — status 0x2a (STBY_RC) → 0x32 (STBY_XOSC)
+```
+
+| Reading | Meaning |
+|---|---|
+| `0x2a → 0x32` | radio alive, TCXO up: SetRx/SetTx will be honoured |
+| `0x00` or `0xff` after reset | MISO never moved: no radio fitted, SPI wiring, or wrong CS |
+| status unchanged, still `STBY_RC` | chip answers but the oscillator never started — DIO3 is not powering the TCXO (§1.3-4), so every mode-change command would be ignored too |
+
+This claims the adapter for ~150 ms, so it fails against a radio a running
+daemon already holds — stop the daemon first.
 
 ```sh
 # 1. Full bring-up (must print 6x [PASS])

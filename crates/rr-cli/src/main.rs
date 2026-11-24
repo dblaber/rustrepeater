@@ -24,6 +24,7 @@ rr-cli — one-shot MeshToad TX/RX tools (each run re-initialises the radio)
       rr-cli listen --protocol <mt|mc>    same, explicit
       rr-cli ctl <status|packets|send>    talk to the running daemon socket
       rr-cli devices                      list radios + the flags that pick one
+      rr-cli probe                        the same, and check each radio answers
 
 presets (all overridable by flags — see `rr-cli <cmd> --help`):
   MT  906875000 Hz SF11 BW250 CR5 preamble 16 sync 0x24B4 LDRO off
@@ -40,6 +41,7 @@ fn main() -> Result<()> {
         Some("mc-listen") => listen::run_with(args::Proto::MeshCore),
         Some("ctl") => ctl::run(),
         Some("devices") => devices::run(),
+        Some("probe") => devices::run_probe(),
         Some("-h") | Some("--help") | Some("help") | None => {
             println!("{HELP}");
             Ok(())
@@ -47,7 +49,7 @@ fn main() -> Result<()> {
         Some(other) => {
             anyhow::bail!(
                 "unknown command {other:?} — try: mt-send | mc-send | mt-listen | mc-listen \
-                 | listen | ctl | devices (or --help)"
+                 | listen | ctl | devices | probe (or --help)"
             )
         }
     }

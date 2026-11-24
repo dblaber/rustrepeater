@@ -20,6 +20,20 @@ pub const OP_SET_PACKET_TYPE: u8 = 0x8A;
 pub const OP_SET_MODULATION: u8 = 0x8B;
 pub const OP_SET_PACKET_PARAMS: u8 = 0x8C;
 pub const OP_SET_REGULATOR_MODE: u8 = 0x96;
+
+/// GetStatus chip-mode field (`status & 0x70`, §1.3-3 — the field is *not*
+/// `status >> 5`), named the way `rr-spike` prints it.
+pub fn chip_mode(status: u8) -> &'static str {
+    match status & 0x70 {
+        0x20 => "STBY_RC",
+        0x30 => "STBY_XOSC",
+        0x40 => "FS",
+        0x50 => "RX",
+        0x60 => "TX",
+        0x10 => "SLEEP",
+        _ => "??",
+    }
+}
 pub const OP_SET_BUFFER_BASE_ADDR: u8 = 0x8F;
 pub const OP_SET_TX_PARAMS: u8 = 0x8E;
 pub const OP_SET_CALIB_IMAGE: u8 = 0x98;

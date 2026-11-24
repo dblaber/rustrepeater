@@ -14,5 +14,5 @@ mod raw;
 mod spi;
 
 pub use device::{Ch341, DEFAULT_PID, DEFAULT_VID};
-pub use enumerate::{list as list_devices, DeviceInfo, Selector};
+pub use enumerate::{known_id, list as list_devices, list_any, DeviceInfo, Selector, KNOWN_IDS};
 pub use error::{Error, Pin, Result};

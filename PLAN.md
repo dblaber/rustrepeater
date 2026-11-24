@@ -408,6 +408,14 @@ for the UI (openhop pattern).
   (+ `--spi`), but **has never clocked a byte**: there is no SPI hardware on
   this bench, so it ships marked untested and refuses to guess reset/busy/irq
   lines.
+  2f Detection/probe LANDED (2026-11-24): `rr-cli devices` /
+  `rustrepeater devices` filter by id (`--vid/--pid`, default `1a86:5512`), can
+  scan **every** USB device with the WCH ids annotated (`--all-usb`), and
+  `--probe` (alias `rr-cli probe`) resets each radio to check it answers —
+  `0x2a (STBY_RC) → 0x32 (STBY_XOSC)` on this board, `0x00/0xff` = MISO stuck,
+  unchanged = TCXO unpowered. SPI is visible too: `/dev/spidev*` nodes and
+  `/dev/gpiochip*` are listed with a sysfs hint and whether we may open them,
+  and `--spi <node> --pins …` probes a hat (still unverified: no SPI hardware).
   2d Test surface + docs LANDED (2026-11-24): `rr-cli` is symmetric per
   airframe (`mt-send`/`mc-send`, `mt-listen`/`mc-listen`, preset-driven by
   `args::Proto`, `--mc-secret` accepts several channels), README.md

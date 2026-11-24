@@ -76,6 +76,7 @@ still be overridden by a flag.
 | `rr-cli listen --protocol <mt\|mc>` | same as the two listen aliases |
 | `rr-cli ctl <status\|packets\|nodes\|send>` | talk to a running daemon's socket |
 | `rr-cli devices` | list the radios present + the flag that picks each one |
+| `rr-cli probe` | the same listing, and reset each radio to check it answers |
 
 Presets:
 
@@ -138,13 +139,50 @@ rule is: **ask the tools what is plugged in, then pin the socket it is in.**
 
 ```sh
 cargo run -p rr-cli -- devices
-# CH341 adapters (2):
+# USB adapters (0x1a86:0x5512):
 #   1. bus 5 addr 4 port 5-2.1 1a86:5512 "USB2.0-Serial"
-#      select with:  --usb 5:4   or   --usb port=5-2.1
+#      id:   CH341 in USB→SPI/parallel mode (what this stack drives)
+#      use:  --usb 5:4   or   --usb port=5-2.1
+#            --usb serial=20003089
 #   2. bus 5 addr 6 port 5-2.2 1a86:5512 "USB2.0-Serial"
-#      select with:  --usb 5:6   or   --usb port=5-2.2
+#      use:  --usb 5:6   or   --usb port=5-2.2
 #   note: bus/address move when a cable moves — prefer port=
+#
+# SPI: no /dev/spidev* nodes — no SPI radio can be attached here
+# gpiochips (2):
+#   /dev/gpiochip0  AMDIF031:00  — cannot open: Permission denied (os error 13)
+#   /dev/gpiochip1  AMDIF031:01  — cannot open: Permission denied (os error 13)
 ```
+
+### Detecting: filters, and does the radio actually answer?
+
+USB enumeration only proves a bridge chip is present. `probe` resets each one
+and reads the chip mode twice (~0.2 s per adapter, no frequency touched), which
+is what tells a live SX1262 from a dead radio, wrong CS, or a TCXO that DIO3
+does not power:
+
+```sh
+cargo run -p rr-cli -- probe                 # devices, probing on by default
+cargo run -p rr-cli -- devices --probe        # same thing, spelled explicitly
+cargo run -p rr-cli -- devices --all-usb      # every USB device, CH34x ids annotated
+cargo run -p rr-cli -- devices --vid 0x1a86 --pid 0x7523   # any id, not just the defaults
+cargo run -p rr-daemon -- devices my.toml --probe          # also probe the radio my config drives
+cargo run -p rr-cli -- probe --spi /dev/spidev0.0 --pins reset=22,busy=17,irq=27
+```
+
+```
+probe: bus 3 addr 3 port 3-2 1a86:5512: radio alive — status 0x2a (STBY_RC) → 0x32 (STBY_XOSC)
+```
+
+Healthy looks like that: RC standby after reset, XTAL standby after the TCXO
+nudge. `status 0x00`/`0xff` means MISO never moved (nothing behind the bridge);
+a status that never leaves `STBY_RC` means the chip answers but its oscillator
+never started, so SetRx/SetTx would be ignored too
+([docs/low-level-radio.md §11](docs/low-level-radio.md)). `--probe` claims the
+adapter for a moment, so it fails on a radio a running daemon already holds.
+SPI nodes and gpiochips are always listed, including whether we may open them —
+on a fresh SBC `/dev/spidev0.0` exists but is root-only, and that is a
+permissions problem, not a missing radio.
 
 | Selector | Example | Stable across |
 |---|---|---|
@@ -193,7 +231,7 @@ the transport itself is [`crates/rr-spidev`](crates/rr-spidev/src/lib.rs).
 cargo run -p rr-daemon -- monitor  crates/rr-daemon/examples/config.toml   # RX dump, no TX
 cargo run -p rr-daemon -- tx-test  crates/rr-daemon/examples/config.toml   # TX + echo listen
 cargo run -p rr-daemon -- run      crates/rr-daemon/examples/config.toml   # relay (production mode)
-cargo run -p rr-daemon -- devices                                        # radios present
+cargo run -p rr-daemon -- devices --probe                                # radios present + alive?
 ```
 
 Minimal config (`examples/config.toml`): `[device]`, `[radio]`, `[slot]`,

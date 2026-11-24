@@ -36,7 +36,7 @@ usage: rustrepeater [mode] [args]
   tx-test [config.toml]                    transmit one frame, listen for echo
   replay <config.toml> <script.hexl>       offline inject→expect harness
   gen-frames <config.toml> <script.hexl>   write that harness's fixtures
-  devices                                  list radios and how to select them
+  devices [config.toml]                    list radios and how to select them
   flags: --relay (replay with relay decisions armed), --help
          --usb <sel>   override [radio.usb]: 3:7 | port=3-2.4 | serial=ABC
          --spi <node>  use an SBC SPI radio (/dev/spidev0.0) — untested";
@@ -48,6 +48,9 @@ fn main() -> Result<()> {
     // bench can drive two adapters without editing two config files.
     let mut usb: Option<String> = None;
     let mut spi: Option<String> = None;
+    // `devices` listing options (filters + presence probe).
+    let mut query = rr_radio::DeviceQuery::default();
+    let mut do_probe = false;
     let mut argv = std::env::args().skip(1);
     while let Some(a) = argv.next() {
         match a.as_str() {
@@ -56,6 +59,10 @@ fn main() -> Result<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
+            "--vid" => query.vid = Some(parse_hex(&argv.next().unwrap_or_default(), "--vid")?),
+            "--pid" => query.pid = Some(parse_hex(&argv.next().unwrap_or_default(), "--pid")?),
+            "--all-usb" => query.all_usb = true,
+            "--probe" => do_probe = true,
             "--usb" | "--spi" => {
                 let v = argv
                     .next()
@@ -83,7 +90,17 @@ fn main() -> Result<()> {
     };
 
     if mode == "devices" {
-        return list_devices();
+        // An optional config lets `devices my.toml --probe` answer "does the
+        // radio this config points at actually respond?".
+        let cfg = match rest.first() {
+            Some(path) => Some(apply_overrides(
+                config::load(std::path::Path::new(path))?,
+                &usb,
+                &spi,
+            )?),
+            None => None,
+        };
+        return list_devices(&query, do_probe, cfg.as_ref());
     }
     match mode.as_str() {
         "replay" | "gen-frames" => {
@@ -149,16 +166,51 @@ fn apply_overrides(
 }
 
 /// What is plugged in, and the flag that selects each one.
-fn list_devices() -> Result<()> {
-    match rr_radio::list_adapters() {
+fn list_devices(
+    q: &rr_radio::DeviceQuery,
+    do_probe: bool,
+    cfg: Option<&config::Config>,
+) -> Result<()> {
+    let want = (
+        q.vid.unwrap_or(rr_radio::DEFAULT_VID),
+        q.pid.unwrap_or(rr_radio::DEFAULT_PID),
+    );
+    match rr_radio::discover(q) {
+        Err(e) => println!("CH341 enumeration failed: {e}"),
         Ok(devs) if devs.is_empty() => {
-            println!("no CH341 adapters visible (vid 1a86 pid 5512)");
-            println!("  check `lsusb`, and that this user may claim the device (udev)");
+            println!(
+                "no USB devices matched {}{}",
+                hex_pair(want),
+                if q.all_usb {
+                    ""
+                } else {
+                    " (try --all-usb: a CH341 in serial mode answers a different pid)"
+                }
+            );
+            println!("  also check `lsusb`, and that this user may claim the device (udev)");
         }
-        Ok(devs) => {
-            println!("CH341 adapters ({}):", devs.len());
+        Ok(mut devs) => {
+            // Recognised ids first; with --all-usb the rest are keyboards.
+            devs.sort_by_key(|d| (d.family.is_none(), d.bus, d.address));
+            let filter = if q.all_usb {
+                "no id filter".to_string()
+            } else {
+                hex_pair(want)
+            };
+            println!("CH341 adapters ({}) [{filter}]:", devs.len());
             for (i, d) in devs.iter().enumerate() {
                 println!("  {}. {d}", i + 1);
+                if let Some(f) = d.family {
+                    println!("     id:     {f}");
+                }
+                let drivable = if q.all_usb {
+                    (d.vid, d.pid) == want
+                } else {
+                    true
+                };
+                if !drivable {
+                    continue;
+                }
                 println!(
                     "     config: [radio.usb] bus = {}, address = {}   or   port = \"{}\"",
                     d.bus, d.address, d.port
@@ -170,33 +222,84 @@ fn list_devices() -> Result<()> {
                 if let Some(s) = &d.serial {
                     println!("     flag:   --usb serial={s}");
                 }
+                if do_probe {
+                    print_probe("     probe", rr_radio::probe_adapter(d));
+                }
             }
-            if devs.len() > 1 {
+            let radios = devs.iter().filter(|d| (d.vid, d.pid) == want).count();
+            if devs.len() > radios {
+                println!(
+                    "  note: {} other device(s) here are not radios; only {} is driven by \
+                     the ch341 backend",
+                    devs.len() - radios,
+                    hex_pair(want)
+                );
+            }
+            if radios > 1 {
                 println!("  note: bus/address move when a cable moves — prefer port");
             }
         }
-        Err(e) => println!("CH341 enumeration failed: {e}"),
     }
-    let (spi, chips) = rr_spidev::list_nodes();
+
+    let spi = rr_spidev::list_spi_nodes();
     if spi.is_empty() {
         println!("\nno /dev/spidev* nodes (SPI backend unavailable on this host)");
     } else {
-        println!("\nSPI radios (backend compiles; never run on hardware here):");
-        for d in &spi {
+        println!("\nSPI nodes (backend compiles; never run on hardware here):");
+        for n in &spi {
+            let p = n.path.display();
             println!(
-                "  --spi {}   (or [radio] backend = \"spidev\" device = \"{}\"",
-                d.display(),
-                d.display()
+                "  {p}{}   (or [radio] backend = \"spidev\" device = \"{p}\")",
+                n.hint
+                    .as_deref()
+                    .map(|h| format!("  {h}"))
+                    .unwrap_or_default()
+            );
+            if let Some(e) = &n.error {
+                println!("     cannot open: {e}");
+            }
+        }
+    }
+    let chips = rr_spidev::list_gpio_chips();
+    if !chips.is_empty() {
+        println!("gpiochips ({}):", chips.len());
+        for c in &chips {
+            println!(
+                "  {}  {}{}",
+                c.path.display(),
+                c.hint.as_deref().unwrap_or("?"),
+                match &c.error {
+                    Some(e) => format!("  — cannot open: {e}"),
+                    None => String::new(),
+                }
             );
         }
-        println!(
-            "  gpiochips: {}",
-            chips
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
+    }
+
+    if let Some(cfg) = cfg {
+        let spec = cfg.radio_spec();
+        print_probe(
+            &format!("\nprobing {} ({})", cfg.device.name, cfg.backend().name()),
+            rr_radio::probe_with(&cfg.backend(), &spec.pins),
         );
     }
     Ok(())
+}
+
+/// One presence-probe line: `label: radio alive — status … → …`.
+fn print_probe(label: &str, r: Result<rr_radio::ProbeReport>) {
+    match r {
+        Ok(rep) => println!("{label}: {rep}"),
+        Err(e) => println!("{label}: failed — {e}"),
+    }
+}
+
+fn hex_pair((vid, pid): (u16, u16)) -> String {
+    format!("{vid:#06x}:{pid:#06x}")
+}
+
+fn parse_hex(s: &str, what: &str) -> Result<u16> {
+    let s = s.trim();
+    let digits = s.strip_prefix("0x").unwrap_or(s);
+    u16::from_str_radix(digits, 16).map_err(|e| anyhow::anyhow!("{what} {s:?}: {e}"))
 }

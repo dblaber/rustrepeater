@@ -59,7 +59,9 @@ cargo run -p rr-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
 cargo run -p rr-cli -- ctl status | packets | send                # daemon socket
 cargo run -p rr-cli -- <cmd> --help                               # all flags
 cargo run -p rr-cli -- devices              # radios present + how to pick one
-cargo run -p rr-daemon -- devices           # same, from the daemon binary
+cargo run -p rr-cli -- devices --all-usb    # every USB device, CH34x ids annotated
+cargo run -p rr-cli -- probe                # + reset each radio: does it answer?
+cargo run -p rr-daemon -- devices cfg.toml --probe   # same, and probe cfg's radio
 ```
 
 Device selection (two radios on the bench): `--usb <bus:addr|port=<path>|
@@ -175,6 +177,10 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `packet_hash`, `channel::{channel_hash_variants, calc_mac,
   decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC), `relay`
   (SeenRing packet-hash dedup, flood_would_loop guard, parse_advert).
+- `crates/rr-radio/src/probe.rs` — `devices`/`probe` backing: `discover(DeviceQuery)`
+  (id filters, `--all-usb`) and `probe`/`probe_with`, which reset the chip and read
+  GetStatus twice. Healthy = `0x2a (STBY_RC) → 0x32 (STBY_XOSC)`; 0x00/0xFF = MISO
+  stuck (no radio); unchanged = TCXO not powered (§1.3-4) and TX would be ignored.
 - `crates/rr-radio/src/lib.rs` — board layer shared by daemon and CLI tools:
   `Ch341Bus`, `Backend` (`Ch341(UsbMatch)` | `Spi(SpiConfig)`), `RadioSpec`
   (plain struct, no config dep), `Radio = Sx1262<Box<dyn LoraBus>>`,
