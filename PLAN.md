@@ -34,8 +34,9 @@ A `no_std`/`no_alloc` workspace built around a hardware-agnostic event engine:
   (freq + BW/SF/CR + protocol MeshCore|Meshtastic each). One radio time-slices:
   CAD-scan slots, dwell/receive on a hit. **Packets are relayed only onto the
   slot they arrived on** (slot isolation), one device identity, `@N` CLI prefix.
-  Defaults: MeshCore `910.525 MHz BW62.5 SF7 CR5`; Meshtastic LongFast
-  `906.875 MHz BW250 SF11 CR5`.
+  Defaults: MeshCore `910.525 MHz BW62.5 SF11 CR5`, sync 0x1424,
+  preamble 16, LDRO auto-on; Meshtastic LongFast `906.875 MHz BW250
+  SF11 CR5`, sync 0x24B4.
 - `radio.rs`: `RadioParams` validation (BW 7800..500000, SF 5..12, CR 5..8),
   MeshCore preamble rule (32 symbols if SF<=8 else 16), symbol/airtime math,
   `plan_cad` CAD symbol planning, LDRO.
@@ -165,10 +166,12 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
       at SF11/250 (symbol time 8.2 ms < 16 ms).
     - **SetPacketParams layout is `[Preamble(2), HeaderType, PayloadLen,
       CRC, IQ]`** — 6 bytes, NO CR byte (CR belongs to SetModulationParams;
-      inserting one shifts CRC into the IQ slot and the sync, silently
-      killing TX), and no sync word (POR default 0x344 stands). The length
-      must be re-issued with the real frame size before *every* WriteBuf;
-      0xFF is for RX only.
+      inserting one shifts CRC into the IQ slot, silently killing TX), and
+      NO sync word: sync lives in register 0x0740 (reset 0x1424; writes
+      stick). Meshtastic writes 0x24B4 (byte 0x2B), MeshCore 0x1424
+      (byte 0x12), so slots must re-assert it on retune. The length must be
+      re-issued with the real frame size before *every* WriteBuf; 0xFF is
+      for RX only.
     - The native stack (rr-sx1262 + rr-daemon), rebuilt on this ground
       truth (CS toggle, drain, 6-byte PktP + per-frame length, RadioLib
       bring-up/TX ordering incl. the unknown 0x00/0x07/0x11/0x88/0x89/0x93
@@ -377,23 +380,22 @@ for the UI (openhop pattern).
   2c MeshCore facts (verified against upstream docs/Packet.h + the ramble
   Kotlin client): on-air blob `[header][tcode?][path_len][path][payload]`
   with radio HW-CRC (stripped by SX1262 — payload delivered CRC-free);
-  sync word never set by MC's SX1262 wrapper → RadioLib default 0x344
-  (same as Meshtastic; slots are distinguished by freq/SF/BW, not sync);
-  preamble 32 chips for SF≤8 else 16; group channels = AES-128-ECB over
+  sync register 0x0740 = 0x1424 (RadioLib private byte 0x12) — NOT
+  Meshtastic's 0x24B4 (0x2B); slots are distinguished by freq/SF/BW and
+  sync word. Preamble 32 symbols for SF≤8 else 16; group channels = AES-128-ECB over
   zero-padded plaintext, HMAC-SHA256(secret-zpad-32, ct)[..2] MAC, payload
   `[hash1][mac2][ct]`, plaintext `ts4||txttype||"name: msg"`; channel hash
   byte = sha256(secret16)[0]; packet dedup hash = sha256(type||payload)[..8].
   USA preset (api.meshcore.nz, 2026-11): 910.525 MHz SF7/62.5k/CR5.
   RX path + unit tests landed (`rr-meshcore`, engine `mc` lines,
-  `rr-cli listen --protocol meshcore`); on-air MC validation done in
-  two stages: (1) zero frames at 910.525 SF7/62.5 — the "SF7" preset
-  was a stale-echo artifact, the local net is **SF11/62.5 LDRO-OFF**
-  (RadioLib never auto-sets LDRO; LDRO-on RX = preamble+hdr-err only);
-  (2) first MeshCore frames decoded on-air 2026-11-22 via the openhop
-  ref driver at those params (two GRP_TXT flood frames, dmb hash 4D);
-  our stack runs the identical modem config since 7e99e8e (`ldro`
-  slot policy, `--ldro` flag) — final user-side RX/TX confirm pending.
-  Relay TX deliberately NOT enabled (flood-forward risk), see AGENTS.
+  `rr-cli listen --protocol meshcore`); on-air MC validation is now
+  bidirectional (2026-11-24): local net is **SF11/62.5 LDRO-ON**
+  (RadioLib `ldroAuto`, 32.8 ms symbols), sync **0x1424**, preamble 16.
+  The earlier "SF7" / "LDRO-off" / "sync 0x3444" readings were stale
+  artifacts (openhop's driver skips `setSyncWord`); retracted. User
+  received our sync-0x1424 LDRO-on TX, and our RX decoded 7 GRP_TXT
+  frames (6 MAC-ok, dmb hash 4D, RSSI −22..−28 dBm). Relay TX
+  deliberately NOT enabled (flood-forward risk), see AGENTS.
 
 **Phase 3 — multi-radio fabric**
 - 2nd/3rd radio tasks; CH341 by bus/address; explicit bridge policy (freq-shift

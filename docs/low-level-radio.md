@@ -1,0 +1,562 @@
+# Low-level radio notes (MeshToad + SX1262 clone over CH341)
+
+**Purpose.** This is the “read this before touching the radio” document: the
+hard-won, bench-verified behaviour of the MeshToad V3 / CH341 / SX1262 stack.
+It exists because several plausible-looking ideas (bit-banging, CAD, sync
+writes in packet params, LDRO-off MeshCore) were wrong on this hardware.
+Everything below is either verified on the bench (`rr-spike` 6× `[PASS]`) or
+explicitly marked uncertain.
+
+Last verified on air: **2026-11-24** — bidirectional MeshCore link with
+`910.525 MHz / SF11 / BW 62.5 kHz / CR5 / preamble 16 / sync 0x1424 /
+LDRO ON`.
+
+Do not use the private channel keys in this file. They live in the
+gitignored local config, never here.
+
+---
+
+## 1. Board, bus and pin map
+
+MeshToad V3 (`ch341-usb-sx1262`) on the dev host:
+
+- USB: CH341 bridge, VID:PID `1a86:5512`. Bus/address changes on every
+  replug; never hardcode it in tools. The stack auto-scans; `--usb b:a`
+  exists only to pin a known device.
+- Radio: SX1262-class die. This unit answers the version-string register
+  with `SX1261 V2D 2D02`; do **not** trust the marketing name. It behaves
+  like a stripped SX1261/SX1262 clone.
+
+| CH341 GPIO | Signal | Direction / use |
+|---|---|---|
+| GPIO0 | CS | output, low→high around **every** SPI command |
+| GPIO1 | RXEN | output; **LOW during TX**, HIGH in RX (FEM RX enable) |
+| GPIO2 | NRST | output reset, active low |
+| GPIO3 | SCK | SPI clock |
+| GPIO4 | BUSY | input; poll LOW before commands |
+| GPIO5 | MOSI | SPI data in |
+| GPIO6 | DIO1/IRQ | input; TX-done / RX IRQ edge |
+| GPIO7 | MISO | SPI data out |
+| DIO2 | RF switch | chip-controlled TX/RX RF switch |
+| DIO3 | TCXO supply | 1.8 V, mandatory on this module |
+
+Reference settings for the same board via openhop’s driver:
+`/home/dmb/Projects/openhop_repeater/radio-settings.json`.
+
+---
+
+## 2. CH341 transport rules (non-negotiable)
+
+These rules came from hours of “nothing ever latches” debugging.
+
+1. **CS toggles per command.** The CH341 does not generate a usable
+   per-command CS. `rr-ch341::spi_frame` drives GPIO0 low, streams the packet,
+   then high. The clone latches commands on the **rising** CS edge. A command
+   without the toggle is a no-op.
+2. **Drain the IN echo.** The CH341 returns an IN packet for every EP2 OUT
+   packet. If it is not read, the bridge stalls. This includes UIO/GPIO
+   writes.
+3. **SPI bytes are bit-reversed.** The transport reverses the logical bytes
+   before clocking them out.
+4. **Pad OUT packets with `0x00`, never `0xFF`.** `0xFF` can leave MISO
+   undriven/disabled in RX on this clone.
+5. **Unaddressed reads need meshtasticd-exact framing.**
+   - Bracket with an `[11 00 00]` filler command.
+   - Clock exactly `out_len + read_len + 1` IN bytes. Over-clocking wedges
+     MISO (all reads begin echoing `0xA8`).
+   - The read framing is effectively `[stale, status, data…]`; the driver
+     accounts for that. Do not “fix” it to a nicer-looking 2-byte read.
+6. **Bit-bang mode is retired.** The old LSB-glitch / odd-opcode bit-bang
+   theory was really the missing CS toggle. Do not resurrect it.
+
+`RR_SPI_TRACE=1` prints every logical SPI frame (`spi out=… read=… in=…`)
+from `crates/rr-radio/src/lib.rs`; use it when comparing against openhop.
+
+---
+
+## 3. Opcode summary used by this stack
+
+From `crates/rr-sx1262/src/ops.rs` (datasheet/RadioLib/MeshCore verified):
+
+| Opcode | Command |
+|---|---|
+| `0x80` | SetStandby (`00` RC, `01` XOSC) |
+| `0x82` | SetRx |
+| `0x83` | SetTx |
+| `0x84` | SetSleep |
+| `0x86` | SetRfFrequency |
+| `0x89` | Calibrate (do not gate bring-up on it) |
+| `0x8A` | SetPacketType (`01` = LoRa) |
+| `0x8B` | SetModulationParams |
+| `0x8C` | SetPacketParams |
+| `0x8E` | SetTxParams |
+| `0x8F` | SetBufferBaseAddress |
+| `0x91` | SetCadParams |
+| `0x95` | SetPaConfig |
+| `0x96` | SetRegulatorMode |
+| `0x97` | SetDio3AsTcxoCtrl |
+| `0x98` | CalibrateImage |
+| `0x9D` | SetDio2AsRfSwitch |
+| `0x02` | ClearIrqStatus |
+| `0x08` | SetDioIrqParams |
+| `0x12` | GetIrqStatus |
+| `0x13` | GetRxBufferStatus |
+| `0x14` | GetPacketStatus |
+| `0x17` | GetErrorStatus |
+| `0x1D` | ReadRegister |
+| `0x1E` | ReadBuffer |
+| `0x0D` | WriteRegister |
+| `0x0E` | WriteBuffer |
+| `0xC0` | GetStatus |
+| `0xC1` | SetCad |
+
+IRQ bits (u16): TxDone `0x0001`, RxDone `0x0002`,
+PreambleDetected `0x0004`, SyncWordValid `0x0008`,
+HeaderValid `0x0010`, HeaderErr `0x0020`, CrcErr `0x0040`,
+CadDone `0x0080`, CadDetected `0x0100`, Timeout `0x0200`.
+The clone’s IRQ-clear mask is **`0x43FF`** (RadioLib/meshtasticd), not
+`0x03FF`; bit 14 must be written too because of a latch quirk.
+Timeout is sometimes glued to stray TxDone/RxDone/HdrErr bits as
+`0x0263`; mask timeout bit 9 first and do not treat `0x63` alone as RF.
+
+`GetStatus` mode bits are **`status & 0x70`**:
+
+| mask | mode |
+|---|---|
+| `0x20` | standby RC |
+| `0x30` | standby XOSC |
+| `0x40` | FS |
+| `0x50` | RX |
+| `0x60` | TX |
+
+Do not use `>>5`; that was a bug. `GetVersion (0x01)` is not implemented on
+this die.
+
+---
+
+## 4. Bring-up: the minimum proven sequence
+
+Do not “clean this up”. The odd commands are here because the clone needs
+them.
+
+1. Open CH341, configure GPIO directions, **RXEN = LOW**.
+2. Pulse NRST low ~2 ms, high ~1 ms, wait BUSY LOW (cold calibration can
+   take a few ms). Throw away the first status read: one undriven byte on
+   some USB bridges.
+3. `reset()` consumes one throwaway `GetStatus (0xC0)` read (the first
+   post-reset byte can be undriven).
+4. `SetStandby RC (0x80 00)`, a bare `0x00`, then standby again.
+   The bare `0x00` is a trace-derived clone quirk.
+5. Read version at `0x0320` (info only), read error status `0x17`.
+6. **TCXO**: `97 02 00 01 40` (voltage code `0x02` = 1.8 V, ~5 ms
+   timeout); wait ~100 ms. Without TCXO:
+   SetTx / SetRx / standby-XOSC are ignored or error out.
+7. `SetBufferBase 0x8F 00 00`, `SetPacketType LoRa 0x8A 01`.
+8. Clone-only trace bytes retained verbatim: `93 20`, `88 03 16 0A 00 00 00 00`,
+   clear IRQ `02 43 FF`, `SetDioIrqParams` all zeros.
+9. `Calibrate 0x89 7F` and `CalibrateImage 0x98 E1 E9` are issued but
+   **never gated**. On this unit calibration can fail/abort; openhop only
+   works because it does not check it either.
+10. `SetRegulator DC-DC 0x96 01`.
+11. Repeated filler `11 00 00` between operations (trace-verbatim).
+12. Read/modify/write registers below.
+13. `SetPaConfig 95 04 07 00 01`; `SetTxParams 8E 16 04` (22 dBm, ramp 4).
+    Byte-exact RadioLib; do not “fix” it.
+14. **Sync word** (see §7): write `0x0740`.
+15. Final `SetModulationParams` and `SetPacketParams` for the slot
+    (see §5–6). Sync is re-asserted here.
+
+Critical register writes (with the values that worked on the bench):
+
+| Register | Write | Why |
+|---|---|---|
+| `0x0740` | `14 24` (MC) / `24 B4` (MT) / `34 44` (public) | LoRa sync word |
+| `0x08AC` | `96` | boosted RX LNA gain; re-apply **before every SetRx** |
+| `0x029F` | `01 08 AC` | retention for the boosted gain across sleep/wake |
+| `0x08B5` | `05` (read first) | RC64 / sensitivity errata; keep not gated |
+| `0x08D8` | `DE` (read `C8 00`, OR `0x1E`) | PA clamping / antenna-resistance fix |
+| `0x08E7` | `18` then `38` | trace-verified helper knobs; do not invent values |
+| `0x0736` | `0D` | clone RX re-arm helper; write + read back before SetRx |
+| `0x0889` | `04` | PA ramp before TX |
+| `0x0903` | `01` / `0F 01 0F` | lab LSB-sensitivity probes only, not a required path |
+
+`0x08AC` is the classic deaf-RX trap: **standby resets it to the
+power-saving value**. `set_rx()` must re-write `96` and the `0x029F`
+retention value every time it enters RX.
+
+---
+
+## 5. Modulation parameters (`0x8B`) — exact encoding
+
+`8B [sf] [bw_code] [cr_code] [ldro]`
+
+- `sf` = **true** spreading factor, 5..12. `sf_bias = 0`. The old “one SF
+  low” theory was retracted; writing SF−1 gives the wrong airtime.
+- `bw_code`:
+
+| BW kHz | code |
+|---|---|
+| 7 | `0x00` |
+| 10 | `0x08` |
+| 15 | `0x01` |
+| 20 | `0x09` |
+| 31 | `0x02` |
+| 41 | `0x0A` |
+| 62 | `0x03` |
+| 125 | `0x04` |
+| 250 | `0x05` |
+| 500 | `0x06` |
+
+- `cr_code = cr - 4` for CR 4/5..4/8 (CR5 → `0x01`).
+- `ldro` byte: `0x00` off, `0x01` on.
+  **Auto rule:** `symbol_time_ms = 2^sf / bw_khz`.
+  LDRO if `>= 16 ms`.
+  - SF11/250 → 8.19 ms → **off** (Meshtastic LongFast).
+  - SF11/62.5 → **32.77 ms → ON** (MeshCore local net).
+  RadioLib 7’s `ldroAuto = true` is the source of truth. The clone also
+  honours the bit; a forced mismatch gives preamble + header errors.
+
+`SetModulationParams` must be followed by `SetPacketParams`; CR lives only
+in modulation.
+
+---
+
+## 6. Packet parameters (`0x8C`) — exact encoding
+
+RadioLib 7 / meshtasticd send **6 bytes**:
+
+```
+8C [preamble_hi] [preamble_lo] [header=00] [payload_len] [crc 01/00] [iq 00/01]
+```
+
+- `header=00` → explicit LoRa header.
+- `crc=01` for the Mesh nets used here. The SX1262 hardware CRC is checked
+  and stripped before the payload reaches the host.
+- `iq=00` → standard IQ (not inverted).
+- **No CR byte here.** Inserting one shifts CRC into the IQ slot and makes
+  TX invisible. This caused a long false debugging trail.
+- **No sync word here.** Sync is registers `0x0740/0x0741` (§7). Appending
+  sync bytes after the 6 packet bytes is harmless on RadioLib-style 6-byte
+  commands but is not the mechanism, and some drivers send 9 bytes
+  (6 + 3 zeros). Do not treat the extra bytes as sync.
+- Before TX, re-issue `0x8C` with the **real payload length** before every
+  `WriteBuffer` (0x0E). For RX use `0xFF` (max length). A stale `0xFF` at
+  TX time makes the radio send a bogus length and no receiver decodes it.
+- Meshtastic/MeshCore preamble: local MeshCore SF11 uses **16**; stock
+  MeshCore formula is 32 symbols for SF≤8, else 16. Meshtastic LongFast
+  uses 16.
+
+---
+
+## 7. Sync word (`0x0740`) — the 2026-11-24 correction
+
+This is the single most important correction in this document.
+
+**Facts, verified by direct register access (`oh_sync_probe.py`):**
+
+- LoRa sync word is **not** part of `SetPacketParams`.
+- Register `0x0740` reset value on this clone is **`14 24` (0x1424)**.
+- Writes to `0x0740` **stick**:
+
+| written | readback |
+|---|---|
+| `14 24` | `14 24` |
+| `34 44` | `34 44` |
+| `24 B4` | `24 B4` |
+| `00 00` | `00 00` |
+
+- RadioLib one-byte sync encoding:
+  `b -> [(b & 0xF0) | 0x04, ((b & 0x0F) << 4) | 0x04]`
+  - MeshCore private `b=0x12` → **`14 24`**
+  - Meshtastic `b=0x2B` → **`24 B4`**
+  - LoRa public `b=0x34` → **`34 44`**
+
+**What broke:** `open_radio()` had hardcoded `0x0740 <- 24 B4`
+(Meshtastic’s `0x2B` sync) for every slot, including MeshCore. MeshCore
+nodes use private sync `0x12 -> 0x1424`; they cannot hear `0x24B4` frames,
+and the reverse is true. That is why the MC link was deaf **both ways**
+while Meshtastic LongFast worked. After the fix: TX was received by the user;
+our RX decoded the user’s frames.
+
+**Old retraction to ignore:** “this clone ignores sync writes and is
+sync-locked to 0x3444.” False — writes to `0x0740` stick, including
+`34 44` (public sync byte `0x34`). The real issue was our own hardcoded
+`0x24B4`. Nothing is sync-locked; pick the sync word the net actually
+uses (MT `0x24B4`, stock MC `0x1424`, public `0x3444`) and write it.
+
+**Per-slot rule:** the scan loop must re-write `0x0740` after every
+retune/standby change, before TX/RX. The driver’s
+`set_lora_params()`/`set_sync_word()` and the daemon’s `apply_slot()` both
+do this now.
+
+---
+
+## 8. Frequency
+
+```
+word = round(hz * 2^25 / 32_000_000)
+```
+
+Send `86` + 4 big-endian bytes. For the MeshCore local net
+`910_525_000 Hz -> 0x38E86666`. Meshtastic LongFast is `906.875 MHz`.
+
+The module has a TCXO, so the 32 MHz reference is disciplined; no
+crystal-pull trim is used. TCXO is mandatory (§4).
+
+---
+
+## 9. RX entry: exact byte order that worked
+
+Current `set_rx()` (timeout = continuous shown):
+
+```
+# final slot modulation / packet params first
+8B  [sf] [bw] [cr] [ldro]
+8C  [preamble_hi] [preamble_lo] 00 [payload=FF] 01 00
+
+# boost gain, always re-apply before RX
+0D  08 AC 96
+0D  02 9F 01 08 AC
+
+# IRQ + buffer + clear
+08  02 76 00 02 02 76 00 00      # see note below
+8F  00 00
+02  43 FF
+
+# clone-specific RX re-arm
+88  02 18 0A 00 00 00 00
+11  00 00
+0D  07 36 0D
+1D  07 36                       # readback; ignore value
+
+# arm
+82  FF FF FF                    # continuous RX
+```
+
+Notes:
+
+- The `08` line above is the raw bytes `set_rx()` sends:
+  `irq=0x0276` (RxDone|PreambleDetected|HeaderValid|HeaderErr|CrcErr|Timeout),
+  `dio1=0x0002` (RxDone only), `dio2=0x0276`, `dio3=0x0000`.
+  Completion is found by polling `GetIrqStatus (0x12)` over SPI; if you want
+  every IRQ type on DIO1, set `dio1 = irq` explicitly (add `SyncWordValid
+  0x0008` to the mask if desired).
+- The clone needs the `0x88` re-arm bytes; without them it can wedge MISO
+  dead once armed in RX (all reads echo `0xA8`).
+- `0x0736 = 0x0D` is a clone-only helper observed in meshtasticd’s RX
+  window; write and read it back immediately before `SetRx`.
+- `RXEN` (GPIO1) goes **high** only after RX is armed and stays high while
+  listening. It must be low for TX.
+- The RX gain registers are reset by standby; re-write them **inside**
+  every RX entry, as above.
+
+After `SetRx`, poll `0x12`:
+
+- `RxDone (0x0002)` → read `GetRxBufferStatus (0x13)` → `(payload_len,
+  rx_ptr)`, then `GetPacketStatus (0x14)` → `(rssi_raw, snr_raw,
+  signal_snr)`, then `ReadBuffer (0x1E, offset)`.
+- `RSSI = -rssi_raw / 2`; `SNR = snr_raw / 4` (signed).
+- `CrcErr (0x0040)` / `HeaderErr (0x0020)` are useful for phy-error
+  classification; `Timeout (0x0200)` needs masking first.
+- Clear with `02 43 FF`.
+
+---
+
+## 10. TX entry: exact order
+
+```
+# per-frame
+08  02 01 00 01 00 00 00 00      # SetDioIrqParams: TxDone|Timeout, DIO1=TxDone
+8F  00 00                        # buffer base
+8C  [preamble...] [len]          # re-issue with real payload length
+0E  00 [payload bytes...]        # WriteBuffer offset 0
+02  43 FF                        # clear IRQ
+1D  08 89                        # read PA ramp (info)
+C0                                # GetStatus
+11  00 00                        # filler
+0D  08 89 04                     # PA ramp
+# RXEN = LOW (GPIO1)
+83  00 00 00                     # SetTx, timeout 0 (RadioLib immediate)
+# poll DIO1 (GPIO6) while TX; SPI reads are unreliable in TX mode
+# RXEN = HIGH again, standby, read IRQ (informational), clear IRQ 0x43FF
+# restore RX expectation: set_payload_len(0xFF)
+```
+
+- `SetTx` timeout 0 is RadioLib’s immediate mode; completion is detected
+  via DIO1 or a deterministic airtime guard. This clone often does not
+  latch TxDone after a full packet; benign clock/RC error bits may appear
+  post-PA (`0xA200` seen). Do not treat that as a failed transmission.
+- Airtime is deterministic: SF11/255 B ≈ 3.7 s + CH341 poll overhead; the
+  MC GRP_TXT frames used here are ~4.8–5.4 s depending on payload/LDRO.
+- If the packet is not heard: re-check sync (§7) and LDRO (§5) **first**,
+  before blaming RF/PA. Those two settings caused the 2026-11 MC deafness.
+- PA/ramp bytes must remain RadioLib-exact: `95 04 07 00 01`,
+  `8E 16 04`, `0D 08 89 04`.
+
+---
+
+## 11. TCXO, reset and calibration
+
+- TCXO command: `97 [voltage] [timeout 3 bytes]`.
+  Voltage code `0x02` = 1.8 V on this board. Use ~5 ms timeout
+  (`00 01 40`) or openhop’s 10 ms (`00 02 80`); both work. Wait ~100 ms
+  after enabling.
+- Without TCXO, `SetTx`/`SetRx`/standby-XOSC fail or are ignored. Do not
+  debug RF until TCXO is correct.
+- Calibration (`89`) and image calibration (`98 E1 E9` for 902–928 MHz)
+  are issued but must not gate anything. The chip can time out/fail them;
+  openhop/openhop-like drivers proceed regardless.
+- Reset: NRST low ~2 ms, high ~1 ms, wait BUSY low (up to 250 ms). First
+  SPI read after reset can return one undriven byte; discard it.
+
+---
+
+## 12. CAD is absent on this clone
+
+Verified with `rr-spike --cad`:
+
+- `SetCadParams 0x91` and `SetCAD 0xC1` are accepted (busy releases).
+- Neither `CADDone` (`0x0080`) nor `CadDetected` (`0x0100`) ever fires —
+  not in IRQ, not on DIO1. Mode remains FS (`status & 0x70 == 0x40`).
+- Therefore Phase-2 slot scanning must use **time-sliced RX dwell**, not
+  CAD. `RxDone` is sync-word filtered and self-classifies the protocol.
+- Do not re-probe CAD on this unit; it is a stripped SX1261 die.
+
+RX duty-cycle (`0x94`) exists but is not the slot-scan mechanism; use it
+only as a later power-saving option.
+
+---
+
+## 13. Register/errata details that matter
+
+- **0x08AC**: boosted RX gain. Standby resets it; re-apply before every
+  `SetRx`, plus retention `0x029F = 01 08 AC`.
+- **0x08B5**: sensitivity/RC64 trim. Read, set bit 0 (write observed
+  `0x05`), keep not gated.
+- **0x08D8**: PA clamping / resistance-antenna fix. Read 2 bytes (starts
+  `C8 00`), write `DE` (OR `0x1E`).
+- **0x08E7**: trace-verified helper values `18`/`38`; do not invent.
+- **0x0736**: clone RX re-arm helper, write `0D`, read back before SetRx.
+- **0x0889**: PA ramp; read before TX, write `04`.
+- **0x0740**: sync word (see §7).
+- **0x0320**: version string (`SX1261 V2D 2D02` here), info only.
+- **0x076D/0x076C/0x076B/0x0904/0x0440**: stale/misleading mirrors on
+  this clone. Do not use them for RSSI/SNR/status.
+- Shadow-register readback is unreliable in general; verify with airtime
+  fingerprints or actual on-air results rather than assuming a register is
+  correct.
+
+---
+
+## 14. Protocol-level parameter sets (this bench)
+
+### Meshtastic LongFast (working)
+
+- `906.875 MHz`, SF11, BW 250 kHz, CR5 (4/5), preamble 16,
+  **LDRO off** (8.2 ms symbols).
+- Sync register `0x0740 = 24 B4` (sync byte `0x2B`).
+- CRC on, explicit header, IQ standard.
+- This link worked independently of the MeshCore failure; use it to prove
+  the radio/PA/front-end is healthy.
+
+### MeshCore local net (live-confirmed 2026-11-24)
+
+- `910.525 MHz`, SF11, BW 62.5 kHz, CR5 (4/5).
+- Preamble **16** (`preambleLengthForSF(SF>8)`).
+- Sync register `0x0740 = 14 24` (private sync byte `0x12`).
+- **LDRO ON** (RadioLib `ldroAuto = true`; 2^11 / 62.5k = 32.77 ms).
+- CRC on, explicit header, IQ standard.
+- Channel/secret and frame codec are separate; see `rr-meshcore` and PLAN
+  §4. Never transmit relay traffic on a live MC net without a flood-loop
+  guard; relay TX is intentionally disabled.
+
+### Why the earlier “openhop decoded it” story was misleading
+
+- Openhop’s LoRaRF driver:
+  - `setSyncWord()` is a **no-op** (commented out) → leaves the clone at its
+    reset value `0x1424`.
+  - its wrapper passes `preamble_length=32` and auto-LDRO; that is a
+  different receiver configuration from stock MeshCore.
+  - `setPacketParamsLoRa` sends 9 bytes (6 + 3 zeros); RadioLib 7 sends 6.
+    Both are accepted by the clone.
+- Therefore a successful openhop capture proved that `0x1424` + LDRO-on
+  could decode the user’s frames; it did **not** prove LDRO-off or
+  `0x3444` sync.
+
+---
+
+## 15. Diagnostic recipes
+
+```sh
+# 1. Full bring-up (must print 6x [PASS])
+cargo run -p rr-spike
+
+# 2. Raw SPI trace (logical bytes, before bit reversal)
+RR_SPI_TRACE=1 cargo run -q -p rr-cli -- listen --protocol meshcore \
+  --mc-secret 'dmb=<secret>' --seconds 10
+
+# 3. MeshCore RX
+cargo run -q -p rr-cli -- listen --protocol meshcore \
+  --mc-secret 'dmb=<secret>' --seconds 120
+# optional: --ldro on|off|auto --sync-word 0x1424 --preamble 16
+
+# 4. MeshCore TX (defaults now: MC private net)
+cargo run -q -p rr-cli -- mc-send --mc-secret 'dmb=<secret>' \
+  --count 2 --gap-ms 800 "hello mesh"
+
+# 5. Meshtastic proof
+cargo run -q -p rr-cli -- send "hello mesh"
+cargo run -q -p rr-cli -- listen --seconds 30
+
+# 6. Pin a device if auto-scan is ambiguous
+... --usb 3:3
+```
+
+Useful checks:
+
+- Read `0x0740` first when a link is deaf. Expect `14 24` for MeshCore,
+  `24 B4` for Meshtastic.
+- Confirm the final modulation frame is `8B 0B 03 01 01` for MeshCore
+  SF11/62.5 (LDRO on) and `8B 0B 05 01 00` for LongFast SF11/250 (off).
+- Confirm TX PacketParams length equals the actual frame length, e.g.
+  `8C 00 10 00 25 01 00` for a 37-byte MC frame with preamble 16.
+- If RX is deaf but the front end was working, check `0x08AC` and the
+  re-arm sequence, then sync/LDRO.
+
+---
+
+## 16. Failure → cause quick table
+
+| Symptom | Check |
+|---|---|
+| Nothing ever acks / all commands no-op | CS toggle per frame, IN-echo drain, BUSY pin |
+| MISO all `0xA8` after RX arm | over-clocked reads, RX gain/re-arm missing |
+| TX not heard, MT works | sync 0x0740, LDRO, packet length, CR byte not inserted |
+| Both directions deaf on MeshCore | sync must be `14 24`, LDRO ON, preamble 16, BW 62.5 |
+| MT deaf | `0x0740` must be `24 B4`, LDRO off, SF11/250 |
+| TCXO not locking | `97 02 …`, wait 100 ms, no calibration gating |
+| Random timeout IRQ `0x0263` | mask timeout bit 9 first; not RF activity by itself |
+| TX completion weirdness | DIO1 poll + airtime guard; ignore post-PA 0xA200 |
+
+---
+
+## 17. Source map / where to look
+
+- `crates/rr-ch341/src/` — CH341/libUSB transport (`spi.rs` CS framing,
+  `gpio.rs`, `device.rs`). CS toggle lives here.
+- `crates/rr-sx1262/src/` — opcodes (`ops.rs`), driver (`radio.rs`):
+  `set_sync_word`, `set_lora_params`, `set_packet_params`, `set_rx`,
+  `set_rx_gain_boosted`, IRQ/buffer helpers.
+- `crates/rr-radio/src/lib.rs` — board layer: `open_radio` bring-up,
+  `enter_rx`, `tx_frame`, `RR_SPI_TRACE`.
+- `crates/rr-cli/src/` — `send`, `listen`, `mc-send`, `ctl`.
+- `crates/rr-spike/src/main.rs` — lab probes; add new hardware learnings
+  here first, never in the daemon.
+- `tools/openhop-lab/` — openhop reference scripts (`oh_trace.py` logs
+  every SPI byte). Never vendor GPL code; ideas only.
+- `PLAN.md` §1.3 and §4, `AGENTS.md` “Verified hardware facts” — short
+  canonical summaries; this document is the long-form version.
+
+If you learn a new hardware fact, add a probe in `rr-spike`, update this
+document, then `PLAN.md`/`AGENTS.md`. Keep the radio facts ahead of the
+protocol stories.

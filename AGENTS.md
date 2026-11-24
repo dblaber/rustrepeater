@@ -27,9 +27,10 @@ started:** first finding — CAD is not implemented on this clone (fact 13),
 so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). 2b multi-slot
 engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
-is deliberately NOT enabled (flood-forward risk on live MC nets). On-air
-MC RX params validated: SF11/62.5k LDRO-off decodes the local net
-(openhop ref capture); our stack matches it since 7e99e8e. Phase-2 infra
+is deliberately NOT enabled (flood-forward risk on live MC nets). MC params
+are now live-confirmed bidirectionally (2026-11-24): 910.525 MHz /
+SF11 / BW62.5 / CR5, sync **0x1424**, preamble **16**, **LDRO ON**.
+Phase-2 infra
 landed: companion socket `f153ce2` (newline-JSON status/packets/send +
 `rr-cli ctl`), state persistence `fd1a9d2` (seen-cache + event-log tail,
 atomic flush, restore at start), MC RX-side relay helpers `ecc1734`
@@ -106,23 +107,29 @@ All in PLAN.md §1.3; highlights that bite hardest:
      FS. Phase-2 slot scan = time-sliced RX dwell (RxDone is sync-word
      filtered → self-classifying), not CAD. Do not re-probe CAD.
 
- 14. **Clone IGNORES the sync-word bytes of SetPacketParams** (§1.3-18):
-     every TX/RX runs on POR sync 0x3444 regardless of the requested word
-     (bad-sync 0x142 still decoded 26/180 s live MT frames). The 0x0740
-     register write (bring-up `[24 B4]`) is likewise ineffective — the
-     clone is sync-locked to 0x3444. SX1276-era nets (0x34 → 0x3434 on
-     air) are therefore UNREACHABLE for RX on this clone.
+ 14. **Sync word is register 0x0740, and this clone HONOURS its writes**
+     (§1.3-18 revised 2026-11-24). It is NOT part of SetPacketParams.
+     Reset value is **0x1424**; writes stick (`0x0740 <- 14 24` / `24 B4`
+     / `34 44`). Meshtastic uses sync byte 0x2B -> **0x24B4**; stock
+     MeshCore/RadioLib private byte 0x12 -> **0x1424**. The old
+     "sync-locked to 0x3444 / writes ineffective" verdict was wrong — the
+     broken MC link was `open_radio` hardcoding 0x24B4 (MT's sync) for
+     MC slots. Public byte 0x34 -> **0x3444** is equally writable; nothing
+     on this clone is sync-locked.
  15. **Clone HONORS the LDRO bit** (SMP byte3, §1.3-19): openhop control
      at SF11/250 — LDRO-forced-on heard only preamble+hdr-err (0x0024)
      vs 26 decodes with LDRO-off. Our `ldro_auto()` encoding (byte3=1
      when symbol ≥16 ms) matches openhop's `LDRO_ON=0x01`.
- 16. **MeshCore nets run LDRO-OFF even at SF11/62.5k** (RadioLib never
-     auto-sets LDRO; §4): bench-verified 2026-11-22 — the local net is
-     910.525/SF11/62.5/CR5 LDRO-off, sync 0x3444; first MeshCore frames
-     decoded on-air (openhop ref-driver capture: two GRP_TXT flood
-     frames, dmb hash 0x4D). LDRO-on RX on the same net = preamble-only.
-     The earlier "SF7 net" / "net on 0x34" reports were stale-echo
-     artifacts — retract them.
+ 16. **MeshCore local net runs LDRO-ON at SF11/62.5k** (revised
+     2026-11-24, live bidirectional confirmation): RadioLib 7 has
+     `ldroAuto = true`, so symbols ≥16 ms ⇒ LDRO on; SF11/62.5k gives
+     32.8 ms symbols. Stock MeshCore passes
+     `RADIOLIB_SX126X_SYNC_WORD_PRIVATE` (0x12 -> **0x1424**) and
+     `preambleLengthForSF(11) = 16`. On-air: user received our
+     sync=0x1424 + LDRO-on TX; our RX then decoded 7 GRP_TXT frames
+     (6 MAC-ok) at RSSI −22..−28 dBm / SNR 7.25..8.5 dB. The earlier
+     "LDRO-off / sync 0x3444" capture was an openhop ref-driver artifact
+     — retract it. Old "SF7 net" reports remain retracted.
 
 ## Code map
 
@@ -157,8 +164,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `send` (Meshtastic TX; defaults US LongFast + firmware default PSK, so
   `rr-cli send "text"` just works), `listen` (slot-debug RX:
   `--seconds/--count/--from/--raw/--psk`), `mc-send` (MeshCore group
-  TX; defaults the bench-verified net: 910.525/SF11/62.5/CR5, LDRO
-  off) and `ctl` (client for the daemon companion socket: `status`,
+  TX; defaults the live-confirmed net: 910.525/SF11/62.5/CR5, sync
+  0x1424, preamble 16, LDRO auto/on) and `ctl` (client for the daemon
+  companion socket: `status`,
   `packets --n`, `send [--protocol]`). Shared flag/radio plumbing in
   `args.rs`; single slot today, repeatable `--slot` (MT+MC round-robin)
   is the future hook.
