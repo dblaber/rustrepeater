@@ -29,9 +29,13 @@ engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 is deliberately NOT enabled (flood-forward risk on live MC nets). On-air
 MC RX params validated: SF11/62.5k LDRO-off decodes the local net
-(openhop ref capture); our stack matches it since 7e99e8e — final
-user-side RX/TX confirmation with `rr-cli listen/mc-send` pending (user
-asleep). Check PLAN.md §4 for the roadmap.
+(openhop ref capture); our stack matches it since 7e99e8e. Phase-2 infra
+landed: companion socket `f153ce2` (newline-JSON status/packets/send +
+`rr-cli ctl`), state persistence `fd1a9d2` (seen-cache + event-log tail,
+atomic flush, restore at start), MC RX-side relay helpers `ecc1734`
+(seen-ring dedup + advert logging in the engine; flood loop-guard
+helper). Final user-side RX/TX confirmation with `rr-cli listen/mc-send`
+— do it live. Check PLAN.md §4 for the roadmap.
 
 ## Commands
 
@@ -137,7 +141,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
   codec, rebroadcast verdicts, channel crypto (AES-CTR, Node-validated
   vectors). `rr-meshcore` = MeshCore air frames: `Frame::parse`,
   `packet_hash`, `channel::{channel_hash_variants, calc_mac,
-  decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC).
+  decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC), `relay`
+  (SeenRing packet-hash dedup, flood_would_loop guard, parse_advert).
 - `crates/rr-radio/src/lib.rs` — MeshToad board layer shared by daemon and
   CLI tools: `Ch341Bus`, `RadioSpec` (plain struct, no config dep),
   `open_radio` (the *verified* bring-up sequence — do not clean up),

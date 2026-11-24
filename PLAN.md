@@ -367,7 +367,12 @@ for the UI (openhop pattern).
   relays, seen-ring, loop-detect, regions), PSK config, yayrf CLI over
   local socket (LANDED: companion socket `server.rs` — `[server] port`,
   newline-JSON status/packets/send, TX executed between dwells by the
-  engine; `rr-cli ctl` client), state persist.
+  engine; `rr-cli ctl` client), state persist (LANDED: rr-core SeenCache
+  snapshot/restore + `state.rs` atomic JSON flush at the 30 s tick,
+  restore at start; `[state] path`). RX-side relay helpers LANDED:
+  `rr-meshcore::relay` SeenRing packet-hash dedup wired into the MC RX
+  branch (`mc_dup`, upstream `_tables->wasSeen` parity) + advert
+  name/type/lat/lon logging; MC relay TX stays disabled.
   Use `yayrf-sim` as regression harness (inject→expect).
   2c MeshCore facts (verified against upstream docs/Packet.h + the ramble
   Kotlin client): on-air blob `[header][tcode?][path_len][path][payload]`
