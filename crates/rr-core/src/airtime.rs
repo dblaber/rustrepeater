@@ -1,6 +1,8 @@
 //! LoRa symbol/airtime math (Semtech SX126x app-note formula) and a sliding
 //! window duty budget.
 
+use std::time::Instant;
+
 /// Modem settings that determine time-on-air for one frame.
 #[derive(Debug, Clone, Copy)]
 pub struct AirtimeParams {
@@ -67,9 +69,27 @@ impl DutyBudget {
         }
     }
 
+    /// True if `need` fits, without charging it (for all-or-nothing
+    /// multi-budget checks, see [`SlotBudgets`]).
+    pub fn fits(&mut self, need: std::time::Duration, now: std::time::Instant) -> bool {
+        self.prune(now);
+        let total: std::time::Duration = self.used.iter().map(|&(_, d)| d).sum();
+        total + need <= self.budget
+    }
+
     pub fn used(&mut self, now: std::time::Instant) -> std::time::Duration {
         self.prune(now);
         self.used.iter().map(|&(_, d)| d).sum()
+    }
+
+    /// Window budget (ms) — for status reporting.
+    pub fn budget_ms(&self) -> u64 {
+        self.budget.as_millis() as u64
+    }
+
+    /// Record `need` of airtime as used (pair with [`DutyBudget::fits`]).
+    pub fn commit(&mut self, need: std::time::Duration, now: std::time::Instant) {
+        self.used.push_back((now, need));
     }
 
     /// True if `need` more airtime still fits in the window.
@@ -81,6 +101,69 @@ impl DutyBudget {
         }
         self.used.push_back((now, need));
         true
+    }
+}
+
+/// Per-slot **and** radio-wide airtime accounting for a multi-slot scan
+/// loop. One radio shares its airtime across every slot it time-slices, so
+/// a TX has to fit both its own slot's budget and the radio total; both are
+/// only charged when both allow it.
+#[derive(Debug)]
+pub struct SlotBudgets {
+    total: DutyBudget,
+    per_slot: Vec<DutyBudget>,
+}
+
+impl SlotBudgets {
+    /// `per_slot_pct` is one duty percentage per scanned slot (same order
+    /// as the scan plan).
+    pub fn new(window: std::time::Duration, total_pct: u8, per_slot_pct: &[u8]) -> Self {
+        Self {
+            total: DutyBudget::new(window, total_pct),
+            per_slot: per_slot_pct
+                .iter()
+                .map(|&p| DutyBudget::new(window, p))
+                .collect(),
+        }
+    }
+
+    pub fn slots(&self) -> usize {
+        self.per_slot.len()
+    }
+
+    /// Charge `need` of airtime to `slot` (and to the radio total).
+    pub fn try_consume(&mut self, slot: usize, need: std::time::Duration, now: Instant) -> bool {
+        let slot_ok = match self.per_slot.get_mut(slot) {
+            Some(b) => b.fits(need, now),
+            None => true,
+        };
+        if !slot_ok || !self.total.fits(need, now) {
+            return false;
+        }
+        if let Some(b) = self.per_slot.get_mut(slot) {
+            b.commit(need, now);
+        }
+        self.total.commit(need, now);
+        true
+    }
+
+    pub fn used_ms(&mut self, slot: usize, now: Instant) -> u64 {
+        self.per_slot
+            .get_mut(slot)
+            .map(|b| b.used(now).as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn budget_ms(&self, slot: usize) -> u64 {
+        self.per_slot.get(slot).map(|b| b.budget_ms()).unwrap_or(0)
+    }
+
+    pub fn total_used_ms(&mut self, now: Instant) -> u64 {
+        self.total.used(now).as_millis() as u64
+    }
+
+    pub fn total_budget_ms(&self) -> u64 {
+        self.total.budget_ms()
     }
 }
 

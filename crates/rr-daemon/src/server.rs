@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,7 +32,9 @@ pub struct TxRequest {
     pub text: String,
 }
 
-/// Slot view for `status` (serde-free snapshot; rendered as JSON).
+/// Slot view for `status` (serde-free snapshot; rendered as JSON). Counters
+/// are refreshed by the engine after every RX/TX event and on its 30 s
+/// report, so `ctl status` shows what each slot has actually been doing.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SlotRow {
     pub name: String,
@@ -42,6 +45,13 @@ pub struct SlotRow {
     pub cr: u8,
     pub ldro: String,
     pub dwell_ms: u64,
+    pub rx: u64,
+    pub tx: u64,
+    pub tx_ms: u64,
+    /// Currently dwelling in this slot's RX (multi-slot scan only).
+    pub active: bool,
+    pub duty_used_ms: u64,
+    pub duty_budget_ms: u64,
 }
 
 /// Stats mirror for `status` (engine's `Stats` counters).
@@ -50,34 +60,44 @@ pub struct StatsView {
     pub rx: u64,
     pub mc_raw: u64,
     pub mc_dup: u64,
+    pub mc_fwd: u64,
     pub dup: u64,
     pub skip: u64,
     pub relayed: u64,
     pub tx_err: u64,
     pub crc_err: u64,
+    pub budget_drops: u64,
     pub slot_switches: u64,
+    pub neighbours: u64,
 }
 
 /// State shared between the engine scan loop and the socket server.
 #[derive(Debug, Default)]
 pub struct Shared {
     pub started: u64,
-    pub slots: Vec<SlotRow>,
+    slots: Mutex<Vec<SlotRow>>,
     log: Mutex<VecDeque<LogEvent>>,
     stats: Mutex<StatsView>,
+    neighbours: Mutex<Vec<crate::neighbours::Neighbour>>,
+    duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
+    events: AtomicU64,
+    /// When set, [`crate::engine::emit`] skips its `println!` because the
+    /// caller (the offline replay harness) prints the captured lines itself.
+    quiet: AtomicBool,
 }
 
 impl Shared {
     pub fn new(slots: Vec<SlotRow>) -> Self {
         Self {
             started: unix_now(),
-            slots,
+            slots: Mutex::new(slots),
             ..Self::default()
         }
     }
 
     pub fn push(&self, kind: &str, line: &str) {
+        self.events.fetch_add(1, Ordering::Relaxed);
         let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         log.push_back(LogEvent {
             ts: unix_now(),
@@ -97,6 +117,51 @@ impl Shared {
         *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = s;
     }
 
+    pub fn stats(&self) -> StatsView {
+        self.stats.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_slots(&self, rows: Vec<SlotRow>) {
+        *self.slots.lock().unwrap_or_else(|p| p.into_inner()) = rows;
+    }
+
+    pub fn slots(&self) -> Vec<SlotRow> {
+        self.slots.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_neighbours(&self, rows: Vec<crate::neighbours::Neighbour>) {
+        *self.neighbours.lock().unwrap_or_else(|p| p.into_inner()) = rows;
+    }
+
+    pub fn neighbours(&self) -> Vec<crate::neighbours::Neighbour> {
+        self.neighbours
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Radio-wide TX airtime: used / budget, ms.
+    pub fn set_duty_total(&self, used_ms: u64, budget_ms: u64) {
+        *self.duty_total.lock().unwrap_or_else(|p| p.into_inner()) = (used_ms, budget_ms);
+    }
+
+    pub fn duty_total(&self) -> (u64, u64) {
+        *self.duty_total.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Monotonic count of events ever pushed: lets a caller ask for
+    /// "everything since I last looked" even after the ring wraps.
+    pub fn event_count(&self) -> u64 {
+        self.events.load(Ordering::Relaxed)
+    }
+
+    /// Last `n` events, oldest first.
+    pub fn log_tail(&self, n: usize) -> Vec<LogEvent> {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        let skip = log.len().saturating_sub(n);
+        log.iter().skip(skip).cloned().collect()
+    }
+
     /// Last `n` events, oldest first (for state persistence).
     pub fn log_snapshot(&self, n: usize) -> Vec<LogEvent> {
         let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
@@ -108,6 +173,16 @@ impl Shared {
             .into_iter()
             .rev()
             .collect()
+    }
+
+    /// Suppress the engine's own `println!`: the offline replay harness
+    /// prints the captured lines itself, so nothing appears twice.
+    pub fn set_quiet(&self, quiet: bool) {
+        self.quiet.store(quiet, Ordering::Relaxed);
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        self.quiet.load(Ordering::Relaxed)
     }
 
     pub fn park_tx(&self, req: TxRequest) {
@@ -186,18 +261,18 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             json!({"ok": true, "data": {"pong": true, "uptime_s": unix_now().saturating_sub(shared.started)}})
         }
         "status" => {
-            let st = shared
-                .stats
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
+            let (duty_used_ms, duty_budget_ms) = shared.duty_total();
             json!({
                 "ok": true,
                 "data": {
                     "version": env!("CARGO_PKG_VERSION"),
                     "started": shared.started,
-                    "stats": st,
-                    "slots": shared.slots,
+                    "stats": shared.stats(),
+                    "slots": shared.slots(),
+                    "duty": {
+                        "used_ms": duty_used_ms,
+                        "budget_ms": duty_budget_ms,
+                    },
                 }
             })
         }
@@ -206,6 +281,11 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             let log = shared.log.lock().unwrap_or_else(|p| p.into_inner());
             let events: Vec<_> = log.iter().rev().take(n).cloned().collect();
             json!({"ok": true, "data": {"events": events}})
+        }
+        "nodes" => {
+            let n = req.get("n").and_then(Value::as_u64).unwrap_or(50) as usize;
+            let rows: Vec<_> = shared.neighbours().into_iter().take(n).collect();
+            json!({"ok": true, "data": {"count": rows.len(), "nodes": rows}})
         }
         "send" => {
             let text = req.get("text").and_then(Value::as_str).unwrap_or("");
@@ -235,23 +315,43 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
 mod tests {
     use super::*;
 
-    fn shared() -> Shared {
-        let s = Shared::new(vec![SlotRow {
-            name: "longfast".into(),
-            protocol: "meshtastic".into(),
+    fn row(name: &str, protocol: &str) -> SlotRow {
+        SlotRow {
+            name: name.into(),
+            protocol: protocol.into(),
             freq_hz: 906_875_000,
             sf: 11,
             bw_khz: 250,
             cr: 5,
             ldro: "auto".into(),
             dwell_ms: 1500,
-        }]);
+            rx: 0,
+            tx: 0,
+            tx_ms: 0,
+            active: false,
+            duty_used_ms: 0,
+            duty_budget_ms: 0,
+        }
+    }
+
+    fn shared() -> Shared {
+        let s = Shared::new(vec![row("longfast", "meshtastic")]);
         s.push("rx-mt", "  rx from=AABBCCDD len=42");
         s.set_stats(StatsView {
             rx: 7,
             slot_switches: 3,
             ..StatsView::default()
         });
+        s.set_slots(vec![SlotRow {
+            rx: 7,
+            tx: 2,
+            tx_ms: 1937,
+            active: true,
+            duty_used_ms: 1937,
+            duty_budget_ms: 1_080_000,
+            ..row("longfast", "meshtastic")
+        }]);
+        s.set_duty_total(1937, 1_080_000);
         s
     }
 
@@ -261,6 +361,31 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["data"]["slots"][0]["name"], "longfast");
         assert_eq!(v["data"]["stats"]["rx"], 7);
+        assert_eq!(v["data"]["slots"][0]["tx_ms"], 1937);
+        assert_eq!(v["data"]["slots"][0]["active"], true);
+        assert_eq!(v["data"]["duty"]["used_ms"], 1937);
+    }
+
+    #[test]
+    fn nodes_lists_neighbours_newest_first() {
+        let s = shared();
+        let node = |id: &str, ts: u64| crate::neighbours::Neighbour {
+            id: id.into(),
+            proto: "meshcore".into(),
+            name: Some("rep".into()),
+            kind: Some("repeater".into()),
+            heard: 1,
+            last_seen: ts,
+            rssi: Some(-70),
+            snr4: Some(20),
+            lat: None,
+            lon: None,
+        };
+        s.set_neighbours(vec![node("mc:b", 200), node("mc:a", 100)]);
+        let v = dispatch(&s, json!({"cmd": "nodes", "n": 5}));
+        assert_eq!(v["data"]["count"], 2);
+        assert_eq!(v["data"]["nodes"][0]["id"], "mc:b");
+        assert_eq!(v["data"]["nodes"][0]["name"], "rep");
     }
 
     #[test]

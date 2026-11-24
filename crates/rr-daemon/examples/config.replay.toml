@@ -1,0 +1,63 @@
+# Offline replay-harness config — no radio is opened. Test-only keys, and
+# two MeshCore slots so `[mc_relay]` cross-slot forwarding is exercised.
+# Used by `rustrepeater replay examples/config.replay.toml examples/airframes.hexl`
+# and by the `cargo test` fixture. Not a live-network config.
+[device]
+name = "rustrepeater-replay"
+
+[radio]
+backend = "ch341"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 11
+cr = 5
+ldro = "auto"
+sync_word = 5156
+
+[[slots]]
+name = "mc-b"
+protocol = "meshcore"
+freq_hz = 910_587_500
+bw_khz = 62
+sf = 11
+cr = 5
+ldro = "auto"
+sync_word = 5156
+
+[channel]
+name = "replay"
+psk_b64 = "AQIDBAUGBwgJCgsMDQ4PEA=="
+
+[[mc_channels]]
+name = "replay"
+secret_b64 = "qqusra6vsLGys7S1tre4uQ=="
+
+[mc_relay]
+enabled = true
+max_hops = 3
+adverts = false
+path_hash = "0x001122"
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+backoff_ms = 200
+seen_ttl_s = 600
+
+[neighbours]
+capacity = 32
+ttl_s = 86400

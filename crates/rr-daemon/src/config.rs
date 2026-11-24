@@ -27,12 +27,35 @@ pub struct Config {
     /// MeshCore group channels to decrypt in monitor output (RX only).
     #[serde(default)]
     pub mc_channels: Vec<McChannel>,
+    /// MeshCore flood forwarding (opt-IN; off by default — see `McRelay`).
+    #[serde(default)]
+    pub mc_relay: McRelay,
     /// Companion socket (disabled when absent).
     #[serde(default)]
     pub server: ServerConf,
     /// State persistence (disabled when absent).
     #[serde(default)]
     pub state: StateConf,
+    /// Neighbour table (nodes heard; MC adverts + MT headers).
+    #[serde(default)]
+    pub neighbours: Neighbours,
+}
+
+/// Neighbour table sizing: bounded by `capacity`, TTL-pruned by `ttl_s`.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Neighbours {
+    pub capacity: usize,
+    pub ttl_s: u64,
+}
+
+impl Default for Neighbours {
+    fn default() -> Self {
+        Self {
+            capacity: 256,
+            ttl_s: 86_400,
+        }
+    }
 }
 
 /// State persistence config: `path` absent → disabled.
@@ -55,6 +78,56 @@ pub struct McChannel {
     pub name: String,
     /// Group secret as base64 (16 or 32 bytes).
     pub secret_b64: String,
+}
+
+/// MeshCore flood forwarding — **opt-in**, default off.
+///
+/// MeshCore is flood-routed, so a repeater that retransmits everything it
+/// hears can storm a live net. This relay therefore only forwards to MC
+/// slots *other* than the one a frame arrived on (a single MC slot is a
+/// no-op), charges the egress slot's airtime budget, and drops frames whose
+/// flood path already contains our own hash (armed when `path_hash` is
+/// configured). We retransmit the frame verbatim: appending a real MeshCore
+/// path entry needs the forwarding node's identity key, which this project
+/// does not implement.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McRelay {
+    pub enabled: bool,
+    /// Stop forwarding once a frame's path has this many hops.
+    pub max_hops: usize,
+    /// Also forward `ADVERT` floods (they storm harder than chat traffic).
+    pub adverts: bool,
+    /// Our 3-byte MeshCore path hash (hex, e.g. "0x1A2B3C") for the
+    /// loop-guard. Without it only the packet-hash seen-ring guards loops.
+    pub path_hash: Option<String>,
+}
+
+impl Default for McRelay {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_hops: 3,
+            adverts: false,
+            path_hash: None,
+        }
+    }
+}
+
+impl McRelay {
+    /// Parsed [`Self::path_hash`]; `None` when unset or malformed.
+    pub fn parsed_path_hash(&self) -> Option<[u8; 3]> {
+        let s = self.path_hash.as_deref()?.trim().trim_start_matches("0x");
+        let b = (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        if b.len() != 3 {
+            return None;
+        }
+        Some([b[0], b[1], b[2]])
+    }
 }
 
 impl McChannel {
@@ -199,6 +272,11 @@ pub struct Slot {
     /// RX dwell before switching to the next slot (Phase 2 scan loop).
     #[serde(default = "default_dwell_ms")]
     pub dwell_ms: u64,
+    /// TX airtime budget for this slot as a % of `[duty] window_s`.
+    /// Defaults to `[duty] budget_pct`; the radio-wide total is enforced on
+    /// top of it (see `rr_core::airtime::SlotBudgets`).
+    #[serde(default)]
+    pub duty_pct: Option<u8>,
 }
 
 impl Slot {
@@ -333,6 +411,24 @@ impl Config {
     pub fn scan_plan(&self) -> Vec<&Slot> {
         std::iter::once(&self.slot)
             .chain(self.slots.iter())
+            .collect()
+    }
+
+    /// TX duty percentage for one slot (`[duty] budget_pct` unless the slot
+    /// overrides it with its own `duty_pct`).
+    pub fn duty_pct_for(&self, s: &Slot) -> u8 {
+        s.duty_pct.unwrap_or(self.duty.budget_pct)
+    }
+
+    /// Scan-plan indices of MeshCore slots other than `ingress` — the only
+    /// places `[mc_relay]` will forward a heard flood frame to (never back
+    /// out of the slot it came in on, which is what storms a live net).
+    pub fn mc_egress_slots(&self, ingress: usize) -> Vec<usize> {
+        self.scan_plan()
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != ingress && s.protocol == "meshcore")
+            .map(|(i, _)| i)
             .collect()
     }
 }

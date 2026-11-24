@@ -10,8 +10,9 @@ const WITH_VALUE: &[&str] = &["--port", "--protocol", "--n"];
 const USAGE: &str = "\
 usage: rr-cli ctl <cmd> [flags]
   commands:
-    status                 slots + stats + version
+    status                 slots (counters + duty) + stats + version
     packets [--n <n>]      last N engine events (default 20)
+    nodes [--n <n>]        neighbour table: nodes heard (MT) + adverts (MC)
     send <text...>         queue a one-shot TX (executed between dwells)
                            [--protocol meshtastic|meshcore, default meshtastic]
   --port <n>              companion socket port               (default: 7789)";
@@ -46,6 +47,10 @@ pub fn run() -> Result<()> {
         "packets" => {
             let n: usize = a.flag("--n").map(|s| s.parse()).transpose()?.unwrap_or(20);
             json!({"cmd": "packets", "n": n})
+        }
+        "nodes" => {
+            let n: usize = a.flag("--n").map(|s| s.parse()).transpose()?.unwrap_or(50);
+            json!({"cmd": "nodes", "n": n})
         }
         "send" => {
             let text = a.positional[1..].join(" ");

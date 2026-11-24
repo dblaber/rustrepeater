@@ -21,6 +21,11 @@ pub struct TxItem {
     pub airtime: std::time::Duration,
     /// Earliest TX time (relay backoff).
     pub not_before: Instant,
+    /// Scan-plan slot index this frame must go out on. A multi-slot radio
+    /// switches air parameters between dwells, so a queued relay that is
+    /// transmitted after a slot switch would otherwise be sent on the
+    /// wrong frequency/protocol.
+    pub slot: usize,
 }
 
 #[derive(Debug)]
@@ -87,12 +92,34 @@ mod tests {
     use super::*;
 
     fn item(p: Priority, marker: u8) -> TxItem {
+        item_on(p, marker, 0)
+    }
+
+    fn item_on(p: Priority, marker: u8, slot: usize) -> TxItem {
         TxItem {
             priority: p,
             frame: vec![marker],
             airtime: std::time::Duration::from_millis(50),
             not_before: Instant::now(),
+            slot,
         }
+    }
+
+    #[test]
+    fn slot_survives_the_queue_and_ordering_is_preserved() {
+        // The engine retunes to `item.slot` before TX, so the queue must not
+        // lose or reorder the slot tag it carries.
+        let mut q = TxQueue::new(4);
+        q.push(item_on(Priority::Relay, 1, 1));
+        q.push(item_on(Priority::Relay, 2, 2));
+        assert_eq!(
+            q.pop_ready(Instant::now()).map(|i| (i.frame[0], i.slot)),
+            Some((1, 1))
+        );
+        assert_eq!(
+            q.pop_ready(Instant::now()).map(|i| (i.frame[0], i.slot)),
+            Some((2, 2))
+        );
     }
 
     #[test]
@@ -127,6 +154,7 @@ mod tests {
             frame: vec![9],
             airtime: std::time::Duration::from_millis(50),
             not_before: later,
+            slot: 0,
         });
         assert!(q.pop_ready(Instant::now()).is_none());
         assert!(q.pop_ready(later).is_some());
