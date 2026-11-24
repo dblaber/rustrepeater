@@ -227,8 +227,11 @@ pub mod channel {
 
     /// Decode a group-text payload `[hash][mac][ciphertext]`; plaintext is
     /// `timestamp(4 LE) || txt_type(1) || "name: text"` zero-padded to 16.
+    /// One block is legal (a short "name: hi" fits), so the floor is a
+    /// single AES block, not two.
     pub fn decrypt_group_txt(secret: &[u8], payload: &[u8]) -> Option<GroupMessage> {
-        if payload.len() <= PREFIX_LEN + 16 || !payload[PREFIX_LEN..].len().is_multiple_of(16) {
+        let ct = payload.get(PREFIX_LEN..)?;
+        if ct.len() < AES_KEY_LEN || !ct.len().is_multiple_of(AES_KEY_LEN) {
             return None;
         }
         let ct = &payload[PREFIX_LEN..];
@@ -339,7 +342,21 @@ pub mod channel {
         fn rejects_malformed_group_payloads() {
             let secret = [0xABu8; 16];
             assert!(decrypt_group_txt(&secret, &[0u8; 4]).is_none());
-            assert!(decrypt_group_txt(&secret, &[0u8; 19]).is_none());
+            assert!(decrypt_group_txt(&secret, &[0u8; PREFIX_LEN]).is_none());
+            // prefix + 24 B: not block-aligned
+            assert!(decrypt_group_txt(&secret, &[0u8; PREFIX_LEN + 24]).is_none());
+        }
+
+        #[test]
+        fn short_group_text_roundtrips() {
+            // A one-block payload is legal MeshCore ("a: hi" fits in 16 B);
+            // rejecting it made the bench deaf to short messages.
+            let secret = [0x77u8; 16];
+            let payload = build_group_txt(&secret, "a", "hi", 1_700_000_000);
+            assert_eq!(payload.len(), PREFIX_LEN + AES_KEY_LEN);
+            let msg = decrypt_group_txt(&secret, &payload).unwrap();
+            assert_eq!(msg.text, "a: hi");
+            assert!(msg.mac_ok);
         }
 
         #[test]
@@ -485,6 +502,23 @@ pub mod relay {
             return false;
         }
         path.chunks_exact(path_hash_size).any(|h| h == own)
+    }
+
+    /// Display/dedup key for the node that put a packet on air: the first
+    /// flood-path entry (an identity hash), or `sha256(payload)[..3]` when
+    /// the path is empty (a first-hop packet carries no hash of its own).
+    pub fn sender_key(path: &[u8], path_hash_size: usize, payload: &[u8]) -> String {
+        let digest;
+        {
+            use sha2::Digest as _;
+            digest = sha2::Sha256::digest(payload);
+        }
+        let bytes = if path_hash_size > 0 && path.len() >= path_hash_size {
+            &path[..path_hash_size]
+        } else {
+            &digest[..3]
+        };
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// Parsed `PAYLOAD_TYPE_ADVERT` blob (flags-first layout; see
