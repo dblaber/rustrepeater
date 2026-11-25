@@ -67,6 +67,14 @@ be, and until now only its pieces were tested. Its expected log lines are the on
 we want to see on air: `mc GRP_TXT … slot meshcore-us` then
 `mc fwd GRP_TXT -> slot meshcore-us len=38 hops=1 stamp=<our node id>`.
 
+**MeshCore TX IS NOW PROVEN RECEIVED** (2026-11-25, fact 31): thirty seconds after
+the sync-word fix the bench advertised as node `7d1b09` and both other repeaters
+re-forwarded our advert (`11 01 b4 …`, `11 01 35 …`, payload verbatim) — so our
+MeshCore TX reaches the net and shipped firmware accepts our signature. The bench runs
+one MeshCore preset with `[mc_relay] enabled+same_slot+path_hash="auto"` and
+`[mc_advertise] interval_s = 900`, `adverts = true`, and the engine prints
+`mc tx-witness` whenever a peer stamps on top of us.
+
 Phase-3 work is now single-radio multi-preset quality: RX coverage across slots,
 dwell tuning per preset family, MT relay + `[mc_relay]` + `[mc_advertise]` armed
 together on one slot plan, and `rr-spidev` on real hardware (an SBC hat *is* the
@@ -554,6 +562,25 @@ All in PLAN.md §1.3; highlights that bite hardest:
      air is silent" requires that we have proved we can hear something** — a
      loopback (`tx-test`'s `[PASS] loopback echo`) or a peer the net confirms.
      Then the differential is which air, not whether we are alive.
+
+ 31. **A peer's copy of our own advert is the MeshCore-TX witness this bench can
+     make alone** (2026-11-25, live ~30 s after fact 30's fix): we transmitted a
+     121-byte advert as node `7d1b09` and **both** repeaters put it back on air —
+     `11 01 b4 7d1b09…`, `11 01 35 7d1b09…`, payload verbatim. `Mesh::onRecvPacket`
+     verifies an advert's Ed25519 signature before it stores *or forwards* it, so a
+     copy proves receipt **and** accepted identity. The engine reports it as
+     `mc tx-witness <TYPE> hops=… path=… — repeated on by <stamp>`, printed *before*
+     dedup because a copy shares the packet hash of the frame it came from (fact 20);
+     `mc dup` now names type/hops/path, because these two landed as `mc dup flood
+     len=122` and said nothing. Two rules follow. (a) "our TX was not received" may
+     only be claimed when no witness appears **and** the air is proven live (fact 21).
+     (b) The missing third repeat is now known to be **client-side**: our copy is
+     structurally identical to the two foreign copies that do count, and at the pinned
+     SHA a duplicate group text is dropped by `_tables->wasSeen()` before it reaches
+     the chat layer (`Packet::calculatePacketHash` = SHA256(type||payload), path
+     excluded), so whatever increments the app's repeat badge lives below this
+     library (MeshFDK/MeshCoreApp, not vendored). Do not re-audit the wire format for
+     this symptom; ask the operator what the badge is counting instead.
 
 ## Code map
 

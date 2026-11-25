@@ -818,6 +818,8 @@ Useful checks:
 | Nothing ever acks / all commands no-op | CS toggle per frame, IN-echo drain, BUSY pin |
 | MISO all `0xA8` after RX arm | over-clocked reads, RX gain/re-arm missing |
 | TX not heard, MT works | sync 0x0740, LDRO, packet length, CR byte not inserted |
+| "Did our MeshCore TX reach anyone?" | `[mc_advertise]` + wait for a copy: path byte = theirs, pubkey prefix = ours ⇒ received and signature-accepted (`AGENTS.md` fact 31). No copy ≠ not received — the air must be proven live first (fact 21) |
+| "Our repeats are never counted by the app" | If `mc tx-witness` appears, the wire is fine: a duplicate group text is dropped by `_tables->wasSeen()` before the chat layer at the pinned SHA, so the badge is MeshFDK/app policy — stop re-auditing the frame (fact 31b) |
 | Both directions deaf on MeshCore | sync must be `14 24`, LDRO ON, preamble 16, BW 62.5 |
 | MT deaf | `0x0740` must be `24 B4`, LDRO off, SF11/250 |
 | TCXO not locking | `97 02 …`, wait 100 ms, no calibration gating |

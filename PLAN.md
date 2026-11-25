@@ -560,6 +560,35 @@ for the UI (openhop pattern).
   `protocol`, `validate` refuses a sync word that cannot hear its own airframe, and
   "the air is silent" may only be claimed after proving we can hear *something*.
 
+  **Our MeshCore TX is now proven received — by repeaters, not by a human
+  (`AGENTS.md` fact 31).** Within thirty seconds of the sync-word fix,
+  `[mc_advertise]` put a 121-byte advert on air and *both* repeaters copied it:
+  `11 01 b4 7d1b09…` and `11 01 35 7d1b09…`, payload verbatim including our timestamp
+  and signature. That is the strongest witness a one-radio bench can get —
+  `Mesh::onRecvPacket` verifies an advert's Ed25519 signature before it stores **or
+  forwards** it, so a peer that copied our advert has received us and accepted our
+  identity — and it retires "our TX never leaves the box" without needing the
+  operator's phone at all. The engine says so itself now: `mc tx-witness <TYPE>
+  hops=… path=… — repeated on by <stamp>`, printed before dedup (a peer's copy has the
+  same packet hash as what it came from), for both a foreign stamp on top of *our*
+  stamp and a copy of an advert whose pubkey prefix is ours. The two real frames are
+  in `examples/airframes-live.hexl` and the witness is graded against them, not
+  against frames we constructed.
+
+  What that does **not** settle is the client's repeat badge. At the pinned SHA,
+  `Packet::calculatePacketHash` is SHA256(type ‖ payload) — flood path excluded (that
+  is fact 20) — and `Mesh::onRecvPacket` gates `PAYLOAD_TYPE_GRP_TXT` on
+  `!_tables->wasSeen(pkt)` *before* `onGroupDataRecv`, so a duplicate copy of a group
+  text never reaches the chat layer of a node that already heard the original.
+  Whatever increments a repeat count therefore lives below this library (MeshFDK /
+  MeshCoreApp, not vendored here). Our copy is structurally identical to the two
+  foreign copies that demonstrably do count — same header, `path_len` `00`→`01`, one
+  path entry, payload untouched — so what is left is client-side policy, not the
+  wire: does the badge count copies of messages the node *received* but not ones it
+  sent, and does it resolve a path entry against a known contact? Both are questions
+  for the operator's app, and both became testable the moment our advert started being
+  propagated by the other two repeaters.
+
 **Phase 3 — one radio, many presets** *(re-scoped 2026-11-25; the fabric work
 under it started 2026-11-24)*
 
