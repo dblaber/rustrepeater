@@ -136,16 +136,12 @@ pub(crate) fn mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
     load_mc_channels(cfg)
 }
 
-pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
-    relay_run_link(cfg, monitor, None)
-}
-
 /// A cooperative stop for a running scan loop.
 ///
 /// The loop is not interrupt-driven — it owns the radio and must not be killed
 /// mid-command — so stopping means asking it to leave at the top of its next
 /// iteration, which is also what makes the final state flush happen. One flag
-/// covers a whole fabric: [`crate::fabric::start`] hands a clone to every radio,
+/// covers a whole fabric: [`crate::fabric::start_stop`] hands a clone to every radio,
 /// because a repeater that stops half its radios keeps traffic moving into a
 /// black hole.
 #[derive(Debug, Clone, Default)]
@@ -159,6 +155,21 @@ impl Stop {
 
     pub fn requested(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+
+    /// Ask every loop holding this handle to stop once `after` has elapsed.
+    ///
+    /// This is the *cooperative* timed stop, and the reason `--seconds` exists
+    /// instead of `timeout(1)`: the loop leaves at the top of an iteration and
+    /// still performs its final `flush_state`, so a capture that ran all night
+    /// keeps the seen-cache and the event tail it just learned. A signal kills
+    /// it between the read and the write.
+    pub fn request_after(&self, after: std::time::Duration) -> std::thread::JoinHandle<()> {
+        let stop = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            stop.request();
+        })
     }
 }
 
@@ -209,15 +220,11 @@ fn capture_entry(plan: &[&Slot], slot: usize, frame: &[u8]) -> String {
     format!("slot = {}\n{proto} {}\n", def.name, hex::encode(frame))
 }
 
-/// The scan loop, optionally wired to the [`crate::fabric`] bridge: `Some`
-/// means every frame this radio hears is offered to the other radios and its
-/// inbox is drained between dwells. `None` is the standalone path.
-pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result<()> {
-    relay_run_stop(cfg, monitor, link, Stop::default())
-}
-
-/// [`relay_run_link`] plus a stop handle (`Stop::default()` never stops, which
-/// is every normal run: the loop ends on an error or a `ctl shutdown`).
+/// The scan loop, plus a stop handle (`Stop::default()` never stops, which is
+/// every normal run: the loop ends on an error, a `ctl shutdown`, or
+/// `--seconds`). `link` is the [`crate::fabric`] hook: `Some` means every frame
+/// this radio hears is offered to the other radios and its inbox is drained
+/// between dwells; `None` is the standalone path.
 pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Stop) -> Result<()> {
     let spec = cfg.radio_spec();
     let mut radio = open_radio(&spec)?;
@@ -1252,6 +1259,36 @@ fn tx_from_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--seconds` is worth a test because its whole point is what happens *on
+    /// the way out*: a timed stop is a `Stop` request, so the loop leaves
+    /// through its normal exit path (and flushes state) rather than dying to a
+    /// signal between the read and the write.
+    #[test]
+    fn a_timed_stop_reaches_every_holder_of_the_handle() {
+        let stop = Stop::default();
+        let waiter = stop.clone();
+        let handle = std::thread::spawn(move || {
+            // The shape of the scan loop's check: look, work, look again.
+            for _ in 0..200 {
+                if waiter.requested() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        });
+        let timer = stop.request_after(std::time::Duration::from_millis(40));
+        timer.join().unwrap();
+        assert!(stop.requested(), "the timer must set the shared flag");
+        assert!(handle.join().unwrap(), "a loop polling the handle sees it");
+    }
+
+    #[test]
+    fn a_stop_not_asked_for_is_never_requested() {
+        let stop = Stop::default();
+        assert!(!stop.requested(), "Stop::default() runs forever");
+    }
     use crate::fabric::Shift;
 
     const TWO_SLOTS: &str = r#"

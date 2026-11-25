@@ -33,7 +33,7 @@ use crate::engine;
 use crate::fabric;
 use crate::server::Shared;
 
-/// Everything one replay session needs; mirrors `relay_run`'s setup minus
+/// Everything one replay session needs; mirrors the scan loop's setup minus
 /// the radio.
 pub struct Session {
     cfg: Config,

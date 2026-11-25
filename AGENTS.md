@@ -72,11 +72,13 @@ longer with our path hash appended, `mc_shift = false` emits nothing, and with
 `[mc_relay] path_hash` unset the copy is **dropped** rather than put on air.
 Clean teardown is
 now cooperative, not a signal: `engine::Stop` is read at the top of the scan loop
-(one handle shared by a fabric) and `rr-cli ctl shutdown` sets it, so the loop
-leaves via its normal exit path and still does the final `flush_state`.
-Remaining Phase-2 items are listed in PLAN.md §4 (`flood_would_loop` has still
-never had to fire on air, spidev on real hardware, yayrf-sim cross-check needs
-the absent repos — `rr-sim` covers inject→expect meanwhile): the round-robin
+(one handle shared by a fabric) and both `rr-cli ctl shutdown` and
+`--seconds <n>` set it (`Stop::request_after`), so the loop leaves via its normal
+exit path and still does the final `flush_state` — which is why an unattended
+capture is bounded with `monitor cfg.toml --seconds 25200`, not `timeout(1)`.
+Remaining Phase-2 items are listed in PLAN.md §4 (spidev on real hardware,
+yayrf-sim cross-check needs the absent repos — `rr-sim` covers inject→expect
+meanwhile): the round-robin
 MT+MC verify and "MC decode inside the live scan loop" are DONE — one scan loop
 relayed MT frames and decoded MAC-ok MC group texts in the same run. **3c
 landed:** `replay` now drives the bridge for a `[[radios]]` config (dry, so the
@@ -114,6 +116,7 @@ cargo test --workspace                        # rr-core codec/dedup/queue tests
 cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml  # RX only ([monitor] in header)
+cargo run -p rr-daemon -- monitor cfg.toml --seconds 3600   # bounded capture: self-stops and flushes (not `timeout`)
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
 cargo run -p rr-cli -- mt-send "hello mesh"                       # Meshtastic TX
 cargo run -p rr-cli -- mc-send --mc-secret 'name=<b64>' "hello"   # MeshCore TX
@@ -360,8 +363,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `path-<radio>.json`), `engine.rs` (relay/monitor scan loop, handle_rx,
   companion-socket TX between dwells; `Stop` = the cooperative stop the loop
   reads at the top of each iteration, which is also what keeps the final
-  `flush_state`; `relay_run_link(…, Option<Link>)` is the
-  fabric hook — `offer()` publishes ingress frames (via `ingress_frame()`, which
+  `flush_state`; `relay_run_stop(…, Option<Link>, Stop)` is the fabric hook —
+  `offer()` publishes ingress frames (via `ingress_frame()`, which
   replay also uses so both build the same offer), `queue_shifts()` drains
   bridge shifts into the local TxQueue *and pre-records them* so our own air
   copy dedups), `bridge.rs` (cross-radio policy: `Policy`/`Bridge`/`Ingress`/

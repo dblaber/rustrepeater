@@ -40,6 +40,8 @@ usage: rustrepeater [mode] [args]
   gen-frames <config.toml> <script.hexl>   write that harness's fixtures
   devices [config.toml]                    list radios and how to select them
   flags: --relay (replay with relay decisions armed), --help
+         --seconds <n> stop a run/monitor after n seconds, cooperatively
+                       (the state flush still happens — prefer this to timeout(1))
          --usb <sel>   override [radio.usb]: 3:7 | port=3-2.4 | serial=ABC
          --spi <node>  use an SBC SPI radio (/dev/spidev0.0) — untested
          a config with [[radios]] runs one task per radio plus the bridge";
@@ -54,6 +56,8 @@ fn main() -> Result<()> {
     // `devices` listing options (filters + presence probe).
     let mut query = rr_radio::DeviceQuery::default();
     let mut do_probe = false;
+    // `--seconds N`: stop a `run`/`monitor` after N seconds, cooperatively.
+    let mut run_for: Option<u64> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(a) = argv.next() {
         match a.as_str() {
@@ -61,6 +65,15 @@ fn main() -> Result<()> {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
+            }
+            "--seconds" => {
+                let v = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--seconds needs a value\n{USAGE}"))?;
+                run_for =
+                    Some(v.parse().map_err(|_| {
+                        anyhow::anyhow!("--seconds wants seconds, got {v}\n{USAGE}")
+                    })?);
             }
             "--vid" => query.vid = Some(parse_hex(&argv.next().unwrap_or_default(), "--vid")?),
             "--pid" => query.pid = Some(parse_hex(&argv.next().unwrap_or_default(), "--pid")?),
@@ -91,6 +104,12 @@ fn main() -> Result<()> {
     } else {
         positional
     };
+
+    if run_for.is_some() && !matches!(mode.as_str(), "run" | "monitor") {
+        // Silently ignoring a flag that sounds like a deadline is how a bench
+        // run ends up lasting seven hours instead of one.
+        anyhow::bail!("--seconds bounds a run/monitor session; {mode} does not take it\n{USAGE}");
+    }
 
     if mode == "devices" {
         // An optional config lets `devices my.toml --probe` answer "does the
@@ -138,13 +157,20 @@ fn main() -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| "rustrepeater.toml".into());
             let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
+            let stop = engine::Stop::default();
+            if let Some(secs) = run_for {
+                println!(
+                    "stop: after {secs}s (cooperative — the run flushes its state on the way out)"
+                );
+                stop.request_after(std::time::Duration::from_secs(secs));
+            }
             match mode.as_str() {
                 // Two or more radios: one task each plus the bridge. With one
                 // radio this is exactly the Phase-1/2 single-radio loop.
-                "monitor" if cfg.is_fabric() => fabric::start(&cfg, true),
+                "monitor" if cfg.is_fabric() => fabric::start_stop(&cfg, true, stop),
                 "tx-test" => txtest::tx_test(&cfg),
-                _ if cfg.is_fabric() => fabric::start(&cfg, is_monitor(&mode)),
-                _ => engine::relay_run(&cfg, is_monitor(&mode)),
+                _ if cfg.is_fabric() => fabric::start_stop(&cfg, is_monitor(&mode), stop),
+                _ => engine::relay_run_stop(&cfg, is_monitor(&mode), None, stop),
             }
         }
     }

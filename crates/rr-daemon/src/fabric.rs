@@ -1,7 +1,7 @@
 //! Phase 3 fabric: N radios, one bridge decision point.
 //!
 //! Each radio runs the **single-radio** engine loop that is already proven on
-//! the bench ([`crate::engine::relay_run_link`]) against a derived per-radio
+//! the bench ([`crate::engine::relay_run_stop`]) against a derived per-radio
 //! [`Config`]. This module adds only the wire between them:
 //!
 //! ```text
@@ -200,15 +200,10 @@ pub fn armed_channel_hash(cfg: &Config) -> Option<u8> {
     Some(crypto::channel_hash(ch.name.as_bytes(), &psk))
 }
 
-/// Run the fabric: one task per radio plus the bridge loop. Blocks until every
-/// radio task has stopped.
-pub fn start(cfg: &Config, monitor: bool) -> Result<()> {
-    start_stop(cfg, monitor, engine::Stop::default())
-}
-
-/// [`start`] plus a stop handle shared by every radio: one request ends the
-/// whole fabric, because a repeater that keeps one radio's air moving into a
-/// radio that has stopped is worse than one that stopped cleanly.
+/// Run the fabric: one task per radio plus the bridge loop, with a stop handle
+/// shared by every radio: one request ends the whole fabric, because a repeater
+/// that keeps one radio's air moving into a radio that has stopped is worse than
+/// one that stopped cleanly. Blocks until every radio task has stopped.
 pub fn start_stop(cfg: &Config, monitor: bool, stop: engine::Stop) -> Result<()> {
     let subs = cfg.per_radio();
     anyhow::ensure!(

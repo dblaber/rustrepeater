@@ -396,7 +396,14 @@ cargo run -p rr-daemon -- monitor  crates/rr-daemon/examples/config.toml   # RX 
 cargo run -p rr-daemon -- tx-test  crates/rr-daemon/examples/config.toml   # TX + echo listen
 cargo run -p rr-daemon -- run      crates/rr-daemon/examples/config.toml   # relay (production mode)
 cargo run -p rr-daemon -- devices --probe                                # radios present + alive?
+cargo run -p rr-daemon -- monitor my.toml --seconds 3600                  # and stop after an hour
 ```
+
+`--seconds` bounds a `run`/`monitor` session **cooperatively**: the loop notices
+at the top of an iteration and still writes its state, so the seen-cache and
+event tail a night's capture learned survive it. `timeout(1)` and Ctrl-C do not —
+they kill the process between the read and the write. The socket verb
+(`rr-cli ctl shutdown`) is the same stop, just triggered by hand.
 
 Minimal config (`examples/config.toml`): `[device]`, `[radio]`, `[slot]`,
 `[duty]`, `[relay]`. Extras:

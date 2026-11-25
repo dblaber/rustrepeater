@@ -575,7 +575,10 @@ for the UI (openhop pattern).
   `ctl shutdown` sets — a cooperative request the scan loop reads at the top of
   its next iteration, so it leaves through its normal exit path and still does
   the final state flush (a signal handler could not, because the loop owns the
-  radio and must not be stopped mid-command). `examples/config.sim-fabric.toml`
+  radio and must not be stopped mid-command). `--seconds <n>` sets the same handle
+  from a timer (`Stop::request_after`), which is the right way to bound an
+  unattended capture: `timeout(1)` kills the process before that flush, so a
+  night's seen-cache would be lost with it. `examples/config.sim-fabric.toml`
   runs the whole thing with zero hardware, and the same path was smoke-tested
   live: `ctl --port 7792 send` → heard on `down` → shifted back, `shutdown`
   ended both radios cleanly. **Remaining Phase 3:** two *physical* boards on air
