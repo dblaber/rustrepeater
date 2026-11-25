@@ -376,7 +376,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
      all*, which is the leading explanation for the operator never seeing a third
      repeat from this bench even while it was forwarding.
 
- 21. **Check the peer's frequency before diagnosing a dead link** (2026-11-25):
+ 21. **Check the peer's frequency before diagnosing a dead link** (2026-11-25;
+     and check *our own* slot config first — fact 30 put this one in reverse):
      one-sided MeshCore results — our frames "not seen", the net heard only as
      adverts — were at least partly explained by the operator's own node
      still sitting on **915 MHz** from an earlier test, while the net and this
@@ -518,6 +519,30 @@ All in PLAN.md §1.3; highlights that bite hardest:
      it also advertises (fact 23 — we do now), and **a node never repeats its own
      frames** — the packet hash is recorded on transmit, so to watch our repeat
      fire, the *operator* has to send the text.
+
+ 30. **A MeshCore slot left on Meshtastic's sync word is deaf, in both
+     directions, and looks exactly like a quiet net** (2026-11-25 — the real
+     reason the operator never saw a third repeat): `Slot::sync_word` defaulted to
+     `0x24B4` regardless of protocol, and every working MeshCore config in the
+     tree had set `sync_word = 5156` (0x1424) by hand. The standing run's config
+     omitted it, so the bench scanned MeshCore air with a sync word MeshCore never
+     transmits. The SX1262 filters RX on register 0x0740, so a non-matching sync
+     gives **rx=0, crc_err=0, not even a preamble** — the signature of silence,
+     which is what we kept reporting, right up to the moment the operator's app
+     was counting two repeaters copying their frame while our counter stayed at
+     zero. Same register on TX, so a MeshCore peer cannot receive us either: that
+     is why `rr-cli mc-advert` (whose preset sets 0x1424) put a node in the
+     operator's app while the daemon's adverts, byte-identical and accepted by the
+     oracle, went unmentioned. The 2026-11-24 relay evidence is unaffected — that
+     config named the sync word. Fixes: the default follows `protocol` (like
+     `Slot::preamble()` already did), `Config::validate` **refuses** a slot whose
+     sync word cannot receive its own airframe, and
+     `examples/config.mc-scan.toml` scans the MeshCore presets (910.525/915 MHz ×
+     SF7/SF11 + a BW125 probe) as a monitor with `[capture]`, whose banner line
+     `meshcore … sw=0x24B4` is what surfaced this. Ordering rule to keep: **"the
+     air is silent" requires that we have proved we can hear something** — a
+     loopback (`tx-test`'s `[PASS] loopback echo`) or a peer the net confirms.
+     Then the differential is which air, not whether we are alive.
 
 ## Code map
 

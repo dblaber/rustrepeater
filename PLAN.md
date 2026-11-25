@@ -548,6 +548,18 @@ for the UI (openhop pattern).
   transmit), so the witness needs the operator to send the text — an `mc-send`
   from us produces no repeat from us.
 
+  **The actual root cause was one register further down (`AGENTS.md` fact 30).**
+  With the stamp fixed, the operator still saw only the two foreign repeats, and
+  the reason was that the bench had never heard the MeshCore net at all:
+  `Slot::sync_word` defaulted to Meshtastic's `0x24B4` whatever the protocol, and
+  the standing config had omitted the key. RX stays at `rx=0 crc_err=0` with a
+  non-matching sync word, which reads as a quiet net; the same register on TX
+  meant a MeshCore peer could not receive our frames either. Every working MeshCore
+  config in the tree had set `sync_word = 5156` by hand — which is why the Phase-2
+  MeshCore evidence is valid and this run was not. Now the default follows
+  `protocol`, `validate` refuses a sync word that cannot hear its own airframe, and
+  "the air is silent" may only be claimed after proving we can hear *something*.
+
 **Phase 3 — one radio, many presets** *(re-scoped 2026-11-25; the fabric work
 under it started 2026-11-24)*
 
