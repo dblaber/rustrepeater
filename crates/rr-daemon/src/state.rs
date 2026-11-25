@@ -15,6 +15,23 @@ pub struct StateFile {
     /// Neighbour table (MT nodes heard + MC adverts decoded).
     #[serde(default)]
     pub neighbours: Vec<crate::neighbours::Neighbour>,
+    /// `[mc_advertise]` schedule, present only when advertising is on.
+    #[serde(default)]
+    pub advert: Option<AdvertState>,
+}
+
+/// What `[mc_advertise]` has to remember between runs.
+///
+/// `last_ts` is the point: MeshCore stores the newest advert per node and
+/// *rejects* a re-advert whose timestamp is not strictly newer, so a restart
+/// that forgot it could emit a frame every peer silently drops. `next_epoch`
+/// keeps the interval we already promised the net, and `sent` is the operator's
+/// "did it actually go out?" counter across restarts.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct AdvertState {
+    pub last_ts: u32,
+    pub next_epoch: u64,
+    pub sent: u64,
 }
 
 pub fn unix_now() -> u64 {
@@ -79,6 +96,11 @@ mod tests {
                 lat: None,
                 lon: None,
             }],
+            advert: Some(AdvertState {
+                last_ts: 1_795_600_000,
+                next_epoch: 1_795_607_200,
+                sent: 4,
+            }),
         };
         save(&path, &st).unwrap();
         let back = load(&path);
@@ -87,9 +109,31 @@ mod tests {
         assert_eq!(back.log[0].line, st.log[0].line);
         assert_eq!(back.neighbours.len(), 1);
         assert_eq!(back.neighbours[0].id, "mt:11223344");
+        // The advert schedule survives verbatim: `last_ts` is what stops a
+        // restart from emitting a timestamp peers reject as a replay.
+        let adv = back.advert.expect("advert state round-trips");
+        assert_eq!(adv.last_ts, 1_795_600_000);
+        assert_eq!(adv.next_epoch, 1_795_607_200);
+        assert_eq!(adv.sent, 4);
         // corrupt file → fresh state, no panic
         std::fs::write(&path, "{not json").unwrap();
         assert!(load(&path).seen.is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_older_state_file_has_no_advert_and_still_loads() {
+        // Every config written before [mc_advertise] produces a state file
+        // without the field; loading one must not fail or reset the seen cache.
+        let path = format!(
+            "{}/rr-state-adv-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(&path, r#"{"seen":[[1,2,3]],"log":[],"neighbours":[]}"#).unwrap();
+        let st = load(&path);
+        assert_eq!(st.seen.len(), 1);
+        assert!(st.advert.is_none());
         std::fs::remove_file(&path).ok();
     }
 

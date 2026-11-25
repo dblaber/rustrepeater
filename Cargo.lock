@@ -415,6 +415,7 @@ name = "rr-meshcore"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base64",
  "ed25519-dalek",
  "hmac",
  "rand_core",

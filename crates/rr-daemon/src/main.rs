@@ -4,6 +4,7 @@
 //! frame, then listen for its echo), `replay` (offline inject→expect
 //! harness, no radio), `gen-frames` (write that harness's fixtures).
 
+mod advertise;
 mod bridge;
 mod config;
 mod engine;

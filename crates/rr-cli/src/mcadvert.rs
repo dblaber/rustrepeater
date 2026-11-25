@@ -23,8 +23,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use base64::Engine as _;
-use rr_meshcore::identity::{self, Keys, SEED_LEN};
+use rr_meshcore::identity::{self, Keys};
 use rr_meshcore::relay::parse_advert;
 use rr_radio::{airtime_of, open_radio, slot_line, tx_frame};
 
@@ -200,13 +199,9 @@ pub fn run() -> Result<()> {
 /// silently minting one on every run.
 fn load_or_create_keys(path: &Path) -> Result<(Keys, bool)> {
     if let Ok(raw) = std::fs::read_to_string(path) {
-        let line = raw
-            .lines()
-            .map(str::trim)
-            .rev()
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
-            .with_context(|| format!("{} has no key line", path.display()))?;
-        let seed = decode_seed(line)
+        // Parsing lives in rr-meshcore so the daemon's [mc_advertise] and this
+        // command cannot disagree about what a key file is.
+        let seed = identity::parse_seed_text(&raw)
             .with_context(|| format!("{} is not a base64 or hex 32-byte seed", path.display()))?;
         return Ok((Keys::from_seed(seed), false));
     }
@@ -222,39 +217,12 @@ fn load_or_create_keys(path: &Path) -> Result<(Keys, bool)> {
         use std::os::unix::fs::PermissionsExt as _;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    writeln!(
-        f,
-        "# rustrepeater MeshCore identity — this file IS a private key.\n\
-         # node_id={}\n\
-         # Losing it means a new node id: peers hold the old advert and treat a\n\
-         # new key as an unknown node. Do not commit it.\n\
-         {}",
-        keys.node_id(),
-        base64::engine::general_purpose::STANDARD.encode(keys.seed())
-    )?;
+    f.write_all(identity::format_seed_file(&keys.seed(), &keys.node_id()).as_bytes())?;
     Ok((keys, true))
 }
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// The key file accepts base64 (what we write) or hex (what an operator is
-/// likely to paste from another tool).
-fn decode_seed(line: &str) -> Option<[u8; SEED_LEN]> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(line)
-        .ok()
-        .or_else(|| {
-            if line.len() != SEED_LEN * 2 || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            (0..line.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&line[i..i + 2], 16).ok())
-                .collect()
-        })?;
-    bytes.try_into().ok()
 }
 
 /// Helper for the test: the repeater flag is what makes a peer list us as a

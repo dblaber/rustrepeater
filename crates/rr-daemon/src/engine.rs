@@ -104,6 +104,19 @@ pub(crate) struct Run {
     /// Other radios (Phase 3 fabric). `None` = standalone: the single-radio
     /// path every bench run uses, with no bridge bookkeeping at all.
     pub(crate) link: Option<Link>,
+    /// `[mc_advertise]` bookkeeping, mirrored out through `flush_state` so a
+    /// restart cannot re-issue a timestamp peers reject as a replay.
+    pub(crate) adv: Option<AdvBook>,
+}
+
+/// The `[mc_advertise]` counters that outlive a run. Kept on [`Run`] rather
+/// than on the scheduler because `flush_state` already owns `Run`, and because
+/// the state file is written on the same tick as the seen cache.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AdvBook {
+    pub(crate) last_ts: u32,
+    pub(crate) next_epoch: u64,
+    pub(crate) sent: u64,
 }
 
 impl Run {
@@ -128,6 +141,7 @@ impl Run {
             neighbours: Neighbours::new(cfg.neighbours.capacity, cfg.neighbours.ttl_s),
             own_path_hash: cfg.mc_relay.parsed_path_hash(),
             link: None,
+            adv: None,
         }
     }
 }
@@ -252,6 +266,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
 
     let (_window, pct) = cfg.duty.budget();
     let pcts: Vec<u8> = plan.iter().map(|s| cfg.duty_pct_for(s)).collect();
+    let mut restored_advert: Option<crate::advertise::Restored> = None;
 
     if let Some(path) = &cfg.state.path {
         let st = crate::state::load(path);
@@ -259,11 +274,37 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         run.seen.restore(&st.seen, Instant::now(), unix);
         run.neighbours.load(st.neighbours, unix);
         println!(
-            "state restored from {path}: {} seen entries, {} neighbours, {} events",
+            "state restored from {path}: {} seen entries, {} neighbours, {} events{}",
             st.seen.len(),
             run.neighbours.len(),
-            st.log.len()
+            st.log.len(),
+            match &st.advert {
+                Some(a) => format!(", advert #{} ts={}", a.sent, a.last_ts),
+                None => String::new(),
+            }
         );
+        restored_advert = st.advert.map(crate::advertise::Restored::from_state);
+    }
+
+    // `[mc_advertise]` is TX, so a monitor run never arms it — and says so,
+    // because an operator who set it must not think a silent monitor is
+    // advertising. A derived per-radio config may legitimately have nothing to
+    // advertise (its slots belong to another radio), which prints nothing.
+    let mut advert = if monitor {
+        if cfg.mc_advertise.enabled {
+            println!("[mc_advertise] is enabled in the config, but this is a monitor run: no TX");
+        }
+        None
+    } else {
+        crate::advertise::Advertiser::from_config(cfg, restored_advert)?
+    };
+    if let Some(adv) = &advert {
+        println!("{}", adv.banner(cfg));
+        run.adv = Some(AdvBook {
+            last_ts: adv.last_ts(),
+            next_epoch: adv.next_epoch(Instant::now()),
+            sent: adv.sent(),
+        });
     }
 
     let shared = Arc::new(server::Shared::with_stop(
@@ -359,6 +400,49 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     eprintln!("{line}");
                     if let Some(s) = shared {
                         s.push_tx("tx-err", &line);
+                    }
+                }
+            }
+            enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+            slot_deadline += Duration::from_millis(500);
+            push_views(shared, &plan, &mut run, idx);
+            continue;
+        }
+
+        // `[mc_advertise]`: the scheduled signed advert, on the same TX path as
+        // the companion socket's, so the duty budget and the "record our own
+        // frame as seen" rule cannot drift between the two ways a frame leaves.
+        if advert.as_ref().is_some_and(|a| a.due(now)) {
+            let adv = advert.as_mut().expect("checked by due()");
+            let (slot, node) = (adv.slot, adv.node_id());
+            let (frame, ts) = adv.plan_frame(now, unix_now());
+            let line = format!("  mc advert node={node} ts={ts} len={}", frame.len());
+            match emit_frame(cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line) {
+                Ok((l, s)) => {
+                    idx = s;
+                    adv.note_sent();
+                    if let Some(book) = run.adv.as_mut() {
+                        book.last_ts = ts;
+                        book.next_epoch = adv.next_epoch(Instant::now());
+                        book.sent = adv.sent();
+                    }
+                    if let Some(sh) = shared {
+                        sh.push_tx("mc-adv", &l);
+                    }
+                    println!("{l}");
+                }
+                Err(e) => {
+                    run.stats.tx_err += 1;
+                    if let Some(book) = run.adv.as_mut() {
+                        book.next_epoch = adv.next_epoch(Instant::now());
+                    }
+                    // The interval advances even on failure (plan_frame did it):
+                    // a radio that refuses to transmit must not turn an advert
+                    // schedule into a TX retry loop on the live net.
+                    let line = format!("  mc-adv-err {node} ts={ts}: {e}");
+                    eprintln!("{line}");
+                    if let Some(sh) = shared {
+                        sh.push_tx("mc-adv-err", &line);
                     }
                 }
             }
@@ -639,6 +723,11 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
         seen: run.seen.snapshot(),
         log: shared.map(|s| s.log_snapshot(100)).unwrap_or_default(),
         neighbours: run.neighbours.snapshot(),
+        advert: run.adv.as_ref().map(|a| crate::state::AdvertState {
+            last_ts: a.last_ts,
+            next_epoch: a.next_epoch,
+            sent: a.sent,
+        }),
     };
     if let Err(e) = crate::state::save(path, &st) {
         eprintln!("state save failed: {e}");
@@ -1152,6 +1241,64 @@ fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
     }
 }
 
+/// Put a frame *we* built onto a specific slot: retune, charge the duty budget,
+/// transmit, count it, and — for MeshCore — record it as seen.
+///
+/// Every self-originated frame goes through here (companion socket, scheduled
+/// advert) so the two cannot drift apart on the two rules that matter: airtime
+/// is always charged against the slot that emitted it, and a MeshCore frame we
+/// transmitted is marked seen the way the firmware does it (`Mesh.cpp:651`, "in
+/// case it is rebroadcast back to us"). Without that mark, the net's copy of our
+/// own frame reads as new traffic — and with `[mc_relay]` armed it would be
+/// forwarded a second time, because the copy carries the *other* repeater's hash
+/// and the path guard cannot see that we are its origin.
+fn emit_frame(
+    cfg: &Config,
+    radio: &mut rr_radio::Radio,
+    rxen: u8,
+    run: &mut Run,
+    slot_idx: usize,
+    frame: &[u8],
+    line: &str,
+) -> Result<(String, usize)> {
+    let slot = cfg.scan_plan()[slot_idx];
+    // Which air decides whether the seen-mark applies — derived, not passed, so
+    // a caller cannot send MeshCore bits on a Meshtastic slot and skip it.
+    let meshcore = slot.protocol == "meshcore";
+    let spec = cfg.slot_radio_spec(slot);
+    let airtime = airtime_of(&spec, frame.len());
+    let now_i = Instant::now();
+    if !run.budgets.try_consume(slot_idx, airtime, now_i) {
+        anyhow::bail!(
+            "duty budget exhausted on slot {:?} ({:?}/{:?} ms used)",
+            slot.name,
+            run.budgets.used_ms(slot_idx, now_i),
+            run.budgets.budget_ms(slot_idx),
+        );
+    }
+    radio.standby_rc().context("tx standby")?;
+    radio.set_rf_frequency(slot.freq_hz).context("tx freq")?;
+    radio
+        .set_lora_params(&slot_params(slot))
+        .context("tx params")?;
+    tx_frame(radio, cfg.radio.pins.irq, rxen, frame, airtime)?;
+    let c = &mut run.counts[slot_idx];
+    c.tx += 1;
+    c.tx_ms += airtime.as_millis() as u64;
+    if meshcore {
+        if let Some(f) = rr_meshcore::Frame::parse(frame) {
+            run.mc_seen.check_and_record(
+                rr_meshcore::packet_hash(f.payload_type(), f.payload),
+                unix_now(),
+            );
+        }
+    }
+    Ok((
+        format!("{line} len={} airtime={:?}", frame.len(), airtime),
+        slot_idx,
+    ))
+}
+
 /// Execute a companion-socket TX request: retune to the right slot, build
 /// the frame (Meshtastic channel text or MeshCore group text), transmit.
 /// Returns the log line plus the slot it went out on.
@@ -1218,44 +1365,7 @@ fn tx_from_socket(
         }
         other => anyhow::bail!("tx_from_socket: unknown protocol {other:?}"),
     };
-    let slot = cfg.scan_plan()[slot_idx];
-    let spec = cfg.slot_radio_spec(slot);
-    let airtime = airtime_of(&spec, frame.len());
-    let now_i = Instant::now();
-    if !run.budgets.try_consume(slot_idx, airtime, now_i) {
-        anyhow::bail!(
-            "duty budget exhausted on slot {:?} ({:?}/{:?} ms used)",
-            slot.name,
-            run.budgets.used_ms(slot_idx, now_i),
-            run.budgets.budget_ms(slot_idx),
-        );
-    }
-    radio.standby_rc().context("tx standby")?;
-    radio.set_rf_frequency(slot.freq_hz).context("tx freq")?;
-    radio
-        .set_lora_params(&slot_params(slot))
-        .context("tx params")?;
-    tx_frame(radio, cfg.radio.pins.irq, rxen, &frame, airtime)?;
-    let c = &mut run.counts[slot_idx];
-    c.tx += 1;
-    c.tx_ms += airtime.as_millis() as u64;
-    // MeshCore marks a packet as seen when it transmits it — "in case it is
-    // rebroadcast back to us" (`Mesh.cpp:651`). We must do the same: without it,
-    // the net's repeater copy of our own text arrives as new traffic, decodes a
-    // second time, and with `[mc_relay]` armed gets forwarded again (the copy
-    // carries the *other* repeater's hash, so the path guard cannot catch it).
-    if req.protocol == "meshcore" {
-        if let Some(f) = rr_meshcore::Frame::parse(&frame) {
-            run.mc_seen.check_and_record(
-                rr_meshcore::packet_hash(f.payload_type(), f.payload),
-                unix_now(),
-            );
-        }
-    }
-    Ok((
-        format!("{line} len={} airtime={:?}", frame.len(), airtime),
-        slot_idx,
-    ))
+    emit_frame(cfg, radio, rxen, run, slot_idx, &frame, &line)
 }
 
 #[cfg(test)]

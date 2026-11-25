@@ -1,0 +1,497 @@
+//! `[mc_advertise]`: the scheduled, signed MeshCore advert.
+//!
+//! Everything about this module is a reason not to transmit: it is opt-in, it
+//! waits for the run to settle before the first frame, and it never reuses a
+//! timestamp. What it buys is the one MeshCore proof this bench cannot get
+//! otherwise — a peer can *attribute* an advert (the payload opens with our
+//! public key and everything after it is Ed25519-signed, and `Mesh::onRecvPacket`
+//! checks that signature before it stores the contact or forwards the packet),
+//! whereas a group text carries no identity and a forwarded flood copy is
+//! dropped by the `wasSeen` table of everyone who heard the original (fact 20).
+//!
+//! The scheduling rule that actually matters is the timestamp, not the interval:
+//! a peer only accepts a re-advert whose timestamp is *strictly newer* than the
+//! one it holds (`BaseChatMesh::onAdvertRecv`, "Possible replay attack"), so the
+//! last one we signed is persisted in the state file and the next is
+//! `max(now, last + 1)`. Without that, a restart inside the same second would
+//! emit a frame every repeater on the net silently discards.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use rr_meshcore::identity::{self, Keys, SEED_LEN};
+
+use crate::config::Config;
+use crate::state::AdvertState;
+
+/// A little settling before the first advert: the banner and the per-slot table
+/// should be on the terminal before a frame leaves, and a run that is about to
+/// be Ctrl-C'd should not have already published to the net.
+const FIRST_ADVERT_DELAY: Duration = Duration::from_millis(2_000);
+
+/// The persisted half of the schedule (see [`crate::state`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Restored {
+    pub last_ts: u32,
+    pub next_epoch: u64,
+    pub sent: u64,
+}
+
+impl Restored {
+    pub(crate) fn from_state(st: AdvertState) -> Self {
+        Self {
+            last_ts: st.last_ts,
+            next_epoch: st.next_epoch,
+            sent: st.sent,
+        }
+    }
+}
+
+/// A scheduled advert: our identity, the slot it leaves on, and when it is next
+/// due. `None` from [`Advertiser::from_config`] means "do not advertise", which
+/// is the default and also the answer for a monitor run.
+pub(crate) struct Advertiser {
+    keys: Keys,
+    /// `app_data` (flags + name), fixed for the identity: only the timestamp
+    /// changes between adverts, which is what makes the signature check testable
+    /// against a captured frame.
+    data: Vec<u8>,
+    name: String,
+    repeater: bool,
+    /// Index into `Config::scan_plan()`.
+    pub slot: usize,
+    pub slot_name: String,
+    interval: Duration,
+    next_at: Instant,
+    last_ts: u32,
+    sent: u64,
+    now_epoch: u64,
+}
+
+impl Advertiser {
+    /// `Ok(None)` when `[mc_advertise]` is off. Errors are real config mistakes
+    /// (an unusable name, a slot that is not MeshCore) — never a silent
+    /// non-advert, because an operator who asked to be visible must learn that
+    /// they are not.
+    pub fn from_config(cfg: &Config, restored: Option<Restored>) -> Result<Option<Self>> {
+        let conf = &cfg.mc_advertise;
+        if !conf.enabled {
+            return Ok(None);
+        }
+        let name = conf.advertised_name()?.to_string();
+        let repeater = conf.is_repeater();
+        let data = identity::advert_data(&name, repeater)
+            .context("[mc_advertise] name has no usable characters")?;
+
+        let plan = cfg.scan_plan();
+        let slot = match &conf.slot {
+            Some(want) => plan
+                .iter()
+                .position(|s| &s.name == want && s.protocol == "meshcore"),
+            None => plan.iter().position(|s| s.protocol == "meshcore"),
+        };
+        // In a derived per-radio config a named slot may belong to a *different*
+        // radio, and then this radio simply is not the one that advertises.
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+
+        let path = conf.key_path(cfg.state.path.as_deref());
+        let (keys, created) = load_or_create_keys(&path)?;
+        if created {
+            eprintln!(
+                "[mc_advertise] created identity {} in {} (mode 0600 — this is a private \
+                 key; losing it means a new node id)",
+                keys.node_id(),
+                path.display()
+            );
+        }
+
+        let rest = restored.unwrap_or_default();
+        let interval = Duration::from_secs(conf.interval_s);
+        let now_epoch = crate::state::unix_now();
+        let remaining = rest.next_epoch.saturating_sub(now_epoch);
+        let next_at = if rest.next_epoch > now_epoch {
+            // Still inside the interval we promised the net last time.
+            Instant::now() + Duration::from_secs(remaining)
+        } else {
+            Instant::now() + FIRST_ADVERT_DELAY
+        };
+        Ok(Some(Self {
+            keys,
+            data,
+            name,
+            repeater,
+            slot,
+            slot_name: plan[slot].name.clone(),
+            interval,
+            next_at,
+            last_ts: rest.last_ts,
+            sent: rest.sent,
+            now_epoch,
+        }))
+    }
+
+    pub fn node_id(&self) -> String {
+        self.keys.node_id()
+    }
+
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    pub fn last_ts(&self) -> u32 {
+        self.last_ts
+    }
+
+    /// Unix second the next advert is due, for `ctl status`.
+    pub fn next_epoch(&self, now: Instant) -> u64 {
+        let left = self.next_at.saturating_duration_since(now).as_secs();
+        self.now_epoch.saturating_add(left)
+    }
+
+    pub fn banner(&self, cfg: &Config) -> String {
+        format!(
+            "[mc_advertise] node {} as {:?} ({}), slot {:?} every {} s, key {}",
+            self.keys.node_id(),
+            self.name,
+            if self.repeater { "repeater" } else { "chat" },
+            self.slot_name,
+            cfg.mc_advertise.interval_s,
+            cfg.mc_advertise
+                .key_path(cfg.state.path.as_deref())
+                .display(),
+        )
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        now >= self.next_at
+    }
+
+    /// Build the frame to transmit now and advance the bookkeeping. The
+    /// timestamp is `max(now, last + 1)`: a peer that already holds a newer
+    /// advert drops ours as a replay, so the counter has to move even when the
+    /// wall clock does not (a restart, an NTP step backwards).
+    pub fn plan_frame(&mut self, now: Instant, now_epoch: u64) -> (Vec<u8>, u32) {
+        let ts = now_epoch.max(u64::from(self.last_ts) + 1) as u32;
+        self.last_ts = ts;
+        self.next_at = now + self.interval;
+        self.now_epoch = now_epoch;
+        (self.keys.advert(ts, &self.data), ts)
+    }
+
+    /// Count a frame that really reached the air. The *schedule* is advanced by
+    /// [`Advertiser::plan_frame`] instead, deliberately: an advert that fails to
+    /// transmit must not turn into a TX retry loop on a live net.
+    pub fn note_sent(&mut self) {
+        self.sent += 1;
+    }
+}
+
+/// Load the identity seed, or create one.
+///
+/// The file is written `create_new` + 0600 before the key goes in it: this is a
+/// private key, and a world-readable one on a shared bench would let anyone
+/// sign adverts as us.
+pub(crate) fn load_or_create_keys(path: &Path) -> Result<(Keys, bool)> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let seed = identity::parse_seed_text(&text).with_context(|| {
+            format!(
+                "{} is not a base64 or hex {SEED_LEN}-byte seed",
+                path.display()
+            )
+        })?;
+        return Ok((Keys::from_seed(seed), false));
+    }
+    let keys = Keys::generate();
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "cannot create the identity file {} (its directory must exist)",
+                path.display()
+            )
+        })?;
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(identity::format_seed_file(&keys.seed(), &keys.node_id()).as_bytes())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok((keys, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("rr-adv-{}-{}", std::process::id(), name));
+        std::fs::create_dir_all(&p).unwrap();
+        p.push("mc-identity.key");
+        p
+    }
+
+    #[test]
+    fn a_created_key_is_private_and_pins_the_identity() {
+        let path = tmp("create");
+        let _ = std::fs::remove_file(&path);
+        let (k1, created) = load_or_create_keys(&path).unwrap();
+        assert!(created);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "a world-readable identity file lets anyone sign as us"
+            );
+        }
+        let (k2, created) = load_or_create_keys(&path).unwrap();
+        assert!(!created);
+        assert_eq!(k1.node_id(), k2.node_id());
+        assert_eq!(k1.pubkey(), k2.pubkey());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_hex_seed_is_accepted_so_another_tool_can_supply_the_identity() {
+        let path = tmp("hex");
+        let (keys, _) = load_or_create_keys(&path).unwrap();
+        let hex = keys
+            .seed()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        std::fs::write(&path, format!("# from another tool\n{hex}\n")).unwrap();
+        let (re, _) = load_or_create_keys(&path).unwrap();
+        assert_eq!(re.node_id(), keys.node_id());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_malformed_key_file_is_an_error_not_a_new_identity() {
+        // Silently minting a key here would quietly change our node id, which is
+        // the opposite of what an operator expects from a file they wrote.
+        let path = tmp("bad");
+        std::fs::write(&path, "not a key at all\n").unwrap();
+        let e = load_or_create_keys(&path).unwrap_err().to_string();
+        assert!(e.contains("not a base64 or hex"), "{e}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    fn cfg_with(key: &Path, extra: &str) -> Config {
+        let text = format!(
+            r#"
+[radio]
+backend = "sim"
+
+[radio.sim]
+medium = "adv-{}"
+node = 0
+
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+preamble = 32
+dwell_ms = 2000
+
+[mc_advertise]
+enabled = true
+name = "rustrepeater bench"
+key = "{}"
+{extra}
+"#,
+            key.file_stem().unwrap().to_str().unwrap(),
+            key.display(),
+            extra = extra,
+        );
+        let cfg: Config = toml::from_str(&text).expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    #[test]
+    fn a_disabled_section_means_no_advert() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "adv-off"
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+preamble = 32
+dwell_ms = 2000
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(Advertiser::from_config(&cfg, None).unwrap().is_none());
+        assert!(!cfg.mc_advertise.enabled);
+    }
+
+    #[test]
+    fn timestamps_only_move_forward_even_when_the_clock_does_not() {
+        let key = tmp("ts");
+        let _ = std::fs::remove_file(&key);
+        let cfg = cfg_with(&key, "interval_s = 60");
+        let mut adv = Advertiser::from_config(&cfg, None)
+            .unwrap()
+            .expect("enabled");
+
+        // Restore a state file from "the future": the wall clock behind us must
+        // not let us re-issue a timestamp a peer already holds.
+        adv.last_ts = 4_000_000_000;
+        let now = Instant::now();
+        let (frame, ts) = adv.plan_frame(now, 1_795_600_000);
+        assert_eq!(ts, 4_000_000_001, "strictly newer than the stored one");
+        let (_, ts2) = adv.plan_frame(now, 1_795_600_000);
+        assert_eq!(ts2, ts + 1, "and monotonic within a run too");
+
+        // The frame we scheduled really is a signed advert for this identity.
+        let blob = frame;
+        assert_eq!(&blob[..32], &adv.keys.pubkey()[..]);
+        let adv_data = &blob[rr_meshcore::relay::ADVERT_DATA_OFF..];
+        assert_eq!(
+            rr_meshcore::relay::parse_advert(&blob)
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("rustrepeater bench")
+        );
+        assert!(identity::verify(
+            &adv.keys.pubkey(),
+            ts,
+            adv_data,
+            &blob[36..rr_meshcore::relay::ADVERT_DATA_OFF]
+        ));
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
+    fn the_schedule_survives_a_restart_inside_the_interval() {
+        let key = tmp("restart");
+        let _ = std::fs::remove_file(&key);
+        let cfg = cfg_with(&key, "interval_s = 7200");
+
+        let mut adv = Advertiser::from_config(&cfg, None).unwrap().unwrap();
+        assert!(
+            adv.due(Instant::now() + FIRST_ADVERT_DELAY),
+            "first advert comes after the settling delay"
+        );
+        adv.plan_frame(Instant::now(), 1_795_600_000);
+        adv.note_sent();
+        assert!(!adv.due(Instant::now() + Duration::from_secs(60)));
+        let next = adv.next_epoch(Instant::now());
+
+        // Same config, state restored: due in ~an hour, not now.
+        let rest = Restored {
+            last_ts: adv.last_ts(),
+            next_epoch: next,
+            sent: adv.sent(),
+        };
+        let adv2 = Advertiser::from_config(&cfg, Some(rest)).unwrap().unwrap();
+        assert_eq!(
+            adv2.node_id(),
+            adv.node_id(),
+            "same identity, same key file"
+        );
+        assert_eq!(adv2.sent(), 1, "the counter is not reset by a restart");
+        assert!(
+            !adv2.due(Instant::now()),
+            "the interval we promised the net holds"
+        );
+        assert!(adv2.due(adv2.next_at));
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
+    fn the_named_slot_picks_which_radio_advertises() {
+        // A fabric hands every radio a derived config with the same
+        // [mc_advertise]; only the one owning the named slot gets an advertiser.
+        let key = tmp("slot");
+        let _ = std::fs::remove_file(&key);
+        let cfg = cfg_with(&key, "interval_s = 60\nslot = \"mc\"");
+        let adv = Advertiser::from_config(&cfg, None).unwrap().unwrap();
+        assert_eq!(adv.slot, 0);
+        assert_eq!(adv.slot_name, "mc");
+
+        let other = {
+            let mut c = cfg.clone();
+            c.slot.protocol = "meshtastic".into();
+            c
+        };
+        assert!(
+            Advertiser::from_config(&other, None).unwrap().is_none(),
+            "a derived config with no MeshCore slot must advertise nothing"
+        );
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
+    fn validate_refuses_an_advert_it_cannot_honour() {
+        let base = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "adv-valid"
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+[mc_advertise]
+enabled = true
+"#;
+        // No name: MeshCore rejects a nameless advert, so we refuse to send one.
+        assert!(toml::from_str::<Config>(base).unwrap().validate().is_err());
+        // Name made only of characters MeshCore reserves.
+        let only_junk = format!("{base}name = \"[ ]\\\\:?,*\"\n");
+        assert!(toml::from_str::<Config>(&only_junk)
+            .unwrap()
+            .validate()
+            .is_err());
+        // A type that is neither repeater nor chat would silently become one.
+        let bad_type = format!("{base}name = \"ok\"\ntype = \"repeator\"\n");
+        assert!(toml::from_str::<Config>(&bad_type)
+            .unwrap()
+            .validate()
+            .is_err());
+        // 5 s adverts would be a flood wearing a config file.
+        let too_fast = format!("{base}name = \"ok\"\ninterval_s = 5\n");
+        assert!(toml::from_str::<Config>(&too_fast)
+            .unwrap()
+            .validate()
+            .is_err());
+        // Advertising on Meshtastic air.
+        let no_mc_slot = base.replace(
+            "name = \"mc\"\nprotocol = \"meshcore\"",
+            "name = \"mt\"\nprotocol = \"meshtastic\"",
+        ) + "name = \"ok\"\n";
+        assert!(toml::from_str::<Config>(&no_mc_slot)
+            .unwrap()
+            .validate()
+            .is_err());
+        // And a good one, for contrast.
+        let good = format!("{base}name = \"rustrepeater bench\"\n");
+        toml::from_str::<Config>(&good).unwrap().validate().unwrap();
+    }
+}

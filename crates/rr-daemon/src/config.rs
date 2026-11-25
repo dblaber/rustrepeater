@@ -38,6 +38,10 @@ pub struct Config {
     /// MeshCore flood forwarding (opt-IN; off by default — see `McRelay`).
     #[serde(default)]
     pub mc_relay: McRelay,
+    /// Originate signed MeshCore adverts (opt-IN; off by default — see
+    /// [`McAdvertise`]).
+    #[serde(default)]
+    pub mc_advertise: McAdvertise,
     /// Companion socket (disabled when absent).
     #[serde(default)]
     pub server: ServerConf,
@@ -173,6 +177,104 @@ impl McRelay {
         }
         Some([b[0], b[1], b[2]])
     }
+}
+
+/// Originate MeshCore adverts — **opt-in**, default off.
+///
+/// An advert is the one MeshCore frame that says *who* sent it: the payload
+/// opens with our public key and everything after it is Ed25519-signed, and
+/// `Mesh::onRecvPacket` verifies that signature before it stores the contact or
+/// forwards the packet. That makes it the only MeshCore TX a peer can attribute
+/// to us — group texts carry no identity, and a forwarded flood copy is dropped
+/// by the `wasSeen` table of every node that already heard the original (fact
+/// 20) — so it is also the deterministic witness that real firmware parsed our
+/// transmission.
+///
+/// It is still an act of publishing: the name lands in strangers' contact
+/// lists and their repeaters carry it. Hence default off, and hence the
+/// interval: MeshCore nodes re-advertise every `advert_interval` (2 h) and a
+/// peer drops a re-advert whose timestamp is not strictly newer, so the engine
+/// keeps a strictly increasing timestamp across restarts (see [`crate::state`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McAdvertise {
+    pub enabled: bool,
+    /// Name peers show. MeshCore requires one (`onAdvertRecv` rejects a nameless
+    /// advert) and rejects `[] \ : , ? *`, which
+    /// [`rr_meshcore::identity::advert_data`] strips.
+    pub name: Option<String>,
+    /// `"repeater"` (the default) or `"chat"`.
+    #[serde(rename = "type")]
+    pub adv_type: String,
+    /// Seconds between adverts. MeshCore's own default is 7200.
+    pub interval_s: u64,
+    /// Seed file holding the 32-byte identity seed; created with mode 0600 when
+    /// missing. Default: `mc-identity.key` beside the state file, or in the
+    /// working directory when there is no `[state] path`.
+    pub key: Option<String>,
+    /// Which MeshCore slot to send on; default the first MeshCore slot in the
+    /// plan. Required in a `[[radios]]` fabric, so exactly one radio advertises.
+    pub slot: Option<String>,
+}
+
+impl Default for McAdvertise {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: None,
+            adv_type: "repeater".into(),
+            interval_s: 7200,
+            key: None,
+            slot: None,
+        }
+    }
+}
+
+impl McAdvertise {
+    pub fn is_repeater(&self) -> bool {
+        !self.adv_type.eq_ignore_ascii_case("chat")
+    }
+
+    /// Name to advertise, or the reason we cannot advertise (`validate` uses
+    /// this so a broken name is a config error, not a silent non-advert).
+    pub fn advertised_name(&self) -> anyhow::Result<&str> {
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("[mc_advertise] enabled needs a name"))?;
+        rr_meshcore::identity::advert_data(name, self.is_repeater())
+            .ok_or_else(|| anyhow::anyhow!("[mc_advertise] name {name:?} has no usable chars"))?;
+        Ok(name)
+    }
+
+    /// Where the identity seed lives. Beside the state file when there is one:
+    /// a private key should not appear in whatever directory a daemon happened
+    /// to be started from, and it belongs with the rest of that radio's state.
+    pub fn key_path(&self, state_path: Option<&str>) -> std::path::PathBuf {
+        if let Some(k) = self.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return expand_home(k);
+        }
+        match state_path {
+            Some(p) => {
+                let mut path = std::path::PathBuf::from(p);
+                path.set_file_name("mc-identity.key");
+                path
+            }
+            None => std::path::PathBuf::from("mc-identity.key"),
+        }
+    }
+}
+
+/// Expand a leading `~` (a key path is the one place an operator wants it).
+fn expand_home(p: &str) -> std::path::PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(p)
 }
 
 impl McChannel {
@@ -924,6 +1026,55 @@ impl Config {
                  other repeater, which is exactly the storm this section exists to \
                  avoid"
             );
+        }
+        if self.mc_advertise.enabled {
+            self.mc_advertise.advertised_name()?;
+            if !matches!(
+                self.mc_advertise.adv_type.to_ascii_lowercase().as_str(),
+                "repeater" | "chat"
+            ) {
+                anyhow::bail!(
+                    "[mc_advertise] type {:?} is not \"repeater\" or \"chat\"",
+                    self.mc_advertise.adv_type
+                );
+            }
+            // One advert is ~120 B; at SF7/62.5k that is ~0.76 s of airtime, so a
+            // minute is already the aggressive end and anything below it reads as
+            // a misconfigured key rather than an intent.
+            if self.mc_advertise.interval_s < 60 {
+                anyhow::bail!(
+                    "[mc_advertise] interval_s must be >= 60 (got {})",
+                    self.mc_advertise.interval_s
+                );
+            }
+            let mc_slots: Vec<&str> = self
+                .scan_plan()
+                .iter()
+                .filter(|s| s.protocol == "meshcore")
+                .map(|s| s.name.as_str())
+                .collect();
+            if mc_slots.is_empty() {
+                anyhow::bail!(
+                    "[mc_advertise] enabled but no slot has protocol = \"meshcore\": an \
+                     advert is MeshCore air and there would be nothing to send it on"
+                );
+            }
+            if let Some(want) = &self.mc_advertise.slot {
+                if !mc_slots.contains(&want.as_str()) {
+                    anyhow::bail!(
+                        "[mc_advertise] slot {want:?} is not a MeshCore slot in the plan \
+                         (known: {})",
+                        mc_slots.join(", ")
+                    );
+                }
+            }
+            if !self.radios.is_empty() && self.mc_advertise.slot.is_none() {
+                anyhow::bail!(
+                    "[mc_advertise] in a [[radios]] fabric must name `slot`: with every \
+                     radio defaulting to its own first MeshCore slot, one identity would \
+                     be advertised once per radio, which is a self-inflicted duplicate"
+                );
+            }
         }
         let radios = self.radios();
         let names: Vec<&str> = radios.iter().map(|r| r.name.as_str()).collect();

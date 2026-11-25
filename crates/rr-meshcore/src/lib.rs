@@ -1000,6 +1000,50 @@ pub mod identity {
             .unwrap_or(false)
     }
 
+    /// Parse the text form of a seed file: base64, or 64 hex digits.
+    ///
+    /// Comment lines (`#`) and blank lines are skipped so the file can carry its
+    /// own warning about being a private key.
+    ///
+    /// Hex is tried FIRST on purpose: the 64 hex characters of a 32-byte seed are
+    /// also a legal base64 alphabet, so base64-first would decode it to 48 bytes
+    /// and reject the file as the wrong length. A file that is 64 hex digits is
+    /// read as hex; anything else is base64, which is what we write.
+    pub fn parse_seed_text(text: &str) -> Option<[u8; SEED_LEN]> {
+        use base64::Engine as _;
+        let line = text
+            .lines()
+            .map(str::trim)
+            .rev()
+            .find(|l| !l.is_empty() && !l.starts_with('#'))?;
+        let bytes = if line.len() == SEED_LEN * 2 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+            (0..line.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&line[i..i + 2], 16).ok())
+                .collect::<Option<Vec<u8>>>()?
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(line)
+                .ok()?
+        };
+        bytes.try_into().ok()
+    }
+
+    /// The seed file we create. The wording is deliberate: losing this file is
+    /// not a cosmetic problem, it is a new node id, because peers hold the
+    /// advert that was signed with the old key.
+    pub fn format_seed_file(seed: &[u8; SEED_LEN], node_id: &str) -> String {
+        use base64::Engine as _;
+        format!(
+            "# rustrepeater MeshCore identity — this file IS a private key.\n\
+             # node_id={node_id}\n\
+             # Losing it means a new node id: peers hold the old advert and treat a\n\
+             # new key as an unknown node. Do not commit it.\n\
+             {}\n",
+            base64::engine::general_purpose::STANDARD.encode(seed)
+        )
+    }
+
     /// Encode advert `app_data`: one flags byte, then the name.
     ///
     /// `None` when nothing usable is left of the name, because
