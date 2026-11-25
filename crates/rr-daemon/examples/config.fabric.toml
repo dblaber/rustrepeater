@@ -71,6 +71,11 @@ mt_shift = true
 mt_repeats = 0              # one shift per packet per radio (digipeater default)
 mt_hop_cost = 1             # a shift costs a hop, like any repeater (0 = translator)
 mc_shift = false            # cross-radio MeshCore stays opt-in: it is flood-routed
+# A shift is a verbatim copy, so no key is involved: leave this on to keep this
+# [channel]'s traffic on air armed for it, or set false to bridge channels you
+# cannot decrypt (public channel = 0x08), which is what a cross-band
+# public-channel repeater wants.
+mt_require_channel = true
 ttl_s = 120
 
 [duty]

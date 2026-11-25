@@ -290,13 +290,15 @@ pub fn run(
     }
     writeln!(
         out,
-        "injected={} relayed={} mc_fwd={} mc_fwd_drop={} nodes={} queued={}",
+        // `queued`, not `relayed`, is the relay verdict count here: a replay has
+        // no radio to drain the queue with, so `relayed` is structurally 0 and
+        // reading it as "the relay path is dead" is the obvious wrong turn.
+        "injected={} relay_queued={} mc_fwd={} mc_fwd_drop={} nodes={}",
         rep.injected,
-        s.stats().relayed,
+        s.queued(),
         s.stats().mc_fwd,
         s.stats().mc_fwd_drop,
         s.neighbour_rows().len(),
-        s.queued(),
     )?;
     Ok(rep)
 }
