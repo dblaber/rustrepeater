@@ -460,6 +460,9 @@ for the UI (openhop pattern).
   `Mesh::createAdvert`, node id = public-key prefix as in `Identity::copyHashTo`,
   AGENTS fact 19). Locked in by `relay::build_advert` plus a new replay
   expectation (`expect dd51ed`); the committed fixture now carries a real advert.
+  `[capture] path = …` now closes the capture→fixture gap: the scan loop
+  appends every heard frame in `replay`-script format, so a few minutes on a
+  live net becomes a radio-free regression test (`replay <cfg> <capture>`).
   **Remaining Phase 2:** MC relay TX default-off review once
   `flood_would_loop` has been armed on air, confirming advert names on air with
   the fixed parser, `yayrf-sim` cross-check, and a first run of the spidev
