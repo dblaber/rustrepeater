@@ -203,6 +203,13 @@ pub fn armed_channel_hash(cfg: &Config) -> Option<u8> {
 /// Run the fabric: one task per radio plus the bridge loop. Blocks until every
 /// radio task has stopped.
 pub fn start(cfg: &Config, monitor: bool) -> Result<()> {
+    start_stop(cfg, monitor, engine::Stop::default())
+}
+
+/// [`start`] plus a stop handle shared by every radio: one request ends the
+/// whole fabric, because a repeater that keeps one radio's air moving into a
+/// radio that has stopped is worse than one that stopped cleanly.
+pub fn start_stop(cfg: &Config, monitor: bool, stop: engine::Stop) -> Result<()> {
     let subs = cfg.per_radio();
     anyhow::ensure!(
         subs.len() > 1,
@@ -264,12 +271,13 @@ pub fn start(cfg: &Config, monitor: bool) -> Result<()> {
         // A disabled bridge must not even offer frames: standalone is `None`.
         let link = enabled.then_some(link);
         let task_label = label.clone();
+        let stop = stop.clone();
         let task = thread::Builder::new()
             .name(format!("radio-{label}"))
             .spawn(move || {
                 // Report a failure here, not when the run ends: a radio that
                 // never opened has to be visible while the other is serving.
-                let r = engine::relay_run_link(&sub, monitor, link);
+                let r = engine::relay_run_stop(&sub, monitor, link, stop);
                 if let Err(e) = &r {
                     println!("radio {task_label:?} stopped: {e:#}");
                 }
@@ -865,5 +873,215 @@ cr = 5
             &frame[HEADER_LEN..],
             "payload untouched"
         );
+    }
+
+    /// Two simulated boards on one shared air, running the real fabric: one
+    /// engine task per radio plus the bridge.
+    ///
+    /// This is the check the second physical MeshToad would give us, and the
+    /// reason `rr-sim` exists — everything above the transport was testable
+    /// offline and everything below it is proven on air, but only two boards
+    /// together exercise the wiring between them. The airframe is SF7/500 kHz so
+    /// a whole frame costs milliseconds, and `[relay] backoff_ms = 0` keeps the
+    /// egress queue from adding a wait the assertions would have to out-poll.
+    const SIM_FABRIC: &str = r#"
+[device]
+node_id = "0x0B0B0B0B"
+
+[radio]
+backend = "sim"
+name = "up"
+[radio.sim]
+medium = "MEDIUM"
+node = 0
+speed = 50
+
+[[radios]]
+name = "down"
+backend = "sim"
+[radios.sim]
+medium = "MEDIUM"
+node = 1
+speed = 50
+
+[channel]
+name = "sim"
+psk_b64 = "dGVzdGVkLWZhYnJpYy1rZXktMDEyMzQ1Njc4OWFiY2Q="
+
+[slot]
+name = "up-air"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 500
+sf = 7
+cr = 5
+preamble = 16
+sync_word = 0x24B4
+dwell_ms = 5000
+radio = "up"
+
+[[slots]]
+name = "down-air"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 500
+sf = 7
+cr = 5
+preamble = 16
+sync_word = 0x24B4
+dwell_ms = 5000
+radio = "down"
+
+[relay]
+backoff_ms = 0
+
+[bridge]
+enabled = true
+mt_shift = true
+"#;
+
+    /// A fabric on its own air: simulated boards are claimed by `(medium, node)`,
+    /// so parallel tests must not share one.
+    fn sim_fabric(medium: &str) -> Config {
+        let text = SIM_FABRIC.replace("MEDIUM", medium);
+        let cfg: Config = toml::from_str(&text).expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    /// Wait for `what`, polling the way the scan loop polls the radio.
+    fn until(what: &mut dyn FnMut() -> bool, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            if what() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// A Meshtastic broadcast on the channel the config arms.
+    fn mt_frame(hash: u8) -> (rr_meshtastic::RadioHeader, Vec<u8>) {
+        let h = rr_meshtastic::RadioHeader {
+            to: rr_meshtastic::BROADCAST,
+            from: 0xCAFE_F00D,
+            id: 0x0102_0304,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: hash,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(&[0x5A; 21]);
+        (h, frame)
+    }
+
+    #[test]
+    fn a_frame_heard_on_one_radio_shifts_out_the_other() {
+        let cfg = sim_fabric("fabric-e2e");
+        let hash = armed_channel_hash(&cfg).expect("the config arms a channel");
+        let (h, frame) = mt_frame(hash);
+
+        // The medium is this process's shared air: the daemon's simulated boards
+        // are opened by name, so the harness reaches the same one.
+        let air = rr_sim::medium("fabric-e2e");
+        let stop = engine::Stop::default();
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            thread::spawn(move || start_stop(&cfg, false, stop))
+        };
+
+        // Both boards up and dwelling in RX before anything is put on the air.
+        let armed = until(&mut || air.is_rx(0) && air.is_rx(1), 5_000);
+        assert!(armed, "neither simulated board reached RX in 5 s");
+
+        // Air one frame in front of radio "up" and wait for radio "down" to put
+        // the shift on the air. Everything between those two is the real path:
+        // RX-Done, the header decode, the bridge's guards, the egress queue, TX.
+        assert!(air.inject(0, &frame), "node 0 is not open");
+        let shifted = until(&mut || !air.aired(1).is_empty(), 5_000);
+        assert!(
+            shifted,
+            "radio \"down\" never transmitted: up heard {} frame(s), down aired {:?}",
+            air.rx_count(0),
+            air.aired(1)
+        );
+
+        let mut aired = air.aired(1);
+        let out = aired.remove(0);
+        let out_h = rr_meshtastic::RadioHeader::decode(&out).expect("the shift has a header");
+        assert_eq!(out_h.hop_limit, 2, "a shift costs a hop");
+        assert_eq!((out_h.from, out_h.id), (h.from, h.id), "same packet");
+        assert_eq!(out_h.channel_hash, hash, "same armed channel");
+        assert_eq!(
+            out_h.relay_node, 0x0B,
+            "our node id (0x0B0B0B0B) stamped as the relay"
+        );
+        assert_eq!(
+            &out[HEADER_LEN..],
+            &frame[HEADER_LEN..],
+            "encrypted payload shifted verbatim: no re-keying"
+        );
+
+        // Both boards sit on the same airframe, so every copy comes back around:
+        // "up" digipeats the frame it heard (the single-radio relay path already
+        // proven on air), "down" puts the shift on air, and each then *hears* the
+        // other's copy. Those copies have to read as duplicates, not as new
+        // traffic — a fabric that relays its own echoes is a storm.
+        let heard_around = until(
+            &mut || air.rx_count(0) >= 2 && air.rx_count(1) >= 1 && air.tx_count(0) == 1,
+            2_000,
+        );
+        assert!(
+            heard_around,
+            "the copies never came back around: heard {} / {}, aired {} / {}",
+            air.rx_count(0),
+            air.rx_count(1),
+            air.tx_count(0),
+            air.tx_count(1)
+        );
+        thread::sleep(Duration::from_millis(250));
+        for node in 0..2 {
+            let aired = air.aired(node);
+            assert_eq!(
+                aired.len(),
+                1,
+                "node {node} transmitted {} frames — a relay loop: {:?}",
+                aired.len(),
+                aired
+            );
+            for f in &aired {
+                let h = RadioHeader::decode(f).expect("every copy has a header");
+                assert_eq!(h.hop_limit, 2, "every copy is exactly one hop older");
+                assert_eq!(h.relay_node, 0x0B, "and stamped as relayed by us");
+            }
+        }
+
+        stop.request();
+        run.join()
+            .expect("the fabric task")
+            .expect("the fabric ran cleanly to the stop request");
+    }
+
+    #[test]
+    fn a_stop_request_ends_every_radio_and_the_fabric_returns() {
+        let cfg = sim_fabric("fabric-stop");
+        let stop = engine::Stop::default();
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            thread::spawn(move || start_stop(&cfg, false, stop))
+        };
+        let air = rr_sim::medium("fabric-stop");
+        until(&mut || air.is_rx(0) && air.is_rx(1), 5_000);
+        stop.request();
+        let ended = until(&mut || run.is_finished(), 5_000);
+        assert!(ended, "the fabric did not stop within 5 s");
+        run.join()
+            .expect("no panic")
+            .expect("a stopped fabric is a clean exit, not an error");
     }
 }

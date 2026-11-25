@@ -93,16 +93,36 @@ pub struct Shared {
     /// When set, [`crate::engine::emit`] skips its `println!` because the
     /// caller (the offline replay harness) prints the captured lines itself.
     quiet: AtomicBool,
+    /// Set by `shutdown`; the scan loop leaves at the top of its next
+    /// iteration. A handle, not a thread signal: the loop owns the radio and
+    /// must not be interrupted mid-command.
+    stop: crate::engine::Stop,
 }
 
 impl Shared {
     pub fn new(radio: &str, slots: Vec<SlotRow>) -> Self {
+        Self::with_stop(radio, slots, crate::engine::Stop::default())
+    }
+
+    /// As [`Shared::new`], wired to a stop handle the scan loop is watching —
+    /// that is what makes `shutdown` end a run instead of just replying.
+    pub fn with_stop(radio: &str, slots: Vec<SlotRow>, stop: crate::engine::Stop) -> Self {
         Self {
             started: unix_now(),
             radio: radio.to_string(),
             slots: Mutex::new(slots),
+            stop,
             ..Self::default()
         }
+    }
+
+    /// Ask the scan loop to finish its iteration and return.
+    pub fn request_stop(&self) {
+        self.stop.request();
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        self.stop.requested()
     }
 
     pub fn push(&self, kind: &str, line: &str) {
@@ -315,8 +335,15 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             });
             json!({"ok": true, "data": {"queued": true}})
         }
+        "shutdown" => {
+            // Answer first, then stop: a client that gets no reply cannot tell
+            // a refused command from a daemon that just exited.
+            shared.request_stop();
+            json!({"ok": true, "data": {"stopping": true, "radio": shared.radio}})
+        }
         _ => {
-            json!({"ok": false, "error": format!("unknown cmd {cmd:?} (ping|status|packets|send)")})
+            json!({"ok": false, "error": format!(
+                "unknown cmd {cmd:?} (ping|status|packets|nodes|send|shutdown)")})
         }
     }
 }
@@ -363,6 +390,18 @@ mod tests {
         }]);
         s.set_duty_total(1937, 1_080_000);
         s
+    }
+
+    #[test]
+    fn shutdown_asks_the_scan_loop_to_leave() {
+        // A daemon that only answered `shutdown` would look stopped while the
+        // loop kept the radio, so the flag has to be the observable effect.
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        assert!(!s.stop_requested());
+        let v = dispatch(&s, json!({"cmd": "shutdown"}));
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["stopping"], true);
+        assert!(s.stop_requested());
     }
 
     #[test]

@@ -59,7 +59,7 @@ Reference settings for the same board via openhop’s driver:
 
 ---
 
-## 2a. Transport backends: one contract, two implementations
+## 2a. Transport backends: one contract, three implementations
 
 `Sx1262<B: LoraBus>` sits on a four-method contract (`rr-sx1262::bus`):
 `gpio_dir/gpio_write/gpio_read` plus `frame(cs, out, read_len)`. A frame is
@@ -79,9 +79,14 @@ be split across transactions that release CS.
 |---|---|---|
 | `rr-ch341` (`[radio] backend = "ch341"`) | **yes** — everything in this document | Every byte is bit-reversed by the bridge (it shifts LSB-first), CS is GPIO0 toggled around each 0xA8 stream, and IN is clocked `out+read+1` (§1.3-16) |
 | `rr-spidev` (`backend = "spidev"`) | **no — never run on hardware** | `/dev/spidevX.Y` + `/dev/gpiochipN`, mode 0, MSB-first (no bit reversal), one `transfer()` per frame so the kernel holds CS. `reset`/`busy`/`irq` lines must be configured: an unmapped BUSY/IRQ read is an error rather than a silent `false`, because a blind busy-wait reproduces the “commands never latch” failure this file already documents |
+| `rr-sim` (`backend = "sim"`) | **lab harness, not hardware** — deliberate | A simulated SX1262 whose far end is another simulated chip on a named in-process `Medium`, so N boards share one air with no radio attached. It exists because this bench has one CH341 and the multi-radio fabric needs two: it is selected only by config (never auto-detected, never a fallback), the banner prints `SIMULATED`, and nothing it puts on air leaves the process. It reproduces the rules in this file that the fabric is tested against — sync word is register `0x0740` (reset `0x1424`, writes honoured, §7), CAD never fires (§12), an RX-buffer read before RX-Done returns `(0, base)` because SRAM surviving a soft reset is what makes stale-buffer "decodes" look real (§13), `GetStatus` goes `0x2A → 0x32` only after the TCXO nudge (§11), DIO1 pulses at TxDone, and a frame is audible only to a node armed in RX on a matching freq/SF/BW/CR/LDRO/sync/IQ. `speed` compresses wall clock only: airtime is still computed, and TX still takes it |
 
 The bring-up sequence `open_radio` runs is the CH341/clone-proven one, and it
-is what an SPI board would receive too. Several verified facts are
+is what an SPI board would receive too. It is also what `rr-sim` receives:
+`rr-radio`'s tests run the real `open_radio` and `tx_frame` against a simulated
+chip and assert the chip ends up on the requested airframe and that the frame is
+what the far board's RX-Done-gated read gets back — so the sequence this document
+proves is pinned by a test, not just by bench logs. Several verified facts are
 board-specific (TCXO voltage code, RX-gain retention, the clone's
 unimplemented `GetVersion`, never gating on calibration) and may or may not
 apply to genuine silicon — treat a first SPI run as bring-up, and start with

@@ -27,7 +27,8 @@ started:** first finding — CAD is not implemented on this clone (fact 13),
 so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). 2b multi-slot
 engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
-is deliberately NOT enabled (flood-forward risk on live MC nets). MC params
+stays opt-in (`[mc_relay] enabled`, and `path_hash` is mandatory — fact
+20); it is now verified on air (see below). MC params
 are now live-confirmed bidirectionally (2026-11-24): 910.525 MHz /
 SF7 / BW62.5 / CR5, sync **0x1424**, preamble **32**, **LDRO off** —
 MeshCore's shipped region preset (the same net ran SF11 earlier that day:
@@ -49,11 +50,30 @@ scan loop runs N times unchanged; `fabric.rs` = one task per radio + one bridge
 task over bounded non-blocking channels; `bridge.rs` = the cross-radio policy
 (4 guards, digipeater hop rewrite, MC cross-radio opt-in). Policy and fabric are
 verified offline and by live smoke test with the 2nd adapter absent; **two
-boards on air together is still to be done**. Remaining Phase-2 items are
-listed in PLAN.md §4 (MC adverts→neighbours, MC relay TX behind an opt-in,
-yayrf-sim harness, spidev on real hardware): the round-robin MT+MC verify and
-"MC decode inside the live scan loop" are DONE — one scan loop relayed MT
-frames and decoded MAC-ok MC group texts in the same run.
+physical boards on air together is still to be done.** **MC relay TX is now
+verified ON AIR** (2026-11-24, `[mc_relay] enabled`+`path_hash` window): three
+`mc fwd GRP_TXT hops=1/2`, slot 1 `tx=3 tx_ms=942 tx_err=0`, each copy exactly
+1 byte longer than its ingress frame (fact 20), predicted byte-for-byte by
+`replay --relay` first. A 31-min passive capture then proved the net mirrors us
+(`🦊 Corruptedstack Rep` advert `node=b40142`, `mc dup … len=38` copies of every
+`len=37` text) — and why a *client* never sees those copies: the packet hash
+excludes the flood path, so its own `wasSeen` gate drops them. **`rr-sim`
+landed** (fact-free lab backend): a `LoraBus` whose far end is another simulated
+SX1262 on a named in-process `medium`, selected ONLY by `backend = "sim"`
+(`[radio.sim]`/`[[radios.sim]]` = `medium`/`node`/`speed`), never auto-detected,
+loud `SIMULATED` banner; it keeps the arming/sync/RX-Done-gating rules so the
+fabric test means something. That unblocked the end-to-end fabric test: two
+simulated boards run the real `fabric::start_stop`, a frame injected at `up`
+leaves `down` hop-decremented + `relay_node`-stamped with the payload verbatim,
+and both then dedup the copies that come back (one TX each). Clean teardown is
+now cooperative, not a signal: `engine::Stop` is read at the top of the scan loop
+(one handle shared by a fabric) and `rr-cli ctl shutdown` sets it, so the loop
+leaves via its normal exit path and still does the final `flush_state`.
+Remaining Phase-2 items are listed in PLAN.md §4 (`flood_would_loop` has still
+never had to fire on air, spidev on real hardware, yayrf-sim cross-check needs
+the absent repos — `rr-sim` covers inject→expect meanwhile): the round-robin
+MT+MC verify and "MC decode inside the live scan loop" are DONE — one scan loop
+relayed MT frames and decoded MAC-ok MC group texts in the same run.
 
 ## Commands
 
@@ -74,7 +94,7 @@ cargo run -p rr-cli -- mt-send "hello mesh"                       # Meshtastic T
 cargo run -p rr-cli -- mc-send --mc-secret 'name=<b64>' "hello"   # MeshCore TX
 cargo run -p rr-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
 cargo run -p rr-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
-cargo run -p rr-cli -- ctl status | packets | send                # daemon socket
+cargo run -p rr-cli -- ctl status | packets | nodes | send | shutdown   # daemon socket
 cargo run -p rr-cli -- <cmd> --help                               # all flags
 cargo run -p rr-cli -- devices              # radios present + how to pick one
 cargo run -p rr-cli -- devices --all-usb    # every USB device, CH34x ids annotated
@@ -82,7 +102,17 @@ cargo run -p rr-cli -- probe                # + reset each radio: does it answer
 cargo run -p rr-daemon -- devices cfg.toml --probe   # same, probe EVERY radio cfg names
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.fabric.toml  # [[radios]] → N tasks + bridge
 cargo run -p rr-cli -- ctl --port 7791 status       # per-radio socket (base port + radio index)
+cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml  # 2 sim boards + bridge, NO hardware
+cargo run -p rr-cli -- ctl --port 7792 send "hi"    # sim: up TX → "down" hears → bridge shifts back
 ```
+
+`shutdown` is how a bench run ends now (`server.rs` sets `engine::Stop`, the scan
+loop leaves at the top of its next iteration and does its final `flush_state`);
+Ctrl-C still works but skips the flush, so prefer the socket for a run you want
+state from. `backend = "sim"` is **lab-only**: nothing auto-detects it, a config
+has to name it, the banner prints `SIMULATED`, and `rr-sim` never emits radio —
+it exists so the multi-radio fabric is testable on a host with one CH341 (or
+none). `speed` compresses wall clock only; airtime is still computed and gated.
 
 Device selection (two radios on the bench): `--usb <bus:addr|port=<path>|
 serial=<s>>` on any rr-cli command and on the daemon (`monitor cfg.toml --usb
@@ -238,6 +268,17 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `/dev/gpiochipN` (SBC hats). **UNTESTED on hardware**; one spidev
   `transfer()` per frame so CS stays held, MSB-first (no bit-reversal), and
   unmapped reset/busy/irq lines are a hard error rather than a fake read.
+- `crates/rr-sim/src/` — **lab-only** `LoraBus`: `lib.rs` (`Medium` = one shared
+  in-process air, keyed by name; `open`, `inject`/`aired`/`received`/`is_rx` for
+  harnesses, `SimBus` = the bus end with the NRST edge and DIO1 read) and
+  `chip.rs` (opcode emulation, `Mode`, `Airframe` matching, per-node claim so a
+  `(medium, node)` pair cannot be opened twice). Keeps the rules the fabric is
+  tested against: audible only to a node armed in RX on a matching
+  freq/SF/BW/CR/LDRO/sync/IQ, deaf outside RX, RX-buffer reads `(0, base)` until
+  RX-Done (fact 18), CAD silent (fact 13), sync reg `0x0740` reset `0x1424` with
+  writes honoured (fact 14), `GetStatus` `0x2A → 0x32` after the TCXO nudge
+  (fact 4), DIO1 pulse at TxDone. `speed` scales wall clock only. Selected only
+  by `backend = "sim"`; never auto-detected, never a fallback.
 - `crates/rr-sx1262/src/` — driver. `bus.rs` (`LoraBus` trait), `ops.rs`
   (opcode/IRQ constants, datasheet-verified), `radio.rs` (`Sx1262`:
   `cmd`/`cmd_read` + `wait_busy` (GPIO4), md-exact Get* framing).
@@ -255,34 +296,44 @@ All in PLAN.md §1.3; highlights that bite hardest:
   GetStatus twice. Healthy = `0x2a (STBY_RC) → 0x32 (STBY_XOSC)`; 0x00/0xFF = MISO
   stuck (no radio); unchanged = TCXO not powered (§1.3-4) and TX would be ignored.
 - `crates/rr-radio/src/lib.rs` — board layer shared by daemon and CLI tools:
-  `Ch341Bus`, `Backend` (`Ch341(UsbMatch)` | `Spi(SpiConfig)`), `RadioSpec`
-  (plain struct, no config dep), `Radio = Sx1262<Box<dyn LoraBus>>`,
+  `Ch341Bus`, `Backend` (`Ch341(UsbMatch)` | `Spi(SpiConfig)` | `Sim(SimConfig)`),
+  `RadioSpec` (plain struct, no config dep), `Radio = Sx1262<Box<dyn LoraBus>>`,
   `list_adapters`, `parse_usb_selector`, `open_radio` (the *verified* bring-up
-  sequence — do not clean up), `enter_rx`, `tx_frame`.
+  sequence — do not clean up; a `Sim` backend prints the loud `SIMULATED` banner
+  there), `enter_rx`, `tx_frame`. Its `#[cfg(test)]` mod runs the real bring-up
+  and `tx_frame` against `rr-sim`.
 - `crates/rr-daemon/src/` — `main.rs` (CLI; refuses `--usb`/`--spi` when
   `[[radios]]` is set, and sends `monitor`/`run` to the fabric when
   `cfg.is_fabric()`), `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
   `[[slots]]`/`[[mc_channels]]`/`ldro`, `[[radios]]` + `[bridge]`,
+  `[radio.sim]`/`[[radios.sim]]` (`medium`/`node`/`speed` → `Backend::Sim` via
+  `backend_sim()`; validate accepts `ch341 | spidev | sim` and rejects an empty
+  medium),
   `Slot::preamble()` (unset ⇒ MT 16, MC 32 at SF≤8 else 16),
   `per_radio()` = one derived Config per radio: `[server] port + n`,
   `path-<radio>.json`), `engine.rs` (relay/monitor scan loop, handle_rx,
-  companion-socket TX between dwells; `relay_run_link(…, Option<Link>)` is the
+  companion-socket TX between dwells; `Stop` = the cooperative stop the loop
+  reads at the top of each iteration, which is also what keeps the final
+  `flush_state`; `relay_run_link(…, Option<Link>)` is the
   fabric hook — `offer()` publishes ingress frames, `queue_shifts()` drains
   bridge shifts into the local TxQueue *and pre-records them* so our own air
   copy dedups), `bridge.rs` (cross-radio policy: `Policy`/`Bridge`/`Ingress`/
   `Action` + the four guards and the (packet, radio) shift ledger — pure, no
   I/O, unit-tested), `fabric.rs` (`Plan::build` egress table, `Link`/
   `IngressFrame`/`Shift` over `sync_channel` 256/64 with `try_send` + drop
-  counters, `route()` = the whole decision path for tests, `start()` = N radio
-  tasks + the bridge task), `server.rs` (newline-JSON companion socket on
-  127.0.0.1 — `[server] port`; status/packets/send; `rr-cli ctl`
+  counters, `route()` = the whole decision path for tests, `start()`/
+  `start_stop(…, Stop)` = N radio tasks + the bridge task; its tests run the
+  whole fabric on two `rr-sim` boards), `server.rs` (newline-JSON companion
+  socket on
+  127.0.0.1 — `[server] port`; status/packets/nodes/send/shutdown; `rr-cli ctl`
   client; status names its `radio` and carries bridge_offer/tx/drop),
   `txtest.rs`.
 - `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
   airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`
   (alias `listen`) and `mc-listen` for RX (`listen --protocol mt|mc` is the
   generic form), plus `ctl` for the daemon companion socket (`status`,
-  `packets --n`, `send [--protocol]`). `args.rs` holds the tiny flag parser
+  `packets --n`, `nodes --n`, `send [--protocol]`, `shutdown`). `args.rs` holds
+  the tiny flag parser
   and `args::Proto` — the two live-confirmed presets (MT 906.875/SF11/250/
   0x24B4, MC standard 910.525/SF7/62/0x1424 with the preamble derived from
   the SF) that every `--freq/--sf/--bw/--cr/

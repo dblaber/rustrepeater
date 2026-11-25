@@ -228,6 +228,9 @@ pub struct Radio {
     /// Used when `backend = "spidev"`.
     #[serde(default)]
     pub spi: Spi,
+    /// Used when `backend = "sim"` (the lab harness; see `Sim`).
+    #[serde(default)]
+    pub sim: Sim,
     #[serde(default)]
     pub pins: Pins,
     #[serde(default = "default_power")]
@@ -306,6 +309,37 @@ impl Default for Spi {
     }
 }
 
+/// `backend = "sim"`: a simulated board on a shared in-process air medium
+/// (`rr-sim`). A lab harness, not a runtime option — it exists so the multi-radio
+/// fabric can be run end to end on a host with one (or zero) radios. Nothing
+/// auto-selects it, `open_radio` prints `SIMULATED` in the banner, and a frame
+/// transmitted on it can never be heard by anything but another simulated board.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sim {
+    /// Boards sharing a medium name share air; different names are independent
+    /// networks, so tests can run side by side without hearing each other.
+    pub medium: String,
+    /// Which board on that medium this one is. Two radios naming the same
+    /// `(medium, node)` are refused by `validate` — the same mistake as two
+    /// radios selecting one USB adapter.
+    pub node: usize,
+    /// Wall-clock compression: 20.0 makes every airtime twenty times shorter.
+    /// It changes how long the wall clock waits, never what is audible or in
+    /// which order.
+    pub speed: f64,
+}
+
+impl Default for Sim {
+    fn default() -> Self {
+        Self {
+            medium: "bench".into(),
+            node: 0,
+            speed: 1.0,
+        }
+    }
+}
+
 /// CH341 GPIO numbers (MeshToad wiring).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -348,6 +382,7 @@ pub struct RadioDef {
     pub backend: String,
     pub usb: Usb,
     pub spi: Spi,
+    pub sim: Sim,
     pub pins: Pins,
     pub tx_power_dbm: u8,
     pub sf_bias: i8,
@@ -360,6 +395,7 @@ impl Default for RadioDef {
             backend: default_backend(),
             usb: Usb::default(),
             spi: Spi::default(),
+            sim: Sim::default(),
             pins: Pins::default(),
             tx_power_dbm: default_power(),
             sf_bias: 0,
@@ -375,6 +411,7 @@ impl RadioDef {
             backend: self.backend.clone(),
             usb: self.usb.clone(),
             spi: self.spi.clone(),
+            sim: self.sim.clone(),
             pins: self.pins.clone(),
             tx_power_dbm: self.tx_power_dbm,
             sf_bias: self.sf_bias,
@@ -602,6 +639,9 @@ impl Config {
         if self.radio.backend == "spidev" {
             return rr_radio::Backend::Spi(self.backend_spi());
         }
+        if self.radio.backend == "sim" {
+            return rr_radio::Backend::Sim(self.backend_sim());
+        }
         rr_radio::Backend::Ch341(rr_radio::UsbMatch {
             vid: self.radio.usb.vid,
             pid: self.radio.usb.pid,
@@ -628,6 +668,17 @@ impl Config {
             gpio_chip: sp.gpio_chip.clone().into(),
             speed_hz: sp.speed_hz,
             pins,
+        }
+    }
+
+    /// `[radio.sim]` as the harness crate's config.
+    fn backend_sim(&self) -> rr_sim::SimConfig {
+        let sim = &self.radio.sim;
+        rr_sim::SimConfig {
+            medium: sim.medium.clone(),
+            node: sim.node,
+            speed: sim.speed,
+            ..Default::default()
         }
     }
 
@@ -668,6 +719,7 @@ impl Config {
             backend: self.radio.backend.clone(),
             usb: self.radio.usb.clone(),
             spi: self.radio.spi.clone(),
+            sim: self.radio.sim.clone(),
             pins: self.radio.pins.clone(),
             tx_power_dbm: self.radio.tx_power_dbm,
             sf_bias: self.radio.sf_bias,
@@ -738,6 +790,11 @@ impl Config {
     /// Transport fingerprint of a radio, for the "two radios, one adapter"
     /// check in [`Config::validate`].
     fn transport_key(r: &RadioDef) -> String {
+        if r.backend == "sim" {
+            // A simulated board is a transport too: two radios on one node would
+            // share chip state and neither would behave like its config.
+            return format!("sim medium {:?} node {}", r.sim.medium, r.sim.node);
+        }
         if r.backend == "spidev" {
             format!("spidev {} {}", r.spi.device, r.spi.gpio_chip)
         } else {
@@ -780,9 +837,16 @@ impl Config {
     pub fn validate(&self) -> anyhow::Result<()> {
         match self.radio.backend.as_str() {
             // ch341 is the only backend ever run on hardware; spidev compiles
-            // and is selectable but has never clocked a byte here.
-            "ch341" | "spidev" => {}
-            other => anyhow::bail!("backend {other:?} unknown (ch341 | spidev)"),
+            // and is selectable but has never clocked a byte here; sim is the
+            // lab harness and says so in the run banner.
+            "ch341" | "spidev" | "sim" => {}
+            other => anyhow::bail!("backend {other:?} unknown (ch341 | spidev | sim)"),
+        }
+        if self.radio.backend == "sim" && self.radio.sim.medium.trim().is_empty() {
+            anyhow::bail!(
+                "[radio.sim] medium is empty: simulated boards are grouped by medium \
+                 name, and an unnamed one cannot tell whose air it is sharing"
+            );
         }
         if self.radio.backend == "spidev" {
             let missing = self.backend_spi().missing_required();
@@ -927,6 +991,59 @@ path_hash = "0xa7c3f1"
         assert!(!parse("").mc_relay.enabled);
     }
 
+    /// One simulated board, on a short-airtime slot so a harness stays fast.
+    const SIM: &str = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "lab"
+node = 3
+speed = 20
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+
+    #[test]
+    fn a_sim_backend_names_its_medium_node_and_speed() {
+        // `[radio] backend = "sim"` is the only way the lab harness ever runs:
+        // nothing here is auto-detected, so a missing board can never be
+        // silently replaced by a simulated one.
+        let cfg: Config = toml::from_str(SIM).expect("parses");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.radio.backend, "sim");
+        match cfg.backend() {
+            rr_radio::Backend::Sim(ref s) => {
+                assert_eq!((s.medium.as_str(), s.node, s.speed), ("lab", 3, 20.0));
+            }
+            ref other => panic!("{other:?}"),
+        }
+        // Defaults: one board named "bench", in real time.
+        let defaults = SIM.replace("medium = \"lab\"\nnode = 3\nspeed = 20\n", "");
+        let cfg: Config = toml::from_str(&defaults).expect("parses");
+        match cfg.backend() {
+            rr_radio::Backend::Sim(ref s) => {
+                assert_eq!((s.medium.as_str(), s.node, s.speed), ("bench", 0, 1.0));
+            }
+            ref other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unnamed_sim_medium_is_refused() {
+        // The medium name is what groups boards onto one air; an empty one would
+        // merge unrelated runs into shared air nobody asked for.
+        let cfg: Config =
+            toml::from_str(&SIM.replace("medium = \"lab\"", "medium = \"  \"")).expect("parses");
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("medium is empty"), "{e}");
+    }
+
     #[test]
     fn capture_section_is_optional() {
         assert!(parse("").capture.path.is_none(), "off unless configured");
@@ -1048,7 +1165,7 @@ cr = 5
     }
 
     #[test]
-    fn unknown_backend_names_the_two_valid_ones() {
+    fn unknown_backend_names_the_valid_ones() {
         let doc = r#"
 [radio]
 backend = "kissserial"
@@ -1063,7 +1180,9 @@ cr = 5
 "#;
         let cfg: Config = toml::from_str(doc).unwrap();
         let e = cfg.validate().err().unwrap();
-        assert!(e.to_string().contains("ch341 | spidev"), "{e}");
+        // `sim` is listed because it is a real backend now — a typo has to show
+        // the whole valid set, including the lab harness.
+        assert!(e.to_string().contains("ch341 | spidev | sim"), "{e}");
     }
 
     /// The shipped spidev example is documentation the user is meant to copy,

@@ -294,8 +294,26 @@ impl Node {
         self.mode == Mode::Rx
     }
 
-    pub fn park(&mut self, frame: Vec<u8>) {
-        self.queued.push_back(frame);
+    /// Put one frame in front of this node, from [`crate::Medium::inject`]: the
+    /// harness's stand-in for a transmitter that just started sending.
+    ///
+    /// Arming is the only physical rule the hook has to respect, so it splits
+    /// two ways: a node already sitting in RX hears it after the frame's own
+    /// airtime (computed with the *receiver's* modem settings, because that is
+    /// what it takes to demodulate it), and a node that is not hears it the next
+    /// time it arms an RX window.
+    pub fn put_on_air(&mut self, frame: Vec<u8>, now: Instant, speed: f64) {
+        if self.mode != Mode::Rx {
+            self.queued.push_back(frame);
+            return;
+        }
+        let airtime = self.airtime(frame.len());
+        self.inbound.push_back(InFlight {
+            data: frame,
+            arrive: now + Duration::from_secs_f64(airtime.as_secs_f64() / speed),
+            rssi_dbm: RX_RSSI_DBM,
+            snr_db: RX_SNR_DB,
+        });
     }
 
     /// Resolve time-based events. The sim has no thread of its own: a chip only
@@ -356,7 +374,9 @@ impl Node {
     /// the engine's constant `enter_rx` cycling needs.
     fn set_rx(&mut self, timeout_ticks: u32, now: Instant, speed: f64) {
         self.mode = Mode::Rx;
-        self.rx_timeout = if timeout_ticks == 0xFF_FFFF {
+        // The driver asks for continuous RX with 0xFFFFFFFF; the register itself
+        // is 24 bits, so treat anything at or above that as "no timeout".
+        self.rx_timeout = if timeout_ticks >= 0x00FF_FFFF {
             None
         } else {
             // Timeout unit is 15.625 us.

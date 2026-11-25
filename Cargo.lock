@@ -292,6 +292,7 @@ dependencies = [
  "rr-meshcore",
  "rr-meshtastic",
  "rr-radio",
+ "rr-sim",
  "rr-spidev",
  "rr-sx1262",
  "serde",

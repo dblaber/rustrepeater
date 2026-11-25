@@ -17,7 +17,7 @@ radio, time-sliced across slots, with a WebUI planned later.
 | 0 — hardware bring-up | **complete**: 6× `[PASS]` from `rr-spike`, every CH341/SX1262 clone quirk worked around |
 | 1 — single-radio Meshtastic relay | **complete**: TX and RX both verified on air (LongFast, 906.875 MHz) |
 | 2 — multi-slot single radio | **in progress**: MT+MC slots, MeshCore RX codec, companion socket, state persistence. MeshCore **verified bidirectionally** on air 2026-11-24. MeshCore *relay* TX intentionally off (flood-loop risk) |
-| 3 — multi-radio fabric | **started**: one task per radio plus the cross-radio bridge (Meshtastic frequency shift, per-slot duty and dedup, own socket/state per radio). Policy and fabric verified offline, and live with the second adapter absent; two boards on air together still to be done |
+| 3 — multi-radio fabric | **started**: one task per radio plus the cross-radio bridge (Meshtastic frequency shift, per-slot duty and dedup, own socket/state per radio). Policy and fabric verified offline, **end to end on two simulated boards** (`rr-sim`, no hardware), and live with the second adapter absent; two *physical* boards on air together still to be done |
 
 ## Workspace
 
@@ -30,6 +30,7 @@ radio, time-sliced across slots, with a WebUI planned later.
 | `rr-meshcore` | MeshCore air frames: framing, dedup hash, AES-128-ECB group channels + MAC, advert parse, flood loop-guard |
 | `rr-radio` | board layer shared by daemon and CLI: `open_radio` (verified bring-up), `enter_rx`, `tx_frame`, backend choice + adapter selectors |
 | `rr-spidev` | optional `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — **never run on hardware** |
+| `rr-sim` | lab-only `LoraBus` backend: simulated SX1262 chips on a shared in-process air medium, so multi-radio behaviour is testable with zero hardware |
 | `rr-daemon` | the `rustrepeater` binary: `run` (relay) / `monitor` / `tx-test` + companion socket |
 | `rr-cli` | one-shot test tools: `mt-send`, `mc-send`, `mt-listen`, `mc-listen`, `ctl` |
 | `rr-spike` | hardware lab notebook: full bring-up probe + `--cad`/`--modes`/`--tcxo`/`--scan`/`--hyb` |
@@ -54,6 +55,11 @@ radio, time-sliced across slots, with a WebUI planned later.
 - Optional (only for the byte-level reference lab): `./scripts/get-references.sh`
   restores the gitignored `references/` tree and the openhop venv.
 
+- No radio at all? The daemon still builds, runs and can be exercised end to end
+  against simulated chips (`[radio] backend = "sim"`, see
+  [Testing a fabric with no radio](#testing-a-fabric-with-no-radio-rr-sim)). It is
+  a lab harness for multi-radio logic, not a way to move real air.
+
 Always sanity-check the radio first:
 
 ```sh
@@ -74,7 +80,7 @@ still be overridden by a flag.
 | `rr-cli mt-listen` | RX dump on the Meshtastic slot (alias: `listen`) |
 | `rr-cli mc-listen` | RX dump on the MeshCore slot |
 | `rr-cli listen --protocol <mt\|mc>` | same as the two listen aliases |
-| `rr-cli ctl <status\|packets\|nodes\|send>` | talk to a running daemon's socket |
+| `rr-cli ctl <status\|packets\|nodes\|send\|shutdown>` | talk to a running daemon's socket |
 | `rr-cli devices` | list the radios present + the flag that picks each one |
 | `rr-cli probe` | the same listing, and reset each radio to check it answers |
 
@@ -319,10 +325,61 @@ is how to confirm a pairing before putting it on air.
 
 **Verified:** all of the policy and the fabric's egress table offline (hop
 rewrite byte-for-byte, dedup ledger, channel refusal, MC opt-in, egress-heard
-suppression, queue backpressure, config derivation and its error cases), plus a
-live two-radio run on the bench with the second adapter absent — the healthy
-radio scans normally, the missing one says so. Two boards on air together is
-still to be done.
+suppression, queue backpressure, config derivation and its error cases), the
+whole fabric end to end on **two simulated boards** (below), plus a live two-radio
+run on the bench with the second adapter absent — the healthy radio scans
+normally, the missing one says so. Two *physical* boards on air together is still
+to be done.
+
+## Testing a fabric with no radio: `rr-sim`
+
+The bench has one CH341, so the second radio was the blocker for everything above
+the transport. `rr-sim` removes it: a `LoraBus` whose far end is another simulated
+SX1262 on a named **medium**, and any number of boards that name the same medium
+share one air.
+
+```sh
+cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml
+cargo run -p rr-cli -- ctl --port 7792 status     # radio "up"
+cargo run -p rr-cli -- ctl --port 7793 status     # radio "down"
+cargo run -p rr-cli -- ctl --port 7792 send "hi"  # heard by "down", shifted back
+cargo run -p rr-cli -- ctl --port 7792 shutdown   # clean stop: state flushed
+```
+
+```toml
+[radio]
+backend = "sim"           # ch341 | spidev | sim
+[radio.sim]
+medium = "bench"          # boards that name one medium share air
+node = 0                  # which board this one is
+speed = 20                # wall-clock compression only: airtime 20x shorter
+```
+
+It is a **lab harness, never a fallback**: nothing auto-detects it, a config has
+to name `backend = "sim"`, and the run banner prints `SIMULATED` because a frame
+put on this air can be heard by nothing outside the process. The rules it does
+keep are the ones the fabric is being tested against — a frame is audible only to
+a board armed in RX with a matching freq/SF/BW/CR/LDRO/sync word, a board that is
+not in RX is deaf, an RX-buffer read before RX-Done returns nothing (hardware
+fact 18), CAD never fires (fact 13), `GetStatus` goes `0x2A → 0x32` after the
+TCXO nudge (fact 4), and DIO1 pulses at TxDone. `speed` compresses wall-clock
+only; airtime is still computed and still gated.
+
+What that buys is the one test no single board can give: `fabric::tests` starts
+the real fabric (two engine tasks + the bridge) on two simulated boards, puts one
+Meshtastic broadcast in front of `up`, and asserts it leaves `down` with
+`hop_limit` decremented, `relay_node` stamped, the encrypted payload byte-identical — and
+that both boards then read the copies that come back as duplicates instead of
+relaying their own echoes. `rr-radio`'s own sim tests pin the driver against the
+same chip: the proven `open_radio` bring-up leaves it on the requested airframe,
+and a frame written with `tx_frame` is what the other board's RX-Done-gated read
+gets back.
+
+The simulator's one non-physical hook is `Medium::inject(node, frame)` — it puts
+a frame in front of a board instead of conjuring a transmitter, so a test asks
+"did it reach the engine, the bridge and the far radio" rather than racing dwell
+timing. Everything else is the same engine, bridge and driver code that runs on
+the bench.
 
 ## `rustrepeater` daemon
 
@@ -403,8 +460,16 @@ With `[server] port` set, the daemon accepts newline-JSON commands on
 ```sh
 cargo run -p rr-cli -- ctl status
 cargo run -p rr-cli -- ctl packets --n 40
+cargo run -p rr-cli -- ctl nodes                  # neighbours: MT nodes + MC adverts
 cargo run -p rr-cli -- ctl send "queued text" --protocol meshcore
+cargo run -p rr-cli -- ctl shutdown               # finish this iteration, flush, exit
 ```
+
+`shutdown` is a request, not a signal: the scan loop owns the radio and must not
+be stopped mid-command, so it leaves at the top of its next iteration — through
+its normal exit path, which is what still writes the seen-cache and event log. On
+a fabric one request stops every radio, because keeping traffic moving into a
+radio that has stopped is worse than stopping.
 
 A systemd unit template lives in [`docs/systemd/rustrepeater.service`](docs/systemd/rustrepeater.service).
 

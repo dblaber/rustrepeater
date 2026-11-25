@@ -15,6 +15,8 @@ usage: rr-cli ctl <cmd> [flags]
     nodes [--n <n>]        neighbour table: nodes heard (MT) + adverts (MC)
     send <text...>         queue a one-shot TX (executed between dwells)
                            [--protocol meshtastic|meshcore, default meshtastic]
+    shutdown               ask the daemon to finish its iteration and exit
+                           (state flushed; with a fabric, every radio stops)
   --port <n>              companion socket port               (default: 7789)";
 
 fn ask(port: u16, req: &Value) -> Result<Value> {
@@ -63,7 +65,10 @@ pub fn run() -> Result<()> {
             }
             req
         }
-        other => anyhow::bail!("unknown command {other:?} (status|packets|send)\n{USAGE}"),
+        "shutdown" => json!({"cmd": "shutdown"}),
+        other => {
+            anyhow::bail!("unknown command {other:?} (status|packets|nodes|send|shutdown)\n{USAGE}")
+        }
     };
     let resp = ask(port, &req)?;
     let pretty = serde_json::to_string_pretty(&resp)?;

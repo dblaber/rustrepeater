@@ -486,10 +486,26 @@ for the UI (openhop pattern).
   `[capture] path = …` now closes the capture→fixture gap: the scan loop
   appends every heard frame in `replay`-script format, so a few minutes on a
   live net becomes a radio-free regression test (`replay <cfg> <capture>`).
-  **Remaining Phase 2:** MC relay TX default-off review once
-  `flood_would_loop` has been armed on air, confirming advert names on air with
-  the fixed parser, `yayrf-sim` cross-check, and a first run of the spidev
-  backend on real SPI hardware.
+  **MC relay TX verified on air 2026-11-24** (window on
+  `examples/config.local.mc-relay.toml`, `[mc_relay] enabled = true`,
+  `path_hash = "0xa7c3f1"`, `max_hops = 2`, adverts off): three
+  `mc fwd GRP_TXT … hops=1/2` with slot 1 at `tx=3 tx_ms=942` and `tx_err=0`,
+  byte-for-byte what the offline dry run had predicted, and each forwarded
+  frame exactly 1 byte longer than the ingress copy, as a stamped forwarder's
+  must be. A 31-minute passive capture on the same net then showed the mesh
+  mirroring us — a `🦊 Corruptedstack Rep` advert decoded as `node=b40142`
+  (the fixed advert parser, confirmed on air) plus `mc dup … len=38` copies of
+  every `len=37` text we sent, so our flood reached repeaters and they forwarded
+  it with their own hash appended. Those same frames explain why a client never
+  sees a repeater's copy of *its own* packet: `calculatePacketHash` covers
+  type+payload only, so the copy hashes identically and the receiver's `wasSeen`
+  gate drops it — our bench has no such gate, which is exactly why it prints
+  `mc dup` instead. 45 MT + 7 MC frames banked, replayed clean.
+  **Remaining Phase 2:** the default-off review of `flood_would_loop` with real
+  traffic behind it (the guard is now armed on air but has never had to fire), a
+  first run of the spidev backend on real SPI hardware, and a cross-check against
+  upstream `yayrf-sim` if those repos come back into `references/` — tonight's
+  `rr-sim` (Phase 3) covers the inject→expect role meanwhile.
 
 **Phase 3 — multi-radio fabric** *(started 2026-11-24)*
 - 3a Fabric + cross-radio bridge LANDED: `[[radios]]` (named radios, each with
@@ -518,10 +534,39 @@ for the UI (openhop pattern).
   refusal, MC opt-in, egress-heard, backpressure, config derivation + error
   cases, shift queuing) and a live two-radio run with the second adapter absent
   (healthy radio scans, missing radio reports at once, `ctl status` names its
-  radio). **Remaining Phase 3:** two boards on air together (the shift itself,
-  both directions, with real traffic), cross-radio *unicast* policy (declined
-  today: broadcast + floods only), a fabric-aware `replay`, per-radio aggregate
-  view in one socket/WebUI (Phase 4), and `rr-backend-spidev` on real hardware.
+  radio).
+- 3b `rr-sim` LANDED (same day): the bench has one CH341, so the second board was
+  the blocker for everything above the transport. `rr-sim` is a `LoraBus` whose
+  far end is another simulated SX1262 on a named **medium**; boards that name one
+  medium share one in-process air. It keeps the rules the fabric is tested
+  against — audible only to a node armed in RX with matching
+  freq/SF/BW/CR/LDRO/sync/IQ, deaf if not in RX, an RX-buffer read before RX-Done
+  returns nothing (fact 18), CAD never fires (fact 13), `GetStatus`
+  `0x2A → 0x32` after the TCXO nudge (fact 4), DIO1 pulses at TxDone, sync is
+  register `0x0740` at reset `0x1424` with writes honoured (fact 14) — and
+  `speed` compresses wall-clock only, never the airtime math. It is selected
+  **only** by `backend = "sim"` in config (`[radio.sim]` / `[[radios.sim]]`:
+  `medium`/`node`/`speed`), never auto-detected and never a fallback, and the run
+  banner says `SIMULATED`. Verified: 11 sim tests + 3 rr-radio tests (the proven
+  `open_radio` bring-up leaves the chip on the requested airframe; a `tx_frame`
+  is what the far board's RX-Done-gated read gets back), and **the fabric end to
+  end**: two simulated boards on one medium running the real `start_stop` (two
+  engine tasks + the bridge) — a Meshtastic broadcast put in front of `up` leaves
+  `down` with `hop_limit` decremented, `relay_node` stamped and the encrypted
+  payload byte-identical, and both boards then read the copies that come back as
+  duplicates rather than relaying their own echoes (one TX each). A second test
+  proves `engine::Stop` ends every radio task, which is also what the new
+  `ctl shutdown` sets — a cooperative request the scan loop reads at the top of
+  its next iteration, so it leaves through its normal exit path and still does
+  the final state flush (a signal handler could not, because the loop owns the
+  radio and must not be stopped mid-command). `examples/config.sim-fabric.toml`
+  runs the whole thing with zero hardware, and the same path was smoke-tested
+  live: `ctl --port 7792 send` → heard on `down` → shifted back, `shutdown`
+  ended both radios cleanly. **Remaining Phase 3:** two *physical* boards on air
+  together (the shift itself, both directions, with real traffic), cross-radio
+  *unicast* policy (declined today: broadcast + floods only), a fabric-aware
+  `replay`, per-radio aggregate view in one socket/WebUI (Phase 4), and
+  `rr-backend-spidev` on real hardware.
 
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio

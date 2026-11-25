@@ -5,7 +5,10 @@
 //! airtime is charged per slot *and* radio-wide.
 
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -137,6 +140,28 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     relay_run_link(cfg, monitor, None)
 }
 
+/// A cooperative stop for a running scan loop.
+///
+/// The loop is not interrupt-driven — it owns the radio and must not be killed
+/// mid-command — so stopping means asking it to leave at the top of its next
+/// iteration, which is also what makes the final state flush happen. One flag
+/// covers a whole fabric: [`crate::fabric::start`] hands a clone to every radio,
+/// because a repeater that stops half its radios keeps traffic moving into a
+/// black hole.
+#[derive(Debug, Clone, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    /// Ask every loop holding this handle to finish its iteration and return.
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn requested(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// `[capture]`: every heard frame appended to a file as `replay`-script lines,
 /// so live air time buys offline regression coverage. `None` when the section
 /// is absent (the usual case).
@@ -188,6 +213,12 @@ fn capture_entry(plan: &[&Slot], slot: usize, frame: &[u8]) -> String {
 /// means every frame this radio hears is offered to the other radios and its
 /// inbox is drained between dwells. `None` is the standalone path.
 pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result<()> {
+    relay_run_stop(cfg, monitor, link, Stop::default())
+}
+
+/// [`relay_run_link`] plus a stop handle (`Stop::default()` never stops, which
+/// is every normal run: the loop ends on an error or a `ctl shutdown`).
+pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Stop) -> Result<()> {
     let spec = cfg.radio_spec();
     let mut radio = open_radio(&spec)?;
     let irq_pin = cfg.radio.pins.irq;
@@ -228,9 +259,10 @@ pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result
         );
     }
 
-    let shared = Arc::new(server::Shared::new(
+    let shared = Arc::new(server::Shared::with_stop(
         &cfg.radio.name,
         plan.iter().map(|s| slot_row(s)).collect(),
+        stop.clone(),
     ));
     if let Some(port) = cfg.server.port {
         server::start(port, shared.clone())
@@ -292,6 +324,13 @@ pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result
     let mut slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms);
 
     loop {
+        // `ctl shutdown` (or a fabric teardown), read through the companion
+        // view so there is exactly one copy of the flag. Leaving through the
+        // normal exit path is what keeps the final state flush.
+        if shared.is_some_and(|s| s.stop_requested()) {
+            println!("stopping on request");
+            break;
+        }
         let now = Instant::now();
 
         // Companion-socket queued TX: one-shot frames between dwells
@@ -527,6 +566,11 @@ pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result
         }
         enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
     }
+    // Reached only when the loop was asked to stop — it is infinite otherwise —
+    // and a clean stop is exactly when the seen-cache and event-log tail are
+    // worth having on disk for the next start.
+    flush_state(cfg, &mut run, shared);
+    Ok(())
 }
 
 /// Mirror per-slot counters, duty usage, totals and the neighbour table into

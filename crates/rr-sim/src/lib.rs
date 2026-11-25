@@ -158,19 +158,29 @@ impl Medium {
         self.lock().len()
     }
 
-    /// Park one frame for `node`: it is received the next time that board arms an
-    /// RX window.
+    /// Put one frame in front of `node`, as if a transmitter had just started
+    /// sending it: a board that is in RX hears it now, one that is not hears it
+    /// the next time it arms an RX window.
     ///
     /// This is the harness hook, not a physical model — a real frame only exists
-    /// after somebody transmits it, and a real receiver has to be armed for its
-    /// preamble. It exists because a test that races a scan loop's dwell timing
-    /// fails for the wrong reason: parking the frame makes "did the frame reach
-    /// the engine, the bridge and the far radio" the only question being asked.
+    /// because somebody transmitted it, and the simulator cannot conjure a real
+    /// transmitter without also testing its own TX path. It exists because a test
+    /// that races a scan loop's dwell timing fails for the wrong reason: parking
+    /// the frame makes "did it reach the engine, the bridge and the far radio"
+    /// the only question being asked.
     pub fn inject(&self, node: usize, frame: &[u8]) -> bool {
+        self.inject_speed(node, frame, 0.0)
+    }
+
+    /// [`Medium::inject`] with the caller's own wall-clock speed-up, for a
+    /// harness that opened the board without one and still wants the fixture to
+    /// land in the same millisecond as the rest of the run.
+    pub fn inject_speed(&self, node: usize, frame: &[u8], speed: f64) -> bool {
         let mut nodes = self.lock();
         match nodes.get_mut(node) {
             Some(n) => {
-                n.park(frame.to_vec());
+                let now = Instant::now();
+                n.put_on_air(frame.to_vec(), now, chip::speed_of(speed));
                 true
             }
             None => false,
@@ -519,8 +529,8 @@ mod tests {
         let mut b = radio("inject", 0, 20.0, &p);
         let air = medium("inject");
         let frame = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        assert!(air.inject(0, &frame));
-        assert_eq!(air.rx_count(0), 0, "parked, not heard yet");
+        assert!(air.inject(0, &frame), "board not open");
+        assert_eq!(air.rx_count(0), 0, "standby is not listening");
         rx(&mut b);
         assert!(
             wait_rx_done(&mut b, 200).is_some(),
