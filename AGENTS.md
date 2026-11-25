@@ -28,7 +28,13 @@ so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). 2b multi-slot
 engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 stays opt-in (`[mc_relay] enabled`, and `path_hash` is mandatory — fact
-20); it is now verified on air (see below). MC params
+20); it is now verified on air (see below). **`[mc_relay] same_slot` landed
+2026-11-25:** `mc_egress_slots` used to exclude the ingress slot outright, which
+made a **one-radio MeshCore repeater impossible** — every real MC repeater is
+single-radio, so the stamped copy has to leave by the air it came from. Off by
+default, because that direction is the classic storm shape; with it on, our own
+copy comes back as `mc dup` (the packet hash is recorded the instant we hear a
+frame), so the loop stays bounded. MC params
 are now live-confirmed bidirectionally (params 2026-11-24, and 2026-11-25 10:28Z
 with a real client both ways — their `dmb` text decoded `mac=ok` at SF7, their
 phone displayed our `mc-send`): 910.525 MHz /

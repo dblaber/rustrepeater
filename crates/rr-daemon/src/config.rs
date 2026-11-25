@@ -107,13 +107,14 @@ pub struct McChannel {
 /// MeshCore flood forwarding — **opt-in**, default off.
 ///
 /// MeshCore is flood-routed, so a repeater that retransmits everything it
-/// hears can storm a live net. This relay therefore only forwards to MC
-/// slots *other* than the one a frame arrived on (a single MC slot is a
-/// no-op), charges the egress slot's airtime budget, and drops frames whose
-/// flood path already contains our own hash (armed when `path_hash` is
-/// configured). We retransmit the frame verbatim: appending a real MeshCore
-/// path entry needs the forwarding node's identity key, which this project
-/// does not implement.
+/// hears can storm a live net. This relay therefore charges the egress slot's
+/// airtime budget, drops frames whose flood path already contains our own hash
+/// (armed when `path_hash` is configured), refuses anything past `max_hops`,
+/// and by default refuses the slot a frame arrived on — see `same_slot`. The
+/// copy it transmits is the heard frame with our `path_hash` appended to the
+/// flood path and the hop count bumped, which is what a real MeshCore repeater
+/// does (`Mesh::routeRecvPacket`, fact 20); a verbatim copy is what storms a
+/// net, so `path_hash` is required.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McRelay {
@@ -122,6 +123,18 @@ pub struct McRelay {
     pub max_hops: usize,
     /// Also forward `ADVERT` floods (they storm harder than chat traffic).
     pub adverts: bool,
+    /// Forward back out the very slot the frame was heard on.
+    ///
+    /// Off by default, because "transmit on the air I am listening to" is the
+    /// classic storm shape and has to be asked for. It is also the only shape a
+    /// MeshCore repeater actually has: those are single-radio devices, so a
+    /// bench with one MeshCore air cannot forward at all without this
+    /// ([`Config::mc_egress_slots`]). It is safe for the same reason the stamp
+    /// exists — the copy carries our `path_hash`, so `flood_would_loop` refuses
+    /// any frame that already has it, and the ingress frame's packet hash is
+    /// recorded the moment we hear it, so our own copy comes back as `mc dup`
+    /// instead of a second transmit.
+    pub same_slot: bool,
     /// Our MeshCore path hash (hex, e.g. `"0x1A2B3C"`), used both for the
     /// loop-guard and to stamp the copy we transmit. **Required** when
     /// `enabled`: a copy without our hash looks like a fresh zero-hop flood to
@@ -140,6 +153,7 @@ impl Default for McRelay {
             enabled: false,
             max_hops: 3,
             adverts: false,
+            same_slot: false,
             path_hash: None,
         }
     }
@@ -837,16 +851,26 @@ impl Config {
         }
     }
 
-    /// Scan-plan indices of MeshCore slots other than `ingress` — the only
-    /// places `[mc_relay]` will forward a heard flood frame to (never back
-    /// out of the slot it came in on, which is what storms a live net).
+    /// Scan-plan indices `[mc_relay]` may forward a flood heard on `ingress`
+    /// to: every other MeshCore slot, plus `ingress` itself when
+    /// [`McRelay::same_slot`] is set. With one MeshCore slot and `same_slot`
+    /// off this is empty, which is the honest answer — a forward has to go
+    /// somewhere, and there is nowhere but the air it came from.
     pub fn mc_egress_slots(&self, ingress: usize) -> Vec<usize> {
-        self.scan_plan()
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| *i != ingress && s.protocol == "meshcore")
-            .map(|(i, _)| i)
-            .collect()
+        let plan = self.scan_plan();
+        // A Meshtastic digipeat always leaves by the slot it came in on; a
+        // MeshCore forward is a *different* frame (our hash appended), so it
+        // only gets the ingress slot back when the operator asked for it.
+        let same =
+            self.mc_relay.same_slot && plan.get(ingress).is_some_and(|s| s.protocol == "meshcore");
+        let mut out = if same { vec![ingress] } else { Vec::new() };
+        out.extend(
+            plan.iter()
+                .enumerate()
+                .filter(|(i, s)| *i != ingress && s.protocol == "meshcore")
+                .map(|(i, _)| i),
+        );
+        out
     }
 }
 
@@ -1018,6 +1042,80 @@ path_hash = "0xa7c3f1"
         assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0xA7, 0xC3, 0xF1]));
         // Still off by default.
         assert!(!parse("").mc_relay.enabled);
+    }
+
+    #[test]
+    fn same_slot_is_the_single_radio_meshcore_repeater_shape() {
+        // Every real MeshCore repeater is a single-radio device that floods back
+        // out the air it heard, so refusing the ingress slot outright means this
+        // bench cannot forward MeshCore at all on one MeshCore air.
+        const MC_ONE: &str = r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+path_hash = "0xa7c3f1"
+"#;
+        let load = |text: &str| {
+            let cfg: Config = toml::from_str(text).expect("parses");
+            cfg.validate().expect("validates");
+            cfg
+        };
+        let one = load(MC_ONE);
+        assert_eq!(
+            one.mc_egress_slots(0),
+            Vec::<usize>::new(),
+            "one MeshCore air has nowhere to forward by default"
+        );
+        // `MC_ONE` ends inside `[mc_relay]`, so this lands in that table.
+        let one = load(&format!("{MC_ONE}same_slot = true\n"));
+        assert_eq!(
+            one.mc_egress_slots(0),
+            vec![0],
+            "same_slot hands the repeater its own air back"
+        );
+
+        // With a second MeshCore air the other slot is the target either way,
+        // and a Meshtastic ingress never gets itself back.
+        const MC_TWO: &str = r#"
+[[slots]]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[[slots]]
+name = "mc-b"
+protocol = "meshcore"
+freq_hz = 911_000_000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+path_hash = "0xa7c3f1"
+"#;
+        assert_eq!(parse(MC_TWO).mc_egress_slots(1), vec![2]);
+        assert_eq!(
+            parse(MC_TWO).mc_egress_slots(0),
+            vec![1, 2],
+            "BASE's slot is Meshtastic, so it is never its own MeshCore egress"
+        );
+        let both = parse(&format!("{MC_TWO}same_slot = true\n"));
+        assert_eq!(both.mc_egress_slots(1), vec![1, 2]);
+        assert_eq!(
+            both.mc_egress_slots(0),
+            vec![1, 2],
+            "same_slot only ever re-adds a MeshCore ingress"
+        );
     }
 
     /// One simulated board, on a short-airtime slot so a harness stays fast.

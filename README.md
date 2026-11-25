@@ -442,12 +442,20 @@ path = "/tmp/rr-capture.hexl"   # in `replay` script format, flushed per frame
 enabled = false
 max_hops = 3              # stop forwarding at this many flood-path entries
 adverts = false           # adverts flood harder than chat; keep off first
+same_slot = false         # forward back out the air it was heard on (see below)
 path_hash = "0xA7C3F1"    # our repeater hash; required when enabled
 ```
 
 MeshCore forwarding is opt-in because a flood relay that gets it wrong storms a
-live net, and it needs two MeshCore slots on different air (a second preset or
-frequency): one radio never retransmits back out the slot it heard on.
+live net. By default it needs two MeshCore slots on different air (a second
+preset or frequency): a heard flood is forwarded to the *other* MeshCore slots,
+never back out of the one it arrived on. `same_slot = true` lifts that, which is
+the shape every real MeshCore repeater has — they are single-radio devices — and
+without it a bench with one MeshCore air cannot forward MeshCore at all. It is
+safe for the same reason the stamp exists: the copy carries our `path_hash`, so a
+frame that already has it is refused (`mc fwd skip: own path hash`), and the
+ingress frame's packet hash is recorded the instant we hear it, so our own copy
+comes back as `mc dup` instead of a second transmit.
 `path_hash` is mandatory once `enabled = true` — a MeshCore repeater stamps its
 own hash into the flood path (`Mesh::routeRecvPacket`), and that stamp is what
 tells the next repeater the frame was already repeated. We decline to forward
@@ -455,8 +463,9 @@ rather than emit a path-less copy. Only the leading bytes matching the mesh's
 on-air hash size are used, and MeshCore's shipped builds use 1-byte path hashes,
 so the byte you pick is the byte every other repeater sees — which means you
 should pick one that is not already in use. Capturing the air tells you what is:
-this bench heard repeater hash `0x35` on its own net, so it runs `0xA7…`
-instead. A collision costs a dropped forward, never a storm.
+this bench heard repeater hashes `0x35` ("Deadc0de") and `0xb4`
+("Corruptedstack Rep") on its own net, so it runs `0xA7…` instead. A collision
+costs a dropped forward, never a storm.
 
 A capture is a regression fixture: run the daemon against a live net for a
 while, then replay what it heard with no radio at all —

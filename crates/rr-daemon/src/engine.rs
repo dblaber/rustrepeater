@@ -308,14 +308,15 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     if cfg.mc_relay.enabled {
         let targets: usize = (0..plan.len()).map(|i| cfg.mc_egress_slots(i).len()).sum();
         println!(
-            "mc relay ENABLED (max_hops={}, adverts={}, path_hash={}): {targets} cross-slot forward target(s){}",
+            "mc relay ENABLED (max_hops={}, adverts={}, same_slot={}, path_hash={}): {targets} forward target(s){}",
             cfg.mc_relay.max_hops,
             cfg.mc_relay.adverts,
+            cfg.mc_relay.same_slot,
             run.own_path_hash
                 .map(|h| format!("{h:02x?}"))
                 .unwrap_or_else(|| "unset".into()),
             if targets == 0 {
-                " — needs ≥2 meshcore slots to do anything"
+                " — needs a second meshcore slot or [mc_relay] same_slot = true"
             } else {
                 ""
             }
@@ -924,9 +925,10 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     if monitor || !cfg.mc_relay.enabled || !f.is_flood() {
         return;
     }
-    // Opt-in flood forwarding. Never back out of the ingress slot (that is
-    // what storms a live net), never past max_hops, and never a path that
-    // already carries our own hash.
+    // Opt-in flood forwarding: never past max_hops, never a path that already
+    // carries our own hash, and only back out of the ingress slot when
+    // `[mc_relay] same_slot` says so (the stamp and the seen-ring are what make
+    // that safe, not the direction).
     let rl = &cfg.mc_relay;
     let skip = |why: &str, run: &mut Run| {
         run.stats.mc_fwd_drop += 1;
