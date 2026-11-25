@@ -446,7 +446,10 @@ own hash into the flood path (`Mesh::routeRecvPacket`), and that stamp is what
 tells the next repeater the frame was already repeated. We decline to forward
 rather than emit a path-less copy. Only the leading bytes matching the mesh's
 on-air hash size are used, and MeshCore's shipped builds use 1-byte path hashes,
-so the byte you pick is the byte every other repeater sees.
+so the byte you pick is the byte every other repeater sees — which means you
+should pick one that is not already in use. Capturing the air tells you what is:
+this bench heard repeater hash `0x35` on its own net, so it runs `0xA7…`
+instead. A collision costs a dropped forward, never a storm.
 
 A capture is a regression fixture: run the daemon against a live net for a
 while, then replay what it heard with no radio at all —

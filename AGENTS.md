@@ -86,7 +86,9 @@ real-capture run showed the default channel guard was too strict for this bench:
 the air is all public channel (`ch=08`) while `[channel]` is `dmb` (`0x78`), so 42
 offers → 0 grants, all `channel`; the guard is now
 `[bridge] mt_require_channel` (default true) and with it off the same capture
-gives 31 grants / 15 ledger dedups. **Overnight passive capture** (7 h, monitor,
+gives 31 grants / 15 ledger dedups (full 592-frame capture: 402 offered, 295
+granted, `seen=105`, and the two live MC adverts declined `wrong_proto` because
+`mc_shift = false`). **Overnight passive capture** (7 h, monitor,
 `tx=0` throughout): 589 Meshtastic + 3 MeshCore frames banked, 130 nodes, 73
 CRC-failed frames — and MeshCore came back on the **SF7** slot at 07:54Z and
 09:54Z (SF11 slot: nothing all night, fact 16 again). Two of those three frames
@@ -293,7 +295,12 @@ All in PLAN.md §1.3; highlights that bite hardest:
      `path_len` `00`→`01`, hash `0x35` as the path entry, payload byte-identical
      including the timestamp. Our engine logged `mc dup flood len=135` and stayed
      off the air, which is the designed answer. Keep that pair as the fixture:
-     it is upstream behaviour we did not write.
+     it is upstream behaviour we did not write. That capture also tells us which
+     path bytes are already spoken for here — `0x35` is in use by a live
+     repeater, so our own hash leads with `0xa7` instead. Arming a colliding hash
+     is a 1-in-256-per-entry accident with a benign failure (a dropped forward),
+     and it is now a test: `the_flood_loop_guard_fires_on_a_real_repeater_copy`
+     runs that captured copy both ways.
 
 ## Code map
 

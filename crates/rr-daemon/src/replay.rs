@@ -797,6 +797,87 @@ path_hash = "0x001122"
         assert_eq!(s.queued(), 1);
     }
 
+    /// The loop guard, armed against bytes we did not write.
+    ///
+    /// `examples/airframes-live.hexl` carries a real repeater's copy of node
+    /// `b40142`'s advert: path `35`, one hop. So `0x35` is a hash that exists on
+    /// this net, which makes it the one byte our own hash must never lead with.
+    /// Arm `[mc_relay]` with a hash that *does* lead with it and upstream's
+    /// one-sighting rule has to stop us; with our bench hash (`0xa7…`) the same
+    /// frame is just another flood, stamped and one byte longer.
+    ///
+    /// This is [`flood_would_loop`] with live traffic behind it — the guard had
+    /// never fired on air, because the packet-hash seen-ring usually gets there
+    /// first (the copy of a frame we already heard is a `mc dup`). Its real job
+    /// is the frame that arrives *after* the seen-ring has moved on.
+    #[test]
+    fn the_flood_loop_guard_fires_on_a_real_repeater_copy() {
+        use rr_meshcore::Frame;
+        let copy = decode_hex(
+            "110135b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5\
+             e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c450\
+             1d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1\
+             ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570",
+        )
+        .expect("real frame is valid hex");
+        assert_eq!(copy.len(), 135, "the captured copy is 135 bytes");
+        let cfg = |hash: &str| -> Config {
+            toml::from_str(&format!(
+                r#"
+[device]
+name = "test"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[[slots]]
+name = "mc-b"
+protocol = "meshcore"
+freq_hz = 915000000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+max_hops = 3
+adverts = true
+path_hash = "{hash}"
+"#
+            ))
+            .unwrap()
+        };
+
+        // Hash collision with a repeater that is really out there: decline.
+        let mut s = Session::new(cfg("0x35c3f1")).unwrap();
+        s.monitor = false;
+        let lines = s.inject(0, "mc", &copy);
+        assert!(
+            lines.iter().any(|l| l.contains("own path hash")),
+            "the guard must fire on a path carrying 0x35: {lines:?}"
+        );
+        assert_eq!(s.queued(), 0, "nothing goes on air");
+        assert_eq!(s.stats().mc_fwd, 0);
+        assert_eq!(s.stats().mc_fwd_drop, 1);
+
+        // Our real bench hash: same frame, forwarded as a repeater should.
+        let mut s = Session::new(cfg("0xa7c3f1")).unwrap();
+        s.monitor = false;
+        let lines = s.inject(0, "mc", &copy);
+        assert!(lines.iter().any(|l| l.contains("mc fwd")), "{lines:?}");
+        let out = s.queued_frames();
+        assert_eq!(out.len(), 1);
+        let f = Frame::parse(&out[0]).unwrap();
+        assert_eq!(f.path, &[0x35, 0xa7], "their hash, then ours");
+        assert_eq!(f.path_hops(), 2);
+        assert_eq!(out[0].len(), 136, "each relay adds one byte");
+        assert_eq!(f.payload, Frame::parse(&copy).unwrap().payload);
+    }
+
     #[test]
     fn mc_forward_without_a_path_hash_does_not_transmit() {
         use rr_meshcore::{build_flood_frame, PT_GRP_TXT};

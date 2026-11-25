@@ -501,11 +501,15 @@ for the UI (openhop pattern).
   type+payload only, so the copy hashes identically and the receiver's `wasSeen`
   gate drops it — our bench has no such gate, which is exactly why it prints
   `mc dup` instead. 45 MT + 7 MC frames banked, replayed clean.
-  **Remaining Phase 2:** the default-off review of `flood_would_loop` with real
-  traffic behind it (the guard is now armed on air but has never had to fire), a
-  first run of the spidev backend on real SPI hardware, and a cross-check against
-  upstream `yayrf-sim` if those repos come back into `references/` — tonight's
-  `rr-sim` (Phase 3) covers the inject→expect role meanwhile.
+  **Remaining Phase 2:** a first run of the spidev backend on real SPI hardware,
+  and a cross-check against upstream `yayrf-sim` if those repos come back into
+  `references/` — tonight's `rr-sim` (Phase 3) covers the inject→expect role
+  meanwhile. Done since: `flood_would_loop`, which had been armed on air but had
+  never had to fire, is now exercised against a *real* repeater's copy
+  (`the_flood_loop_guard_fires_on_a_real_repeater_copy`): that capture proves
+  `0x35` is a hash in use on this net, so arming `[mc_relay] path_hash` with a
+  hash that leads with it must decline (and does), while our `0xa7…` forwards the
+  same 135-byte frame as a 136-byte copy whose path is `35 a7`.
 
 **Phase 3 — multi-radio fabric** *(started 2026-11-24)*
 - 3a Fabric + cross-radio bridge LANDED: `[[radios]]` (named radios, each with
@@ -597,7 +601,9 @@ for the UI (openhop pattern).
   whatever header it could decode), so the channel guard became
   `mt_require_channel`, default on; with it off the same capture gives `46
   offered, 31 granted, seen=15` — i.e. the ledger, not the guard, is doing the
-  dedup where it should.
+  dedup where it should. (That was the partial capture on disk at the time; the
+  full 7 h capture is 3d below: `402 offered, 295 granted, seen=105`, gate on =
+  `0 granted, channel=400`.)
 
 - 3d **A third-party repeater, caught on air** (2026-11-25; 7 h passive capture:
   589 MT + 3 MC frames, 130 nodes, 73 CRC-failed, `tx=0` throughout). MeshCore
