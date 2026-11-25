@@ -501,6 +501,15 @@ for the UI (openhop pattern).
   type+payload only, so the copy hashes identically and the receiver's `wasSeen`
   gate drops it — our bench has no such gate, which is exactly why it prints
   `mc dup` instead. 45 MT + 7 MC frames banked, replayed clean.
+  **MeshCore verified bidirectionally with a real client 2026-11-25 10:28Z**
+  (one CH341, `rr-cli mc-listen` then `rr-cli mc-send`, 910.525 MHz SF7/62.5
+  LDRO-off sync `0x1424`): their node's `dmb` group text decoded `mac=ok` at
+  RSSI −20 dBm / SNR +12.0 dB, with two `hops=1` copies one byte longer arriving
+  behind it (fact 20 again, live), and the phone then displayed our
+  `mc-send` frame (`GRP_TXT hash=4D len=69 airtime=482 ms`). The client-receipt
+  question that hung over the SF11 result is closed. Note the trap that made the
+  earlier exchanges look one-sided: the peer node had been left on 915 MHz by a
+  previous test — see AGENTS fact 21, check the peer's preset first.
   **Remaining Phase 2:** a first run of the spidev backend on real SPI hardware,
   and a cross-check against upstream `yayrf-sim` if those repos come back into
   `references/` — tonight's `rr-sim` (Phase 3) covers the inject→expect role

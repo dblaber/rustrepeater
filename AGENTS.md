@@ -29,7 +29,9 @@ engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 stays opt-in (`[mc_relay] enabled`, and `path_hash` is mandatory — fact
 20); it is now verified on air (see below). MC params
-are now live-confirmed bidirectionally (2026-11-24): 910.525 MHz /
+are now live-confirmed bidirectionally (params 2026-11-24, and 2026-11-25 10:28Z
+with a real client both ways — their `dmb` text decoded `mac=ok` at SF7, their
+phone displayed our `mc-send`): 910.525 MHz /
 SF7 / BW62.5 / CR5, sync **0x1424**, preamble **32**, **LDRO off** —
 MeshCore's shipped region preset (the same net ran SF11 earlier that day:
 facts 16/17; long-form radio doc `docs/low-level-radio.md`).
@@ -230,14 +232,20 @@ All in PLAN.md §1.3; highlights that bite hardest:
      vs 26 decodes with LDRO-off. Our `ldro_auto()` encoding (byte3=1
      when symbol ≥16 ms) matches openhop's `LDRO_ON=0x01`.
  16. **MeshCore local net = the region standard preset, SF7/62.5k** (revised
-     2026-11-24 evening: a three-slot scan heard `meshcore-us` SF7 rx=6 →
-     mc=6, two MAC-ok `dmb` decrypts ("corruptedstack T114: Ok/Test", RSSI
-     −22 dBm, SNR +12.25 dB, four duplicates deduped) while the SF11 slot on
-     the same frequency heard nothing). Earlier the same day the identical
+     2026-11-24 evening; **confirmed bidirectionally 2026-11-25 10:28Z against a
+     real client** — their node's `dmb` group text arrived on this preset
+     `mac=ok` at RSSI −20 dBm / SNR +12.0 dB, and their phone then rendered
+     *our* `mc-send` frame. That is the first proof a MeshCore **client** accepts
+     our frames at SF7; the earlier receipt proof was an SF11 net). A three-slot
+     scan heard `meshcore-us` SF7 rx=6 → mc=6, two MAC-ok `dmb` decrypts
+     ("corruptedstack T114: Ok/Test", RSSI −22 dBm, SNR +12.25 dB, four
+     duplicates deduped) while the SF11 slot on the same frequency heard
+     nothing. Earlier the same day the identical
      codec path decoded this net at SF11/62.5k LDRO-on (7 GRP_TXT, 6 MAC-ok,
      RSSI −22..−28 dBm / SNR 7.25..8.5 dB) and the user's device received our
      sync=0x1424 + LDRO-on TX — so the net's SF is a *user setting* that has
-     changed under us once; print the slot a frame arrived on, never assume.
+     changed under us more than once; print the slot a frame arrived on, never
+     assume, and see fact 21 before blaming the link for silence.
      Both decodes used sync 0x1424. RadioLib 7 has `ldroAuto = true`, so LDRO
      follows the SF (on at SF11/62.5k, off at SF7/62.5k), and MeshCore passes
      `RADIOLIB_SX126X_SYNC_WORD_PRIVATE` (0x12 -> **0x1424**). The old
@@ -304,6 +312,20 @@ All in PLAN.md §1.3; highlights that bite hardest:
      is a 1-in-256-per-entry accident with a benign failure (a dropped forward),
      and it is now a test: `the_flood_loop_guard_fires_on_a_real_repeater_copy`
      runs that captured copy both ways.
+
+ 21. **Check the peer's frequency before diagnosing a dead link** (2026-11-25):
+     one-sided MeshCore results — our frames "not seen", the net heard only as
+     adverts — were at least partly explained by the operator's own node
+     still sitting on **915 MHz** from an earlier test, while the net and this
+     bench were on 910.525. MeshCore gives the sender no feedback about that: the
+     app shows nothing, the local node is happy, and our listener is correct. So
+     the order of diagnosis is (a) can we hear *them* (`mc-listen`, and
+     `--debug-phy` to tell "wrong SF" from "nothing transmitting"), (b) confirm the
+     preset with the human, (c) only then suspect PA/ramp, sync or framing. A
+     second symptom of the same class: after we TX, our own echo listen heard
+     nothing even though the client received the frame — a MeshCore node is not
+     obliged to repeat, and a repeater that advertises on a 2 h timer may simply
+     not be up. Silence on our side after a transmit is not evidence.
 
 ## Code map
 
