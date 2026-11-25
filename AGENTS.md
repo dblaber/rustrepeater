@@ -57,12 +57,18 @@ frames and decoded MAC-ok MC group texts in the same run.
 
 ## Commands
 
+`monitor` really is RX-only from 2026-11-24 on (`main.rs::is_monitor`): the
+single-radio dispatch ignored the mode and ran the relay loop, so every bench
+log before that labelled "monitor" — including the Phase-2 on-air evidence
+above — actually transmitted relays. The header now prints `[monitor]` and the
+per-slot table stays `tx=0` while traffic is heard, which is how to prove it.
+
 ```sh
 cargo fmt --all && cargo clippy --workspace   # must be clean before commit
 cargo test --workspace                        # rr-core codec/dedup/queue tests
 cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
-cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml  # RX only ([monitor] in header)
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
 cargo run -p rr-cli -- mt-send "hello mesh"                       # Meshtastic TX
 cargo run -p rr-cli -- mc-send --mc-secret 'name=<b64>' "hello"   # MeshCore TX

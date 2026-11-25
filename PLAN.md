@@ -460,6 +460,11 @@ for the UI (openhop pattern).
   `Mesh::createAdvert`, node id = public-key prefix as in `Identity::copyHashTo`,
   AGENTS fact 19). Locked in by `relay::build_advert` plus a new replay
   expectation (`expect dd51ed`); the committed fixture now carries a real advert.
+  `monitor` is passive now (`main.rs::is_monitor`): the single-radio dispatch
+  fell through to the relay loop, so monitor runs on this bench had been
+  digipeating since Phase 1 — verified passive on air 2026-11-24 (header
+  `[monitor]`, five MT frames heard with `tx=0`, and the `[capture]` file
+  replayed offline to five neighbour rows).
   `[capture] path = …` now closes the capture→fixture gap: the scan loop
   appends every heard frame in `replay`-script format, so a few minutes on a
   live net becomes a radio-free regression test (`replay <cfg> <capture>`).

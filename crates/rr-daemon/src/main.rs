@@ -141,11 +141,18 @@ fn main() -> Result<()> {
                 // radio this is exactly the Phase-1/2 single-radio loop.
                 "monitor" if cfg.is_fabric() => fabric::start(&cfg, true),
                 "tx-test" => txtest::tx_test(&cfg),
-                _ if cfg.is_fabric() => fabric::start(&cfg, false),
-                _ => engine::relay_run(&cfg, false),
+                _ if cfg.is_fabric() => fabric::start(&cfg, is_monitor(&mode)),
+                _ => engine::relay_run(&cfg, is_monitor(&mode)),
             }
         }
     }
+}
+
+/// `monitor` is the passive mode: RX, decode, log, never transmit — on the
+/// single-radio path as well as the fabric one (it silently relayed on air
+/// here until 2026-11-24, because only the fabric arm honoured it).
+fn is_monitor(mode: &str) -> bool {
+    mode == "monitor"
 }
 /// `[radio.usb]`/`[radio] backend` overrides from the command line.
 fn apply_overrides(
@@ -332,4 +339,16 @@ fn parse_hex(s: &str, what: &str) -> Result<u16> {
     let s = s.trim();
     let digits = s.strip_prefix("0x").unwrap_or(s);
     u16::from_str_radix(digits, 16).map_err(|e| anyhow::anyhow!("{what} {s:?}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_monitor;
+
+    #[test]
+    fn only_monitor_is_passive() {
+        assert!(is_monitor("monitor"));
+        assert!(!is_monitor("run"));
+        assert!(!is_monitor("tx-test"));
+    }
 }
