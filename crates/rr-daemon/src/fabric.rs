@@ -1137,31 +1137,23 @@ mt_shift = true
             "encrypted payload shifted verbatim: no re-keying"
         );
 
-        // Both boards sit on the same airframe, so every copy comes back around:
-        // "up" digipeats the frame it heard (the single-radio relay path already
-        // proven on air), "down" puts the shift on air, and each then *hears* the
-        // other's copy. Those copies have to read as duplicates, not as new
-        // traffic — a fabric that relays its own echoes is a storm.
-        //
-        // Predicates here are `>=`, never `==`: this waits on two engine tasks on
-        // a shared machine (the suite runs 12 test binaries at once), and an exact
-        // count in the polling condition can be missed forever — the wait then
-        // burns its whole budget and fails on a run that was actually fine. The
-        // strict form, "exactly one transmit per radio", is asserted below, after
-        // a settle, where a late second transmit still shows up.
-        let heard_around = until(
-            &mut || air.rx_count(0) >= 2 && air.rx_count(1) >= 1 && air.tx_count(0) >= 1,
-            6_000,
-        );
+        // What is *causal* here: "up" heard the injected frame (so it digipeated,
+        // the single-radio relay path already proven on air) and "down" heard
+        // up's copy (so it shifted). Both then transmit — within milliseconds of
+        // each other, because the same frame triggered both.
+        let both_relayed = until(&mut || air.tx_count(0) >= 1 && air.tx_count(1) >= 1, 6_000);
         assert!(
-            heard_around,
-            "the copies never came back around: heard {} / {}, aired {} / {}",
+            both_relayed,
+            "the fabric never relayed: heard {} / {}, aired {} / {}",
             air.rx_count(0),
             air.rx_count(1),
             air.tx_count(0),
             air.tx_count(1)
         );
         thread::sleep(Duration::from_millis(500));
+
+        // The storm guard: one transmit per radio, each copy exactly one hop
+        // older and stamped with our relay node.
         for node in 0..2 {
             let aired = air.aired(node);
             assert_eq!(
@@ -1176,6 +1168,27 @@ mt_shift = true
                 assert_eq!(h.hop_limit, 2, "every copy is exactly one hop older");
                 assert_eq!(h.relay_node, 0x0B, "and stamped as relayed by us");
             }
+        }
+
+        // Whether "up" also *hears* "down"'s copy is a genuine race on the air,
+        // not a property of the code: both boards transmit milliseconds apart and
+        // a half-duplex radio is deaf while it talks (heard 1/1 in the run that
+        // first exposed this). So the echo is not asserted. What the echo would
+        // have exercised — "a frame we have already relayed must not be relayed
+        // again" — is tested deterministically instead: offer the same packet
+        // again while both boards are dwelling in RX, and neither may move.
+        let _ = air.rx_count(0);
+        let again = air.inject(0, &frame);
+        assert!(again, "node 0 is still open to receive our re-offer");
+        thread::sleep(Duration::from_millis(400));
+        for node in 0..2 {
+            assert_eq!(
+                air.aired(node).len(),
+                1,
+                "node {node} re-relayed a packet it had already seen — the seen cache is not \
+                 holding: {:?}",
+                air.aired(node)
+            );
         }
 
         stop.request();
