@@ -17,6 +17,9 @@ pub use probe::{discover, probe, probe_adapter, probe_with, DeviceQuery, ProbeRe
 /// Re-exported so a listing (rr-cli/daemon `devices`) does not need to depend
 /// on the transport crate just to print an adapter.
 pub use rr_ch341::{DeviceInfo, DEFAULT_PID, DEFAULT_VID};
+/// Re-exported so `[radio] backend = "sim"` can be built from the config without
+/// the daemon depending on the harness crate directly.
+pub use rr_sim::{SimBus, SimConfig};
 
 pub struct Ch341Bus {
     dev: Ch341,
@@ -111,6 +114,10 @@ pub enum Backend {
     Ch341(UsbMatch),
     /// Linux spidev + gpio-cdev (SBC header / SPI hat). UNTESTED on hardware.
     Spi(rr_spidev::SpiConfig),
+    /// A simulated SX1262 on a shared in-process air medium (`rr-sim`). Lab
+    /// harness for the multi-radio fabric: never auto-selected, never a
+    /// substitute for a board that failed to open, and loud about it in the log.
+    Sim(rr_sim::SimConfig),
 }
 
 impl Default for Backend {
@@ -124,6 +131,7 @@ impl Backend {
         match self {
             Backend::Ch341(_) => "ch341",
             Backend::Spi(_) => "spidev",
+            Backend::Sim(_) => "sim",
         }
     }
 }
@@ -286,6 +294,9 @@ pub fn open_radio(spec: &RadioSpec) -> Result<Radio> {
     if spec.tx_power_dbm > 22 {
         anyhow::bail!("tx_power_dbm must be <= 22 for the HP PA");
     }
+    // Pin map first: the simulated transport needs to know which pin the driver
+    // will call BUSY/DIO1/NRST, and it must be the same map everything else uses.
+    let pins = spec.pins;
     let mut bus: Box<dyn LoraBus> = match &spec.backend {
         Backend::Ch341(m) => {
             let dev = Ch341::open_selector(&selector_of(m)).context("opening CH341")?;
@@ -301,8 +312,20 @@ pub fn open_radio(spec: &RadioSpec) -> Result<Radio> {
             );
             Box::new(bus)
         }
+        Backend::Sim(cfg) => {
+            let wired = rr_sim::SimConfig {
+                busy_pin: pins.busy,
+                irq_pin: pins.irq,
+                reset_pin: pins.reset,
+                ..cfg.clone()
+            };
+            let bus = rr_sim::open(wired).map_err(|e| anyhow::anyhow!("sim radio: {e}"))?;
+            // Loud, because a daemon that silently ran on a simulated radio
+            // would look healthy while transmitting nothing at all.
+            eprintln!("[radio] {}", bus.describe());
+            Box::new(bus)
+        }
     };
-    let pins = spec.pins;
     // RXEN (FEM RX-enable): output, LOW through bring-up and TX; HIGH is
     // only asserted by enter_rx (§1.3-15).
     bus.gpio_dir(pins.rxen, true)
@@ -455,4 +478,119 @@ pub fn tx_frame(
     // pulse), never the IRQ register.
     let _ = irq;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rr_sx1262::{IRQ_ALL, IRQ_RX_DONE};
+    use std::time::{Duration, Instant};
+
+    /// A simulated board on medium `m`, on a short-airtime LoRa slot so the
+    /// suite does not pay real airtime for a plumbing test.
+    fn sim_spec(m: &str, node: usize) -> RadioSpec {
+        RadioSpec {
+            backend: Backend::Sim(rr_sim::SimConfig {
+                medium: m.into(),
+                node,
+                speed: 50.0,
+                ..Default::default()
+            }),
+            slot: SlotSpec {
+                freq_hz: 906_875_000,
+                bw_khz: 500,
+                sf: 7,
+                cr: 5,
+                preamble: 8,
+                sync_word: 0x24B4,
+                ldro: Some(false),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_proven_bring_up_leaves_the_chip_on_the_requested_air() {
+        // The whole `open_radio` sequence — the one proven on the bench, raw
+        // clone commands included — has to leave a chip tuned to the slot. If a
+        // bring-up step ever clobbered the sync word or the SF, this is where it
+        // shows up, and the sim honours register 0x0740 exactly as the clone does.
+        let spec = sim_spec("bringup", 0);
+        let _radio = open_radio(&spec).expect("bring-up on a sim board");
+        let air = rr_sim::medium("bringup");
+        let got = air.airframe(0).expect("node 0 exists");
+        assert_eq!(
+            (got.freq_hz, got.sf, got.bw_khz, got.cr, got.ldro),
+            (906_875_000, 7, 500, 5, false)
+        );
+        assert_eq!(got.sync_word, 0x24B4, "Meshtastic sync survives bring-up");
+        assert!(!got.invert_iq);
+    }
+
+    #[test]
+    fn a_frame_sent_by_tx_frame_arrives_at_the_other_board() {
+        // The board layer both sides of the fabric use: `tx_frame` (with its
+        // DIO1 guard) on one board, `enter_rx` + the RX-Done-gated read on the
+        // other. This is the shape of the check the second physical board would
+        // give us, minus the second physical board.
+        let spec = sim_spec("pairing", 0);
+        let mut a = open_radio(&spec).expect("radio a");
+        let mut b = open_radio(&sim_spec("pairing", 1)).expect("radio b");
+        let pins = Pins::default();
+        enter_rx(&mut b, pins.rxen, u32::MAX).expect("b enters rx");
+        let air = rr_sim::medium("pairing");
+        assert!(air.is_rx(1), "b should be dwelling in RX");
+
+        let frame: Vec<u8> = (0..24u8).collect();
+        tx_frame(
+            &mut a,
+            pins.irq,
+            pins.rxen,
+            &frame,
+            airtime_of(&spec, frame.len()),
+        )
+        .expect("tx_frame on a sim board");
+        assert_eq!(air.aired(0), vec![frame.clone()]);
+
+        let deadline = Instant::now() + Duration::from_millis(2_000);
+        let mut irq = 0;
+        while Instant::now() < deadline {
+            irq = b.irq_status().expect("irq");
+            if irq & IRQ_RX_DONE != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(irq & IRQ_RX_DONE != 0, "b never heard it (irq {irq:#06x})");
+        b.standby_rc().ok();
+        b.clear_irq(IRQ_ALL).ok();
+        let (len, ptr) = b.rx_buffer_status().expect("buffer status");
+        assert_eq!(len as usize, frame.len());
+        assert_eq!(
+            b.read_buffer(ptr, len as usize).expect("read").len(),
+            len as usize
+        );
+        assert_eq!(air.received(1), vec![frame]);
+        let (rssi, snr4, _) = b.packet_status().expect("packet status");
+        assert!(
+            rssi < 0 && snr4 > 0,
+            "plausible metrics: {rssi} dBm, {snr4}/4 dB"
+        );
+    }
+
+    #[test]
+    fn a_sim_backend_says_so_and_probes_alive() {
+        let spec = sim_spec("label", 0);
+        assert_eq!(spec.backend.name(), "sim");
+        let r = probe_with(&spec.backend, &Pins::default()).expect("probe");
+        assert!(
+            r.alive,
+            "the sim answers the probe the way a live chip does"
+        );
+        assert!(
+            r.adapter.contains("SIMULATED"),
+            "a simulated board must not look like hardware: {}",
+            r.adapter
+        );
+    }
 }

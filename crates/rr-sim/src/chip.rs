@@ -1,0 +1,615 @@
+//! The simulated chip: register file, mode machine, IRQ latch, SRAM, and the
+//! rules for what the shared air will and will not deliver.
+//!
+//! This is deliberately a *behavioural* model of the commands our own driver
+//! sends (see `rr_sx1262::ops`), not a copy of the datasheet: unknown opcodes
+//! are accepted and ignored exactly as a real chip ignores what it does not
+//! know, and the two clone behaviours the bench proved are reproduced on
+//! purpose — the sync word lives in register `0x0740` and is honoured (fact 14),
+//! and CAD never fires (fact 13), so a CAD-based scheduler cannot pass here and
+//! then fail on hardware.
+//!
+//! One thing is modelled *stricter* than the real clone: the RX buffer status
+//! reads `(0, base)` until something has actually been delivered, so a listener
+//! that reads the buffer without gating on `IRQ_RX_DONE` sees nothing instead of
+//! "decoding" the previous run's own transmissions (fact 18, the phantom-decode
+//! trap). A harness must not be able to pass by reading stale SRAM.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use rr_core::airtime::{airtime_ms, AirtimeParams};
+use rr_sx1262::ops::*;
+
+/// Size of the SX1262 packet RAM.
+const BUF_LEN: usize = 512;
+
+/// Deterministic, plausible signal metrics for a delivered frame: strong enough
+/// for any SF we run (the bench hears this net at SNR 5..12 dB) and nowhere near
+/// the impossible SNR that flags a stale-buffer phantom (fact 18).
+const RX_RSSI_DBM: i8 = -30;
+const RX_SNR_DB: f64 = 10.0;
+
+/// Chip operating mode, reported in `GetStatus` bits 6:4 (fact: the field is
+/// `status & 0x70`, not `status >> 5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Sleep,
+    StandbyRc,
+    StandbyXosc,
+    /// Frequency synthesis, e.g. during calibration; returns to standby.
+    Fs,
+    Rx,
+    Tx,
+    /// SetCAD entered. Like this clone, the sim then sits in CAD and never
+    /// raises CADDone/CadDetected (§1.3-17).
+    Cad,
+}
+
+impl Mode {
+    fn status_bits(self) -> u8 {
+        match self {
+            Mode::Sleep => 0x10,
+            Mode::StandbyRc => 0x20,
+            Mode::StandbyXosc => 0x30,
+            Mode::Fs => 0x40,
+            Mode::Rx => 0x50,
+            Mode::Tx => 0x60,
+            Mode::Cad => 0x70,
+        }
+    }
+}
+
+/// The modem settings that decide whether a frame on the air is *audible* to a
+/// receiver. LoRa is not a medium you can overhear by accident: a differing SF,
+/// BW, CR, LDRO, frequency, sync word or IQ invert and the frame is noise. These
+/// are exactly the knobs every slot in this project exposes, which is the point:
+/// a slot that mis-applies one of them is deaf in the sim too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Airframe {
+    pub freq_hz: u32,
+    pub sf: u8,
+    pub bw_khz: u32,
+    /// Coding-rate denominator N in 4/N.
+    pub cr: u8,
+    pub ldro: bool,
+    /// The 2-byte value of register 0x0740.
+    pub sync_word: u16,
+    pub invert_iq: bool,
+}
+
+/// A frame on the air, heading for one receiver.
+#[derive(Debug, Clone)]
+struct InFlight {
+    data: Vec<u8>,
+    arrive: Instant,
+    rssi_dbm: i8,
+    snr_db: f64,
+}
+
+/// What `GetRxBufferStatus`/`GetPacketStatus` report after an RX-Done.
+#[derive(Debug, Clone, Copy)]
+struct RxInfo {
+    len: usize,
+    ptr: u8,
+    rssi_dbm: i8,
+    snr_db: f64,
+}
+
+/// One simulated SX1262.
+#[derive(Debug)]
+pub(crate) struct Node {
+    /// Index within the medium, for logs and for the harness hooks.
+    pub id: usize,
+
+    // --- chip state ---
+    mode: Mode,
+    /// DIO3 TCXO supply on (`SetDio3TcxoMode` with a nonzero voltage). Without
+    /// it `Standby(XTN)` stays on the RC oscillator — precisely what
+    /// `rr-cli probe` classifies on (§1.3-4).
+    tcxo: bool,
+    regs: HashMap<u16, u8>,
+    buf: Vec<u8>,
+    irq: u16,
+    /// DIO1 output mask: the pin mirrors `irq & dio1_mask`.
+    dio1_mask: u16,
+
+    // --- modem state (what the airframe is built from) ---
+    rf_freq_word: u32,
+    packet_type: u8,
+    sf: u8,
+    bw_code: u8,
+    cr: u8,
+    ldro: bool,
+    preamble: u16,
+    payload_len: u8,
+    crc: bool,
+    invert_iq: bool,
+    /// 0 = explicit header, which is all we run.
+    header_type: u8,
+    tx_base: u8,
+    rx_base: u8,
+
+    // --- time-based events, resolved on the next bus touch ---
+    tx_done: Option<Instant>,
+    rx_timeout: Option<Instant>,
+    fs_until: Option<Instant>,
+    /// Frames already on the air heading for us, in arrival order.
+    inbound: VecDeque<InFlight>,
+    /// Frames parked by [`crate::Medium::inject`]: delivered the next time this
+    /// node arms an RX window, which is what makes a test deterministic.
+    queued: VecDeque<Vec<u8>>,
+    rx_info: Option<RxInfo>,
+
+    // --- observables for the harness ---
+    /// A driver has this board open. Two of them on one `(medium, node)` would
+    /// be the same mistake as two tasks selecting one USB adapter.
+    pub claimed: bool,
+    /// Frames this node put on the air, oldest first.
+    pub aired: Vec<Vec<u8>>,
+    /// Frames delivered to this node, oldest first.
+    pub got: Vec<Vec<u8>>,
+}
+
+impl Node {
+    pub fn new(id: usize) -> Self {
+        let mut n = Self {
+            id,
+            mode: Mode::StandbyRc,
+            tcxo: false,
+            regs: HashMap::new(),
+            buf: vec![0; BUF_LEN],
+            irq: 0,
+            dio1_mask: 0,
+            rf_freq_word: 0,
+            packet_type: 0,
+            sf: 7,
+            bw_code: 0x04,
+            cr: 5,
+            ldro: false,
+            preamble: 8,
+            payload_len: 0,
+            crc: true,
+            invert_iq: false,
+            header_type: 0,
+            tx_base: 0,
+            rx_base: 0,
+            tx_done: None,
+            rx_timeout: None,
+            fs_until: None,
+            inbound: VecDeque::new(),
+            queued: VecDeque::new(),
+            rx_info: None,
+            claimed: false,
+            aired: Vec::new(),
+            got: Vec::new(),
+        };
+        n.reset_chip();
+        n
+    }
+
+    /// Power-on / NRST state. The observable counters survive a reset: they
+    /// describe the harness's run, not the chip.
+    fn reset_chip(&mut self) {
+        self.mode = Mode::StandbyRc;
+        self.tcxo = false;
+        self.regs.clear();
+        // This clone resets with the private/MeshCore sync word in place
+        // (fact 14); a Meshtastic slot has to write 0x24B4 to be heard.
+        self.regs.insert(0x0740, 0x14);
+        self.regs.insert(0x0741, 0x24);
+        self.buf.iter_mut().for_each(|b| *b = 0);
+        self.irq = 0;
+        self.dio1_mask = 0;
+        self.packet_type = 0;
+        self.sf = 7;
+        self.bw_code = 0x04;
+        self.cr = 5;
+        self.ldro = false;
+        self.preamble = 8;
+        self.payload_len = 0;
+        self.crc = true;
+        self.invert_iq = false;
+        self.header_type = 0;
+        self.tx_base = 0;
+        self.rx_base = 0;
+        self.tx_done = None;
+        self.rx_timeout = None;
+        self.fs_until = None;
+        self.inbound.clear();
+        self.rx_info = None;
+    }
+
+    pub fn apply_reset_edge(&mut self, rising: bool) {
+        if rising {
+            self.reset_chip();
+        }
+    }
+
+    /// `GetStatus`: chip mode in bits 6:4, command status in 3:1. A healthy bench
+    /// chip answers `0x2A` out of reset and `0x32` after the TCXO is powered and
+    /// XTAL standby is requested, and `probe` classifies on exactly those two
+    /// bytes — so the model has to produce them.
+    fn status_byte(&self) -> u8 {
+        self.mode.status_bits() | if self.tcxo { 0x02 } else { 0x0A }
+    }
+
+    fn bw_khz(&self) -> u32 {
+        match self.bw_code {
+            0x00 => 7,
+            0x08 => 10,
+            0x01 => 15,
+            0x09 => 20,
+            0x02 => 31,
+            0x0A => 41,
+            0x03 => 62,
+            0x04 => 125,
+            0x05 => 250,
+            0x06 => 500,
+            _ => 125,
+        }
+    }
+
+    fn freq_hz(&self) -> u32 {
+        // Inverse of the driver's `Freq * 2^25 / 32e6`, rounded because that
+        // encode truncates: 906875000 -> 0x749BA8E8 -> 906875000.
+        (((self.rf_freq_word as u64) * 32_000_000 + (1 << 24)) >> 25) as u32
+    }
+
+    pub fn airframe(&self) -> Airframe {
+        let sync = (u16::from(self.regs[&0x0740]) << 8) | u16::from(self.regs[&0x0741]);
+        Airframe {
+            freq_hz: self.freq_hz(),
+            sf: self.sf,
+            bw_khz: self.bw_khz(),
+            cr: self.cr,
+            ldro: self.ldro,
+            sync_word: sync,
+            invert_iq: self.invert_iq,
+        }
+    }
+
+    fn airtime(&self, len: usize) -> Duration {
+        let ms = airtime_ms(
+            len,
+            &AirtimeParams {
+                sf: self.sf,
+                bw_khz: self.bw_khz(),
+                cr: self.cr,
+                preamble: self.preamble,
+                crc: self.crc,
+                ldro: self.ldro,
+                explicit_header: self.header_type == 0,
+            },
+        );
+        Duration::from_secs_f64((ms / 1000.0).max(0.0))
+    }
+
+    /// DIO1 level — the driver's TX guard polls this pin to end a burst.
+    pub fn dio1(&self) -> bool {
+        self.irq & self.dio1_mask != 0
+    }
+
+    pub fn is_rx(&self) -> bool {
+        self.mode == Mode::Rx
+    }
+
+    pub fn park(&mut self, frame: Vec<u8>) {
+        self.queued.push_back(frame);
+    }
+
+    /// Resolve time-based events. The sim has no thread of its own: a chip only
+    /// ever reports what it knows when the bus asks, so this runs on entry to
+    /// every bus operation (our driver polls `GetIrqStatus` continuously).
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(t) = self.tx_done {
+            if now >= t {
+                self.tx_done = None;
+                // A DIO2-as-RF-switch module returns to standby after a burst.
+                self.mode = Mode::StandbyRc;
+                self.irq |= IRQ_TX_DONE;
+            }
+        }
+        if let Some(t) = self.fs_until {
+            if now >= t {
+                self.fs_until = None;
+                if self.mode == Mode::Fs {
+                    self.mode = Mode::StandbyRc;
+                }
+            }
+        }
+        while let Some(f) = self.inbound.front() {
+            if now < f.arrive {
+                break;
+            }
+            let f = self.inbound.pop_front().expect("front checked above");
+            let ptr = self.rx_base as usize;
+            let end = (ptr + f.data.len()).min(BUF_LEN);
+            let n = end.saturating_sub(ptr);
+            self.buf[ptr..end].copy_from_slice(&f.data[..n]);
+            self.rx_info = Some(RxInfo {
+                len: n,
+                ptr: self.rx_base,
+                rssi_dbm: f.rssi_dbm,
+                snr_db: f.snr_db,
+            });
+            self.got.push(f.data[..n].to_vec());
+            // Header Valid + RxDone, as a clean explicit-header LoRa frame.
+            self.irq |= IRQ_HEADER_VALID | IRQ_RX_DONE;
+        }
+        if self.mode == Mode::Rx {
+            if let Some(t) = self.rx_timeout {
+                if now >= t {
+                    self.rx_timeout = None;
+                    self.mode = Mode::StandbyRc;
+                    // The clone glues stray bits onto a timeout (fact 10); the
+                    // sim stays clean, because a harness that tolerates a messy
+                    // IRQ here proves nothing extra.
+                    self.irq |= IRQ_TIMEOUT;
+                }
+            }
+        }
+    }
+
+    /// `SetRx`: arm the RX window and take delivery of anything the harness
+    /// parked for us. Frames already in flight survive a re-arm, which is what
+    /// the engine's constant `enter_rx` cycling needs.
+    fn set_rx(&mut self, timeout_ticks: u32, now: Instant, speed: f64) {
+        self.mode = Mode::Rx;
+        self.rx_timeout = if timeout_ticks == 0xFF_FFFF {
+            None
+        } else {
+            // Timeout unit is 15.625 us.
+            let s = u64::from(timeout_ticks) as f64 * 15.625e-6;
+            Some(now + Duration::from_secs_f64(s / speed))
+        };
+        if let Some(data) = self.queued.pop_front() {
+            // A parked frame is heard from its first symbol, as if we had been
+            // armed for its whole preamble.
+            self.inbound.push_back(InFlight {
+                data,
+                arrive: now,
+                rssi_dbm: RX_RSSI_DBM,
+                snr_db: RX_SNR_DB,
+            });
+        }
+    }
+
+    /// The payload `SetTx` will put on the air, per the current packet params.
+    fn tx_payload(&self) -> Vec<u8> {
+        let start = self.tx_base as usize;
+        let end = (start + usize::from(self.payload_len)).min(BUF_LEN);
+        self.buf[start..end].to_vec()
+    }
+
+    fn reg_read(&self, addr: u16, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| {
+                self.regs
+                    .get(&addr.wrapping_add(i as u16))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+}
+
+/// Wall-clock speed-up (`[radio.sim] speed`): with 20, a 20 ms airtime takes
+/// 1 ms. Non-finite or non-positive means real time.
+pub(crate) fn speed_of(speed: f64) -> f64 {
+    if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    }
+}
+
+/// Handle one SPI frame against one node. Returns the MISO bytes the driver
+/// reads back — exactly `read_len` data bytes; the `[stale, status]` prefix the
+/// physical CH341 clocks out is that transport's business, not this one's.
+pub(crate) fn command(
+    nodes: &mut [Node],
+    node: usize,
+    out: &[u8],
+    read_len: usize,
+    now: Instant,
+    speed: f64,
+) -> Vec<u8> {
+    let speed = speed_of(speed);
+    if let Some(n) = nodes.get_mut(node) {
+        n.tick(now);
+    }
+    let Some(&op) = out.first() else {
+        return vec![0; read_len];
+    };
+    let arg = |i: usize| out.get(i).copied().unwrap_or(0);
+    let be16 = |i: usize| u16::from_be_bytes([arg(i), arg(i + 1)]);
+    let be24 =
+        |i: usize| (u32::from(arg(i)) << 16) | (u32::from(arg(i + 1)) << 8) | u32::from(arg(i + 2));
+
+    // Writes first; a few need the whole air, not just this node.
+    match op {
+        OP_SET_STANDBY => {
+            return write(nodes, node, |n| {
+                n.mode = if arg(1) == 1 && n.tcxo {
+                    Mode::StandbyXosc
+                } else {
+                    Mode::StandbyRc
+                };
+            })
+        }
+        OP_SET_DIO3_TCXO => {
+            return write(nodes, node, |n| n.tcxo = arg(1) != 0);
+        }
+        OP_SET_CALIB | OP_SET_CALIB_IMAGE => {
+            return write(nodes, node, |n| {
+                n.mode = Mode::Fs;
+                n.fs_until = Some(now + Duration::from_millis(1));
+            });
+        }
+        OP_SET_RX => {
+            let ticks = be24(1);
+            return write(nodes, node, |n| n.set_rx(ticks, now, speed));
+        }
+        OP_SET_TX => {
+            transmit(nodes, node, now, speed);
+            return Vec::new();
+        }
+        OP_SET_SLEEP => return write(nodes, node, |n| n.mode = Mode::Sleep),
+        OP_SET_RF_FREQUENCY => {
+            let word = be24(1) << 8 | u32::from(arg(4));
+            return write(nodes, node, |n| n.rf_freq_word = word);
+        }
+        OP_SET_PACKET_TYPE => return write(nodes, node, |n| n.packet_type = arg(1)),
+        OP_SET_MODULATION => {
+            let (sf, bw, cr, ldro) = (arg(1), arg(2), arg(3), arg(4));
+            return write(nodes, node, |n| {
+                n.sf = sf;
+                n.bw_code = bw;
+                n.cr = (cr + 4).clamp(5, 8);
+                n.ldro = ldro != 0;
+            });
+        }
+        OP_SET_PACKET_PARAMS => {
+            let (pre, hdr, len, crc, iq) = (be16(1), arg(3), arg(4), arg(5), arg(6));
+            return write(nodes, node, |n| {
+                n.preamble = pre;
+                n.header_type = hdr;
+                n.payload_len = len;
+                n.crc = crc != 0;
+                n.invert_iq = iq != 0;
+            });
+        }
+        OP_SET_BUFFER_BASE_ADDR => {
+            let (tx, rx) = (arg(1), arg(2));
+            return write(nodes, node, |n| {
+                n.tx_base = tx;
+                n.rx_base = rx;
+            });
+        }
+        OP_SET_DIO_IRQ_PARAMS => {
+            let dio1 = be16(3);
+            return write(nodes, node, |n| n.dio1_mask = dio1);
+        }
+        OP_CLEAR_IRQ_STATUS => {
+            let mask = be16(1);
+            return write(nodes, node, |n| n.irq &= !mask);
+        }
+        OP_WRITE_REGISTER => {
+            let addr = be16(1);
+            let data = out[3.min(out.len())..].to_vec();
+            return write(nodes, node, |n| {
+                for (i, v) in data.iter().enumerate() {
+                    n.regs.insert(addr.wrapping_add(i as u16), *v);
+                }
+            });
+        }
+        OP_WRITE_BUFFER => {
+            let off = arg(1) as usize;
+            let data = out[2.min(out.len())..].to_vec();
+            return write(nodes, node, |n| {
+                for (i, v) in data.iter().enumerate() {
+                    let at = off + i;
+                    if at < BUF_LEN {
+                        n.buf[at] = *v;
+                    }
+                }
+            });
+        }
+        OP_SET_CAD => {
+            // Fact 13: this clone accepts SetCAD, idles, and never raises
+            // CADDone/CadDetected. Reproduced so CAD code fails here too.
+            return write(nodes, node, |n| n.mode = Mode::Cad);
+        }
+        _ => {}
+    }
+
+    // Reads.
+    match op {
+        OP_GET_STATUS => vec![nodes.get(node).map_or(0, |n| n.status_byte())],
+        OP_GET_IRQ_STATUS => {
+            let irq = nodes.get(node).map_or(0, |n| n.irq);
+            vec![(irq >> 8) as u8, irq as u8]
+        }
+        OP_GET_RX_BUFFER_STATUS => match nodes.get(node).and_then(|n| n.rx_info) {
+            // Nothing has been received => nothing to read, whatever is sitting
+            // in SRAM (the phantom-decode trap, fact 18).
+            None => vec![0, nodes.get(node).map_or(0, |n| n.rx_base)],
+            Some(i) => vec![i.len as u8, i.ptr],
+        },
+        OP_GET_PACKET_STATUS => match nodes.get(node).and_then(|n| n.rx_info) {
+            None => vec![0; 3],
+            Some(i) => {
+                // RssiPkt is reported as -RSSI*2, the SNRs as dB/4 (fact 2).
+                let snr4 = (i.snr_db * 4.0) as i8;
+                vec![(i.rssi_dbm as i16 * -2) as u8, snr4 as u8, snr4 as u8]
+            }
+        },
+        OP_GET_ERROR_STATUS => vec![0, 0, 0, 0],
+        // GetVersion is unimplemented on this clone (fact 7).
+        OP_GET_VERSION => vec![0; 4],
+        OP_READ_REGISTER => {
+            let addr = be16(1);
+            nodes
+                .get(node)
+                .map_or_else(|| vec![0; read_len], |n| n.reg_read(addr, read_len))
+        }
+        OP_READ_BUFFER => {
+            let off = arg(1) as usize;
+            nodes.get(node).map_or_else(
+                || vec![0; read_len],
+                |n| n.buf[off.min(BUF_LEN)..(off + read_len).min(BUF_LEN)].to_vec(),
+            )
+        }
+        // Everything else — the clone-only 0x11/0x88/0x93/0x07 filler, CAD
+        // params, PA/ramp/calibration writes — is accepted and ignored.
+        _ => vec![0; read_len],
+    }
+}
+
+/// Put one frame on the air, then let every *other* node armed in RX with a
+/// matching airframe start receiving it. A node that is not in RX while the
+/// preamble goes out does not hear it: that is the physical rule, not a fixture
+/// choice, and it is why a time-sliced scan has to dwell to catch anything.
+fn transmit(nodes: &mut [Node], node: usize, now: Instant, speed: f64) {
+    let Some(src) = nodes.get(node) else { return };
+    let payload = src.tx_payload();
+    if payload.is_empty() {
+        return;
+    }
+    let airtime = src.airtime(payload.len());
+    let arrive = now + Duration::from_secs_f64(airtime.as_secs_f64() / speed);
+    let frame = src.airframe();
+    let src_packet_type = src.packet_type;
+
+    if let Some(src) = nodes.get_mut(node) {
+        src.aired.push(payload.clone());
+        src.mode = Mode::Tx;
+        src.tx_done = Some(arrive);
+    }
+
+    for (i, peer) in nodes.iter_mut().enumerate() {
+        if i == node || !peer.is_rx() || peer.packet_type != 1 || src_packet_type != 1 {
+            // GFSK and LoRa do not hear each other; a LoRa node not listening
+            // on this airframe does not either.
+            continue;
+        }
+        if peer.airframe() != frame {
+            continue;
+        }
+        peer.inbound.push_back(InFlight {
+            data: payload.clone(),
+            arrive,
+            rssi_dbm: RX_RSSI_DBM,
+            snr_db: RX_SNR_DB,
+        });
+    }
+}
+
+/// Apply a mutation to one node and return the empty MISO response.
+fn write(nodes: &mut [Node], node: usize, f: impl FnOnce(&mut Node)) -> Vec<u8> {
+    if let Some(n) = nodes.get_mut(node) {
+        f(n);
+    }
+    Vec::new()
+}

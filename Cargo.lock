@@ -323,7 +323,16 @@ dependencies = [
  "anyhow",
  "rr-ch341",
  "rr-core",
+ "rr-sim",
  "rr-spidev",
+ "rr-sx1262",
+]
+
+[[package]]
+name = "rr-sim"
+version = "0.1.0"
+dependencies = [
+ "rr-core",
  "rr-sx1262",
 ]
 

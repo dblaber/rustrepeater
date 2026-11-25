@@ -1,0 +1,571 @@
+//! `rr-sim` — a simulated SX1262 behind [`LoraBus`], plus a shared air medium so
+//! N radios in **one process** can hear each other.
+//!
+//! # Why this exists
+//!
+//! The multi-radio fabric (PLAN §4 Phase 3) is policy-tested offline and
+//! live-smoke-tested with the second adapter missing, but the thing that actually
+//! needs two boards — *air goes into radio A, a shift comes out of radio B, and B's
+//! copy must not come back to us as new traffic* — was untestable, because this
+//! bench has one CH341. A transport-level simulator makes that path testable
+//! without a board, in `cargo test`, in milliseconds.
+//!
+//! # What it is not
+//!
+//! It is a lab harness, never a fallback: nothing here is auto-detected and no
+//! production path selects it. A config has to say `backend = "sim"` out loud, and
+//! the daemon prints a banner saying SIMULATED. A simulated radio that quietly
+//! stood in for a missing one would turn a dead board into a daemon that reports
+//! success — the worst possible failure mode for a repeater.
+//!
+//! The model is behavioural (see [`chip`]): it implements the commands our driver
+//! sends, keeps the physical rules that matter (LoRa is only audible to a matching
+//! airframe; a radio not in RX during the preamble does not hear it; the sync word
+//! is register `0x0740` and is honoured; CAD never fires; nothing is readable from
+//! the RX buffer before an RX-Done), and compresses wall-clock time by
+//! [`SimConfig::speed`] so an SF11 exchange costs milliseconds.
+//!
+//! ```text
+//!  [radio] backend = "sim"          node 0 ──┐
+//!  [[radios]] backend = "sim"        node 1 ──┼── Medium "bench" (one process)
+//!  [radio.sim] medium = "bench"              │    shared air, per-node state
+//! ```
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rr_sx1262::{BusError, LoraBus, Pin};
+
+mod chip;
+
+pub use chip::{Airframe, Mode};
+
+/// How one simulated board is wired into a medium.
+#[derive(Debug, Clone)]
+pub struct SimConfig {
+    /// Medium name: boards sharing a name share air. Two names means two
+    /// independent networks, which is how a test keeps its noise apart.
+    pub medium: String,
+    /// Which node this board is, so a harness can address it (`inject(0, …)`).
+    /// Nodes are claimed, not guessed: a second board asking for the same
+    /// `(medium, node)` is a config error, not a silent alias.
+    pub node: usize,
+    /// Wall-clock compression: 20.0 makes every airtime and `delay_ms` twenty
+    /// times shorter. 1.0 is real time. Does not change *ordering* or what is
+    /// audible, only how long the wall clock waits.
+    pub speed: f64,
+    /// Pin numbers as the board layer sees them (`[radio.pins]`), so a test can
+    /// exercise an unusual wiring as faithfully as the MeshToad default.
+    pub busy_pin: Pin,
+    pub irq_pin: Pin,
+    pub reset_pin: Pin,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            medium: "bench".into(),
+            node: 0,
+            speed: 1.0,
+            busy_pin: 4,
+            irq_pin: 6,
+            reset_pin: 2,
+        }
+    }
+}
+
+impl SimConfig {
+    pub fn new(medium: &str, node: usize) -> Self {
+        Self {
+            medium: medium.to_string(),
+            node,
+            ..Self::default()
+        }
+    }
+
+    pub fn speed(mut self, speed: f64) -> Self {
+        self.speed = speed;
+        self
+    }
+}
+
+/// The shared air. Cheap to clone (`Arc`), and every board on it shares one
+/// lock: a handful of radios issuing a few commands per millisecond is nowhere
+/// near contention, and one lock means the sim cannot deadlock.
+#[derive(Debug, Default)]
+pub struct Medium {
+    nodes: Mutex<Vec<chip::Node>>,
+}
+
+/// Every medium this process has opened, by name.
+fn registry() -> &'static Mutex<HashMap<String, Arc<Medium>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Medium>>>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+/// Get (or create) a medium by name. A harness uses this to reach the same air
+/// the daemon's simulated boards are sitting on.
+pub fn medium(name: &str) -> Arc<Medium> {
+    let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.entry(name.to_string())
+        .or_insert_with(|| Arc::new(Medium::default()))
+        .clone()
+}
+
+/// Open one simulated board. Fails if `(medium, node)` is already claimed —
+/// the same mistake as two tasks selecting one USB adapter, refused rather than
+/// quietly shared.
+pub fn open(cfg: SimConfig) -> Result<SimBus, BusError> {
+    let air = medium(&cfg.medium);
+    {
+        let mut nodes = air.nodes.lock().unwrap_or_else(|p| p.into_inner());
+        while nodes.len() <= cfg.node {
+            let id = nodes.len();
+            nodes.push(chip::Node::new(id));
+        }
+        let mine = &mut nodes[cfg.node];
+        if mine.claimed {
+            return Err(BusError::Io(format!(
+                "sim medium {:?} node {} is already open — a second board needs its \
+                 own node (sim board state is not shared)",
+                cfg.medium, cfg.node
+            )));
+        }
+        mine.claimed = true;
+    }
+    Ok(SimBus {
+        air,
+        node: cfg.node,
+        cfg,
+        levels: HashMap::new(),
+        reset_low: false,
+    })
+}
+
+impl Drop for SimBus {
+    fn drop(&mut self) {
+        // Closing a board frees its node, so a harness can reopen one.
+        if let Some(n) = self.air.lock().get_mut(self.node) {
+            n.claimed = false;
+        }
+    }
+}
+
+impl Medium {
+    /// How many boards are on this air.
+    pub fn node_count(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Park one frame for `node`: it is received the next time that board arms an
+    /// RX window.
+    ///
+    /// This is the harness hook, not a physical model — a real frame only exists
+    /// after somebody transmits it, and a real receiver has to be armed for its
+    /// preamble. It exists because a test that races a scan loop's dwell timing
+    /// fails for the wrong reason: parking the frame makes "did the frame reach
+    /// the engine, the bridge and the far radio" the only question being asked.
+    pub fn inject(&self, node: usize, frame: &[u8]) -> bool {
+        let mut nodes = self.lock();
+        match nodes.get_mut(node) {
+            Some(n) => {
+                n.park(frame.to_vec());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Frames this board put on the air, oldest first.
+    pub fn aired(&self, node: usize) -> Vec<Vec<u8>> {
+        self.lock()
+            .get(node)
+            .map_or_else(Vec::new, |n| n.aired.clone())
+    }
+
+    /// Frames this board received, oldest first.
+    pub fn received(&self, node: usize) -> Vec<Vec<u8>> {
+        self.lock()
+            .get(node)
+            .map_or_else(Vec::new, |n| n.got.clone())
+    }
+
+    pub fn tx_count(&self, node: usize) -> usize {
+        self.aired(node).len()
+    }
+
+    pub fn rx_count(&self, node: usize) -> usize {
+        self.received(node).len()
+    }
+
+    /// The airframe a board is currently configured for — what the sim will and
+    /// will not deliver to it.
+    pub fn airframe(&self, node: usize) -> Option<Airframe> {
+        self.lock().get(node).map(|n| n.airframe())
+    }
+
+    /// Whether a board is sitting in RX right now.
+    pub fn is_rx(&self, node: usize) -> bool {
+        self.lock().get(node).is_some_and(|n| n.is_rx())
+    }
+
+    /// Forget every counter (not the modem state): lets one medium be reused
+    /// across assertions without leaking traffic between them.
+    pub fn clear_counts(&self) {
+        let mut nodes = self.lock();
+        for n in nodes.iter_mut() {
+            n.aired.clear();
+            n.got.clear();
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<chip::Node>> {
+        self.nodes.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// A simulated board speaking the SPI+GPIO contract of [`LoraBus`].
+#[derive(Debug)]
+pub struct SimBus {
+    air: Arc<Medium>,
+    node: usize,
+    cfg: SimConfig,
+    /// Output levels we were last told to drive, keyed by pin.
+    levels: HashMap<Pin, bool>,
+    /// NRST is active low: a low→high transition is the reset pulse.
+    reset_low: bool,
+}
+
+impl SimBus {
+    pub fn node(&self) -> usize {
+        self.node
+    }
+
+    pub fn medium(&self) -> &Arc<Medium> {
+        &self.air
+    }
+
+    /// A short, explicit line for the daemon's banner: never let a simulated
+    /// board look like a hardware one in the log.
+    pub fn describe(&self) -> String {
+        format!(
+            "sim medium {:?} node {} speed {} — SIMULATED, no radio hardware is in use",
+            self.cfg.medium, self.node, self.cfg.speed
+        )
+    }
+}
+
+impl LoraBus for SimBus {
+    fn delay_ms(&mut self, ms: u64) {
+        let s = f64::from(ms as u32) / 1000.0 / chip::speed_of(self.cfg.speed);
+        if s > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(s));
+        }
+    }
+
+    fn gpio_dir(&mut self, _pin: Pin, _output: bool) -> Result<(), BusError> {
+        Ok(())
+    }
+
+    fn gpio_write(&mut self, pin: Pin, value: bool) -> Result<(), BusError> {
+        if pin == self.cfg.reset_pin {
+            // The driver pulses NRST low then high; only the rising edge resets.
+            if !value {
+                self.reset_low = true;
+            } else if self.reset_low {
+                self.reset_low = false;
+                self.air.lock().iter_mut().for_each(|n| {
+                    if n.id == self.node {
+                        n.apply_reset_edge(true);
+                    }
+                });
+            }
+        }
+        self.levels.insert(pin, value);
+        Ok(())
+    }
+
+    fn gpio_read(&mut self, pin: Pin) -> Result<bool, BusError> {
+        if pin == self.cfg.busy_pin {
+            // The sim never holds BUSY: every command it implements completes
+            // immediately, and a fake BUSY stall would only test our patience.
+            return Ok(false);
+        }
+        if pin == self.cfg.irq_pin {
+            let mut nodes = self.air.lock();
+            if let Some(n) = nodes.get_mut(self.node) {
+                n.tick(Instant::now());
+                return Ok(n.dio1());
+            }
+            return Ok(false);
+        }
+        Ok(self.levels.get(&pin).copied().unwrap_or(true))
+    }
+
+    fn frame(&mut self, _cs: Pin, out: &[u8], read_len: usize) -> Result<Vec<u8>, BusError> {
+        let mut nodes = self.air.lock();
+        Ok(chip::command(
+            nodes.as_mut(),
+            self.node,
+            out,
+            read_len,
+            Instant::now(),
+            self.cfg.speed,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rr_sx1262::{LoRaParams, Sx1262, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_TX_DONE};
+
+    /// A plain LoRa airframe for the chip-level tests: SF7/500 kHz is only a few
+    /// milliseconds of airtime, so the suite stays fast at any speed.
+    fn airframe(sync: u16) -> LoRaParams {
+        LoRaParams {
+            freq_hz: 906_875_000,
+            bw_khz: 500,
+            sf: 7,
+            cr: 5,
+            preamble: 8,
+            payload_len: 0xFF,
+            crc: true,
+            invert_iq: false,
+            sync_word: sync,
+            ldro_override: Some(false),
+        }
+    }
+
+    /// One simulated board with a driver on top, brought up to LoRa on `p`.
+    fn radio(medium: &str, node: usize, speed: f64, p: &LoRaParams) -> Sx1262<SimBus> {
+        let bus = open(SimConfig {
+            medium: medium.into(),
+            node,
+            speed,
+            ..Default::default()
+        })
+        .expect("open sim board");
+        let mut r = Sx1262::new(bus, 0, 2, 4).expect("radio init");
+        r.reset().expect("reset");
+        r.standby_rc().expect("standby");
+        r.set_dio3_tcxo().expect("tcxo");
+        r.set_lora().expect("lora");
+        r.set_buffer_base(0, 0).expect("buffer base");
+        r.set_rf_frequency(p.freq_hz).expect("freq");
+        r.set_lora_params(p).expect("params");
+        r
+    }
+
+    /// TX one frame: exactly what `rr_radio::tx_frame` does, minus the guard the
+    /// real bridge needs because the clone never latches TxDone.
+    fn tx(r: &mut Sx1262<SimBus>, frame: &[u8]) {
+        r.set_irq(rr_sx1262::IRQ_TX_DONE | rr_sx1262::IRQ_TIMEOUT)
+            .expect("irq params");
+        r.set_payload_len(frame.len() as u8).expect("len");
+        r.write_buffer(0, frame).expect("write buffer");
+        r.clear_irq(rr_sx1262::IRQ_ALL).expect("clear");
+        r.set_tx_md().expect("set tx");
+    }
+
+    /// Poll for an RX-Done like the scan loop does (the sim resolves time on any
+    /// bus access, so polling *is* the clock).
+    fn wait_rx_done(r: &mut Sx1262<SimBus>, ms: u64) -> Option<u16> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            let irq = r.irq_status().expect("irq");
+            if irq & rr_sx1262::IRQ_RX_DONE != 0 {
+                return Some(irq);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    }
+
+    fn rx(r: &mut Sx1262<SimBus>) {
+        r.set_rx(u32::MAX).expect("set rx");
+    }
+
+    #[test]
+    fn a_sim_board_reports_rc_then_xtal_standby() {
+        // The exact byte pair `rr-cli probe` calls healthy: TCXO power is what
+        // moves it, so a sim that skipped the TCXO would look alive to a probe
+        // and could not be trusted for anything else.
+        let mut r = radio("probe", 0, 20.0, &airframe(0x24B4));
+        assert_eq!(r.get_status().unwrap() & 0x70, 0x20);
+        r.reset().unwrap();
+        let after_reset = r.get_status().unwrap();
+        assert_eq!(after_reset, 0x2A, "{after_reset:#04x} after reset");
+        r.set_dio3_tcxo().unwrap();
+        r.standby_xtal().unwrap();
+        assert_eq!(r.get_status().unwrap(), 0x32);
+    }
+
+    #[test]
+    fn the_sync_word_is_register_0740_and_writes_stick() {
+        // Fact 14: reset value 0x1424 (the MeshCore/private byte) and honouring
+        // writes — a slot that failed to re-assert its sync would be deaf here
+        // exactly as it is on the bench.
+        let mut r = radio("sync", 0, 20.0, &airframe(0x24B4));
+        assert_eq!(r.read_register(0x0740, 2).unwrap(), vec![0x24, 0xB4]);
+        r.set_sync_word(0x1424).unwrap();
+        assert_eq!(r.read_register(0x0740, 2).unwrap(), vec![0x14, 0x24]);
+        r.reset().unwrap();
+        assert_eq!(r.read_register(0x0740, 2).unwrap(), vec![0x14, 0x24]);
+    }
+
+    #[test]
+    fn cad_never_fires_on_this_clone() {
+        // Fact 13: SetCAD is accepted and nothing ever comes back. If the sim
+        // answered CAD, a CAD-based scheduler could pass here and die on air.
+        let mut r = radio("cad", 0, 20.0, &airframe(0x24B4));
+        r.enter_cad(8, 0x01, 0, 0, 0).expect("enter cad");
+        std::thread::sleep(Duration::from_millis(20));
+        let irq = r.irq_status().unwrap();
+        assert_eq!(irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED), 0, "{irq:#06x}");
+    }
+
+    #[test]
+    fn a_matching_board_in_rx_hears_the_frame() {
+        let p = airframe(0x24B4);
+        let mut a = radio("exchange", 0, 20.0, &p);
+        let mut b = radio("exchange", 1, 20.0, &p);
+        rx(&mut b);
+        let frame = vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        tx(&mut a, &frame);
+        assert!(
+            wait_rx_done(&mut b, 500).is_some(),
+            "a matched airframe in RX must receive"
+        );
+        let (len, ptr) = b.rx_buffer_status().unwrap();
+        assert_eq!(len as usize, frame.len());
+        assert_eq!(b.read_buffer(ptr, len as usize).unwrap(), frame);
+        let (rssi, snr4, _) = b.packet_status().unwrap();
+        assert!(rssi < 0 && snr4 > 0, "metrics are plausible: {rssi}/{snr4}");
+        let air = medium("exchange");
+        assert_eq!(air.aired(0), vec![frame.clone()]);
+        assert_eq!(air.received(1), vec![frame]);
+    }
+
+    #[test]
+    fn a_board_that_is_not_listening_does_not_hear() {
+        // The physical rule: a real frame needs a receiver armed for its
+        // preamble. Standby is not listening.
+        let p = airframe(0x1424);
+        let mut a = radio("deaf", 0, 20.0, &p);
+        let mut b = radio("deaf", 1, 20.0, &p);
+        b.standby_rc().unwrap();
+        tx(&mut a, &[0xAA; 8]);
+        assert!(wait_rx_done(&mut b, 60).is_none());
+        assert_eq!(medium("deaf").rx_count(1), 0);
+    }
+
+    #[test]
+    fn a_differing_airframe_is_deaf() {
+        // Every knob a slot exposes is also a filter on the air, so a slot that
+        // mis-applies one is wrong here the way it would be wrong on air.
+        for (name, tweak) in [
+            ("sync", 1),
+            ("sf", 2),
+            ("bw", 3),
+            ("freq", 4),
+            ("cr", 5),
+            ("ldro", 6),
+            ("iq", 7),
+        ] {
+            let mut p = airframe(0x24B4);
+            match tweak {
+                1 => p.sync_word = 0x1424,
+                2 => p.sf = 8,
+                3 => p.bw_khz = 250,
+                4 => p.freq_hz = 908_425_000,
+                5 => p.cr = 8,
+                6 => p.ldro_override = Some(true),
+                _ => p.invert_iq = true,
+            }
+            let mine = format!("deaf-{name}");
+            let mut a = radio(&mine, 0, 20.0, &airframe(0x24B4));
+            let mut b = radio(&mine, 1, 20.0, &p);
+            rx(&mut b);
+            tx(&mut a, &[0x5A; 10]);
+            let heard = wait_rx_done(&mut b, 60).is_some();
+            assert!(!heard, "{name}: a mismatched airframe must not decode");
+        }
+    }
+
+    #[test]
+    fn the_rx_buffer_reads_empty_until_an_rx_done() {
+        // Fact 18, encoded in the model: a listener that reads the buffer
+        // without gating on RX-Done gets nothing, rather than a plausible
+        // looking phantom of whatever was in SRAM.
+        let p = airframe(0x24B4);
+        let mut a = radio("stale", 0, 20.0, &p);
+        tx(&mut a, &[0x01, 0x02, 0x03]);
+        let mut b = radio("stale", 1, 20.0, &p);
+        assert_eq!(b.rx_buffer_status().unwrap(), (0, 0));
+        b.write_buffer(0, &[0xFF, 0xFE, 0xFD]).unwrap();
+        assert_eq!(
+            b.rx_buffer_status().unwrap(),
+            (0, 0),
+            "junk in SRAM is not a packet"
+        );
+    }
+
+    #[test]
+    fn injected_frames_arrive_on_the_next_rx_arm() {
+        // The determinism hook the fabric test leans on.
+        let p = airframe(0x24B4);
+        let mut b = radio("inject", 0, 20.0, &p);
+        let air = medium("inject");
+        let frame = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        assert!(air.inject(0, &frame));
+        assert_eq!(air.rx_count(0), 0, "parked, not heard yet");
+        rx(&mut b);
+        assert!(
+            wait_rx_done(&mut b, 200).is_some(),
+            "a parked frame must arrive on the next arm"
+        );
+        assert_eq!(air.received(0), vec![frame]);
+    }
+
+    #[test]
+    fn tx_done_pulses_dio1_after_the_airtime() {
+        // `rr_radio::tx_frame` ends a burst by polling DIO1, so the sim has to
+        // raise it — and only after the frame's own airtime.
+        let p = airframe(0x24B4);
+        let mut a = radio("txdone", 0, 20.0, &p);
+        a.set_irq(IRQ_TX_DONE).unwrap();
+        tx(&mut a, &[0x77; 32]);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut pulsed = false;
+        while Instant::now() < deadline {
+            if a.bus().gpio_read(6).unwrap() {
+                pulsed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pulsed, "DIO1 must pulse on TxDone");
+        assert!(a.irq_status().unwrap() & IRQ_TX_DONE != 0);
+    }
+
+    #[test]
+    fn two_boards_cannot_claim_one_node() {
+        let _a = open(SimConfig::new("dupe", 0)).expect("first claim");
+        let e = open(SimConfig::new("dupe", 0)).unwrap_err().to_string();
+        assert!(e.contains("already open"), "{e}");
+        assert!(open(SimConfig::new("dupe", 1)).is_ok(), "node 1 is free");
+    }
+
+    #[test]
+    fn mediums_are_separate_air() {
+        let p = airframe(0x24B4);
+        let mut a = radio("net-a", 0, 20.0, &p);
+        let mut b = radio("net-b", 0, 20.0, &p);
+        rx(&mut b);
+        tx(&mut a, &[0x33; 12]);
+        assert!(wait_rx_done(&mut b, 60).is_none());
+        assert_eq!(medium("net-b").rx_count(0), 0);
+    }
+}

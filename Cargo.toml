@@ -9,6 +9,7 @@ members = [
     "crates/rr-meshtastic",
     "crates/rr-meshcore",
     "crates/rr-radio",
+    "crates/rr-sim",
     "crates/rr-daemon",
     "crates/rr-cli",
 ]
@@ -38,6 +39,7 @@ rr-core = { path = "crates/rr-core" }
 rr-meshtastic = { path = "crates/rr-meshtastic" }
 rr-meshcore = { path = "crates/rr-meshcore" }
 rr-radio = { path = "crates/rr-radio" }
+rr-sim = { path = "crates/rr-sim" }
 
 [profile.release]
 lto = true

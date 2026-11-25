@@ -99,6 +99,14 @@ pub fn probe_with(backend: &Backend, pins: &Pins) -> Result<ProbeReport> {
             let name = bus.describe();
             (Box::new(bus), name)
         }
+        Backend::Sim(cfg) => {
+            // Probeable on purpose: the sim answers the same two status bytes a
+            // healthy board does, which is what keeps `probe`'s classification
+            // honest. The adapter string says SIMULATED so nobody misreads it.
+            let bus = rr_sim::open(cfg.clone())?;
+            let name = bus.describe();
+            (Box::new(bus), name)
+        }
     };
     // RXEN (FEM RX enable) is irrelevant to a status read; drive it high so a
     // board that needs it for RX does not matter here, and ignore boards that
