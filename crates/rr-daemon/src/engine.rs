@@ -302,7 +302,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         println!("{}", adv.banner(cfg));
         run.adv = Some(AdvBook {
             last_ts: adv.last_ts(),
-            next_epoch: adv.next_epoch(Instant::now()),
+            next_epoch: adv.next_epoch(),
             sent: adv.sent(),
         });
     }
@@ -416,14 +416,17 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             let adv = advert.as_mut().expect("checked by due()");
             let (slot, node) = (adv.slot, adv.node_id());
             let (frame, ts) = adv.plan_frame(now, unix_now());
-            let line = format!("  mc advert node={node} ts={ts} len={}", frame.len());
+            // emit_frame appends the length and airtime, so the line is the
+            // identity only — an advert's airtime (~0.7 s at SF7/62.5k) is what
+            // gets charged to the slot's duty budget.
+            let line = format!("  mc advert node={node} ts={ts}");
             match emit_frame(cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line) {
                 Ok((l, s)) => {
                     idx = s;
                     adv.note_sent();
                     if let Some(book) = run.adv.as_mut() {
                         book.last_ts = ts;
-                        book.next_epoch = adv.next_epoch(Instant::now());
+                        book.next_epoch = adv.next_epoch();
                         book.sent = adv.sent();
                     }
                     if let Some(sh) = shared {
@@ -434,7 +437,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 Err(e) => {
                     run.stats.tx_err += 1;
                     if let Some(book) = run.adv.as_mut() {
-                        book.next_epoch = adv.next_epoch(Instant::now());
+                        book.next_epoch = adv.next_epoch();
                     }
                     // The interval advances even on failure (plan_frame did it):
                     // a radio that refuses to transmit must not turn an advert

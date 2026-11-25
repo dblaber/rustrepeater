@@ -64,6 +64,11 @@ pub(crate) struct Advertiser {
     pub slot_name: String,
     interval: Duration,
     next_at: Instant,
+    /// Unix second the next advert is due, kept as a number as well as in
+    /// `next_at`: this is the value the state file stores, and deriving it from
+    /// `next_at` drops the sub-second remainder on every save, which crept the
+    /// persisted schedule a second earlier per restart.
+    next_epoch_at: Option<u64>,
     last_ts: u32,
     sent: u64,
     now_epoch: u64,
@@ -127,6 +132,7 @@ impl Advertiser {
             slot_name: plan[slot].name.clone(),
             interval,
             next_at,
+            next_epoch_at: (rest.next_epoch > now_epoch).then_some(rest.next_epoch),
             last_ts: rest.last_ts,
             sent: rest.sent,
             now_epoch,
@@ -145,10 +151,15 @@ impl Advertiser {
         self.last_ts
     }
 
-    /// Unix second the next advert is due, for `ctl status`.
-    pub fn next_epoch(&self, now: Instant) -> u64 {
-        let left = self.next_at.saturating_duration_since(now).as_secs();
-        self.now_epoch.saturating_add(left)
+    /// Unix second the next advert is due, for `ctl status` and the state file.
+    pub fn next_epoch(&self) -> u64 {
+        self.next_epoch_at.unwrap_or_else(|| {
+            let left = self
+                .next_at
+                .saturating_duration_since(Instant::now())
+                .as_secs();
+            self.now_epoch.saturating_add(left)
+        })
     }
 
     pub fn banner(&self, cfg: &Config) -> String {
@@ -177,6 +188,7 @@ impl Advertiser {
         let ts = now_epoch.max(u64::from(self.last_ts) + 1) as u32;
         self.last_ts = ts;
         self.next_at = now + self.interval;
+        self.next_epoch_at = Some(now_epoch.saturating_add(self.interval.as_secs()));
         self.now_epoch = now_epoch;
         (self.keys.advert(ts, &self.data), ts)
     }
@@ -395,10 +407,19 @@ dwell_ms = 2000
             adv.due(Instant::now() + FIRST_ADVERT_DELAY),
             "first advert comes after the settling delay"
         );
-        adv.plan_frame(Instant::now(), 1_795_600_000);
+        // Clock-relative on purpose: a frozen "now" from a fixture drifts into the
+        // past as real time advances, and then `restored.next_epoch > now` stops
+        // being true and the test checks the wrong branch.
+        let now_epoch = crate::state::unix_now();
+        adv.plan_frame(Instant::now(), now_epoch);
         adv.note_sent();
         assert!(!adv.due(Instant::now() + Duration::from_secs(60)));
-        let next = adv.next_epoch(Instant::now());
+        let next = adv.next_epoch();
+        assert_eq!(
+            next,
+            now_epoch + 7200,
+            "the schedule is the interval from the clock we stamped with"
+        );
 
         // Same config, state restored: due in ~an hour, not now.
         let rest = Restored {
@@ -407,6 +428,13 @@ dwell_ms = 2000
             sent: adv.sent(),
         };
         let adv2 = Advertiser::from_config(&cfg, Some(rest)).unwrap().unwrap();
+        assert_eq!(
+            adv2.next_epoch(),
+            next,
+            "the persisted second is stored verbatim: recomputing it from the monotonic \
+             timer dropped the sub-second remainder and crept the schedule a second \
+             earlier per restart"
+        );
         assert_eq!(
             adv2.node_id(),
             adv.node_id(),
