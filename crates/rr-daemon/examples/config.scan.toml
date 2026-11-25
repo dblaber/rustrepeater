@@ -33,7 +33,6 @@ dwell_ms = 1500
 # one on this bench, which is the only MC link confirmed here. Set `sf = 11`
 # and drop `preamble`: it defaults to MeshCore's own rule (32 at SF<=8, 16
 # above), which is why it is not spelled out anywhere below.
-dwell_ms = 1500
 
 [duty]
 window_s = 3600

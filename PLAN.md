@@ -599,6 +599,22 @@ for the UI (openhop pattern).
   offered, 31 granted, seen=15` — i.e. the ledger, not the guard, is doing the
   dedup where it should.
 
+- 3d **A third-party repeater, caught on air** (2026-11-25; 7 h passive capture:
+  589 MT + 3 MC frames, 130 nodes, 73 CRC-failed, `tx=0` throughout). MeshCore
+  came back on the **SF7** slot at 07:54Z and 09:54Z — the SF11 slot heard
+  nothing all night, fact 16 again. Two of the three MC frames are node `b40142`
+  ("🦊 Corruptedstack Rep") advertising and, seconds later, **another
+  repeater's forwarded copy of the second one**: header `11` untouched,
+  `path_len` `00`→`01`, hash `0x35` as the flood-path entry, payload byte
+  identical including the timestamp — fact 20 confirmed by traffic we did not
+  write. The engine logged `mc dup flood len=135` and stayed off the air. Both
+  are now `examples/airframes-live.hexl`, hand-curated because `airframes.hexl`
+  is `gen-frames` output and the generator cannot make another node's advert;
+  green as `live_capture_fixture_is_green`. The same capture caught rot:
+  `examples/config.scan.toml` carried a duplicate `dwell_ms` and did not parse at
+  all, so `Config::every_example_config_loads` now parses **and** validates every
+  committed example (gitignored `*.local.*` excluded).
+
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio
   scan) + WS live packets; live noise/RSSI/SNR + airtime charts; JWT auth;

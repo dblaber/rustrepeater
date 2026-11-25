@@ -1,0 +1,43 @@
+# rustrepeater LIVE-capture regression script — hand-curated, never generated.
+# `airframes.hexl` is `gen-frames` output; these frames were heard on air by
+# `monitor` with `[capture]` enabled, which is the only way to get frames the
+# generator cannot make: another node's advert, and another repeater's copy.
+#
+# Captured 2026-11-25 on the MeshCore net at 910.525 MHz SF7/BW62.5 (slot
+# `meshcore-us`), by:
+#   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.local.scan.toml
+# Replay with any config that has a `meshcore-us` slot:
+#   cargo run -p rr-daemon -- replay crates/rr-daemon/examples/config.scan.toml \
+#       crates/rr-daemon/examples/airframes-live.hexl
+mode = monitor
+
+slot = meshcore-us
+
+# A MeshCore advert carries its identity *before* the data:
+#   pub_key(32) | timestamp(4 LE) | Ed25519 signature(64) | app_data(<=32)
+# so the node id is the public-key prefix (b40142), and the name and position
+# come off the tail. Signature is not verified: these are claims, not proofs.
+expect adv repeater
+expect node=b40142
+expect Corruptedstack Rep
+expect lat=Some(40779370)
+mc 1200b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3501a94066b71378c2626728e501285673e8f62b8bb91c24f4f600481d96b0616c29584db55657a76c6a7fb113c771a9512430822d8e1a2540a1178292d6cc0946f26eddb0c926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
+
+# The same node's next advert, two hours later (07:54Z then 09:54Z — MeshCore
+# re-advertises on a timer), with a new signature and route byte. Still nothing
+# encrypted: an advert is how a node announces itself in the clear.
+expect adv repeater
+expect node=b40142
+mc 1100b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
+
+# THE one worth keeping: the frame above as *another repeater* forwarded it.
+# Byte for byte: header `11` unchanged, path_len `00` -> `01`, and `35` inserted
+# as the flood-path entry — the other repeater's own hash, appended to a path
+# that was empty, which is why it lands at byte 2. Everything from byte 3 on is
+# identical, timestamp included: the payload is copied verbatim (fact 20).
+# Our dedup keys on type+payload only, so this reads as a duplicate of the frame
+# we already heard and nothing goes on air. That is also exactly why a MeshCore
+# client never sees a repeater's copy of its own text.
+expect dup
+expect-not adv
+mc 110135b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570

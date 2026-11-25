@@ -912,4 +912,30 @@ enabled = true
         );
         assert!(log.contains("adv chat"), "advert not exercised:\n{log}");
     }
+
+    /// The live-capture fixture (`examples/airframes-live.hexl`): frames a real
+    /// net put on air, including a *third-party repeater's* path-stamped copy of
+    /// one of them. Green here means two things nobody should have to re-derive:
+    /// the advert layout (identity first, name at the tail) and the rule that a
+    /// stamped copy is a duplicate of the original, so it never reaches the air.
+    #[test]
+    fn live_capture_fixture_is_green() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
+        let cfg = crate::config::load(Path::new(&format!("{dir}/config.scan.toml"))).unwrap();
+        let mut sink = Vec::new();
+        let rep = run(
+            Path::new(&format!("{dir}/airframes-live.hexl")),
+            cfg,
+            true,
+            &mut sink,
+        )
+        .unwrap();
+        let log = String::from_utf8_lossy(&sink);
+        assert_eq!(rep.failed, 0, "live fixture failed:\n{log}");
+        assert_eq!(rep.passed, 8, "expected eight live assertions: {rep:?}");
+        assert!(
+            log.contains("mc dup flood len=135"),
+            "the 1-byte-longer stamped copy must read as a duplicate:\n{log}"
+        );
+    }
 }

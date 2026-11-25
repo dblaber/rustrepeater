@@ -621,6 +621,13 @@ copy.
   payload, not the path, so a stamped copy still dedups — and the bench confirms
   it from the other side: a real repeater's copy of a group text arrived
   `len=38` against our `len=37` and still logged `mc dup`.
+- **Seen on air, on an advert** (2026-11-25 09:54Z, `airframes-live.hexl` in
+  `examples/`): node `b40142`'s advert went out `11 00 …` (134 B) and
+  came back seconds later as `11 01 35 …` (135 B) — header untouched, count
+  `00`→`01`, `0x35` as the path entry, and everything from byte 3 on identical
+  **including the timestamp**, which is the signature covering the payload
+  verbatim. Our engine logged `mc dup flood len=135` and did not transmit. This
+  is upstream behaviour we did not write, captured at 910.525 MHz SF7/BW62.5.
 - **On this net the hash is 1 byte wide**, so the configured `path_hash`
   contributes its leading byte only (prefix semantics, like
   `Identity::copyHashTo`). Pick a byte you will not see from a real node: at

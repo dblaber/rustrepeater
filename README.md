@@ -455,6 +455,15 @@ while, then replay what it heard with no radio at all —
 fixtures miss (the MeshCore advert-layout bug of 2026-11-24 decoded fine against
 our own fixture, because the fixture had no identity prefix).
 
+[`examples/airframes-live.hexl`](crates/rr-daemon/examples/airframes-live.hexl)
+is that idea kept in the repo: three frames this bench actually heard, including
+a *third-party repeater's* copy of one of them — same advert, `path_len` `00` →
+`01`, that repeater's hash in the flood path, payload byte-identical. Our dedup
+reads it as a duplicate and stays off the air, which is the behaviour a MeshCore
+client's "why didn't I see my own message twice?" question comes from. Unlike
+`airframes.hexl` it is hand-curated: `gen-frames` can only build frames this
+daemon could send.
+
 A `[[radios]]` config replays through the **bridge** as well: every frame is
 offered to the same egress table and ledger the live fabric runs and each verdict
 prints as `bridge would shift up:0 -> down:0 hop=Some(2) …`, which `expect` can

@@ -86,11 +86,17 @@ real-capture run showed the default channel guard was too strict for this bench:
 the air is all public channel (`ch=08`) while `[channel]` is `dmb` (`0x78`), so 42
 offers → 0 grants, all `channel`; the guard is now
 `[bridge] mt_require_channel` (default true) and with it off the same capture
-gives 31 grants / 15 ledger dedups. Overnight passive capture (monitor, still
-running at t=3061 s): Meshtastic healthy (`rx=91`, `nodes=65`) and **both
-MeshCore slots heard nothing** (`mc=0`) — the MC net went quiet after the 21:07
-decodes, so there is no new MC fixture to fold in (fact 16: its SF is a user
-setting, and the owner may simply have powered the node down).
+gives 31 grants / 15 ledger dedups. **Overnight passive capture** (7 h, monitor,
+`tx=0` throughout): 589 Meshtastic + 3 MeshCore frames banked, 130 nodes, 73
+CRC-failed frames — and MeshCore came back on the **SF7** slot at 07:54Z and
+09:54Z (SF11 slot: nothing all night, fact 16 again). Two of those three frames
+are a live repeater advert and its stamped copy, now
+`examples/airframes-live.hexl` (hand-curated, unlike the `gen-frames` output in
+`airframes.hexl`) and green under `cargo test` as
+`live_capture_fixture_is_green`. That capture also
+caught a rot bug: `examples/config.scan.toml` had a duplicate `dwell_ms` and did
+not parse at all, so `Config` now has `every_example_config_loads`, which parses
+**and** validates every committed example.
 
 ## Commands
 
@@ -281,6 +287,13 @@ All in PLAN.md §1.3; highlights that bite hardest:
      stamped copies still dedup (bench: `len=38` copy of our `len=37` frame →
      `mc dup`). Upstream loop-detect strictness = one sighting of our hash.
      See `docs/low-level-radio.md` (flood relaying).
+     **Corroborated by someone else's repeater** (captured 2026-11-25 09:54Z,
+     `examples/airframes-live.hexl`): node `b40142`'s advert `11 00 …` (134 B)
+     came back seconds later as `11 01 35 …` (135 B) — header untouched,
+     `path_len` `00`→`01`, hash `0x35` as the path entry, payload byte-identical
+     including the timestamp. Our engine logged `mc dup flood len=135` and stayed
+     off the air, which is the designed answer. Keep that pair as the fixture:
+     it is upstream behaviour we did not write.
 
 ## Code map
 

@@ -1125,6 +1125,41 @@ mc_shift = false
             .expect("one shift on is a real bridge");
     }
 
+    /// Every committed example must parse *and* validate. They are the docs
+    /// people copy, and a duplicated key inside one of them is invisible until
+    /// someone tries to use it — which is exactly how `config.scan.toml` shipped
+    /// with a duplicate `dwell_ms` for a while.
+    #[test]
+    fn every_example_config_loads() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut checked = 0;
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            // The operator's own local configs are gitignored and not ours to
+            // hold to our defaults.
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| !n.to_string_lossy().contains(".local"))
+            })
+            .collect();
+        entries.sort();
+        for path in entries {
+            let text = std::fs::read_to_string(&path).expect("readable");
+            let cfg: Config =
+                toml::from_str(&text).unwrap_or_else(|e| panic!("{}: parse: {e}", path.display()));
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("{}: validate: {e}", path.display()));
+            checked += 1;
+        }
+        assert!(
+            checked >= 4,
+            "expected the committed examples, found {checked} in {}",
+            dir.display()
+        );
+    }
+
     #[test]
     fn an_unstated_bridge_channel_gate_stays_on() {
         // The safe direction: `[bridge]` with no `mt_require_channel` must keep
