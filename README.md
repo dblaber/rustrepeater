@@ -459,7 +459,7 @@ name = "rustrepeater bench"
 type = "repeater"         # or "chat"
 interval_s = 7200         # MeshCore nodes re-advertise every 2 h
 # key = "~/.config/rustrepeater/mc-identity.key"   # created 0600 if missing;
-#                                                   # default: beside [state] path
+#   default: beside the [state] path, else ~/.config/rustrepeater/mc-identity.key
 # slot = "meshcore-us"    # which MeshCore slot; required in a [[radios]] fabric
 ```
 
@@ -505,9 +505,13 @@ is enabled, and says so: its contract is `tx=0`. In a `[[radios]]` fabric the
 `slot` must be named, because one identity advertised by every radio is a
 self-inflicted duplicate.
 
-The identity is a private key: `key` is written `create_new` + `0600`, and losing
-it means a new node id, because peers hold the advert the old key signed. Ask for
-one with [rr-cli mc-advert](#meshcore) and keep the file.
+The identity is a private key: it is written `create_new` + `0600`, and losing it
+means a new node id, because peers hold the advert the old key signed. The default
+path is never the current directory — beside `[state] path` for the daemon,
+otherwise `$XDG_CONFIG_HOME`/`~/.config/rustrepeater/mc-identity.key` — because a
+relative default puts a private key in whatever tree the tool was started from.
+`rr-cli mc-advert` uses the same default, so `mc-advert --verify-only` prints the
+node id the bench would advertise as.
 
 To check the signature without radio hardware at all — the question "would a real
 MeshCore build accept this, or call it a forgery?" — run

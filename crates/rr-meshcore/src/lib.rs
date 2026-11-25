@@ -1044,6 +1044,25 @@ pub mod identity {
         )
     }
 
+    /// Where an identity belongs when nobody names a path: the per-user config
+    /// directory, never the current working directory.
+    ///
+    /// This file is a private key, and a bare-relative default drops it into
+    /// whatever tree the tool happened to be started from — which is how a
+    /// bench run in a git checkout ends up with `./mc-identity.key` sitting
+    /// next to the source (ignored here, but one `.gitignore` edit from being
+    /// published). `None` only when the environment names no home at all; the
+    /// caller then falls back to the file name it was given.
+    pub fn default_key_path() -> Option<std::path::PathBuf> {
+        let base = match std::env::var_os("XDG_CONFIG_HOME") {
+            Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
+            _ => std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))?,
+        };
+        Some(base.join("rustrepeater").join("mc-identity.key"))
+    }
+
     /// Encode advert `app_data`: one flags byte, then the name.
     ///
     /// `None` when nothing usable is left of the name, because
@@ -1198,6 +1217,29 @@ pub mod identity {
                 "truncation split a codepoint: {name:?}"
             );
             assert!(name.chars().all(|c| c == 'r' || c == '🦊'));
+        }
+
+        #[test]
+        fn the_default_identity_is_not_in_the_current_directory() {
+            // A seed file is a private key. The regression this guards is the
+            // default being the bare name "mc-identity.key", which wrote one
+            // into a git checkout during a bench run.
+            let p = default_key_path().expect("the test host has a home directory");
+            assert!(
+                p.is_absolute(),
+                "{p:?} is relative to whatever cwd we run in"
+            );
+            assert_eq!(
+                p.file_name().and_then(|s| s.to_str()),
+                Some("mc-identity.key")
+            );
+            assert_eq!(
+                p.parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|s| s.to_str()),
+                Some("rustrepeater"),
+                "under our own config directory, not someone else's"
+            );
         }
 
         #[test]

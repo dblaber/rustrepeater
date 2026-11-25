@@ -252,6 +252,8 @@ impl McAdvertise {
     /// Where the identity seed lives. Beside the state file when there is one:
     /// a private key should not appear in whatever directory a daemon happened
     /// to be started from, and it belongs with the rest of that radio's state.
+    /// With no state file either, it is the per-user config dir — see
+    /// `rr_meshcore::identity::default_key_path`.
     pub fn key_path(&self, state_path: Option<&str>) -> std::path::PathBuf {
         if let Some(k) = self.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return expand_home(k);
@@ -262,7 +264,8 @@ impl McAdvertise {
                 path.set_file_name("mc-identity.key");
                 path
             }
-            None => std::path::PathBuf::from("mc-identity.key"),
+            None => rr_meshcore::identity::default_key_path()
+                .unwrap_or_else(|| std::path::PathBuf::from("mc-identity.key")),
         }
     }
 }

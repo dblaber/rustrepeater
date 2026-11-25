@@ -216,6 +216,12 @@ pub(crate) fn load_or_create_keys(path: &Path) -> Result<(Keys, bool)> {
         })?;
         return Ok((Keys::from_seed(seed), false));
     }
+    // The default is a per-user config directory that does not exist on a fresh
+    // host, and `create_new` does not make parents: without this the first run
+    // fails with "No such file or directory" on a path the operator never typed.
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
     let keys = Keys::generate();
     let mut f = std::fs::OpenOptions::new()
         .write(true)

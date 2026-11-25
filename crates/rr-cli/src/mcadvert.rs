@@ -58,6 +58,9 @@ pub fn run() -> Result<()> {
     let key_path = a
         .flag("--key")
         .map(PathBuf::from)
+        // Not `mc-identity.key` in the cwd: this file is a private key, and a
+        // relative default lands it in whatever checkout the tool ran from.
+        .or_else(identity::default_key_path)
         .unwrap_or_else(|| PathBuf::from("mc-identity.key"));
 
     let (keys, created) = load_or_create_keys(&key_path)?;
@@ -206,6 +209,12 @@ fn load_or_create_keys(path: &Path) -> Result<(Keys, bool)> {
         return Ok((Keys::from_seed(seed), false));
     }
 
+    // The default is a per-user config directory that does not exist on a fresh
+    // host, and `create_new` does not make parents: without this the first run
+    // fails with "No such file or directory" on a path the operator never typed.
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
     let keys = Keys::generate();
     let mut f = std::fs::OpenOptions::new()
         .write(true)
