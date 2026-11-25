@@ -29,8 +29,9 @@ engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 is deliberately NOT enabled (flood-forward risk on live MC nets). MC params
 are now live-confirmed bidirectionally (2026-11-24): 910.525 MHz /
-SF11 / BW62.5 / CR5, sync **0x1424**, preamble **16**, **LDRO ON**
-(fixes `9f14b20`; long-form radio doc `docs/low-level-radio.md`).
+SF7 / BW62.5 / CR5, sync **0x1424**, preamble **32**, **LDRO off** —
+MeshCore's shipped region preset (the same net ran SF11 earlier that day:
+facts 16/17; long-form radio doc `docs/low-level-radio.md`).
 Phase-2 infra
 landed: companion socket `f153ce2` (newline-JSON status/packets/send +
 `rr-cli ctl`), state persistence `fd1a9d2` (seen-cache + event-log tail,
@@ -49,9 +50,10 @@ task over bounded non-blocking channels; `bridge.rs` = the cross-radio policy
 (4 guards, digipeater hop rewrite, MC cross-radio opt-in). Policy and fabric are
 verified offline and by live smoke test with the 2nd adapter absent; **two
 boards on air together is still to be done**. Remaining Phase-2 items are
-listed in PLAN.md §4 (round-robin MT+MC live verify, MC decode inside the live
-scan loop, MC adverts→neighbours, MC relay TX behind an opt-in, yayrf-sim
-harness).
+listed in PLAN.md §4 (MC adverts→neighbours, MC relay TX behind an opt-in,
+yayrf-sim harness, spidev on real hardware): the round-robin MT+MC verify and
+"MC decode inside the live scan loop" are DONE — one scan loop relayed MT
+frames and decoded MAC-ok MC group texts in the same run.
 
 ## Commands
 

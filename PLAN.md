@@ -447,11 +447,14 @@ for the UI (openhop pattern).
   (dedup + `flood_would_loop` + never back out of the ingress slot), and the
   radio-free `rustrepeater replay <cfg> <script.hexl>` inject→expect harness
   with its committed fixture (`examples/airframes.hexl`) kept green by the
-  test suite. **Remaining Phase 2:** live MT+MC round-robin verify on one
-  radio (`monitor examples/config.scan.toml` — per-slot counters seen live,
-  MC decode inside the scan loop still unproven for want of MC traffic),
-  MC relay TX default-off review once `flood_would_loop` has been armed on
-  air, `yayrf-sim` cross-check, and a first run of the spidev backend on real
+  test suite. **Phase-2 live verify DONE 2026-11-24:** one scan loop on one
+  radio (`monitor examples/config.local.scan.toml`, three slots: MT LongFast +
+  MC SF7 + MC SF11) decoded both airframes in the same run — MT relayed four
+  frames with hop decrements and per-slot `tx_ms` charging, MC decoded six
+  group texts (two MAC-ok `dmb`, four deduped repeater copies) on the SF7 slot
+  only. **Remaining Phase 2:** MC relay TX default-off review once
+  `flood_would_loop` has been armed on air, MC adverts into `ctl nodes`,
+  `yayrf-sim` cross-check, and a first run of the spidev backend on real
   SPI hardware.
 
 **Phase 3 — multi-radio fabric** *(started 2026-11-24)*
