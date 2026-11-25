@@ -1013,10 +1013,18 @@ enabled = true
         .unwrap();
         let log = String::from_utf8_lossy(&sink);
         assert_eq!(rep.failed, 0, "live fixture failed:\n{log}");
-        assert_eq!(rep.passed, 8, "expected eight live assertions: {rep:?}");
+        assert_eq!(rep.passed, 14, "expected fourteen live assertions: {rep:?}");
         assert!(
             log.contains("mc dup flood len=135"),
             "the 1-byte-longer stamped copy must read as a duplicate:\n{log}"
+        );
+        // The group text and its two copies: one decode, then a duplicate per
+        // repeater. Two distinct repeaters (`b4`, `35`), one dedup each, because
+        // the packet hash is type+payload only and the copy changes neither.
+        assert_eq!(
+            log.matches("mc dup flood len=54").count(),
+            2,
+            "both repeaters' copies of the same text must dedup:\n{log}"
         );
     }
 }

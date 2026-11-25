@@ -31,13 +31,38 @@ expect node=b40142
 mc 1100b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
 
 # THE one worth keeping: the frame above as *another repeater* forwarded it.
-# Byte for byte: header `11` unchanged, path_len `00` -> `01`, and `35` inserted
-# as the flood-path entry — the other repeater's own hash, appended to a path
-# that was empty, which is why it lands at byte 2. Everything from byte 3 on is
-# identical, timestamp included: the payload is copied verbatim (fact 20).
+# Byte for byte: header `11` unchanged, path_len `00` -> `01`, and `35` — the
+# hash of a second repeater, one the operator calls "Deadc0de" — inserted as the
+# flood-path entry, appended to a path that was empty, which is why it lands at
+# byte 2. Everything from byte 3 on is identical, timestamp included: the payload
+# is copied verbatim (fact 20).
 # Our dedup keys on type+payload only, so this reads as a duplicate of the frame
 # we already heard and nothing goes on air. That is also exactly why a MeshCore
 # client never sees a repeater's copy of its own text.
 expect dup
 expect-not adv
 mc 110135b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
+
+# A group text *and both repeaters' copies of it*, heard seconds apart by
+# `rr-cli mc-listen --raw` on the same slot (2026-11-25 10:41Z). Payload type
+# and bytes are identical in all three — only `path_len` and the one path entry
+# differ — so all three have the same packet hash (type+payload, Packet.cpp
+# `calculatePacketHash`). The two path bytes identify two DIFFERENT repeaters on
+# this net: `b4` is node b40142 (the advert above, "Corruptedstack Rep") and
+# `35` is a second repeater the operator names "Deadc0de".
+# Neither is `a7`, which is the hash this bench arms.
+#
+# The operator's own app showed ONE bubble with a repeat count of 2 for exactly
+# this text, which is the client-side half of the same fact: MeshCore's
+# `wasSeen` gate keys on the same type+payload hash we do, so a repeater's copy
+# is counted, never re-displayed. `config.scan.toml` does not arm the `dmb`
+# group secret, so these frames must decode as nothing — a bare GRP_TXT line.
+expect GRP_TXT
+expect-not dec
+mc 15004dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d
+expect dup
+expect-not dec
+mc 1501b44dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d
+expect dup
+expect-not dec
+mc 1501354dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d

@@ -510,6 +510,17 @@ for the UI (openhop pattern).
   question that hung over the SF11 result is closed. Note the trap that made the
   earlier exchanges look one-sided: the peer node had been left on 915 MHz by a
   previous test — see AGENTS fact 21, check the peer's preset first.
+  **Meshtastic TX is now confirmed by firmware, not just by our own decoder**
+  (2026-11-25 10:45Z, `rr-cli mt-send --channel dmb --psk <dmb> "ping"`, node
+  `f00d1a2b`, channel hash `0x78`, 906.875 MHz SF11/250): the channel's bot
+  `40893fb6` answered and our echo listener decoded the reply — `@!f00d1a2b
+  PONG [RF] SNR:12.5 RSSI:-55` — addressed to our node id, with the SNR/RSSI the
+  *bot* measured for our signal. Same window, MT digipeat semantics in the wild:
+  the reply arrived hop_limit-decremented `6/7 -> 5/7 -> 4/7` across three
+  repeaters, and our own frame returned once as a loopback copy (`hop=2/3`).
+  Every earlier "TX verified" claim proved only that bits went out; this one
+  proves a node parsed the header and decrypted the payload (fact 12's
+  cross-validation, now endorsed by firmware).
   **Remaining Phase 2:** a first run of the spidev backend on real SPI hardware,
   and a cross-check against upstream `yayrf-sim` if those repos come back into
   `references/` — tonight's `rr-sim` (Phase 3) covers the inject→expect role

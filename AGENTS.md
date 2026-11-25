@@ -312,6 +312,17 @@ All in PLAN.md §1.3; highlights that bite hardest:
      is a 1-in-256-per-entry accident with a benign failure (a dropped forward),
      and it is now a test: `the_flood_loop_guard_fires_on_a_real_repeater_copy`
      runs that captured copy both ways.
+     **Both repeaters on this net are now identified by path byte**: `0xb4` is
+     node `b40142` ("Corruptedstack Rep", the advert in the fixture) and `0x35`
+     is a second one the operator calls "Deadc0de" — seen stamping the *same*
+     group text seconds apart (`15 00 4d…` → `15 01 b4 4d…` → `15 01 35 4d…`,
+     payload byte-identical). The operator's app showed **one bubble with a repeat
+     count of two** for that text, which is the client-side half of fact 20: the
+     MeshCore node gates on the same type+payload hash we do, so copies are
+     counted and never re-displayed. It also means an un-advertised relayer is
+     invisible by name — our `0xa7` never appears in anyone's repeat list because
+     we send no advert (there is no `[mc_advertise]` yet; `relay::build_advert` is
+     the starting point if we ever want the bench to show up as a node).
 
  21. **Check the peer's frequency before diagnosing a dead link** (2026-11-25):
      one-sided MeshCore results — our frames "not seen", the net heard only as
@@ -326,6 +337,22 @@ All in PLAN.md §1.3; highlights that bite hardest:
      nothing even though the client received the frame — a MeshCore node is not
      obliged to repeat, and a repeater that advertises on a 2 h timer may simply
      not be up. Silence on our side after a transmit is not evidence.
+
+ 22. **A peer's reply is the only real proof our Meshtastic TX is understood**
+     (2026-11-25 10:45Z, first time this has happened): `rr-cli mt-send --channel
+     dmb --psk <dmb psk> "ping"` from node `f00d1a2b` on channel hash `0x78`
+     (906.875 MHz SF11/250) made the channel's bot (`40893fb6`) answer, and our
+     own echo listener decoded it: `from=40893FB6 … ch=78 dec portnum=1
+     "@!f00d1a2b 🏓PONG [RF]\nSNR:12.5 RSSI:-55"`. Two things follow. (a) The bot
+     addressed *our* node id, so a real Meshtastic node received and decoded our
+     header + AES-CTR payload — the cross-validation of fact 12 confirmed by
+     firmware, not just by other decoders. (b) The SNR/RSSI in its text is the
+     **bot's** view of our signal, which is a free link-budget measurement. The
+     same window also showed the MT digipeat semantics live: the reply arrived
+     with hop_limit decremented `6/7 → 5/7 → 4/7` across three repeaters, and our
+     own frame came back once as a loopback copy (`from=F00D1A2B hop=2/3`). To
+     re-prove TX decodability, use a bot that answers — a repeater echoing our
+     frame proves only that someone heard bits, not that anyone parsed them.
 
 ## Code map
 

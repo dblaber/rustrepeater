@@ -15,8 +15,8 @@ radio, time-sliced across slots, with a WebUI planned later.
 | Phase | State |
 |---|---|
 | 0 — hardware bring-up | **complete**: 6× `[PASS]` from `rr-spike`, every CH341/SX1262 clone quirk worked around |
-| 1 — single-radio Meshtastic relay | **complete**: TX and RX both verified on air (LongFast, 906.875 MHz) |
-| 2 — multi-slot single radio | **in progress**: MT+MC slots, MeshCore RX codec, companion socket, state persistence. MeshCore **verified bidirectionally** on air with a real client at the SF7 preset (2026-11-25): their group text decoded `mac=ok`, their phone rendered ours. MeshCore *relay* TX intentionally off (flood-loop risk) |
+| 1 — single-radio Meshtastic relay | **complete**: TX and RX both verified on air (LongFast, 906.875 MHz) — and a live node answered our `ping` on the private `dmb` channel (2026-11-25), so TX + channel crypto are confirmed by Meshtastic firmware, not only by our own decoder |
+| 2 — multi-slot single radio | **in progress**: MT+MC slots, MeshCore RX codec, companion socket, state persistence. MeshCore **verified bidirectionally** on air with a real client at the SF7 preset (2026-11-25): their group text decoded `mac=ok`, their phone rendered ours, and their app showed one bubble with two repeater repeats — client-side dedup agrees with our packet hash. MeshCore *relay* TX intentionally off (flood-loop risk) |
 | 3 — multi-radio fabric | **started**: one task per radio plus the cross-radio bridge (Meshtastic frequency shift, per-slot duty and dedup, own socket/state per radio). Policy and fabric verified offline, **end to end on two simulated boards** (`rr-sim`, no hardware), and live with the second adapter absent; two *physical* boards on air together still to be done |
 
 ## Workspace
