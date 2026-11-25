@@ -362,7 +362,17 @@ port = 7789
 
 [state]                   # seen-cache + event-log tail, flushed atomically
 path = "/var/lib/rustrepeater/state.json"
+
+[capture]                 # optional: append every heard air frame to a file
+path = "/tmp/rr-capture.hexl"   # in `replay` script format, flushed per frame
 ```
+
+A capture is a regression fixture: run the daemon against a live net for a
+while, then replay what it heard with no radio at all —
+`cargo run -p rr-daemon -- replay <config.toml> /tmp/rr-capture.hexl`. Real
+captures catch what hand-written fixtures miss (the MeshCore advert-layout bug
+of 2026-11-24 decoded fine against our own fixture, because the fixture had no
+identity prefix).
 
 A two-slot (Meshtastic + MeshCore) demo config is
 [`examples/config.scan.toml`](crates/rr-daemon/examples/config.scan.toml).

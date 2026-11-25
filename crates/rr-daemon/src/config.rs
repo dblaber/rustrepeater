@@ -47,6 +47,22 @@ pub struct Config {
     /// Neighbour table (nodes heard; MC adverts + MT headers).
     #[serde(default)]
     pub neighbours: Neighbours,
+    /// Raw air-frame capture (disabled when absent).
+    #[serde(default)]
+    pub capture: Capture,
+}
+
+/// Raw capture of every frame the scan loop reads, appended to `path` as
+/// `replay`-script lines (`slot = <name>` + `mt`/`mc <hex>`), so a live
+/// capture becomes an offline fixture:
+/// `rustrepeater replay <config> <capture-file>`. Append-mode, flushed per
+/// frame, so a killed run keeps what it heard. This is how a real capture gets
+/// regression coverage (the MeshCore advert-layout bug of 2026-11-24 was
+/// invisible to a hand-built fixture).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Capture {
+    pub path: Option<String>,
 }
 
 /// Neighbour table sizing: bounded by `capacity`, TTL-pruned by `ttl_s`.
@@ -857,6 +873,21 @@ cr = 5
         let cfg: Config = toml::from_str(&text).expect("parses");
         cfg.validate().expect("validates");
         cfg
+    }
+
+    #[test]
+    fn capture_section_is_optional() {
+        assert!(parse("").capture.path.is_none(), "off unless configured");
+        let cfg = parse(
+            r#"
+[capture]
+path = "/tmp/opencode/captured.hexl"
+"#,
+        );
+        assert_eq!(
+            cfg.capture.path.as_deref(),
+            Some("/tmp/opencode/captured.hexl")
+        );
     }
 
     #[test]

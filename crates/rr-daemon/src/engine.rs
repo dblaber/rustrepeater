@@ -4,6 +4,7 @@
 //! the scan plan (§1.3-17), every TX carries the slot it belongs to, and TX
 //! airtime is charged per slot *and* radio-wide.
 
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -136,6 +137,53 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     relay_run_link(cfg, monitor, None)
 }
 
+/// `[capture]`: every heard frame appended to a file as `replay`-script lines,
+/// so live air time buys offline regression coverage. `None` when the section
+/// is absent (the usual case).
+struct Capture {
+    file: std::fs::File,
+    path: String,
+}
+
+impl Capture {
+    fn open(cfg: &Config) -> Result<Option<Self>> {
+        let Some(path) = cfg.capture.path.as_ref() else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("[capture] path {path}"))?;
+        println!("capture: air frames -> {path} (feed back with `replay`)");
+        Ok(Some(Self {
+            file,
+            path: path.clone(),
+        }))
+    }
+
+    fn record(&mut self, plan: &[&Slot], slot: usize, frame: &[u8]) {
+        if let Err(e) = self
+            .file
+            .write_all(capture_entry(plan, slot, frame).as_bytes())
+            .and_then(|()| self.file.flush())
+        {
+            eprintln!("capture {}: {e}", self.path);
+        }
+    }
+}
+
+/// One captured frame as `replay`-script lines (see `replay`'s file format).
+fn capture_entry(plan: &[&Slot], slot: usize, frame: &[u8]) -> String {
+    let def = &plan[slot];
+    let proto = if def.protocol == "meshcore" {
+        "mc"
+    } else {
+        "mt"
+    };
+    format!("slot = {}\n{proto} {}\n", def.name, hex::encode(frame))
+}
+
 /// The scan loop, optionally wired to the [`crate::fabric`] bridge: `Some`
 /// means every frame this radio hears is offered to the other radios and its
 /// inbox is drained between dwells. `None` is the standalone path.
@@ -145,6 +193,7 @@ pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result
     let irq_pin = cfg.radio.pins.irq;
     let rxen_pin = cfg.radio.pins.rxen;
     let plan = cfg.scan_plan();
+    let mut capture = Capture::open(cfg)?;
 
     let chan = match &cfg.channel {
         Some(c) => {
@@ -442,6 +491,9 @@ pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result
                     Ok(frame) => {
                         run.stats.rx += 1;
                         run.counts[idx].rx += 1;
+                        if let Some(c) = capture.as_mut() {
+                            c.record(&plan, idx, &frame);
+                        }
                         handle_rx(
                             RxEv {
                                 cfg,
@@ -1114,6 +1166,42 @@ cr = 5
         let cfg: Config = toml::from_str(&text).expect("parses");
         cfg.validate().expect("validates");
         cfg
+    }
+
+    #[test]
+    fn capture_entries_are_replay_script() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[[slots]]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[capture]
+path = "/tmp/opencode/captured.hexl"
+"#,
+        )
+        .expect("parses");
+        let plan = cfg.scan_plan();
+        assert_eq!(
+            capture_entry(&plan, 0, &[0xFF, 0x12]),
+            "slot = longfast\nmt ff12\n"
+        );
+        assert_eq!(
+            capture_entry(&plan, 1, &[0x15, 0x00]),
+            "slot = mc-a\nmc 1500\n"
+        );
     }
 
     fn shift(slot: usize) -> Shift {
