@@ -9,3 +9,5 @@ description = "MeshCore (T2x3/T3x3) air-frame codec: packet framing, dedup hashe
 aes.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true

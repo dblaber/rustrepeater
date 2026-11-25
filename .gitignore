@@ -3,3 +3,6 @@ references/
 target/
 crates/rr-daemon/examples/config.local*.toml
 tools/usbreset
+
+# MeshCore identity keypairs (private keys)
+*.key

@@ -658,10 +658,12 @@ pub mod relay {
         }
     }
 
-    const ADV_LATLON_MASK: u8 = 0x10;
-    const ADV_FEAT1_MASK: u8 = 0x20;
-    const ADV_FEAT2_MASK: u8 = 0x40;
-    const ADV_NAME_MASK: u8 = 0x80;
+    // `pub(crate)` because [`crate::identity`] has to *set* these when it
+    // builds an advert, not just read them back.
+    pub(crate) const ADV_LATLON_MASK: u8 = 0x10;
+    pub(crate) const ADV_FEAT1_MASK: u8 = 0x20;
+    pub(crate) const ADV_FEAT2_MASK: u8 = 0x40;
+    pub(crate) const ADV_NAME_MASK: u8 = 0x80;
 
     pub fn parse_advert_data(blob: &[u8]) -> Option<AdvertData> {
         let (&flags, rest) = blob.split_first()?;
@@ -699,8 +701,12 @@ pub mod relay {
     }
 
     /// Build a `PAYLOAD_TYPE_ADVERT` payload the way MeshCore's
-    /// `Mesh::createAdvert` does — used by tests and the replay fixture.
-    /// `sig` is stored verbatim; we never verify it.
+    /// `Mesh::createAdvert` does — **with the signature field left zero**, so
+    /// this is a fixture/parse helper only. A real node Ed25519-verifies that
+    /// field *before* it acts on the advert and before it forwards it
+    /// (`Mesh::onRecvPacket`), so an unsigned advert is not a quieter
+    /// announcement, it is a packet every node silently drops. To go on air,
+    /// use [`crate::identity::Keys::advert`].
     pub fn build_advert(pubkey: [u8; 32], timestamp: u32, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(ADVERT_DATA_OFF + data.len());
         out.extend_from_slice(&pubkey);
@@ -866,6 +872,322 @@ pub mod relay {
             assert_eq!(a.lat, Some(123_456_789));
             assert_eq!(a.lon, Some(-98_765_432));
             assert!(parse_advert_data(&[0x11, 1, 2, 3]).is_none()); // latlon truncated
+        }
+    }
+}
+
+/// Our own MeshCore identity: the keypair an advert is signed with.
+///
+/// An advert is the only MeshCore packet whose sender is *proved*. The payload
+/// opens with the sender's public key and everything after it is covered by an
+/// Ed25519 signature (`Mesh::createAdvert`: `id.sign(signature, message,
+/// msg_len)`), and a receiver checks that signature **before it stores the
+/// contact and before it forwards the packet** — `Mesh::onRecvPacket` runs
+/// `id.verify(...)` and only on success calls `onAdvertRecv` *and*
+/// `routeRecvPacket`. So an unsigned advert is not a quieter announcement, it
+/// is a packet every node drops in silence and no repeater repeats.
+///
+/// That gating is also why an advert is the one MeshCore frame a bench can use
+/// to become visible: unlike a forwarded flood, its packet hash has never been
+/// seen anywhere, so no node's `wasSeen` table can swallow it (fact 20).
+pub mod identity {
+    use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+
+    use super::relay::{
+        ADV_NAME_MASK, ADV_TYPE_CHAT, ADV_TYPE_REPEATER, MAX_ADVERT_DATA_SIZE, NODE_ID_LEN,
+    };
+    use super::{build_flood_frame, PT_ADVERT};
+
+    pub const SEED_LEN: usize = 32;
+    /// `SIGNATURE_SIZE`
+    pub const SIG_LEN: usize = 64;
+    /// A name has to share [`MAX_ADVERT_DATA_SIZE`] with its own flags byte.
+    pub const MAX_NAME_LEN: usize = MAX_ADVERT_DATA_SIZE - 1;
+
+    /// An MeshCore identity we can sign with. The seed is the private key, so
+    /// it belongs in the gitignored local config like any other secret.
+    #[derive(Clone)]
+    pub struct Keys(SigningKey);
+
+    impl Keys {
+        /// Fresh random identity. Callers should persist the seed — a new
+        /// keypair every run means a new node id every run, which is worse
+        /// than not advertising at all.
+        pub fn generate() -> Self {
+            Self(SigningKey::generate(&mut rand_core::OsRng))
+        }
+
+        pub fn from_seed(seed: [u8; SEED_LEN]) -> Self {
+            Self(SigningKey::from_bytes(&seed))
+        }
+
+        pub fn seed(&self) -> [u8; SEED_LEN] {
+            self.0.to_bytes()
+        }
+
+        pub fn pubkey(&self) -> [u8; 32] {
+            self.0.verifying_key().to_bytes()
+        }
+
+        /// Six hex digits, the prefix MeshCore calls a node id
+        /// (`Identity::copyHashTo`). Changes if the seed changes.
+        pub fn node_id(&self) -> String {
+            self.pubkey()
+                .iter()
+                .take(NODE_ID_LEN)
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        pub fn sign(&self, msg: &[u8]) -> [u8; SIG_LEN] {
+            self.0.sign(msg).to_bytes()
+        }
+
+        /// A signed `PAYLOAD_TYPE_ADVERT` payload: `pubkey | ts | sig | data`.
+        ///
+        /// `timestamp` must be **strictly newer** than the last advert this key
+        /// sent: a node that already has us as a contact compares it against
+        /// `last_advert_timestamp` and drops anything equal or older as a
+        /// "Possible replay attack" (`BaseChatMesh::onAdvertRecv`), so
+        /// re-advertising on a timer needs the clock to have moved.
+        pub fn advert(&self, timestamp: u32, app_data: &[u8]) -> Vec<u8> {
+            let pubkey = self.pubkey();
+            let msg = advert_message(&pubkey, timestamp, app_data);
+            let sig = self.sign(&msg);
+            let mut out = Vec::with_capacity(super::relay::ADVERT_DATA_OFF + app_data.len());
+            out.extend_from_slice(&pubkey);
+            out.extend_from_slice(&timestamp.to_le_bytes());
+            out.extend_from_slice(&sig);
+            out.extend_from_slice(app_data);
+            out
+        }
+    }
+
+    impl std::fmt::Debug for Keys {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Keys")
+                .field("node_id", &self.node_id())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// The exact bytes MeshCore signs: public key, then the LE timestamp, then
+    /// app_data, nothing else — no length prefixes, no padding. `writeTo`/
+    /// `readFrom` add no padding either, so these are also the bytes on air.
+    pub fn advert_message(pubkey: &[u8; 32], timestamp: u32, app_data: &[u8]) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(SEED_LEN + 4 + app_data.len());
+        msg.extend_from_slice(pubkey);
+        msg.extend_from_slice(&timestamp.to_le_bytes());
+        msg.extend_from_slice(app_data);
+        msg
+    }
+
+    /// Verify an advert signature, the way `Mesh::onRecvPacket` does before it
+    /// stores or forwards one. `sig` must be the 64-byte field from the
+    /// payload; `app_data` is everything after it.
+    pub fn verify(pubkey: &[u8; 32], timestamp: u32, app_data: &[u8], sig: &[u8]) -> bool {
+        let Ok(bytes): Result<[u8; SIG_LEN], _> = sig.try_into() else {
+            return false;
+        };
+        VerifyingKey::from_bytes(pubkey)
+            .map(|vk| {
+                vk.verify_strict(
+                    &advert_message(pubkey, timestamp, app_data),
+                    &Signature::from_bytes(&bytes),
+                )
+                .is_ok()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Encode advert `app_data`: one flags byte, then the name.
+    ///
+    /// `None` when nothing usable is left of the name, because
+    /// `BaseChatMesh::onAdvertRecv` rejects an advert whose data is invalid or
+    /// whose name is missing — a nameless advert never becomes a contact, and
+    /// the char filter is `AdvertDataHelpers::isValidName`, which the client
+    /// apps enforce too (`[] \ : , ? *` are reserved by their own syntax).
+    pub fn advert_data(name: &str, repeater: bool) -> Option<Vec<u8>> {
+        let clean: String = name
+            .chars()
+            .filter(|c| !matches!(c, '[' | ']' | '\\' | ':' | ',' | '?' | '*'))
+            .collect();
+        let clean = clean.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        // Truncate on a character boundary: MeshCore uses
+        // `validUtf8PrefixLength` for exactly this, and a split codepoint would
+        // reach the peer as U+FFFD in the middle of a node name.
+        let mut bytes = clean.as_bytes();
+        while bytes.len() > MAX_NAME_LEN {
+            let mut end = MAX_NAME_LEN;
+            while end > 0 && bytes[end] & 0xC0 == 0x80 {
+                end -= 1;
+            }
+            bytes = &bytes[..end];
+        }
+        let mut out = Vec::with_capacity(1 + bytes.len());
+        let typ = if repeater {
+            ADV_TYPE_REPEATER
+        } else {
+            ADV_TYPE_CHAT
+        };
+        out.push(typ | ADV_NAME_MASK);
+        out.extend_from_slice(bytes);
+        Some(out)
+    }
+
+    /// The whole air frame: a zero-hop flood carrying our signed repeater
+    /// advert. Header byte `0x11` — `PAYLOAD_TYPE_ADVERT << 2 | ROUTE_FLOOD` —
+    /// which is what the repeaters on this net put on air.
+    pub fn advert_frame(keys: &Keys, timestamp: u32, name: &str) -> Option<Vec<u8>> {
+        let data = advert_data(name, true)?;
+        Some(build_flood_frame(PT_ADVERT, &keys.advert(timestamp, &data)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::relay::{parse_advert, ADVERT_DATA_OFF};
+
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        /// Heard on air 2026-11-25 09:54Z from node `b40142` ("Corruptedstack
+        /// Rep"), captured by `monitor` into `examples/airframes-live.hexl`.
+        /// Real firmware output, not ours.
+        const LIVE_ADVERT: &str = "1100b40142eeddfc48b5cc5f55407c10fa060224\
+             5ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae\
+             921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717\
+             b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f7\
+             2727570746564737461636b20526570";
+
+        /// Our verifier accepts a signature produced by real MeshCore firmware
+        /// over `pubkey | ts | app_data`. That is the cross-check: if the
+        /// message layout, the encoding or the curve were wrong, this fails —
+        /// and it would fail *silently* on air, as "forged signature".
+        #[test]
+        fn verifies_a_real_meshcore_advert_signature() {
+            let frame = unhex(LIVE_ADVERT);
+            assert_eq!(frame[0] >> 2, PT_ADVERT);
+            let p = &frame[2..];
+            let mut pubkey = [0u8; 32];
+            pubkey.copy_from_slice(&p[..32]);
+            let ts = u32::from_le_bytes(p[32..36].try_into().unwrap());
+            let (sig, data) = p[36..].split_at(SIG_LEN);
+
+            assert!(
+                verify(&pubkey, ts, data, sig),
+                "a live repeater's own signature must verify under our code"
+            );
+            // Tampering the signed region must fail, or the test above proves
+            // nothing: the peer checks this before it forwards.
+            let mut bad = data.to_vec();
+            bad[0] ^= 0x01;
+            assert!(!verify(&pubkey, ts, &bad, sig));
+            assert!(!verify(&pubkey, ts + 1, data, sig));
+
+            let a = parse_advert(p).expect("parses");
+            assert_eq!(a.node_id(), "b40142");
+            assert_eq!(a.name.as_deref(), Some("🦊 Corruptedstack Rep"));
+        }
+
+        #[test]
+        fn an_unsigned_advert_is_rejected_and_never_forwarded() {
+            let data = advert_data("rustrepeater", true).unwrap();
+            let blob = crate::relay::build_advert([0x42; 32], 1_795_600_000, &data);
+            assert!(blob[36..ADVERT_DATA_OFF].iter().all(|&b| b == 0));
+            assert!(
+                !verify(
+                    &[0x42; 32],
+                    1_795_600_000,
+                    &blob[ADVERT_DATA_OFF..],
+                    &blob[36..ADVERT_DATA_OFF]
+                ),
+                "zeros must not pass the check the peer runs before routeRecvPacket"
+            );
+        }
+
+        #[test]
+        fn advert_data_is_flags_then_name_and_parses_back() {
+            let rep = advert_data("rustrepeater", true).unwrap();
+            assert_eq!(rep[0], 0x82, "repeater(2) | name(0x80)");
+            let chat = advert_data("rustrepeater", false).unwrap();
+            assert_eq!(chat[0], 0x81, "chat(1) | name(0x80)");
+            for (blob, typ) in [(&rep, 2u8), (&chat, 1u8)] {
+                let d = crate::relay::parse_advert_data(blob).unwrap();
+                assert_eq!(d.adv_type, typ);
+                assert_eq!(d.name.as_deref(), Some("rustrepeater"));
+                assert_eq!(d.lat, None);
+            }
+        }
+
+        #[test]
+        fn names_a_peer_would_reject_are_refused_or_cleaned() {
+            // AdvertDataHelpers::isValidName: these chars are app syntax.
+            let cleaned = advert_data("rust [rep] \\ : , ? *", true).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&cleaned[1..]).trim(),
+                "rust rep",
+                "reserved chars go, the rest of the name stays"
+            );
+            // Nothing left after cleaning => the peer's "name is missing" path.
+            assert!(advert_data("[]:*?,", true).is_none());
+            assert!(advert_data("   ", true).is_none());
+        }
+
+        #[test]
+        fn long_names_are_cut_on_a_character_boundary() {
+            let long = format!("{}🦊🦊", "r".repeat(MAX_NAME_LEN));
+            let blob = advert_data(&long, true).unwrap();
+            assert!(blob.len() <= MAX_ADVERT_DATA_SIZE);
+            let d = crate::relay::parse_advert_data(&blob).unwrap();
+            let name = d.name.unwrap();
+            assert!(name.len() <= MAX_NAME_LEN);
+            assert!(
+                !name.ends_with('\u{FFFD}'),
+                "truncation split a codepoint: {name:?}"
+            );
+            assert!(name.chars().all(|c| c == 'r' || c == '🦊'));
+        }
+
+        #[test]
+        fn a_seed_fully_determines_the_identity() {
+            let seed = [7u8; SEED_LEN];
+            let a = Keys::from_seed(seed);
+            let b = Keys::from_seed(seed);
+            assert_eq!(a.pubkey(), b.pubkey());
+            assert_eq!(a.node_id(), b.node_id());
+            assert_eq!(
+                a.node_id(),
+                a.pubkey()[..3]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+            assert_eq!(a.node_id().len(), 6, "clients show six hex digits");
+            assert_eq!(a.seed(), seed);
+            let ts = 1_795_600_000;
+            assert_eq!(a.advert(ts, b"x"), b.advert(ts, b"x"));
+            assert_ne!(a.advert(ts, b"x"), a.advert(ts + 1, b"x"));
+
+            let frame = advert_frame(&a, ts, "rustrepeater").unwrap();
+            assert_eq!(frame[0], 0x11, "ADVERT << 2 | FLOOD");
+            assert_eq!(frame[1], 0, "zero-hop, no path yet");
+            let adv = parse_advert(&frame[2..]).unwrap();
+            assert_eq!(adv.node_id(), a.node_id(), "id is the pubkey prefix");
+            assert_eq!(adv.name.as_deref(), Some("rustrepeater"));
+            assert!(verify(
+                &adv.pubkey,
+                adv.timestamp,
+                &frame[2 + ADVERT_DATA_OFF..],
+                &frame[2 + 36..2 + ADVERT_DATA_OFF]
+            ));
         }
     }
 }

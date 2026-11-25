@@ -10,6 +10,7 @@ mod ctl;
 mod devices;
 mod echo;
 mod listen;
+mod mcadvert;
 mod mcsend;
 mod send;
 
@@ -20,6 +21,7 @@ rr-cli — one-shot MeshToad TX/RX tools (each run re-initialises the radio)
 
   TX  rr-cli mt-send [flags] <text...>    Meshtastic frame  (alias: send)
   TX  rr-cli mc-send [flags] <text...>    MeshCore group frame
+  TX  rr-cli mc-advert [flags]            MeshCore signed repeater advert
   RX  rr-cli mt-listen [flags]            Meshtastic slot    (alias: listen)
   RX  rr-cli mc-listen [flags]            MeshCore slot
       rr-cli listen --protocol <mt|mc>    same, explicit
@@ -39,6 +41,7 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("send") | Some("mt-send") => send::run(),
         Some("mc-send") => mcsend::run(),
+        Some("mc-advert") => mcadvert::run(),
         Some("listen") | Some("mt-listen") => listen::run(),
         Some("mc-listen") => listen::run_with(args::Proto::MeshCore),
         Some("ctl") => ctl::run(),
@@ -50,8 +53,8 @@ fn main() -> Result<()> {
         }
         Some(other) => {
             anyhow::bail!(
-                "unknown command {other:?} — try: mt-send | mc-send | mt-listen | mc-listen \
-                 | listen | ctl | devices | probe (or --help)"
+                "unknown command {other:?} — try: mt-send | mc-send | mc-advert | mt-listen \
+                 | mc-listen | listen | ctl | devices | probe (or --help)"
             )
         }
     }
