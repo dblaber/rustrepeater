@@ -110,6 +110,11 @@ cargo run -p rr-cli -- mt-send "hello mesh"
 cargo run -p rr-cli -- mt-send --channel mychan --psk '<b64-psk>' "hello" \
     --node 0x12345678 --hop-limit 3
 
+# Every send also listens for its own frame afterwards (--echo-seconds,
+# default 5, 0 or --no-echo to skip). On a live net that match is usually the
+# packet digipeated back by someone else's node — proof of both directions.
+cargo run -p rr-cli -- mt-send "hello" --echo-seconds 20
+
 # RX + decrypt your channel; --raw hex-dumps frames, --from filters a node
 cargo run -p rr-cli -- mt-listen --channel mychan --psk '<b64-psk>' --seconds 120
 cargo run -p rr-cli -- mt-listen --seconds 30 --debug-phy   # count CRC/header errors too
@@ -120,6 +125,9 @@ cargo run -p rr-cli -- mt-listen --seconds 30 --debug-phy   # count CRC/header e
 ```sh
 # TX a group text (flood-routed, unverified-channel semantics like the firmware)
 cargo run -p rr-cli -- mc-send --mc-secret 'mychan=<b64-or-hex-secret>' "hello"
+
+# ... and the same post-TX listen for a MeshCore frame
+cargo run -p rr-cli -- mc-send --mc-secret 'mychan=<secret>' "hello" --echo-seconds 20
 
 # RX + decrypt; several group channels can be armed at once (comma-separated)
 cargo run -p rr-cli -- mc-listen --mc-secret 'a=<secret-a>,b=<secret-b>' --seconds 300

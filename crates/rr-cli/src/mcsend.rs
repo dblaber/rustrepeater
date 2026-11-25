@@ -13,9 +13,16 @@ use rr_meshcore::{build_flood_frame, channel};
 use rr_radio::{airtime_of, open_radio, slot_line, tx_frame};
 
 use crate::args::{self, Proto, RADIO_FLAGS};
+use crate::echo;
 
-const VALUELESS: &[&str] = &["--debug-hex"];
-const WITH_VALUE: &[&str] = &["--mc-secret", "--mc-name", "--count", "--gap-ms"];
+const VALUELESS: &[&str] = &["--debug-hex", "--no-echo"];
+const WITH_VALUE: &[&str] = &[
+    "--mc-secret",
+    "--mc-name",
+    "--count",
+    "--gap-ms",
+    "--echo-seconds",
+];
 
 const USAGE: &str = "\
 usage: rr-cli mc-send [flags] <text...>
@@ -32,7 +39,9 @@ usage: rr-cli mc-send [flags] <text...>
                                                   at SF7/62.5k, on at SF11/62.5k)
   --usb <sel>        which radio: 3:7 | port=3-2.4 | serial=ABC (see `devices`)
   --spi <node>       use an SBC SPI radio instead (/dev/spidev0.0)
-  --debug-hex        print the on-air frame";
+  --debug-hex        print the on-air frame
+  --echo-seconds <n> listen this long after TX for our own frame and
+                     live traffic (default: 5; 0 or --no-echo skips it)";
 
 pub fn run() -> Result<()> {
     let mut with_value: Vec<&str> = WITH_VALUE.to_vec();
@@ -71,6 +80,7 @@ pub fn run() -> Result<()> {
     let rxen_pin = spec.pins.rxen;
     println!("tx MC ch {chan_name:?} — slot {}", slot_line(&spec));
 
+    let mut sent: Vec<u8> = Vec::new();
     for i in 0..count {
         let payload = channel::build_group_txt(&secret, &sender, &text, now + i);
         let frame = build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
@@ -88,10 +98,72 @@ pub fn run() -> Result<()> {
             );
         }
         tx_frame(&mut radio, irq_pin, rxen_pin, &frame, airtime).context("tx")?;
+        sent = frame;
         if i + 1 < count {
             std::thread::sleep(gap);
         }
     }
     println!("[OK] sent {count} frame(s) — confirm on an MC device on channel {chan_name:?}");
+
+    // Listening after TX is the one MC test this bench can pass with no peer:
+    // hearing our own frame back means the slot parameters, the sync word and
+    // the RX decode path all agree. The same window also shows whatever the
+    // net sends while we are here, so it doubles as a short RX check.
+    let secs = echo::seconds(&a)?;
+    if secs > 0 {
+        let (a16, full) = channel::channel_hash_variants(&secret);
+        let hashes = [a16, full.unwrap_or(a16)];
+        println!("listening {secs}s for our own frame (loopback) and live MC traffic…");
+        let (seen, matched) = echo::after_tx(&mut radio, rxen_pin, secs, |frame, rssi, snr| {
+            show(frame, rssi, snr, &chan_name, &secret, hashes);
+            frame == sent
+        })?;
+        if matched {
+            println!("[PASS] our frame heard again — TX and RX agree on this slot");
+        } else {
+            println!(
+                "[INFO] no echo in {secs}s ({seen} other frame(s)) — normal when the \
+                 antenna radiates into free space; send from an MC device during this \
+                 window to test RX"
+            );
+        }
+    }
     Ok(())
+}
+
+/// One-line MeshCore decode, same shape as `mc-listen`, so an echo and live
+/// traffic read identically.
+fn show(frame: &[u8], rssi: i8, snr: f64, chan: &str, secret: &[u8], hashes: [u8; 2]) {
+    let Some(f) = rr_meshcore::Frame::parse(frame) else {
+        println!(
+            "  rx {} B unparseable rssi={rssi} snr={snr:.2}",
+            frame.len()
+        );
+        return;
+    };
+    println!(
+        "  mc {} {} hops={} ver={} len={} rssi={rssi} snr={snr:.2}",
+        f.type_name(),
+        if f.is_flood() { "flood" } else { "direct" },
+        f.path_hops(),
+        f.payload_ver(),
+        frame.len(),
+    );
+    if f.payload_type() != rr_meshcore::PT_GRP_TXT {
+        return;
+    }
+    let Some(&hb) = f.payload.first() else { return };
+    if !hashes.contains(&hb) {
+        println!("    payload hash {hb:02X} is not channel {chan:?} — not decrypting");
+        return;
+    }
+    match channel::decrypt_group_txt(secret, f.payload) {
+        Some(msg) => println!(
+            "    dec [{chan}] {:?} (mac={}, ts={})",
+            msg.text.trim_end(),
+            if msg.mac_ok { "ok" } else { "bad" },
+            msg.timestamp
+        ),
+        None => println!("    hash {hb:02X} matched {chan:?} but the payload did not decrypt"),
+    }
 }

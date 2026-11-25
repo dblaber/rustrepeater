@@ -8,6 +8,7 @@
 mod args;
 mod ctl;
 mod devices;
+mod echo;
 mod listen;
 mod mcsend;
 mod send;

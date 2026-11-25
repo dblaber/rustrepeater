@@ -1,12 +1,13 @@
 //! rr-cli send / mt-send: transmit one Meshtastic frame and exit.
 
 use anyhow::Result;
-use rr_meshtastic::{crypto, RadioHeader, BROADCAST};
+use rr_meshtastic::{crypto, RadioHeader, BROADCAST, HEADER_LEN};
 use rr_radio::{airtime_of, open_radio, slot_line, tx_frame};
 
 use crate::args::{self, packet_id, parse_hex_u32, Proto, RADIO_FLAGS};
+use crate::echo;
 
-const VALUELESS: &[&str] = &["--debug-hex"];
+const VALUELESS: &[&str] = &["--debug-hex", "--no-echo"];
 const WITH_VALUE: &[&str] = &[
     "--channel",
     "--psk",
@@ -14,6 +15,7 @@ const WITH_VALUE: &[&str] = &[
     "--node",
     "--hop-limit",
     "--portnum",
+    "--echo-seconds",
 ];
 
 const USAGE: &str = "\
@@ -30,7 +32,9 @@ usage: rr-cli send [flags] <text...>          (alias: rr-cli mt-send)
   --ldro <on|off|auto>                           (default: auto = off at SF11/250k)
   --usb <sel>        which radio: 3:7 | port=3-2.4 | serial=ABC (see `devices`)
   --spi <node>       use an SBC SPI radio instead (/dev/spidev0.0)
-  --debug-hex        print the on-air frame";
+  --debug-hex        print the on-air frame
+  --echo-seconds <n> listen this long after TX for our own frame and
+                     live traffic (default: 5; 0 or --no-echo skips it)";
 
 pub fn run() -> Result<()> {
     let valueless: Vec<&str> = VALUELESS.to_vec();
@@ -102,5 +106,44 @@ pub fn run() -> Result<()> {
     let mut radio = open_radio(&spec)?;
     tx_frame(&mut radio, spec.pins.irq, spec.pins.rxen, &frame, airtime)?;
     println!("[OK] frame transmitted — check a Meshtastic node on {channel:?}");
+
+    // Same self-check as mc-send: our own frame coming back proves the slot
+    // parameters, sync word and RX path agree without needing a peer.
+    let secs = echo::seconds(&a)?;
+    if secs > 0 {
+        println!("listening {secs}s for our own frame (loopback) and live traffic…");
+        let (seen, matched) = echo::after_tx(&mut radio, spec.pins.rxen, secs, |f, rssi, snr| {
+            let Some(hh) = RadioHeader::decode(f) else {
+                println!("  rx {} B rssi={rssi} snr={snr:.2} (no header)", f.len());
+                return false;
+            };
+            println!(
+                "  rx from={:08X} to={:08X} id={:08X} hop={}/{} ch={:02X} len={} rssi={rssi} snr={snr:.2}",
+                hh.from, hh.to, hh.id, hh.hop_limit, hh.hop_start, hh.channel_hash, f.len(),
+            );
+            if hh.channel_hash == h.channel_hash && f.len() > HEADER_LEN {
+                let plain = crypto::encrypt_channel(&psk, hh.from, hh.id, &f[HEADER_LEN..]);
+                if let Some((portnum, payload)) = crypto::data_decode(&plain) {
+                    println!(
+                        "    dec portnum={portnum} {:?}",
+                        String::from_utf8_lossy(&payload).trim_end()
+                    );
+                }
+            }
+            hh.from == node && hh.id == id
+        })?;
+        if matched {
+            // Hop 2 on a frame we sent with hop_limit 3 means a node
+            // digipeated it, not a direct loopback — either way the slot,
+            // the sync word and the RX path are all confirmed.
+            println!("[PASS] our frame heard again — TX and RX agree on this slot");
+        } else {
+            println!(
+                "[INFO] no echo in {secs}s ({seen} other frame(s)) — normal when the \
+                 antenna radiates into free space; send from a node during this window \
+                 to test RX"
+            );
+        }
+    }
     Ok(())
 }
