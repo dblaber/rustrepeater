@@ -684,12 +684,37 @@ copy.
   is upstream behaviour we did not write, captured at 910.525 MHz SF7/BW62.5.
 - **On this net the hash is 1 byte wide**, so the configured `path_hash`
   contributes its leading byte only (prefix semantics, like
-  `Identity::copyHashTo`). Pick a byte you will not see from a real node: at
-  1-byte width a collision is 1-in-256 per path entry, and we compare strictly —
-  one sighting is a loop, matching upstream `max_loop_strict`. The failure mode
-  of a collision is a dropped forward, never a storm.
+  `Identity::copyHashTo`). Hop limits are read from that same count, and a
+  collision is 1-in-256 per path entry with a benign failure (a dropped forward,
+  never a storm) — we compare strictly, one sighting is a loop, matching upstream
+  `max_loop_strict`.
+- **But the byte is not yours to pick.** A repeater's stamp is
+  `self_id.copyHashTo(&path[n * size])`, and `Identity::copyHashTo` is
+  `memcpy(dest, pub_key, len)` — *"hash is just prefix of pub_key"*. So a
+  repeater's path byte **is** its node id's leading byte, and a peer resolves a
+  path entry with `Identity::isHashMatch`, which compares the entry to `pub_key`.
+  A stamp that is not our own public-key prefix is therefore *anonymous*: the
+  copy is still forwarded and still counted by every dedup (their seen-cache
+  covers type+payload, not the path), but no node can say which repeater made it,
+  and a client that lists or attributes repeats by repeater can never name us.
+  That is why `[mc_relay] path_hash` accepts `"auto"`: it takes the public-key
+  prefix of the `[mc_advertise]` identity, so the stamp, the advert and the node
+  id are the same three bytes by construction (`Keys::path_hash()`), and
+  `engine` prints a warning when a hand-written hash disagrees with the identity.
+- **Our forward is byte-identical to theirs**, and that is a test, not a hope:
+  the live net gave us one group text heard three times — the sender's `15 00 4d …`
+  (53 B), Corruptedstack Rep's `15 01 b4 4d …` and Deadc0de's `15 01 35 4d …`
+  (54 B each). `forward_for_relay(original, [0xB4,0,0])` and
+  `forward_for_relay(original, [0x35,0,0])` reproduce those two frames
+  byte-for-byte (`relay::tests::
+  our_forward_is_byte_identical_to_a_captured_repeater_copy`). So when a repeat
+  goes unattributed, suspect the *value* of the stamp, not the framing.
 - Hop limits: `max_hops` is compared against the **ingress** count before we
   stamp, like upstream (`n >= flood_max` → drop).
+- **No delay is needed to be faithful.** Upstream's retransmit delay is
+  `rand(0, 5*t+1)` with `t = est_airtime * tx_delay_factor`, and
+  `tx_delay_factor` defaults to `0` (`CommonCLI.h`), so a stock repeater
+  retransmits essentially immediately, like we do.
 
 ### MeshCore SF11/62.5 (confirmed earlier on 2026-11-24, then superseded)
 

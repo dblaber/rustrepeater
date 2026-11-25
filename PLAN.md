@@ -531,6 +531,23 @@ for the UI (openhop pattern).
   hash that leads with it must decline (and does), while our `0xa7…` forwards the
   same 135-byte frame as a 136-byte copy whose path is `35 a7`.
 
+  **Corrected 2026-11-25 — the stamp byte was the bug, not the framing.** The
+  operator had never seen a third repeat from this bench, and the reason is that
+  `0xa7` identifies *nobody*: `Mesh::routeRecvPacket` appends
+  `Identity::copyHashTo` — a copy of the public key's first bytes — and a peer
+  resolves a path entry with `Identity::isHashMatch` against `pub_key`. Our
+  forward was byte-identical to the two live repeaters' copies (now a test, run
+  against their captured frames), so every node forwarded and counted it; it just
+  could not be attributed. `[mc_relay] path_hash = "auto"` now derives the stamp
+  from the `[mc_advertise]` identity (`Keys::path_hash()` — the same bytes as the
+  node id, `0x7d` for `7d1b09`), `validate` refuses `auto` with no identity, and
+  the engine warns when hand-written bytes disagree with it. The bench runs
+  `auto` with `same_slot = true`, i.e. it is a real single-radio MeshCore
+  repeater as long as the standing advert run is up. Note for whoever tests this
+  next: **a node never repeats its own frames** (the packet hash is recorded on
+  transmit), so the witness needs the operator to send the text — an `mc-send`
+  from us produces no repeat from us.
+
 **Phase 3 — one radio, many presets** *(re-scoped 2026-11-25; the fabric work
 under it started 2026-11-24)*
 

@@ -456,7 +456,8 @@ enabled = false
 max_hops = 3              # stop forwarding at this many flood-path entries
 adverts = false           # adverts flood harder than chat; keep off first
 same_slot = false         # forward back out the air it was heard on (see below)
-path_hash = "0xA7C3F1"    # our repeater hash; required when enabled
+path_hash = "auto"        # our identity's public-key prefix = our node id; required
+                          # (hex like "0x7D1B09" also works, but must be that prefix)
 
 [mc_advertise]            # originate signed MeshCore adverts — off unless enabled
 enabled = false
@@ -481,13 +482,22 @@ comes back as `mc dup` instead of a second transmit.
 `path_hash` is mandatory once `enabled = true` — a MeshCore repeater stamps its
 own hash into the flood path (`Mesh::routeRecvPacket`), and that stamp is what
 tells the next repeater the frame was already repeated. We decline to forward
-rather than emit a path-less copy. Only the leading bytes matching the mesh's
-on-air hash size are used, and MeshCore's shipped builds use 1-byte path hashes,
-so the byte you pick is the byte every other repeater sees — which means you
-should pick one that is not already in use. Capturing the air tells you what is:
-this bench heard repeater hashes `0x35` ("Deadc0de") and `0xb4`
-("Corruptedstack Rep") on its own net, so it runs `0xA7…` instead. A collision
-costs a dropped forward, never a storm.
+rather than emit a path-less copy.
+
+**Write `path_hash = "auto"` unless you have a reason not to.** The stamp is not
+a free choice of label: `Mesh::routeRecvPacket` appends
+`Identity::copyHashTo`, which is a copy of the public key's first bytes, so a
+repeater's path byte *is* its node id, and a peer resolves it with
+`Identity::isHashMatch` (compare the entry to `pub_key`). `auto` takes those
+bytes from the `[mc_advertise]` identity, so the stamp and the node id agree. A
+hand-picked hash is still forwarded and still counted — dedup ignores the path —
+but it names nobody, so no app can attribute the repeat to us. That is exactly
+what happened on this bench: it ran `0xA7…`, the neighbours' repeats (`0xb4`
+"Corruptedstack Rep", `0x35` "Deadc0de") showed up in the operator's app and
+ours never did. If you do name bytes by hand, `engine` warns when the lead byte
+disagrees with the identity. Only the leading bytes matching the mesh's on-air
+hash size are used, and MeshCore's shipped builds use 1-byte path hashes
+(`PATH_HASH_SIZE 1`).
 
 `[mc_advertise]` is the other direction: it makes the bench a *named* node. An
 advert is the only MeshCore frame a peer can attribute to anyone — the payload

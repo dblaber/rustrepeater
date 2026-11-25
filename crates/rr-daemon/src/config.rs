@@ -139,15 +139,26 @@ pub struct McRelay {
     /// recorded the moment we hear it, so our own copy comes back as `mc dup`
     /// instead of a second transmit.
     pub same_slot: bool,
-    /// Our MeshCore path hash (hex, e.g. `"0x1A2B3C"`), used both for the
-    /// loop-guard and to stamp the copy we transmit. **Required** when
-    /// `enabled`: a copy without our hash looks like a fresh zero-hop flood to
-    /// every other repeater, which is what storms a net.
+    /// Our MeshCore path hash (hex, e.g. `"0xA7C3F1"`, or `"auto"`), used both
+    /// for the loop-guard and to stamp the copy we transmit. **Required** when
+    /// `enabled`: a copy without our hash reads as a fresh zero-hop flood to
+    /// every other repeater, which is exactly the storm this section exists to
+    /// avoid.
+    ///
+    /// `"auto"` (or `"identity"`) takes it from the `[mc_advertise]` identity —
+    /// the public-key prefix, i.e. our node id — and is the value to use
+    /// whenever the bench has an identity at all, because that is what a
+    /// repeater actually stamps (`Identity::copyHashTo`, "hash is just prefix of
+    /// pub_key"). An explicit hash that is *not* our prefix still gets forwarded
+    /// and counted, but it identifies no node: `Identity::isHashMatch` resolves a
+    /// path entry by comparing it to `pub_key`, so no peer can attribute the
+    /// repeat to us.
     ///
     /// Only the leading bytes the mesh's on-air hash size uses are compared or
     /// appended ([`rr_meshcore::relay::forward_for_relay`]) — MeshCore's shipped
-    /// builds use 1-byte path hashes, so on such a mesh this is the first byte
-    /// that identifies us. Keep it three bytes so a wider mesh also works.
+    /// builds use 1-byte path hashes (`PATH_HASH_SIZE 1`), so on such a mesh
+    /// this is the first byte that identifies us. Keep it three bytes so a wider
+    /// mesh also works.
     pub path_hash: Option<String>,
 }
 
@@ -164,8 +175,24 @@ impl Default for McRelay {
 }
 
 impl McRelay {
-    /// Parsed [`Self::path_hash`]; `None` when unset or malformed.
+    /// Whether [`Self::path_hash`] asks for the `[mc_advertise]` identity
+    /// instead of naming bytes. Checked before [`Self::parsed_path_hash`]
+    /// because "auto" is not hex and so parses as `None`.
+    pub fn path_hash_is_auto(&self) -> bool {
+        matches!(
+            self.path_hash
+                .as_deref()
+                .map(str::trim)
+                .map(|s| s.to_ascii_lowercase()),
+            Some(ref s) if s == "auto" || s == "identity" || s == "node_id" || s == "node-id"
+        )
+    }
+
+    /// Parsed [`Self::path_hash`]; `None` when unset, `"auto"`, or malformed.
     pub fn parsed_path_hash(&self) -> Option<[u8; 3]> {
+        if self.path_hash_is_auto() {
+            return None;
+        }
         let s = self.path_hash.as_deref()?.trim().trim_start_matches("0x");
         let b = (0..s.len())
             .step_by(2)
@@ -1022,13 +1049,23 @@ impl Config {
             }
         }
         if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
-            anyhow::bail!(
-                "[mc_relay] enabled but path_hash is unset or malformed (want e.g. \
-                 \"0xA7C3F1\"): a forwarded MeshCore copy must carry our flood-path \
-                 hash — a copy without it reads as a fresh zero-hop flood to every \
-                 other repeater, which is exactly the storm this section exists to \
-                 avoid"
-            );
+            if self.mc_relay.path_hash_is_auto() {
+                anyhow::ensure!(
+                    self.mc_advertise.enabled,
+                    "[mc_relay] path_hash = \"auto\" takes our flood-path hash from the \
+                     [mc_advertise] identity (its public-key prefix, i.e. our node id, \
+                     which is what a MeshCore repeater actually stamps), but \
+                     [mc_advertise] is disabled — enable it, or name the bytes explicitly"
+                );
+            } else {
+                anyhow::bail!(
+                    "[mc_relay] enabled but path_hash is unset or malformed (want \
+                     \"auto\", or hex like \"0x7D1B09\"): a forwarded MeshCore copy must \
+                     carry our flood-path hash — a copy without it reads as a fresh \
+                     zero-hop flood to every other repeater, which is exactly the storm \
+                     this section exists to avoid"
+                );
+            }
         }
         if self.mc_advertise.enabled {
             self.mc_advertise.advertised_name()?;
@@ -1196,6 +1233,65 @@ path_hash = "0xa7c3f1"
         assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0xA7, 0xC3, 0xF1]));
         // Still off by default.
         assert!(!parse("").mc_relay.enabled);
+    }
+
+    /// A `[mc_relay]` block asking for the identity rather than naming bytes, on
+    /// the bench's single MeshCore slot.
+    fn relay_with_auto(identity: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+{identity}"#
+        ))
+        .expect("parses")
+    }
+
+    #[test]
+    fn auto_path_hash_is_the_identity_and_needs_one() {
+        // "auto" means our public-key prefix (what a repeater actually stamps),
+        // so it can only resolve when an identity exists: [mc_advertise] on.
+        let err = relay_with_auto("").validate().unwrap_err().to_string();
+        assert!(
+            err.contains("[mc_advertise]"),
+            "should say where the hash comes from: {err}"
+        );
+
+        let cfg = relay_with_auto("[mc_advertise]\nenabled = true\nname = \"bench\"\n");
+        cfg.validate().expect("auto + an identity validates");
+        assert!(cfg.mc_relay.path_hash_is_auto());
+        assert_eq!(
+            cfg.mc_relay.parsed_path_hash(),
+            None,
+            "\"auto\" is a request, not bytes"
+        );
+
+        for alias in ["identity", "node_id", "AUTO", "Auto"] {
+            let mut cfg = relay_with_auto("");
+            cfg.mc_relay.path_hash = Some(alias.into());
+            assert!(cfg.mc_relay.path_hash_is_auto(), "{alias} is auto too");
+            assert_eq!(cfg.mc_relay.parsed_path_hash(), None);
+        }
+
+        // Hex is not auto, and a typo is still an error rather than a silent
+        // anonymous forward.
+        let mut cfg = relay_with_auto("");
+        cfg.mc_relay.path_hash = Some("0x7d1b09".into());
+        assert!(!cfg.mc_relay.path_hash_is_auto());
+        assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0x7D, 0x1B, 0x09]));
+        cfg.mc_relay.path_hash = Some("bench".into());
+        assert!(cfg.validate().is_err(), "neither hex nor auto");
     }
 
     #[test]

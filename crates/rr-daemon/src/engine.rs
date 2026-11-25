@@ -150,6 +150,30 @@ pub(crate) fn mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
     load_mc_channels(cfg)
 }
 
+/// [`Config::mc_relay`]`'s path hash, resolved: the configured hex, or our
+/// `[mc_advertise]` identity's public-key prefix when it says `"auto"`.
+/// `None` means "no hash available", which the relay treats as a refusal to
+/// forward — a copy without our stamp is what storms a net.
+fn resolve_path_hash(
+    cfg: &Config,
+    advert: Option<&crate::advertise::Advertiser>,
+) -> Option<[u8; 3]> {
+    if let Some(h) = cfg.mc_relay.parsed_path_hash() {
+        return Some(h);
+    }
+    if cfg.mc_relay.path_hash_is_auto() {
+        return advert.map(|a| a.path_hash());
+    }
+    None
+}
+
+/// Our flood-path hash as six hex digits. Six, on purpose: with
+/// `path_hash = "auto"` these are the same six digits as the MeshCore node id,
+/// which is the whole point — a peer reads that byte as *who* repeated.
+fn fmt_path_hash(h: &[u8; 3]) -> String {
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// A cooperative stop for a running scan loop.
 ///
 /// The loop is not interrupt-driven — it owns the radio and must not be killed
@@ -307,6 +331,31 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         });
     }
 
+    // `[mc_relay] path_hash = "auto"` means "use our MeshCore identity", and the
+    // identity is only in hand here — `Config::validate` must not create a key
+    // file. A repeater's flood-path hash *is* its public-key prefix
+    // (`Identity::copyHashTo`), and a peer resolves a path entry by comparing it
+    // to `pub_key` (`Identity::isHashMatch`), so bytes picked out of the air are
+    // forwarded and counted but can never be attributed to us.
+    if cfg.mc_relay.enabled {
+        if let Some(h) = resolve_path_hash(cfg, advert.as_ref()) {
+            run.own_path_hash = Some(h);
+        }
+        if let (Some(h), Some(adv)) = (run.own_path_hash, advert.as_ref()) {
+            let id = adv.path_hash();
+            if h != id {
+                eprintln!(
+                    "[mc_relay] path_hash {} is not our identity's prefix ({}, node {}) — our \
+                     repeats will be forwarded and counted but no peer can name us for them \
+                     (a repeater stamps its public-key prefix); use path_hash = \"auto\"",
+                    fmt_path_hash(&h),
+                    fmt_path_hash(&id),
+                    adv.node_id()
+                );
+            }
+        }
+    }
+
     let shared = Arc::new(server::Shared::with_stop(
         &cfg.radio.name,
         plan.iter().map(|s| slot_row(s)).collect(),
@@ -348,14 +397,22 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     }
     if cfg.mc_relay.enabled {
         let targets: usize = (0..plan.len()).map(|i| cfg.mc_egress_slots(i).len()).sum();
+        let hash = match run.own_path_hash {
+            Some(h) if cfg.mc_relay.path_hash_is_auto() => {
+                format!("{} (our identity)", fmt_path_hash(&h))
+            }
+            Some(h) => fmt_path_hash(&h),
+            None if cfg.mc_relay.path_hash_is_auto() => {
+                "auto — UNRESOLVED, no identity in this run, forwarding stays off".to_string()
+            }
+            None => "unset — forwarding stays off".to_string(),
+        };
         println!(
             "mc relay ENABLED (max_hops={}, adverts={}, same_slot={}, path_hash={}): {targets} forward target(s){}",
             cfg.mc_relay.max_hops,
             cfg.mc_relay.adverts,
             cfg.mc_relay.same_slot,
-            run.own_path_hash
-                .map(|h| format!("{h:02x?}"))
-                .unwrap_or_else(|| "unset".into()),
+            hash,
             if targets == 0 {
                 " — needs a second meshcore slot or [mc_relay] same_slot = true"
             } else {
@@ -1422,6 +1479,52 @@ mod tests {
         let stop = Stop::default();
         assert!(!stop.requested(), "Stop::default() runs forever");
     }
+
+    /// `path_hash = "auto"` resolves against the run's identity, which the scan
+    /// loop has and `Config` must not go looking for (a key file is created on
+    /// first use). No identity in the run ⇒ no hash ⇒ the forwarder stays off,
+    /// because a copy without our stamp is a storm generator.
+    #[test]
+    fn auto_path_hash_resolves_only_against_an_identity() {
+        let cfg = |hash: &str| -> Config {
+            toml::from_str(&format!(
+                r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "{hash}"
+"#
+            ))
+            .expect("parses")
+        };
+
+        assert_eq!(
+            resolve_path_hash(&cfg("auto"), None),
+            None,
+            "auto with no identity in this run resolves to nothing"
+        );
+        assert_eq!(
+            resolve_path_hash(&cfg("0x7d1b09"), None),
+            Some([0x7D, 0x1B, 0x09]),
+            "named bytes need no identity"
+        );
+        assert_eq!(resolve_path_hash(&cfg("nonsense"), None), None);
+        assert_eq!(
+            fmt_path_hash(&[0x7D, 0x1B, 0x09]),
+            "7d1b09",
+            "six hex digits — the same six as the node id"
+        );
+    }
+
     use crate::fabric::Shift;
 
     const TWO_SLOTS: &str = r#"

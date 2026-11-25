@@ -403,7 +403,11 @@ pub fn gen(cfg: &Config, out: &Path) -> Result<()> {
         .first()
         .cloned()
         .context("gen-frames: config needs a meshcore slot")?;
-    let forwards = cfg.mc_relay.enabled && mc_names.len() > 1;
+    // Same rule the scan loop applies (`Config::mc_egress_slots`): other MC
+    // slots, plus the ingress one itself when `[mc_relay] same_slot` is on —
+    // which is the only shape a one-radio MeshCore repeater has.
+    let forwards = cfg.mc_relay.enabled
+        && (!mc_names.is_empty() && (mc_names.len() > 1 || cfg.mc_relay.same_slot));
     let fwd = if forwards {
         // hops=1 is the stamp: a repeater's copy carries our path hash, so the
         // count goes up by one (Mesh::routeRecvPacket).
@@ -429,7 +433,11 @@ pub fn gen(cfg: &Config, out: &Path) -> Result<()> {
         hex(&grp_frame),
         hex(&adv_frame),
         maybe_fwd = if forwards {
-            " (and forwards to the other MC port)"
+            if cfg.mc_relay.same_slot {
+                " (and forwards back out the slot it came in on)"
+            } else {
+                " (and forwards to the other MC port)"
+            }
         } else {
             ""
         },

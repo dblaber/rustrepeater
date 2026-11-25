@@ -358,10 +358,12 @@ All in PLAN.md §1.3; highlights that bite hardest:
      off the air, which is the designed answer. Keep that pair as the fixture:
      it is upstream behaviour we did not write. That capture also tells us which
      path bytes are already spoken for here — `0x35` is in use by a live
-     repeater, so our own hash leads with `0xa7` instead. Arming a colliding hash
-     is a 1-in-256-per-entry accident with a benign failure (a dropped forward),
-     and it is now a test: `the_flood_loop_guard_fires_on_a_real_repeater_copy`
-     runs that captured copy both ways.
+     repeater. **Reading that as "pick an unused byte" was the mistake corrected
+     by fact 29**: the stamp is not a label we choose, it is our public-key
+     prefix. Collisions are still a 1-in-256-per-entry accident with a benign
+     failure (a dropped forward), and that is a test:
+     `the_flood_loop_guard_fires_on_a_real_repeater_copy` runs that captured copy
+     both ways.
      **Both repeaters on this net are now identified by path byte**: `0xb4` is
      node `b40142` ("Corruptedstack Rep", the advert in the fixture) and `0x35`
      is a second one the operator calls "Deadc0de" — seen stamping the *same*
@@ -369,10 +371,10 @@ All in PLAN.md §1.3; highlights that bite hardest:
      payload byte-identical). The operator's app showed **one bubble with a repeat
      count of two** for that text, which is the client-side half of fact 20: the
      MeshCore node gates on the same type+payload hash we do, so copies are
-     counted and never re-displayed. It also means an un-advertised relayer is
-     invisible by name — our `0xa7` never appears in anyone's repeat list because
-     we send no advert (there is no `[mc_advertise]` yet; `relay::build_advert` is
-     the starting point if we ever want the bench to show up as a node).
+     counted and never re-displayed. It also meant an un-advertised relayer was
+     invisible by name — and, per fact 29, our `0xa7` stamp identified *no node at
+     all*, which is the leading explanation for the operator never seeing a third
+     repeat from this bench even while it was forwarding.
 
  21. **Check the peer's frequency before diagnosing a dead link** (2026-11-25):
      one-sided MeshCore results — our frames "not seen", the net heard only as
@@ -491,6 +493,31 @@ All in PLAN.md §1.3; highlights that bite hardest:
      path** (2026-11-25): the daemon and the CLI signed identical adverts and only
      one reached the net. Two independent implementations of the same intent, run
      against each other, found in one number what no amount of unit testing found.
+
+ 29. **A MeshCore flood-path hash is the repeater's public-key prefix, not a
+     label we choose** (2026-11-25, the reason "nobody ever sees our repeat"):
+     `Mesh::routeRecvPacket` appends `self_id.copyHashTo(...)`, and
+     `Identity::copyHashTo` is `memcpy(dest, pub_key, len)` — "hash is just
+     prefix of pub_key". A repeater's 1-byte stamp is therefore its node id's
+     leading byte, and a peer resolves a path entry with `Identity::isHashMatch`,
+     which compares that entry against `pub_key`. Stamping a byte we invented
+     (`0xa7`) still produces a frame every node forwards and counts — dedup is
+     `sha256(type‖payload)`, path excluded — but it matches **no identity**, so a
+     client that counts or names repeats can never show us. The live pair proves
+     the rule: `b40142`'s advert pubkey starts `b4 01 42` and its copy of a group
+     text carries path byte `0xb4`; the same text carries `0x35` from the other
+     repeater. Fix: `[mc_relay] path_hash = "auto"` derives the stamp from the
+     `[mc_advertise]` identity (`Keys::path_hash()`, same bytes as the node id —
+     `0x7d` for node `7d1b09`), `Config::validate` refuses `auto` with no identity
+     to derive it from, and `engine` warns when hand-written bytes disagree with
+     the identity. Also pinned by a test that **grades our forward against
+     someone else's**: `forward_for_relay(original, [0xB4,0,0])` and
+     `[..., 0x35,0,0]` reproduce the two captured copies byte-for-byte, so if a
+     repeat goes unattributed the suspect is the *value* of the stamp, never the
+     framing. Two corollaries worth keeping: a repeater can only be attributed if
+     it also advertises (fact 23 — we do now), and **a node never repeats its own
+     frames** — the packet hash is recorded on transmit, so to watch our repeat
+     fire, the *operator* has to send the text.
 
 ## Code map
 

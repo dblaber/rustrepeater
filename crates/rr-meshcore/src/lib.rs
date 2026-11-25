@@ -722,7 +722,14 @@ pub mod relay {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::{build_flood_frame, PT_GRP_TXT, ROUTE_DIRECT, ROUTE_FLOOD};
+        use crate::{build_flood_frame, packet_hash, PT_GRP_TXT, ROUTE_DIRECT, ROUTE_FLOOD};
+
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
 
         #[test]
         fn advert_layout_is_pubkey_ts_sig_then_data() {
@@ -754,6 +761,97 @@ pub mod relay {
             assert_eq!(wrong.adv_type, 0xDD & 0x0F);
             assert_ne!(wrong.name.as_deref(), Some("corruptedstack"));
             assert_ne!(wrong.lat, Some(37_123_456));
+        }
+
+        /// The captured pair that grades our forwarding against shipped
+        /// firmware: one group text heard three times on the live net
+        /// (`examples/airframes-live.hexl`) — the sender's zero-hop frame, then
+        /// Corruptedstack Rep's copy, then Deadc0de's. Rebuilding either copy
+        /// from the original must be byte-for-byte identical, or the net is
+        /// counting *their* repeats and not ours.
+        fn live_group_text_triplet() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            (
+                unhex(
+                    "15004dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b0\
+                       5c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d",
+                ),
+                unhex(
+                    "1501b44dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b\
+                       05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d",
+                ),
+                unhex(
+                    "1501354dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b\
+                       05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d",
+                ),
+            )
+        }
+
+        #[test]
+        fn our_forward_is_byte_identical_to_a_captured_repeater_copy() {
+            let (orig, by_b4, by_35) = live_group_text_triplet();
+            assert_eq!(by_b4.len(), orig.len() + 1);
+            assert_eq!(by_35.len(), orig.len() + 1);
+
+            // 0xb4 and 0x35 are those repeaters' *own* hashes — and they are
+            // each one's public-key prefix, because `Identity::copyHashTo`
+            // copies a prefix of `pub_key` (node `b40142` stamps `0xb4`, which
+            // is why its copy is recognisable as `b40142`).
+            for (hash, real) in [([0xB4u8; 3], &by_b4), ([0x35u8; 3], &by_35)] {
+                let ours = forward_for_relay(&orig, &hash).expect("a flood we can forward");
+                assert_eq!(
+                    ours, *real,
+                    "our copy of the captured frame must match the one that went on air"
+                );
+            }
+
+            // And the pair is self-consistent the other way: stamping the
+            // original with a hash neither repeater used changes *only* that
+            // byte, so a peer's dedup (type+payload hash, path excluded) sees
+            // all three as the same packet — which is what makes a repeat a
+            // *count* and not a second message.
+            let ours = forward_for_relay(&orig, &[0x7D, 0, 0]).unwrap();
+            assert_eq!(ours.len(), orig.len() + 1);
+            assert_eq!(
+                &ours[3..],
+                &by_35[3..],
+                "same path byte, everything else identical"
+            );
+            let hash_of = |raw: &[u8]| {
+                let f = Frame::parse(raw).unwrap();
+                packet_hash(f.payload_type(), f.payload)
+            };
+            assert_eq!(hash_of(&orig), hash_of(&ours), "same packet hash");
+            assert_eq!(hash_of(&by_b4), hash_of(&ours));
+        }
+
+        #[test]
+        fn a_repeater_stamps_its_own_public_key_prefix() {
+            // `Mesh::routeRecvPacket` appends `self_id.copyHashTo(...)` and
+            // `Identity::copyHashTo` is `memcpy(dest, pub_key, len)`, so a
+            // repeater's flood-path byte IS its node id's first byte. Anything
+            // else is anonymous: `Identity::isHashMatch` compares a path entry
+            // against `pub_key`, so a hash that is not our prefix matches no
+            // identity, and a peer listing "repeated by" cannot name us.
+            //
+            // The live corroboration is the triplet above: `b40142`'s advert
+            // pubkey starts `b4 01 42` and its copy of that group text carries
+            // path byte `0xb4`.
+            let (orig, by_b4, _) = live_group_text_triplet();
+            let advert = parse_advert(&unhex(
+                "b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5\
+                 e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094\
+                 e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0\
+                 baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570\
+                 746564737461636b20526570",
+            ))
+            .expect("the captured advert");
+            assert_eq!(advert.node_id(), "b40142");
+            let stamped = forward_for_relay(&orig, &[0u8; 3]).unwrap();
+            assert_ne!(stamped, by_b4, "a zero hash is not what b40142 sends");
+            assert_eq!(
+                by_b4[2], advert.pubkey[0],
+                "the path byte is the repeater's public-key prefix, i.e. its node id"
+            );
         }
 
         #[test]
@@ -940,6 +1038,26 @@ pub mod identity {
                 .take(NODE_ID_LEN)
                 .map(|b| format!("{b:02x}"))
                 .collect()
+        }
+
+        /// Our MeshCore flood-path hash: the leading bytes of the public key,
+        /// which is exactly what a repeater appends — `Mesh::routeRecvPacket`
+        /// calls `Identity::copyHashTo`, "hash is just prefix of pub_key".
+        /// Three bytes, so it also works on a mesh built with a wider
+        /// `PATH_HASH_SIZE`; MeshCore's shipped 1-byte mesh uses only `[0]`.
+        ///
+        /// This is **not** a free choice of identifier. `Identity::isHashMatch`
+        /// resolves a path entry by comparing it against `pub_key`, so a stamp
+        /// that is not our own prefix is anonymous: peers still forward and
+        /// count the copy (their dedup is the type+payload hash, which ignores
+        /// the path), but nothing can say *which node* repeated it, and a
+        /// "repeated by" list can never name us. Same bytes as
+        /// [`Self::node_id`], by construction.
+        pub fn path_hash(&self) -> [u8; NODE_ID_LEN] {
+            let pk = self.pubkey();
+            let mut h = [0u8; NODE_ID_LEN];
+            h.copy_from_slice(&pk[..NODE_ID_LEN]);
+            h
         }
 
         pub fn sign(&self, msg: &[u8]) -> [u8; SIG_LEN] {
@@ -1243,6 +1361,26 @@ pub mod identity {
                 Some("rustrepeater"),
                 "under our own config directory, not someone else's"
             );
+        }
+
+        #[test]
+        fn the_path_hash_is_the_public_key_prefix() {
+            // `Identity::copyHashTo` is `memcpy(dest, pub_key, len)`, so a
+            // repeater's flood-path hash is its node id — not a free choice.
+            let a = Keys::from_seed([7u8; SEED_LEN]);
+            assert_eq!(&a.pubkey()[..3], &a.path_hash()[..]);
+            assert_eq!(
+                a.path_hash()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                a.node_id(),
+                "one identity, one spelling of it"
+            );
+            // Deterministic from the seed, so a relay and an advert run from the
+            // same key file stamp the same byte without being told.
+            assert_eq!(a.path_hash(), Keys::from_seed([7u8; SEED_LEN]).path_hash());
+            assert_ne!(a.path_hash(), Keys::from_seed([8u8; SEED_LEN]).path_hash());
         }
 
         #[test]

@@ -143,6 +143,14 @@ impl Advertiser {
         self.keys.node_id()
     }
 
+    /// The flood-path hash this identity must stamp forwarded frames with: its
+    /// public-key prefix, which is also its node id. See
+    /// [`rr_meshcore::identity::Keys::path_hash`] for why the bytes are not a
+    /// free choice.
+    pub fn path_hash(&self) -> [u8; 3] {
+        self.keys.path_hash()
+    }
+
     pub fn sent(&self) -> u64 {
         self.sent
     }
@@ -391,6 +399,31 @@ dwell_ms = 2000
         cfg.validate().unwrap();
         assert!(Advertiser::from_config(&cfg, None).unwrap().is_none());
         assert!(!cfg.mc_advertise.enabled);
+    }
+
+    #[test]
+    fn our_relay_hash_is_our_node_id() {
+        // `[mc_relay] path_hash = "auto"` must hand the engine the same bytes a
+        // real repeater stamps: `Identity::copyHashTo` copies a prefix of the
+        // public key, so our flood-path hash *is* our node id. A hash chosen out
+        // of the air is still forwarded and counted, but it matches no identity
+        // (`Identity::isHashMatch` compares a path entry to `pub_key`), so no
+        // peer can name us for the repeat — which is exactly why the bench's
+        // repeats never showed up in the operator's app.
+        let key = tmp("hash");
+        let _ = std::fs::remove_file(&key);
+        let cfg = cfg_with(&key, "interval_s = 3600");
+        let adv = Advertiser::from_config(&cfg, None).unwrap().unwrap();
+
+        let hex = adv
+            .path_hash()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(hex, adv.node_id(), "the stamp and the node id agree");
+        assert_eq!(adv.path_hash(), adv.keys.path_hash());
+        assert_eq!(&adv.keys.pubkey()[..3], &adv.path_hash()[..]);
+        std::fs::remove_file(&key).ok();
     }
 
     #[test]
