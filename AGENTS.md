@@ -65,7 +65,12 @@ loud `SIMULATED` banner; it keeps the arming/sync/RX-Done-gating rules so the
 fabric test means something. That unblocked the end-to-end fabric test: two
 simulated boards run the real `fabric::start_stop`, a frame injected at `up`
 leaves `down` hop-decremented + `relay_node`-stamped with the payload verbatim,
-and both then dedup the copies that come back (one TX each). Clean teardown is
+and both then dedup the copies that come back (one TX each). The MeshCore fabric
+tests run on two boards on **different frequencies** (the air model matches
+frequency, so a copy cannot be heard back): `mc_shift = true` emits one byte
+longer with our path hash appended, `mc_shift = false` emits nothing, and with
+`[mc_relay] path_hash` unset the copy is **dropped** rather than put on air.
+Clean teardown is
 now cooperative, not a signal: `engine::Stop` is read at the top of the scan loop
 (one handle shared by a fabric) and `rr-cli ctl shutdown` sets it, so the loop
 leaves via its normal exit path and still does the final `flush_state`.

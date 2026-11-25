@@ -915,7 +915,9 @@ impl Config {
                 let key = Self::transport_key(r);
                 if let Some(prev) = keys.iter().position(|k: &String| k == &key) {
                     anyhow::bail!(
-                        "radios {:?} and {:?} select the same transport ({key}) — one                          process cannot claim an adapter twice. `rr-cli devices` prints                          each adapter's USB port; pin them apart with [radios.usb] port",
+                        "radios {:?} and {:?} select the same transport ({key}) — one \
+                         process cannot claim an adapter twice. `rr-cli devices` prints \
+                         each adapter's USB port; pin them apart with [radios.usb] port",
                         radios[prev].name,
                         r.name
                     );
@@ -924,7 +926,8 @@ impl Config {
             }
             if self.bridge.enabled && !self.bridge.mt_shift && !self.bridge.mc_shift {
                 anyhow::bail!(
-                    "[bridge] enabled but mt_shift and mc_shift are both off — nothing                      could ever cross radios; set enabled = false to run standalone"
+                    "[bridge] enabled but mt_shift and mc_shift are both off — nothing \
+                     could ever cross radios; set enabled = false to run standalone"
                 );
             }
         }
@@ -1042,6 +1045,110 @@ cr = 5
             toml::from_str(&SIM.replace("medium = \"lab\"", "medium = \"  \"")).expect("parses");
         let e = cfg.validate().unwrap_err().to_string();
         assert!(e.contains("medium is empty"), "{e}");
+    }
+
+    #[test]
+    fn a_fabric_bridge_with_both_shifts_off_is_refused() {
+        // `enabled = true` means "these radios are one repeater"; a bridge that
+        // can move nothing is a config mistake, not a standalone run.
+        let doc = r#"
+[radio]
+backend = "sim"
+name = "a"
+[radio.sim]
+medium = "guard"
+node = 0
+
+[[radios]]
+name = "b"
+backend = "sim"
+[radios.sim]
+medium = "guard"
+node = 1
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "a"
+
+[[slots]]
+name = "t"
+protocol = "meshtastic"
+freq_hz = 908425000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "b"
+
+[bridge]
+enabled = true
+mt_shift = false
+mc_shift = false
+"#;
+        let cfg: Config = toml::from_str(doc).expect("parses");
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("both off"), "{e}");
+        let one_on = doc.replace("mt_shift = false", "mt_shift = true");
+        toml::from_str::<Config>(&one_on)
+            .expect("parses")
+            .validate()
+            .expect("one shift on is a real bridge");
+    }
+
+    #[test]
+    fn two_radios_on_one_simulated_board_are_refused() {
+        // The sim claims a `(medium, node)` pair, so this would fail at open
+        // time too — but "your two radios are the same board" is a config
+        // mistake, and saying so before starting a task is worth the guard.
+        let doc = r#"
+[radio]
+backend = "sim"
+name = "a"
+[radio.sim]
+medium = "dup"
+node = 0
+
+[[radios]]
+name = "b"
+backend = "sim"
+[radios.sim]
+medium = "dup"
+node = 0
+
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "a"
+
+[[slots]]
+name = "t"
+protocol = "meshtastic"
+freq_hz = 908425000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "b"
+"#;
+        let cfg: Config = toml::from_str(doc).expect("parses");
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("same transport"), "{e}");
+        assert!(e.contains("sim medium \"dup\" node 0"), "{e}");
+        // A different node on the same air is two boards, which is fine.
+        toml::from_str::<Config>(&doc.replace(
+            "medium = \"dup\"\nnode = 0\n\n[[radios]]",
+            "medium = \"dup\"\nnode = 1\n\n[[radios]]",
+        ))
+        .expect("parses")
+        .validate()
+        .expect("two nodes on one medium are two boards");
     }
 
     #[test]

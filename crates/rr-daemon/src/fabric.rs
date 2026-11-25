@@ -1066,6 +1066,227 @@ mt_shift = true
             .expect("the fabric ran cleanly to the stop request");
     }
 
+    /// Two simulated MeshCore boards on **different frequencies**, which is the
+    /// shape a MeshCore repeater actually has: it bridges two channel presets,
+    /// not the same air twice. `rr-sim` matches frequency, so `in` cannot hear
+    /// what `out` transmits — "did the copy come back and get relayed again?" is
+    /// answered by the air here rather than assumed.
+    const SIM_MC: &str = r#"
+[radio]
+backend = "sim"
+name = "in"
+[radio.sim]
+medium = "MEDIUM"
+node = 0
+speed = 50
+
+[[radios]]
+name = "out"
+backend = "sim"
+[radios.sim]
+medium = "MEDIUM"
+node = 1
+speed = 50
+
+[[mc_channels]]
+name = "sim"
+secret_b64 = "AAECAwQFBgcICQoLDA0ODw=="
+
+[slot]
+name = "mc-in"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+preamble = 32
+sync_word = 0x1424
+dwell_ms = 5000
+radio = "in"
+
+[[slots]]
+name = "mc-out"
+protocol = "meshcore"
+freq_hz = 918000000
+bw_khz = 62
+sf = 7
+cr = 5
+preamble = 32
+sync_word = 0x1424
+dwell_ms = 5000
+radio = "out"
+
+[relay]
+backoff_ms = 0
+
+[bridge]
+enabled = true
+# MT shifting is on so that turning MC off is a *legal* config rather than the
+# both-off case `validate` refuses; there are no MT slots here, so it can never
+# fire and everything this template measures is about the MeshCore switch.
+mt_shift = true
+mc_shift = MC_SHIFT
+
+# The single-slot forwarder stays off so a shift can only come from the bridge.
+# `path_hash` is set anyway: an MC copy that cannot be stamped is dropped, and
+# that is true of a bridge shift exactly as of a same-radio one.
+[mc_relay]
+enabled = false
+PATH_HASH
+"#;
+
+    /// A MeshCore fabric on its own air, with the two switches a MeshCore
+    /// cross-radio shift needs spelled out.
+    fn sim_mc(medium: &str, mc_shift: bool, path_hash: Option<&str>) -> Config {
+        let text = SIM_MC
+            .replace("MEDIUM", medium)
+            .replace("MC_SHIFT", if mc_shift { "true" } else { "false" })
+            .replace(
+                "PATH_HASH",
+                &path_hash.map_or(String::new(), |h| format!("path_hash = \"{h}\"")),
+            );
+        let cfg: Config = toml::from_str(&text).expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    /// A MeshCore group text with no flood path yet: what a fresh node puts on
+    /// air, on the channel `SIM_MC` arms (`[0..16)` as the group secret).
+    fn mc_frame() -> Vec<u8> {
+        let secret: Vec<u8> = (0..16u8).collect();
+        let payload = rr_meshcore::channel::build_group_txt(&secret, "fabric", "cross radio", 0);
+        rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload)
+    }
+
+    #[test]
+    fn a_meshcore_shift_crosses_radios_with_our_path_hash_appended() {
+        let cfg = sim_mc("mc-e2e", true, Some("0xa7c3f1"));
+        let air = rr_sim::medium("mc-e2e");
+        let stop = engine::Stop::default();
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            thread::spawn(move || start_stop(&cfg, false, stop))
+        };
+        assert!(
+            until(&mut || air.is_rx(0) && air.is_rx(1), 5_000),
+            "neither simulated board reached RX in 5 s"
+        );
+
+        let frame = mc_frame();
+        assert!(air.inject(0, &frame), "node 0 is not open");
+        assert!(
+            until(&mut || !air.aired(1).is_empty(), 5_000),
+            "radio \"out\" never transmitted: \"in\" heard {} frame(s)",
+            air.rx_count(0)
+        );
+
+        let out = air.aired(1).remove(0);
+        let in_f = rr_meshcore::Frame::parse(&frame).expect("the fixture parses");
+        let out_f = rr_meshcore::Frame::parse(&out).expect("the copy parses");
+        // The MeshCore copy is the heard frame plus one path entry: a verbatim
+        // copy reads as a fresh zero-hop flood to the next repeater, which is
+        // the storm both guards exist to prevent.
+        assert_eq!(
+            out.len(),
+            frame.len() + 1,
+            "a 1-byte mesh adds exactly one byte"
+        );
+        assert_eq!(out_f.path, [0xa7], "and the byte is ours");
+        assert_eq!(out_f.path_hops(), 1, "the hop count aged with it");
+        assert_eq!(out_f.payload_type(), in_f.payload_type());
+        assert_eq!(
+            out_f.payload, in_f.payload,
+            "the encrypted payload is copied verbatim"
+        );
+        assert_eq!(
+            rr_meshcore::packet_hash(out_f.payload_type(), out_f.payload),
+            rr_meshcore::packet_hash(in_f.payload_type(), in_f.payload),
+            "and it still dedups against the original: the hash covers type+payload"
+        );
+
+        // Different frequencies: the copy cannot be heard back on the air it
+        // came from, and `in` has no egress slot of its own.
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(air.rx_count(1), 0, "\"out\" cannot hear its own copy");
+        assert!(
+            air.aired(0).is_empty(),
+            "\"in\" has no egress and must stay off the air"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the fabric task")
+            .expect("the fabric ran cleanly to the stop request");
+    }
+
+    #[test]
+    fn meshcore_stays_on_the_radio_that_heard_it_until_mc_shift_is_on() {
+        // The default: MC is flood-routed already, so a second carrier of the
+        // same flood has to be asked for, not assumed.
+        let cfg = sim_mc("mc-off", false, Some("0xa7c3f1"));
+        let air = rr_sim::medium("mc-off");
+        let stop = engine::Stop::default();
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            thread::spawn(move || start_stop(&cfg, false, stop))
+        };
+        assert!(
+            until(&mut || air.is_rx(0) && air.is_rx(1), 5_000),
+            "neither simulated board reached RX in 5 s"
+        );
+        assert!(air.inject(0, &mc_frame()), "node 0 is not open");
+        assert!(
+            until(&mut || air.rx_count(0) >= 1, 2_000),
+            "\"in\" did not even hear the frame"
+        );
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            air.aired(0).is_empty() && air.aired(1).is_empty(),
+            "mc_shift = false must put nothing on either air: {:?} / {:?}",
+            air.aired(0),
+            air.aired(1)
+        );
+        stop.request();
+        run.join()
+            .expect("the fabric task")
+            .expect("the fabric ran cleanly to the stop request");
+    }
+
+    #[test]
+    fn a_meshcore_shift_with_no_path_hash_is_dropped_not_transmitted() {
+        // Asymmetric risk: a path-less copy is a storm generator, so the bridge
+        // would rather emit nothing. Same config, one key missing.
+        let cfg = sim_mc("mc-nohash", true, None);
+        let air = rr_sim::medium("mc-nohash");
+        let stop = engine::Stop::default();
+        let run = {
+            let cfg = cfg.clone();
+            let stop = stop.clone();
+            thread::spawn(move || start_stop(&cfg, false, stop))
+        };
+        assert!(
+            until(&mut || air.is_rx(0) && air.is_rx(1), 5_000),
+            "neither simulated board reached RX in 5 s"
+        );
+        assert!(air.inject(0, &mc_frame()), "node 0 is not open");
+        assert!(
+            until(&mut || air.rx_count(0) >= 1, 2_000),
+            "\"in\" did not even hear the frame"
+        );
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            air.aired(1).is_empty(),
+            "an unstampable copy must never reach the air: {:?}",
+            air.aired(1)
+        );
+        stop.request();
+        run.join()
+            .expect("the fabric task")
+            .expect("the fabric ran cleanly to the stop request");
+    }
+
     #[test]
     fn a_stop_request_ends_every_radio_and_the_fabric_returns() {
         let cfg = sim_fabric("fabric-stop");

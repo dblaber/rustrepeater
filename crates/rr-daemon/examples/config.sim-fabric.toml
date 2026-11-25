@@ -14,6 +14,11 @@
 # air: on real hardware you would split the frequencies (see config.fabric.toml)
 # and the shift would be a real frequency-shifted repeater.
 #
+# The MeshCore version of this — two boards on different frequencies, so the
+# shift is a real channel bridge and the copy cannot be heard back — is in
+# `fabric::tests` (`a_meshcore_shift_crosses_radios_with_our_path_hash_appended`),
+# where the byte-level assertions belong.
+#
 # This is a LAB HARNESS, never a fallback. Nothing selects it automatically, a
 # config has to name it, the run banner prints `SIMULATED`, and a frame put on
 # this air can be heard by nothing outside the process. The point is testing the

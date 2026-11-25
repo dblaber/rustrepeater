@@ -554,7 +554,16 @@ for the UI (openhop pattern).
   engine tasks + the bridge) — a Meshtastic broadcast put in front of `up` leaves
   `down` with `hop_limit` decremented, `relay_node` stamped and the encrypted
   payload byte-identical, and both boards then read the copies that come back as
-  duplicates rather than relaying their own echoes (one TX each). A second test
+  duplicates rather than relaying their own echoes (one TX each). The MeshCore
+  side runs on two boards on **different frequencies** (the shape an MC repeater
+  has, and the air model matches frequency, so a copy cannot be heard back):
+  `mc_shift = true` puts the group text out one byte longer with `0xa7` in the
+  flood path and a packet hash that still dedups against the original,
+  `mc_shift = false` moves nothing, and `[mc_relay] path_hash` unset **drops**
+  the copy instead of emitting a path-less flood. Two config guards that only a
+  fabric can hit are now tested too: `[bridge] enabled` with both shifts off is
+  refused, and two radios that resolve to the same transport (for sim, the same
+  `medium`+`node`) are refused before a task starts. A second test
   proves `engine::Stop` ends every radio task, which is also what the new
   `ctl shutdown` sets — a cooperative request the scan loop reads at the top of
   its next iteration, so it leaves through its normal exit path and still does

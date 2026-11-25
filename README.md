@@ -370,7 +370,14 @@ the real fabric (two engine tasks + the bridge) on two simulated boards, puts on
 Meshtastic broadcast in front of `up`, and asserts it leaves `down` with
 `hop_limit` decremented, `relay_node` stamped, the encrypted payload byte-identical — and
 that both boards then read the copies that come back as duplicates instead of
-relaying their own echoes. `rr-radio`'s own sim tests pin the driver against the
+relaying their own echoes. The MeshCore tests use two boards on **different
+frequencies** (the shape a MeshCore repeater actually has, since the air model
+matches frequency and so the copy genuinely cannot be heard back): with
+`mc_shift = true` a group text leaves the far radio one byte longer with our path
+hash appended and a packet hash that still dedups against the original; with
+`mc_shift = false` nothing moves; and with `[mc_relay] path_hash` unset the copy
+is dropped rather than transmitted, because a path-less flood is what storms a
+net. `rr-radio`'s own sim tests pin the driver against the
 same chip: the proven `open_radio` bring-up leaves it on the requested airframe,
 and a frame written with `tx_frame` is what the other board's RX-Done-gated read
 gets back.
