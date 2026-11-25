@@ -103,7 +103,8 @@ are a live repeater advert and its stamped copy, now
 real device (2026-11-25):** a Meshtastic bot on the private `dmb` channel answered
 our `ping` and addressed our node id (fact 22), and a MeshCore client rendered our
 text while its app counted the two repeater copies as one bubble (fact 20 — both
-repeaters now named: `0xb4` Corruptedstack Rep, `0x35` Deadc0de). That capture also
+repeaters now named: `0xb4` Corruptedstack Rep, `0x35` Deadc0de).
+That overnight capture also
 caught a rot bug: `examples/config.scan.toml` had a duplicate `dwell_ms` and did
 not parse at all, so `Config` now has `every_example_config_loads`, which parses
 **and** validates every committed example.
