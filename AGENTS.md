@@ -154,36 +154,46 @@ All in PLAN.md §1.3; highlights that bite hardest:
      at SF11/250 — LDRO-forced-on heard only preamble+hdr-err (0x0024)
      vs 26 decodes with LDRO-off. Our `ldro_auto()` encoding (byte3=1
      when symbol ≥16 ms) matches openhop's `LDRO_ON=0x01`.
- 16. **MeshCore local net runs LDRO-ON at SF11/62.5k** (revised
-     2026-11-24, live bidirectional confirmation): RadioLib 7 has
-     `ldroAuto = true`, so symbols ≥16 ms ⇒ LDRO on; SF11/62.5k gives
-     32.8 ms symbols. Stock MeshCore passes
-     `RADIOLIB_SX126X_SYNC_WORD_PRIVATE` (0x12 -> **0x1424**) and
-     `preambleLengthForSF(11) = 16`. On-air: user received our
-     sync=0x1424 + LDRO-on TX; our RX then decoded 7 GRP_TXT frames
-     (6 MAC-ok) at RSSI −22..−28 dBm / SNR 7.25..8.5 dB. The earlier
-     "LDRO-off / sync 0x3444" capture was an openhop ref-driver artifact
-     — retract it (that retraction covers the *capture*, not SF7 as a net
-     setting — see fact 17).
+ 16. **MeshCore local net = the region standard preset, SF7/62.5k** (revised
+     2026-11-24 evening: a three-slot scan heard `meshcore-us` SF7 rx=6 →
+     mc=6, two MAC-ok `dmb` decrypts ("corruptedstack T114: Ok/Test", RSSI
+     −22 dBm, SNR +12.25 dB, four duplicates deduped) while the SF11 slot on
+     the same frequency heard nothing). Earlier the same day the identical
+     codec path decoded this net at SF11/62.5k LDRO-on (7 GRP_TXT, 6 MAC-ok,
+     RSSI −22..−28 dBm / SNR 7.25..8.5 dB) and the user's device received our
+     sync=0x1424 + LDRO-on TX — so the net's SF is a *user setting* that has
+     changed under us once; print the slot a frame arrived on, never assume.
+     Both decodes used sync 0x1424. RadioLib 7 has `ldroAuto = true`, so LDRO
+     follows the SF (on at SF11/62.5k, off at SF7/62.5k), and MeshCore passes
+     `RADIOLIB_SX126X_SYNC_WORD_PRIVATE` (0x12 -> **0x1424**). The old
+     "LDRO-off / sync 0x3444" openhop capture stays retracted (see fact 17).
  17. **MeshCore's region *standard* preset is SF7/BW62.5, where the preamble
-     is 32** (2026-11-24, upstream source; now the tool default — but the
-     bench's live net is fact 16's SF11, so live MC tests here need
-     `--sf 11`):
+     is 32** (2026-11-24, upstream source; now the tool default, and fact 16
+     confirms the local net runs on it):
      `docs/faq.md` — "USA/Canada (Recommended) preset is 910.525MHz, SF7,
      BW62.5, CR5"; `RadioLibWrappers.h` — `preambleLengthForSF(sf) { return
      sf <= 8 ? 32 : 16; }` and `setParams()` calls `updatePreamble(sf)`, so
      the **preamble belongs to the SF** (16 at SF11, 32 at SF7) — never a
      constant. Sync stays **0x1424** (the sync byte is not part of a region
-     preset) and auto-LDRO is **off** at SF7/62.5k (2.05 ms symbols); SMP
-     fingerprint `8B 07 03 01 00`, packet params `8C 00 20 00 <len> 01 00`.
-     `rr-cli` and the daemon both derive the preamble when it is unstated and
-     move it when the SF changes; fact 16's SF11 net stays one flag away
-     (`--sf 11` / `sf = 11`). Everything (freq/SF/BW/CR/preamble/sync/LDRO) is
-     a flag or a per-slot config key — the preset is a starting point only.
-     **Do not cite the old "openhop decoded MC at SF7" note as evidence for
-     SF7 here**: those captures carried SNR −9.75 dB, below the SF7 demod
-     floor, i.e. false sync on a 2 ms-symbol slot. This bench's only confirmed
-     MC link is fact 16 (SF11/62.5, LDRO on).
+     preset; MeshCore passes `RADIOLIB_SX126X_SYNC_WORD_PRIVATE` in
+     `CustomSX1262.h`) and auto-LDRO is **off** at SF7/62.5k (2.05 ms
+     symbols); SMP fingerprint `8B 07 03 01 00`, packet params
+     `8C 00 20 00 <len> 01 00`. `rr-cli` and the daemon both derive the
+     preamble when it is unstated and move it when the SF changes; an SF11 net
+     stays one flag away (`--sf 11` / `sf = 11`). Everything
+     (freq/SF/BW/CR/preamble/sync/LDRO) is a flag or a per-slot config key —
+     the preset is a starting point only.
+ 18. **An RX-buffer read is only meaningful after an RX-Done** (2026-11-24):
+     SX1262 SRAM on this clone survives the soft reset a new process does, and
+     the last TX frame is still sitting at the buffer offset, so a listener
+     that reads `GetRxBufferStatus`/`ReadBuffer` without gating on
+     `IRQ_RX_DONE` will "decode" the previous run's own transmissions. Proof:
+     the openhop reference listener replayed our earlier `mc-send` frames
+     byte-for-byte (3 distinct, then repeats) at a frozen rssi −115 / snr
+     −9.75 — an SNR below the SF7 demod floor. `engine.rs` and `rr-cli listen`
+     gate on RX_DONE, which is why they correctly said rx=0 while the
+     reference driver "heard" 20 frames. Keep the gate; treat an
+     implausible-for-the-SF SNR or a byte-identical repeat as an artifact.
 
 ## Code map
 

@@ -520,14 +520,25 @@ only as a later power-saving option.
 - **LDRO off** (2.05 ms symbols, and RadioLib `ldroAuto` agrees).
 - Fingerprints: `8B 07 03 01 00` (SF7/62.5/CR5/LDRO-off) and a 37-byte frame
   transmits `8C 00 20 00 25 01 00` (preamble 0x0020 = 32).
-- **Not confirmed on this bench.** The parameters come from MeshCore/RadioLib
-  source; the SF11 net below is the only MC link ever confirmed here, and an
-  SF7/BW62.5 slot on this clone reads `rx=0`/`phy-err=0` on a quiet net. The
-  old note "openhop decoded MeshCore at SF7" is retracted — those captures had
-  SNR −9.75 dB, under the SF7 demod floor, so they were false syncs (a 2 ms
-  symbol slot syncs on noise). Live MC work here: `--sf 11`.
+- **Live-confirmed here on 2026-11-24** by a three-slot scan (MT + MC SF7 +
+  MC SF11 on one radio): the SF7 slot decoded two MAC-ok `dmb` group texts at
+  RSSI −22 dBm / SNR +12.25 dB and deduped four longer copies of them, while
+  the SF11 slot on the same frequency heard nothing. This is also what the
+  tools now default to.
+- Do **not** cite the older "openhop decoded MeshCore at SF7" note for this:
+  those captures were stale RX-buffer reads of our own transmissions (§12),
+  frozen at rssi −115 / snr −9.75.
 
-### MeshCore local net SF11 (live-confirmed 2026-11-24)
+### MeshCore SF11/62.5 (confirmed earlier on 2026-11-24, then superseded)
+
+The same codec path decoded this net at SF11/62.5k LDRO-on earlier the same
+day (7 GRP_TXT, 6 MAC-ok, RSSI −22..−28 dBm, SNR 7.25..8.5 dB) and the user's
+device received our sync-0x1424 LDRO-on TX. The net's SF is a user setting and
+moved to the standard preset, so keep scanning both (the example configs ship
+an `meshcore-us` SF7 slot and a `meshcore-sf11` slot) and print the slot a
+frame arrived on.
+
+Old SF11 parameters, still valid for any net configured that way:
 
 - `910.525 MHz`, SF11, BW 62.5 kHz, CR5 (4/5).
 - Preamble **16** (`preambleLengthForSF(SF>8)`).

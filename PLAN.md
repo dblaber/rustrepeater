@@ -399,21 +399,24 @@ for the UI (openhop pattern).
   received our sync-0x1424 LDRO-on TX, and our RX decoded 7 GRP_TXT
   frames (6 MAC-ok, dmb hash 4D, RSSI −22..−28 dBm). Relay TX
   deliberately NOT enabled (flood-forward risk), see AGENTS.
-  2d-bis **MeshCore default = the region standard preset** (2026-11-24; the
-  bench's live net is still SF11, so live MC runs need `--sf 11`):
-  910.525 MHz **SF7**/BW62.5/CR5, sync 0x1424, LDRO off, preamble derived
-  from the SF (`32` at SF<=8 else 16 — `RadioLibWrappers.h`
-  `preambleLengthForSF`, re-applied by `setParams`). The preamble is no
-  longer a constant anywhere: `Slot.preamble` is optional and derived per
-  airframe, and the CLI moves it when `--sf` changes. Everything remains
-  overridable (`--freq/--sf/--bw/--cr/--preamble/--sync-word/--ldro`, or the
-  same keys per `[[slots]]`), so the live SF11 net is one number away.
-  On-air check at the standard preset: NOT confirmed. 40 s SF11, 170 s SF7,
-  a 12-point sweep (SF7-11 BW62.5, SF7-10 BW500, 906.875/915.0 at SF7) and a
-  sync/LDRO matrix all read `rx=0` with no peer transmitting. The earlier
-  "openhop decoded MC at SF7/BW62.5" observation is **retracted**: SNR
-  −9.75 dB is below the SF7 demod floor, so those were false syncs, and the
-  frames' repeated ciphertext tails point at stale RX-buffer reads.
+  2d-bis **MeshCore default = the region standard preset, live-confirmed**
+  (2026-11-24): 910.525 MHz **SF7**/BW62.5/CR5, sync 0x1424, LDRO off, preamble
+  derived from the SF (`32` at SF<=8 else 16 — `RadioLibWrappers.h`
+  `preambleLengthForSF`, re-applied by `setParams`). The preamble is no longer
+  a constant anywhere: `Slot.preamble` is optional and derived per airframe,
+  and the CLI moves it when `--sf` changes. Everything remains overridable
+  (`--freq/--sf/--bw/--cr/--preamble/--sync-word/--ldro`, or the same keys per
+  `[[slots]]`), so an SF11 net is one number away.
+  Confirmed on air by the scan loop with both MC SFs configured on one radio:
+  the SF7 slot read rx=6 → mc=6 (two MAC-ok `dmb` group texts, "corruptedstack
+  T114: Ok/Test", RSSI −22 dBm, SNR +12.25 dB, plus four `mc dup` at len=38 —
+  the same messages with a repeater's path byte appended, deduped correctly),
+  while the SF11 slot on the same frequency read rx=0. That closes PLAN §4's
+  "MC decode inside the live scan loop" item. Earlier silent windows (40 s
+  SF11, 170 s SF7, a 12-point preset sweep, a sync/LDRO matrix, all `rx=0`)
+  were simply a quiet net. The "openhop decoded MC at SF7" note is retracted
+  for a different reason: those were stale RX-buffer reads of our own
+  transmissions (§12 of `docs/low-level-radio.md`), not RF.
   2e Device selection + SPI backend LANDED (2026-11-24): `rr-cli devices` /
   `rustrepeater devices` list every CH341 with the selector that picks it;
   `--usb bus:addr|port=<path>|serial=<s>` (CLI) and `[radio.usb]
