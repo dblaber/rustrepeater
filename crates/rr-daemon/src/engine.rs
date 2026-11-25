@@ -858,6 +858,8 @@ fn slot_row(s: &Slot) -> server::SlotRow {
             Some(false) => "off".into(),
             None => "auto".into(),
         },
+        sync_word: s.sync_word(),
+        preamble: s.preamble(),
         dwell_ms: s.dwell_ms,
         rx: 0,
         tx: 0,

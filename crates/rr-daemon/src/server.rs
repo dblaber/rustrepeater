@@ -368,6 +368,8 @@ mod tests {
             bw_khz: 250,
             cr: 5,
             ldro: "auto".into(),
+            sync_word: 0x24B4,
+            preamble: 16,
             dwell_ms: 1500,
             rx: 0,
             tx: 0,

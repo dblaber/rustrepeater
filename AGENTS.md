@@ -685,6 +685,10 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
 - Commit small, push to `origin` (https://git.app.da4.org/dmb/rustrepeater.git)
   after every verified milestone — the user asked for regular pushes.
 - Keep `cargo fmt --all` + `cargo clippy --workspace` warning-free.
+- Never gate a commit on `cargo test --workspace | tail` (or `| grep`): a pipeline
+  reports the *last* command's status, so a compile error passes the `&&` and lands
+  on origin — this happened with `f49d48e`. Use `cargo test --workspace 2>&1 | tail`
+  only to read output, and check `${pipestatus[1]}`, or run it unpiped first.
 - `rr-spike` prints `[PASS]`/`[FAIL]` steps; a change to driver code is
   only real when the full probe still prints 6× `[PASS]` on hardware.
 - Update PLAN.md (and this file) whenever a hardware assumption changes.
