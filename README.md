@@ -368,7 +368,8 @@ path = "/tmp/rr-capture.hexl"   # in `replay` script format, flushed per frame
 ```
 
 A capture is a regression fixture: run the daemon against a live net for a
-while, then replay what it heard with no radio at all —
+while, then replay what it heard with no radio at all (one radio per capture,
+as `replay` walks a single scan plan) —
 `cargo run -p rr-daemon -- replay <config.toml> /tmp/rr-capture.hexl`. Real
 captures catch what hand-written fixtures miss (the MeshCore advert-layout bug
 of 2026-11-24 decoded fine against our own fixture, because the fixture had no
