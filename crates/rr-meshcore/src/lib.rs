@@ -125,6 +125,16 @@ impl<'a> Frame<'a> {
     pub fn path_hops(&self) -> usize {
         self.path.len() / self.path_hash_size as usize
     }
+
+    /// The flood path as the entries MeshCore actually appended, each
+    /// `path_hash_size` bytes: `Mesh::routeRecvPacket` writes
+    /// `self_id.copyHashTo(&path[n * hash_size], hash_size)`, and a peer
+    /// resolves one with `Identity::isHashMatch(entry, hash_size)` — so this is
+    /// the shape a hash comparison needs, not the raw byte string.
+    pub fn path_entries(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        // `path_hash_size` is `(path_len >> 6) + 1`, so never zero.
+        self.path.chunks(self.path_hash_size as usize)
+    }
     pub fn type_name(&self) -> &'static str {
         type_name(self.payload_type())
     }

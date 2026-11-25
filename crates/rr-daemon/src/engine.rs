@@ -1017,6 +1017,52 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
 
 /// MeshCore RX: flood-path framing + packet-hash dedup, group-channel
 /// decrypt, adverts → neighbour table, opt-in cross-slot forwarding.
+/// The stamps in `f`'s flood path that are not ours — but only once our own
+/// stamp is in that path at all. That combination is the interesting one: a
+/// flood entry is written by the node that retransmitted, so "ours, then
+/// someone else's" means a peer received a frame we had stamped and put it on
+/// air again. Our own copy coming back (a `same_slot` echo) lists no peers, and
+/// neither does a peer's copy of a frame we never touched.
+fn peer_repeaters(f: &rr_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String> {
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    let sz = f.path_hash_size as usize;
+    if !flood_would_loop(f.path, sz, &own) {
+        return Vec::new();
+    }
+    f.path_entries()
+        .filter(|e| Some(*e) != own.get(..sz))
+        .map(hex::encode)
+        .collect()
+}
+
+/// The repeaters whose copy of *our own* signed advert came back, i.e. nodes that
+/// received a frame we transmitted. `Mesh::onRecvPacket` verifies an advert's
+/// Ed25519 signature before it stores **or forwards** it, so a copy of our advert
+/// is proof that shipped MeshCore firmware received us and accepted our identity —
+/// the strongest one-radio-bench witness there is, and the reason the first one
+/// was worth looking for (AGENTS fact 21: silence after our own TX proves
+/// nothing). Empty unless the frame is a flood copy that carries a stamp.
+fn advert_copied_by(f: &rr_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String> {
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    if f.payload_type() != rr_meshcore::PT_ADVERT || !f.is_flood() {
+        return Vec::new();
+    }
+    // The advertised identity is the payload's public-key prefix (fact 19), and a
+    // 1-byte mesh compares only its leading byte, exactly like `isHashMatch`.
+    let sz = (f.path_hash_size as usize).min(own.len());
+    if sz == 0 || f.payload.get(..sz) != own.get(..sz) {
+        return Vec::new();
+    }
+    f.path_entries()
+        .filter(|e| Some(*e) != own.get(..sz))
+        .map(hex::encode)
+        .collect()
+}
+
 fn handle_mc(ev: RxEv, run: &mut Run) {
     let RxEv {
         cfg,
@@ -1044,16 +1090,54 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     // net has changed under the bench more than once, so a line that does not
     // say where a frame came from cannot be used as evidence (AGENTS fact 16).
     let on = cfg.scan_plan()[slot].name.clone();
+    // Positive witness that our own MeshCore TX reaches the net. A flood path is
+    // written only by a node that put the frame on air (`routeRecvPacket`
+    // appends its own hash before retransmitting), so a path carrying *our*
+    // stamp alongside another node's can only exist because some node received a
+    // frame we had stamped and forwarded it again. This bench has one radio, so
+    // it is the only confirmation available without a second receiver or a human
+    // looking at an app: silence after our own transmit proves nothing (AGENTS
+    // fact 21), and a peer's repeat badge is not observable from here. Checked
+    // before dedup, because a peer's copy has the same packet hash as ours and
+    // would otherwise be swallowed as `mc dup` (fact 20).
+    if f.is_flood() {
+        let mut repeated_by = peer_repeaters(&f, run.own_path_hash);
+        repeated_by.extend(advert_copied_by(&f, run.own_path_hash));
+        repeated_by.dedup();
+        if !repeated_by.is_empty() {
+            emit(
+                sink,
+                "rx-mc",
+                format!(
+                    "    mc tx-witness {} hops={} path={} — repeated on by {}, so our MeshCore \
+                     TX was received",
+                    f.type_name(),
+                    f.path_hops(),
+                    hex::encode(f.path),
+                    repeated_by.join("+")
+                ),
+            );
+        }
+    }
     // Packet-hash seen-ring = upstream `_tables->wasSeen(pkt)`: suppress
     // repeat hearings (flood propagation, re-heard bursts).
     let hash = rr_meshcore::packet_hash(f.payload_type(), f.payload);
     let fresh = run.mc_seen.check_and_record(hash, unix_now());
     if !fresh {
         run.stats.mc_dup += 1;
+        // Same detail as the fresh line, because this is where a peer's copy of
+        // something we transmitted usually lands (the packet hash excludes the
+        // flood path, fact 20) — `len=122` alone did not say whose advert it was.
         emit(
             sink,
             "rx-mc",
-            format!("  mc dup {route} len={} rssi={rssi} slot {on}", frame.len()),
+            format!(
+                "  mc dup {} {route} len={} hops={} path={} rssi={rssi} slot {on}",
+                f.type_name(),
+                frame.len(),
+                f.path_hops(),
+                hex::encode(f.path)
+            ),
         );
         return;
     }
@@ -1516,6 +1600,81 @@ mod tests {
     fn a_stop_not_asked_for_is_never_requested() {
         let stop = Stop::default();
         assert!(!stop.requested(), "Stop::default() runs forever");
+    }
+
+    /// The one-radio bench has no second receiver, so this is how it learns that
+    /// its MeshCore TX reached the net: a flood entry is written only by the node
+    /// that retransmitted, so "our stamp, then someone else's" is a peer
+    /// repeating *us*. Everything the bench could otherwise mistake for that must
+    /// be ruled out by name, which is what the empty cases below are.
+    #[test]
+    fn a_peer_stamping_our_frame_is_recognised_and_our_own_echo_is_not() {
+        let text = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, b"a group text");
+        let own = [0x7d, 0x1b, 0x2c];
+        let ours = rr_meshcore::relay::forward_for_relay(&text, &own).expect("stampable");
+        let on_top_of_ours =
+            rr_meshcore::relay::forward_for_relay(&ours, &[0xb4, 0, 0]).expect("stampable");
+
+        // A repeater put our frame on air and a second one added its own stamp:
+        // the only path shape that proves our transmit was received.
+        let f = rr_meshcore::Frame::parse(&on_top_of_ours).expect("parses");
+        assert_eq!(peer_repeaters(&f, Some(own)), vec!["b4".to_string()]);
+
+        // Our own `same_slot` copy coming back off the air says nothing: nobody
+        // else handled it.
+        let echo = rr_meshcore::Frame::parse(&ours).expect("parses");
+        assert!(peer_repeaters(&echo, Some(own)).is_empty());
+
+        // A peer's copy of a frame we never touched says nothing about our TX.
+        let not_us =
+            rr_meshcore::relay::forward_for_relay(&text, &[0xb4, 0, 0]).expect("stampable");
+        let not_us = rr_meshcore::Frame::parse(&not_us).expect("parses");
+        assert!(peer_repeaters(&not_us, Some(own)).is_empty());
+
+        // No identity armed => no stamp to look for => never claim a witness.
+        assert!(peer_repeaters(&f, None).is_empty());
+    }
+
+    /// The same instrument graded against what two real repeaters put on air about
+    /// thirty seconds after this bench advertised as node `7d1b09` — the frames in
+    /// `examples/airframes-live.hexl`. Each copy names its stamper, and each is
+    /// proof a MeshCore node received a frame we transmitted, because a repeater
+    /// verifies an advert's signature before it stores *or forwards* it (fact 23).
+    /// Before this existed those two frames were logged as `mc dup flood len=122`
+    /// and said nothing.
+    #[test]
+    fn a_copy_of_our_own_advert_names_the_nodes_that_received_our_tx() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
+        let text = std::fs::read_to_string(format!("{dir}/airframes-live.hexl")).expect("fixture");
+        let ours = [0x7d, 0x1b, 0x09];
+        let mut copies = Vec::new();
+        let mut advertised = 0;
+        for line in text.lines().filter_map(|l| l.strip_prefix("mc ")) {
+            let raw = crate::replay::decode_hex(line.trim()).expect("hex");
+            let Some(f) = rr_meshcore::Frame::parse(&raw) else {
+                continue;
+            };
+            if f.payload_type() != rr_meshcore::PT_ADVERT || f.payload.get(..3) != Some(&ours[..]) {
+                continue;
+            }
+            if f.path_hops() == 0 {
+                advertised += 1;
+                assert!(
+                    advert_copied_by(&f, Some(ours)).is_empty(),
+                    "our own zero-hop advert is not evidence about anyone else"
+                );
+            } else {
+                copies.push(advert_copied_by(&f, Some(ours)));
+            }
+            // Someone else's identity in the same slot must not read as ours.
+            assert!(advert_copied_by(&f, Some([0x99, 0x00, 0x00])).is_empty());
+        }
+        assert_eq!(advertised, 1, "the fixture carries our advert once");
+        assert_eq!(
+            copies,
+            vec![vec!["b4".to_string()], vec!["35".to_string()]],
+            "both repeaters on this net copied our advert, and each is named by its stamp"
+        );
     }
 
     /// The bench's real deployment shape — one radio, one MeshCore preset,

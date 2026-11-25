@@ -66,3 +66,33 @@ mc 1501b44dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3
 expect dup
 expect-not dec
 mc 1501354dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d
+
+# OUR OWN advert, and both repeaters' copies of it — captured 2026-11-25 12:28Z,
+# 30 s after the daemon put it on air (`[mc_advertise]`, node 7d1b09).
+#
+# The first frame is the one THIS BENCH transmitted, reconstructed by dropping the
+# stamp byte from the copies; that is sound, because they carry everything from
+# byte 3 on verbatim, including our timestamp and signature.
+#
+# This is the fixture that answers "did our MeshCore TX reach anybody at all",
+# which no amount of local testing can: `Mesh::onRecvPacket` verifies an advert's
+# Ed25519 signature before it stores OR forwards it (fact 23), so a repeater that
+# copied our advert received us and accepted our identity as valid. The engine
+# says so on the air as `mc tx-witness ADVERT hops=1 path=b4 — repeated on by b4`.
+expect ADVERT
+expect adv repeater
+expect node=7d1b09
+expect rustrepeater bench
+mc 11007d1b09d096b43afde458227fc67c2307b0c29121aa7d1c17c4d67c473efe461d746a076b683280c384a446f2b9c2f316215ec458ff4d43c69772226f41700f0804ccc39d0590dc13ac699822784094dbfd697bf64988f3dba6a767b5c4bf593564badb02827275737472657065617465722062656e6368
+
+# Corruptedstack Rep's copy: `path_len` 00 -> 01, path entry `b4` = its own node
+# id (b40142), payload untouched. A duplicate to us by construction (fact 20).
+expect dup
+expect-not adv
+mc 1101b47d1b09d096b43afde458227fc67c2307b0c29121aa7d1c17c4d67c473efe461d746a076b683280c384a446f2b9c2f316215ec458ff4d43c69772226f41700f0804ccc39d0590dc13ac699822784094dbfd697bf64988f3dba6a767b5c4bf593564badb02827275737472657065617465722062656e6368
+
+# Deadc0de's copy of the same advert, stamped `35`, seconds later: two independent
+# nodes received a frame this bench transmitted.
+expect dup
+expect-not adv
+mc 1101357d1b09d096b43afde458227fc67c2307b0c29121aa7d1c17c4d67c473efe461d746a076b683280c384a446f2b9c2f316215ec458ff4d43c69772226f41700f0804ccc39d0590dc13ac699822784094dbfd697bf64988f3dba6a767b5c4bf593564badb02827275737472657065617465722062656e6368
