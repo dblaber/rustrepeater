@@ -478,6 +478,25 @@ only as a later power-saving option.
 
 ## 13. Register/errata details that matter
 
+### Stale RX-buffer reads — the phantom-decode trap (2026-11-24)
+
+`GetRxBufferStatus`/`ReadBuffer` return whatever is in SX1262 SRAM, and on this
+clone that survives the soft reset a new process performs. The last TX frame is
+still sitting at the buffer offset, so a listener that reads the buffer without
+gating on `IRQ_RX_DONE` reports the previous run's own transmissions as incoming
+traffic. Observed with the openhop reference driver: it "decoded" 20 frames
+that were the three `mc-send` frames we had sent minutes earlier, byte-for-byte
+plus repeats, with `GetPacketStatus` frozen at rssi −115 / snr −9.75 — an SNR
+below the SF7 demod floor, so physically impossible as a real SF7 decode.
+
+Rules for this bench:
+
+- Never read the RX buffer unless `IRQ_RX_DONE` fired since the last TX
+  (`engine.rs` and `rr-cli listen` gate on it; that is why they reported
+  `rx=0` while the reference driver "heard" 20 frames).
+- Sanity-check every decode: the SNR must be plausible for the SF, and a
+  byte-identical repeat of the previous frame is an artifact, not a mesh.
+
 - **0x08AC**: boosted RX gain. Standby resets it; re-apply before every
   `SetRx`, plus retention `0x029F = 01 08 AC`.
 - **0x08B5**: sensitivity/RC64 trim. Read, set bit 0 (write observed

@@ -416,7 +416,7 @@ for the UI (openhop pattern).
   SF11, 170 s SF7, a 12-point preset sweep, a sync/LDRO matrix, all `rx=0`)
   were simply a quiet net. The "openhop decoded MC at SF7" note is retracted
   for a different reason: those were stale RX-buffer reads of our own
-  transmissions (§12 of `docs/low-level-radio.md`), not RF.
+  transmissions (stale RX-buffer reads, `docs/low-level-radio.md` §13), not RF.
   2e Device selection + SPI backend LANDED (2026-11-24): `rr-cli devices` /
   `rustrepeater devices` list every CH341 with the selector that picks it;
   `--usb bus:addr|port=<path>|serial=<s>` (CLI) and `[radio.usb]
