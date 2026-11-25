@@ -99,7 +99,11 @@ CRC-failed frames — and MeshCore came back on the **SF7** slot at 07:54Z and
 are a live repeater advert and its stamped copy, now
 `examples/airframes-live.hexl` (hand-curated, unlike the `gen-frames` output in
 `airframes.hexl`) and green under `cargo test` as
-`live_capture_fixture_is_green`. That capture also
+`live_capture_fixture_is_green`. **Both airframes are now peer-confirmed by a
+real device (2026-11-25):** a Meshtastic bot on the private `dmb` channel answered
+our `ping` and addressed our node id (fact 22), and a MeshCore client rendered our
+text while its app counted the two repeater copies as one bubble (fact 20 — both
+repeaters now named: `0xb4` Corruptedstack Rep, `0x35` Deadc0de). That capture also
 caught a rot bug: `examples/config.scan.toml` had a duplicate `dwell_ms` and did
 not parse at all, so `Config` now has `every_example_config_loads`, which parses
 **and** validates every committed example.
