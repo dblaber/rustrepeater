@@ -531,7 +531,19 @@ for the UI (openhop pattern).
   hash that leads with it must decline (and does), while our `0xa7…` forwards the
   same 135-byte frame as a 136-byte copy whose path is `35 a7`.
 
-**Phase 3 — multi-radio fabric** *(started 2026-11-24)*
+**Phase 3 — one radio, many presets** *(re-scoped 2026-11-25; the fabric work
+under it started 2026-11-24)*
+
+> **Scope decision (operator, 2026-11-25):** the normal deployment is **one radio
+> scanning multiple presets** — Meshtastic LongFast, MeshCore SF7, MeshCore SF11,
+> whatever else the operator arms — time-sliced by the scan loop. Two physical
+> radios is a *nice to have*: the fabric (`[[radios]]` + bridge) stays in the tree,
+> tested offline and on `rr-sim`, and nothing more is scheduled against it. That
+> removes the last hardware dependency from the roadmap. What "Phase 3 done" means
+> now is single-radio multi-preset quality: RX coverage across slots, duty honesty
+> per slot, and the identity/relay features working together on one air-busy slot
+> plan.
+
 - 3a Fabric + cross-radio bridge LANDED: `[[radios]]` (named radios, each with
   its own transport/pins) + `radio = "<name>"` on slots; `Config::per_radio()`
   derives **one single-radio Config per radio** so the proven scan loop runs
@@ -601,11 +613,23 @@ for the UI (openhop pattern).
   night's seen-cache would be lost with it. `examples/config.sim-fabric.toml`
   runs the whole thing with zero hardware, and the same path was smoke-tested
   live: `ctl --port 7792 send` → heard on `down` → shifted back, `shutdown`
-  ended both radios cleanly. **Remaining Phase 3:** two *physical* boards on air
-  together (the shift itself, both directions, with real traffic), cross-radio
-  *unicast* policy (declined today: broadcast + floods only), per-radio aggregate
-  view in one socket/WebUI (Phase 4), and `rr-spidev` on real hardware — plus the
-  fabric-aware `replay`, which landed as 3c below.
+  ended both radios cleanly. **Fabric-aware `replay` landed as 3c below.**
+
+  **Deferred with the re-scope** (kept, not deleted): two *physical* boards on air
+  together (the shift itself, both directions, real traffic), cross-radio
+  *unicast* policy (declined today: broadcast + floods only), and cross-radio
+  MT↔MC pairing. The code and its tests stay; the bench has one CH341 and the
+  operator's deployment has one radio.
+
+  **Remaining, single-radio multi-preset:** (a) **RX coverage** — quantify what a
+  2- or 3-slot scan actually hears (a frame whose preamble starts during another
+  slot's dwell is lost; `rr-sim` can measure the loss, and the fix is dwell policy,
+  not more radios); (b) dwell/`rx_timeout` tuning per preset family, since SF11/250
+  and SF7/62.5 have very different symbol and preamble times; (c) `[mc_advertise]`
+  plus `[mc_relay]` and MT relay armed on one slot plan together, under a duty
+  budget, on air; (d) `rr-spidev` on real hardware — an SBC hat *is* the normal
+  one-radio scenario, so this matters more than the fabric did; (e) per-slot views
+  in one socket/WebUI (Phase 4).
 
 - 3c **`replay` speaks fabric** (2026-11-24, same night as `rr-sim`): a
   `[[radios]]` config now drives the real `Plan` + `Bridge` + `route()` over a
@@ -706,7 +730,9 @@ for the UI (openhop pattern).
 3. **"Work with both meshtastic and meshcore"**: per §2.1 — assume isolated
    networks (v1)? Any desire for an app-level bridge?
 4. **Frequency-shift repeater** (same Meshtastic network across two radios/
-   freqs, `[[bridge]]` in sketch) — required for v1, or slot-scanning enough?
+   freqs, `[[bridge]]` in sketch) — **answered 2026-11-25: slot-scanning is
+   enough**; one radio with many presets is the deployment, and the fabric that
+   would do the shift is implemented but out of scope.
 5. **Meshtastic transport expectation**: direct raw-radio control only (needs
    MeshToad-class SPI devices; stock meshtasticd can't do custom CAD/timing),
    with meshtasticd/USB-node integration as a later side-channel — OK?
@@ -728,4 +754,6 @@ for the UI (openhop pattern).
 - Meshtastic firmware changes (2.5→2.7: portnum/role additions) — track
   upstream `device-ui` protos; yayrf-core constants may need refresh.
 - Slot-scan duty cost: scanning 3 slots loses RX on others (YayRF's known
-  trade-off); fabric (multi-radio) is the answer for full-duplex multi-freq.
+  trade-off). **Accepted**, because one radio *is* the deployment (2026-11-25
+  re-scope): the multi-radio fabric would remove the trade-off but is out of
+  scope, so this is managed by dwell policy and by measuring the loss instead.
