@@ -111,7 +111,7 @@ pub fn run() -> Result<()> {
     // parameters, sync word and RX path agree without needing a peer.
     let secs = echo::seconds(&a)?;
     if secs > 0 {
-        println!("listening {secs}s for our own frame (loopback) and live traffic…");
+        println!("listening {secs}s for our own frame (or a relay of it) and live traffic…");
         let (seen, matched) = echo::after_tx(&mut radio, spec.pins.rxen, secs, |f, rssi, snr| {
             let Some(hh) = RadioHeader::decode(f) else {
                 println!("  rx {} B rssi={rssi} snr={snr:.2} (no header)", f.len());
@@ -139,7 +139,7 @@ pub fn run() -> Result<()> {
             println!("[PASS] our frame heard again — TX and RX agree on this slot");
         } else {
             println!(
-                "[INFO] no echo in {secs}s ({seen} other frame(s)) — normal when the \
+                "[INFO] nothing heard in {secs}s ({seen} other frame(s)) — normal if the \
                  antenna radiates into free space; send from a node during this window \
                  to test RX"
             );

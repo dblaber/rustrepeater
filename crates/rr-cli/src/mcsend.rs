@@ -113,7 +113,7 @@ pub fn run() -> Result<()> {
     if secs > 0 {
         let (a16, full) = channel::channel_hash_variants(&secret);
         let hashes = [a16, full.unwrap_or(a16)];
-        println!("listening {secs}s for our own frame (loopback) and live MC traffic…");
+        println!("listening {secs}s for our own frame (or a relay of it) and live MC traffic…");
         let (seen, matched) = echo::after_tx(&mut radio, rxen_pin, secs, |frame, rssi, snr| {
             show(frame, rssi, snr, &chan_name, &secret, hashes);
             frame == sent
@@ -122,9 +122,9 @@ pub fn run() -> Result<()> {
             println!("[PASS] our frame heard again — TX and RX agree on this slot");
         } else {
             println!(
-                "[INFO] no echo in {secs}s ({seen} other frame(s)) — normal when the \
-                 antenna radiates into free space; send from an MC device during this \
-                 window to test RX"
+                "[INFO] nothing heard in {secs}s ({seen} other frame(s)) — normal if the \
+                 antenna radiates into free space and the net is quiet; send from an \
+                 MC device during this window to test RX"
             );
         }
     }
