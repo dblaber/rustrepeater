@@ -1142,9 +1142,16 @@ mt_shift = true
         // proven on air), "down" puts the shift on air, and each then *hears* the
         // other's copy. Those copies have to read as duplicates, not as new
         // traffic — a fabric that relays its own echoes is a storm.
+        //
+        // Predicates here are `>=`, never `==`: this waits on two engine tasks on
+        // a shared machine (the suite runs 12 test binaries at once), and an exact
+        // count in the polling condition can be missed forever — the wait then
+        // burns its whole budget and fails on a run that was actually fine. The
+        // strict form, "exactly one transmit per radio", is asserted below, after
+        // a settle, where a late second transmit still shows up.
         let heard_around = until(
-            &mut || air.rx_count(0) >= 2 && air.rx_count(1) >= 1 && air.tx_count(0) == 1,
-            2_000,
+            &mut || air.rx_count(0) >= 2 && air.rx_count(1) >= 1 && air.tx_count(0) >= 1,
+            6_000,
         );
         assert!(
             heard_around,
@@ -1154,7 +1161,7 @@ mt_shift = true
             air.tx_count(0),
             air.tx_count(1)
         );
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(500));
         for node in 0..2 {
             let aired = air.aired(node);
             assert_eq!(
@@ -1349,10 +1356,13 @@ PATH_HASH
         );
         assert!(air.inject(0, &mc_frame()), "node 0 is not open");
         assert!(
-            until(&mut || air.rx_count(0) >= 1, 2_000),
+            until(&mut || air.rx_count(0) >= 1, 5_000),
             "\"in\" did not even hear the frame"
         );
-        thread::sleep(Duration::from_millis(250));
+        // Settle long enough that a *wrong* transmit would land inside the window:
+        // these two assert nothing was aired, and a 250 ms gap can pass for the
+        // wrong reason on a busy machine.
+        thread::sleep(Duration::from_millis(600));
         assert!(
             air.aired(0).is_empty() && air.aired(1).is_empty(),
             "mc_shift = false must put nothing on either air: {:?} / {:?}",
@@ -1383,10 +1393,13 @@ PATH_HASH
         );
         assert!(air.inject(0, &mc_frame()), "node 0 is not open");
         assert!(
-            until(&mut || air.rx_count(0) >= 1, 2_000),
+            until(&mut || air.rx_count(0) >= 1, 5_000),
             "\"in\" did not even hear the frame"
         );
-        thread::sleep(Duration::from_millis(250));
+        // Settle long enough that a *wrong* transmit would land inside the window:
+        // these two assert nothing was aired, and a 250 ms gap can pass for the
+        // wrong reason on a busy machine.
+        thread::sleep(Duration::from_millis(600));
         assert!(
             air.aired(1).is_empty(),
             "an unstampable copy must never reach the air: {:?}",
