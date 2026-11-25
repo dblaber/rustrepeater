@@ -56,6 +56,17 @@ backend (`c3f881a`); the `devices`/`probe` detectors (`579aeec`). **Scope decisi
 second physical radio is a nice-to-have and is **out of scope** — the fabric stays
 in the tree (offline + `rr-sim` tested) with nothing further scheduled against it,
 which also removes the last roadmap item that needed hardware we do not own.
+**A one-radio MeshCore repeater is now tested end to end** (2026-11-25,
+`engine::tests::a_one_radio_meshcore_repeater_repeats_on_the_air_it_heard_stamped`):
+a `backend = "sim"` daemon with one MeshCore preset, `[mc_relay] same_slot` and
+`path_hash = "auto"` against a seed file the test writes, a peer group text injected
+on that preset, and the copy graded by byte equality with
+`forward_for_relay(frame, keys.path_hash())` — which is itself pinned to two real
+repeaters' captured copies. That is the deployment shape this bench can physically
+be, and until now only its pieces were tested. Its expected log lines are the ones
+we want to see on air: `mc GRP_TXT … slot meshcore-us` then
+`mc fwd GRP_TXT -> slot meshcore-us len=38 hops=1 stamp=<our node id>`.
+
 Phase-3 work is now single-radio multi-preset quality: RX coverage across slots,
 dwell tuning per preset family, MT relay + `[mc_relay]` + `[mc_advertise]` armed
 together on one slot plan, and `rr-spidev` on real hardware (an SBC hat *is* the
