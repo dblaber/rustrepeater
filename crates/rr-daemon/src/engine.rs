@@ -415,34 +415,52 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         if advert.as_ref().is_some_and(|a| a.due(now)) {
             let adv = advert.as_mut().expect("checked by due()");
             let (slot, node) = (adv.slot, adv.node_id());
-            let (frame, ts) = adv.plan_frame(now, unix_now());
-            // emit_frame appends the length and airtime, so the line is the
-            // identity only — an advert's airtime (~0.7 s at SF7/62.5k) is what
-            // gets charged to the slot's duty budget.
-            let line = format!("  mc advert node={node} ts={ts}");
-            match emit_frame(cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line) {
-                Ok((l, s)) => {
-                    idx = s;
-                    adv.note_sent();
-                    if let Some(book) = run.adv.as_mut() {
-                        book.last_ts = ts;
-                        book.next_epoch = adv.next_epoch();
-                        book.sent = adv.sent();
+            // `plan_frame` can refuse to build a frame — our own signature not
+            // verifying is an invariant violation, and putting it on the air
+            // would be a "forged signature" drop on every peer. The schedule has
+            // already advanced either way, so neither path becomes a retry loop.
+            match adv.plan_frame(now, unix_now()) {
+                Ok((frame, ts)) => {
+                    // emit_frame appends the length and airtime, so the line is the
+                    // identity only — an advert's airtime (~0.7 s at SF7/62.5k) is
+                    // what gets charged to the slot's duty budget.
+                    let line = format!("  mc advert node={node} ts={ts}");
+                    match emit_frame(cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line) {
+                        Ok((l, s)) => {
+                            idx = s;
+                            adv.note_sent();
+                            if let Some(book) = run.adv.as_mut() {
+                                book.last_ts = ts;
+                                book.next_epoch = adv.next_epoch();
+                                book.sent = adv.sent();
+                            }
+                            if let Some(sh) = shared {
+                                sh.push_tx("mc-adv", &l);
+                            }
+                            println!("{l}");
+                        }
+                        Err(e) => {
+                            run.stats.tx_err += 1;
+                            if let Some(book) = run.adv.as_mut() {
+                                book.next_epoch = adv.next_epoch();
+                            }
+                            // The interval advances even on failure (plan_frame did
+                            // it): a radio that refuses to transmit must not turn an
+                            // advert schedule into a TX retry loop on the live net.
+                            let line = format!("  mc-adv-err {node} ts={ts}: {e}");
+                            eprintln!("{line}");
+                            if let Some(sh) = shared {
+                                sh.push_tx("mc-adv-err", &line);
+                            }
+                        }
                     }
-                    if let Some(sh) = shared {
-                        sh.push_tx("mc-adv", &l);
-                    }
-                    println!("{l}");
                 }
                 Err(e) => {
                     run.stats.tx_err += 1;
                     if let Some(book) = run.adv.as_mut() {
                         book.next_epoch = adv.next_epoch();
                     }
-                    // The interval advances even on failure (plan_frame did it):
-                    // a radio that refuses to transmit must not turn an advert
-                    // schedule into a TX retry loop on the live net.
-                    let line = format!("  mc-adv-err {node} ts={ts}: {e}");
+                    let line = format!("  mc-adv-err {node}: {e}");
                     eprintln!("{line}");
                     if let Some(sh) = shared {
                         sh.push_tx("mc-adv-err", &line);

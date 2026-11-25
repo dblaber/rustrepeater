@@ -32,10 +32,13 @@ pub const PT_MULTIPART: u8 = 0x0A;
 pub const PT_CONTROL: u8 = 0x0B;
 pub const PT_RAW_CUSTOM: u8 = 0x0F;
 
-const ROUTE_TRANSPORT_FLOOD: u8 = 0x00;
-const ROUTE_FLOOD: u8 = 0x01;
-const ROUTE_DIRECT: u8 = 0x02;
-const ROUTE_TRANSPORT_DIRECT: u8 = 0x03;
+/// Routing nibble of the header byte. Public because anything that builds a
+/// frame has to set it: `[(payload_type << 2) | route]`, and a caller that only
+/// has the payload (an advert signature, say) needs this to finish the packet.
+pub const ROUTE_TRANSPORT_FLOOD: u8 = 0x00;
+pub const ROUTE_FLOOD: u8 = 0x01;
+pub const ROUTE_DIRECT: u8 = 0x02;
+pub const ROUTE_TRANSPORT_DIRECT: u8 = 0x03;
 
 /// Human-readable name for a payload-type nibble.
 pub fn type_name(pt: u8) -> &'static str {

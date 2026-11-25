@@ -184,13 +184,42 @@ impl Advertiser {
     /// timestamp is `max(now, last + 1)`: a peer that already holds a newer
     /// advert drops ours as a replay, so the counter has to move even when the
     /// wall clock does not (a restart, an NTP step backwards).
-    pub fn plan_frame(&mut self, now: Instant, now_epoch: u64) -> (Vec<u8>, u32) {
+    ///
+    /// What comes back is the **on-air packet**, not the advert payload: a
+    /// MeshCore frame is `[(type<<2)|flood][path_len][payload]`, and
+    /// `Keys::advert()` gives only the payload. Handing that straight to the
+    /// radio sends `pubkey[0..2]` in the header's place, which a peer decodes as
+    /// some other payload type with a bogus flood path — silently dropped, and
+    /// the reason the daemon's advert was two bytes shorter than `rr-cli
+    /// mc-advert`'s on the same name.
+    ///
+    /// The bookkeeping advances before the self-check, deliberately: an advert
+    /// that refuses to go out must not turn into a TX retry loop on a live net.
+    pub fn plan_frame(&mut self, now: Instant, now_epoch: u64) -> Result<(Vec<u8>, u32)> {
+        use rr_meshcore::relay::{ADVERT_DATA_OFF, ADVERT_SIG_OFF};
         let ts = now_epoch.max(u64::from(self.last_ts) + 1) as u32;
         self.last_ts = ts;
         self.next_at = now + self.interval;
         self.next_epoch_at = Some(now_epoch.saturating_add(self.interval.as_secs()));
         self.now_epoch = now_epoch;
-        (self.keys.advert(ts, &self.data), ts)
+
+        let blob = self.keys.advert(ts, &self.data);
+        // Same rule as `rr-cli mc-advert`: a wrong message layout is not a
+        // warning on our side, it is a "forged signature" drop on theirs, so we
+        // refuse to spend the airtime rather than transmit it.
+        anyhow::ensure!(
+            identity::verify(
+                &self.keys.pubkey(),
+                ts,
+                &blob[ADVERT_DATA_OFF..],
+                &blob[ADVERT_SIG_OFF..ADVERT_DATA_OFF],
+            ),
+            "our own advert signature did not verify — not transmitting"
+        );
+        Ok((
+            rr_meshcore::build_flood_frame(rr_meshcore::PT_ADVERT, &blob),
+            ts,
+        ))
     }
 
     /// Count a frame that really reached the air. The *schedule* is advanced by
@@ -365,6 +394,57 @@ dwell_ms = 2000
     }
 
     #[test]
+    fn what_leaves_is_a_flood_packet_not_a_bare_advert_payload() {
+        // The bug this guards: `Keys::advert()` returns the *payload*
+        // (pubkey|ts|sig|app_data) and the radio needs the *packet*
+        // (`[(type<<2)|flood][path_len][payload]`). Transmitting the payload put
+        // pubkey[0..2] in the header's place — a peer read a different payload
+        // type with a bogus flood path and dropped it, with nothing on our side
+        // to show but an advert two bytes shorter than `rr-cli mc-advert`'s.
+        let key = tmp("framing");
+        let _ = std::fs::remove_file(&key);
+        let cfg = cfg_with(&key, "interval_s = 3600");
+        let mut adv = Advertiser::from_config(&cfg, None).unwrap().unwrap();
+
+        let (frame, ts) = adv.plan_frame(Instant::now(), 1_795_607_000).unwrap();
+        assert_eq!(
+            frame[0],
+            (rr_meshcore::PT_ADVERT << 2) | rr_meshcore::ROUTE_FLOOD,
+            "header byte: advert, flood-routed"
+        );
+        assert_eq!(frame[1], 0x00, "zero-hop flood path");
+        assert_eq!(
+            frame.len(),
+            rr_meshcore::relay::ADVERT_DATA_OFF + 2 + adv.data.len(),
+            "header + path_len + payload"
+        );
+
+        // And a peer's view of it: parse it the way the scan loop parses air.
+        let f = rr_meshcore::Frame::parse(&frame).expect("a MeshCore node can parse it");
+        assert_eq!(f.payload_type(), rr_meshcore::PT_ADVERT);
+        let (node, name) = {
+            let a = rr_meshcore::relay::parse_advert(f.payload).expect("advert data decodes");
+            (a.node_id(), a.name)
+        };
+        assert_eq!(
+            node,
+            adv.node_id(),
+            "node id is the pubkey prefix, as upstream"
+        );
+        assert_eq!(name.as_deref(), Some("rustrepeater bench"));
+        assert!(
+            identity::verify(
+                &adv.keys.pubkey(),
+                ts,
+                &f.payload[rr_meshcore::relay::ADVERT_DATA_OFF..],
+                &f.payload[rr_meshcore::relay::ADVERT_SIG_OFF..rr_meshcore::relay::ADVERT_DATA_OFF],
+            ),
+            "the signature over the bytes we transmit verifies"
+        );
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
     fn timestamps_only_move_forward_even_when_the_clock_does_not() {
         let key = tmp("ts");
         let _ = std::fs::remove_file(&key);
@@ -377,17 +457,23 @@ dwell_ms = 2000
         // not let us re-issue a timestamp a peer already holds.
         adv.last_ts = 4_000_000_000;
         let now = Instant::now();
-        let (frame, ts) = adv.plan_frame(now, 1_795_600_000);
+        let (frame, ts) = adv.plan_frame(now, 1_795_600_000).unwrap();
         assert_eq!(ts, 4_000_000_001, "strictly newer than the stored one");
-        let (_, ts2) = adv.plan_frame(now, 1_795_600_000);
+        let (_, ts2) = adv.plan_frame(now, 1_795_600_000).unwrap();
         assert_eq!(ts2, ts + 1, "and monotonic within a run too");
 
-        // The frame we scheduled really is a signed advert for this identity.
-        let blob = frame;
-        assert_eq!(&blob[..32], &adv.keys.pubkey()[..]);
-        let adv_data = &blob[rr_meshcore::relay::ADVERT_DATA_OFF..];
+        // The frame we scheduled really is a signed advert for this identity —
+        // read the way a peer reads it, through `Frame::parse`. That matters:
+        // this test used to index the pubkey at `[0..32]`, which is the *header*
+        // once the frame is a real packet, and it is exactly why the
+        // missing-header bug stayed green here while the CLI caught it by length.
+        let f = rr_meshcore::Frame::parse(&frame).expect("a MeshCore node can parse it");
+        assert_eq!(f.payload_type(), rr_meshcore::PT_ADVERT);
+        let payload = f.payload;
+        assert_eq!(&payload[..32], &adv.keys.pubkey()[..]);
+        let adv_data = &payload[rr_meshcore::relay::ADVERT_DATA_OFF..];
         assert_eq!(
-            rr_meshcore::relay::parse_advert(&blob)
+            rr_meshcore::relay::parse_advert(payload)
                 .unwrap()
                 .name
                 .as_deref(),
@@ -397,7 +483,7 @@ dwell_ms = 2000
             &adv.keys.pubkey(),
             ts,
             adv_data,
-            &blob[36..rr_meshcore::relay::ADVERT_DATA_OFF]
+            &payload[rr_meshcore::relay::ADVERT_SIG_OFF..rr_meshcore::relay::ADVERT_DATA_OFF]
         ));
         std::fs::remove_file(&key).ok();
     }
@@ -417,7 +503,7 @@ dwell_ms = 2000
         // past as real time advances, and then `restored.next_epoch > now` stops
         // being true and the test checks the wrong branch.
         let now_epoch = crate::state::unix_now();
-        adv.plan_frame(Instant::now(), now_epoch);
+        adv.plan_frame(Instant::now(), now_epoch).unwrap();
         adv.note_sent();
         assert!(!adv.due(Instant::now() + Duration::from_secs(60)));
         let next = adv.next_epoch();

@@ -471,6 +471,27 @@ All in PLAN.md §1.3; highlights that bite hardest:
      it ever happens *during* a transmit rather than while the bench is being
      touched, the fix is a powered hub or a shorter, thicker cable.
 
+ 27. **An advert payload is not an air frame** (2026-11-25, found in the field by
+     its length): `identity::Keys::advert()` returns the MeshCore **payload**
+     (`pubkey|ts|signature|app_data`). What goes on air is the **packet**:
+     `[(payload_type << 2) | route] [path_len] [payload]`, i.e.
+     `build_flood_frame(PT_ADVERT, &payload)` → `11 00 …`. Handing the payload to
+     `tx_frame` puts `pubkey[0..2]` in the header's place — the type nibble
+     becomes something else and `path_len` claims a 27-entry flood path, so every
+     peer drops it in silence. Symptom, and nothing else: the daemon's advert was
+     **119 bytes** where `rr-cli mc-advert`'s was **121** for the same name. The
+     unit test did not catch it because it indexed the pubkey at `[0..32]`, which
+     is the header once the frame is correct — a test written against the bug.
+     So: every TX path builds its frame through `build_flood_frame`, and a test
+     that inspects a frame goes through `Frame::parse` the way the scan loop and
+     the peer do, never a hardcoded offset into the payload. `rr-sim` cannot catch
+     this class at all — it moves bytes and does not parse MeshCore — so the
+     length comparison against the CLI, or the oracle, is the check.
+ 28. **Compare a TX against the tool that already works before trusting a new
+     path** (2026-11-25): the daemon and the CLI signed identical adverts and only
+     one reached the net. Two independent implementations of the same intent, run
+     against each other, found in one number what no amount of unit testing found.
+
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
