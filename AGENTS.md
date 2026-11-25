@@ -166,7 +166,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
      — retract it (that retraction covers the *capture*, not SF7 as a net
      setting — see fact 17).
  17. **MeshCore's region *standard* preset is SF7/BW62.5, where the preamble
-     is 32** (2026-11-24, upstream source; now the tool default):
+     is 32** (2026-11-24, upstream source; now the tool default — but the
+     bench's live net is fact 16's SF11, so live MC tests here need
+     `--sf 11`):
      `docs/faq.md` — "USA/Canada (Recommended) preset is 910.525MHz, SF7,
      BW62.5, CR5"; `RadioLibWrappers.h` — `preambleLengthForSF(sf) { return
      sf <= 8 ? 32 : 16; }` and `setParams()` calls `updatePreamble(sf)`, so
@@ -178,6 +180,10 @@ All in PLAN.md §1.3; highlights that bite hardest:
      move it when the SF changes; fact 16's SF11 net stays one flag away
      (`--sf 11` / `sf = 11`). Everything (freq/SF/BW/CR/preamble/sync/LDRO) is
      a flag or a per-slot config key — the preset is a starting point only.
+     **Do not cite the old "openhop decoded MC at SF7" note as evidence for
+     SF7 here**: those captures carried SNR −9.75 dB, below the SF7 demod
+     floor, i.e. false sync on a 2 ms-symbol slot. This bench's only confirmed
+     MC link is fact 16 (SF11/62.5, LDRO on).
 
 ## Code map
 

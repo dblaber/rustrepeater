@@ -520,8 +520,12 @@ only as a later power-saving option.
 - **LDRO off** (2.05 ms symbols, and RadioLib `ldroAuto` agrees).
 - Fingerprints: `8B 07 03 01 00` (SF7/62.5/CR5/LDRO-off) and a 37-byte frame
   transmits `8C 00 20 00 25 01 00` (preamble 0x0020 = 32).
-- The parameters come from MeshCore/RadioLib source, not from this bench; the
-  older SF11 net below is what has been confirmed on air from here.
+- **Not confirmed on this bench.** The parameters come from MeshCore/RadioLib
+  source; the SF11 net below is the only MC link ever confirmed here, and an
+  SF7/BW62.5 slot on this clone reads `rx=0`/`phy-err=0` on a quiet net. The
+  old note "openhop decoded MeshCore at SF7" is retracted — those captures had
+  SNR −9.75 dB, under the SF7 demod floor, so they were false syncs (a 2 ms
+  symbol slot syncs on noise). Live MC work here: `--sf 11`.
 
 ### MeshCore local net SF11 (live-confirmed 2026-11-24)
 

@@ -399,7 +399,8 @@ for the UI (openhop pattern).
   received our sync-0x1424 LDRO-on TX, and our RX decoded 7 GRP_TXT
   frames (6 MAC-ok, dmb hash 4D, RSSI −22..−28 dBm). Relay TX
   deliberately NOT enabled (flood-forward risk), see AGENTS.
-  2d-bis **MeshCore default = the region standard preset** (2026-11-24):
+  2d-bis **MeshCore default = the region standard preset** (2026-11-24; the
+  bench's live net is still SF11, so live MC runs need `--sf 11`):
   910.525 MHz **SF7**/BW62.5/CR5, sync 0x1424, LDRO off, preamble derived
   from the SF (`32` at SF<=8 else 16 — `RadioLibWrappers.h`
   `preambleLengthForSF`, re-applied by `setParams`). The preamble is no
@@ -407,9 +408,12 @@ for the UI (openhop pattern).
   airframe, and the CLI moves it when `--sf` changes. Everything remains
   overridable (`--freq/--sf/--bw/--cr/--preamble/--sync-word/--ldro`, or the
   same keys per `[[slots]]`), so the live SF11 net is one number away.
-  On-air check at the standard preset: pending — 40 s SF11, 170 s SF7 and a
-  12-point sweep (SF7-11 at BW62.5, SF7-10 at BW500, 906.875/915.0 at SF7)
-  all heard `rx=0` with no peer transmitting, so it needs a live send.
+  On-air check at the standard preset: NOT confirmed. 40 s SF11, 170 s SF7,
+  a 12-point sweep (SF7-11 BW62.5, SF7-10 BW500, 906.875/915.0 at SF7) and a
+  sync/LDRO matrix all read `rx=0` with no peer transmitting. The earlier
+  "openhop decoded MC at SF7/BW62.5" observation is **retracted**: SNR
+  −9.75 dB is below the SF7 demod floor, so those were false syncs, and the
+  frames' repeated ciphertext tails point at stale RX-buffer reads.
   2e Device selection + SPI backend LANDED (2026-11-24): `rr-cli devices` /
   `rustrepeater devices` list every CH341 with the selector that picks it;
   `--usb bus:addr|port=<path>|serial=<s>` (CLI) and `[radio.usb]
