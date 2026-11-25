@@ -101,10 +101,16 @@ the interval did **not** advertise again (state: `last_ts`/`next_epoch`/`sent=1`
 The bench's identity is node `7d1b09`, name **"rustrepeater bench"** (confirmed
 with the operator), key `~/.config/rustrepeater/mc-identity.key` — and that is now
 also the *default* path for both `mc-advert` and the daemon; a relative default
-had written a private key into the repo root. **On air it still needs the radio**, and the radio is off the
-bus: `usb 3-2: USB disconnect` at 11:15:34Z, port path `3-2`, no root for a
-userspace port reset — it must be physically replugged. `rr-cli devices` printing
-"USB: no devices matched 0x1a86:0x5512" *is* that, not a driver regression.
+had written a private key into the repo root. **CONFIRMED ON AIR 2026-11-25 21:15Z**:
+after a physical replug, `rr-spike` printed 6× `[PASS]` (TxDone in 563 ms), a 30 s
+`mc-listen` at the standard preset heard nothing (`rx=0 phy-err=0` — not even a
+preamble; fact 21, silence is not evidence), and one `mc-advert` as node `7d1b09`
+name **"rustrepeater bench"** made a **new node appear in the operator's MeshCore
+app**. That is shipped MeshCore firmware accepting one of our frames as an
+identity — signature verified, contact stored, name rendered — which is precisely
+what a forwarded flood copy can never show (facts 20/23). The radio had been off
+the bus since a clean disconnect at uptime 8068 s; see fact 26 for why that is not
+a driver bug.
 
 Remaining Phase-2 items are listed in PLAN.md §4 (spidev on real hardware,
 yayrf-sim cross-check needs the absent repos — `rr-sim` covers inject→expect
@@ -390,12 +396,14 @@ All in PLAN.md §1.3; highlights that bite hardest:
      frame proves only that someone heard bits, not that anyone parsed them.
 
  23. **A signed advert is the only MeshCore TX a peer can attribute to us**
-    (2026-11-25, proven offline against MeshCore's own ed25519). Group texts carry
-    no identity, and a forwarded flood copy has the *same packet hash* as the
-    original, so every node that already heard it drops our copy via its `wasSeen`
-    table — which is why "the companions don't see the repeat" is structural, not
-    a bug, and why no clean frequency fixes it (the sender always dedups, and a
-    repeater echo only proves bits arrived). An advert's packet hash has never been
+    (2026-11-25, proven offline against MeshCore's own ed25519 **and then on air**:
+    one `mc-advert` and the operator's app listed node `7d1b09` "rustrepeater
+    bench"). Group texts carry no identity, and a forwarded flood copy has the
+    *same packet hash* as the original, so every node that already heard it drops
+    our copy via its `wasSeen` table — which is why "the companions don't see the
+    repeat" is structural, not a bug, and why no clean frequency fixes it (the
+    sender always dedups, and a repeater echo only proves bits arrived). An
+    advert's packet hash has never been
     seen anywhere, `Mesh::onRecvPacket` verifies its signature before storing *or
     forwarding* it, and a repeater that forwards it puts *its own* path hash on our
     frame: that copy coming back is the deterministic witness. Layout facts that
@@ -433,6 +441,26 @@ All in PLAN.md §1.3; highlights that bite hardest:
     assuming one landing was heard. Poll predicates must be `>=`, never `==`: an
     exact count can be stepped over between polls, and then the wait burns its
     whole budget and fails a run that was actually fine.
+
+ 26. **A bare `USB disconnect` with no error line is the cable or the power, not
+     the stack** (2026-11-25): the bench lost the MeshToad and reported it as
+     `usb 3-2: USB disconnect` at uptime 8068 s. Two seconds later the GPS on the
+     neighbouring port (`3-1`) dropped, and 21 s after that the T-Deck (`3-3`) —
+     three ports of one back-panel cluster inside 21 s, only the one that was
+     physically replugged came back, and the GPS stayed absent for the rest of the
+     day. `dmesg` had **zero** `device descriptor read`, `not accepting address`,
+     `over-current` or xHCI errors all session. Our own failure modes look
+     different: the driver's wedge was busy-timeouts *while still enumerated*, and
+     a transport bug shows as an error-bearing enumeration. So the order of
+     diagnosis for "the radio disappeared" is (a) is a *group* of ports gone — then
+     the wiring or a hub was disturbed, (b) `ls /sys/bus/usb/devices/` and `lsusb`
+     for `1a86`, and remember `rr-cli devices` printing "no devices matched
+     0x1a86:0x5512" *is* an absent device, not a regression, (c) only then suspect
+     software. One real hardware cause to keep in mind: the SX1262 PA at +22 dBm
+     pulls a current spike, so a marginal cable or unpowered hub can brown out the
+     CH341's USB interface mid-TX with exactly this clean-disconnect signature — if
+     it ever happens *during* a transmit rather than while the bench is being
+     touched, the fix is a powered hub or a shorter, thicker cable.
 
 ## Code map
 

@@ -667,9 +667,23 @@ for the UI (openhop pattern).
   message `Mesh::onRecvPacket` builds — our advert **VALID**, a live captured
   repeater advert **VALID** (control: the harness is right independently of our
   signer), a 1-bit-tampered copy **REJECTED**. Frame-level 121 B / 760 ms at
-  SF7/62.5k. **Remaining:** on-air advert, confirmed by the operator's app listing a
-  new node and ideally by a stamped copy coming back; then `[mc_advertise]` can be
-  left on as the bench's MeshCore presence.
+  SF7/62.5k.
+
+  **Done on air (2026-11-25 21:15Z).** After the bench radio was physically
+  replugged (a clean `USB disconnect` that took three ports of one cluster —
+  `AGENTS.md` fact 26), `rr-spike` printed 6× `[PASS]`, a 30 s `mc-listen` at the
+  standard preset heard nothing (`rx=0 phy-err=0`, not even a preamble: silence is
+  not evidence, fact 21), and one `rr-cli mc-advert --name "rustrepeater bench"`
+  (node `7d1b09`, identity `~/.config/rustrepeater/mc-identity.key`, 121 B on air)
+  put a **new node in the operator's MeshCore app**. Shipped firmware verified our
+  Ed25519 signature, stored the contact and rendered the name — the first
+  peer-attributed MeshCore identity from this codebase, and the witness a forwarded
+  flood copy structurally cannot provide. Still unwitnessed: a **third-party
+  forward** of our advert — the 120 s echo window heard `0 other frame(s)`, i.e. the
+  air was silent, no repeater present to stamp it (they advertise on a 2 h timer).
+  That is a bonus and not a prerequisite: a node that appeared already proves
+  parse + verify + store. Next use is `[mc_advertise]` as the bench's standing
+  MeshCore presence.
 
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio
