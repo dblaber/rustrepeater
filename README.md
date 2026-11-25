@@ -17,7 +17,7 @@ radio, time-sliced across slots, with a WebUI planned later.
 | 0 — hardware bring-up | **complete**: 6× `[PASS]` from `rr-spike`, every CH341/SX1262 clone quirk worked around |
 | 1 — single-radio Meshtastic relay | **complete**: TX and RX both verified on air (LongFast, 906.875 MHz) — and a live node answered our `ping` on the private `dmb` channel (2026-11-25), so TX + channel crypto are confirmed by Meshtastic firmware, not only by our own decoder |
 | 2 — multi-slot single radio | **in progress**: MT+MC slots, MeshCore RX codec, companion socket, state persistence. MeshCore **verified bidirectionally** on air with a real client at the SF7 preset (2026-11-25): their group text decoded `mac=ok`, their phone rendered ours, and their app showed one bubble with two repeater repeats — client-side dedup agrees with our packet hash. MeshCore *relay* TX intentionally off (flood-loop risk). The bench is also a **named MeshCore node** now: one signed advert put `rustrepeater bench` (`7d1b09`) in the operator's app, so shipped firmware verified our Ed25519 and stored the contact |
-| 3 — multi-radio fabric | **started**: one task per radio plus the cross-radio bridge (Meshtastic frequency shift, per-slot duty and dedup, own socket/state per radio). Policy and fabric verified offline, **end to end on two simulated boards** (`rr-sim`, no hardware), and live with the second adapter absent; two *physical* boards on air together still to be done |
+| 3 — one radio, many presets | **re-scoped 2026-11-25**: the deployment is one radio scanning several presets (MT LongFast, MeshCore SF7, …), time-sliced by the scan loop — that path is in use daily. The multi-radio fabric (one task per radio + the cross-radio bridge: Meshtastic frequency shift, per-slot duty and dedup, own socket/state per radio) is implemented and verified offline and on two simulated boards, and stays as an extra; **two physical boards on air is out of scope**|
 
 ## Workspace
 
@@ -261,6 +261,11 @@ CS. A worked config ships as
 the transport itself is [`crates/rr-spidev`](crates/rr-spidev/src/lib.rs).
 
 ## Two radios, one process (the fabric)
+
+> **Optional.** One radio scanning many presets is the deployment; two radios are a
+> nice to have (2026-11-25 scope decision). Everything here works and is tested —
+> offline against captures and end to end on `rr-sim` — it is just not what the
+> roadmap aims at, so treat it as available capability rather than the plan.
 
 A second board turns the question from *"should I repeat this?"* into *"may this
 leave on **that** radio?"* — so a second board comes with a second decision

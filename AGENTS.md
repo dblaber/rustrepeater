@@ -51,14 +51,23 @@ CLI is now symmetric per protocol (`mt-send`/`mc-send`,
 `mt-listen`/`mc-listen`, presets in `args::Proto`) and README.md documents
 usage. Per-slot duty accounting, `[neighbours]`, opt-in `[mc_relay]` and
 advert logging landed (`803c544`); device selection + the UNTESTED `rr-spidev`
-backend (`c3f881a`); the `devices`/`probe` detectors (`579aeec`). **Phase 3
+backend (`c3f881a`); the `devices`/`probe` detectors (`579aeec`). **Scope decision 2026-11-25
+(operator):** the normal deployment is **one radio scanning multiple presets**; a
+second physical radio is a nice-to-have and is **out of scope** — the fabric stays
+in the tree (offline + `rr-sim` tested) with nothing further scheduled against it,
+which also removes the last roadmap item that needed hardware we do not own.
+Phase-3 work is now single-radio multi-preset quality: RX coverage across slots,
+dwell tuning per preset family, MT relay + `[mc_relay]` + `[mc_advertise]` armed
+together on one slot plan, and `rr-spidev` on real hardware (an SBC hat *is* the
+one-radio scenario). **Phase 3
 started:** multi-radio fabric — `[[radios]]` + `radio = "<name>"` on slots,
 `Config::per_radio()` derives one single-radio Config per radio so the proven
 scan loop runs N times unchanged; `fabric.rs` = one task per radio + one bridge
 task over bounded non-blocking channels; `bridge.rs` = the cross-radio policy
 (4 guards, digipeater hop rewrite, MC cross-radio opt-in). Policy and fabric are
 verified offline and by live smoke test with the 2nd adapter absent; **two
-physical boards on air together is still to be done.** **MC relay TX is now
+physical boards on air together is deferred, not remaining work (scope decision
+above).** **MC relay TX is now
 verified ON AIR** (2026-11-24, `[mc_relay] enabled`+`path_hash` window): three
 `mc fwd GRP_TXT hops=1/2`, slot 1 `tx=3 tx_ms=942 tx_err=0`, each copy exactly
 1 byte longer than its ingress frame (fact 20), predicted byte-for-byte by
