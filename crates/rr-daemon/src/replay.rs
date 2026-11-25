@@ -328,7 +328,13 @@ pub fn gen(cfg: &Config, out: &Path) -> Result<()> {
         .cloned()
         .context("gen-frames: config needs a meshcore slot")?;
     let forwards = cfg.mc_relay.enabled && mc_names.len() > 1;
-    let fwd = if forwards { "expect mc fwd\n" } else { "" };
+    let fwd = if forwards {
+        // hops=1 is the stamp: a repeater's copy carries our path hash, so the
+        // count goes up by one (Mesh::routeRecvPacket).
+        "expect mc fwd\nexpect hops=1\n"
+    } else {
+        ""
+    };
     let adv_fwd = if forwards && !cfg.mc_relay.adverts {
         "expect fwd skip\n"
     } else {

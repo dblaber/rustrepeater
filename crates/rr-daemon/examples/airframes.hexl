@@ -21,6 +21,7 @@ slot = mc-a
 expect dec
 expect mac=ok
 expect mc fwd
+expect hops=1
 mc 15000a1a31d0bef6a19e0e99aa6ca634402a1fa95555dd561a5029108289c57d53a9468851
 # MC: identical frame again -> packet-hash seen-ring suppresses it
 expect dup

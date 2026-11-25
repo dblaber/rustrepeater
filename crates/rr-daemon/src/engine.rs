@@ -1175,6 +1175,19 @@ fn tx_from_socket(
     let c = &mut run.counts[slot_idx];
     c.tx += 1;
     c.tx_ms += airtime.as_millis() as u64;
+    // MeshCore marks a packet as seen when it transmits it — "in case it is
+    // rebroadcast back to us" (`Mesh.cpp:651`). We must do the same: without it,
+    // the net's repeater copy of our own text arrives as new traffic, decodes a
+    // second time, and with `[mc_relay]` armed gets forwarded again (the copy
+    // carries the *other* repeater's hash, so the path guard cannot catch it).
+    if req.protocol == "meshcore" {
+        if let Some(f) = rr_meshcore::Frame::parse(&frame) {
+            run.mc_seen.check_and_record(
+                rr_meshcore::packet_hash(f.payload_type(), f.payload),
+                unix_now(),
+            );
+        }
+    }
     Ok((
         format!("{line} len={} airtime={:?}", frame.len(), airtime),
         slot_idx,
