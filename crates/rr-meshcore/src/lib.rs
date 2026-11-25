@@ -450,6 +450,8 @@ mod tests {
 pub mod relay {
     use std::collections::VecDeque;
 
+    use crate::Frame;
+
     /// Packet-hash dedup ring with a TTL: `check_and_record` returns true
     /// for a first (or TTL-expired) sighting. Keyed on
     /// [`packet_hash`] (sha256(type||payload)[..8]).
@@ -498,10 +500,68 @@ pub mod relay {
     /// `Identity::isHashMatch` over each entry (live flood relays are
     /// primarily suppressed by the packet-hash seen-table, [`SeenRing`]).
     pub fn flood_would_loop(path: &[u8], path_hash_size: usize, own: &[u8]) -> bool {
-        if path_hash_size == 0 || own.len() != path_hash_size {
+        if path_hash_size == 0 || own.len() < path_hash_size {
             return false;
         }
+        let own = &own[..path_hash_size];
         path.chunks_exact(path_hash_size).any(|h| h == own)
+    }
+
+    /// `MAX_PATH_SIZE`: MeshCore refuses to forward once the path bytes would
+    /// exceed this (`Mesh::routeRecvPacket`).
+    pub const MAX_PATH_BYTES: usize = 64;
+
+    /// A relay's copy of a flood frame: `raw` with **our hash appended to the
+    /// flood path and the hop count bumped**, exactly as
+    /// `Mesh::routeRecvPacket` does ("append this node's hash to 'path'").
+    ///
+    /// Forwarding verbatim is wrong, not merely unfaithful: our hash is the
+    /// only thing that tells the next repeater we already repeated this, so a
+    /// verbatim copy re-floods around us behind [`flood_would_loop`]'s back.
+    /// It also means every node upstream keeps seeing zero-hop copies of what
+    /// we repeated.
+    ///
+    /// Our hash is truncated or, if MeshCore is built with a wider
+    /// `PATH_HASH_SIZE` than ours, takes the leading bytes of it — like
+    /// `Identity::copyHashTo`, which writes a prefix. Returns `None` when the
+    /// frame is not a flood, the count field is full (63), or the path would
+    /// pass [`MAX_PATH_BYTES`].
+    pub fn append_path(raw: &[u8], hash_size: usize, own: &[u8]) -> Option<Vec<u8>> {
+        let f = Frame::parse(raw)?;
+        if !f.is_flood()
+            || hash_size == 0
+            || own.len() < hash_size
+            || f.path_hash_size as usize != hash_size
+        {
+            return None;
+        }
+        let n = f.path_hops();
+        if n >= 63 || (n + 1) * hash_size > MAX_PATH_BYTES {
+            return None;
+        }
+        let mut out = Vec::with_capacity(raw.len() + hash_size);
+        out.push(f.header);
+        if let Some(t) = f.transport {
+            out.extend_from_slice(&t[0].to_le_bytes());
+            out.extend_from_slice(&t[1].to_le_bytes());
+        }
+        // path_len byte: ((size-1) << 6) | count — Packet.h `setPathHashCount`
+        // keeps the size bits and rewrites only the low six.
+        out.push((((hash_size - 1) as u8) << 6) | (n as u8 + 1));
+        out.extend_from_slice(f.path);
+        out.extend_from_slice(&own[..hash_size]);
+        out.extend_from_slice(f.payload);
+        Some(out)
+    }
+
+    /// [`append_path`] sized for a real repeater's output: our path hash, then
+    /// a copy of `raw` carrying it. The frame's own `path_hash_size` decides
+    /// how many bytes we append, so this works on MeshCore's 1-byte default
+    /// (`PATH_HASH_SIZE 1`) as well as a 3-byte mesh — which is exactly why a
+    /// configured hash must be longer than any mesh it may be armed on.
+    pub fn forward_for_relay(raw: &[u8], own: &[u8]) -> Option<Vec<u8>> {
+        let f = Frame::parse(raw)?;
+        append_path(raw, f.path_hash_size as usize, own)
     }
 
     /// MeshCore node ids are a prefix of the advertiser's public key
@@ -653,6 +713,7 @@ pub mod relay {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::{build_flood_frame, PT_GRP_TXT, ROUTE_DIRECT, ROUTE_FLOOD};
 
         #[test]
         fn advert_layout_is_pubkey_ts_sig_then_data() {
@@ -717,6 +778,52 @@ pub mod relay {
                 r.check_and_record([i as u8; 8], 1000 + i);
             }
             assert_eq!(r.len(), 2);
+        }
+
+        #[test]
+        fn relay_copy_appends_our_path_hash() {
+            // A real repeater stamps its own hash into the flood path
+            // (Mesh::routeRecvPacket). MeshCore's default mesh uses 1-byte
+            // hashes, so a 3-byte configured hash contributes its first byte.
+            let raw = build_flood_frame(PT_GRP_TXT, b"hello");
+            let own = [0xA1u8, 0xB2, 0xC3];
+            let out = forward_for_relay(&raw, &own).unwrap();
+            let f = Frame::parse(&out).unwrap();
+            assert_eq!(f.path_hops(), 1);
+            assert_eq!(f.path, &[0xA1]);
+            assert_eq!(f.payload, b"hello", "the payload is not touched");
+            assert_eq!(f.header, raw[0], "same route type and payload type");
+            // Repeating our own copy is now detectable as a loop.
+            assert!(flood_would_loop(f.path, f.path_hash_size as usize, &own));
+            // A wider mesh uses more of the hash.
+            let mut two = vec![(PT_GRP_TXT << 2) | ROUTE_FLOOD, (1 << 6) | 1, 0x34, 0xAA];
+            two.extend_from_slice(b"hi");
+            let out = forward_for_relay(&two, &own).unwrap();
+            let f = Frame::parse(&out).unwrap();
+            assert_eq!(f.path, &[0x34, 0xAA, 0xA1, 0xB2]);
+            assert_eq!(f.path_hash_size, 2);
+            assert_eq!(f.path_hops(), 2);
+        }
+
+        #[test]
+        fn relay_copy_refuses_frames_it_cannot_stamp() {
+            let own = [0xA1u8, 0xB2, 0xC3];
+            // Not a flood: direct/transport-direct frames are not ours to repeat.
+            let direct = [(PT_GRP_TXT << 2) | ROUTE_DIRECT, 0x00, b'x'];
+            assert!(append_path(&direct, 1, &own).is_none());
+            assert!(forward_for_relay(&direct, &own).is_none());
+            // No hash to stamp with.
+            assert!(forward_for_relay(&build_flood_frame(PT_GRP_TXT, b"x"), &[]).is_none());
+            // Path field full at 63 entries.
+            let mut full = vec![(PT_GRP_TXT << 2) | ROUTE_FLOOD, 63];
+            full.extend_from_slice(&[0x99u8; 63]);
+            full.extend_from_slice(b"x");
+            assert!(forward_for_relay(&full, &own).is_none());
+            // MAX_PATH_SIZE: 4-byte hashes fill 64 bytes at 16 entries.
+            let mut wide = vec![(PT_GRP_TXT << 2) | ROUTE_FLOOD, (3 << 6) | 16];
+            wide.extend_from_slice(&[0x99u8; 64]);
+            wide.extend_from_slice(b"x");
+            assert!(forward_for_relay(&wide, &own).is_none());
         }
 
         #[test]

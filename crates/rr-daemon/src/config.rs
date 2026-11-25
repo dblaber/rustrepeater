@@ -122,8 +122,15 @@ pub struct McRelay {
     pub max_hops: usize,
     /// Also forward `ADVERT` floods (they storm harder than chat traffic).
     pub adverts: bool,
-    /// Our 3-byte MeshCore path hash (hex, e.g. "0x1A2B3C") for the
-    /// loop-guard. Without it only the packet-hash seen-ring guards loops.
+    /// Our MeshCore path hash (hex, e.g. `"0x1A2B3C"`), used both for the
+    /// loop-guard and to stamp the copy we transmit. **Required** when
+    /// `enabled`: a copy without our hash looks like a fresh zero-hop flood to
+    /// every other repeater, which is what storms a net.
+    ///
+    /// Only the leading bytes the mesh's on-air hash size uses are compared or
+    /// appended ([`rr_meshcore::relay::forward_for_relay`]) — MeshCore's shipped
+    /// builds use 1-byte path hashes, so on such a mesh this is the first byte
+    /// that identifies us. Keep it three bytes so a wider mesh also works.
     pub path_hash: Option<String>,
 }
 
@@ -795,6 +802,15 @@ impl Config {
                 other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
             }
         }
+        if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
+            anyhow::bail!(
+                "[mc_relay] enabled but path_hash is unset or malformed (want e.g. \
+                 \"0xA7C3F1\"): a forwarded MeshCore copy must carry our flood-path \
+                 hash — a copy without it reads as a fresh zero-hop flood to every \
+                 other repeater, which is exactly the storm this section exists to \
+                 avoid"
+            );
+        }
         let radios = self.radios();
         let names: Vec<&str> = radios.iter().map(|r| r.name.as_str()).collect();
         for (i, n) in names.iter().enumerate() {
@@ -873,6 +889,42 @@ cr = 5
         let cfg: Config = toml::from_str(&text).expect("parses");
         cfg.validate().expect("validates");
         cfg
+    }
+
+    #[test]
+    fn mc_relay_needs_a_path_hash() {
+        // A forwarded MeshCore copy without our hash in the path is a storm
+        // generator, so enabling the forwarder without a hash is a config error.
+        let err = {
+            let cfg: Config = toml::from_str(
+                r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+"#,
+            )
+            .expect("parses");
+            cfg.validate().unwrap_err()
+        };
+        assert!(err.to_string().contains("path_hash"), "{err}");
+        let cfg = parse(
+            r#"
+[mc_relay]
+enabled = true
+path_hash = "0xa7c3f1"
+"#,
+        );
+        assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0xA7, 0xC3, 0xF1]));
+        // Still off by default.
+        assert!(!parse("").mc_relay.enabled);
     }
 
     #[test]

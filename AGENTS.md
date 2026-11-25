@@ -212,7 +212,19 @@ All in PLAN.md §1.3; highlights that bite hardest:
      has none; a relayed advert carries the relay's hash). Group texts carry no
      identity at all. Signature is not verified: names/positions are claims.
      Build test adverts with `relay::build_advert`, and put the real layout in
-     any fixture. See `docs/low-level-radio.md` §14.
+     any fixture. See `docs/low-level-radio.md` (advert payload).
+ 20. **A forwarded MeshCore flood must carry our path hash** (2026-11-24,
+     `Mesh::routeRecvPacket` + `Packet.h`): the copy is the heard frame with our
+     hash **appended to the flood path** and the count bumped. `path_len =
+     ((hash_size-1)<<6)|count`; shipped builds use a **1-byte** hash, so each
+     relay adds one byte, and `MAX_PATH_SIZE` is 64. `relay::forward_for_relay`
+     does the stamp; `[mc_relay] path_hash` is required by `Config::validate`
+     because a verbatim copy is a storm generator (no repeater can see we
+     repeated it, and the hop count never ages). Only the leading byte is used on
+     a 1-byte mesh. Dedup is untouched: the packet hash is type+payload only, so
+     stamped copies still dedup (bench: `len=38` copy of our `len=37` frame →
+     `mc dup`). Upstream loop-detect strictness = one sighting of our hash.
+     See `docs/low-level-radio.md` (flood relaying).
 
 ## Code map
 

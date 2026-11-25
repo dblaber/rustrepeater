@@ -82,6 +82,11 @@ impl TxQueue {
         self.items.len()
     }
 
+    /// Queued items in transmit order, for reporting and tests.
+    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, TxItem> {
+        self.items.iter()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

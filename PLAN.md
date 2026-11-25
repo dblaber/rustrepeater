@@ -465,6 +465,18 @@ for the UI (openhop pattern).
   digipeating since Phase 1 — verified passive on air 2026-11-24 (header
   `[monitor]`, five MT frames heard with `tx=0`, and the `[capture]` file
   replayed offline to five neighbour rows).
+  Arming MC TX surfaced a third bug: the forwarder transmitted the heard frame
+  **verbatim**, but a MeshCore repeater appends its own hash to the flood path and
+  bumps the count (`Mesh::routeRecvPacket`; `path_len = ((size-1)<<6)|count`, and
+  shipped builds use 1-byte hashes so each relay adds one byte). A path-less copy
+  is what storms a net — no other repeater can see we repeated it, and the count
+  the hop limits read never ages — so `relay::forward_for_relay` now stamps the
+  copy, `[mc_relay] path_hash` is required by `Config::validate` (the engine and
+  the fabric both drop an unstampable MC frame instead of transmitting it), and
+  `flood_would_loop` compares our hash as a *prefix* so it actually fires on a
+  1-byte mesh (it could never match a 3-byte hash against 1-byte entries before).
+  Stamping does not disturb dedup: the packet hash covers type+payload only, which
+  is also why a repeater's longer copy of our frame deduped on air.
   `[capture] path = …` now closes the capture→fixture gap: the scan loop
   appends every heard frame in `replay`-script format, so a few minutes on a
   live net becomes a radio-free regression test (`replay <cfg> <capture>`).

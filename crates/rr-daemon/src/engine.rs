@@ -881,6 +881,13 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         run.stats.mc_fwd_drop += 1;
         emit(sink, "tx-mc", format!("    mc fwd skip: {why}"));
     };
+    let Some(own) = run.own_path_hash else {
+        // Without our own hash there is nothing to stamp the copy with, and a
+        // verbatim copy is the one thing that *causes* storms: every repeater
+        // that hears it sees a fresh zero-path flood. Refuse instead.
+        skip("path_hash unset (a copy must carry our hash)", run);
+        return;
+    };
     if f.path_hops() >= rl.max_hops {
         skip("max_hops", run);
         return;
@@ -889,23 +896,27 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         skip("advert (mc_relay.adverts=false)", run);
         return;
     }
-    if let Some(own) = run.own_path_hash {
-        if flood_would_loop(f.path, f.path_hash_size as usize, &own) {
-            skip("own path hash", run);
-            return;
-        }
+    if flood_would_loop(f.path, f.path_hash_size as usize, &own) {
+        skip("own path hash", run);
+        return;
     }
+    // A repeater's copy is the frame with our hash appended to the path and the
+    // hop count bumped (Mesh::routeRecvPacket), not a verbatim replay.
+    let Some(egress) = rr_meshcore::relay::forward_for_relay(frame, &own) else {
+        skip("path full", run);
+        return;
+    };
     let now = Instant::now();
     for eg in cfg.mc_egress_slots(slot) {
         let spec = cfg.slot_radio_spec(cfg.scan_plan()[eg]);
-        let airtime = airtime_of(&spec, frame.len());
+        let airtime = airtime_of(&spec, egress.len());
         if !run.budgets.try_consume(eg, airtime, now) {
             run.stats.budget_drops += 1;
             continue;
         }
         run.queue.push(TxItem {
             priority: Priority::Relay,
-            frame: frame.to_vec(),
+            frame: egress.clone(),
             airtime,
             not_before: now + Duration::from_millis(cfg.relay.backoff_ms),
             slot: eg,
@@ -915,9 +926,10 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             sink,
             "tx-mc",
             format!(
-                "    mc fwd {} -> slot {eg} len={} airtime={:?}",
+                "    mc fwd {} -> slot {eg} len={} hops={} airtime={:?}",
                 f.type_name(),
-                frame.len(),
+                egress.len(),
+                f.path_hops() + 1,
                 airtime
             ),
         );
@@ -991,8 +1003,40 @@ fn queue_shifts(
         let Some(def) = plan.get(sh.slot) else {
             continue;
         };
+        // A MeshCore copy leaving this radio must carry our flood-path hash,
+        // exactly as the single-slot forward path stamps it: a verbatim copy
+        // reads as a fresh zero-hop flood to every repeater on the far air,
+        // which is precisely the storm both guards exist to prevent.
+        let out = match (def.protocol.as_str(), run.own_path_hash) {
+            ("meshcore", Some(own)) => match rr_meshcore::relay::forward_for_relay(&sh.frame, &own)
+            {
+                Some(f) => f,
+                None => {
+                    run.stats.bridge_drop += 1;
+                    emit(
+                        sink,
+                        "tx-mc",
+                        format!("    bridge drop -> slot {} (flood path full)", def.name),
+                    );
+                    continue;
+                }
+            },
+            ("meshcore", None) => {
+                run.stats.bridge_drop += 1;
+                emit(
+                    sink,
+                    "tx-mc",
+                    format!(
+                        "    bridge drop -> slot {} (mc_relay.path_hash unset)",
+                        def.name
+                    ),
+                );
+                continue;
+            }
+            _ => sh.frame,
+        };
         let spec = cfg.slot_radio_spec(def);
-        let airtime = airtime_of(&spec, sh.frame.len());
+        let airtime = airtime_of(&spec, out.len());
         if !run.budgets.try_consume(sh.slot, airtime, now) {
             run.stats.bridge_drop += 1;
             emit(
@@ -1013,10 +1057,10 @@ fn queue_shifts(
         if let Some(k) = sh.mc_key {
             run.mc_seen.check_and_record(k, unix_now());
         }
-        let len = sh.frame.len();
+        let len = out.len();
         run.queue.push(TxItem {
             priority: Priority::Relay,
-            frame: sh.frame,
+            frame: out,
             airtime,
             not_before: now + Duration::from_millis(cfg.relay.backoff_ms),
             slot: sh.slot,

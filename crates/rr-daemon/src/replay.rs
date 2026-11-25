@@ -112,6 +112,14 @@ impl Session {
         self.run.queue.len()
     }
 
+    /// The bytes of every queued TX item, oldest first — what would go out on
+    /// air. Lets a fixture assert on the frame we *transmit*, not just the one
+    /// we heard (a repeater's copy differs from what it heard).
+    #[cfg(test)]
+    pub fn queued_frames(&self) -> Vec<Vec<u8>> {
+        self.run.queue.iter().map(|i| i.frame.clone()).collect()
+    }
+
     pub fn neighbour_rows(&self) -> Vec<crate::neighbours::Neighbour> {
         self.run.neighbours.snapshot()
     }
@@ -442,6 +450,103 @@ seen_ttl_s = 600
         // Only the relayed frame reaches the seen-cache: the repeat is a dedup
         // hit on the same (from, id), and a Skip verdict is never recorded.
         assert_eq!(s.run.seen.len(), 1);
+    }
+
+    #[test]
+    fn mc_forward_stamps_our_path_hash_on_the_copy() {
+        use rr_meshcore::{Frame, PT_GRP_TXT};
+        let cfg: Config = toml::from_str(
+            r#"
+[device]
+name = "test"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[[slots]]
+name = "mc-b"
+protocol = "meshcore"
+freq_hz = 915000000
+bw_khz = 62
+sf = 7
+cr = 5
+[[mc_channels]]
+name = "ut"
+secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
+[mc_relay]
+enabled = true
+max_hops = 3
+path_hash = "0x001122"
+"#,
+        )
+        .unwrap();
+        let mut s = Session::new(cfg).unwrap();
+        s.monitor = false;
+        let frame = rr_meshcore::build_flood_frame(
+            PT_GRP_TXT,
+            &rr_meshcore::channel::build_group_txt(
+                &[0x55u8; 16],
+                "alice",
+                "stamp me",
+                1_700_000_000,
+            ),
+        );
+        let lines = s.inject(0, "mc", &frame);
+        assert!(lines.iter().any(|l| l.contains("mc fwd")), "{lines:?}");
+        let out = s.queued_frames();
+        assert_eq!(out.len(), 1, "one copy, on the other MC slot");
+        let f = Frame::parse(&out[0]).unwrap();
+        // MeshCore's default mesh uses 1-byte path hashes, so our configured
+        // hash contributes its leading byte — and the hop count goes 0 -> 1.
+        assert_eq!(f.path, &[0x00], "the copy carries our hash");
+        assert_eq!(f.path_hops(), 1);
+        let heard = Frame::parse(&frame).unwrap();
+        assert_eq!(f.payload, heard.payload, "payload is not rewritten");
+        assert_eq!(s.queued(), 1);
+    }
+
+    #[test]
+    fn mc_forward_without_a_path_hash_does_not_transmit() {
+        use rr_meshcore::{build_flood_frame, PT_GRP_TXT};
+        let cfg: Config = toml::from_str(
+            r#"
+[device]
+name = "test"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[[slots]]
+name = "mc-b"
+protocol = "meshcore"
+freq_hz = 915000000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+enabled = true
+"#,
+        )
+        .unwrap();
+        let mut s = Session::new(cfg).unwrap();
+        s.monitor = false;
+        let lines = s.inject(0, "mc", &build_flood_frame(PT_GRP_TXT, b"unstampable"));
+        assert!(
+            lines.iter().any(|l| l.contains("path_hash unset")),
+            "{lines:?}"
+        );
+        assert_eq!(s.queued(), 0, "a verbatim copy would storm the net");
+        assert_eq!(s.stats().mc_fwd_drop, 1);
     }
 
     #[test]

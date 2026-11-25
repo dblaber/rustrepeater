@@ -589,6 +589,42 @@ layout proves nothing; build adverts with `relay::build_advert`.
   for a passive repeater), so names and positions are claims, not proof.
   MeshCore's own RX drops an advert whose signature fails.
 
+### MeshCore flood relaying: stamp the path or you are the storm
+
+The flood path sits between the header (plus transport codes, on the scoped
+route types) and the payload. One byte encodes both its width and its length:
+`path_len = ((hash_size - 1) << 6) | count` (`Packet.h`), so
+`getPathHashSize() = (path_len >> 6) + 1` and `getPathHashCount() = path_len & 63`.
+Shipped MeshCore builds set `PATH_HASH_SIZE 1` — **each relay adds one byte** —
+with `MAX_PATH_SIZE 64` as the ceiling.
+
+A repeater's copy is the received frame with **its own hash appended to the path
+and the count bumped**, from `Mesh::routeRecvPacket` ("append this node's hash to
+'path'", then `ACTION_RETRANSMIT_DELAYED`); `rr_meshcore::relay::
+forward_for_relay` mirrors it. Forwarding **verbatim** is not merely unfaithful:
+
+- the hash is the only thing that tells the next repeater we already repeated
+  this frame, so a verbatim copy makes a path-hash loop guard unreachable, and
+- hop limits are read from that same count (`isFloodHopLimitExceeded` compares
+  `getPathHashCount()`), so a verbatim copy never ages and never stops.
+
+That is why `[mc_relay] path_hash` is mandatory (`Config::validate`): with no
+hash to stamp, the daemon declines to forward instead of emitting a path-less
+copy.
+
+- **Dedup is unaffected.** MeshCore's seen-cache key covers the payload type and
+  payload, not the path, so a stamped copy still dedups — and the bench confirms
+  it from the other side: a real repeater's copy of a group text arrived
+  `len=38` against our `len=37` and still logged `mc dup`.
+- **On this net the hash is 1 byte wide**, so the configured `path_hash`
+  contributes its leading byte only (prefix semantics, like
+  `Identity::copyHashTo`). Pick a byte you will not see from a real node: at
+  1-byte width a collision is 1-in-256 per path entry, and we compare strictly —
+  one sighting is a loop, matching upstream `max_loop_strict`. The failure mode
+  of a collision is a dropped forward, never a storm.
+- Hop limits: `max_hops` is compared against the **ingress** count before we
+  stamp, like upstream (`n >= flood_max` → drop).
+
 ### MeshCore SF11/62.5 (confirmed earlier on 2026-11-24, then superseded)
 
 The same codec path decoded this net at SF11/62.5k LDRO-on earlier the same

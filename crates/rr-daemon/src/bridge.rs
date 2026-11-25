@@ -116,7 +116,10 @@ pub enum Reason {
 /// What to do about one candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action<'a> {
-    /// Re-transmit verbatim (MeshCore keeps its own path/routing semantics).
+    /// Re-transmit on that radio/slot. Meshtastic keeps its bytes; a MeshCore
+    /// flood additionally gets our path hash stamped on at the egress radio
+    /// (`rr_meshcore::relay::forward_for_relay`), because a path-less copy is
+    /// what storms a net.
     Forward {
         radio: &'a str,
         slot: &'a str,
@@ -148,7 +151,10 @@ pub struct Policy {
     /// the frame byte-identical for a pure translator.
     pub mt_hop_cost: u8,
     /// Allow MeshCore frames onto another radio (opt-in: MC is flood-routed,
-    /// so this stacks on top of the same-radio flood rules).
+    /// so this stacks on top of the same-radio flood rules). Needs
+    /// `[mc_relay] path_hash` — the egress radio stamps our hash into the flood
+    /// path, and with no hash to stamp it drops the frame rather than transmit
+    /// a path-less copy.
     pub mc_shift: bool,
     /// As `mt_repeats`, for MeshCore.
     pub mc_repeats: u8,
