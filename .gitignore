@@ -6,3 +6,6 @@ tools/usbreset
 
 # MeshCore identity keypairs (private keys)
 *.key
+
+# built by tools/mc-advert-oracle/build.sh
+/tools/mc-advert-oracle/verify
