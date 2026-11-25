@@ -484,10 +484,15 @@ only as a later power-saving option.
 clone that survives the soft reset a new process performs. The last TX frame is
 still sitting at the buffer offset, so a listener that reads the buffer without
 gating on `IRQ_RX_DONE` reports the previous run's own transmissions as incoming
-traffic. Observed with the openhop reference driver: it "decoded" 20 frames
+traffic. Observed with the openhop reference driver: it "decoded" ~20 frames
 that were the three `mc-send` frames we had sent minutes earlier, byte-for-byte
 plus repeats, with `GetPacketStatus` frozen at rssi −115 / snr −9.75 — an SNR
-below the SF7 demod floor, so physically impossible as a real SF7 decode.
+below the SF7 demod floor, so physically impossible as a real decode. Reading
+them as "the net is at SF11, and payload_len 37 instead of 255 is what makes RX
+work" was the wrong inference: a frozen RSSI/SNR and byte-identical repeats of
+our own TX are the signature of a stale buffer, so neither the SF nor a
+required RX payload length follows from them. Our RX keeps `payload_len 0xFF`
+(what Meshtastic and MeshCore's own drivers use) and decodes fine.
 
 Rules for this bench:
 
