@@ -23,11 +23,15 @@ name = "meshcore-us"
 protocol = "meshcore"
 freq_hz = 910_525_000
 bw_khz = 62
-sf = 11
+sf = 7                  # MeshCore region standard (US/Canada): SF7/BW62.5/CR5
 cr = 5
-ldro = "auto"           # RadioLib auto-LDRO: ON at SF11/62.5k (32.8 ms symbols)
+ldro = "auto"           # RadioLib auto-LDRO: OFF here (2.0 ms symbols)
 sync_word = 5156        # 0x1424 = MeshCore/RadioLib private sync 0x12 (0x0740)
-preamble = 16           # MeshCore preambleLengthForSF(SF>8) — 16 symbols
+dwell_ms = 1500
+
+# Older/slower MeshCore nets run SF11 at the same frequency: set `sf = 11`
+# and drop `preamble` — it defaults to MeshCore's own rule (32 at SF<=8,
+# 16 above), which is why it is not spelled out anywhere below.
 dwell_ms = 1500
 
 [duty]

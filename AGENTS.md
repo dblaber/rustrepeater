@@ -163,7 +163,21 @@ All in PLAN.md §1.3; highlights that bite hardest:
      sync=0x1424 + LDRO-on TX; our RX then decoded 7 GRP_TXT frames
      (6 MAC-ok) at RSSI −22..−28 dBm / SNR 7.25..8.5 dB. The earlier
      "LDRO-off / sync 0x3444" capture was an openhop ref-driver artifact
-     — retract it. Old "SF7 net" reports remain retracted.
+     — retract it (that retraction covers the *capture*, not SF7 as a net
+     setting — see fact 17).
+ 17. **MeshCore's region *standard* preset is SF7/BW62.5, where the preamble
+     is 32** (2026-11-24, upstream source; now the tool default):
+     `docs/faq.md` — "USA/Canada (Recommended) preset is 910.525MHz, SF7,
+     BW62.5, CR5"; `RadioLibWrappers.h` — `preambleLengthForSF(sf) { return
+     sf <= 8 ? 32 : 16; }` and `setParams()` calls `updatePreamble(sf)`, so
+     the **preamble belongs to the SF** (16 at SF11, 32 at SF7) — never a
+     constant. Sync stays **0x1424** (the sync byte is not part of a region
+     preset) and auto-LDRO is **off** at SF7/62.5k (2.05 ms symbols); SMP
+     fingerprint `8B 07 03 01 00`, packet params `8C 00 20 00 <len> 01 00`.
+     `rr-cli` and the daemon both derive the preamble when it is unstated and
+     move it when the SF changes; fact 16's SF11 net stays one flag away
+     (`--sf 11` / `sf = 11`). Everything (freq/SF/BW/CR/preamble/sync/LDRO) is
+     a flag or a per-slot config key — the preset is a starting point only.
 
 ## Code map
 
@@ -202,6 +216,7 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `[[radios]]` is set, and sends `monitor`/`run` to the fabric when
   `cfg.is_fabric()`), `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
   `[[slots]]`/`[[mc_channels]]`/`ldro`, `[[radios]]` + `[bridge]`,
+  `Slot::preamble()` (unset ⇒ MT 16, MC 32 at SF≤8 else 16),
   `per_radio()` = one derived Config per radio: `[server] port + n`,
   `path-<radio>.json`), `engine.rs` (relay/monitor scan loop, handle_rx,
   companion-socket TX between dwells; `relay_run_link(…, Option<Link>)` is the
@@ -222,7 +237,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
   generic form), plus `ctl` for the daemon companion socket (`status`,
   `packets --n`, `send [--protocol]`). `args.rs` holds the tiny flag parser
   and `args::Proto` — the two live-confirmed presets (MT 906.875/SF11/250/
-  0x24B4, MC 910.525/SF11/62/0x1424) that every `--freq/--sf/--bw/--cr/
+  0x24B4, MC standard 910.525/SF7/62/0x1424 with the preamble derived from
+  the SF) that every `--freq/--sf/--bw/--cr/
   --preamble/--sync-word/--ldro/--usb` flag can override. Repeatable
   multi-slot listening is still the daemon's job.
 - `crates/rr-spike/src/main.rs` — the lab notebook. `main()` runs the

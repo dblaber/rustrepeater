@@ -423,8 +423,12 @@ pub struct Slot {
     pub bw_khz: u32,
     pub sf: u8,
     pub cr: u8,
-    #[serde(default = "default_preamble")]
-    pub preamble: u16,
+    /// Preamble symbols. Omit it and the default follows the airframe: 16 for
+    /// Meshtastic, MeshCore's own rule (32 at SF<=8, else 16) for MeshCore —
+    /// RadioLib recomputes the preamble from the SF on every `setParams`, so a
+    /// MeshCore slot's preamble belongs to its SF, not to a constant.
+    #[serde(default)]
+    pub preamble: Option<u16>,
     /// LoRa sync-word register value (0x0740, two bytes).
     /// Meshtastic = 0x24B4 (sync byte 0x2B); MeshCore = 0x1424 (byte 0x12).
     #[serde(default = "default_sync_word")]
@@ -448,6 +452,15 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// Effective preamble: as configured, else the airframe's own rule.
+    pub fn preamble(&self) -> u16 {
+        self.preamble
+            .unwrap_or_else(|| match self.protocol.as_str() {
+                "meshcore" => meshcore_preamble(self.sf),
+                _ => 16,
+            })
+    }
+
     /// Effective LDRO for this slot: explicit setting, else auto
     /// (RadioLib/MeshCore enables LDRO automatically when symbols ≥16 ms).
     pub fn ldro(&self) -> Option<bool> {
@@ -467,8 +480,14 @@ fn default_dwell_ms() -> u64 {
     1500
 }
 
-fn default_preamble() -> u16 {
-    16
+/// MeshCore's `RadioLibWrappers.h`: `preambleLengthForSF(sf) { return sf <= 8
+/// ? 32 : 16; }`, applied by `setParams()` on every SF change.
+pub fn meshcore_preamble(sf: u8) -> u16 {
+    if sf <= 8 {
+        32
+    } else {
+        16
+    }
 }
 
 fn default_sync_word() -> u16 {
@@ -532,7 +551,7 @@ impl Config {
             bw_khz: s.bw_khz,
             sf: s.sf,
             cr: s.cr,
-            preamble: s.preamble,
+            preamble: s.preamble(),
             sync_word: s.sync_word,
             ldro: s.ldro(),
         }
@@ -1001,6 +1020,42 @@ cr = 5
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn an_unstated_preamble_follows_the_airframe_and_sf() {
+        let mc = |sf: u8, pin: Option<u16>| {
+            let text = format!(
+                "[radio]\nbackend = \"ch341\"\n[slot]\nname = \"mc\"\nprotocol = \"meshcore\"\nfreq_hz = 910525000\nbw_khz = 62\nsf = {sf}\ncr = 5\n{}",
+                pin.map(|p| format!("preamble = {p}\n")).unwrap_or_default()
+            );
+            let cfg: Config = toml::from_str(&text).expect("parses");
+            cfg.validate().expect("validates");
+            Config::slot_spec(cfg.scan_plan()[0]).preamble
+        };
+        // MeshCore derives the preamble from the SF: 32 at SF<=8, 16 above.
+        assert_eq!(mc(7, None), 32, "region standard preset");
+        assert_eq!(mc(8, None), 32);
+        assert_eq!(mc(9, None), 16);
+        assert_eq!(mc(11, None), 16, "the older narrow net");
+        assert_eq!(mc(7, Some(8)), 8, "an explicit preamble is respected");
+
+        let mt = r#"[radio]
+backend = "ch341"
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 7
+cr = 5
+"#;
+        let cfg: Config = toml::from_str(mt).expect("parses");
+        assert_eq!(
+            Config::slot_spec(cfg.scan_plan()[0]).preamble,
+            16,
+            "Meshtastic's preamble is not SF-derived"
+        );
     }
 
     #[test]

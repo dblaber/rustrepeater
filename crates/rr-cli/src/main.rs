@@ -28,7 +28,8 @@ rr-cli — one-shot MeshToad TX/RX tools (each run re-initialises the radio)
 
 presets (all overridable by flags — see `rr-cli <cmd> --help`):
   MT  906875000 Hz SF11 BW250 CR5 preamble 16 sync 0x24B4 LDRO off
-  MC  910525000 Hz SF11 BW62.5 CR5 preamble 16 sync 0x1424 LDRO on
+  MC  910525000 Hz SF7  BW62.5 CR5 preamble 32 sync 0x1424 LDRO off
+      (MeshCore region standard; an SF11 net is just --sf 11)
 
 example:
   rr-cli mc-listen --mc-secret 'dmb=<b64 secret>' --seconds 120";

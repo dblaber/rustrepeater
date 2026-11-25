@@ -11,6 +11,11 @@ Last verified on air: **2026-11-24** — bidirectional MeshCore link with
 `910.525 MHz / SF11 / BW 62.5 kHz / CR5 / preamble 16 / sync 0x1424 /
 LDRO ON`.
 
+Which MeshCore preset the tools *default* to is a separate question from what
+is verified here: the default is the region **standard** (§14), and SF/BW/CR/
+freq/preamble/sync/LDRO are always configurable per slot or per flag, so a net
+on the older SF11 net above needs one number changed, not a rebuild.
+
 Do not use the private channel keys in this file. They live in the
 gitignored local config, never here.
 
@@ -251,7 +256,8 @@ retention value every time it enters RX.
   **Auto rule:** `symbol_time_ms = 2^sf / bw_khz`.
   LDRO if `>= 16 ms`.
   - SF11/250 → 8.19 ms → **off** (Meshtastic LongFast).
-  - SF11/62.5 → **32.77 ms → ON** (MeshCore local net).
+  - SF11/62.5 → **32.77 ms → ON** (MeshCore's older narrow net).
+  - SF7/62.5 → **2.05 ms → off** (MeshCore region standard).
   RadioLib 7’s `ldroAuto = true` is the source of truth. The clone also
   honours the bit; a forced mismatch gives preamble + header errors.
 
@@ -281,9 +287,13 @@ RadioLib 7 / meshtasticd send **6 bytes**:
 - Before TX, re-issue `0x8C` with the **real payload length** before every
   `WriteBuffer` (0x0E). For RX use `0xFF` (max length). A stale `0xFF` at
   TX time makes the radio send a bogus length and no receiver decodes it.
-- Meshtastic/MeshCore preamble: local MeshCore SF11 uses **16**; stock
-  MeshCore formula is 32 symbols for SF≤8, else 16. Meshtastic LongFast
-  uses 16.
+- Preamble: Meshtastic LongFast uses **16**. MeshCore does not have a fixed
+  preamble — `RadioLibWrappers.h` has
+  `preambleLengthForSF(sf) { return sf <= 8 ? 32 : 16; }` and `setParams()`
+  calls `updatePreamble(sf)`, so the preamble **belongs to the SF**: 16 at
+  SF11, 32 at SF7. Both the CLI and the daemon therefore derive it that way
+  when it is not stated, and an `--sf`/`sf =` change moves it with the SF
+  (state it explicitly to pin it).
 
 ---
 
@@ -498,7 +508,22 @@ only as a later power-saving option.
 - This link worked independently of the MeshCore failure; use it to prove
   the radio/PA/front-end is healthy.
 
-### MeshCore local net (live-confirmed 2026-11-24)
+### MeshCore region standard (the default)
+
+- `910.525 MHz`, SF7, BW 62.5 kHz, CR5 (4/5) — upstream `docs/faq.md`: the
+  USA/Canada (Recommended) preset, and the setting current firmware ships
+  with (“narrow”, since October 2025).
+- Preamble **32** (`preambleLengthForSF(SF<=8)`), so 32 symbols ≈ 66 ms of
+  preamble — long enough that a 1.5 s RX dwell sees the sync word comfortably.
+- Sync register `0x0740 = 14 24` (unchanged — the sync byte is not part of a
+  region preset).
+- **LDRO off** (2.05 ms symbols, and RadioLib `ldroAuto` agrees).
+- Fingerprints: `8B 07 03 01 00` (SF7/62.5/CR5/LDRO-off) and a 37-byte frame
+  transmits `8C 00 20 00 25 01 00` (preamble 0x0020 = 32).
+- The parameters come from MeshCore/RadioLib source, not from this bench; the
+  older SF11 net below is what has been confirmed on air from here.
+
+### MeshCore local net SF11 (live-confirmed 2026-11-24)
 
 - `910.525 MHz`, SF11, BW 62.5 kHz, CR5 (4/5).
 - Preamble **16** (`preambleLengthForSF(SF>8)`).
@@ -573,10 +598,12 @@ Useful checks:
 
 - Read `0x0740` first when a link is deaf. Expect `14 24` for MeshCore,
   `24 B4` for Meshtastic.
-- Confirm the final modulation frame is `8B 0B 03 01 01` for MeshCore
-  SF11/62.5 (LDRO on) and `8B 0B 05 01 00` for LongFast SF11/250 (off).
+- Confirm the final modulation frame is `8B 07 03 01 00` for the MeshCore
+  standard SF7/62.5, `8B 0B 03 01 01` for MeshCore SF11/62.5 (LDRO on) and
+  `8B 0B 05 01 00` for LongFast SF11/250 (off).
 - Confirm TX PacketParams length equals the actual frame length, e.g.
-  `8C 00 10 00 25 01 00` for a 37-byte MC frame with preamble 16.
+  `8C 00 20 00 25 01 00` for a 37-byte MC frame at SF7 (preamble 32), or
+  `8C 00 10 00 25 01 00` with preamble 16.
 - If RX is deaf but the front end was working, check `0x08AC` and the
   re-arm sequence, then sync/LDRO.
 

@@ -83,7 +83,15 @@ Presets:
 | Preset | Freq | SF | BW | CR | Preamble | Sync (`0x0740`) | LDRO |
 |---|---|---|---|---|---|---|---|
 | Meshtastic (US LongFast) | 906 875 000 | 11 | 250 kHz | 5 | 16 | `0x24B4` (`0x2B`) | off (8.2 ms symbols) |
-| MeshCore (local net) | 910 525 000 | 11 | 62.5 kHz | 5 | 16 | `0x1424` (`0x12`) | **on** (32.8 ms symbols) |
+| MeshCore (US/Canada standard) | 910 525 000 | 7 | 62.5 kHz | 5 | 32 | `0x1424` (`0x12`) | off (2.0 ms symbols) |
+
+A preset is only a starting point — every one of those columns is a flag
+(`--freq/--sf/--bw/--cr/--preamble/--sync-word/--ldro`), so a net on another
+SF or frequency is one flag away and needs no rebuild. The MeshCore preset is
+its region **standard** (910.525 MHz SF7/BW62.5/CR5, what current firmware
+ships with); an older narrow net on SF11 is `--sf 11`, and the preamble
+follows the SF by MeshCore's own rule (`32` at SF≤8, `16` above) unless
+`--preamble` says otherwise.
 
 Shared slot flags (all subcommands): `--freq <hz> --sf <n> --bw <khz>
 --cr <n> --preamble <n> --sync-word <hex> --ldro auto|on|off`. Device
@@ -115,6 +123,11 @@ cargo run -p rr-cli -- mc-send --mc-secret 'mychan=<b64-or-hex-secret>' "hello"
 
 # RX + decrypt; several group channels can be armed at once (comma-separated)
 cargo run -p rr-cli -- mc-listen --mc-secret 'a=<secret-a>,b=<secret-b>' --seconds 300
+
+# Not on the standard preset? Override the slot, nothing else changes
+cargo run -p rr-cli -- mc-listen --sf 11 --mc-secret 'mychan=<secret>' --seconds 300
+cargo run -p rr-cli -- mc-listen --freq 915000000 --sf 9 --bw 62 --cr 5 \
+    --mc-secret 'mychan=<secret>' --seconds 300
 ```
 
 `mc-listen` prints every MeshCore frame it syncs (ADVERT, GRP_TXT, PATH, …),
@@ -329,11 +342,11 @@ name = "meshcore-us"
 protocol = "meshcore"
 freq_hz = 910_525_000
 bw_khz = 62
-sf = 11
+sf = 7                    # MeshCore region standard; set 11 for an older net
 cr = 5
-ldro = "auto"             # auto => ON at SF11/62.5k
+ldro = "auto"             # auto => symbols >= 16 ms, so off at SF7, on at SF11
 sync_word = 5156          # 0x1424
-preamble = 16
+# preamble omitted: defaults per airframe (MT 16; MC 32 at SF<=8, else 16)
 dwell_ms = 1500
 
 [server]                  # newline-JSON companion socket on 127.0.0.1

@@ -62,7 +62,7 @@ fn slot_params(s: &Slot) -> LoRaParams {
         bw_khz: s.bw_khz,
         sf: s.sf,
         cr: s.cr,
-        preamble: s.preamble,
+        preamble: s.preamble(),
         payload_len: 0xFF,
         crc: true,
         invert_iq: false,

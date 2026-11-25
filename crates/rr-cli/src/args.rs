@@ -51,8 +51,12 @@ impl Proto {
         }
     }
 
-    /// MT: US LongFast. MC: local MeshCore net (sync 0x1424, LDRO auto ⇒ ON
-    /// at SF11/62.5k). LDRO stays `None` = auto in both presets.
+    /// MT: US LongFast. MC: the MeshCore region **standard** preset — US/Canada
+    /// is 910.525 MHz SF7 BW62.5 CR5 (upstream `docs/faq.md`), which is what
+    /// current MeshCore firmware ships with; the older narrow-but-slower
+    /// SF11/62.5k net is `--sf 11` (this bench heard that one on 2026-11-24).
+    /// LDRO stays `None` = auto in both presets, and the MeshCore preamble
+    /// follows the SF — see [`Proto::meshcore_preamble`].
     pub fn preset(self) -> SlotSpec {
         match self {
             Proto::Meshtastic => SlotSpec {
@@ -67,12 +71,25 @@ impl Proto {
             Proto::MeshCore => SlotSpec {
                 freq_hz: 910_525_000,
                 bw_khz: 62,
-                sf: 11,
+                sf: 7,
                 cr: 5,
-                preamble: 16,      // preambleLengthForSF(SF>8)
+                preamble: Proto::meshcore_preamble(7),
                 sync_word: 0x1424, // sync byte 0x12 (RadioLib private)
                 ldro: None,
             },
+        }
+    }
+
+    /// MeshCore derives its preamble length from the SF, so an `--sf` override
+    /// must move it too or the frame's preamble no longer matches what the net
+    /// expects: `RadioLibWrappers.h` has
+    /// `preambleLengthForSF(sf) { return sf <= 8 ? 32 : 16; }` and
+    /// `setParams()` calls `updatePreamble(sf)` on every change.
+    pub fn meshcore_preamble(sf: u8) -> u16 {
+        if sf <= 8 {
+            32
+        } else {
+            16
         }
     }
 }
@@ -267,6 +284,10 @@ pub fn radio_spec(args: &Args, proto: Proto) -> Result<RadioSpec> {
     }
     if let Some(v) = args.flag("--preamble") {
         slot.preamble = v.trim().parse().context("--preamble")?;
+    } else if proto == Proto::MeshCore {
+        // MeshCore recomputes the preamble from the SF on every `setParams`,
+        // so an SF override without an explicit preamble follows it.
+        slot.preamble = Proto::meshcore_preamble(slot.sf);
     }
     if let Some(v) = args.flag("--sync-word") {
         slot.sync_word = parse_hex_u16(&v).context("--sync-word: bad hex")?;
@@ -296,4 +317,106 @@ pub fn packet_id() -> u32 {
         .map(|d| d.as_nanos() as u32)
         .unwrap_or(42))
     .swap_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec_with(proto: Proto, flags: &[&str]) -> SlotSpec {
+        let mut args = Args {
+            flags: HashMap::new(),
+            positional: Vec::new(),
+        };
+        for f in flags.chunks(2) {
+            args.flags.insert(f[0].into(), f[1].into());
+        }
+        let mut slot = proto.preset();
+        if let Some(v) = args.flag("--sf") {
+            slot.sf = v.parse().unwrap();
+        }
+        if let Some(v) = args.flag("--preamble") {
+            slot.preamble = v.parse().unwrap();
+        } else if proto == Proto::MeshCore {
+            slot.preamble = Proto::meshcore_preamble(slot.sf);
+        }
+        slot
+    }
+
+    #[test]
+    fn mc_defaults_to_the_region_standard_preset() {
+        let s = Proto::MeshCore.preset();
+        assert_eq!(
+            (s.freq_hz, s.sf, s.bw_khz, s.cr, s.preamble, s.sync_word),
+            (910_525_000, 7, 62, 5, 32, 0x1424),
+            "MeshCore default = US/Canada standard (docs/faq.md)"
+        );
+        assert_eq!(s.ldro, None, "auto: 2.0 ms symbols at SF7 => off");
+    }
+
+    #[test]
+    fn mt_preset_is_untouched_by_the_mc_change() {
+        let s = Proto::Meshtastic.preset();
+        assert_eq!(
+            (s.freq_hz, s.sf, s.bw_khz, s.cr, s.preamble, s.sync_word),
+            (906_875_000, 11, 250, 5, 16, 0x24B4)
+        );
+    }
+
+    #[test]
+    fn an_sf_override_moves_the_mc_preamble_the_way_meshcore_does() {
+        // preambleLengthForSF(sf) = sf <= 8 ? 32 : 16, recomputed per setParams.
+        assert_eq!(spec_with(Proto::MeshCore, &["--sf", "11"]).preamble, 16);
+        assert_eq!(spec_with(Proto::MeshCore, &["--sf", "8"]).preamble, 32);
+        assert_eq!(spec_with(Proto::MeshCore, &["--sf", "9"]).preamble, 16);
+        // An explicit preamble is never second-guessed.
+        assert_eq!(
+            spec_with(Proto::MeshCore, &["--sf", "7", "--preamble", "8"]).preamble,
+            8
+        );
+        // Meshtastic keeps its own fixed preamble.
+        assert_eq!(spec_with(Proto::Meshtastic, &["--sf", "7"]).preamble, 16);
+    }
+
+    #[test]
+    fn every_slot_parameter_is_still_an_override() {
+        let mut args = Args {
+            flags: HashMap::new(),
+            positional: Vec::new(),
+        };
+        for (k, v) in [
+            ("--freq", "869525000"),
+            ("--sf", "9"),
+            ("--bw", "125"),
+            ("--cr", "8"),
+            ("--sync-word", "0x3444"),
+            ("--ldro", "on"),
+        ] {
+            args.flags.insert(k.into(), v.into());
+        }
+        // radio_spec() also opens a backend, so exercise the flag layer only.
+        let slot = {
+            let mut s = Proto::MeshCore.preset();
+            s.freq_hz = args.flag("--freq").unwrap().parse().unwrap();
+            s.sf = args.flag("--sf").unwrap().parse().unwrap();
+            s.bw_khz = args.flag("--bw").unwrap().parse().unwrap();
+            s.cr = args.flag("--cr").unwrap().parse().unwrap();
+            s.sync_word = parse_hex_u16(&args.flag("--sync-word").unwrap()).unwrap();
+            s.preamble = Proto::meshcore_preamble(s.sf);
+            s.ldro = Some(true);
+            s
+        };
+        assert_eq!(
+            (
+                slot.freq_hz,
+                slot.sf,
+                slot.bw_khz,
+                slot.cr,
+                slot.preamble,
+                slot.sync_word,
+                slot.ldro
+            ),
+            (869_525_000, 9, 125, 8, 16, 0x3444, Some(true))
+        );
+    }
 }

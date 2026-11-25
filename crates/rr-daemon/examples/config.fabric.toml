@@ -49,11 +49,11 @@ name = "meshcore-us"
 protocol = "meshcore"
 freq_hz = 910_525_000
 bw_khz = 62
-sf = 11
+sf = 7                      # MeshCore region standard (US/Canada); 11 = older net
 cr = 5
-ldro = "auto"               # RadioLib auto-LDRO: ON at SF11/62.5k
+ldro = "auto"               # RadioLib auto-LDRO: off at SF7, on at SF11
 sync_word = 5156            # 0x1424 = MeshCore/RadioLib private sync 0x12
-preamble = 16
+# preamble omitted: MeshCore derives it from the SF (32 at SF<=8, else 16)
 radio = "up"
 
 [[slots]]

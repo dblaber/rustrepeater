@@ -41,8 +41,10 @@ usage: rr-cli listen [flags]     (aliases: rr-cli mt-listen, rr-cli mc-listen)
   --raw              hex-dump every frame
   --debug-phy        also print phy-err (CRC/header) frames, not just count
   --freq <hz> --sf <n> --bw <khz> --cr <n>        (default MT: 906875000/11/250/5,
-                                                  default MC: 910525000/11/62/5)
-  --preamble <n>     preamble symbols            (default: 16 both presets)
+                                                  default MC: 910525000/7/62/5 — the
+                                                  MeshCore US/Canada standard preset)
+  --preamble <n>     preamble symbols            (default: 16 MT; MC follows its own
+                                                  rule for --sf: 32 at SF<=8, else 16)
   --sync-word <hex>  sync register 0x0740 value  (default MT 0x24B4, MC 0x1424)
   --ldro <on|off|auto>                            (default: auto = symbols ≥16 ms)
   --usb <sel>        which radio: 3:7 | port=3-2.4 | serial=ABC (see `devices`)

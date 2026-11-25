@@ -23,10 +23,13 @@ usage: rr-cli mc-send [flags] <text...>
   --mc-name <name>   sender name shown in the message (default: rustrepeater)
   --count <n>        frames to send, unique timestamps (default: 2)
   --gap-ms <n>       gap between frames                  (default: 500)
-  --freq <hz> --sf <n> --bw <khz> --cr <n>       (default: 910525000/11/62/5)
-  --preamble <n>     preamble symbols            (default: 16 = MC preambleLengthForSF(SF>8))
+  --freq <hz> --sf <n> --bw <khz> --cr <n>       (default: 910525000/7/62/5,
+                                                   the MeshCore US/Canada standard preset)
+  --preamble <n>     preamble symbols            (default: MeshCore's own rule for --sf:
+                                                  32 at SF<=8, 16 above; SF11 => 16)
   --sync-word <hex>  sync register 0x0740 value  (default: 0x1424 = MC byte 0x12)
-  --ldro <on|off|auto>                           (default: auto = ON at SF11/62.5k)
+  --ldro <on|off|auto>                           (default: auto = symbols >= 16 ms, so off
+                                                  at SF7/62.5k, on at SF11/62.5k)
   --usb <sel>        which radio: 3:7 | port=3-2.4 | serial=ABC (see `devices`)
   --spi <node>       use an SBC SPI radio instead (/dev/spidev0.0)
   --debug-hex        print the on-air frame";

@@ -387,16 +387,29 @@ for the UI (openhop pattern).
   `[hash1][mac2][ct]`, plaintext `ts4||txttype||"name: msg"`; channel hash
   byte = sha256(secret16)[0]; packet dedup hash = sha256(type||payload)[..8].
   USA preset list (api.meshcore.nz) says 910.525 MHz SF7/62.5k/CR5 — the
-  local net actually runs **SF11** at that frequency.
+  local net runs **SF11** at that frequency (a deliberate user/net setting,
+  not the shipped preset).
   RX path + unit tests landed (`rr-meshcore`, engine `mc` lines,
   `rr-cli listen --protocol meshcore`); on-air MC validation is now
   bidirectional (2026-11-24): local net is **SF11/62.5 LDRO-ON**
   (RadioLib `ldroAuto`, 32.8 ms symbols), sync **0x1424**, preamble 16.
-  The earlier "SF7" / "LDRO-off" / "sync 0x3444" readings were stale
-  artifacts (openhop's driver skips `setSyncWord`); retracted. User
+  The earlier "LDRO-off" / "sync 0x3444" readings were stale artifacts
+  (openhop's driver skips `setSyncWord`); retracted. ("SF7" was never a
+  local-net reading — it is the shipped preset, see below.) User
   received our sync-0x1424 LDRO-on TX, and our RX decoded 7 GRP_TXT
   frames (6 MAC-ok, dmb hash 4D, RSSI −22..−28 dBm). Relay TX
   deliberately NOT enabled (flood-forward risk), see AGENTS.
+  2d-bis **MeshCore default = the region standard preset** (2026-11-24):
+  910.525 MHz **SF7**/BW62.5/CR5, sync 0x1424, LDRO off, preamble derived
+  from the SF (`32` at SF<=8 else 16 — `RadioLibWrappers.h`
+  `preambleLengthForSF`, re-applied by `setParams`). The preamble is no
+  longer a constant anywhere: `Slot.preamble` is optional and derived per
+  airframe, and the CLI moves it when `--sf` changes. Everything remains
+  overridable (`--freq/--sf/--bw/--cr/--preamble/--sync-word/--ldro`, or the
+  same keys per `[[slots]]`), so the live SF11 net is one number away.
+  On-air check at the standard preset: pending — 40 s SF11, 170 s SF7 and a
+  12-point sweep (SF7-11 at BW62.5, SF7-10 at BW500, 906.875/915.0 at SF7)
+  all heard `rx=0` with no peer transmitting, so it needs a live send.
   2e Device selection + SPI backend LANDED (2026-11-24): `rr-cli devices` /
   `rustrepeater devices` list every CH341 with the selector that picks it;
   `--usb bus:addr|port=<path>|serial=<s>` (CLI) and `[radio.usb]
