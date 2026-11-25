@@ -1485,6 +1485,8 @@ fn tx_from_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::advertise;
+    use std::thread;
 
     /// `--seconds` is worth a test because its whole point is what happens *on
     /// the way out*: a timed stop is a `Stop` request, so the loop leaves
@@ -1514,6 +1516,185 @@ mod tests {
     fn a_stop_not_asked_for_is_never_requested() {
         let stop = Stop::default();
         assert!(!stop.requested(), "Stop::default() runs forever");
+    }
+
+    /// The bench's real deployment shape — one radio, one MeshCore preset,
+    /// `same_slot`, `path_hash = "auto"` — driven end to end on a simulated
+    /// board, and graded against *byte equality* with the constructed forward
+    /// rather than against our own counters.
+    ///
+    /// Everything else in this file checks a decision; this checks the whole
+    /// path the operator's third repeat depends on: RX-Done gating, the decode,
+    /// the seen-ring, the stamp, the duty gate, the TX. It also pins two things
+    /// that were both broken today: the slot names no `sync_word`, so the frame
+    /// is only heard at all because the default now follows the protocol (fact
+    /// 30), and the copy's path byte comes from the identity file, which is what
+    /// makes a peer able to name us (fact 29).
+    #[test]
+    fn a_one_radio_meshcore_repeater_repeats_on_the_air_it_heard_stamped() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-same-slot";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        // A seed we know, so the expected stamp is known before the run starts.
+        std::fs::write(
+            &key,
+            rr_meshcore::identity::format_seed_file(&[9u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        let key_s = key.to_string_lossy().into_owned();
+        let state_s = state.to_string_lossy().into_owned();
+        let (keys, created) = advertise::load_or_create_keys(&key).expect("load the identity");
+        assert!(!created, "a seed file we wrote is loaded, not replaced");
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-same-slot"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+adverts = false
+
+[mc_advertise]
+enabled = true
+name = "sim bench"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        // The advert first: it proves the identity loaded, and waiting it out
+        // keeps our injected frame from landing while the board is deaf in TX.
+        let advert = until(&mut || {
+            air.aired(0).iter().any(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+            })
+        });
+        assert!(advert, "the run put no advert on the air");
+        assert!(
+            until(&mut || air.is_rx(0)),
+            "the simulated board never settled into RX"
+        );
+
+        // A fresh group text from someone else, on the armed preset. No channel
+        // secret is configured: forwarding needs none, and that is the point.
+        let secret: Vec<u8> = (0..16u8).collect();
+        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "third repeat", 0);
+        let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+        assert!(air.inject(0, &frame), "node 0 is not open");
+
+        let copies = until(|| !grp_copies(&air, 0).is_empty());
+        assert!(
+            copies,
+            "the forward never went out; the board heard {} frame(s) and aired {}",
+            air.rx_count(0),
+            air.aired(0).len()
+        );
+
+        let got = grp_copies(&air, 0);
+        assert_eq!(got.len(), 1, "exactly one copy, not a burst");
+        let want = rr_meshcore::relay::forward_for_relay(&frame, &keys.path_hash())
+            .expect("the fixture is forwardable");
+        assert_eq!(
+            got[0], want,
+            "our copy is not merely similar to a repeater's — it is the frame a \
+             repeater builds, byte for byte"
+        );
+        let out = rr_meshcore::Frame::parse(&got[0]).expect("the copy parses");
+        assert_eq!(
+            out.path,
+            &keys.path_hash()[..1],
+            "the stamp is our node id's leading byte ({}) — the byte a peer \
+             resolves back to us with `Identity::isHashMatch`",
+            keys.node_id()
+        );
+        assert_eq!(out.path_hops(), 1, "and the count aged with it");
+        assert_eq!(out.payload, &frame[2..], "the payload is untouched");
+
+        // Bounded loop, not a storm: the copy comes back on the same air, and we
+        // have already recorded its packet hash, so it dedups instead of
+        // re-forwarding.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            grp_copies(&air, 0).len(),
+            1,
+            "our own copy came back and was re-forwarded"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+    }
+
+    /// Frames a simulated node transmitted that parse as MeshCore group texts,
+    /// so an advert (which the same run also sends) cannot be mistaken for a
+    /// forward.
+    fn grp_copies(air: &std::sync::Arc<rr_sim::Medium>, node: usize) -> Vec<Vec<u8>> {
+        air.aired(node)
+            .into_iter()
+            .filter(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_GRP_TXT)
+            })
+            .collect()
+    }
+
+    /// Poll like the scan loop does — and with `>=`-style predicates, never an
+    /// exact count that a poll can step over (AGENTS fact 25).
+    fn until(what: impl FnMut() -> bool) -> bool {
+        until_ms(what, 6_000)
+    }
+
+    fn until_ms(mut what: impl FnMut() -> bool, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            if what() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
     }
 
     /// `path_hash = "auto"` resolves against the run's identity, which the scan
