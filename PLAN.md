@@ -644,6 +644,33 @@ for the UI (openhop pattern).
   all, so `Config::every_example_config_loads` now parses **and** validates every
   committed example (gitignored `*.local.*` excluded).
 
+- 3e **MeshCore identity: the bench can now sign adverts** (2026-11-25, offline
+  verified; on air pending the radio). Why this instead of chasing the "companions
+  do not see the repeat" report: a forwarded flood has the **same packet hash** as
+  the original, so every node that heard it — the sender included — drops our copy
+  through its `wasSeen` table. That is firmware behaviour, not our bug (fact 20 +
+  3d's captured pair), and no frequency choice fixes it. An **advert** is the one
+  MeshCore frame whose hash has never been seen, whose signature `Mesh::onRecvPacket`
+  checks *before* storing or forwarding, and which a repeater therefore stamps with
+  **its** path hash when it forwards it: the copy coming back is a deterministic
+  witness that real firmware parsed us.
+  Landed: `rr-meshcore::identity` (`Keys` from seed/random, `advert_message`,
+  `verify`, `advert_data`, `advert`), `rr-cli mc-advert` (identity file `create_new`
+  + `0600`, `--verify-only`, `--echo-seconds`, self-echo filtered so a third
+  repeater's stamp shows as `[PASS]`), and `[mc_advertise]` in the daemon
+  (`name`/`type`/`interval_s`/`key`/`slot`; default off; `monitor` refuses it;
+  `[[radios]]` must name `slot`). The scheduling rule is the **timestamp**, not the
+  interval: a re-advert not strictly newer is dropped as "Possible replay attack",
+  so `last_ts` persists in `[state]` and each advert is `max(now, last+1)`.
+  Witness while the bench radio is off the bus: `tools/mc-advert-oracle/check.sh`
+  compiles `references/meshcore/lib/ed25519` and runs *MeshCore's* verifier over the
+  message `Mesh::onRecvPacket` builds — our advert **VALID**, a live captured
+  repeater advert **VALID** (control: the harness is right independently of our
+  signer), a 1-bit-tampered copy **REJECTED**. Frame-level 121 B / 760 ms at
+  SF7/62.5k. **Remaining:** on-air advert, confirmed by the operator's app listing a
+  new node and ideally by a stamped copy coming back; then `[mc_advertise]` can be
+  left on as the bench's MeshCore presence.
+
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio
   scan) + WS live packets; live noise/RSSI/SNR + airtime charts; JWT auth;

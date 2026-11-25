@@ -32,7 +32,7 @@ radio, time-sliced across slots, with a WebUI planned later.
 | `rr-spidev` | optional `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — **never run on hardware** |
 | `rr-sim` | lab-only `LoraBus` backend: simulated SX1262 chips on a shared in-process air medium, so multi-radio behaviour is testable with zero hardware |
 | `rr-daemon` | the `rustrepeater` binary: `run` (relay) / `monitor` / `tx-test` + companion socket |
-| `rr-cli` | one-shot test tools: `mt-send`, `mc-send`, `mt-listen`, `mc-listen`, `ctl` |
+| `rr-cli` | one-shot test tools: `mt-send`, `mc-send`, `mc-advert`, `mt-listen`, `mc-listen`, `ctl` |
 | `rr-spike` | hardware lab notebook: full bring-up probe + `--cad`/`--modes`/`--tcxo`/`--scan`/`--hyb` |
 
 ## Requirements
@@ -77,6 +77,7 @@ still be overridden by a flag.
 |---|---|
 | `rr-cli mt-send <text...>` | transmit one **Meshtastic** frame (alias: `send`) |
 | `rr-cli mc-send <text...>` | transmit one **MeshCore** group-channel frame |
+| `rr-cli mc-advert` | TX a signed MeshCore advert (makes us a named node) |
 | `rr-cli mt-listen` | RX dump on the Meshtastic slot (alias: `listen`) |
 | `rr-cli mc-listen` | RX dump on the MeshCore slot |
 | `rr-cli listen --protocol <mt\|mc>` | same as the two listen aliases |
@@ -137,6 +138,13 @@ cargo run -p rr-cli -- mc-send --mc-secret 'mychan=<secret>' "hello" --echo-seco
 
 # RX + decrypt; several group channels can be armed at once (comma-separated)
 cargo run -p rr-cli -- mc-listen --mc-secret 'a=<secret-a>,b=<secret-b>' --seconds 300
+
+# The one MeshCore TX a peer can attribute to us: a signed advert. It creates (or
+# reuses) an identity file and asks the net to list us as a node — publishing, so
+# it is a command you run, never something the daemon does on its own.
+cargo run -p rr-cli -- mc-advert --name "rustrepeater bench" --verify-only
+cargo run -p rr-cli -- mc-advert --name "rustrepeater bench" \
+    --key ~/.config/rustrepeater/mc-identity.key --echo-seconds 120
 
 # Not on the standard preset? Override the slot, nothing else changes
 cargo run -p rr-cli -- mc-listen --sf 11 --mc-secret 'mychan=<secret>' --seconds 300
@@ -444,6 +452,15 @@ max_hops = 3              # stop forwarding at this many flood-path entries
 adverts = false           # adverts flood harder than chat; keep off first
 same_slot = false         # forward back out the air it was heard on (see below)
 path_hash = "0xA7C3F1"    # our repeater hash; required when enabled
+
+[mc_advertise]            # originate signed MeshCore adverts — off unless enabled
+enabled = false
+name = "rustrepeater bench"
+type = "repeater"         # or "chat"
+interval_s = 7200         # MeshCore nodes re-advertise every 2 h
+# key = "~/.config/rustrepeater/mc-identity.key"   # created 0600 if missing;
+#                                                   # default: beside [state] path
+# slot = "meshcore-us"    # which MeshCore slot; required in a [[radios]] fabric
 ```
 
 MeshCore forwarding is opt-in because a flood relay that gets it wrong storms a
@@ -466,6 +483,39 @@ should pick one that is not already in use. Capturing the air tells you what is:
 this bench heard repeater hashes `0x35` ("Deadc0de") and `0xb4`
 ("Corruptedstack Rep") on its own net, so it runs `0xA7…` instead. A collision
 costs a dropped forward, never a storm.
+
+`[mc_advertise]` is the other direction: it makes the bench a *named* node. An
+advert is the only MeshCore frame a peer can attribute to anyone — the payload
+opens with our public key and everything after it is Ed25519-signed, and
+`Mesh::onRecvPacket` checks that signature before it stores the contact **and
+before it forwards the packet**. Group texts carry no identity at all, and a
+forwarded flood copy is dropped by the `wasSeen` table of every node that already
+heard the original, so neither can ever appear as "that repeater repeated it".
+If a repeater forwards our advert, the copy that comes back carries *its* path
+hash: that is proof a real MeshCore build parsed us.
+
+The rule that decides whether anyone acts on it is the timestamp, not the
+interval: a node keeps the newest advert per node and drops a re-advert whose
+timestamp is not strictly newer ("Possible replay attack"), so `last_ts` is
+persisted in the `[state]` file and each advert is stamped `max(now, last+1)` —
+a restart cannot emit a frame the whole net silently discards. The interval is
+restored too, and a failing transmit advances the schedule anyway rather than
+retrying into a live net. `monitor` refuses to advertise even when the section
+is enabled, and says so: its contract is `tx=0`. In a `[[radios]]` fabric the
+`slot` must be named, because one identity advertised by every radio is a
+self-inflicted duplicate.
+
+The identity is a private key: `key` is written `create_new` + `0600`, and losing
+it means a new node id, because peers hold the advert the old key signed. Ask for
+one with [rr-cli mc-advert](#meshcore) and keep the file.
+
+To check the signature without radio hardware at all — the question "would a real
+MeshCore build accept this, or call it a forgery?" — run
+[`tools/mc-advert-oracle/check.sh`](tools/mc-advert-oracle/check.sh). It compiles
+the ed25519 from the pinned `references/meshcore` checkout (nothing vendored),
+rebuilds the message bytes the way `Mesh::onRecvPacket` does, and grades three
+vectors: our advert, a live captured repeater advert, and a one-bit-tampered
+copy. It proves the frame, not the radio.
 
 A capture is a regression fixture: run the daemon against a live net for a
 while, then replay what it heard with no radio at all —

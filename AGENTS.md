@@ -84,6 +84,20 @@ now cooperative, not a signal: `engine::Stop` is read at the top of the scan loo
 `--seconds <n>` set it (`Stop::request_after`), so the loop leaves via its normal
 exit path and still does the final `flush_state` — which is why an unattended
 capture is bounded with `monitor cfg.toml --seconds 25200`, not `timeout(1)`.
+**Advert identity landed 2026-11-25** (fact 23): `rr-meshcore::identity` signs and
+verifies MeshCore adverts (our verifier accepts a *live captured* repeater advert,
+which cross-validates the layout and the curve against shipped firmware),
+`rr-cli mc-advert` originates one from a `0600` seed file, and `[mc_advertise]`
+schedules them in the daemon — strictly increasing timestamps persisted in
+`[state]` (a peer drops a re-advert that is not newer), monitor mode refuses them
+even when configured, and a `[[radios]]` fabric must name `slot` so one identity is
+not advertised N times. The offline witness is `tools/mc-advert-oracle/check.sh`:
+MeshCore's own ed25519 accepts our advert and a live captured one, and rejects a
+1-bit-tampered copy. **On air it still needs the radio**, and the radio is off the
+bus: `usb 3-2: USB disconnect` at 11:15:34Z, port path `3-2`, no root for a
+userspace port reset — it must be physically replugged. `rr-cli devices` printing
+"USB: no devices matched 0x1a86:0x5512" *is* that, not a driver regression.
+
 Remaining Phase-2 items are listed in PLAN.md §4 (spidev on real hardware,
 yayrf-sim cross-check needs the absent repos — `rr-sim` covers inject→expect
 meanwhile): the round-robin
@@ -133,6 +147,8 @@ cargo run -p rr-daemon -- monitor cfg.toml --seconds 3600   # bounded capture: s
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
 cargo run -p rr-cli -- mt-send "hello mesh"                       # Meshtastic TX
 cargo run -p rr-cli -- mc-send --mc-secret 'name=<b64>' "hello"   # MeshCore TX
+cargo run -p rr-cli -- mc-advert --name "bench" --verify-only          # build+verify, no TX
+./tools/mc-advert-oracle/check.sh                       # would a MeshCore build accept us?
 cargo run -p rr-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
 cargo run -p rr-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
 cargo run -p rr-cli -- ctl status | packets | nodes | send | shutdown   # daemon socket
@@ -365,6 +381,51 @@ All in PLAN.md §1.3; highlights that bite hardest:
      re-prove TX decodability, use a bot that answers — a repeater echoing our
      frame proves only that someone heard bits, not that anyone parsed them.
 
+ 23. **A signed advert is the only MeshCore TX a peer can attribute to us**
+    (2026-11-25, proven offline against MeshCore's own ed25519). Group texts carry
+    no identity, and a forwarded flood copy has the *same packet hash* as the
+    original, so every node that already heard it drops our copy via its `wasSeen`
+    table — which is why "the companions don't see the repeat" is structural, not
+    a bug, and why no clean frequency fixes it (the sender always dedups, and a
+    repeater echo only proves bits arrived). An advert's packet hash has never been
+    seen anywhere, `Mesh::onRecvPacket` verifies its signature before storing *or
+    forwarding* it, and a repeater that forwards it puts *its own* path hash on our
+    frame: that copy coming back is the deterministic witness. Layout facts that
+    bite: message = `pub_key || ts(u32 LE) || app_data`, no padding; `app_data[0]`
+    flags where `ADV_TYPE_REPEATER = 2` and `ADV_NAME_MASK = 0x80`, so a named
+    repeater advert with no position is `0x82` (the live Corruptedstack advert is
+    `0x92` = name+latlon+repeater); a name is mandatory (`onAdvertRecv` rejects a
+    nameless one) and `isValidName` forbids `[] \ : , ? *`; a re-advert needs a
+    **strictly newer** timestamp or it is dropped as a replay, so `last_ts` is
+    persisted in `[state]` and the next is `max(now, last+1)`.
+    `tools/mc-advert-oracle/check.sh` compiles the ed25519 from
+    `references/meshcore` (not vendored) and runs a node's own verify over our
+    bytes: ours VALID, a live captured advert VALID (control), a 1-bit-tampered
+    copy REJECTED. It grades the frame, not the radio.
+
+ 24. **Do not diagnose through the peer's own device port** (2026-11-25): opening
+    the T-Deck's `/dev/ttyACM0` asserts DTR/RTS, which on an ESP32-S3
+    USB-Serial-JTAG is EN/IO0 — it **reboots the node** (that is where a
+    `reboot reason: Unknown` in its log came from). A no-modem-line open
+    (`O_NOCTTY|O_NONBLOCK`, no `TIOCMBIS`) does not reset it, but its console CLI
+    answers `unknown command` to `ver`/`stats-*`/`help`, so it exposes nothing
+    useful; TCP `:5000` answers no companion frame in any framing tried; and the
+    `[WS] listening port=8765 (plain)` bridge accepts a WebSocket handshake but
+    replies to nothing. The instrument for "did the net accept us" is the
+    **operator's app** (a new node appearing, a repeat count), plus what our own
+    receiver hears. Silence on our side after a transmit is not evidence (fact 21).
+
+ 25. **Do not assert that a simulated frame was heard** (2026-11-25, fabric e2e
+    flaked 1 run in 12): at `speed = 50` a 5 s dwell is ~100 ms of wall clock and
+    two boards triggered by the same frame transmit milliseconds apart, so a board
+    can be legitimately deaf for the other's copy — a half-duplex radio is deaf
+    while it talks, and `rr-sim` models that. Assert what is *causal* (it
+    transmitted, therefore it heard) plus the invariant (exactly one transmit,
+    dedup holds), and when a test needs a repeat, **re-offer** the frame instead of
+    assuming one landing was heard. Poll predicates must be `>=`, never `==`: an
+    exact count can be stepped over between polls, and then the wait burns its
+    whole budget and fails a run that was actually fine.
+
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
@@ -491,6 +552,11 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   SetModulation/SetPacket/sync encodings, register errata, failure→cause
   table. Read it before touching `rr-ch341`/`rr-sx1262`/`rr-radio`; update
   it when you learn something new (probe it in `rr-spike` first).
+- `tools/mc-advert-oracle/` (committed, our own C): compiles the ed25519 from
+  `references/meshcore/lib/ed25519` at build time (nothing vendored) and asks the
+  question our Rust tests cannot — does *MeshCore's* verifier accept the advert
+  *our* signer produces? `./tools/mc-advert-oracle/check.sh` grades three vectors
+  (ours, a live capture, a tampered copy). Same pattern as `tools/openhop-lab/`.
 - `docs/meshtoad/` (committed): MeshToad schematic PDF/txt + bbox.
 
 ## Workflow rules

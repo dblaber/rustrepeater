@@ -563,6 +563,49 @@ Rules for this bench:
   those captures were stale RX-buffer reads of our own transmissions (§13),
   frozen at rssi −115 / snr −9.75.
 
+### MeshCore advert signature: who may speak, and how often
+
+An advert is the only MeshCore frame with an identity attached, so it is the only
+one the firmware treats as an act rather than noise. `Mesh::onRecvPacket` reads
+`pub_key | timestamp | signature | app_data`, rebuilds the message as
+`pub_key || timestamp(4 LE) || app_data` (capped at `MAX_ADVERT_DATA_SIZE`, 32),
+and verifies the signature **before** `onAdvertRecv` stores the contact and
+before `routeRecvPacket` forwards the packet. A bad signature is logged as
+"forged signature" and the frame is dropped without being relayed, so a relayer
+forwarding our advert has, by construction, verified it.
+
+Consequences this bench depends on:
+
+* **The message has no length prefixes and no padding.** Signing `app_data`
+  without the `pub_key || ts` prefix, or big-endian, or padding the payload to 32
+  bytes, each produce a frame that *our* decoder reads fine and every peer calls
+  a forgery.
+* **`app_data[0]` is a flags byte, and the type nibble is small.** Upstream
+  `AdvertDataHelpers.h`: `ADV_TYPE_CHAT = 1`, `ADV_TYPE_REPEATER = 2`,
+  `ADV_LATLON_MASK = 0x10`, `ADV_NAME_MASK = 0x80`. So a repeater advert with a
+  name and no position is `0x82`; the live "Corruptedstack Rep" advert on this
+  bench's net is `0x92` (name + latlon + repeater). Both are type `2`.
+* **A name is mandatory.** `BaseChatMesh::onAdvertRecv` rejects an advert whose
+  `AdvertDataParser` is invalid *or* which carries no name, so `[mc_advertise]`
+  without a usable name is a config error here rather than a silent non-advert.
+  `isValidName` rejects `[ ] \ : , ? *` (the apps use those as syntax).
+* **A re-advert needs a strictly newer timestamp**, or the peer logs "Possible
+  replay attack" and ignores it. That is why the last timestamp we signed is
+  persisted and the next is `max(now, last + 1)`: a restart inside the same
+  second, or an NTP step backwards, would otherwise emit a frame the whole net
+  discards.
+* **A peer ignores an advert whose `pub_key` is its own** (`self_id.matches`), so
+  a node never sees its own advert — but a *second* radio on the bench does, and
+  that echo is a real TX/RX agreement check.
+
+`tools/mc-advert-oracle/check.sh` proves the frame offline: it compiles the
+ed25519 from `references/meshcore` (not vendored — restore the reference tree
+first) and runs the same `ed25519_verify` a node runs, over the message
+`Mesh::onRecvPacket` builds. Our advert: VALID. A live captured repeater advert:
+VALID (the control — the harness is right independently of our signer). The same
+frame with one bit of `app_data` flipped: REJECTED. Airtime is still the open
+question; that oracle grades the frame, not the radio.
+
 ### MeshCore advert payload — identity first, name last
 
 `PAYLOAD_TYPE_ADVERT` is **not** the flags-first advert blob. MeshCore prepends

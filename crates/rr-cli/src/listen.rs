@@ -161,12 +161,16 @@ fn show_frame(radio: &mut rr_radio::Radio, dec: Option<&Dec>, raw: bool) -> bool
         if h.channel_hash == *hash && frame.len() > HEADER_LEN {
             let plain = crypto::encrypt_channel(psk, h.from, h.id, &frame[HEADER_LEN..]);
             if let Some((portnum, payload)) = crypto::data_decode(&plain) {
-                let text = String::from_utf8_lossy(&payload);
-                let shown = if text
-                    .chars()
-                    .all(|c| c.is_ascii_graphic() || c.is_whitespace())
-                {
-                    format!("{:?}", text.trim_end())
+                // Hex only for bytes no terminal can show. Meshtastic payloads
+                // are routinely UTF-8 with emoji (the bot reply that proved our
+                // TX was decoded is `@!f00d1a2b 🏓PONG`), and the old rule —
+                // "all ASCII or dump hex" — turned every such message into a
+                // wall of hex, which reads like a decode failure.
+                let printable = payload
+                    .iter()
+                    .all(|b| !b.is_ascii_control() || b.is_ascii_whitespace());
+                let shown = if printable {
+                    format!("{:?}", String::from_utf8_lossy(&payload).trim_end())
                 } else {
                     format!("{}B {}", payload.len(), hex(&payload))
                 };
