@@ -707,7 +707,17 @@ under it started 2026-11-24)*
   air was silent, no repeater present to stamp it (they advertise on a 2 h timer).
   That is a bonus and not a prerequisite: a node that appeared already proves
   parse + verify + store. Next use is `[mc_advertise]` as the bench's standing
-  MeshCore presence.
+  MeshCore presence — and standing presence earned its keep immediately: the
+  daemon's advert was **119 bytes** where the CLI's was **121**, because
+  `plan_frame` handed the advert *payload* to the radio instead of the *packet*
+  (`[(PT_ADVERT<<2)|route][path_len][payload]`), so peers were silently dropping
+  it while our own test suite stayed green (the test indexed the pubkey at
+  `[0..32]`, which is the header on a correct frame). Fixed through
+  `build_flood_frame` + a `Frame::parse`-level test + a self-verify before TX; the
+  corrected advert is 121 B on air and MeshCore's own verifier accepts those exact
+  bytes. Lesson written up as AGENTS facts 27/28: grade a new TX path against the
+  tool that already works, because two implementations disagreeing by two bytes is
+  the cheapest witness there is.
 
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio

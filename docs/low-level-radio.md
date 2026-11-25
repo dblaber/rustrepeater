@@ -603,8 +603,19 @@ ed25519 from `references/meshcore` (not vendored — restore the reference tree
 first) and runs the same `ed25519_verify` a node runs, over the message
 `Mesh::onRecvPacket` builds. Our advert: VALID. A live captured repeater advert:
 VALID (the control — the harness is right independently of our signer). The same
-frame with one bit of `app_data` flipped: REJECTED. Airtime is still the open
-question; that oracle grades the frame, not the radio.
+frame with one bit of `app_data` flipped: REJECTED. Airtime is 121 B / 760 ms at
+SF7/62.5k, measured on air.
+
+**Payload vs frame.** `Keys::advert()` (and `relay::build_advert`) produce the
+*payload*: `pub_key | timestamp | signature | app_data`. The thing that goes on
+air is the *packet*: `[(payload_type << 2) | route] [path_len] [payload]`, i.e.
+`build_flood_frame(PT_ADVERT, &payload)` → leading bytes `11 00` for a zero-hop
+advert. Transmit the payload alone and `pub_key[0..2]` is read as the header: the
+payload type becomes whatever those bits say and `path_len` claims a flood path
+that long, so the peer discards it without a trace on our side — TxDone still
+fires. This happened for real (AGENTS fact 27) and showed only as a frame two
+bytes shorter than the CLI's for the same name. Any test that inspects a frame
+should reach it through `Frame::parse`, the way the scan loop and the peer do.
 
 ### MeshCore advert payload — identity first, name last
 
