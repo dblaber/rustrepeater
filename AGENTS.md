@@ -402,9 +402,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
     *same packet hash* as the original, so every node that already heard it drops
     our copy via its `wasSeen` table — which is why "the companions don't see the
     repeat" is structural, not a bug, and why no clean frequency fixes it (the
-    sender always dedups, and a repeater echo only proves bits arrived). An
-    advert's packet hash has never been
-    seen anywhere, `Mesh::onRecvPacket` verifies its signature before storing *or
+    sender always dedups, and a repeater echo only proves bits arrived). An advert's
+    packet hash has never been seen anywhere, `Mesh::onRecvPacket` verifies its
+    signature before storing *or
     forwarding* it, and a repeater that forwards it puts *its own* path hash on our
     frame: that copy coming back is the deterministic witness. Layout facts that
     bite: message = `pub_key || ts(u32 LE) || app_data`, no padding; `app_data[0]`
