@@ -1146,10 +1146,15 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             sink,
             "tx-mc",
             format!(
-                "    mc fwd {} -> slot {eg} len={} hops={} airtime={:?}",
+                "    mc fwd {} -> slot {eg} len={} hops={} stamp={} airtime={:?}",
                 f.type_name(),
                 egress.len(),
                 f.path_hops() + 1,
+                // What a 1-byte mesh (MeshCore's `PATH_HASH_SIZE 1`) puts us in
+                // the path: the leading byte of our identity. Printing it makes
+                // the log self-describing evidence — it says who we told the net
+                // we are, which is the thing that was wrong before.
+                fmt_path_hash(&own),
                 airtime
             ),
         );
