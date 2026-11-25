@@ -78,7 +78,19 @@ Remaining Phase-2 items are listed in PLAN.md §4 (`flood_would_loop` has still
 never had to fire on air, spidev on real hardware, yayrf-sim cross-check needs
 the absent repos — `rr-sim` covers inject→expect meanwhile): the round-robin
 MT+MC verify and "MC decode inside the live scan loop" are DONE — one scan loop
-relayed MT frames and decoded MAC-ok MC group texts in the same run.
+relayed MT frames and decoded MAC-ok MC group texts in the same run. **3c
+landed:** `replay` now drives the bridge for a `[[radios]]` config (dry, so the
+decision is the product; `engine::ingress_frame` + `Config::radio_slot_of` are the
+two hooks that made it the same code path as the live loop). Its first
+real-capture run showed the default channel guard was too strict for this bench:
+the air is all public channel (`ch=08`) while `[channel]` is `dmb` (`0x78`), so 42
+offers → 0 grants, all `channel`; the guard is now
+`[bridge] mt_require_channel` (default true) and with it off the same capture
+gives 31 grants / 15 ledger dedups. Overnight passive capture (monitor, still
+running at t=3061 s): Meshtastic healthy (`rx=91`, `nodes=65`) and **both
+MeshCore slots heard nothing** (`mc=0`) — the MC net went quiet after the 21:07
+decodes, so there is no new MC fixture to fold in (fact 16: its SF is a user
+setting, and the owner may simply have powered the node down).
 
 ## Commands
 
@@ -109,7 +121,16 @@ cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.fabric.toml  
 cargo run -p rr-cli -- ctl --port 7791 status       # per-radio socket (base port + radio index)
 cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml  # 2 sim boards + bridge, NO hardware
 cargo run -p rr-cli -- ctl --port 7792 send "hi"    # sim: up TX → "down" hears → bridge shifts back
+cargo run -p rr-daemon -- replay cfg.toml capture.hexl --relay   # offline inject→expect; a [[radios]] config drives the bridge too
 ```
+
+A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
+`bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that
+is how a two-radio pairing gets checked against a real capture before anything
+goes on air. `[bridge] mt_require_channel = false` lets a Meshtastic frame cross
+onto an egress armed with a *different* channel — a verbatim digipeat needs no
+key, which is how you bridge the public channel (`0x08`) whose PSK you do not
+hold. Default is `true` (same channel only).
 
 `shutdown` is how a bench run ends now (`server.rs` sets `engine::Stop`, the scan
 loop leaves at the top of its next iteration and does its final `flush_state`);
@@ -320,18 +341,26 @@ All in PLAN.md §1.3; highlights that bite hardest:
   companion-socket TX between dwells; `Stop` = the cooperative stop the loop
   reads at the top of each iteration, which is also what keeps the final
   `flush_state`; `relay_run_link(…, Option<Link>)` is the
-  fabric hook — `offer()` publishes ingress frames, `queue_shifts()` drains
+  fabric hook — `offer()` publishes ingress frames (via `ingress_frame()`, which
+  replay also uses so both build the same offer), `queue_shifts()` drains
   bridge shifts into the local TxQueue *and pre-records them* so our own air
   copy dedups), `bridge.rs` (cross-radio policy: `Policy`/`Bridge`/`Ingress`/
-  `Action` + the four guards and the (packet, radio) shift ledger — pure, no
+  `Action` + the four guards — including `mt_require_channel`, the opt-out that
+  lets a verbatim digipeat cross onto an egress armed with another channel — and
+  the (packet, radio) shift ledger — pure, no
   I/O, unit-tested), `fabric.rs` (`Plan::build` egress table, `Link`/
   `IngressFrame`/`Shift` over `sync_channel` 256/64 with `try_send` + drop
   counters, `route()` = the whole decision path for tests, `start()`/
   `start_stop(…, Stop)` = N radio tasks + the bridge task; its tests run the
-  whole fabric on two `rr-sim` boards), `server.rs` (newline-JSON companion
+  whole fabric on two `rr-sim` boards; `Replay` = that same `Plan`+`Bridge`
+  driven offline by `replay.rs`, always dry), `server.rs` (newline-JSON companion
   socket on
   127.0.0.1 — `[server] port`; status/packets/nodes/send/shutdown; `rr-cli ctl`
   client; status names its `radio` and carries bridge_offer/tx/drop),
+  `replay.rs` (offline inject→expect: one `Session` = one run's decode state, and
+  a `[[radios]]` config offers every frame to `fabric::Replay` too, printing
+  `bridge would shift …` and a tally; it silences `[mc_relay]` for a bridged
+  config because MeshCore crossing is `[bridge] mc_shift`'s decision there),
   `txtest.rs`.
 - `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
   airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`

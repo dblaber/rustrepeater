@@ -18,9 +18,13 @@
 //!
 //! 1. never out of the radio that heard it (that is just a same-air repeat,
 //!    and that engine already made its own decision),
-//! 2. protocol and Meshtastic channel must match — a frame decrypted under one
-//!    channel PSK must not be pushed onto a slot armed with another (or one we
-//!    cannot check),
+//! 2. protocol must match, and (by default) so must the Meshtastic channel: a
+//!    frame from one net should not be pushed onto a slot armed with another
+//!    unless the operator says the far air is meant to carry it. The shift is a
+//!    verbatim copy — nothing is re-keyed, the channel byte travels in the
+//!    header — so `[bridge] mt_require_channel = false` opens this up, which is
+//!    how a repeater on the *public* channel (hash `0x08`) bridges when the PSK
+//!    for it is not configured locally,
 //! 3. one shift per (packet, egress radio) until the TTL expires, plus a hop
 //!    budget (`hop_limit` reaching 0 ends the packet's journey),
 //! 4. if the egress radio heard that packet *itself*, stay off the air: the
@@ -150,6 +154,12 @@ pub struct Policy {
     /// Hops a shift costs. 1 matches firmware (a repeater is a hop); 0 leaves
     /// the frame byte-identical for a pure translator.
     pub mt_hop_cost: u8,
+    /// Require the egress slot's armed channel hash to equal the heard frame's
+    /// channel byte. True keeps a private net's traffic off air armed for
+    /// another net; false lets a repeater bridge traffic it cannot decrypt
+    /// (the public channel), which is safe because the copy is verbatim — the
+    /// channel byte is part of the frame, not of our configuration.
+    pub mt_require_channel: bool,
     /// Allow MeshCore frames onto another radio (opt-in: MC is flood-routed,
     /// so this stacks on top of the same-radio flood rules). Needs
     /// `[mc_relay] path_hash` — the egress radio stamps our hash into the flood
@@ -171,6 +181,7 @@ impl Default for Policy {
             mt_shift: true,
             mt_repeats: 0,
             mt_hop_cost: 1,
+            mt_require_channel: true,
             // Off: cross-radio MC forwarding is the flood-storm risk this
             // project has kept behind an opt-in since Phase 2.
             mc_shift: false,
@@ -293,9 +304,12 @@ impl Bridge {
         if !enabled {
             return Action::Skip(Reason::Disabled);
         }
-        if ing.proto == Proto::Meshtastic {
+        if ing.proto == Proto::Meshtastic && self.policy.mt_require_channel {
             // Same channel or nothing: a frame from channel A must not be
-            // re-keyed onto B's air, and an unarmed slot cannot be checked.
+            // pushed onto B's air, and an unarmed slot cannot be checked.
+            // With `mt_require_channel = false` this whole check is skipped:
+            // the copy is verbatim, so the far air's clients decide by the
+            // channel byte in the header exactly as the near air's do.
             match (ing.channel_hash, c.channel_hash) {
                 (Some(a), Some(b)) if a == b => {}
                 _ => return Action::Skip(Reason::ChannelMismatch),
@@ -465,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_has_to_match_and_checking_it_is_mandatory() {
+    fn the_default_requires_the_egress_slot_to_be_armed_with_the_same_channel() {
         let mut b = Bridge::new(Policy::default());
         let acts = b.verdict(
             &ing("a", 3),
@@ -479,6 +493,38 @@ mod tests {
         assert_eq!(acts[0], Action::Skip(Reason::ChannelMismatch));
         assert_eq!(acts[1], Action::Skip(Reason::ChannelMismatch));
         assert!(acts[2].is_relay());
+    }
+
+    /// The opt-out, spelled out: a repeater bridging the **public** channel
+    /// (`0x08`) has no PSK to arm and no key to decrypt with, and does not need
+    /// one — the shift copies the frame verbatim, so the channel byte travels
+    /// in the header and the far air's clients match it against *their*
+    /// channels, exactly as the near side's do.
+    #[test]
+    fn mt_require_channel_off_lets_a_foreign_or_unarmed_egress_shift() {
+        let mut b = Bridge::new(Policy {
+            mt_require_channel: false,
+            ..Policy::default()
+        });
+        let acts = b.verdict(
+            &ing("a", 3),
+            &[
+                cand("b", "other-net", Some(0x52)),
+                cand("c", "unarmed", None),
+                cand("d", "same", Some(0x78)),
+            ],
+            t0(),
+        );
+        for act in &acts {
+            assert!(act.is_relay(), "{act:?}");
+        }
+        // Three radios, so three separate grants: the ledger is per egress.
+        let again = b.verdict(
+            &ing("a", 2),
+            &[cand("b", "other-net", Some(0x52))],
+            t0() + Duration::from_secs(1),
+        );
+        assert_eq!(again[0], Action::Skip(Reason::Seen));
     }
 
     #[test]

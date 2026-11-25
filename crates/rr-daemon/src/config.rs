@@ -432,6 +432,12 @@ pub struct BridgeConf {
     pub mt_shift: bool,
     pub mt_repeats: u8,
     pub mt_hop_cost: u8,
+    /// Require the egress slot's armed `[channel]` hash to equal the heard
+    /// frame's channel byte. Default true: two radios on one net usually mean
+    /// the same private channel. Set false to bridge traffic you cannot decrypt
+    /// (the public channel, hash `0x08`) — the shift is a verbatim copy either
+    /// way, the channel byte travels in the header.
+    pub mt_require_channel: bool,
     pub mc_shift: bool,
     pub mc_repeats: u8,
     /// (packet, radio) decision ledger size and TTL.
@@ -446,6 +452,7 @@ impl Default for BridgeConf {
             mt_shift: true,
             mt_repeats: 0,
             mt_hop_cost: 1,
+            mt_require_channel: true,
             mc_shift: false,
             mc_repeats: 0,
             capacity: 4096,
@@ -460,6 +467,7 @@ impl BridgeConf {
             mt_shift: self.mt_shift,
             mt_repeats: self.mt_repeats,
             mt_hop_cost: self.mt_hop_cost,
+            mt_require_channel: self.mt_require_channel,
             mc_shift: self.mc_shift,
             mc_repeats: self.mc_repeats,
             capacity: self.capacity,
@@ -745,6 +753,24 @@ impl Config {
     /// More than one radio fitted, i.e. the bridge has anything to do.
     pub fn is_fabric(&self) -> bool {
         !self.radios.is_empty()
+    }
+
+    /// Where a [`Self::scan_plan`] index lives: `(radio index, that radio's own
+    /// slot index)`. The fabric's tasks and its egress table are both keyed by
+    /// the per-radio pair, so anything holding a global slot index (the replay
+    /// harness, which walks one flat script) needs this to ask the bridge a
+    /// question the radio tasks ask naturally.
+    pub fn radio_slot_of(&self, global: usize) -> Option<(usize, usize)> {
+        let s = *self.scan_plan().get(global)?;
+        let radio = self
+            .radios()
+            .iter()
+            .position(|r| self.radio_of(s) == r.name)?;
+        let local = self
+            .slots_for(self.radio_of(s))
+            .iter()
+            .position(|x| std::ptr::eq(*x, s))?;
+        Some((radio, local))
     }
 
     /// One owned [`Config`] per radio: the same tuning, but describing only
@@ -1097,6 +1123,48 @@ mc_shift = false
             .expect("parses")
             .validate()
             .expect("one shift on is a real bridge");
+    }
+
+    #[test]
+    fn an_unstated_bridge_channel_gate_stays_on() {
+        // The safe direction: `[bridge]` with no `mt_require_channel` must keep
+        // the same-channel guard, so a private net's traffic cannot reach
+        // another net's air just because a second radio appeared.
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[bridge]
+enabled = true
+"#,
+        )
+        .expect("parses");
+        assert!(cfg.bridge.mt_require_channel);
+        assert!(cfg.bridge.policy().mt_require_channel);
+        let off: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "s"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[bridge]
+mt_require_channel = false
+"#,
+        )
+        .expect("parses");
+        assert!(!off.bridge.policy().mt_require_channel);
     }
 
     #[test]

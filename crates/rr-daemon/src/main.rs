@@ -112,12 +112,14 @@ fn main() -> Result<()> {
             }
             let cfg = config::load(std::path::Path::new(&rest[0]))?;
             let script = std::path::PathBuf::from(&rest[1]);
-            if cfg.is_fabric() {
-                // `replay` walks one radio's scan plan; a fabric's plan spans
-                // several radios, and deciding across them is the bridge's job
-                // (bridge::fabric have their own tests until that is wired in).
+            if mode == "gen-frames" && cfg.is_fabric() {
+                // The generator writes a single-radio fixture: every frame it
+                // lands in the primary slot, and it has no way to say "and the
+                // bridge shifted that". Replaying a *fabric* config is wired up
+                // (see replay::run), so only the generator stays restricted.
                 anyhow::bail!(
-                    "replay drives one radio's plan; this config has [[radios]] —                      point it at a single-radio config"
+                    "gen-frames writes a single-radio fixture — point it at a \
+                     config without [[radios]]"
                 );
             }
             if mode == "gen-frames" {

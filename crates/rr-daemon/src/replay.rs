@@ -16,6 +16,13 @@
 //! expect adv chat            # next inject must emit a line containing this
 //! expect-not dup             # ... and must not contain this
 //! ```
+//!
+//! With a `[[radios]]` (fabric) config the **bridge decides as well**: every
+//! frame is offered to the same egress table and ledger the live fabric runs, and
+//! each verdict is printed as `bridge would shift up:0 -> down:0 hop=Some(2) …`,
+//! which an `expect` can match. Nothing is transmitted — a replay has no radio to
+//! shift onto, so the decision is the product. That is how a two-radio policy gets
+//! checked against a real capture with no hardware in the loop.
 
 use std::path::Path;
 
@@ -23,6 +30,7 @@ use anyhow::{Context, Result};
 
 use crate::config::Config;
 use crate::engine;
+use crate::fabric;
 use crate::server::Shared;
 
 /// Everything one replay session needs; mirrors `relay_run`'s setup minus
@@ -34,10 +42,48 @@ pub struct Session {
     run: engine::Run,
     sink: Shared,
     monitor: bool,
+    /// The bridge, for a `[[radios]]` config: the same egress table and ledger
+    /// the live fabric runs, deciding on replayed frames instead of radio ones.
+    bridge: Option<fabric::Replay>,
+    /// Things a caller should know about how this session was set up.
+    notes: Vec<String>,
 }
 
 impl Session {
     pub fn new(cfg: Config) -> Result<Self> {
+        // A fabric config's MeshCore forwarding is the *bridge's* decision
+        // (`[bridge] mc_shift`). `[mc_relay]` is the single-radio forwarder, and
+        // its slot indices mean something else once slots are spread over
+        // radios, so replaying both would print decisions about the wrong air.
+        let mut cfg = cfg;
+        let mut notes = Vec::new();
+        let bridged = cfg.is_fabric() && cfg.bridge.enabled;
+        if bridged && cfg.mc_relay.enabled {
+            cfg.mc_relay.enabled = false;
+            notes.push(format!(
+                "note: [[radios]] config — MeshCore crossing is decided by \
+                 [bridge] mc_shift = {}; [mc_relay] (single-radio) was switched \
+                 off for this replay",
+                cfg.bridge.mc_shift
+            ));
+        }
+        let bridge = bridged.then(|| fabric::Replay::new(&cfg));
+        if let Some(br) = &bridge {
+            notes.push(format!(
+                "note: fabric bridge deciding, egress {} (channel gate {}: {})",
+                br.describe(),
+                if cfg.bridge.mt_require_channel {
+                    "on"
+                } else {
+                    "off"
+                },
+                if cfg.bridge.mt_require_channel {
+                    "an egress must be armed with the heard channel"
+                } else {
+                    "any Meshtastic egress may carry the copy"
+                }
+            ));
+        }
         let chan = match &cfg.channel {
             Some(c) => {
                 let psk = c.psk()?;
@@ -58,6 +104,8 @@ impl Session {
             run,
             cfg,
             monitor: true,
+            bridge,
+            notes,
         })
     }
 
@@ -99,12 +147,32 @@ impl Session {
             },
             &mut self.run,
         );
+        // Same order as the live loop: decide about the frame locally, then ask
+        // the bridge about the other radios. Dry always — a replay has no radio
+        // to shift onto, so the decision is the whole product.
+        if let Some(br) = self.bridge.as_mut() {
+            let mut lines = Vec::new();
+            br.heard(&self.cfg, slot, frame, &mut |l| lines.push(l.to_string()));
+            for l in lines {
+                self.sink.push_tx("bridge", &l);
+            }
+        }
         let n = (self.sink.event_count() - before) as usize;
         self.sink
             .log_tail(n)
             .iter()
             .map(|e| e.line.clone())
             .collect()
+    }
+
+    /// Set-up caveats worth printing (fabric configs, mostly).
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// The bridge's tally, for a fabric replay.
+    pub fn bridge_summary(&self) -> Option<String> {
+        self.bridge.as_ref().map(|b| b.summary())
     }
 
     /// Relay items the engine queued (run/relay mode), oldest first.
@@ -149,6 +217,9 @@ pub fn run(
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut s = Session::new(cfg)?;
     s.monitor = !relay_mode;
+    for n in s.notes() {
+        writeln!(out, "{n}")?;
+    }
     let mut slot = 0usize;
     let mut rep = Report::default();
     let mut want: Vec<(String, bool)> = Vec::new();
@@ -213,6 +284,9 @@ pub fn run(
     if !want.is_empty() {
         writeln!(out, "{} expectation(s) had no frame", want.len())?;
         rep.failed += want.len();
+    }
+    if let Some(sum) = s.bridge_summary() {
+        writeln!(out, "{sum}")?;
     }
     writeln!(
         out,
@@ -412,6 +486,211 @@ seen_ttl_s = 600
 "#,
         )
         .unwrap()
+    }
+
+    /// A two-radio config for the replay harness. `backend = "sim"` because a
+    /// replay never opens a transport anyway — what matters is that the config
+    /// *is* a fabric, so the bridge has an egress table to consult.
+    fn fabric_cfg() -> Config {
+        toml::from_str(
+            r#"
+[device]
+node_id = "0x0B0B0B0B"
+[radio]
+backend = "sim"
+name = "a"
+[radio.sim]
+medium = "replay"
+node = 0
+
+[[radios]]
+name = "b"
+backend = "sim"
+[radios.sim]
+medium = "replay"
+node = 1
+
+[slot]
+name = "a-air"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "a"
+
+[[slots]]
+name = "b-air"
+protocol = "meshtastic"
+freq_hz = 908425000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "b"
+
+[channel]
+name = "ut"
+psk_b64 = "KioqKioqKioqKioqKioqKg=="
+
+[bridge]
+enabled = true
+mt_shift = true
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_fabric_replay_asks_the_bridge_too() {
+        use rr_meshtastic::crypto::{channel_hash, data_packet, encrypt_channel};
+        use rr_meshtastic::{RadioHeader, BROADCAST};
+        let psk = vec![0x2Au8; 16];
+        let hash = channel_hash(b"ut", &psk);
+        let payload = encrypt_channel(&psk, 0x1122_3344, 7, &data_packet(1, b"hi"));
+        let h = RadioHeader {
+            to: BROADCAST,
+            from: 0x1122_3344,
+            id: 7,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: hash,
+            next_hop: 0,
+            relay_node: 0x44,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(&payload);
+
+        let mut s = Session::new(fabric_cfg()).unwrap();
+        s.monitor = false;
+        // Flat slot 0 is radio "a"'s air; the only egress is radio "b"'s slot 0.
+        let lines = s.inject(0, "mt", &frame);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("bridge would shift a:0 -> b:0 hop=Some(2)")),
+            "the bridge never decided: {lines:#?}"
+        );
+        assert!(
+            s.notes().iter().any(|n| n.contains("egress b:b-air")),
+            "a fabric replay must say what it decides about: {:?}",
+            s.notes()
+        );
+
+        // Second sighting of the same packet: the ledger already granted it, so
+        // the bridge stays off the air — the same answer the live fabric gives.
+        let again = s.inject(0, "mt", &frame);
+        assert!(
+            !again.iter().any(|l| l.contains("would shift")),
+            "the ledger must not grant a packet twice: {again:#?}"
+        );
+        assert!(
+            s.bridge_summary()
+                .is_some_and(|t| t.contains("2 frame(s) offered, 1 shift(s) granted")),
+            "{:?}",
+            s.bridge_summary()
+        );
+    }
+
+    /// The same fabric with two MeshCore slots on different frequencies and
+    /// `mc_shift = true` — the shape from `fabric::tests`' `SIM_MC`, driven
+    /// through the replay harness instead of the live engine. What it pins is
+    /// the split of responsibility: `[mc_relay]` (single-radio) is silenced for
+    /// a bridged replay, so the only MeshCore decision printed is the bridge's.
+    fn mc_fabric_cfg(mc_shift: bool) -> Config {
+        toml::from_str(&format!(
+            r#"
+[device]
+node_id = "0x0B0B0B0B"
+[radio]
+backend = "sim"
+name = "up"
+[radio.sim]
+medium = "replay-mc"
+node = 0
+
+[[radios]]
+name = "down"
+backend = "sim"
+[radios.sim]
+medium = "replay-mc"
+node = 1
+
+[slot]
+name = "mc-up"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+radio = "up"
+
+[[slots]]
+name = "mc-down"
+protocol = "meshcore"
+freq_hz = 918000000
+bw_khz = 62
+sf = 7
+cr = 5
+radio = "down"
+
+[[mc_channels]]
+name = "ut"
+secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
+
+[mc_relay]
+enabled = true
+path_hash = "0xa7"
+
+[bridge]
+enabled = true
+mc_shift = {mc_shift}
+"#
+        ))
+        .expect("parses")
+    }
+
+    #[test]
+    fn a_fabric_replay_leaves_meshcore_forwarding_to_the_bridge() {
+        use rr_meshcore::{build_flood_frame, channel::build_group_txt, PT_GRP_TXT};
+        let secret: Vec<u8> = vec![b'U'; 16];
+        let frame = build_flood_frame(
+            PT_GRP_TXT,
+            &build_group_txt(&secret, "alice", "cross radio", 1_700_000_000),
+        );
+
+        let mut s = Session::new(mc_fabric_cfg(true)).unwrap();
+        s.monitor = false;
+        assert!(
+            s.notes().iter().any(|n| n.contains("mc_shift = true")),
+            "the config split must be said out loud: {:?}",
+            s.notes()
+        );
+        let lines = s.inject(0, "mc", &frame);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("bridge would shift up:0 -> down:0 hop=None")),
+            "the bridge never decided: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("mc fwd")),
+            "[mc_relay] is the single-radio forwarder; a bridged replay must \
+             not also report its (differently-indexed) decision: {lines:#?}"
+        );
+
+        // With the switch off, the same frame earns no crossing at all — and
+        // the harness still shows it was heard.
+        let mut off = Session::new(mc_fabric_cfg(false)).unwrap();
+        off.monitor = false;
+        let lines = off.inject(0, "mc", &frame);
+        assert!(
+            lines.iter().any(|l| l.contains("mc GRP_TXT")),
+            "heard-but-not-forwarded still prints: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("shift")),
+            "mc_shift = false must grant nothing: {lines:#?}"
+        );
     }
 
     #[test]

@@ -980,25 +980,24 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     }
 }
 
-/// Offer one received frame to the other radios. Only frames with something to
-/// dedup on are worth a decision, and only the two the far side can usefully
-/// repeat: broadcast Meshtastic frames with hops left, and MeshCore floods.
-/// (Unicast across a frequency shift needs routing state we do not have; the
-/// same-air engine already declined it.)
-fn offer(plan: &[&Slot], run: &mut Run, slot: usize, frame: &[u8]) {
-    let Some(link) = run.link.as_mut() else {
-        return;
-    };
-    let ev = if plan[slot].protocol == "meshcore" {
-        let f = match rr_meshcore::Frame::parse(frame) {
-            Some(f) => f,
-            None => return,
-        };
+/// One received frame as the bridge sees it, or `None` when there is nothing to
+/// decide: only the two airframes the far side can usefully repeat (a broadcast
+/// Meshtastic frame with hops left, a MeshCore flood), and only ones with
+/// something to dedup on. Extracted from [`offer`] so offline replay asks the
+/// bridge the same question the live loop does.
+pub(crate) fn ingress_frame(
+    slot_protocol: &str,
+    radio: usize,
+    slot: usize,
+    frame: &[u8],
+) -> Option<IngressFrame> {
+    Some(if slot_protocol == "meshcore" {
+        let f = rr_meshcore::Frame::parse(frame)?;
         if !f.is_flood() {
-            return;
+            return None;
         }
         IngressFrame {
-            radio: link.radio,
+            radio,
             slot,
             proto: Proto::MeshCore,
             key: rr_meshcore::packet_hash(f.payload_type(), f.payload),
@@ -1008,14 +1007,12 @@ fn offer(plan: &[&Slot], run: &mut Run, slot: usize, frame: &[u8]) {
             frame: frame.to_vec(),
         }
     } else {
-        let Some(h) = RadioHeader::decode(frame) else {
-            return;
-        };
+        let h = RadioHeader::decode(frame)?;
         if !h.is_broadcast() || h.hop_limit == 0 {
-            return;
+            return None;
         }
         IngressFrame {
-            radio: link.radio,
+            radio,
             slot,
             proto: Proto::Meshtastic,
             key: mt_key(h.from, h.id),
@@ -1024,6 +1021,20 @@ fn offer(plan: &[&Slot], run: &mut Run, slot: usize, frame: &[u8]) {
             mt_ids: Some((h.from, h.id)),
             frame: frame.to_vec(),
         }
+    })
+}
+
+/// Offer one received frame to the other radios. Only frames with something to
+/// dedup on are worth a decision, and only the two the far side can usefully
+/// repeat: broadcast Meshtastic frames with hops left, and MeshCore floods.
+/// (Unicast across a frequency shift needs routing state we do not have; the
+/// same-air engine already declined it.)
+fn offer(plan: &[&Slot], run: &mut Run, slot: usize, frame: &[u8]) {
+    let Some(link) = run.link.as_mut() else {
+        return;
+    };
+    let Some(ev) = ingress_frame(&plan[slot].protocol, link.radio, slot, frame) else {
+        return;
     };
     if link.offer(ev) {
         run.stats.bridge_offer += 1;

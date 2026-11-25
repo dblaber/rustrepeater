@@ -517,8 +517,10 @@ for the UI (openhop pattern).
   channels (a radio *drops and counts* an offer it cannot send, and the bridge
   can neither retune nor claim an adapter, so a wedged decision can cost a
   bridge but never a receive). Policy is `bridge.rs`: four guards in order —
-  never out of the ingress radio; airframe **and** Meshtastic channel must match
-  (no `[channel]` armed ⇒ nothing shifts); one shift per (packet, egress radio)
+  never out of the ingress radio; airframe must match, and the Meshtastic
+  channel too unless `[bridge] mt_require_channel = false` (no `[channel]`
+  armed ⇒ nothing shifts, which the first live replay showed is wrong for the
+  public channel — see below); one shift per (packet, egress radio)
   until TTL, bounded by `hop_limit`; and if the egress radio heard the packet
   itself, stay silent. A shift is a **digipeater hop**: rewrite `hop_limit`
   (−`mt_hop_cost`, default 1) and stamp `relay_node` — no re-encryption, since
@@ -530,8 +532,9 @@ for the UI (openhop pattern).
   digipeater and a storm. Duty is charged to the egress slot by the normal
   queue (`bridge_drop` when it cannot afford it). `monitor` decides and prints
   `bridge would shift …` without transmitting (pairing check before air).
-  Verified: 56 rr-daemon tests (route/hop-rewrite byte-exact, ledger, channel
-  refusal, MC opt-in, egress-heard, backpressure, config derivation + error
+  Verified: 76 rr-daemon tests (route/hop-rewrite byte-exact, ledger, channel
+  refusal + the opt-out, MC opt-in, egress-heard, backpressure, config
+  derivation + error
   cases, shift queuing) and a live two-radio run with the second adapter absent
   (healthy radio scans, missing radio reports at once, `ctl status` names its
   radio).
@@ -573,9 +576,28 @@ for the UI (openhop pattern).
   live: `ctl --port 7792 send` → heard on `down` → shifted back, `shutdown`
   ended both radios cleanly. **Remaining Phase 3:** two *physical* boards on air
   together (the shift itself, both directions, with real traffic), cross-radio
-  *unicast* policy (declined today: broadcast + floods only), a fabric-aware
-  `replay`, per-radio aggregate view in one socket/WebUI (Phase 4), and
-  `rr-backend-spidev` on real hardware.
+  *unicast* policy (declined today: broadcast + floods only), per-radio aggregate
+  view in one socket/WebUI (Phase 4), and `rr-spidev` on real hardware — plus the
+  fabric-aware `replay`, which landed as 3c below.
+
+- 3c **`replay` speaks fabric** (2026-11-24, same night as `rr-sim`): a
+  `[[radios]]` config now drives the real `Plan` + `Bridge` + `route()` over a
+  capture, dry, printing `bridge would shift up:0 -> down:0 hop=Some(2) …` for
+  `expect` to match plus a tally line. `engine::ingress_frame()` was pulled out
+  of `offer()` so replay builds the same offer the scan loop does, and
+  `Config::radio_slot_of()` maps a script's flat slot index to the
+  (radio, per-radio slot) pair the egress table is keyed by. `[mc_relay]` (the
+  *single-radio* forwarder) is switched off for a bridged replay — its slot
+  indices mean something else once slots are spread over radios, and MeshCore
+  crossing is `[bridge] mc_shift`'s job; the harness prints which is deciding.
+  What it found immediately: replaying this bench's overnight capture (76–82
+  frames, all public channel `ch=08`, armed `[channel] dmb` = `0x78`) granted
+  **nothing** — `42 frame(s) offered, 0 shift(s) granted channel=42`. A
+  verbatim digipeat needs no key (the same-air engine has always repeated
+  whatever header it could decode), so the channel guard became
+  `mt_require_channel`, default on; with it off the same capture gives `46
+  offered, 31 granted, seen=15` — i.e. the ledger, not the guard, is doing the
+  dedup where it should.
 
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio

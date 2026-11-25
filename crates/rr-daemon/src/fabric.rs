@@ -235,11 +235,24 @@ pub fn start_stop(cfg: &Config, monitor: bool, stop: engine::Stop) -> Result<()>
     }
     if enabled {
         println!("  egress: {}", plan.describe());
-        if plan.armed.is_none() {
-            println!(
+        match (plan.armed, cfg.bridge.mt_require_channel) {
+            (Some(h), true) => println!(
+                "  note: Meshtastic shifts stay on channel {h:#04X} — set \
+                 [bridge] mt_require_channel = false to bridge other channels \
+                 (the copy is verbatim, so a public-channel repeater needs that)"
+            ),
+            (Some(h), false) => println!(
+                "  note: mt_require_channel = false, so a Meshtastic frame shifts onto \
+                 any Meshtastic egress; this radio decodes as channel {h:#04X}"
+            ),
+            (None, true) => println!(
                 "  note: no [channel] armed, so no Meshtastic frame can shift — the \
                  bridge will not re-key onto air it cannot identify"
-            );
+            ),
+            (None, false) => println!(
+                "  note: no [channel] armed and mt_require_channel = false: frames \
+                 shift onto any Meshtastic egress and are never decoded here"
+            ),
         }
         if !cfg.bridge.mc_shift {
             println!("  note: mc_shift = false, MeshCore frames stay on their own radio");
@@ -355,12 +368,18 @@ fn serve(
             Err(RecvTimeoutError::Disconnected) => return,
         };
         heard += 1;
-        let (_, d) = route(&plan, &mut br, &ev, my_id, monitor, &mut |eg, sh| match out
-            .get(eg.radio)
-        {
-            Some(s) => s.try_send(sh).is_ok(),
-            None => false,
-        });
+        let (_, d) = route(
+            &plan,
+            &mut br,
+            &ev,
+            my_id,
+            monitor,
+            &mut |eg, sh| match out.get(eg.radio) {
+                Some(s) => s.try_send(sh).is_ok(),
+                None => false,
+            },
+            &mut |l| println!("{l}"),
+        );
         dropped += d as u64;
     }
 }
@@ -371,6 +390,8 @@ fn serve(
 /// testable place. `send` parks a shift with the egress radio and reports
 /// whether it took it; `dry` (monitor) decides and prints without sending, which
 /// is how a two-radio pairing is checked before anything is transmitted.
+/// `log` receives the decision lines: the live bridge prints them, offline
+/// replay feeds them to its expectations.
 ///
 /// Returns (grants, drops).
 fn route(
@@ -380,6 +401,7 @@ fn route(
     my_id: Option<u32>,
     dry: bool,
     send: &mut dyn FnMut(&Egress, Shift) -> bool,
+    log: &mut dyn FnMut(&str),
 ) -> (usize, usize) {
     let now = Instant::now();
     // Rule 4 starts here: this radio demonstrably has the packet.
@@ -426,11 +448,11 @@ fn route(
             continue;
         }
         grants += 1;
-        println!(
+        log(&format!(
             "  bridge {} {from} -> {to} hop={hop:?} {}",
             if dry { "would shift" } else { "shift" },
             hex::encode(&ev.frame[..ev.frame.len().min(12)])
-        );
+        ));
     }
     (grants, drops)
 }
@@ -472,6 +494,90 @@ fn build<'a>(
         frame[..HEADER_LEN].copy_from_slice(&h.encode());
     }
     Some((eg, frame, new_hop))
+}
+
+/// The bridge without radios: the same egress table, the same ledger, the same
+/// [`route`], driven by frames from a capture instead of a scan loop.
+///
+/// [`crate::replay`] uses this to answer "what would this fabric have done with
+/// those five minutes of air?" with no hardware in the loop. Nothing is parked or
+/// transmitted — the decision is the product — so the run is always dry and the
+/// lines say `would shift`.
+pub(crate) struct Replay {
+    plan: Plan,
+    br: Bridge,
+    my_id: Option<u32>,
+    heard: usize,
+    grants: usize,
+}
+
+impl Replay {
+    pub(crate) fn new(cfg: &Config) -> Self {
+        Self {
+            plan: Plan::build(cfg),
+            br: Bridge::new(cfg.bridge.policy()),
+            my_id: cfg.node_id(),
+            heard: 0,
+            grants: 0,
+        }
+    }
+
+    /// The egress table, so a replay says out loud what it is deciding about.
+    pub(crate) fn describe(&self) -> String {
+        self.plan.describe()
+    }
+
+    /// Ask the bridge about a frame heard on the config's *flat* scan-plan index
+    /// `slot` — the index a replay script names, whereas the tasks and the
+    /// egress table are keyed per radio. Every decision goes to `log`; the
+    /// return value is how many shifts it granted.
+    pub(crate) fn heard(
+        &mut self,
+        cfg: &Config,
+        slot: usize,
+        frame: &[u8],
+        log: &mut dyn FnMut(&str),
+    ) -> usize {
+        let plan = cfg.scan_plan();
+        let Some((radio, local)) = cfg.radio_slot_of(slot) else {
+            return 0;
+        };
+        let Some(ev) = engine::ingress_frame(&plan[slot].protocol, radio, local, frame) else {
+            return 0;
+        };
+        self.heard += 1;
+        // `send` reports whether the egress took the shift; a replay has no
+        // queue to park one in, so it always says yes and keeps only the line.
+        // What is being checked here is the decision, never the delivery.
+        let (grants, _drops) = route(
+            &self.plan,
+            &mut self.br,
+            &ev,
+            self.my_id,
+            true,
+            &mut |_eg, _sh| true,
+            log,
+        );
+        self.grants += grants;
+        grants
+    }
+
+    /// The tally a live bridge prints every 30 s, here at the end of a script.
+    pub(crate) fn summary(&self) -> String {
+        let mut why: Vec<String> = self
+            .br
+            .skipped
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        why.sort();
+        format!(
+            "bridge replay: {} frame(s) offered, {} shift(s) granted {}",
+            self.heard,
+            self.grants,
+            why.join(" ")
+        )
+    }
 }
 
 /// Bridge decisions are unit-tested in [`crate::bridge`]; these cover the
@@ -687,10 +793,18 @@ cr = 5
     /// each egress radio was handed.
     fn once(plan: &Plan, br: &mut Bridge, ev: &IngressFrame) -> Vec<(String, Shift)> {
         let mut got = Vec::new();
-        route(plan, br, ev, None, false, &mut |eg, sh| {
-            got.push((eg.radio_name.clone(), sh));
-            true
-        });
+        route(
+            plan,
+            br,
+            ev,
+            None,
+            false,
+            &mut |eg, sh| {
+                got.push((eg.radio_name.clone(), sh));
+                true
+            },
+            &mut |_| {},
+        );
         got
     }
 
@@ -797,6 +911,7 @@ cr = 5
                 refused += 1;
                 false
             },
+            &mut |_| {},
         );
         assert_eq!((grants, drops, refused), (0, 1, 1));
     }
@@ -818,6 +933,7 @@ cr = 5
                 sent += 1;
                 true
             },
+            &mut |_| {},
         );
         assert_eq!(grants, 1, "the dry run still shows what it would do");
         assert_eq!(

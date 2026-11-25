@@ -292,6 +292,7 @@ enabled = true
 mt_shift = true               # Meshtastic may cross radios
 mt_repeats = 0                # one shift per packet per radio (digipeater default)
 mt_hop_cost = 1               # a shift costs a hop; 0 = byte-identical translator
+mt_require_channel = true     # false: bridge traffic you cannot decrypt (public ch)
 mc_shift = false              # MeshCore is flood-routed: opt-in only
 ```
 
@@ -307,7 +308,7 @@ the policy, with the reasoning in full):
 | Guard | Why |
 |---|---|
 | never out of the radio that heard it | that is a same-air repeat, and that radio's engine already decided it |
-| airframe **and** channel must match | a frame decrypted under one channel PSK must not be re-stamped onto another's air — so `[channel]` must be armed, or nothing shifts |
+| airframe must match, and by default the channel too | a frame from one net should not be pushed onto air armed for another, so `[channel]` has to be armed. A shift is a **verbatim** copy (the channel byte is in the header), so `mt_require_channel = false` opens this up — that is how a repeater bridges the public channel (`0x08`) whose PSK it does not hold |
 | one shift per (packet, egress radio) until the TTL, bounded by `hop_limit` | the packet's own budget ends its journey, not our enthusiasm |
 | if the egress radio heard it too, stay silent | the far side plainly has it; a shift would be a pure duplicate |
 
@@ -448,12 +449,22 @@ on-air hash size are used, and MeshCore's shipped builds use 1-byte path hashes,
 so the byte you pick is the byte every other repeater sees.
 
 A capture is a regression fixture: run the daemon against a live net for a
-while, then replay what it heard with no radio at all (one radio per capture,
-as `replay` walks a single scan plan) —
-`cargo run -p rr-daemon -- replay <config.toml> /tmp/rr-capture.hexl`. Real
-captures catch what hand-written fixtures miss (the MeshCore advert-layout bug
-of 2026-11-24 decoded fine against our own fixture, because the fixture had no
-identity prefix).
+while, then replay what it heard with no radio at all —
+`cargo run -p rr-daemon -- replay <config.toml> /tmp/rr-capture.hexl` (add
+`--relay` to arm the relay decisions). Real captures catch what hand-written
+fixtures miss (the MeshCore advert-layout bug of 2026-11-24 decoded fine against
+our own fixture, because the fixture had no identity prefix).
+
+A `[[radios]]` config replays through the **bridge** as well: every frame is
+offered to the same egress table and ledger the live fabric runs and each verdict
+prints as `bridge would shift up:0 -> down:0 hop=Some(2) …`, which `expect` can
+match, with a tally at the end (`46 frame(s) offered, 31 shift(s) granted
+seen=15`). Nothing is transmitted — a replay has no radio to shift onto, so the
+decision is the product. That is how a two-radio pairing gets checked against a
+real capture before anything goes on air, and it is how you find out your guards
+are eating everything: replaying the public-channel traffic this bench actually
+hears against a `dmb`-armed egress granted nothing at all until
+`mt_require_channel = false`.
 
 A two-slot (Meshtastic + MeshCore) demo config is
 [`examples/config.scan.toml`](crates/rr-daemon/examples/config.scan.toml).
