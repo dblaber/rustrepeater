@@ -4,8 +4,10 @@
 //! frame, then listen for its echo), `replay` (offline inject→expect
 //! harness, no radio), `gen-frames` (write that harness's fixtures).
 
+mod bridge;
 mod config;
 mod engine;
+mod fabric;
 mod neighbours;
 mod replay;
 mod server;
@@ -39,7 +41,8 @@ usage: rustrepeater [mode] [args]
   devices [config.toml]                    list radios and how to select them
   flags: --relay (replay with relay decisions armed), --help
          --usb <sel>   override [radio.usb]: 3:7 | port=3-2.4 | serial=ABC
-         --spi <node>  use an SBC SPI radio (/dev/spidev0.0) — untested";
+         --spi <node>  use an SBC SPI radio (/dev/spidev0.0) — untested
+         a config with [[radios]] runs one task per radio plus the bridge";
 
 fn main() -> Result<()> {
     let mut relay_mode = false;
@@ -109,6 +112,14 @@ fn main() -> Result<()> {
             }
             let cfg = config::load(std::path::Path::new(&rest[0]))?;
             let script = std::path::PathBuf::from(&rest[1]);
+            if cfg.is_fabric() {
+                // `replay` walks one radio's scan plan; a fabric's plan spans
+                // several radios, and deciding across them is the bridge's job
+                // (bridge::fabric have their own tests until that is wired in).
+                anyhow::bail!(
+                    "replay drives one radio's plan; this config has [[radios]] —                      point it at a single-radio config"
+                );
+            }
             if mode == "gen-frames" {
                 return replay::gen(&cfg, &script);
             }
@@ -126,8 +137,11 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| "rustrepeater.toml".into());
             let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
             match mode.as_str() {
-                "monitor" => engine::relay_run(&cfg, true),
+                // Two or more radios: one task each plus the bridge. With one
+                // radio this is exactly the Phase-1/2 single-radio loop.
+                "monitor" if cfg.is_fabric() => fabric::start(&cfg, true),
                 "tx-test" => txtest::tx_test(&cfg),
+                _ if cfg.is_fabric() => fabric::start(&cfg, false),
                 _ => engine::relay_run(&cfg, false),
             }
         }
@@ -139,6 +153,13 @@ fn apply_overrides(
     usb: &Option<String>,
     spi: &Option<String>,
 ) -> Result<config::Config> {
+    if (usb.is_some() || spi.is_some()) && cfg.is_fabric() {
+        // Retuning only `[radio]` would silently retarget one radio of several,
+        // which is worse than refusing: the run looks like it worked.
+        anyhow::bail!(
+            "--usb/--spi select one radio and this config has [[radios]] — set              [radios.usb] per radio instead (`rr-cli devices` prints each port)"
+        );
+    }
     if let Some(sel) = usb {
         let m = rr_radio::parse_usb_selector(sel)?;
         cfg.radio.backend = "ch341".into();
@@ -277,20 +298,29 @@ fn list_devices(
     }
 
     if let Some(cfg) = cfg {
-        let spec = cfg.radio_spec();
-        print_probe(
-            &format!("\nprobing {} ({})", cfg.device.name, cfg.backend().name()),
-            rr_radio::probe_with(&cfg.backend(), &spec.pins),
-        );
+        println!();
+        for sub in cfg.per_radio() {
+            let spec = sub.radio_spec();
+            print_probe(
+                &format!(
+                    "probing radio {:?} ({})",
+                    sub.radio.name,
+                    sub.backend().name()
+                ),
+                rr_radio::probe_with(&sub.backend(), &spec.pins),
+            );
+        }
     }
     Ok(())
 }
 
-/// One presence-probe line: `label: radio alive — status … → …`.
+/// One presence-probe line: `label: radio alive — status … → …`. The failure
+/// case prints the whole anyhow chain, because "opening CH341" without the
+/// reason underneath it is not an actionable message.
 fn print_probe(label: &str, r: Result<rr_radio::ProbeReport>) {
     match r {
         Ok(rep) => println!("{label}: {rep}"),
-        Err(e) => println!("{label}: failed — {e}"),
+        Err(e) => println!("{label}: failed — {e:#}"),
     }
 }
 

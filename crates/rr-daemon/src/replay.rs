@@ -48,7 +48,7 @@ impl Session {
         };
         let mc_chans = engine::mc_channels(&cfg)?;
         let run = engine::Run::new(&cfg);
-        let sink = Shared::new(Vec::new());
+        let sink = Shared::new("replay", Vec::new());
         // The harness prints the captured lines itself (to `out`).
         sink.set_quiet(true);
         Ok(Self {

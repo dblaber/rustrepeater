@@ -1,0 +1,89 @@
+# Phase-3 fabric: two MeshToads in ONE process, Meshtastic frequency shift
+# (hear the up-link frequency, repeat onto the down-link one) with a MeshCore
+# slot on the upper radio. Each radio runs its own scan task, its own companion
+# socket (`[server] port` is the base: radio "up" gets 7790, "down" 7791) and
+# its own state file (`path` gains `-<radio>`).
+#
+# Pin every radio by USB port — `rr-cli devices` prints them, and bus/address
+# move on every replug while the port path does not:
+#
+#   cargo run -p rr-cli -- devices --probe
+
+[device]
+name = "rustrepeater-fabric"
+node_id = "0xDEADBEEF"      # stamps relay_node on shifted and relayed packets
+
+[radio]
+backend = "ch341"
+name = "up"                 # the primary radio: [slot]/[[slots]] default to it
+sf_bias = 0
+
+[radio.usb]
+port = "3-2"
+
+[[radios]]
+name = "down"
+backend = "ch341"
+
+[radios.usb]
+port = "3-3"
+
+# A Meshtastic shift requires the channel: the bridge only re-transmits a frame
+# onto air it can identify (the egress slot's armed channel hash must match the
+# frame's), and refuses everything when no channel is armed. Use a gitignored
+# local config for a real PSK, as everywhere else in this repo.
+[channel]
+name = "dmb"
+psk_b64 = "REPLACE-WITH-BASE64-PSK"
+
+[slot]
+name = "up-link"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 11
+cr = 5
+ldro = "auto"               # RadioLib auto-LDRO: ON at SF11/62.5k
+sync_word = 5156            # 0x1424 = MeshCore/RadioLib private sync 0x12
+preamble = 16
+radio = "up"
+
+[[slots]]
+name = "down-link"
+protocol = "meshtastic"
+freq_hz = 908_425_000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "down"
+
+[bridge]
+enabled = true
+mt_shift = true
+mt_repeats = 0              # one shift per packet per radio (digipeater default)
+mt_hop_cost = 1             # a shift costs a hop, like any repeater (0 = translator)
+mc_shift = false            # cross-radio MeshCore stays opt-in: it is flood-routed
+ttl_s = 120
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+backoff_ms = 200
+seen_ttl_s = 600
+rx_timeout_s = 10
+
+[server]
+port = 7790
+
+[state]
+path = "/tmp/opencode/rr-state-fabric.json"

@@ -1,0 +1,869 @@
+//! Phase 3 fabric: N radios, one bridge decision point.
+//!
+//! Each radio runs the **single-radio** engine loop that is already proven on
+//! the bench ([`crate::engine::relay_run_link`]) against a derived per-radio
+//! [`Config`]. This module adds only the wire between them:
+//!
+//! ```text
+//!  radio a task ──ingress──▶ ┌──────────┐ ──shift──▶ radio b task
+//!  radio b task ──ingress──▶ └─ bridge ─┘ ──shift──▶ radio a task
+//! ```
+//!
+//! Deliberately one-way and non-blocking at both ends. A radio never waits on
+//! the fabric — a stalled decision must not stop a scan loop mid-dwell, so it
+//! drops the offer and counts it — and the fabric never touches a radio: it
+//! cannot retune anybody or claim an adapter, so a wedged decision can cost a
+//! bridge, never a receive.
+//!
+//! The *policy* is all in [`crate::bridge`]. What is here is plumbing plus the
+//! egress table derived from config: which slots exist on the other radios,
+//! which airframe each carries, and which channel each is armed with.
+
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
+
+use crate::bridge::{Action, Bridge, Candidate, FrameKey, Ingress, Proto};
+use crate::config::Config;
+use crate::engine;
+use crate::hex;
+
+/// Frames a radio may offer the bridge before it starts dropping them. A
+/// bridge that cannot keep up is a bug, not a backlog to absorb.
+const INGRESS_QUEUE: usize = 256;
+/// Shifts one radio may have queued before the bridge drops them.
+const SHIFT_QUEUE: usize = 64;
+
+/// One received frame, as the fabric sees it. Built by the radio task; the
+/// fabric does not need RSSI/SNR because it does not choose who to hear.
+#[derive(Debug)]
+pub struct IngressFrame {
+    /// Index into the config's radio list (0 = primary `[radio]`).
+    pub radio: usize,
+    /// Slot index within *that radio's* plan.
+    pub slot: usize,
+    pub proto: Proto,
+    /// Dedup identity: `(from, id)` for Meshtastic, payload hash for MeshCore.
+    pub key: FrameKey,
+    /// On-air channel hash of the frame itself.
+    pub channel_hash: Option<u8>,
+    pub hop_limit: Option<u8>,
+    /// Meshtastic `(from, id)`, so the egress radio can pre-record it.
+    pub mt_ids: Option<(u32, u32)>,
+    /// The frame as received, header intact; the fabric rewrites the hop field
+    /// per policy before handing it on.
+    pub frame: Vec<u8>,
+}
+
+/// A frame the fabric wants a radio to transmit, already retitled for the far
+/// air. `slot` indexes *this* radio's own plan.
+#[derive(Debug)]
+pub struct Shift {
+    pub slot: usize,
+    pub frame: Vec<u8>,
+    /// Pre-record in the radio's Meshtastic seen-cache, so its own RX of this
+    /// shift (or a neighbour's copy seconds later) reads as a duplicate rather
+    /// than new traffic to relay again.
+    pub mt_ids: Option<(u32, u32)>,
+    /// Same for the MeshCore flood seen-ring.
+    pub mc_key: Option<FrameKey>,
+    /// Shifted hop limit, for the log line.
+    pub hop_limit: Option<u8>,
+}
+
+/// One radio's end of the fabric. The engine gets `Option<Link>`: `None` means
+/// standalone, which is exactly how every single-radio run behaves.
+pub struct Link {
+    pub radio: usize,
+    ingress: SyncSender<IngressFrame>,
+    inbox: Receiver<Shift>,
+    /// Offers the bridge could not take (queue full/disconnected).
+    pub dropped: u64,
+}
+
+impl Link {
+    /// Offer one received frame to the bridge. Never blocks.
+    pub fn offer(&mut self, ev: IngressFrame) -> bool {
+        match self.ingress.try_send(ev) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped += 1;
+                false
+            }
+        }
+    }
+
+    /// Every queued shift, up to the queue depth. Never blocks.
+    pub fn take_shifts(&mut self) -> Vec<Shift> {
+        let mut out = Vec::new();
+        while out.len() < SHIFT_QUEUE {
+            match self.inbox.try_recv() {
+                Ok(s) => out.push(s),
+                Err(_) => break,
+            }
+        }
+        out
+    }
+}
+
+/// One egress the bridge may use, with the channel it is armed with.
+#[derive(Debug, Clone)]
+struct Egress {
+    radio: usize,
+    radio_name: String,
+    /// Index within that radio's own plan — what its task indexes slots by.
+    slot: usize,
+    slot_name: String,
+    proto: Proto,
+    channel_hash: Option<u8>,
+}
+
+/// Who may hear what, derived once from the config.
+#[derive(Debug)]
+struct Plan {
+    radio_names: Vec<String>,
+    /// Candidates per *ingress* radio. Each list excludes that radio's own
+    /// slots: the same-air engine already decided about those.
+    cands: Vec<Vec<Egress>>,
+    /// `[channel]` hash the Meshtastic slots are armed with.
+    armed: Option<u8>,
+}
+
+impl Plan {
+    fn build(cfg: &Config) -> Self {
+        let radios = cfg.radios();
+        let armed = armed_channel_hash(cfg);
+        let mut all: Vec<Egress> = Vec::new();
+        for (i, r) in radios.iter().enumerate() {
+            for (j, s) in cfg.slots_for(&r.name).iter().enumerate() {
+                let Some(proto) = Proto::from_config(&s.protocol) else {
+                    continue;
+                };
+                all.push(Egress {
+                    radio: i,
+                    radio_name: r.name.clone(),
+                    slot: j,
+                    slot_name: s.name.clone(),
+                    proto,
+                    // A Meshtastic egress may only carry the channel we are
+                    // armed with; MeshCore matching is the packet hash.
+                    channel_hash: match proto {
+                        Proto::Meshtastic => armed,
+                        Proto::MeshCore => None,
+                    },
+                });
+            }
+        }
+        let cands = (0..radios.len())
+            .map(|i| all.iter().filter(|e| e.radio != i).cloned().collect())
+            .collect();
+        Plan {
+            radio_names: radios.iter().map(|r| r.name.clone()).collect(),
+            cands,
+            armed,
+        }
+    }
+
+    /// "any -> down:down-link [meshtastic ch 78], any -> up:mc-up [meshcore]"
+    fn describe(&self) -> String {
+        if self.cands.is_empty() {
+            return "none".into();
+        }
+        self.cands[0]
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}:{} [{}{}]",
+                    e.radio_name,
+                    e.slot_name,
+                    e.proto,
+                    match e.channel_hash {
+                        Some(h) => format!(" ch {h:02X}"),
+                        None => String::new(),
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The `[channel]` hash every Meshtastic slot is armed with. `None` (no
+/// channel configured) means the bridge must refuse every Meshtastic shift: it
+/// cannot identify the air it would be re-transmitting onto.
+pub fn armed_channel_hash(cfg: &Config) -> Option<u8> {
+    let ch = cfg.channel.as_ref()?;
+    let psk = ch.psk().ok()?;
+    Some(crypto::channel_hash(ch.name.as_bytes(), &psk))
+}
+
+/// Run the fabric: one task per radio plus the bridge loop. Blocks until every
+/// radio task has stopped.
+pub fn start(cfg: &Config, monitor: bool) -> Result<()> {
+    let subs = cfg.per_radio();
+    anyhow::ensure!(
+        subs.len() > 1,
+        "the fabric needs 2+ radios with slots; got {} — run `rr-cli devices` \
+         to see what is plugged in",
+        subs.len()
+    );
+    let plan = Plan::build(cfg);
+    let enabled = cfg.bridge.enabled;
+    println!(
+        "fabric: {} radios ({}) — bridge {}",
+        subs.len(),
+        plan.radio_names.join(", "),
+        if enabled {
+            "on"
+        } else {
+            "OFF (radios run standalone)"
+        }
+    );
+    for (i, sub) in subs.iter().enumerate() {
+        let names: Vec<&str> = sub.scan_plan().iter().map(|s| s.name.as_str()).collect();
+        println!("  radio {:?}: {}", plan.radio_names[i], names.join(", "));
+    }
+    if enabled {
+        println!("  egress: {}", plan.describe());
+        if plan.armed.is_none() {
+            println!(
+                "  note: no [channel] armed, so no Meshtastic frame can shift — the \
+                 bridge will not re-key onto air it cannot identify"
+            );
+        }
+        if !cfg.bridge.mc_shift {
+            println!("  note: mc_shift = false, MeshCore frames stay on their own radio");
+        }
+        if monitor {
+            println!("  monitor: bridge decisions are printed, nothing is transmitted");
+        }
+    }
+
+    let plan_names = plan.radio_names.clone();
+    let (itx, irx) = sync_channel::<IngressFrame>(INGRESS_QUEUE);
+    let mut shift_tx = Vec::new();
+    let mut shift_rx = Vec::new();
+    for _ in 0..subs.len() {
+        let (stx, srx) = sync_channel::<Shift>(SHIFT_QUEUE);
+        shift_tx.push(stx);
+        shift_rx.push(srx);
+    }
+
+    let mut tasks: Vec<JoinHandle<Result<()>>> = Vec::new();
+    for (i, sub) in subs.into_iter().enumerate() {
+        let label = plan.radio_names[i].clone();
+        let link = Link {
+            radio: i,
+            ingress: itx.clone(),
+            inbox: shift_rx.remove(0),
+            dropped: 0,
+        };
+        // A disabled bridge must not even offer frames: standalone is `None`.
+        let link = enabled.then_some(link);
+        let task_label = label.clone();
+        let task = thread::Builder::new()
+            .name(format!("radio-{label}"))
+            .spawn(move || {
+                // Report a failure here, not when the run ends: a radio that
+                // never opened has to be visible while the other is serving.
+                let r = engine::relay_run_link(&sub, monitor, link);
+                if let Err(e) = &r {
+                    println!("radio {task_label:?} stopped: {e:#}");
+                }
+                r
+            })
+            .map_err(|e| anyhow::anyhow!("spawning radio task {label}: {e}"))?;
+        tasks.push(task);
+    }
+
+    // Our own sender goes last: the bridge loop ends when every radio task
+    // has died and the channel is finally disconnected.
+    drop(itx);
+
+    let bridge_cfg = cfg.clone();
+    let bridge = thread::Builder::new()
+        .name("bridge".into())
+        .spawn(move || serve(&bridge_cfg, plan, irx, shift_tx, monitor))
+        .map_err(|e| anyhow::anyhow!("spawning bridge task: {e}"))?;
+
+    // A radio that dies is reported and the rest keep serving; the run ends
+    // only when they are all gone.
+    let total = tasks.len();
+    let mut failed = 0usize;
+    for (i, t) in tasks.into_iter().enumerate() {
+        let name = &plan_names[i];
+        match t.join() {
+            // Clean exits and errors were already reported by the task itself.
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => failed += 1,
+            Err(_) => {
+                failed += 1;
+                println!("radio {name:?} panicked");
+            }
+        }
+    }
+    drop(bridge);
+    anyhow::ensure!(
+        failed < total,
+        "all {total} radio tasks stopped ({failed} with an error)"
+    );
+    Ok(())
+}
+
+/// The bridge loop: decisions in, shifts out, one report line every 30 s.
+fn serve(
+    cfg: &Config,
+    plan: Plan,
+    rx: Receiver<IngressFrame>,
+    out: Vec<SyncSender<Shift>>,
+    monitor: bool,
+) {
+    let mut br = Bridge::new(cfg.bridge.policy());
+    let my_id = cfg.node_id();
+    let started = Instant::now();
+    let mut last_report = started;
+    let (mut heard, mut dropped) = (0u64, 0u64);
+    loop {
+        let ev = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => {
+                if last_report.elapsed() >= Duration::from_secs(30) {
+                    last_report = Instant::now();
+                    let mut why: Vec<String> =
+                        br.skipped.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    why.sort();
+                    println!(
+                        "bridge t={}s heard={heard} granted={} dropped={dropped} {}",
+                        started.elapsed().as_secs(),
+                        br.forwarded(),
+                        why.join(" ")
+                    );
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        heard += 1;
+        let (_, d) = route(&plan, &mut br, &ev, my_id, monitor, &mut |eg, sh| match out
+            .get(eg.radio)
+        {
+            Some(s) => s.try_send(sh).is_ok(),
+            None => false,
+        });
+        dropped += d as u64;
+    }
+}
+
+/// One ingress frame in, every shift it earns out. The ledger is updated here —
+/// the ingress radio is recorded as having heard the packet, then each egress
+/// candidate gets a verdict — which makes this the whole bridge decision in one
+/// testable place. `send` parks a shift with the egress radio and reports
+/// whether it took it; `dry` (monitor) decides and prints without sending, which
+/// is how a two-radio pairing is checked before anything is transmitted.
+///
+/// Returns (grants, drops).
+fn route(
+    plan: &Plan,
+    br: &mut Bridge,
+    ev: &IngressFrame,
+    my_id: Option<u32>,
+    dry: bool,
+    send: &mut dyn FnMut(&Egress, Shift) -> bool,
+) -> (usize, usize) {
+    let now = Instant::now();
+    // Rule 4 starts here: this radio demonstrably has the packet.
+    br.note_heard(ev.key, &plan.radio_names[ev.radio], now);
+    let cands: Vec<Candidate> = plan.cands[ev.radio]
+        .iter()
+        .map(|e| Candidate {
+            radio: &e.radio_name,
+            slot: &e.slot_name,
+            proto: e.proto,
+            channel_hash: e.channel_hash,
+        })
+        .collect();
+    let ing = Ingress {
+        radio: &plan.radio_names[ev.radio],
+        proto: ev.proto,
+        key: ev.key,
+        channel_hash: ev.channel_hash,
+        hop_limit: ev.hop_limit,
+    };
+    let from = format!("{}:{}", plan.radio_names[ev.radio], ev.slot);
+    let mut grants = 0usize;
+    let mut drops = 0usize;
+    for act in br.verdict(&ing, &cands, now) {
+        if !act.is_relay() {
+            continue;
+        }
+        let Some((eg, frame, hop)) = build(plan, ev, &act, my_id) else {
+            continue;
+        };
+        let to = format!("{}:{}", eg.radio_name, eg.slot);
+        let taken = send(
+            eg,
+            Shift {
+                slot: eg.slot,
+                frame,
+                mt_ids: ev.mt_ids,
+                mc_key: (ev.proto == Proto::MeshCore).then_some(ev.key),
+                hop_limit: hop,
+            },
+        );
+        if !taken {
+            drops += 1;
+            continue;
+        }
+        grants += 1;
+        println!(
+            "  bridge {} {from} -> {to} hop={hop:?} {}",
+            if dry { "would shift" } else { "shift" },
+            hex::encode(&ev.frame[..ev.frame.len().min(12)])
+        );
+    }
+    (grants, drops)
+}
+
+/// The egress a decision names, plus the bytes to send there.
+fn build<'a>(
+    plan: &'a Plan,
+    ev: &IngressFrame,
+    act: &Action<'_>,
+    my_id: Option<u32>,
+) -> Option<(&'a Egress, Vec<u8>, Option<u8>)> {
+    let (radio_name, slot_name, new_hop) = match act {
+        Action::Shift {
+            radio,
+            slot,
+            hop_limit,
+        } => (*radio, *slot, Some(*hop_limit)),
+        Action::Forward { radio, slot } => (*radio, *slot, None),
+        Action::Skip(_) => return None,
+    };
+    let eg = plan.cands[ev.radio]
+        .iter()
+        .find(|e| e.radio_name == radio_name && e.slot_name == slot_name && e.proto == ev.proto)?;
+    let mut frame = ev.frame.clone();
+    if let Some(hop) = new_hop {
+        // Meshtastic: rewrite the hop field (and stamp our node id as the
+        // relay node) exactly as the same-air relay does. The payload is
+        // encrypted under a nonce of (from, id) — neither moves, so a shift
+        // needs no re-encryption and the far side decrypts it unchanged.
+        if frame.len() < HEADER_LEN {
+            return None;
+        }
+        let mut h = RadioHeader::decode(&frame)?;
+        h.hop_limit = hop;
+        if let Some(id) = my_id {
+            h.relay_node = id as u8;
+            h.next_hop = 0;
+        }
+        frame[..HEADER_LEN].copy_from_slice(&h.encode());
+    }
+    Some((eg, frame, new_hop))
+}
+
+/// Bridge decisions are unit-tested in [`crate::bridge`]; these cover the
+/// fabric's own table, which is the part config mistakes actually hit.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A two-board frequency-shifted Meshtastic repeater plus a MeshCore slot
+    /// on the same upper radio. `[slot]` stays the primary slot (the schema is
+    /// unchanged for single-radio configs), so `up` owns the first two.
+    const FABRIC: &str = r#"
+[radio]
+backend = "ch341"
+name = "up"
+[radio.usb]
+port = "3-2"
+
+[[radios]]
+name = "down"
+[radios.usb]
+port = "3-3"
+
+[channel]
+name = "test"
+psk_b64 = "dGVzdGVkLWZhYnJpYy1rZXktMDEyMzQ1Njc4OWFiY2Q="
+
+[slot]
+name = "up-link"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc-up"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 11
+cr = 5
+sync_word = 0x1424
+
+[[slots]]
+name = "down-link"
+protocol = "meshtastic"
+freq_hz = 908425000
+bw_khz = 250
+sf = 11
+cr = 5
+radio = "down"
+
+[[slots]]
+name = "mc-down"
+protocol = "meshcore"
+freq_hz = 914200000
+bw_khz = 62
+sf = 11
+cr = 5
+sync_word = 0x1424
+radio = "down"
+"#;
+    fn cfg() -> Config {
+        let cfg: Config = toml::from_str(FABRIC).expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    #[test]
+    fn a_fabric_splits_into_one_config_per_radio() {
+        let cfg = cfg();
+        assert!(cfg.is_fabric());
+        let subs = cfg.per_radio();
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].radio.name, "up");
+        assert_eq!(subs[0].scan_plan().len(), 2, "up has up-link + mc-up");
+        assert_eq!(subs[1].radio.name, "down");
+        assert_eq!(subs[1].scan_plan().len(), 2, "down has down-link + mc-down");
+        // The transport follows the radio instead of staying on the primary's.
+        match subs[1].radio_spec().backend {
+            rr_radio::Backend::Ch341(ref m) => assert_eq!(m.port.as_deref(), Some("3-3")),
+            ref other => panic!("{other:?}"),
+        }
+        // ... and a sub-config must never spawn a fabric of its own.
+        assert!(!subs[0].is_fabric());
+    }
+
+    #[test]
+    fn a_frame_is_offered_only_to_the_other_radios() {
+        let plan = Plan::build(&cfg());
+        assert_eq!(plan.cands[0].len(), 2, "up may shift to down's two slots");
+        assert_eq!(plan.cands[0][0].radio_name, "down");
+        assert_eq!(plan.cands[0][0].slot_name, "down-link");
+        assert_eq!(plan.cands[0][0].slot, 0, "down's own plan index");
+        assert_eq!(plan.cands[0][1].slot_name, "mc-down");
+        assert_eq!(plan.cands[0][1].slot, 1);
+        assert_eq!(plan.cands[1].len(), 2, "down may shift to both up slots");
+        assert_eq!(
+            plan.cands[1]
+                .iter()
+                .filter(|e| e.proto == Proto::MeshCore)
+                .count(),
+            1
+        );
+        assert_eq!(plan.cands[1][1].slot, 1, "mc-up is index 1 on up");
+    }
+
+    #[test]
+    fn an_unarmed_channel_leaves_nothing_to_shift() {
+        let mut cfg = cfg();
+        cfg.channel = None;
+        let plan = Plan::build(&cfg);
+        assert_eq!(plan.armed, None);
+        assert!(
+            plan.cands[0].iter().all(|e| e.channel_hash.is_none()),
+            "Meshtastic egress with no armed channel must refuse everything"
+        );
+    }
+
+    #[test]
+    fn socket_and_state_are_split_between_radios() {
+        let mut cfg = cfg();
+        cfg.server.port = Some(7789);
+        cfg.state.path = Some("/tmp/opencode/rr-state.json".into());
+        let subs = cfg.per_radio();
+        assert_eq!(subs[0].server.port, Some(7789));
+        assert_eq!(subs[1].server.port, Some(7790));
+        assert_eq!(
+            subs[0].state.path.as_deref(),
+            Some("/tmp/opencode/rr-state-up.json")
+        );
+        assert_eq!(
+            subs[1].state.path.as_deref(),
+            Some("/tmp/opencode/rr-state-down.json")
+        );
+    }
+
+    #[test]
+    fn two_radios_on_one_adapter_is_refused() {
+        let bad = FABRIC.replace("port = \"3-3\"", "port = \"3-2\"");
+        let cfg: Config = toml::from_str(&bad).expect("parses");
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("same transport"), "{e}");
+        assert!(e.contains("rr-cli devices"), "{e}");
+    }
+
+    #[test]
+    fn a_radio_with_no_slots_is_refused() {
+        let bad = FABRIC.replace("radio = \"down\"", "radio = \"up\"");
+        let cfg: Config = toml::from_str(&bad).expect("parses");
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("scans no slot"), "{e}");
+    }
+
+    #[test]
+    fn a_slot_on_an_unknown_radio_is_refused() {
+        let bad = FABRIC.replace("radio = \"down\"", "radio = \"third\"");
+        let cfg: Config = toml::from_str(&bad).expect("parses");
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("is not defined"), "{e}");
+    }
+
+    #[test]
+    fn a_single_radio_config_is_not_a_fabric() {
+        let one = r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+        let cfg: Config = toml::from_str(one).expect("parses");
+        cfg.validate().expect("validates");
+        assert!(!cfg.is_fabric());
+        assert_eq!(cfg.radios().len(), 1);
+        assert_eq!(cfg.radios()[0].name, "a", "the default radio name");
+        assert_eq!(cfg.per_radio().len(), 1);
+        // Slots without a `radio =` belong to the primary.
+        assert_eq!(cfg.slots_for("a").len(), 1);
+    }
+
+    fn mt_ingress(radio: usize, hop: u8, hash: u8) -> IngressFrame {
+        let h = rr_meshtastic::RadioHeader {
+            to: rr_meshtastic::BROADCAST,
+            from: 0xDEAD_BEEF,
+            id: 0x1234_5678,
+            hop_limit: hop,
+            hop_start: hop,
+            channel_hash: hash,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(&[0x11; 16]);
+        IngressFrame {
+            radio,
+            slot: 0,
+            proto: Proto::Meshtastic,
+            key: crate::bridge::mt_key(h.from, h.id),
+            channel_hash: Some(hash),
+            hop_limit: Some(hop),
+            mt_ids: Some((h.from, h.id)),
+            frame,
+        }
+    }
+
+    /// Run one frame through the bridge loop's decision path and collect what
+    /// each egress radio was handed.
+    fn once(plan: &Plan, br: &mut Bridge, ev: &IngressFrame) -> Vec<(String, Shift)> {
+        let mut got = Vec::new();
+        route(plan, br, ev, None, false, &mut |eg, sh| {
+            got.push((eg.radio_name.clone(), sh));
+            true
+        });
+        got
+    }
+
+    #[test]
+    fn the_loop_shifts_once_and_refuses_the_rehear() {
+        let cfg = cfg();
+        let plan = Plan::build(&cfg);
+        let mut br = Bridge::new(cfg.bridge.policy());
+        let armed = plan.armed.unwrap();
+
+        let got = once(&plan, &mut br, &mt_ingress(0, 3, armed));
+        assert_eq!(
+            got.len(),
+            1,
+            "an MT frame may only leave on down's Meshtastic slot"
+        );
+        assert_eq!(got[0].0, "down");
+        assert_eq!(got[0].1.slot, 0, "down's own slot index");
+        assert_eq!(got[0].1.hop_limit, Some(2), "one hop consumed");
+        let h = rr_meshtastic::RadioHeader::decode(&got[0].1.frame).unwrap();
+        assert_eq!((h.hop_limit, h.channel_hash), (2, armed));
+        assert_eq!(got[0].1.mt_ids, Some((0xDEAD_BEEF, 0x1234_5678)));
+
+        // Same packet heard again on the same radio: the ledger has it.
+        let again = once(&plan, &mut br, &mt_ingress(0, 3, armed));
+        assert!(again.is_empty(), "one shift per packet per radio");
+        assert_eq!(br.skipped["seen"], 1, "{:?}", br.skipped);
+    }
+
+    #[test]
+    fn a_packet_the_other_radio_heard_itselves_is_not_shifted_back() {
+        let cfg = cfg();
+        let plan = Plan::build(&cfg);
+        let mut br = Bridge::new(cfg.bridge.policy());
+        let armed = plan.armed.unwrap();
+        // up hears it and we shift to down; then down hears the same packet
+        // (our own echo, or a client's repeat) and must stay off up's air.
+        let ev_up = mt_ingress(0, 3, armed);
+        assert_eq!(once(&plan, &mut br, &ev_up).len(), 1);
+        let ev_down = mt_ingress(1, 3, armed);
+        assert!(
+            once(&plan, &mut br, &ev_down).is_empty(),
+            "shifting back onto the radio that heard it is a pure duplicate"
+        );
+        assert_eq!(br.skipped["egress_heard"], 1, "{:?}", br.skipped);
+    }
+
+    #[test]
+    fn another_channel_never_crosses() {
+        let cfg = cfg();
+        let plan = Plan::build(&cfg);
+        let mut br = Bridge::new(cfg.bridge.policy());
+        let armed = plan.armed.unwrap();
+        let other = mt_ingress(0, 3, armed ^ 0x2A);
+        assert!(once(&plan, &mut br, &other).is_empty());
+        assert_eq!(br.skipped["channel"], 1, "{:?}", br.skipped);
+    }
+
+    #[test]
+    fn meshcore_waits_for_the_opt_in() {
+        let cfg = cfg();
+        let plan = Plan::build(&cfg);
+        let mut br = Bridge::new(cfg.bridge.policy());
+        let ev = IngressFrame {
+            radio: 0,
+            slot: 1,
+            proto: Proto::MeshCore,
+            key: [9u8; 8],
+            channel_hash: Some(0x4D),
+            hop_limit: None,
+            mt_ids: None,
+            frame: vec![0x83, 0x00, 0x4D, 1, 2, 3],
+        };
+        assert!(
+            once(&plan, &mut br, &ev).is_empty(),
+            "mc_shift defaults off"
+        );
+        assert_eq!(br.skipped["disabled"], 1, "{:?}", br.skipped);
+
+        let mut armed = cfg.clone();
+        armed.bridge.mc_shift = true;
+        let plan2 = Plan::build(&armed);
+        let mut br2 = Bridge::new(armed.bridge.policy());
+        let got = once(&plan2, &mut br2, &ev);
+        assert_eq!(got.len(), 1, "opt-in opens the same candidate");
+        assert_eq!(got[0].1.mc_key, Some([9u8; 8]));
+        assert_eq!(got[0].1.frame, ev.frame, "MeshCore floods go out verbatim");
+    }
+
+    #[test]
+    fn a_full_egress_queue_counts_a_drop_and_does_not_retry() {
+        let cfg = cfg();
+        let plan = Plan::build(&cfg);
+        let mut br = Bridge::new(cfg.bridge.policy());
+        let armed = plan.armed.unwrap();
+        let mut refused = 0;
+        let (grants, drops) = route(
+            &plan,
+            &mut br,
+            &mt_ingress(0, 3, armed),
+            None,
+            false,
+            &mut |_eg, _sh| {
+                refused += 1;
+                false
+            },
+        );
+        assert_eq!((grants, drops, refused), (0, 1, 1));
+    }
+
+    #[test]
+    fn monitor_decides_without_touching_the_air() {
+        let cfg = cfg();
+        let plan = Plan::build(&cfg);
+        let mut br = Bridge::new(cfg.bridge.policy());
+        let armed = plan.armed.unwrap();
+        let mut sent = 0;
+        let (grants, _) = route(
+            &plan,
+            &mut br,
+            &mt_ingress(0, 3, armed),
+            None,
+            true,
+            &mut |_eg, _sh| {
+                sent += 1;
+                true
+            },
+        );
+        assert_eq!(grants, 1, "the dry run still shows what it would do");
+        assert_eq!(
+            sent, 1,
+            "but the caller decides: monitor never parks a shift"
+        );
+    }
+
+    #[test]
+    fn a_shift_rewrites_the_hop_field_and_nothing_else() {
+        let cfg = cfg();
+        let plan = Plan::build(&cfg);
+        let h = rr_meshtastic::RadioHeader {
+            to: rr_meshtastic::BROADCAST,
+            from: 0xDEAD_BEEF,
+            id: 0x1234_5678,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: plan.armed.unwrap(),
+            next_hop: 0,
+            relay_node: 0xAB,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(&[0xAA; 20]);
+        let ev = IngressFrame {
+            radio: 0,
+            slot: 0,
+            proto: Proto::Meshtastic,
+            key: crate::bridge::mt_key(h.from, h.id),
+            channel_hash: Some(h.channel_hash),
+            hop_limit: Some(h.hop_limit),
+            mt_ids: Some((h.from, h.id)),
+            frame: frame.clone(),
+        };
+        let act = Action::Shift {
+            radio: "down",
+            slot: "down-link",
+            hop_limit: 2,
+        };
+        let (eg, out, hop) = build(&plan, &ev, &act, Some(0x0B0B_0B0B)).expect("builds");
+        assert_eq!(eg.radio_name, "down");
+        assert_eq!(hop, Some(2));
+        assert_eq!(out.len(), frame.len());
+        let h2 = rr_meshtastic::RadioHeader::decode(&out).unwrap();
+        assert_eq!(h2.hop_limit, 2);
+        assert_eq!(h2.relay_node, 0x0B, "our node id stamped as the relay");
+        assert_eq!(
+            (h2.from, h2.id, h2.channel_hash),
+            (h.from, h.id, h.channel_hash)
+        );
+        assert_eq!(
+            &out[HEADER_LEN..],
+            &frame[HEADER_LEN..],
+            "payload untouched"
+        );
+    }
+}

@@ -69,12 +69,20 @@ pub struct StatsView {
     pub budget_drops: u64,
     pub slot_switches: u64,
     pub neighbours: u64,
+    /// Multi-radio fabric only: frames offered to the bridge, and shifts from
+    /// another radio that this radio transmitted (or dropped for duty budget).
+    pub bridge_offer: u64,
+    pub bridge_tx: u64,
+    pub bridge_drop: u64,
 }
 
 /// State shared between the engine scan loop and the socket server.
 #[derive(Debug, Default)]
 pub struct Shared {
     pub started: u64,
+    /// Which radio this view belongs to (`[radio] name`), so a fabric's
+    /// per-radio sockets are tellable apart in `ctl status`.
+    pub radio: String,
     slots: Mutex<Vec<SlotRow>>,
     log: Mutex<VecDeque<LogEvent>>,
     stats: Mutex<StatsView>,
@@ -88,9 +96,10 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(slots: Vec<SlotRow>) -> Self {
+    pub fn new(radio: &str, slots: Vec<SlotRow>) -> Self {
         Self {
             started: unix_now(),
+            radio: radio.to_string(),
             slots: Mutex::new(slots),
             ..Self::default()
         }
@@ -266,6 +275,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 "ok": true,
                 "data": {
                     "version": env!("CARGO_PKG_VERSION"),
+                    "radio": shared.radio,
                     "started": shared.started,
                     "stats": shared.stats(),
                     "slots": shared.slots(),
@@ -335,7 +345,7 @@ mod tests {
     }
 
     fn shared() -> Shared {
-        let s = Shared::new(vec![row("longfast", "meshtastic")]);
+        let s = Shared::new("a", vec![row("longfast", "meshtastic")]);
         s.push("rx-mt", "  rx from=AABBCCDD len=42");
         s.set_stats(StatsView {
             rx: 7,

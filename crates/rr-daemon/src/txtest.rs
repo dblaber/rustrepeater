@@ -12,6 +12,13 @@ use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
 use rr_sx1262::{IRQ_RX_DONE, IRQ_TIMEOUT};
 
 pub fn tx_test(cfg: &Config) -> Result<()> {
+    if cfg.is_fabric() {
+        println!(
+            "note: tx-test drives one radio — using {:?}, the primary \
+             ([radio] name); other radios stay idle",
+            cfg.radio.name
+        );
+    }
     let spec = cfg.radio_spec();
     let mut radio = open_radio(&spec)?;
     let irq_pin = cfg.radio.pins.irq;

@@ -15,7 +15,9 @@ use rr_meshcore::relay::{flood_would_loop, SeenRing};
 use rr_meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 use rr_sx1262::{IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
 
+use crate::bridge::{mt_key, Proto};
 use crate::config::{Config, Slot};
+use crate::fabric::{IngressFrame, Link};
 use crate::hex;
 use crate::neighbours::{self, Table as Neighbours};
 use crate::server;
@@ -38,6 +40,12 @@ pub struct Stats {
     pub mc_fwd: u64,
     pub mc_fwd_drop: u64,
     pub slot_switches: u64,
+    /// Frames offered to the fabric's bridge (multi-radio only).
+    pub bridge_offer: u64,
+    /// Frames received from the bridge and transmitted on this radio.
+    pub bridge_tx: u64,
+    /// Shifts the bridge handed us that we could not send (duty budget).
+    pub bridge_drop: u64,
 }
 
 /// Per-slot traffic counters, reported through the companion socket.
@@ -89,6 +97,9 @@ pub(crate) struct Run {
     pub(crate) counts: Vec<SlotCount>,
     pub(crate) neighbours: Neighbours,
     own_path_hash: Option<[u8; 3]>,
+    /// Other radios (Phase 3 fabric). `None` = standalone: the single-radio
+    /// path every bench run uses, with no bridge bookkeeping at all.
+    pub(crate) link: Option<Link>,
 }
 
 impl Run {
@@ -112,6 +123,7 @@ impl Run {
             counts: vec![SlotCount::default(); cfg.scan_plan().len()],
             neighbours: Neighbours::new(cfg.neighbours.capacity, cfg.neighbours.ttl_s),
             own_path_hash: cfg.mc_relay.parsed_path_hash(),
+            link: None,
         }
     }
 }
@@ -121,6 +133,13 @@ pub(crate) fn mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
 }
 
 pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
+    relay_run_link(cfg, monitor, None)
+}
+
+/// The scan loop, optionally wired to the [`crate::fabric`] bridge: `Some`
+/// means every frame this radio hears is offered to the other radios and its
+/// inbox is drained between dwells. `None` is the standalone path.
+pub fn relay_run_link(cfg: &Config, monitor: bool, link: Option<Link>) -> Result<()> {
     let spec = cfg.radio_spec();
     let mut radio = open_radio(&spec)?;
     let irq_pin = cfg.radio.pins.irq;
@@ -136,6 +155,8 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
         }
         None => None,
     };
+    let mut run = Run::new(cfg);
+    run.link = link;
     let mc_chans = load_mc_channels(cfg)?;
     if !mc_chans.is_empty() {
         let names: Vec<&str> = mc_chans.iter().map(|c| c.name.as_str()).collect();
@@ -144,7 +165,6 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
 
     let (_window, pct) = cfg.duty.budget();
     let pcts: Vec<u8> = plan.iter().map(|s| cfg.duty_pct_for(s)).collect();
-    let mut run = Run::new(cfg);
 
     if let Some(path) = &cfg.state.path {
         let st = crate::state::load(path);
@@ -160,6 +180,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
     }
 
     let shared = Arc::new(server::Shared::new(
+        &cfg.radio.name,
         plan.iter().map(|s| slot_row(s)).collect(),
     ));
     if let Some(port) = cfg.server.port {
@@ -251,6 +272,18 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
             continue;
         }
 
+        // Fabric shifts (multi-radio): frames another radio heard, parked for
+        // us to transmit in one of *our* slots. They join the same queue the
+        // relays use, so duty accounting and slot retune work identically.
+        let shifts = match &mut run.link {
+            Some(l) => l.take_shifts(),
+            None => Vec::new(),
+        };
+        if !shifts.is_empty() {
+            queue_shifts(cfg, &plan, &mut run, shared, shifts);
+            push_views(shared, &plan, &mut run, idx);
+        }
+
         // TX first: queued relays whose backoff elapsed. The item carries
         // its slot; after a dwell switch we must re-tune before TX or the
         // frame would go out on another protocol's air parameters.
@@ -318,6 +351,15 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                     st.slot_switches,
                     run.neighbours.len(),
                 );
+                if run.link.is_some() {
+                    println!(
+                        "  bridge: offered={} tx={} dropped={} (link drops={})",
+                        st.bridge_offer,
+                        st.bridge_tx,
+                        st.bridge_drop,
+                        run.link.as_ref().map_or(0, |l| l.dropped),
+                    );
+                }
                 for (i, s) in plan.iter().enumerate() {
                     let c = run.counts[i];
                     println!(
@@ -414,6 +456,7 @@ pub fn relay_run(cfg: &Config, monitor: bool) -> Result<()> {
                             },
                             &mut run,
                         );
+                        offer(&plan, &mut run, idx, &frame);
                         push_views(shared, &plan, &mut run, idx);
                         // Caught a frame: extend this slot's dwell to catch
                         // the rest of a burst before scanning away.
@@ -472,6 +515,9 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
         crc_err: st.crc_err,
         budget_drops: st.budget_drops,
         slot_switches: st.slot_switches,
+        bridge_offer: st.bridge_offer,
+        bridge_tx: st.bridge_tx,
+        bridge_drop: st.bridge_drop,
         neighbours: run.neighbours.len() as u64,
     });
     // Cloning the whole table on every RX event is pointless when nobody
@@ -821,6 +867,115 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     }
 }
 
+/// Offer one received frame to the other radios. Only frames with something to
+/// dedup on are worth a decision, and only the two the far side can usefully
+/// repeat: broadcast Meshtastic frames with hops left, and MeshCore floods.
+/// (Unicast across a frequency shift needs routing state we do not have; the
+/// same-air engine already declined it.)
+fn offer(plan: &[&Slot], run: &mut Run, slot: usize, frame: &[u8]) {
+    let Some(link) = run.link.as_mut() else {
+        return;
+    };
+    let ev = if plan[slot].protocol == "meshcore" {
+        let f = match rr_meshcore::Frame::parse(frame) {
+            Some(f) => f,
+            None => return,
+        };
+        if !f.is_flood() {
+            return;
+        }
+        IngressFrame {
+            radio: link.radio,
+            slot,
+            proto: Proto::MeshCore,
+            key: rr_meshcore::packet_hash(f.payload_type(), f.payload),
+            channel_hash: f.payload.first().copied(),
+            hop_limit: None,
+            mt_ids: None,
+            frame: frame.to_vec(),
+        }
+    } else {
+        let Some(h) = RadioHeader::decode(frame) else {
+            return;
+        };
+        if !h.is_broadcast() || h.hop_limit == 0 {
+            return;
+        }
+        IngressFrame {
+            radio: link.radio,
+            slot,
+            proto: Proto::Meshtastic,
+            key: mt_key(h.from, h.id),
+            channel_hash: Some(h.channel_hash),
+            hop_limit: Some(h.hop_limit),
+            mt_ids: Some((h.from, h.id)),
+            frame: frame.to_vec(),
+        }
+    };
+    if link.offer(ev) {
+        run.stats.bridge_offer += 1;
+    }
+}
+
+/// Queue shifts the bridge routed to us. `Shift::slot` is an index into *our*
+/// plan. The packet is pre-recorded in our own dedup first: we are about to
+/// put it on that air ourselves, so hearing it back (our loopback, or a
+/// neighbour's copy seconds later) must read as a duplicate, not as new traffic
+/// to relay again — that is the difference between a digipeater and a storm.
+fn queue_shifts(
+    cfg: &Config,
+    plan: &[&Slot],
+    run: &mut Run,
+    sink: Option<&server::Shared>,
+    shifts: Vec<crate::fabric::Shift>,
+) {
+    let now = Instant::now();
+    for sh in shifts {
+        let Some(def) = plan.get(sh.slot) else {
+            continue;
+        };
+        let spec = cfg.slot_radio_spec(def);
+        let airtime = airtime_of(&spec, sh.frame.len());
+        if !run.budgets.try_consume(sh.slot, airtime, now) {
+            run.stats.bridge_drop += 1;
+            emit(
+                sink,
+                "tx-mt",
+                format!(
+                    "    bridge drop -> slot {} (duty budget {:?}/{:?} ms)",
+                    def.name,
+                    run.budgets.used_ms(sh.slot, now),
+                    run.budgets.budget_ms(sh.slot),
+                ),
+            );
+            continue;
+        }
+        if let Some((from, id)) = sh.mt_ids {
+            run.seen.check_and_record(from, id, now);
+        }
+        if let Some(k) = sh.mc_key {
+            run.mc_seen.check_and_record(k, unix_now());
+        }
+        let len = sh.frame.len();
+        run.queue.push(TxItem {
+            priority: Priority::Relay,
+            frame: sh.frame,
+            airtime,
+            not_before: now + Duration::from_millis(cfg.relay.backoff_ms),
+            slot: sh.slot,
+        });
+        run.stats.bridge_tx += 1;
+        emit(
+            sink,
+            "tx-mt",
+            format!(
+                "    bridge -> slot {} hop={:?} len={len} airtime={airtime:?}",
+                def.name, sh.hop_limit
+            ),
+        );
+    }
+}
+
 /// Print a line and, when the companion socket is on, mirror it into the
 /// shared event log.
 fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
@@ -923,4 +1078,101 @@ fn tx_from_socket(
         format!("{line} len={} airtime={:?}", frame.len(), airtime),
         slot_idx,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fabric::Shift;
+
+    const TWO_SLOTS: &str = r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "up"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[[slots]]
+name = "down"
+protocol = "meshtastic"
+freq_hz = 908425000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+
+    fn cfg_with(duty: &str) -> Config {
+        let text = format!("{TWO_SLOTS}{duty}");
+        let cfg: Config = toml::from_str(&text).expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    fn shift(slot: usize) -> Shift {
+        Shift {
+            slot,
+            frame: vec![0xAA; 40],
+            mt_ids: Some((0xDEAD_BEEF, 0x1234_5678)),
+            mc_key: None,
+            hop_limit: Some(2),
+        }
+    }
+
+    #[test]
+    fn a_shift_is_queued_for_the_egress_slot_and_charged_to_it() {
+        let cfg = cfg_with("");
+        let plan = cfg.scan_plan();
+        let mut run = Run::new(&cfg);
+        queue_shifts(&cfg, &plan, &mut run, None, vec![shift(1)]);
+        assert_eq!(run.queue.len(), 1, "queued, not sent inline");
+        assert_eq!(run.stats.bridge_tx, 1);
+        assert_eq!(run.counts[1].tx, 0, "TX counters move at TX time");
+        let now = Instant::now();
+        assert!(
+            run.budgets.used_ms(1, now) > 0,
+            "the egress slot pays the airtime"
+        );
+        assert_eq!(run.budgets.used_ms(0, now), 0, "not the ingress slot");
+    }
+
+    #[test]
+    fn a_shifted_packet_is_pre_recorded_so_our_own_air_copy_is_a_dup() {
+        // The difference between a digipeater and a storm: radio B is about to
+        // put this packet on its own air, so hearing it back must not queue it
+        // again — same-air relaying has to see it as already seen.
+        let cfg = cfg_with("");
+        let plan = cfg.scan_plan();
+        let mut run = Run::new(&cfg);
+        queue_shifts(&cfg, &plan, &mut run, None, vec![shift(1)]);
+        let fresh = run
+            .seen
+            .check_and_record(0xDEAD_BEEF, 0x1234_5678, Instant::now());
+        assert!(!fresh, "the echo must read as a duplicate");
+        // ... and a different packet from the same node is still new.
+        assert!(run.seen.check_and_record(0xDEAD_BEEF, 1, Instant::now()));
+    }
+
+    #[test]
+    fn a_shift_the_egress_slot_cannot_afford_is_dropped_not_queued() {
+        let cfg = cfg_with("\n[duty]\nwindow_s = 60\nbudget_pct = 0\n");
+        let plan = cfg.scan_plan();
+        let mut run = Run::new(&cfg);
+        queue_shifts(&cfg, &plan, &mut run, None, vec![shift(1)]);
+        assert_eq!(run.queue.len(), 0, "nothing goes out past the budget");
+        assert_eq!(run.stats.bridge_drop, 1);
+        assert_eq!(run.stats.bridge_tx, 0);
+    }
+
+    #[test]
+    fn a_shift_for_a_slot_we_do_not_have_is_ignored() {
+        let cfg = cfg_with("");
+        let plan = cfg.scan_plan();
+        let mut run = Run::new(&cfg);
+        queue_shifts(&cfg, &plan, &mut run, None, vec![shift(9)]);
+        assert_eq!(run.queue.len(), 0);
+        assert_eq!(run.stats.bridge_tx + run.stats.bridge_drop, 0);
+    }
 }

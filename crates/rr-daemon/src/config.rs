@@ -4,12 +4,20 @@
 use serde::Deserialize;
 use std::time::Duration;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub device: Device,
     pub radio: Radio,
+    /// Additional radios (Phase 3 fabric). Each gets its own scan loop and
+    /// its own companion socket; slots choose one by name. Empty = the single
+    /// `[radio]`, which is every config written before Phase 3.
+    #[serde(default)]
+    pub radios: Vec<RadioDef>,
+    /// Cross-radio shift policy (`[bridge]`), inert while one radio is fitted.
+    #[serde(default)]
+    pub bridge: BridgeConf,
     /// Primary slot (Phase-1 shape; also the first slot when `[[slots]]`
     /// is empty).
     pub slot: Slot,
@@ -42,7 +50,7 @@ pub struct Config {
 }
 
 /// Neighbour table sizing: bounded by `capacity`, TTL-pruned by `ttl_s`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Neighbours {
     pub capacity: usize,
@@ -59,20 +67,20 @@ impl Default for Neighbours {
 }
 
 /// State persistence config: `path` absent → disabled.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct StateConf {
     pub path: Option<String>,
 }
 
 /// Companion socket config: `port` absent → server disabled.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConf {
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McChannel {
     pub name: String,
@@ -90,7 +98,7 @@ pub struct McChannel {
 /// configured). We retransmit the frame verbatim: appending a real MeshCore
 /// path entry needs the forwarding node's identity key, which this project
 /// does not implement.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McRelay {
     pub enabled: bool,
@@ -143,7 +151,7 @@ impl McChannel {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Channel {
     /// Channel name; XOR-hashed with the PSK to stamp the radio header.
@@ -165,7 +173,7 @@ impl Channel {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Device {
     pub name: String,
@@ -183,9 +191,13 @@ impl Default for Device {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Radio {
+    /// This radio's name, used by `[[slots]] radio = ...` and in bridge
+    /// decisions. Only needs setting when a second radio joins the fabric.
+    #[serde(default = "default_radio_name")]
+    pub name: String,
     /// "ch341" (proven) or "spidev" (untested on hardware).
     pub backend: String,
     #[serde(default)]
@@ -207,7 +219,7 @@ pub struct Radio {
 /// Which CH341 adapter to claim. With one radio on the host all fields may
 /// stay unset. With two, `port` is the stable one: `bus`/`address` are
 /// assigned at enumeration and move on every replug and reboot.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Usb {
     pub vid: Option<u16>,
@@ -240,7 +252,7 @@ impl Default for Usb {
 
 /// `backend = "spidev"` transport: `/dev/spidevX.Y` plus gpio-cdev lines.
 /// UNTESTED on hardware — see `crates/rr-spidev`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Spi {
     pub device: String,
@@ -294,11 +306,113 @@ impl Default for Pins {
     }
 }
 
+fn default_radio_name() -> String {
+    "a".into()
+}
+
+fn default_backend() -> String {
+    "ch341".into()
+}
+
+/// One extra radio in the fabric (`[[radios]]`). Deliberately the same fields
+/// as `[radio]`: a second board is not a special case, it is another radio,
+/// and a `[[radios]]` entry that leaves the selector out would be ambiguous
+/// (`validate` says so rather than letting both tasks fight over one adapter).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RadioDef {
+    pub name: String,
+    pub backend: String,
+    pub usb: Usb,
+    pub spi: Spi,
+    pub pins: Pins,
+    pub tx_power_dbm: u8,
+    pub sf_bias: i8,
+}
+
+impl Default for RadioDef {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            backend: default_backend(),
+            usb: Usb::default(),
+            spi: Spi::default(),
+            pins: Pins::default(),
+            tx_power_dbm: default_power(),
+            sf_bias: 0,
+        }
+    }
+}
+
+impl RadioDef {
+    /// As the `[radio]` shape the engine and `rr-radio` already speak.
+    fn as_radio(&self) -> Radio {
+        Radio {
+            name: self.name.clone(),
+            backend: self.backend.clone(),
+            usb: self.usb.clone(),
+            spi: self.spi.clone(),
+            pins: self.pins.clone(),
+            tx_power_dbm: self.tx_power_dbm,
+            sf_bias: self.sf_bias,
+        }
+    }
+}
+
+/// `[bridge]`: when a frame heard on one radio may be re-transmitted on
+/// another. Rules and the reasoning live in [`crate::bridge`]; this is the
+/// knob set. Defaults keep Meshtastic shifts on (that pairing is the reason to
+/// own two boards) and MeshCore cross-radio forwarding off (a flood router
+/// re-sending on a second net is how storms start).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BridgeConf {
+    /// Master switch: false = each radio runs standalone.
+    pub enabled: bool,
+    pub mt_shift: bool,
+    pub mt_repeats: u8,
+    pub mt_hop_cost: u8,
+    pub mc_shift: bool,
+    pub mc_repeats: u8,
+    /// (packet, radio) decision ledger size and TTL.
+    pub capacity: usize,
+    pub ttl_s: u64,
+}
+
+impl Default for BridgeConf {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mt_shift: true,
+            mt_repeats: 0,
+            mt_hop_cost: 1,
+            mc_shift: false,
+            mc_repeats: 0,
+            capacity: 4096,
+            ttl_s: 120,
+        }
+    }
+}
+
+impl BridgeConf {
+    pub fn policy(&self) -> crate::bridge::Policy {
+        crate::bridge::Policy {
+            mt_shift: self.mt_shift,
+            mt_repeats: self.mt_repeats,
+            mt_hop_cost: self.mt_hop_cost,
+            mc_shift: self.mc_shift,
+            mc_repeats: self.mc_repeats,
+            capacity: self.capacity,
+            ttl: Duration::from_secs(self.ttl_s),
+        }
+    }
+}
+
 fn default_power() -> u8 {
     22
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Slot {
     #[serde(default)]
@@ -322,6 +436,10 @@ pub struct Slot {
     /// RX dwell before switching to the next slot (Phase 2 scan loop).
     #[serde(default = "default_dwell_ms")]
     pub dwell_ms: u64,
+    /// Which radio scans this slot: `[radio] name` or a `[[radios]] name`.
+    /// Unset means the primary radio, so single-radio configs are unchanged.
+    #[serde(default)]
+    pub radio: Option<String>,
     /// TX airtime budget for this slot as a % of `[duty] window_s`.
     /// Defaults to `[duty] budget_pct`; the radio-wide total is enforced on
     /// top of it (see `rr_core::airtime::SlotBudgets`).
@@ -358,7 +476,7 @@ fn default_sync_word() -> u16 {
     0x24B4
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Duty {
     pub window_s: u64,
@@ -374,7 +492,7 @@ impl Default for Duty {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Relay {
     /// Delay before retransmitting a relayed packet (collision spread).
@@ -499,6 +617,101 @@ impl Config {
         s.duty_pct.unwrap_or(self.duty.budget_pct)
     }
 
+    /// Every radio in the fabric, primary `[radio] first. A single-radio
+    /// config yields exactly one entry, so callers handle both shapes the
+    /// same way.
+    pub fn radios(&self) -> Vec<RadioDef> {
+        let primary = RadioDef {
+            name: self.radio.name.clone(),
+            backend: self.radio.backend.clone(),
+            usb: self.radio.usb.clone(),
+            spi: self.radio.spi.clone(),
+            pins: self.radio.pins.clone(),
+            tx_power_dbm: self.radio.tx_power_dbm,
+            sf_bias: self.radio.sf_bias,
+        };
+        std::iter::once(primary)
+            .chain(self.radios.iter().cloned())
+            .collect()
+    }
+
+    /// Which radio scans a slot (unset means the primary `[radio]`).
+    pub fn radio_of<'a>(&'a self, s: &'a Slot) -> &'a str {
+        s.radio.as_deref().unwrap_or(&self.radio.name)
+    }
+
+    /// The slots one radio scans, in declaration order (`[slot]` first).
+    pub fn slots_for(&self, radio: &str) -> Vec<&Slot> {
+        self.scan_plan()
+            .into_iter()
+            .filter(|s| self.radio_of(s) == radio)
+            .collect()
+    }
+
+    /// More than one radio fitted, i.e. the bridge has anything to do.
+    pub fn is_fabric(&self) -> bool {
+        !self.radios.is_empty()
+    }
+
+    /// One owned [`Config`] per radio: the same tuning, but describing only
+    /// that radio and the slots it scans. This is how the fabric runs N radios
+    /// through the *single-radio* engine that is already proven on the bench —
+    /// and why each derived config takes its own companion-socket port
+    /// (`[server] port + n`) and its own state file (`name-<radio>.json`):
+    /// two engines cannot share either.
+    pub fn per_radio(&self) -> Vec<Config> {
+        self.radios()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let plan = self.slots_for(&r.name);
+                if plan.is_empty() {
+                    return None;
+                }
+                let mut c = self.clone();
+                c.radio = r.as_radio();
+                // `[[radios]]` must not survive: a per-radio config is one
+                // radio, and would otherwise spawn a fabric inside the fabric.
+                c.radios.clear();
+                c.slot = (*plan[0]).clone();
+                c.slots = plan[1..].iter().map(|s| (*s).clone()).collect();
+                if let Some(p) = c.server.port {
+                    c.server.port = Some(p + i as u16);
+                }
+                if let Some(p) = &c.state.path {
+                    let stem = match p.rfind('.') {
+                        Some(k) if k > p.rfind('/').unwrap_or(0) => Some(k),
+                        _ => None,
+                    };
+                    c.state.path = Some(match stem {
+                        Some(k) => format!("{}-{}{}", &p[..k], r.name, &p[k..]),
+                        None => format!("{p}-{}", r.name),
+                    });
+                }
+                Some(c)
+            })
+            .collect()
+    }
+
+    /// Transport fingerprint of a radio, for the "two radios, one adapter"
+    /// check in [`Config::validate`].
+    fn transport_key(r: &RadioDef) -> String {
+        if r.backend == "spidev" {
+            format!("spidev {} {}", r.spi.device, r.spi.gpio_chip)
+        } else {
+            let u = &r.usb;
+            let pinned = u.port.is_some() || u.serial.is_some() || u.bus.is_some();
+            format!(
+                "ch341 port={:?} serial={:?} bus={:?} addr={:?}{}",
+                u.port,
+                u.serial,
+                u.bus,
+                u.address,
+                if pinned { "" } else { " unpinned" }
+            )
+        }
+    }
+
     /// Scan-plan indices of MeshCore slots other than `ingress` — the only
     /// places `[mc_relay]` will forward a heard flood frame to (never back
     /// out of the slot it came in on, which is what storms a live net).
@@ -545,6 +758,59 @@ impl Config {
             match s.protocol.as_str() {
                 "meshtastic" | "meshcore" => {}
                 other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
+            }
+        }
+        let radios = self.radios();
+        let names: Vec<&str> = radios.iter().map(|r| r.name.as_str()).collect();
+        for (i, n) in names.iter().enumerate() {
+            if n.trim().is_empty() {
+                anyhow::bail!("[[radios]] entry {} has no name", i + 1);
+            }
+            if names[..i].contains(n) {
+                anyhow::bail!("two radios named {n:?}: slot `radio = ` could not choose");
+            }
+        }
+        for s in self.scan_plan() {
+            if let Some(r) = &s.radio {
+                if !names.contains(&r.as_str()) {
+                    anyhow::bail!(
+                        "slot {:?}: radio {r:?} is not defined (known: {}) — set [radio] \
+                         name or add a [[radios]] entry",
+                        s.name,
+                        names.join(", ")
+                    );
+                }
+            }
+        }
+        if self.is_fabric() {
+            // A radio with nothing to scan would just sit there; a radio with
+            // the same transport as another would make both tasks fail to
+            // claim, which is far harder to read from the logs.
+            let mut keys = Vec::new();
+            for r in &radios {
+                let n = self.slots_for(&r.name).len();
+                if n == 0 {
+                    anyhow::bail!(
+                        "radio {:?} scans no slot — give a [[slots]] entry radio = {:?} \
+                         (or drop the radio)",
+                        r.name,
+                        r.name
+                    );
+                }
+                let key = Self::transport_key(r);
+                if let Some(prev) = keys.iter().position(|k: &String| k == &key) {
+                    anyhow::bail!(
+                        "radios {:?} and {:?} select the same transport ({key}) — one                          process cannot claim an adapter twice. `rr-cli devices` prints                          each adapter's USB port; pin them apart with [radios.usb] port",
+                        radios[prev].name,
+                        r.name
+                    );
+                }
+                keys.push(key);
+            }
+            if self.bridge.enabled && !self.bridge.mt_shift && !self.bridge.mc_shift {
+                anyhow::bail!(
+                    "[bridge] enabled but mt_shift and mc_shift are both off — nothing                      could ever cross radios; set enabled = false to run standalone"
+                );
             }
         }
         Ok(())
