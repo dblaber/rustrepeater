@@ -549,8 +549,13 @@ Rules for this bench:
   RSSI −22 dBm / SNR +12.25 dB and deduped four longer copies of them, while
   the SF11 slot on the same frequency heard nothing. This is also what the
   tools now default to.
+- Dedup is **path-independent**, and that run proved it on air: each repeated
+  message arrived again one byte longer (37 → 38) with a repeater's 1-byte
+  path entry appended, and `packet_hash(payload_type, payload)` — which
+  covers neither the path nor the header — folded all copies into one entry.
+  Hashing the whole frame instead would have forwarded every repeat.
 - Do **not** cite the older "openhop decoded MeshCore at SF7" note for this:
-  those captures were stale RX-buffer reads of our own transmissions (§12),
+  those captures were stale RX-buffer reads of our own transmissions (§13),
   frozen at rssi −115 / snr −9.75.
 
 ### MeshCore SF11/62.5 (confirmed earlier on 2026-11-24, then superseded)
