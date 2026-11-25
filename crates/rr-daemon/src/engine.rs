@@ -370,13 +370,19 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     let mut last_report = started;
 
     let multi = plan.len() > 1;
+    // The sync word is in the header line for one reason: it is the only radio
+    // setting whose wrong value produces *no* symptom but silence (AGENTS fact
+    // 30), so a bench log has to state it for "we heard nothing" to mean
+    // anything. `pre` comes along because a MeshCore preamble belongs to the SF.
     println!(
-        "[{}] {} MHz SF{}/{}k CR{} — relay backoff {} ms, budget {}%/{} s{}",
+        "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — relay backoff {} ms, budget {}%/{} s{}",
         cfg.slot.name,
         cfg.slot.freq_hz,
         cfg.slot.sf,
         cfg.slot.bw_khz,
         cfg.slot.cr,
+        cfg.slot.sync_word(),
+        cfg.slot.preamble(),
         cfg.relay.backoff_ms,
         pct,
         cfg.duty.window_s,
@@ -672,12 +678,23 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             } else {
                 String::new()
             };
+            let snr = f64::from(snr4) / 4.0;
             emit(
                 shared,
                 "phy",
                 format!(
-                    "  phy-err irq={irq:#06X} rssi={rssi} snr={:.2} buf={blen}@{bptr:#04X} {dump}",
-                    f64::from(snr4) / 4.0
+                    "  phy-err slot {} ({} SF{}/{}k sw={:#06X}) irq={irq:#06X} rssi={rssi} \
+                     snr={snr:.2} buf={blen}@{bptr:#04X} {dump}",
+                    // The slot is named because a PHY error is *evidence about
+                    // the air*: a preamble with a bad header and an SNR below the
+                    // SF's floor means "right sync word, wrong PHY parameters",
+                    // and which preset saw it is the whole differential
+                    // (AGENTS fact 16).
+                    plan[idx].name,
+                    plan[idx].protocol,
+                    plan[idx].sf,
+                    plan[idx].bw_khz,
+                    plan[idx].sync_word(),
                 ),
             );
         } else if irq & IRQ_RX_DONE != 0 {
@@ -1021,6 +1038,10 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         return;
     };
     let route = if f.is_flood() { "flood" } else { "direct" };
+    // Which preset heard it, printed on every MeshCore line: the SF/BW of this
+    // net has changed under the bench more than once, so a line that does not
+    // say where a frame came from cannot be used as evidence (AGENTS fact 16).
+    let on = cfg.scan_plan()[slot].name.clone();
     // Packet-hash seen-ring = upstream `_tables->wasSeen(pkt)`: suppress
     // repeat hearings (flood propagation, re-heard bursts).
     let hash = rr_meshcore::packet_hash(f.payload_type(), f.payload);
@@ -1030,7 +1051,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         emit(
             sink,
             "rx-mc",
-            format!("  mc dup {route} len={} rssi={rssi}", frame.len()),
+            format!("  mc dup {route} len={} rssi={rssi} slot {on}", frame.len()),
         );
         return;
     }
@@ -1038,7 +1059,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         sink,
         "rx-mc",
         format!(
-            "  mc {} {route} hops={} ver={} len={} rssi={} snr={:.2}",
+            "  mc {} {route} hops={} ver={} len={} rssi={} snr={:.2} slot {on}",
             f.type_name(),
             f.path_hops(),
             f.payload_ver(),
@@ -1153,8 +1174,9 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             sink,
             "tx-mc",
             format!(
-                "    mc fwd {} -> slot {eg} len={} hops={} stamp={} airtime={:?}",
+                "    mc fwd {} -> slot {} len={} hops={} stamp={} airtime={:?}",
                 f.type_name(),
+                cfg.scan_plan()[eg].name,
                 egress.len(),
                 f.path_hops() + 1,
                 // What a 1-byte mesh (MeshCore's `PATH_HASH_SIZE 1`) puts us in

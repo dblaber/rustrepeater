@@ -688,11 +688,10 @@ impl Slot {
     /// (AGENTS fact 30). A MeshCore slot therefore defaults to MeshCore's
     /// `0x1424`; name the value to override it, as always.
     pub fn sync_word(&self) -> u16 {
-        self.sync_word
-            .unwrap_or_else(|| match self.protocol.as_str() {
-                "meshcore" => 0x1424, // RadioLib RADIOLIB_SX126X_SYNC_WORD_PRIVATE 0x12
-                _ => 0x24B4,          // Meshtastic firmware sync byte 0x2B
-            })
+        self.sync_word.unwrap_or(match self.protocol.as_str() {
+            "meshcore" => 0x1424, // RadioLib RADIOLIB_SX126X_SYNC_WORD_PRIVATE 0x12
+            _ => 0x24B4,          // Meshtastic firmware sync byte 0x2B
+        })
     }
 
     /// True when this slot is armed with a sync word that cannot receive its own
@@ -1015,6 +1014,13 @@ impl Config {
     /// [`McRelay::same_slot`] is set. With one MeshCore slot and `same_slot`
     /// off this is empty, which is the honest answer — a forward has to go
     /// somewhere, and there is nowhere but the air it came from.
+    ///
+    /// Slots on the *same frequency but a different PHY* are never egress: an
+    /// SX1262 demodulates exactly one SF/BW/CR/sync at a time, so a copy put out
+    /// at the spreading factor nobody is listening at is not a second chance to
+    /// be heard, it is airtime thrown away (the shape a one-radio multi-preset
+    /// scan falls into by accident). A different frequency is a different air,
+    /// which is precisely what scanning two presets is for.
     pub fn mc_egress_slots(&self, ingress: usize) -> Vec<usize> {
         let plan = self.scan_plan();
         // A Meshtastic digipeat always leaves by the slot it came in on; a
@@ -1023,14 +1029,26 @@ impl Config {
         let same =
             self.mc_relay.same_slot && plan.get(ingress).is_some_and(|s| s.protocol == "meshcore");
         let mut out = if same { vec![ingress] } else { Vec::new() };
+        let src = match plan.get(ingress) {
+            Some(s) => *s,
+            None => return out,
+        };
         out.extend(
             plan.iter()
                 .enumerate()
-                .filter(|(i, s)| *i != ingress && s.protocol == "meshcore")
+                .filter(|(i, s)| {
+                    *i != ingress && s.protocol == "meshcore" && !same_freq_other_phy(src, s)
+                })
                 .map(|(i, _)| i),
         );
         out
     }
+}
+
+/// Same frequency, incompatible PHY: nothing on that air could decode us.
+fn same_freq_other_phy(a: &Slot, b: &Slot) -> bool {
+    a.freq_hz == b.freq_hz
+        && (a.sf != b.sf || a.bw_khz != b.bw_khz || a.cr != b.cr || a.sync_word() != b.sync_word())
 }
 
 pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
@@ -1495,6 +1513,52 @@ path_hash = "0xa7c3f1"
             vec![1, 2],
             "same_slot only ever re-adds a MeshCore ingress"
         );
+    }
+
+    #[test]
+    fn a_same_frequency_slot_of_another_sf_is_never_an_egress() {
+        // The one-radio multi-preset scan: 910.525 at SF7 *and* at SF11, because
+        // MeshCore's SF is a user setting this net has changed before (fact 16).
+        // Such a plan must forward on the air it heard — the other slot is the
+        // same frequency demodulated differently, so a copy there is received by
+        // nobody and only burns the duty budget.
+        const MC_SF_SCAN: &str = r#"
+[[slots]]
+name = "mc-910-sf7"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[[slots]]
+name = "mc-910-sf11"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 11
+cr = 5
+[mc_relay]
+enabled = true
+path_hash = "0xa7c3f1"
+"#;
+        // BASE's Meshtastic slot is index 0, so these two are 1 and 2.
+        let off = parse(MC_SF_SCAN);
+        assert_eq!(
+            off.mc_egress_slots(1),
+            Vec::<usize>::new(),
+            "SF11 on the same frequency cannot carry an SF7 frame"
+        );
+        assert_eq!(off.mc_egress_slots(2), Vec::<usize>::new());
+        // A Meshtastic ingress may still be MeshCore's egress: different air.
+        assert_eq!(off.mc_egress_slots(0), vec![1, 2]);
+
+        let on = parse(&format!("{MC_SF_SCAN}same_slot = true\n"));
+        assert_eq!(
+            on.mc_egress_slots(1),
+            vec![1],
+            "and with same_slot the copy leaves by exactly the preset it arrived on"
+        );
+        assert_eq!(on.mc_egress_slots(2), vec![2]);
     }
 
     /// One simulated board, on a short-airtime slot so a harness stays fast.
