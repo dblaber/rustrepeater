@@ -44,6 +44,13 @@ pub struct SlotRow {
     pub bw_khz: u32,
     pub cr: u8,
     pub ldro: String,
+    /// The sync word actually written to 0x0740, so `status` states what the slot
+    /// can receive. A slot on a foreign sync word reports rx=0 with no error at
+    /// all, which is why "heard nothing" is only evidence once the armed sync
+    /// word is on the same line as the counter (AGENTS fact 30).
+    pub sync_word: u16,
+    /// Preamble symbols in use (derived from the airframe/SF when unset).
+    pub preamble: u16,
     pub dwell_ms: u64,
     pub rx: u64,
     pub tx: u64,
