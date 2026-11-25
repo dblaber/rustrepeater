@@ -1,0 +1,93 @@
+# MeshCore preset hunt: one radio, every MeshCore preset the net could be on.
+#
+# MeshCore's SF, bandwidth and frequency are all *user* settings, and this bench
+# has watched the local net change them under it more than once (AGENTS facts
+# 16/17/21). So when a MeshCore slot hears nothing while a peer demonstrably
+# repeated a frame, the answer is to look at the other presets rather than to
+# conclude the air is quiet — silence on our side is not evidence.
+#
+# Run as a monitor, which is provably TX-free, with the capture on so whatever
+# is out there gets banked and can be replayed offline:
+#
+#   cargo run -p rr-daemon -- monitor \
+#       crates/rr-daemon/examples/config.mc-scan.toml --seconds 600
+#
+# Then see which slot heard what:
+#
+#   cargo run -p rr-cli -- ctl --port 7790 status
+#   cargo run -p rr-daemon -- replay crates/rr-daemon/examples/config.mc-scan.toml \
+#       ~/.local/state/rustrepeater/mc-scan-capture.hexl
+#
+# No channel secret is armed on purpose: a *detected* frame is enough to identify
+# the preset, and decrypting it is a separate step once the frequency is known.
+
+[device]
+name = "rustrepeater-mc-scan"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+usb = { port = "3-2" }
+
+# The MeshCore region standard (docs/faq.md "USA/Canada (Recommended)"):
+# 910.525 MHz, SF7, BW62.5, CR5 — and the same frequency at SF11, which is what
+# this net ran before its operator changed it.
+[slot]
+name = "mc-910-sf7"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 7
+bw_khz = 62
+cr = 5
+dwell_ms = 1500
+
+[[slots]]
+name = "mc-910-sf11"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 11
+bw_khz = 62
+cr = 5
+dwell_ms = 2500
+
+# A custom net on the top of the band: this bench's own peer once sat on 915 MHz
+# while everything else sat on 910.525 (fact 21), which looks exactly like a dead
+# link from here.
+[[slots]]
+name = "mc-915-sf7"
+protocol = "meshcore"
+freq_hz = 915_000_000
+sf = 7
+bw_khz = 62
+cr = 5
+dwell_ms = 1500
+
+[[slots]]
+name = "mc-915-sf11"
+protocol = "meshcore"
+freq_hz = 915_000_000
+sf = 11
+bw_khz = 62
+cr = 5
+dwell_ms = 2500
+
+# Wider air, in case the net moved off the 62.5k preset: MeshCore's own presets
+# span BW125 too, and a mismatched bandwidth is silent in exactly the same way.
+[[slots]]
+name = "mc-910-sf7-bw125"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 7
+bw_khz = 125
+cr = 5
+dwell_ms = 1500
+
+[capture]
+path = "/home/dmb/.local/state/rustrepeater/mc-scan-capture.hexl"
+
+[server]
+port = 7790
+
+[duty]
+window_s = 3600
+budget_pct = 10

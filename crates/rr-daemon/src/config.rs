@@ -643,10 +643,12 @@ pub struct Slot {
     /// MeshCore slot's preamble belongs to its SF, not to a constant.
     #[serde(default)]
     pub preamble: Option<u16>,
-    /// LoRa sync-word register value (0x0740, two bytes).
-    /// Meshtastic = 0x24B4 (sync byte 0x2B); MeshCore = 0x1424 (byte 0x12).
-    #[serde(default = "default_sync_word")]
-    pub sync_word: u16,
+    /// LoRa sync-word register value (0x0740, two bytes): Meshtastic = 0x24B4
+    /// (sync byte 0x2B), MeshCore = 0x1424 (byte 0x12). **Omit it and it follows
+    /// the slot's protocol** — see [`Slot::sync_word`], because a MeshCore slot
+    /// left on Meshtastic's sync word hears *nothing at all*.
+    #[serde(default)]
+    pub sync_word: Option<u16>,
     /// LDRO policy: "auto" (default), "on", "off". MeshCore/RadioLib uses
     /// auto LDRO: SF11/62.5k has 32.8 ms symbols, so LDRO is ON on air.
     #[serde(default)]
@@ -673,6 +675,36 @@ impl Slot {
                 "meshcore" => meshcore_preamble(self.sf),
                 _ => 16,
             })
+    }
+
+    /// Effective sync word: as configured, else the airframe's own.
+    ///
+    /// This is protocol-derived for one blunt reason: an SX1262 running
+    /// `packet_handler` mode filters on the sync word, so a MeshCore slot left on
+    /// Meshtastic's `0x24B4` reports **no RX-Done at all** — no frames, no CRC
+    /// errors, no preamble, complete silence that looks exactly like a dead net.
+    /// The bench spent a day concluding "the MeshCore air is quiet" while a peer
+    /// was visibly repeating frames, because a MeshCore config omitted this key
+    /// (AGENTS fact 30). A MeshCore slot therefore defaults to MeshCore's
+    /// `0x1424`; name the value to override it, as always.
+    pub fn sync_word(&self) -> u16 {
+        self.sync_word
+            .unwrap_or_else(|| match self.protocol.as_str() {
+                "meshcore" => 0x1424, // RadioLib RADIOLIB_SX126X_SYNC_WORD_PRIVATE 0x12
+                _ => 0x24B4,          // Meshtastic firmware sync byte 0x2B
+            })
+    }
+
+    /// True when this slot is armed with a sync word that cannot receive its own
+    /// airframe — the two protocols differ by exactly this one register, so the
+    /// mistake is invisible in every other respect.
+    pub fn sync_word_is_wrong_for_protocol(&self) -> bool {
+        let (sw, mt, mc) = (self.sync_word(), 0x24B4u16, 0x1424u16);
+        match self.protocol.as_str() {
+            "meshcore" => sw == mt,
+            "meshtastic" => sw == mc,
+            _ => false,
+        }
     }
 
     /// Effective LDRO for this slot: explicit setting, else auto
@@ -702,11 +734,6 @@ pub fn meshcore_preamble(sf: u8) -> u16 {
     } else {
         16
     }
-}
-
-fn default_sync_word() -> u16 {
-    // Meshtastic firmware sync byte 0x2B -> 0x0740 = 0x24B4.
-    0x24B4
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -766,7 +793,7 @@ impl Config {
             sf: s.sf,
             cr: s.cr,
             preamble: s.preamble(),
-            sync_word: s.sync_word,
+            sync_word: s.sync_word(),
             ldro: s.ldro(),
         }
     }
@@ -1047,6 +1074,24 @@ impl Config {
                 "meshtastic" | "meshcore" => {}
                 other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
             }
+            // The one mistake that makes a slot deaf without any symptom but
+            // silence: the SX1262 filters RX on the sync word, so a MeshCore slot
+            // on Meshtastic's 0x24B4 (or the reverse) reports no RX-Done, no CRC
+            // error and no preamble — and the operator concludes the net is quiet
+            // while a peer is visibly repeating frames. `Slot::sync_word` now
+            // derives it per protocol, so reaching here means it was written by
+            // hand; there is no configuration in which it can receive anything.
+            if s.sync_word_is_wrong_for_protocol() {
+                anyhow::bail!(
+                    "slot {:?} (protocol {:?}) is armed with sync_word {:#06X}, which cannot \
+                     receive its own airframe — MeshCore transmits 0x1424 and Meshtastic \
+                     0x24B4, and the receiver drops everything else in silence. Remove the \
+                     key to take the default for the protocol",
+                    s.name,
+                    s.protocol,
+                    s.sync_word()
+                );
+            }
         }
         if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
             if self.mc_relay.path_hash_is_auto() {
@@ -1256,6 +1301,90 @@ path_hash = "auto"
 {identity}"#
         ))
         .expect("parses")
+    }
+
+    /// The one wrong key that leaves a slot *completely* deaf.
+    const MC_NO_SYNC: &str = r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+"#;
+
+    #[test]
+    fn a_meshcore_slot_defaults_to_the_meshcore_sync_word() {
+        // The bug: `sync_word` defaulted to Meshtastic's 0x24B4 whatever the
+        // protocol, so a MeshCore slot that did not name the key was armed with a
+        // sync word it could never match. The SX1262 filters RX on it, so the
+        // symptom was *nothing*: rx=0, crc=0, no preamble — indistinguishable
+        // from a quiet net, and the bench drew exactly that wrong conclusion
+        // while a peer was demonstrably repeating frames (AGENTS fact 30).
+        let cfg: Config = toml::from_str(MC_NO_SYNC).expect("parses");
+        cfg.validate()
+            .expect("a MeshCore slot with no sync_word is valid");
+        assert_eq!(
+            cfg.slot.sync_word(),
+            0x1424,
+            "0x1424 = RadioLib SYNC_WORD_PRIVATE, what MeshCore transmits"
+        );
+        assert_eq!(
+            cfg.slot_radio_spec(cfg.scan_plan()[0]).slot.sync_word,
+            0x1424,
+            "and that is the value that reaches the radio"
+        );
+        assert!(!cfg.slot.sync_word_is_wrong_for_protocol());
+
+        // Meshtastic keeps its own default, unchanged.
+        assert_eq!(parse("").slot.sync_word(), 0x24B4);
+        assert_eq!(
+            parse("").slot_radio_spec(&parse("").slot).slot.sync_word,
+            0x24B4
+        );
+
+        // Naming it still wins, in either spelling.
+        let explicit: Config =
+            toml::from_str(&format!("{MC_NO_SYNC}sync_word = 0x24B4\n")).expect("parses");
+        assert_eq!(explicit.slot.sync_word, Some(0x24B4));
+    }
+
+    #[test]
+    fn a_sync_word_that_cannot_hear_its_own_airframe_is_refused() {
+        // There is no configuration in which this receives anything, and the
+        // failure it produces is silence — so arm it and be told, rather than
+        // spend a day trusting a dead slot.
+        let bad: Config = toml::from_str(&format!("{MC_NO_SYNC}sync_word = 0x24B4\n")).unwrap();
+        assert!(bad.slot.sync_word_is_wrong_for_protocol());
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(err.contains("sync_word"), "{err}");
+        assert!(err.contains("0x24B4"), "{err}");
+
+        // And the reverse: a Meshtastic slot on MeshCore's word.
+        let rev: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+sync_word = 0x1424
+"#,
+        )
+        .unwrap();
+        assert!(rev.slot.sync_word_is_wrong_for_protocol());
+        assert!(rev
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("sync_word"));
     }
 
     #[test]

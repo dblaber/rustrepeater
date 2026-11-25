@@ -70,7 +70,7 @@ fn slot_params(s: &Slot) -> LoRaParams {
         payload_len: 0xFF,
         crc: true,
         invert_iq: false,
-        sync_word: s.sync_word,
+        sync_word: s.sync_word(),
         ldro_override: s.ldro(),
     }
 }
@@ -389,7 +389,14 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             .map(|(i, s)| {
                 format!(
                     "{}@{} SF{}/{}k sw={:#05X} {}/{}ms duty{}%",
-                    s.name, s.freq_hz, s.sf, s.bw_khz, s.sync_word, s.protocol, s.dwell_ms, pcts[i]
+                    s.name,
+                    s.freq_hz,
+                    s.sf,
+                    s.bw_khz,
+                    s.sync_word(),
+                    s.protocol,
+                    s.dwell_ms,
+                    pcts[i]
                 )
             })
             .collect();
