@@ -105,11 +105,13 @@ fn show_mc(frame: &[u8], dec: Option<&Dec>, rssi: i8, snr: f64) {
         rr_meshcore::PT_ADVERT => {
             if let Some(a) = rr_meshcore::relay::parse_advert(f.payload) {
                 println!(
-                    "    adv {} name={:?} lat={:?} lon={:?}",
+                    "    adv {} node={} name={:?} lat={:?} lon={:?} ts={}",
                     rr_meshcore::relay::adv_type_name(a.adv_type),
+                    a.node_id(),
                     a.name.as_deref(),
                     a.lat,
-                    a.lon
+                    a.lon,
+                    a.timestamp
                 );
             }
         }

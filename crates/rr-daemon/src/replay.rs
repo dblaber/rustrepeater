@@ -293,11 +293,20 @@ pub fn gen(cfg: &Config, out: &Path) -> Result<()> {
     };
     let grp = build_group_txt(&secret, "alice", "hello mc", 1_700_000_000);
     let grp_frame = build_flood_frame(PT_GRP_TXT, &grp);
+    // A real advert: identity first (pubkey | timestamp | signature), the
+    // flags/coords/name blob last. The pubkey prefix is the node id.
+    let mut adv_pubkey = [0u8; 32];
+    adv_pubkey[0] = 0xDD;
+    adv_pubkey[1] = 0x51;
+    adv_pubkey[2] = 0xED;
     let mut adv = vec![0x91u8]; // flags: type chat + latlon (0x10) + name (0x80)
     adv.extend_from_slice(&37_123_456i32.to_le_bytes());
     adv.extend_from_slice(&(-122_123_456i32).to_le_bytes());
     adv.extend_from_slice(b"replay-rep");
-    let adv_frame = build_flood_frame(PT_ADVERT, &adv);
+    let adv_frame = build_flood_frame(
+        PT_ADVERT,
+        &rr_meshcore::relay::build_advert(adv_pubkey, 1_700_000_000, &adv),
+    );
 
     // MC frames must arrive on a meshcore slot; the fixture config has one.
     let mc_names: Vec<String> = cfg
@@ -323,7 +332,9 @@ pub fn gen(cfg: &Config, out: &Path) -> Result<()> {
          expect mac=ok\n{fwd}mc {}\n\
          # MC: identical frame again -> packet-hash seen-ring suppresses it\n\
          expect dup\nmc {}\n\
-         # MC: advert -> neighbour table\nexpect adv chat\nexpect replay-rep\n{adv_fwd}mc {}\n",
+         # MC: advert -> neighbour table (node id = public-key prefix; name and\n\
+         # position come from the app_data tail, after the 64-byte signature)\n\
+         expect adv chat\nexpect replay-rep\nexpect dd51ed\n{adv_fwd}mc {}\n",
         hex(&grp_frame),
         hex(&grp_frame),
         hex(&adv_frame),
@@ -459,7 +470,12 @@ seen_ttl_s = 600
         adv.extend_from_slice(&37_123_456i32.to_le_bytes());
         adv.extend_from_slice(&(-122_123_456i32).to_le_bytes());
         adv.extend_from_slice(b"rep-one");
-        let lines = s.inject(mc, "mc", &build_flood_frame(PT_ADVERT, &adv));
+        let mut pubkey = [0u8; 32];
+        pubkey[0] = 0xDD;
+        pubkey[1] = 0xEE;
+        pubkey[2] = 0x01;
+        let adv_payload = rr_meshcore::relay::build_advert(pubkey, 1_700_000_000, &adv);
+        let lines = s.inject(mc, "mc", &build_flood_frame(PT_ADVERT, &adv_payload));
         assert!(
             lines
                 .iter()
@@ -468,6 +484,7 @@ seen_ttl_s = 600
         );
         let nodes = s.neighbour_rows();
         assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "mc:ddee01", "keyed on the advert's pub key");
         assert_eq!(nodes[0].name.as_deref(), Some("rep-one"));
         assert_eq!(nodes[0].lat, Some(37_123_456));
     }

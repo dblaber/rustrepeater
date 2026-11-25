@@ -504,32 +504,82 @@ pub mod relay {
         path.chunks_exact(path_hash_size).any(|h| h == own)
     }
 
-    /// Display/dedup key for the node that put a packet on air: the first
-    /// flood-path entry (an identity hash), or `sha256(payload)[..3]` when
-    /// the path is empty (a first-hop packet carries no hash of its own).
-    pub fn sender_key(path: &[u8], path_hash_size: usize, payload: &[u8]) -> String {
-        let digest;
-        {
-            use sha2::Digest as _;
-            digest = sha2::Sha256::digest(payload);
-        }
-        let bytes = if path_hash_size > 0 && path.len() >= path_hash_size {
-            &path[..path_hash_size]
-        } else {
-            &digest[..3]
-        };
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
+    /// MeshCore node ids are a prefix of the advertiser's public key
+    /// (`Identity::copyHashTo`: "hash is just prefix of pub_key"); clients
+    /// show six hex digits, so that is what we display.
+    pub const NODE_ID_LEN: usize = 3;
 
-    /// Parsed `PAYLOAD_TYPE_ADVERT` blob (flags-first layout; see
-    /// `AdvertDataHelpers`): type, optional lat/lon (deg*1e6 i32 LE),
-    /// optional extra u16s, name in the remainder.
+    /// `PAYLOAD_TYPE_ADVERT` layout, from MeshCore's own TX and RX code
+    /// (`Mesh::createAdvert` / `Mesh::onRecvPacket`): the sender's identity
+    /// comes first, the human-readable advert data comes last. Parsing the
+    /// payload from byte 0 reads the public key as the flags byte, which
+    /// yields a bogus type and no name.
+    ///
+    /// ```text
+    /// [0..32)   sender pub_key   (PUB_KEY_SIZE)
+    /// [32..36)  emit timestamp   (u32 LE)
+    /// [36..100) Ed25519 signature (SIGNATURE_SIZE)
+    /// [100..)   app_data         (AdvertDataBuilder, max 32 bytes)
+    /// ```
+    pub const ADVERT_TS_OFF: usize = 32;
+    pub const ADVERT_SIG_OFF: usize = 36;
+    pub const ADVERT_DATA_OFF: usize = ADVERT_SIG_OFF + 64;
+    /// `MAX_ADVERT_DATA_SIZE`: MeshCore clamps app_data to this before use.
+    pub const MAX_ADVERT_DATA_SIZE: usize = 32;
+
+    /// A parsed advert. [`Advert::node_id`] is the advertiser's identity.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Advert {
+        pub pubkey: [u8; 32],
+        pub timestamp: u32,
         pub adv_type: u8,
         pub name: Option<String>,
         pub lat: Option<i32>,
         pub lon: Option<i32>,
+    }
+
+    impl Advert {
+        /// The six hex digits a MeshCore client shows for this node.
+        pub fn node_id(&self) -> String {
+            self.pubkey[..NODE_ID_LEN]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+    }
+
+    /// The flags-prefixed `app_data` body of an advert: type, optional
+    /// lat/lon (deg*1e6 i32 LE), optional feature u16s, name in the remainder
+    /// (mirrors `AdvertDataParser`).
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct AdvertData {
+        pub adv_type: u8,
+        pub name: Option<String>,
+        pub lat: Option<i32>,
+        pub lon: Option<i32>,
+    }
+
+    /// Parse a whole `PAYLOAD_TYPE_ADVERT` payload. The signature is **not**
+    /// verified (Ed25519 verify is out of scope for a passive repeater), so
+    /// name and position are claims, not proof.
+    pub fn parse_advert(payload: &[u8]) -> Option<Advert> {
+        if payload.len() < ADVERT_DATA_OFF {
+            return None; // MeshCore: "incomplete advertisement packet"
+        }
+        let mut pubkey = [0u8; 32];
+        pubkey.copy_from_slice(&payload[..32]);
+        let timestamp =
+            u32::from_le_bytes(payload[ADVERT_TS_OFF..ADVERT_TS_OFF + 4].try_into().ok()?);
+        let end = (ADVERT_DATA_OFF + MAX_ADVERT_DATA_SIZE).min(payload.len());
+        let d = parse_advert_data(&payload[ADVERT_DATA_OFF..end])?;
+        Some(Advert {
+            pubkey,
+            timestamp,
+            adv_type: d.adv_type,
+            name: d.name,
+            lat: d.lat,
+            lon: d.lon,
+        })
     }
 
     pub const ADV_TYPE_CHAT: u8 = 1;
@@ -553,7 +603,7 @@ pub mod relay {
     const ADV_FEAT2_MASK: u8 = 0x40;
     const ADV_NAME_MASK: u8 = 0x80;
 
-    pub fn parse_advert(blob: &[u8]) -> Option<Advert> {
+    pub fn parse_advert_data(blob: &[u8]) -> Option<AdvertData> {
         let (&flags, rest) = blob.split_first()?;
         let mut i = 0usize;
         let (lat, lon) = if flags & ADV_LATLON_MASK != 0 {
@@ -580,7 +630,7 @@ pub mod relay {
         } else {
             None
         };
-        Some(Advert {
+        Some(AdvertData {
             adv_type: flags & 0x0F,
             name,
             lat,
@@ -588,9 +638,67 @@ pub mod relay {
         })
     }
 
+    /// Build a `PAYLOAD_TYPE_ADVERT` payload the way MeshCore's
+    /// `Mesh::createAdvert` does — used by tests and the replay fixture.
+    /// `sig` is stored verbatim; we never verify it.
+    pub fn build_advert(pubkey: [u8; 32], timestamp: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ADVERT_DATA_OFF + data.len());
+        out.extend_from_slice(&pubkey);
+        out.extend_from_slice(&timestamp.to_le_bytes());
+        out.resize(ADVERT_DATA_OFF, 0);
+        out.extend_from_slice(data);
+        out
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn advert_layout_is_pubkey_ts_sig_then_data() {
+            // MeshCore's own layout: identity first, advert data last.
+            let mut pubkey = [0u8; 32];
+            pubkey[0] = 0xDD;
+            pubkey[1] = 0x51;
+            pubkey[2] = 0xED;
+            pubkey[3] = 0x7F;
+            let mut data = vec![0x91u8]; // type chat + latlon (0x10) + name (0x80)
+            data.extend_from_slice(&37_123_456i32.to_le_bytes());
+            data.extend_from_slice(&(-122_123_456i32).to_le_bytes());
+            data.extend_from_slice(b"corruptedstack");
+            let blob = build_advert(pubkey, 1_795_572_832, &data);
+            assert_eq!(blob.len(), ADVERT_DATA_OFF + data.len());
+
+            let a = parse_advert(&blob).expect("advert");
+            assert_eq!(a.node_id(), "dd51ed", "id = prefix of the pub key");
+            assert_eq!(a.timestamp, 1_795_572_832);
+            assert_eq!(a.adv_type, ADV_TYPE_CHAT);
+            assert_eq!(a.name.as_deref(), Some("corruptedstack"));
+            assert_eq!(a.lat, Some(37_123_456));
+            assert_eq!(a.lon, Some(-122_123_456));
+
+            // Regression: reading this payload from byte 0 saw pubkey[0] as
+            // the flags byte, which is what the bench hit live — a bogus type
+            // ("repeater" there, 13 here) and no name or position.
+            let wrong = parse_advert_data(&blob).unwrap();
+            assert_eq!(wrong.adv_type, 0xDD & 0x0F);
+            assert_ne!(wrong.name.as_deref(), Some("corruptedstack"));
+            assert_ne!(wrong.lat, Some(37_123_456));
+        }
+
+        #[test]
+        fn advert_bounds() {
+            // pubkey + timestamp + signature, no advert data at all.
+            assert!(parse_advert(&[0u8; 99]).is_none());
+            assert!(parse_advert(&[]).is_none());
+            assert!(parse_advert(&build_advert([0x11; 32], 7, &[])).is_none());
+
+            // app_data past MAX_ADVERT_DATA_SIZE is clamped, as upstream does.
+            let long = build_advert([0x22; 32], 7, &[0x01; 64]);
+            let a = parse_advert(&long).expect("clamped advert");
+            assert_eq!(a.adv_type, ADV_TYPE_CHAT);
+            assert_eq!(a.node_id(), "222222");
+        }
 
         #[test]
         fn seen_ring_dedups_within_ttl() {
@@ -633,8 +741,11 @@ pub mod relay {
 
         #[test]
         fn parses_advert_blob() {
+            // These are the flags-prefixed `app_data` bodies; the whole
+            // advert payload (pubkey/timestamp/signature in front of them) is
+            // covered by `advert_layout_is_pubkey_ts_sig_then_data`.
             // chat advert with name only: flags = 0x81, name "n1"
-            let a = parse_advert(&[0x81, b'n', b'1']).unwrap();
+            let a = parse_advert_data(&[0x81, b'n', b'1']).unwrap();
             assert_eq!(a.adv_type, ADV_TYPE_CHAT);
             assert_eq!(a.name.as_deref(), Some("n1"));
             // repeater advert with lat/lon + zero-terminated name
@@ -642,12 +753,12 @@ pub mod relay {
             blob.extend_from_slice(&123_456_789i32.to_le_bytes());
             blob.extend_from_slice(&(-98_765_432i32).to_le_bytes());
             blob.extend_from_slice(b"relay\0");
-            let a = parse_advert(&blob).unwrap();
+            let a = parse_advert_data(&blob).unwrap();
             assert_eq!(a.adv_type, ADV_TYPE_REPEATER);
             assert_eq!(a.name.as_deref(), Some("relay"));
             assert_eq!(a.lat, Some(123_456_789));
             assert_eq!(a.lon, Some(-98_765_432));
-            assert!(parse_advert(&[0x11, 1, 2, 3]).is_none()); // latlon truncated
+            assert!(parse_advert_data(&[0x11, 1, 2, 3]).is_none()); // latlon truncated
         }
     }
 }

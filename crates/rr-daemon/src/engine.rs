@@ -19,7 +19,7 @@ use crate::bridge::{mt_key, Proto};
 use crate::config::{Config, Slot};
 use crate::fabric::{IngressFrame, Link};
 use crate::hex;
-use crate::neighbours::{self, Table as Neighbours};
+use crate::neighbours::Table as Neighbours;
 use crate::server;
 use crate::state::unix_now;
 use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
@@ -795,7 +795,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         }
     } else if pt == rr_meshcore::PT_ADVERT {
         if let Some(a) = rr_meshcore::relay::parse_advert(f.payload) {
-            let key = neighbours::mc_sender_key(f.path, f.path_hash_size as usize, f.payload);
+            // The advertiser's identity is in the payload (its public key),
+            // not the flood path: a zero-hop advert has no path, and a
+            // relayed one carries the *relay's* hash. So the neighbour key is
+            // the advertised node, always.
+            let key = a.node_id();
             let fresh_node = run
                 .neighbours
                 .note_mc_advert(&key, &a, rssi, snr4, unix_now());
@@ -803,12 +807,13 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 sink,
                 "dec-mc",
                 format!(
-                    "    adv {} node={key}{} name={:?} lat={:?} lon={:?}",
+                    "    adv {} node={key}{} name={:?} lat={:?} lon={:?} ts={}",
                     rr_meshcore::relay::adv_type_name(a.adv_type),
                     if fresh_node { " NEW" } else { "" },
                     a.name.as_deref(),
                     a.lat,
-                    a.lon
+                    a.lon,
+                    a.timestamp
                 ),
             );
         }

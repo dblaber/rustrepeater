@@ -155,18 +155,14 @@ impl Table {
     }
 }
 
-/// Display key for a MeshCore sender: its first flood-path hash, else a hash
-/// of the advert payload (a first-hop advert has an empty path).
-pub fn mc_sender_key(path: &[u8], hash_size: usize, payload: &[u8]) -> String {
-    rr_meshcore::relay::sender_key(path, hash_size, payload)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn advert(name: &str, adv_type: u8) -> rr_meshcore::relay::Advert {
         rr_meshcore::relay::Advert {
+            pubkey: [0xAA; 32],
+            timestamp: 1_795_572_832,
             adv_type,
             name: Some(name.to_string()),
             lat: Some(37_123_456),
@@ -211,10 +207,14 @@ mod tests {
     }
 
     #[test]
-    fn sender_key_delegates_to_meshcore() {
-        assert_eq!(mc_sender_key(&[1, 2, 3], 3, b"x"), "010203");
-        let h = mc_sender_key(&[], 3, b"payload");
-        assert_eq!(h, rr_meshcore::relay::sender_key(&[], 3, b"payload"));
-        assert_eq!(h.len(), 6);
+    fn mc_rows_key_on_the_advertised_node() {
+        // The engine keys adverts on Advert::node_id() (a public-key prefix,
+        // as in MeshCore), never on the flood path — a relayed advert carries
+        // the relay's hash, and a zero-hop advert has no path at all.
+        let mut t = Table::new(8, 3600);
+        let a = advert("corruptedstack", 1);
+        assert_eq!(a.node_id(), "aaaaaa");
+        t.note_mc_advert(&a.node_id(), &a, -70, 8, 10);
+        assert!(t.get("mc:aaaaaa").is_some());
     }
 }

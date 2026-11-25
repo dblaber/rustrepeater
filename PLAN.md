@@ -452,10 +452,18 @@ for the UI (openhop pattern).
   MC SF7 + MC SF11) decoded both airframes in the same run — MT relayed four
   frames with hop decrements and per-slot `tx_ms` charging, MC decoded six
   group texts (two MAC-ok `dmb`, four deduped repeater copies) on the SF7 slot
-  only. **Remaining Phase 2:** MC relay TX default-off review once
-  `flood_would_loop` has been armed on air, MC adverts into `ctl nodes`,
-  `yayrf-sim` cross-check, and a first run of the spidev backend on real
-  SPI hardware.
+  only. Adverts arrived in the same window (`mc ADVERT` at hops 0 and 1, the
+  relay copies deduped), and they exposed a parser bug: we read the advert
+  payload flags-first, but MeshCore puts `pub_key(32) | timestamp(4) |
+  signature(64)` in front of the advert data, so name, position and node id all
+  came back empty (`rr-meshcore::relay::parse_advert` now follows
+  `Mesh::createAdvert`, node id = public-key prefix as in `Identity::copyHashTo`,
+  AGENTS fact 19). Locked in by `relay::build_advert` plus a new replay
+  expectation (`expect dd51ed`); the committed fixture now carries a real advert.
+  **Remaining Phase 2:** MC relay TX default-off review once
+  `flood_would_loop` has been armed on air, confirming advert names on air with
+  the fixed parser, `yayrf-sim` cross-check, and a first run of the spidev
+  backend on real SPI hardware.
 
 **Phase 3 — multi-radio fabric** *(started 2026-11-24)*
 - 3a Fabric + cross-radio bridge LANDED: `[[radios]]` (named radios, each with

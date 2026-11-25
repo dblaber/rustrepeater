@@ -196,6 +196,17 @@ All in PLAN.md §1.3; highlights that bite hardest:
      gate on RX_DONE, which is why they correctly said rx=0 while the
      reference driver "heard" 20 frames. Keep the gate; treat an
      implausible-for-the-SF SNR or a byte-identical repeat as an artifact.
+ 19. **A MeshCore advert carries its sender's identity before the data**
+     (2026-11-24, live + upstream `Mesh.cpp:404`/`:252`): payload =
+     pub_key(32) | timestamp(4 LE) | Ed25519 signature(64) | advert data(≤32).
+     Parsing flags-first reads `pubkey[0]` as the flags byte, which is how real
+     adverts decoded as `adv repeater … name=None` while our (prefix-less)
+     fixture decoded names fine. Node id = **pubkey prefix** (`copyHashTo`:
+     "hash is just prefix of pub_key") — never the flood path (a zero-hop advert
+     has none; a relayed advert carries the relay's hash). Group texts carry no
+     identity at all. Signature is not verified: names/positions are claims.
+     Build test adverts with `relay::build_advert`, and put the real layout in
+     any fixture. See `docs/low-level-radio.md` §14.
 
 ## Code map
 

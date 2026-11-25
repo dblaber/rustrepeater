@@ -558,6 +558,37 @@ Rules for this bench:
   those captures were stale RX-buffer reads of our own transmissions (§13),
   frozen at rssi −115 / snr −9.75.
 
+### MeshCore advert payload — identity first, name last
+
+`PAYLOAD_TYPE_ADVERT` is **not** the flags-first advert blob. MeshCore prepends
+the sender's identity (`Mesh::createAdvert` and `Mesh::onRecvPacket`,
+`src/Mesh.cpp:404` / `:252`):
+
+| offset | bytes | contents |
+| --- | --- | --- |
+| 0 | 32 | sender public key (`PUB_KEY_SIZE`) |
+| 32 | 4 | emitted timestamp, u32 LE |
+| 36 | 64 | Ed25519 signature (`SIGNATURE_SIZE`) |
+| 100 | ≤ 32 | advert data: flags byte, optional lat/lon (i32 deg×1e6 LE), optional feature u16s, name in the remainder (`AdvertDataBuilder`) |
+
+Reading this from byte 0 takes `pubkey[0]` for the flags byte. That is exactly
+what the bench hit live on 2026-11-24: real adverts decoded as
+`adv repeater node=dd51ed name=None lat=None lon=None` (the "repeater" type was
+a nibble of a public key) while our own fixture decoded a name fine — because
+the fixture had no identity prefix. A fixture that does not carry the real
+layout proves nothing; build adverts with `relay::build_advert`.
+
+- **A node's identity is a prefix of its public key** (`Identity::copyHashTo`:
+  "hash is just prefix of pub_key"), so an advert's neighbour-table key is
+  `pubkey[..3]` — the same six hex digits a MeshCore client shows. Never the
+  flood path: a zero-hop advert has no path, and a relayed one carries the
+  *relay's* hash.
+- **Group texts carry no identity at all** — only the flood-path hashes of the
+  relays they came through.
+- The 64-byte signature is **not verified** here (Ed25519 verify is out of scope
+  for a passive repeater), so names and positions are claims, not proof.
+  MeshCore's own RX drops an advert whose signature fails.
+
 ### MeshCore SF11/62.5 (confirmed earlier on 2026-11-24, then superseded)
 
 The same codec path decoded this net at SF11/62.5k LDRO-on earlier the same
