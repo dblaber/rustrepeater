@@ -434,11 +434,37 @@ for the UI (openhop pattern).
   air, `yayrf-sim` cross-check, and a first run of the spidev backend on real
   SPI hardware.
 
-**Phase 3 — multi-radio fabric**
-- 2nd/3rd radio tasks (adapter selectors already exist — see 2e above);
-  explicit bridge policy (freq-shift
-  Meshtastic repeater; MC multi-port advert); cross-radio dedup; per-radio
-  duty/airtime accounting; `rr-backend-spidev`.
+**Phase 3 — multi-radio fabric** *(started 2026-11-24)*
+- 3a Fabric + cross-radio bridge LANDED: `[[radios]]` (named radios, each with
+  its own transport/pins) + `radio = "<name>"` on slots; `Config::per_radio()`
+  derives **one single-radio Config per radio** so the proven scan loop runs
+  unchanged N times — a sub-config also takes `[server] port + n` and
+  `[state] path` suffixed `-<radio>`, so nothing contends. `fabric.rs` spawns a
+  task per radio plus one bridge task; the wire is two bounded, non-blocking
+  channels (a radio *drops and counts* an offer it cannot send, and the bridge
+  can neither retune nor claim an adapter, so a wedged decision can cost a
+  bridge but never a receive). Policy is `bridge.rs`: four guards in order —
+  never out of the ingress radio; airframe **and** Meshtastic channel must match
+  (no `[channel]` armed ⇒ nothing shifts); one shift per (packet, egress radio)
+  until TTL, bounded by `hop_limit`; and if the egress radio heard the packet
+  itself, stay silent. A shift is a **digipeater hop**: rewrite `hop_limit`
+  (−`mt_hop_cost`, default 1) and stamp `relay_node` — no re-encryption, since
+  the CTR nonce is `(from, id)` and neither moves. `mt_repeats` (extra shifts)
+  and `mc_shift` (cross-radio MeshCore forwarding) are opt-in; MC floods stay on
+  their own radio by default. The egress radio **pre-records** the shifted
+  packet in its own seen-cache/flood ring, so its RX of its own transmission is
+  a duplicate rather than new traffic to relay — the difference between a
+  digipeater and a storm. Duty is charged to the egress slot by the normal
+  queue (`bridge_drop` when it cannot afford it). `monitor` decides and prints
+  `bridge would shift …` without transmitting (pairing check before air).
+  Verified: 56 rr-daemon tests (route/hop-rewrite byte-exact, ledger, channel
+  refusal, MC opt-in, egress-heard, backpressure, config derivation + error
+  cases, shift queuing) and a live two-radio run with the second adapter absent
+  (healthy radio scans, missing radio reports at once, `ctl status` names its
+  radio). **Remaining Phase 3:** two boards on air together (the shift itself,
+  both directions, with real traffic), cross-radio *unicast* policy (declined
+  today: broadcast + floods only), a fabric-aware `replay`, per-radio aggregate
+  view in one socket/WebUI (Phase 4), and `rr-backend-spidev` on real hardware.
 
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio

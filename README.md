@@ -17,7 +17,7 @@ radio, time-sliced across slots, with a WebUI planned later.
 | 0 — hardware bring-up | **complete**: 6× `[PASS]` from `rr-spike`, every CH341/SX1262 clone quirk worked around |
 | 1 — single-radio Meshtastic relay | **complete**: TX and RX both verified on air (LongFast, 906.875 MHz) |
 | 2 — multi-slot single radio | **in progress**: MT+MC slots, MeshCore RX codec, companion socket, state persistence. MeshCore **verified bidirectionally** on air 2026-11-24. MeshCore *relay* TX intentionally off (flood-loop risk) |
-| 3 — multi-radio fabric | not started |
+| 3 — multi-radio fabric | **started**: one task per radio plus the cross-radio bridge (Meshtastic frequency shift, per-slot duty and dedup, own socket/state per radio). Policy and fabric verified offline, and live with the second adapter absent; two boards on air together still to be done |
 
 ## Workspace
 
@@ -211,9 +211,9 @@ cargo run -p rr-daemon -- monitor my.toml --usb port=5-2.1   # override, no edit
 cargo run -p rr-daemon -- run spi.toml --spi /dev/spidev1.0  # node override; pins stay in config
 ```
 
-Two adapters are two daemons (one per radio), each with its own config, its
-own companion-socket port and its own state file; the pairing/frequency-shift
-logic is Phase 3.
+Two or more adapters can also run as **one process** — see
+[Two radios, one process](#two-radios-one-process-the-fabric). One daemon per
+radio still works, and is still what the single-radio examples do.
 
 **SPI boards** (`backend = "spidev"`, `/dev/spidev0.0` + `/dev/gpiochip0`)
 compile and are selectable, but **have never clocked a byte here** — the bench
@@ -224,6 +224,84 @@ silently blind the driver); omit `cs` to use the spidev node's own hardware
 CS. A worked config ships as
 [`examples/config.spidev.toml`](crates/rr-daemon/examples/config.spidev.toml);
 the transport itself is [`crates/rr-spidev`](crates/rr-spidev/src/lib.rs).
+
+## Two radios, one process (the fabric)
+
+A second board turns the question from *"should I repeat this?"* into *"may this
+leave on **that** radio?"* — so a second board comes with a second decision
+point, and that decision is the whole feature. One task runs per radio (the same
+scan loop a single radio uses, on a config derived for that radio) and one
+bridge task sits between them:
+
+```text
+ radio a task ──heard frames──▶ ┌────────┐ ──shifts──▶ radio b task
+ radio b task ──heard frames──▶ └ bridge ┘ ──shifts──▶ radio a task
+```
+
+Neither end ever blocks the other: a radio that cannot reach the bridge drops
+the frame and counts it (a stalled decision must not stop a scan loop mid-dwell),
+and the bridge cannot retune or claim an adapter (so it can cost a bridge, never
+a receive).
+
+```toml
+[radio]                       # the primary radio; [slot]/[[slots]] belong to it
+name = "up"
+[radio.usb]
+port = "3-2"
+
+[[radios]]                    # every extra radio: same fields, plus a name
+name = "down"
+[radios.usb]
+port = "3-3"
+
+[[slots]]
+name = "down-link"            # a slot says which radio scans it
+protocol = "meshtastic"
+freq_hz = 908425000
+radio = "down"
+
+[bridge]
+enabled = true
+mt_shift = true               # Meshtastic may cross radios
+mt_repeats = 0                # one shift per packet per radio (digipeater default)
+mt_hop_cost = 1               # a shift costs a hop; 0 = byte-identical translator
+mc_shift = false              # MeshCore is flood-routed: opt-in only
+```
+
+Worked example: [`examples/config.fabric.toml`](crates/rr-daemon/examples/config.fabric.toml).
+Each radio keeps its own companion socket (`[server] port` is the base: `up`
+gets 7790, `down` 7791 — `rr-cli ctl --port 7791 status`, and the reply names
+its radio) and its own state file (`[state] path` gains `-<radio>`), so the
+process cannot fight itself over either.
+
+The four guards, in order ([`src/bridge.rs`](crates/rr-daemon/src/bridge.rs) is
+the policy, with the reasoning in full):
+
+| Guard | Why |
+|---|---|
+| never out of the radio that heard it | that is a same-air repeat, and that radio's engine already decided it |
+| airframe **and** channel must match | a frame decrypted under one channel PSK must not be re-stamped onto another's air — so `[channel]` must be armed, or nothing shifts |
+| one shift per (packet, egress radio) until the TTL, bounded by `hop_limit` | the packet's own budget ends its journey, not our enthusiasm |
+| if the egress radio heard it too, stay silent | the far side plainly has it; a shift would be a pure duplicate |
+
+A shift consumes a hop and rewrites the header (stamp `relay_node`, decrement
+`hop_limit`) exactly as a same-air relay does. It needs **no re-encryption**: a
+Meshtastic payload is encrypted under a nonce of `(from, id)`, and a shift moves
+neither.
+
+Two checks worth knowing: `--usb`/`--spi` are refused on a `[[radios]]` config
+(retuning one radio of several looks like it worked, which is worse than an
+error), and a radio that will not open is reported *immediately* while the other
+radios keep serving. `monitor` with a fabric decides and prints
+`bridge would shift up:0 -> down:0 hop=2 …` without transmitting anything, which
+is how to confirm a pairing before putting it on air.
+
+**Verified:** all of the policy and the fabric's egress table offline (hop
+rewrite byte-for-byte, dedup ledger, channel refusal, MC opt-in, egress-heard
+suppression, queue backpressure, config derivation and its error cases), plus a
+live two-radio run on the bench with the second adapter absent — the healthy
+radio scans normally, the missing one says so. Two boards on air together is
+still to be done.
 
 ## `rustrepeater` daemon
 

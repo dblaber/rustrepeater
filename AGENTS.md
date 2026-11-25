@@ -39,9 +39,19 @@ atomic flush, restore at start), MC RX-side relay helpers `ecc1734`
 helper). User-side RX/TX confirmation is DONE live on both airframes; the
 CLI is now symmetric per protocol (`mt-send`/`mc-send`,
 `mt-listen`/`mc-listen`, presets in `args::Proto`) and README.md documents
-usage. Remaining Phase-2 items are listed in PLAN.md §4 (round-robin
-MT+MC live verify, per-slot duty accounting, MC adverts→neighbours, MC
-relay TX behind an opt-in, yayrf-sim harness).
+usage. Per-slot duty accounting, `[neighbours]`, opt-in `[mc_relay]` and
+advert logging landed (`803c544`); device selection + the UNTESTED `rr-spidev`
+backend (`c3f881a`); the `devices`/`probe` detectors (`579aeec`). **Phase 3
+started:** multi-radio fabric — `[[radios]]` + `radio = "<name>"` on slots,
+`Config::per_radio()` derives one single-radio Config per radio so the proven
+scan loop runs N times unchanged; `fabric.rs` = one task per radio + one bridge
+task over bounded non-blocking channels; `bridge.rs` = the cross-radio policy
+(4 guards, digipeater hop rewrite, MC cross-radio opt-in). Policy and fabric are
+verified offline and by live smoke test with the 2nd adapter absent; **two
+boards on air together is still to be done**. Remaining Phase-2 items are
+listed in PLAN.md §4 (round-robin MT+MC live verify, MC decode inside the live
+scan loop, MC adverts→neighbours, MC relay TX behind an opt-in, yayrf-sim
+harness).
 
 ## Commands
 
@@ -61,7 +71,9 @@ cargo run -p rr-cli -- <cmd> --help                               # all flags
 cargo run -p rr-cli -- devices              # radios present + how to pick one
 cargo run -p rr-cli -- devices --all-usb    # every USB device, CH34x ids annotated
 cargo run -p rr-cli -- probe                # + reset each radio: does it answer?
-cargo run -p rr-daemon -- devices cfg.toml --probe   # same, and probe cfg's radio
+cargo run -p rr-daemon -- devices cfg.toml --probe   # same, probe EVERY radio cfg names
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.fabric.toml  # [[radios]] → N tasks + bridge
+cargo run -p rr-cli -- ctl --port 7791 status       # per-radio socket (base port + radio index)
 ```
 
 Device selection (two radios on the bench): `--usb <bus:addr|port=<path>|
@@ -186,12 +198,24 @@ All in PLAN.md §1.3; highlights that bite hardest:
   (plain struct, no config dep), `Radio = Sx1262<Box<dyn LoraBus>>`,
   `list_adapters`, `parse_usb_selector`, `open_radio` (the *verified* bring-up
   sequence — do not clean up), `enter_rx`, `tx_frame`.
-- `crates/rr-daemon/src/` — `main.rs` (CLI), `config.rs` (TOML + mapping
-  to `rr_radio::RadioSpec`, `[[slots]]`/`[[mc_channels]]`/`ldro`),
-  `engine.rs` (relay/monitor scan loop, handle_rx, companion-socket TX
-  between dwells), `server.rs` (newline-JSON companion socket on
+- `crates/rr-daemon/src/` — `main.rs` (CLI; refuses `--usb`/`--spi` when
+  `[[radios]]` is set, and sends `monitor`/`run` to the fabric when
+  `cfg.is_fabric()`), `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
+  `[[slots]]`/`[[mc_channels]]`/`ldro`, `[[radios]]` + `[bridge]`,
+  `per_radio()` = one derived Config per radio: `[server] port + n`,
+  `path-<radio>.json`), `engine.rs` (relay/monitor scan loop, handle_rx,
+  companion-socket TX between dwells; `relay_run_link(…, Option<Link>)` is the
+  fabric hook — `offer()` publishes ingress frames, `queue_shifts()` drains
+  bridge shifts into the local TxQueue *and pre-records them* so our own air
+  copy dedups), `bridge.rs` (cross-radio policy: `Policy`/`Bridge`/`Ingress`/
+  `Action` + the four guards and the (packet, radio) shift ledger — pure, no
+  I/O, unit-tested), `fabric.rs` (`Plan::build` egress table, `Link`/
+  `IngressFrame`/`Shift` over `sync_channel` 256/64 with `try_send` + drop
+  counters, `route()` = the whole decision path for tests, `start()` = N radio
+  tasks + the bridge task), `server.rs` (newline-JSON companion socket on
   127.0.0.1 — `[server] port`; status/packets/send; `rr-cli ctl`
-  client), `txtest.rs`.
+  client; status names its `radio` and carries bridge_offer/tx/drop),
+  `txtest.rs`.
 - `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
   airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`
   (alias `listen`) and `mc-listen` for RX (`listen --protocol mt|mc` is the
