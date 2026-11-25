@@ -91,9 +91,17 @@ which cross-validates the layout and the curve against shipped firmware),
 schedules them in the daemon — strictly increasing timestamps persisted in
 `[state]` (a peer drops a re-advert that is not newer), monitor mode refuses them
 even when configured, and a `[[radios]]` fabric must name `slot` so one identity is
-not advertised N times. The offline witness is `tools/mc-advert-oracle/check.sh`:
-MeshCore's own ed25519 accepts our advert and a live captured one, and rejects a
-1-bit-tampered copy. **On air it still needs the radio**, and the radio is off the
+not advertised N times.
+Verified offline end-to-end twice: `tools/mc-advert-oracle/check.sh` (MeshCore's own
+ed25519 accepts our advert and a live captured one, and rejects a 1-bit-tampered
+copy), and a `backend = "sim"` daemon run of `[mc_advertise]` that created the key
+0600, put the advert on the simulated air at 723 ms, logged `mc advert node=…
+ts=… len=116 airtime=…`, showed it on `ctl packets`, and after a restart inside
+the interval did **not** advertise again (state: `last_ts`/`next_epoch`/`sent=1`).
+The bench's identity is node `7d1b09`, name **"rustrepeater bench"** (confirmed
+with the operator), key `~/.config/rustrepeater/mc-identity.key` — and that is now
+also the *default* path for both `mc-advert` and the daemon; a relative default
+had written a private key into the repo root. **On air it still needs the radio**, and the radio is off the
 bus: `usb 3-2: USB disconnect` at 11:15:34Z, port path `3-2`, no root for a
 userspace port reset — it must be physically replugged. `rr-cli devices` printing
 "USB: no devices matched 0x1a86:0x5512" *is* that, not a driver regression.
