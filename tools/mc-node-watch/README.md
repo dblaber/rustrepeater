@@ -26,7 +26,7 @@ instrument: it reports frames it receives *with their flood path*, so a record
 whose path carries our stamp (`0x7d`, our public-key prefix, fact 29) is direct,
 app-independent proof that this bench's forward landed on air.
 
-## Record layout (reverse-engineered, 2026-11-26)
+## Record layout (reverse-engineered, 2026-11-25)
 
 The bridge pushes binary WebSocket messages; each is one record:
 
@@ -63,3 +63,32 @@ this node is a passive witness, never a transmitter.
 Set `MC_RAW=dump.bin` to also append every record as `[u32 len][bytes]`, which
 is how the layout above was derived and how any future claim about it should be
 backed up.
+
+## Proof it hears us, and the one way it lies
+
+The instrument was validated by accident, which is the best kind: a
+`tx-test crates/rr-daemon/examples/config.local.mc-advertise.toml` puts a
+Meshtastic-shaped frame on the air at the *MeshCore* slot's settings (910.525 MHz,
+SF7/62.5, sync `0x1424`), and seconds later this watcher printed
+
+```
+RX  t0x3f hops=3 path=ffff2b1a0df0dc2d31716352002b7275737472657065617465722d6c6f6f706261636b2d74657374 len=42
+```
+
+The raw record contains `ff ff ff ff 2b 1a 0d f0 dc 2d 31 71 63 52 00 2b` followed
+by the literal ASCII `rustrepeater-loopback-test` — our own node id, our own
+tx-test payload, 42 bytes, at that node. So it does receive what this radio
+transmits on the MeshCore preset, which is what makes "no `path=7d`" a measurement
+and not a blind spot.
+
+The same event is the caveat: that frame is not MeshCore at all. A Meshtastic
+airframe at MeshCore air settings is demodulated and *reparsed* as MeshCore, so
+MeshCore read `0xFC` as payload type `0x3F` (loop test) and our destination,
+source and plaintext payload as a 3-entry flood path. So a `path=` worth believing
+has to be plausible as well as present: check the type byte against
+`rr-meshcore`'s list and the length against the frame it claims to be. A `path`
+that decodes as ASCII text is a mis-parse, not a repeater.
+
+Also visible in the raw dump: one WebSocket message can carry several records, so
+walking a dump as `88 <id> <u16 len> <body>` only works per record, not per
+buffer. Treat the buffer as bytes and search, as the snippet above does.
