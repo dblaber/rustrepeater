@@ -4,6 +4,13 @@
 
 pub use meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 
+pub mod role;
+
+pub use role::{
+    clamp_delay_ms, cw_size_for_snr, slot_time_ms, snr_db, tx_delay_ms, worst_delay_ms, Role,
+    CW_MAX, CW_MIN, SNR_MAX_DB, SNR_MIN_DB,
+};
+
 /// Meshtastic LoRa radio frame (2.x).
 ///
 /// Wire layout (little endian), exactly 16 bytes ahead of the encrypted
@@ -71,8 +78,8 @@ pub mod meshtastic {
         }
     }
 
-    /// Router re-broadcast verdict for a received frame (isolated-network
-    /// repeater rules, Meshtastic 2.x ROUTER semantics, no decryption).
+    /// Re-broadcast verdict for a received frame (isolated-network repeater
+    /// rules — no decryption; device-role timing happens in the engine).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Verdict {
         /// Retransmit: decrement hop_limit, stamp relay_node with `self_id`.
@@ -83,7 +90,9 @@ pub mod meshtastic {
     }
 
     pub fn rebroadcast_verdict(h: &RadioHeader, self_id: Option<u32>) -> Verdict {
-        if Some(h.from) == self_id || !h.is_broadcast() || h.hop_limit == 0 {
+        // Firmware (NextHopRouter::perhapsRebroadcast) ignores id-0 packets
+        // entirely — including the broadcast case — and so do we.
+        if h.id == 0 || Some(h.from) == self_id || !h.is_broadcast() || h.hop_limit == 0 {
             Verdict::Skip
         } else {
             Verdict::Relay
@@ -139,6 +148,10 @@ pub mod meshtastic {
             let mut u = sample();
             u.to = 0x42;
             assert_eq!(rebroadcast_verdict(&u, None), Verdict::Skip);
+            // Firmware ignores id-0 broadcasts (NextHopRouter::perhapsRebroadcast).
+            let mut zero = sample();
+            zero.id = 0;
+            assert_eq!(rebroadcast_verdict(&zero, None), Verdict::Skip);
         }
 
         #[test]

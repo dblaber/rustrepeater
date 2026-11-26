@@ -116,6 +116,9 @@ pub(crate) struct Run {
     pub(crate) counts: Vec<SlotCount>,
     pub(crate) neighbours: Neighbours,
     own_path_hash: Option<[u8; 3]>,
+    /// The `[relay] role` — CLIENT (default), ROUTER or ROUTER_LATE. Parsed
+    /// once here; config.validate guarantees it parses.
+    pub(crate) mt_role: rr_meshtastic::role::Role,
     /// Other radios (Phase 3 fabric). `None` = standalone: the single-radio
     /// path every bench run uses, with no bridge bookkeeping at all.
     pub(crate) link: Option<Link>,
@@ -155,6 +158,8 @@ impl Run {
             counts: vec![SlotCount::default(); cfg.scan_plan().len()],
             neighbours: Neighbours::new(cfg.neighbours.capacity, cfg.neighbours.ttl_s),
             own_path_hash: cfg.mc_relay.parsed_path_hash(),
+            mt_role: rr_meshtastic::role::Role::parse(&cfg.relay.role)
+                .expect("config::validate parses the role"),
             link: None,
             adv: None,
         }
@@ -390,7 +395,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     // 30), so a bench log has to state it for "we heard nothing" to mean
     // anything. `pre` comes along because a MeshCore preamble belongs to the SF.
     println!(
-        "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — relay backoff {} ms, budget {}%/{} s{}",
+        "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — role {}{}, budget {}%/{} s{}",
         cfg.slot.name,
         cfg.slot.freq_hz,
         cfg.slot.sf,
@@ -398,7 +403,11 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         cfg.slot.cr,
         cfg.slot.sync_word(),
         cfg.slot.preamble(),
-        cfg.relay.backoff_ms,
+        run.mt_role,
+        match cfg.relay.backoff_ms {
+            Some(ms) => format!(" (pinned {} ms)", ms),
+            None => " (role model)".to_string(),
+        },
         pct,
         cfg.duty.window_s,
         if monitor { " [monitor]" } else { "" }
@@ -634,8 +643,9 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
                 enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
-                slot_deadline =
-                    Instant::now() + item.airtime + Duration::from_millis(cfg.relay.backoff_ms);
+                slot_deadline = Instant::now()
+                    + item.airtime
+                    + Duration::from_millis(cfg.relay.backoff_ms.unwrap_or(200));
                 push_views(shared, &plan, &mut run, idx);
             }
             continue;
@@ -1067,10 +1077,46 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             let now = Instant::now();
             if !run.seen.check_and_record(h.from, h.id, now) {
                 run.stats.dup += 1;
+                // A duplicate copy of a packet we already rebroadcast: the
+                // firmware's dupe handling. ROUTER always keeps the pending
+                // relay; CLIENT cancels it (another node already rebroadcast
+                // the packet — repeating it would be a storm); ROUTER_LATE
+                // keeps it but pushes it out to the end of the late window
+                // (`clampToLateRebroadcastWindow`), because the packet may
+                // still need to be heard after the dupe.
+                let pred = |i: &TxItem| {
+                    i.priority == Priority::Relay
+                        && i.mt_from == Some(h.from)
+                        && i.mt_id == Some(h.id)
+                };
+                let action = match run.mt_role {
+                    rr_meshtastic::role::Role::Router => None,
+                    rr_meshtastic::role::Role::Client => {
+                        let n = run.queue.cancel_relays(pred);
+                        (n > 0)
+                            .then(|| format!("relay cancelled ({n}) — another node rebroadcast it"))
+                    }
+                    rr_meshtastic::role::Role::RouterLate => {
+                        let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
+                        let n = run.queue.retarget_relays(pred, |item| {
+                            let delay = rr_meshtastic::clamp_delay_ms(
+                                item.snr4.map(rr_meshtastic::snr_db),
+                                slot_ms,
+                            );
+                            now + Duration::from_millis(delay)
+                        });
+                        (n > 0).then(|| format!("relay moved to late window ({n})"))
+                    }
+                };
                 emit(
                     sink,
                     "rx-mt",
-                    format!("    dup from={:08X} id={:08X} (seen)", h.from, h.id),
+                    match action {
+                        Some(a) => {
+                            format!("    dup from={:08X} id={:08X} (seen) — {a}", h.from, h.id)
+                        }
+                        None => format!("    dup from={:08X} id={:08X} (seen)", h.from, h.id),
+                    },
                 );
                 return;
             }
@@ -1088,21 +1134,44 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 run.stats.budget_drops += 1;
                 return;
             }
+            // The relay delay: a fixed pin (lab escape hatch), or the role
+            // model — firmware's `getTxDelayMsecWeighted` with the SNR this
+            // frame arrived with. A frame without a measured SNR (offline
+            // replay, a failed GetPacketStatus read) takes the unweighted
+            // path: utilization 0, CW_MIN, `random(0, 2^CW_MIN) * slotTime`.
+            let delay = match cfg.relay.backoff_ms {
+                Some(ms) => Duration::from_millis(ms),
+                None => {
+                    let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
+                    let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
+                    let ms = rr_meshtastic::tx_delay_ms(
+                        run.mt_role,
+                        snr4.map(rr_meshtastic::snr_db),
+                        slot_ms,
+                        &mut roll,
+                    );
+                    Duration::from_millis(ms)
+                }
+            };
             run.queue.push(TxItem {
                 priority: Priority::Relay,
                 frame: out,
                 airtime,
-                not_before: now + Duration::from_millis(cfg.relay.backoff_ms),
+                not_before: now + delay,
                 slot,
+                mt_from: Some(h.from),
+                mt_id: Some(h.id),
+                snr4,
             });
             emit(
                 sink,
                 "tx-mt",
                 format!(
-                    "    relay queued slot={} hop={}->{} airtime={airtime:?}",
+                    "    relay queued slot={} hop={}->{} airtime={airtime:?} delay={delay:?} role={}",
                     slot_def.name,
                     h.hop_limit,
-                    h.hop_limit - 1
+                    h.hop_limit - 1,
+                    run.mt_role
                 ),
             );
         }
@@ -1351,13 +1420,18 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         // MeshCore repeaters share half-duplex air and space their copies on a
         // half-airtime grid; `forward_delay` reproduces that when asked. Drawn
         // once, so the slot we log is the slot we wait for.
-        let delay = cfg.mc_relay.forward_delay(airtime, cfg.relay.backoff_ms);
+        let delay = cfg
+            .mc_relay
+            .forward_delay(airtime, cfg.relay.backoff_ms.unwrap_or(200));
         run.queue.push(TxItem {
             priority: Priority::Relay,
             frame: egress.clone(),
             airtime,
             not_before: now + delay,
             slot: eg,
+            mt_from: None,
+            mt_id: None,
+            snr4: None,
         });
         run.stats.mc_fwd += 1;
         emit(
@@ -1518,12 +1592,33 @@ fn queue_shifts(
             run.mc_seen.check_and_record(k, unix_now());
         }
         let len = out.len();
+        // A bridge shift is a re-broadcast the egress radio never heard: like
+        // the MT relay path, the delay is the pinned backoff when one is set,
+        // else the role model with no SNR (unweighted, CW_MIN). The SNR of the
+        // ingress packet does not cross the bridge yet — clamping a bridge
+        // shift would be a lie about the egress slot's airtime.
+        let delay = match cfg.relay.backoff_ms {
+            Some(ms) => Duration::from_millis(ms),
+            None => {
+                let slot_ms = rr_meshtastic::slot_time_ms(def.sf, def.bw_khz);
+                let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
+                Duration::from_millis(rr_meshtastic::tx_delay_ms(
+                    run.mt_role,
+                    None,
+                    slot_ms,
+                    &mut roll,
+                ))
+            }
+        };
         run.queue.push(TxItem {
             priority: Priority::Relay,
             frame: out,
             airtime,
-            not_before: now + Duration::from_millis(cfg.relay.backoff_ms),
+            not_before: now + delay,
             slot: sh.slot,
+            mt_from: None,
+            mt_id: None,
+            snr4: None,
         });
         run.stats.bridge_tx += 1;
         emit(

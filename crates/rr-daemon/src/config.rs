@@ -160,8 +160,10 @@ pub struct McRelay {
     /// first byte that identifies us. Keep it three bytes so a wider mesh also
     /// works.
     pub path_hash: Option<String>,
-    /// How long to hold a MeshCore forward before it goes on air, in ms. Defaults
-    /// to `[relay] backoff_ms`. Ignored when [`Self::contention`] is set.
+    /// How long to hold a MeshCore forward before it goes on air, in ms.
+    /// Falls back to `[relay] backoff_ms`, or 200 ms when that is unset —
+    /// the role model governs the Meshtastic path only, so the MeshCore
+    /// fallback is a plain constant. Ignored when [`Self::contention`] is set.
     pub forward_delay_ms: Option<u64>,
     /// Pick the forward's delay from upstream MeshCore's contention window instead
     /// of a fixed one — `Mesh::getRetransmitDelay()`: a uniform 0..4 multiple of
@@ -230,7 +232,8 @@ impl McRelay {
     /// repeater puts its copy on that grid, so joining it means we collide only on
     /// an exact slot tie; a fixed delay is off-grid and, near half an airtime,
     /// straddles two slots (see [`Self::contention`]). Otherwise the delay is
-    /// [`Self::forward_delay_ms`], falling back to `[relay] backoff_ms`.
+    /// [`Self::forward_delay_ms`], falling back to the pinned backoff passed
+    /// by the caller (200 ms when `[relay] backoff_ms` is unset).
     pub fn forward_delay(&self, airtime: Duration, backoff_ms: u64) -> Duration {
         if self.contention {
             // mesh::RNG::nextInt(0, 5) is `num % (5 - 0)`, so 0..=4 evenly.
@@ -790,8 +793,16 @@ impl Default for Duty {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Relay {
-    /// Delay before retransmitting a relayed packet (collision spread).
-    pub backoff_ms: u64,
+    /// Device role for Meshtastic rebroadcasts: `client` (default), `router`
+    /// or `router_late`. Governs the rebroadcast window (early vs late), the
+    /// dupe handling, and — for `router_late` — the late-window clamp.
+    pub role: String,
+    /// Pin the Meshtastic relay delay to a fixed number of milliseconds.
+    /// `None` (the default) derives the delay from the role model (firmware's
+    /// slot-time × CW math — see `rr-meshtastic::role`). A fixed value is
+    /// kept as an escape hatch for lab configs; it also pins the
+    /// bridge-shift delay.
+    pub backoff_ms: Option<u64>,
     pub seen_ttl_s: u64,
     pub seen_capacity: usize,
     /// RX re-arm timeout; USB IRQ polling makes long continuous RX risky.
@@ -802,7 +813,8 @@ pub struct Relay {
 impl Default for Relay {
     fn default() -> Self {
         Self {
-            backoff_ms: 200,
+            role: "client".into(),
+            backoff_ms: None,
             seen_ttl_s: 600,
             seen_capacity: 160,
             rx_timeout_s: 10,
@@ -1123,6 +1135,12 @@ impl Config {
                 );
             }
         }
+        if rr_meshtastic::role::Role::parse(&self.relay.role).is_none() {
+            anyhow::bail!(
+                "[relay] role {:?} unrecognised — want client | router | router_late",
+                self.relay.role
+            );
+        }
         for s in self.scan_plan() {
             match s.protocol.as_str() {
                 "meshtastic" | "meshcore" => {}
@@ -1340,8 +1358,9 @@ path_hash = "0xa7c3f1"
     #[test]
     fn mc_forward_delay_is_fixed_or_an_upstream_contention_slot() {
         let airtime = Duration::from_millis(388);
-        // Untouched configs keep exactly the behaviour they had: `[relay]
-        // backoff_ms`.
+        // With no pin, the engine passes 200 ms — the fallback the MeshCore
+        // path has always had; see [`Relay::backoff_ms`] for why this is a
+        // constant rather than the role model.
         assert_eq!(
             McRelay::default().forward_delay(airtime, 200),
             Duration::from_millis(200)

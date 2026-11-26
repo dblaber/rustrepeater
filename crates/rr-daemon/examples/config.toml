@@ -24,6 +24,8 @@ window_s = 3600
 budget_pct = 30
 
 [relay]
-backoff_ms = 200
+# Role model (default). The fixed `backoff_ms`
+# escape hatch is kept for lab configs; it also pins the bridge-shift delay.
+role = "client"
 seen_ttl_s = 600
 rx_timeout_s = 10

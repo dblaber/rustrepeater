@@ -468,7 +468,14 @@ mod tests {
     use super::*;
 
     fn cfg() -> Config {
-        toml::from_str(
+        cfg_with("client")
+    }
+
+    /// The same config with the device role pinned — the role-model tests
+    /// need a role the replay can see. The delay must NOT be pinned either:
+    /// it is what the role model derives.
+    fn cfg_with(role: &str) -> Config {
+        toml::from_str(&format!(
             r#"
 [device]
 name = "test"
@@ -495,9 +502,10 @@ psk_b64 = "KioqKioqKioqKioqKioqKg=="
 name = "ut"
 secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
 [relay]
+role = "{role}"
 seen_ttl_s = 600
-"#,
-        )
+"#
+        ))
         .unwrap()
     }
 
@@ -737,17 +745,116 @@ mc_shift = {mc_shift}
         );
         assert_eq!(s.queued(), 1, "relay queued");
         assert_eq!(s.run.counts[0].tx_ms, 0, "airtime charged at TX");
-        // Same (from, id) again: dedup, no second queue entry.
+        // Same (from, id) again: dedup, and — the default client role — the
+        // pending relay is cancelled, because another node already rebroadcast
+        // the packet and we must not put it on the air a second time.
         let lines = s.inject(0, "mt", &frame(1, 3));
         assert!(lines.iter().any(|l| l.contains("dup")), "{lines:?}");
-        assert_eq!(s.queued(), 1);
-        // hop_limit 0: nothing to forward.
+        assert!(
+            lines.iter().any(|l| l.contains("relay cancelled")),
+            "the client role must cancel a pending relay on a dupe: {lines:?}"
+        );
+        assert_eq!(s.queued(), 0, "the cancel must have removed the relay");
+        // hop_limit 0: nothing to forward — and the relay was already cancelled
+        // by the dupe above, so the queue stays empty.
         s.inject(0, "mt", &frame(2, 0));
-        assert_eq!(s.queued(), 1);
+        assert_eq!(s.queued(), 0);
         assert_eq!(s.stats().skipped, 1);
         // Only the relayed frame reaches the seen-cache: the repeat is a dedup
         // hit on the same (from, id), and a Skip verdict is never recorded.
         assert_eq!(s.run.seen.len(), 1);
+    }
+
+    #[test]
+    fn router_dupe_keeps_the_pending_relay() {
+        use rr_meshtastic::crypto::{channel_hash, data_packet, encrypt_channel};
+        use rr_meshtastic::{RadioHeader, BROADCAST};
+        let psk = vec![0x2Au8; 16];
+        let hash = channel_hash(b"ut", &psk);
+        let frame = |id: u32, hop: u8| {
+            let payload = encrypt_channel(&psk, 0x1122_3344, id, &data_packet(1, b"hi"));
+            let h = RadioHeader {
+                to: BROADCAST,
+                from: 0x1122_3344,
+                id,
+                hop_limit: hop,
+                hop_start: 3,
+                channel_hash: hash,
+                next_hop: 0,
+                relay_node: 0x44,
+            };
+            let mut f = h.encode().to_vec();
+            f.extend_from_slice(&payload);
+            f
+        };
+        let mut s = Session::new(cfg_with("router")).unwrap();
+        s.monitor = false;
+        let lines = s.inject(0, "mt", &frame(1, 3));
+        assert!(
+            lines.iter().any(|l| l.contains("relay queued")),
+            "{lines:?}"
+        );
+        assert_eq!(s.queued(), 1);
+        // A dupe: the router never cancels — it always rebroadcasts.
+        let lines = s.inject(0, "mt", &frame(1, 3));
+        assert!(lines.iter().any(|l| l.contains("dup")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.contains("relay cancelled")),
+            "the router must never cancel a pending relay: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("moved to late window")),
+            "the router must never retarget a pending relay: {lines:?}"
+        );
+        assert_eq!(s.queued(), 1, "the router keeps the pending relay");
+    }
+
+    #[test]
+    fn router_late_dupe_moves_the_relay_to_the_late_window() {
+        use rr_meshtastic::crypto::{channel_hash, data_packet, encrypt_channel};
+        use rr_meshtastic::{RadioHeader, BROADCAST};
+        use std::time::Duration;
+        let psk = vec![0x2Au8; 16];
+        let hash = channel_hash(b"ut", &psk);
+        let frame = |id: u32, hop: u8| {
+            let payload = encrypt_channel(&psk, 0x1122_3344, id, &data_packet(1, b"hi"));
+            let h = RadioHeader {
+                to: BROADCAST,
+                from: 0x1122_3344,
+                id,
+                hop_limit: hop,
+                hop_start: 3,
+                channel_hash: hash,
+                next_hop: 0,
+                relay_node: 0x44,
+            };
+            let mut f = h.encode().to_vec();
+            f.extend_from_slice(&payload);
+            f
+        };
+        let mut s = Session::new(cfg_with("router_late")).unwrap();
+        s.monitor = false;
+        s.inject(0, "mt", &frame(1, 3));
+        assert_eq!(s.queued(), 1);
+        let before = std::time::Instant::now();
+        let lines = s.inject(0, "mt", &frame(1, 3));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("relay moved to late window")),
+            "{lines:?}"
+        );
+        assert_eq!(s.queued(), 1, "the late-router keeps the relay");
+        let item = s.run.queue.iter().next().unwrap();
+        // No measured SNR at replay: the clamp lands at the same window the
+        // unweighted path caps at ((2*CW_MAX) + 2^CW_MIN) * slot = 24 slots,
+        // ~1.07 s at SF11/250. Assert well under that but far above the
+        // pinned-style delay — the point is the relay left its early window.
+        let moved = item.not_before - before;
+        assert!(
+            moved >= Duration::from_millis(500),
+            "the relay must move out of its early window: {moved:?}"
+        );
     }
 
     #[test]
