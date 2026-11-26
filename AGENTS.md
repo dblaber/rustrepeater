@@ -154,7 +154,11 @@ MeshCore node's WebSocket companion bridge at `10.0.1.162:8765`, read-only): it 
 every frame that node's radio receives, flood path included, and it is the instrument
 that measured zero `path=7d` copies before this fix — including our own texts and both
 repeaters' copies of the same frames, which is what ruled out timing, stamp value and
-framing. Awaiting a third-party text on air to record the first `path=7d`.
+     CONFIRMED ON AIR 2026-11-26 08:32Z: three relayed third-party texts, each
+     `on air ... mode=0x20 irq=0x0001 f=15017d...` and the node at `10.0.1.162`
+     logged two `path=7d` records; the operator's app counted 3 repeats. The
+     standing config now runs `[mc_relay] contention = true` (fact 32's follow-up
+     on timing).
 
 Remaining Phase-2 items are listed in PLAN.md §4 (spidev on real hardware,
 yayrf-sim cross-check needs the absent repos — `rr-sim` covers inject→expect
@@ -632,6 +636,32 @@ All in PLAN.md §1.3; highlights that bite hardest:
      antenna is radiating into free space)" — so the 2026-11-22 `[PASS] loopback
      echo` was probably someone else copying us, not self-loopback. Silence after a
      transmit is still not evidence (fact 21).
+     **CONFIRMED ON AIR 2026-11-26 08:32Z, and the instrument that proved it.**
+     `tx_frame` now returns a `TxReport`: GetStatus sampled immediately before SetTx
+     (reliable there — the chip is still in standby) and the IRQ word read after the
+     burst window closes. A real burst latches TxDone (`0x0001`) even on this clone,
+     so `irq=0x0000` against the register `tx_frame` cleared just before SetTx is the
+     fingerprint of a transmit that never happened, and `mode != 0x20` before SetTx
+     is the fingerprint of a chip that was somewhere else. Both print on the
+     `on air` line next to the first 8 frame bytes. Three relayed third-party texts
+     showed `mode=0x20 irq=0x0001 f=15017d...` every time, the witness node logged
+     `path=7d` records, and the app counted 3 repeats. **The residual flakiness is
+     the receiver's, not ours**: at `.162` every repeater's copy lands ~2 of 3 times
+     (b4 2/3, 35 2/3, ours 2/3 — identical), so the app shows 3 repeats only when it
+     catches all three, roughly 1 message in 3. **Timing**: the peers' copies leave
+     +0.0..+0.84 s after the original (measured at our antenna); the fixed
+     `forward_delay_ms = 1200` left ours at +1.22 s — the slowest on the air, and
+     only 70 ms ahead of the latest foreign copy in one capture — so the standing
+     config now runs `[mc_relay] contention = true`, the grid shipped firmware draws
+     from. The earlier "grid test also negative" was the app badge grading a TX path
+     that (fact 32) never left the chip; the grid was never the suspect. Witness-side
+     corrections that came with it: the two bytes after `0x88` in a record are SNR
+     (quarter-dB int8) and RSSI (dBm int8) — MeshCore's own companion codec calls
+     this `LogRxData` — not a record id plus an unidentified byte; `0x83` is the
+     companion push `MsgWaiting`, not junk; and the watcher is now supervised
+     (reconnects, stderr captured) because an instrument that exits quietly turns
+     "no `path=7d`" into a lie — the previous one died mid-capture at 23:59 and
+     07:15, and the 07:04 relays flew unwitnessed.
 
 ## Code map
 
