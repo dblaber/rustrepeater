@@ -595,7 +595,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             } else {
                 let queued_for = now.saturating_duration_since(item.not_before);
                 match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
-                    Ok(()) => {
+                    Ok(rep) => {
                         run.stats.relayed += 1;
                         let c = &mut run.counts[idx];
                         c.tx += 1;
@@ -605,7 +605,9 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                         // asked for: a queued item waits for the dwell and the TX queue.
                         // Whether a peer heard us is only answerable against this line, and
                         // a forward that is decided but never reaches it is a different bug
-                        // than one that goes out unheard.
+                        // than one that goes out unheard. `mode`/`irq` are the chip's own
+                        // receipt: a real burst shows standby before SetTx and TxDone
+                        // afterwards; a refused one shows 0x0000 against a cleared register.
                         let kind = rr_meshcore::Frame::parse(&item.frame)
                             .map(|f| f.type_name().to_string())
                             .unwrap_or_else(|| "mt".to_string());
@@ -613,13 +615,16 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                             shared,
                             "tx",
                             format!(
-                                "  on air slot {} {} len={} prio={:?} late={:?} airtime={:?}",
+                                "  on air slot {} {} len={} prio={:?} late={:?} airtime={:?} mode=0x{:02X} irq=0x{:04X} f={}",
                                 plan[idx].name,
                                 kind,
                                 item.frame.len(),
                                 item.priority,
                                 queued_for,
-                                item.airtime
+                                item.airtime,
+                                rep.status_before & 0x70,
+                                rep.irq_after,
+                                hex_head(&item.frame, 8),
                             ),
                         );
                     }
@@ -1606,7 +1611,7 @@ fn emit_frame(
     radio
         .set_lora_params(&slot_params(slot))
         .context("tx params")?;
-    tx_frame(radio, cfg.radio.pins.irq, rxen, frame, airtime)?;
+    let rep = tx_frame(radio, cfg.radio.pins.irq, rxen, frame, airtime)?;
     let c = &mut run.counts[slot_idx];
     c.tx += 1;
     c.tx_ms += airtime.as_millis() as u64;
@@ -1619,9 +1624,26 @@ fn emit_frame(
         }
     }
     Ok((
-        stamp(format!("{line} len={} airtime={:?}", frame.len(), airtime)),
+        stamp(format!(
+            "{line} len={} airtime={:?} mode=0x{:02X} irq=0x{:04X}",
+            frame.len(),
+            airtime,
+            rep.status_before & 0x70,
+            rep.irq_after,
+        )),
         slot_idx,
     ))
+}
+
+/// First `n` bytes of a frame as hex, for a log line that has to show what
+/// actually left the antenna.
+fn hex_head(frame: &[u8], n: usize) -> String {
+    frame
+        .iter()
+        .take(n)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 /// Execute a companion-socket TX request: retune to the right slot, build

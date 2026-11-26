@@ -416,13 +416,26 @@ pub fn enter_rx(radio: &mut Radio, rxen: Pin, timeout_ms: u32) -> Result<()> {
     radio.set_rx(timeout_ms).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// What a transmit actually did at the chip, as far as this clone lets us see.
+///
+/// `status_before` is GetStatus sampled immediately before SetTx — reliable,
+/// because the chip is still in standby there. `irq_after` is the IRQ word read
+/// after the burst window closed: a real burst latches TxDone (0x0001) even on
+/// this clone, so `irq_after` = 0x0000 against a register we cleared just before
+/// SetTx is the fingerprint of a transmit that never happened.
+#[derive(Clone, Copy)]
+pub struct TxReport {
+    pub status_before: u8,
+    pub irq_after: u16,
+}
+
 pub fn tx_frame(
     radio: &mut Radio,
     irq_pin: Pin,
     rxen_pin: Pin,
     frame: &[u8],
     airtime: Duration,
-) -> Result<()> {
+) -> Result<TxReport> {
     // Leave RX first, every time, before touching any TX setting. SetTx is only
     // valid from STBY_RC/STBY_XOSC (§1.3: mode bits), and this clone reports no
     // TxDone to tell us the burst never happened (§1.3-16) — a caller that was
@@ -459,6 +472,12 @@ pub fn tx_frame(
         .gpio_write(rxen_pin, false)
         .map_err(|e| anyhow::anyhow!("rxen tx: {e}"))?;
     let guard_ms = (airtime.as_millis() as u32) + 500;
+    // One last look before SetTx: if the chip is not in standby here, SetTx is
+    // about to be refused and we are about to log a frame that never flew. This
+    // read is reliable — the chip is still in standby (reads in TX are not).
+    let status_before = radio
+        .get_status()
+        .map_err(|e| anyhow::anyhow!("tx status: {e}"))?;
     radio.set_tx_md().map_err(|e| anyhow::anyhow!("{e}"))?;
     // Poll DIO1 over USB while in TX mode (SPI reads are invalid there).
     let deadline = Instant::now() + Duration::from_millis(guard_ms as u64 + 200);
@@ -483,9 +502,14 @@ pub fn tx_frame(
     // benign clock/rc error bits post-PA (0xA200 observed while the packet
     // was heard by three gateways, §1.3-16); meshtasticd likewise relies on
     // the deterministic airtime guard. Completion = guard elapsed (or DIO1
-    // pulse), never the IRQ register.
-    let _ = irq;
-    Ok(())
+    // pulse), never the IRQ register — but the IRQ word is still the only
+    // receipt the chip offers, so report it instead of discarding it: the
+    // caller can tell "burst happened" (TxDone set) from "chip never left
+    // standby" (0x0000), which a bare `Ok(())` hid.
+    Ok(TxReport {
+        status_before,
+        irq_after: irq,
+    })
 }
 
 #[cfg(test)]

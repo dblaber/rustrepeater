@@ -32,17 +32,22 @@ The bridge pushes binary WebSocket messages; each is one record:
 
 | first byte | meaning |
 | --- | --- |
-| `0x88` | every CRC-valid receive: `[0x88][record id][one measurement byte, not yet identified][entire MeshCore air frame — header + flood path + payload]` |
+| `0x88` | every CRC-valid receive: `[0x88][snr: int8, quarter-dB][rssi: int8 dBm][entire MeshCore air frame — header + flood path + payload]` — the layout MeshCore's companion codec calls `LogRxData` |
+| `0x83` | `MsgWaiting`: the node has queued decoded messages for its companion and asks an app to drain them (SyncNextMessage, request 10). One byte, no payload. This tool never drains, but every push is evidence the node decoded something chat-shaped |
 | `0x11` | the bridge's decoded chat record: `[0x11][record id][5 bytes][u32 LE timestamp]["<sender>: <text>"]` — originals only; a copy gets an `0x88` and no chat record, which is itself the tell that `0x88` is pre-dedup |
 | `0x80` | an advert the node stored: starts with the advertised **public key**, so `p[1:4]` is that node's id |
 
-The **record id** is what pairs a raw record with the chat record for the same
-frame (verified: both carried `0x2f` for one text). The byte after it is a
-per-frame measurement we have not identified: read as signed dBm it reports
-`-1 dBm` for a copy heard across a room, and read as MeshCore's `-rssi/2` byte it
-reports `-458 dBm`, so the tool prints it as raw `b2=` and reports **no RSSI**.
-An invented signal level is worse than none — the daemon had the same bug and it
-misled diagnosis here for a session.
+The two bytes after `0x88` are a **real measurement**, not an id: `snr` as a
+signed quarter-dB int8 and `rssi` as a signed dBm int8 (`meshmonitor`'s
+`meshcoreCompanionCodec` calls this `LogRxData`). The earlier version read them
+as a record id plus an unidentified byte because three checks lied in its favour:
+a copy "heard across the room" gave `-1 dBm` as dBm and `-458 dBm` as MeshCore's
+`-rssi/2` byte, both absurd enough to dismiss. Spot checks settle it: our own
+advert arrives at SNR `+12.0 dB` with RSSI `0x00` (not measured — the same
+convention the daemon had to adopt), the repeaters' copies of it at SNR `+12.75`
+/ RSSI `-25 dBm`, and a far client's text at SNR `-6.75` / RSSI `-28 dBm`. What
+killed the "id" theory: the same `0x2e` appeared for three different frames from
+one distant client — a signal level repeats, an id does not.
 
 The `0x88` frame offset (`p[3:]`) is *verified*, not assumed: `len(record) - 3`
 equals the air-frame length of frames whose length we know independently — our

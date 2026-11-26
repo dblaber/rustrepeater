@@ -104,7 +104,10 @@ def air_frame(p):
     """
     hdr, plen = p[3], p[4]
     name = TYPES.get(hdr >> 2, f"t0x{hdr >> 2:02x}")
-    route, hops = (hdr >> 4) & 3, hdr & 3
+    # The header byte is (type << 2) | route, so the route lives in the low two
+    # bits; an early version read the high bits instead, which only looked right
+    # because the first captures had small type numbers where the two agree.
+    route = hdr & 3
     count = plen & 0x3F  # flood-path entries; hash size is (plen >> 6) + 1 = 1
     path = p[5 : 5 + count]
     body = p[5 + count :]
@@ -115,7 +118,7 @@ def air_frame(p):
         # An advert carries its sender's identity as the public-key prefix (fact
         # 19), so the payload's first 3 bytes are that node's id.
         extra = f" node={body[:3].hex()}"
-    return name, hops, route, path, extra, len(p) - 3
+    return name, route, path, extra, len(p) - 3
 
 
 def decode(p):
@@ -123,17 +126,32 @@ def decode(p):
     if len(p) < 4:
         return f"?? short {p.hex(' ')}", ""
     marker = p[0]
+    if marker == 0x83:
+        # MeshCore's companion push "MsgWaiting": the node has queued messages
+        # for its companion and asks an app to drain them (SyncNextMessage,
+        # request 10). This tool is read-only and never does — but every 0x83 is
+        # itself evidence the node decoded something chat-shaped and wants to
+        # hand it on.
+        return "MSG-WAITING node queued messages for its companion (not drained)", ""
     if marker == 0x88:
-        # [0x88][record id][unidentified byte][entire air frame].
-        # The id is what pairs this record with the 0x11 chat record for the same
-        # frame (verified on a capture where both carried 0x2f). It is NOT a
-        # signal level: read as a signed dBm it gives -1 dBm for a copy heard
-        # across the room, and read as MeshCore's `-rssi/2` byte it gives -458
-        # dBm, so no measurement is printed rather than a wrong one.
-        name, hops, route, path, extra, flen = air_frame(p)
+        # [0x88][snr: int8, quarter-dB][rssi: int8 dBm][entire air frame] — the
+        # layout MeshCore's companion codec calls LogRxData. An earlier version
+        # read those two bytes as "record id + unidentified byte" and printed no
+        # signal level; they are a real measurement. Spot checks: our own advert
+        # arrives at SNR +12.0 dB with RSSI 0x00 (not measured — the same
+        # convention the daemon had to adopt), the repeaters' copies of it at
+        # SNR +12.75 / RSSI -25 dBm, a far client's text at SNR -6.75 / -28 dBm.
+        # The air frame is at p[3:], verified by arithmetic against frames of
+        # known length.
+        snr = int.from_bytes(p[1:2], byteorder="little", signed=True)
+        rssi = int.from_bytes(p[2:3], byteorder="little", signed=True)
+        sig = f"snr={snr / 4:+.2f} rssi={rssi}"
+        if rssi == 0:
+            sig = f"snr={snr / 4:+.2f} rssi=?"
+        name, route, path, extra, flen = air_frame(p)
         return (
-            f"RX  {name:<8} hops={hops} path={path.hex() or '-':<8} id={p[1]:02x} "
-            f"b2={p[2]:02x} route={route}{extra} len={flen}",
+            f"RX  {name:<8} path={path.hex() or '-':<8} {sig} route={route}"
+            f"{extra} len={flen}",
             path.hex(),
         )
     if marker == 0x80:
