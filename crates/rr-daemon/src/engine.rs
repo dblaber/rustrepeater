@@ -88,6 +88,21 @@ fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot) -> Result<()> {
     enter_rx(radio, rxen, u32::MAX).context("slot rx")
 }
 
+/// Put the radio in the exact state every transmit must start from: standby, then
+/// this slot's frequency and LoRa parameters.
+///
+/// Both TX paths call this, and neither may assume the radio is already tuned:
+/// it has been in RX since the last loop iteration, and this clone loses register
+/// state across mode changes (§1.3-8, the RX gain errata). It matters more here
+/// than on most chips because [`tx_frame`] reports success without proof — the
+/// clone never latches TxDone (§1.3-16) — so an untuned transmit is indistinguishable
+/// in our own log from one the air swallowed.
+fn tune_for_tx(radio: &mut rr_radio::Radio, s: &Slot) -> Result<()> {
+    radio.standby_rc().context("tx standby")?;
+    radio.set_rf_frequency(s.freq_hz).context("tx freq")?;
+    radio.set_lora_params(&slot_params(s)).context("tx params")
+}
+
 /// Mutable engine state, bundled so the RX handler stays readable. Also
 /// built by [`crate::replay`], which runs the same decode/decision path with
 /// no radio attached.
@@ -564,45 +579,60 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 run.stats.slot_switches += 1;
                 idx = item.slot;
             }
-            let queued_for = now.saturating_duration_since(item.not_before);
-            match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
-                Ok(()) => {
-                    run.stats.relayed += 1;
-                    let c = &mut run.counts[idx];
-                    c.tx += 1;
-                    c.tx_ms += item.airtime.as_millis() as u64;
-                    // The moment the frame is really on air, which is NOT the moment
-                    // we decided to repeat it (`mc fwd`) nor the moment a local send was
-                    // asked for: a queued item waits for the dwell and the TX queue.
-                    // Whether a peer heard us is only answerable against this line, and
-                    // a forward that is decided but never reaches it is a different bug
-                    // than one that goes out unheard.
-                    let kind = rr_meshcore::Frame::parse(&item.frame)
-                        .map(|f| f.type_name().to_string())
-                        .unwrap_or_else(|| "mt".to_string());
-                    emit(
-                        shared,
-                        "tx",
-                        format!(
-                            "  on air slot {} {} len={} prio={:?} late={:?} airtime={:?}",
-                            plan[idx].name,
-                            kind,
-                            item.frame.len(),
-                            item.priority,
-                            queued_for,
-                            item.airtime
-                        ),
-                    );
+            // Always re-assert the air parameters, never only on a slot change.
+            // The radio has sat in RX since the last iteration, `tx_frame` cannot
+            // tell us whether the burst actually happened (§1.3-16: this clone
+            // never latches TxDone, so success here means "we wrote the registers
+            // and waited the airtime"), and this clone is known to drop register
+            // state across mode changes (§1.3-8). Our own frames have always been
+            // sent through `tune_for_tx`; this queue was the one TX path in the
+            // tree that skipped it — and a relayed MeshCore copy is the one thing
+            // the net has never once reported receiving, from this radio, on this
+            // slot, while our own texts from it are heard and repeated (fact 32).
+            if let Err(e) = tune_for_tx(&mut radio, plan[idx]) {
+                run.stats.tx_err += 1;
+                eprintln!("TX tune failed: {e}");
+            } else {
+                let queued_for = now.saturating_duration_since(item.not_before);
+                match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
+                    Ok(()) => {
+                        run.stats.relayed += 1;
+                        let c = &mut run.counts[idx];
+                        c.tx += 1;
+                        c.tx_ms += item.airtime.as_millis() as u64;
+                        // The moment the frame is really on air, which is NOT the moment
+                        // we decided to repeat it (`mc fwd`) nor the moment a local send was
+                        // asked for: a queued item waits for the dwell and the TX queue.
+                        // Whether a peer heard us is only answerable against this line, and
+                        // a forward that is decided but never reaches it is a different bug
+                        // than one that goes out unheard.
+                        let kind = rr_meshcore::Frame::parse(&item.frame)
+                            .map(|f| f.type_name().to_string())
+                            .unwrap_or_else(|| "mt".to_string());
+                        emit(
+                            shared,
+                            "tx",
+                            format!(
+                                "  on air slot {} {} len={} prio={:?} late={:?} airtime={:?}",
+                                plan[idx].name,
+                                kind,
+                                item.frame.len(),
+                                item.priority,
+                                queued_for,
+                                item.airtime
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        run.stats.tx_err += 1;
+                        eprintln!("TX failed: {e}");
+                    }
                 }
-                Err(e) => {
-                    run.stats.tx_err += 1;
-                    eprintln!("TX failed: {e}");
-                }
+                enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+                slot_deadline =
+                    Instant::now() + item.airtime + Duration::from_millis(cfg.relay.backoff_ms);
+                push_views(shared, &plan, &mut run, idx);
             }
-            enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
-            slot_deadline =
-                Instant::now() + item.airtime + Duration::from_millis(cfg.relay.backoff_ms);
-            push_views(shared, &plan, &mut run, idx);
             continue;
         }
 
@@ -945,12 +975,21 @@ fn snr_s(snr4: Option<i8>) -> String {
 
 /// RSSI/SNR for the frame that just arrived, or `(None, None)` when the read
 /// failed — which happens on this bridge and must not become a fake number.
+///
+/// RSSI 0 is also treated as "not measured" rather than as 0 dBm: on this clone
+/// the pair has been seen as `rssi=0 snr=+12.00 dB`, and a genuine 0 dBm at
+/// SF7/62.5k would be a near-saturating signal — the very same frame's copy
+/// measured −17 dBm here and −26 dBm at a second receiver seconds apart.
 fn packet_status_opt(radio: &mut rr_radio::Radio) -> (Option<i8>, Option<i8>) {
     radio
         .packet_status()
         .ok()
-        .map(|(rssi, snr4, _)| (Some(rssi), Some(snr4)))
+        .map(|(rssi, snr4, _)| (measured_rssi(rssi), Some(snr4)))
         .unwrap_or((None, None))
+}
+
+fn measured_rssi(rssi: i8) -> Option<i8> {
+    (rssi != 0).then_some(rssi)
 }
 
 /// Decode one received frame for the slot it arrived on: print/emit it,

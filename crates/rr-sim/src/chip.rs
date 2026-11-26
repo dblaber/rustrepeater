@@ -472,7 +472,18 @@ pub(crate) fn command(
             return write(nodes, node, |n| n.set_rx(ticks, now, speed));
         }
         OP_SET_TX => {
-            transmit(nodes, node, now, speed);
+            // Datasheet: SetTx is valid only from STBY_RC/STBY_XOSC. From RX the real
+            // chip does nothing at all — no preamble, no TxDone — and our driver
+            // cannot notice, because `tx_frame` treats the airtime guard as completion
+            // rather than TxDone (§1.3-16). Modelling the refusal is the only way a TX
+            // path that forgot to leave RX fails a test instead of quietly logging
+            // `on air` for a frame that never went out (fact 32).
+            let armed = nodes
+                .get(node)
+                .is_some_and(|n| matches!(n.mode, Mode::StandbyRc | Mode::StandbyXosc));
+            if armed {
+                transmit(nodes, node, now, speed);
+            }
             return Vec::new();
         }
         OP_SET_SLEEP => return write(nodes, node, |n| n.mode = Mode::Sleep),

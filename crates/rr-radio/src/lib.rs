@@ -423,6 +423,14 @@ pub fn tx_frame(
     frame: &[u8],
     airtime: Duration,
 ) -> Result<()> {
+    // Leave RX first, every time, before touching any TX setting. SetTx is only
+    // valid from STBY_RC/STBY_XOSC (§1.3: mode bits), and this clone reports no
+    // TxDone to tell us the burst never happened (§1.3-16) — a caller that was
+    // sitting in RX would get `Ok(())` for a frame that never left the chip.
+    // RadioLib does the same (`setMode(RF_MODE_STANDBY)` before configuring TX).
+    radio
+        .standby_rc()
+        .map_err(|e| anyhow::anyhow!("tx standby: {e}"))?;
     // TX burst, byte-exact vs the meshtasticd wire trace (§1.3-15).
     radio
         .raw_cmd(0x08, &[0x02, 0x01, 0x00, 0x01, 0, 0, 0, 0]) // SetIRQ: TxDone|Timeout
@@ -525,6 +533,38 @@ mod tests {
         );
         assert_eq!(got.sync_word, 0x24B4, "Meshtastic sync survives bring-up");
         assert!(!got.invert_iq);
+    }
+
+    /// The air refuses a `SetTx` issued from RX, and our own driver cannot notice:
+    /// `tx_frame` judges completion by the airtime guard, because this clone never
+    /// latches TxDone (§1.3-16). So a transmit path that forgot to leave RX first
+    /// logs success for a frame that never went out — which is how a relayed
+    /// MeshCore copy came to be heard by nobody, anywhere, while our own frames
+    /// from the same radio were repeated by both repeaters (AGENTS fact 32).
+    #[test]
+    fn a_transmit_from_the_rx_dwell_reaches_the_air_because_tx_frame_leaves_rx() {
+        let spec = sim_spec("tx-from-rx", 0);
+        let mut radio = open_radio(&spec).expect("sim board");
+        let pins = Pins::default();
+        enter_rx(&mut radio, pins.rxen, u32::MAX)
+            .expect("the board enters RX, as it does every dwell");
+        let air = rr_sim::medium("tx-from-rx");
+        assert!(air.is_rx(0), "the board should be dwelling in RX");
+
+        let frame: Vec<u8> = (0..38u8).collect();
+        tx_frame(
+            &mut radio,
+            pins.irq,
+            pins.rxen,
+            &frame,
+            airtime_of(&spec, frame.len()),
+        )
+        .expect("tx_frame between dwells");
+        assert_eq!(
+            air.aired(0),
+            vec![frame],
+            "a transmit issued from the RX dwell put nothing on the air"
+        );
     }
 
     #[test]
