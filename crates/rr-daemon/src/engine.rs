@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 use std::time::{Duration, Instant};
 
@@ -1248,11 +1248,15 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             run.stats.budget_drops += 1;
             continue;
         }
+        // MeshCore repeaters share half-duplex air and space their copies on a
+        // half-airtime grid; `forward_delay` reproduces that when asked. Drawn
+        // once, so the slot we log is the slot we wait for.
+        let delay = cfg.mc_relay.forward_delay(airtime, cfg.relay.backoff_ms);
         run.queue.push(TxItem {
             priority: Priority::Relay,
             frame: egress.clone(),
             airtime,
-            not_before: now + Duration::from_millis(cfg.relay.backoff_ms),
+            not_before: now + delay,
             slot: eg,
         });
         run.stats.mc_fwd += 1;
@@ -1260,7 +1264,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             sink,
             "tx-mc",
             format!(
-                "    mc fwd {} -> slot {} len={} hops={} stamp={} airtime={:?}",
+                "    mc fwd {} -> slot {} len={} hops={} stamp={} delay={:?} airtime={:?}",
                 f.type_name(),
                 cfg.scan_plan()[eg].name,
                 egress.len(),
@@ -1270,6 +1274,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 // the log self-describing evidence — it says who we told the net
                 // we are, which is the thing that was wrong before.
                 fmt_path_hash(&own),
+                // Which slot of the contention window we took, if we are on one.
+                // Without it the log cannot show whether our copy left on the same
+                // grid as the copies we hear back — the only timing evidence this
+                // bench can make for itself.
+                delay,
                 airtime
             ),
         );
@@ -1430,7 +1439,22 @@ fn queue_shifts(
 
 /// Print a line and, when the companion socket is on, mirror it into the
 /// shared event log.
+/// Seconds since the first relay event, for the stamp on every event line.
+///
+/// The 30 s status line cannot show the spacing *between* two repeaters' copies
+/// of one frame, and that spacing is the evidence: a MeshCore repeater puts its
+/// copy on a half-airtime grid (`Mesh::getRetransmitDelay`), so whether our copy
+/// left on that grid — and whether somebody else's frame was in the air while we
+/// transmitted ours — is only readable at millisecond resolution.
+fn event_clock() -> f32 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    Instant::now()
+        .duration_since(*BASE.get_or_init(Instant::now))
+        .as_secs_f32()
+}
+
 fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
+    let line = format!("t={:>9.3}s{line}", event_clock());
     if !sink.is_some_and(|s| s.is_quiet()) {
         println!("{line}");
     }

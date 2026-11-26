@@ -154,12 +154,26 @@ pub struct McRelay {
     /// path entry by comparing it to `pub_key`, so no peer can attribute the
     /// repeat to us.
     ///
-    /// Only the leading bytes the mesh's on-air hash size uses are compared or
-    /// appended ([`rr_meshcore::relay::forward_for_relay`]) — MeshCore's shipped
-    /// builds use 1-byte path hashes (`PATH_HASH_SIZE 1`), so on such a mesh
-    /// this is the first byte that identifies us. Keep it three bytes so a wider
-    /// mesh also works.
+    /// Only the leading bytes the on-air hash size uses are compared or appended
+    /// ([`rr_meshcore::relay::forward_for_relay`]) — MeshCore's shipped builds use
+    /// 1-byte path hashes (`PATH_HASH_SIZE 1`), so on such a mesh this is the
+    /// first byte that identifies us. Keep it three bytes so a wider mesh also
+    /// works.
     pub path_hash: Option<String>,
+    /// How long to hold a MeshCore forward before it goes on air, in ms. Defaults
+    /// to `[relay] backoff_ms`. Ignored when [`Self::contention`] is set.
+    pub forward_delay_ms: Option<u64>,
+    /// Pick the forward's delay from upstream MeshCore's contention window instead
+    /// of a fixed one — `Mesh::getRetransmitDelay()`: a uniform 0..4 multiple of
+    /// **half the estimated airtime**.
+    ///
+    /// That grid is what keeps several repeaters on the same half-duplex air out
+    /// of each other's frames: every retransmit starts on a slot boundary, so two
+    /// repeaters only collide when they pick the *same* slot (1 in 5 per pair). A
+    /// fixed delay is off that grid, and a fixed delay near half an airtime — our
+    /// old 200 ms against a ~390 ms frame — is the worst offset available: it
+    /// straddles two slots, so it collides with any repeater that picked either.
+    pub contention: bool,
 }
 
 impl Default for McRelay {
@@ -170,6 +184,8 @@ impl Default for McRelay {
             adverts: false,
             same_slot: false,
             path_hash: None,
+            forward_delay_ms: None,
+            contention: false,
         }
     }
 }
@@ -203,6 +219,26 @@ impl McRelay {
             return None;
         }
         Some([b[0], b[1], b[2]])
+    }
+
+    /// How long a MeshCore forward waits after the frame was heard, before it
+    /// goes on air.
+    ///
+    /// With [`Self::contention`], this is upstream's rule —
+    /// `Mesh::getRetransmitDelay()` = `nextInt(0, 5) * (est_airtime * 52 / 50 / 2)`
+    /// — a uniform 0..4 multiple of **half the estimated airtime**. Every shipped
+    /// repeater puts its copy on that grid, so joining it means we collide only on
+    /// an exact slot tie; a fixed delay is off-grid and, near half an airtime,
+    /// straddles two slots (see [`Self::contention`]). Otherwise the delay is
+    /// [`Self::forward_delay_ms`], falling back to `[relay] backoff_ms`.
+    pub fn forward_delay(&self, airtime: Duration, backoff_ms: u64) -> Duration {
+        if self.contention {
+            // mesh::RNG::nextInt(0, 5) is `num % (5 - 0)`, so 0..=4 evenly.
+            let slot = rand_core::RngCore::next_u32(&mut rand_core::OsRng) % 5;
+            (airtime * 52 / 100) * slot
+        } else {
+            Duration::from_millis(self.forward_delay_ms.unwrap_or(backoff_ms))
+        }
     }
 }
 
@@ -1296,6 +1332,50 @@ path_hash = "0xa7c3f1"
         assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0xA7, 0xC3, 0xF1]));
         // Still off by default.
         assert!(!parse("").mc_relay.enabled);
+    }
+
+    /// When a forward goes on air is a repeater-timing question, not a latency
+    /// preference: MeshCore repeaters share half-duplex air and space their copies
+    /// on a half-airtime grid (`Mesh::getRetransmitDelay`).
+    #[test]
+    fn mc_forward_delay_is_fixed_or_an_upstream_contention_slot() {
+        let airtime = Duration::from_millis(388);
+        // Untouched configs keep exactly the behaviour they had: `[relay]
+        // backoff_ms`.
+        assert_eq!(
+            McRelay::default().forward_delay(airtime, 200),
+            Duration::from_millis(200)
+        );
+        // A stated delay wins over the backoff.
+        let fixed = McRelay {
+            forward_delay_ms: Some(1500),
+            ..Default::default()
+        };
+        assert_eq!(
+            fixed.forward_delay(airtime, 200),
+            Duration::from_millis(1500)
+        );
+
+        // `contention` reproduces `nextInt(0, 5) * (est_airtime * 52 / 50 / 2)`:
+        // five slots, each a multiple of half the airtime.
+        let rl = McRelay {
+            contention: true,
+            ..Default::default()
+        };
+        let base = airtime * 52 / 100;
+        let mut slots = Vec::new();
+        for _ in 0..400 {
+            let d = rl.forward_delay(airtime, 200);
+            assert!(
+                (0..5).any(|k| d == base * k),
+                "{d:?} is off the half-airtime grid (base {base:?})"
+            );
+            if !slots.contains(&d) {
+                slots.push(d);
+            }
+        }
+        // A "window" that always answered the same slot would not be one.
+        assert!(slots.len() >= 4, "only {slots:?} ever drawn");
     }
 
     /// A `[mc_relay]` block asking for the identity rather than naming bytes, on
