@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Read a MeshCore node's live receive stream — flood-path bytes included.
+
+Read-only witness for MeshCore relaying: prints one line per frame that node's
+radio receives, *before* the node's own `wasSeen()` dedup hides repeats, and
+flags any flood path carrying the stamp given on the command line.
+
+    ./mcws_watch.py 900 7d          # 15 min, flag our own relay stamp
+    MC_HOST=10.0.1.5 MC_RAW=dump.bin ./mcws_watch.py 3600 b4 35
+
+See README.md for why this is the only available witness for "did our forwarded
+copy reach the air", and for the record layout below.
+"""
+
+import base64
+import os
+import select
+import socket
+import struct
+import sys
+import time
+
+HOST = os.environ.get("MC_HOST", "10.0.1.162")
+PORT = int(os.environ.get("MC_PORT", "8765"))
+RAW = os.environ.get("MC_RAW", "")
+
+# MeshCore payload types — the nibble of the header byte, i.e. (header >> 2),
+# mirroring rr-meshcore::type_name so this tool and the daemon name a frame the
+# same way.
+TYPES = {
+    0x00: "REQ",
+    0x01: "RESP",
+    0x02: "TXT",
+    0x03: "ACK",
+    0x04: "ADVERT",
+    0x05: "GRP_TXT",
+    0x06: "GRP_DATA",
+    0x07: "ANON_REQ",
+    0x08: "PATH",
+    0x09: "TRACE",
+    0x0A: "MULTIPART",
+    0x0B: "CONTROL",
+    0x0F: "RAW",
+}
+
+
+def ws_frame(payload, opcode=2):
+    """One masked client frame, as a client must send it."""
+    n = len(payload)
+    if n < 126:
+        hdr = struct.pack("!BB", 0x80 | opcode, 0x80 | n)
+    else:
+        hdr = struct.pack("!BBH", 0x80 | opcode, 0xFE, n)
+    mask = os.urandom(4)
+    return hdr + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+
+
+def parse_frames(buf):
+    """Strict WebSocket parse: whole messages plus the unconsumed tail.
+
+    Keeping the tail matters. An early version re-parsed every `recv()` chunk on
+    its own and lost alignment across chunks, which reads the middle of one
+    record as the start of another — and a mis-aligned parse here turns a real
+    flood-path byte into junk, or junk into a path.
+    """
+    out, i = [], 0
+    while i + 2 <= len(buf):
+        op = buf[i] & 0x0F
+        masked = buf[i + 1] & 0x80
+        n = buf[i + 1] & 0x7F
+        j = i + 2
+        if n == 126:
+            if j + 2 > len(buf):
+                break
+            n = struct.unpack("!H", buf[j : j + 2])[0]
+            j += 2
+        elif n == 127:
+            if j + 8 > len(buf):
+                break
+            n = struct.unpack("!Q", buf[j : j + 8])[0]
+            j += 8
+        key = b""
+        if masked:
+            if j + 4 > len(buf):
+                break
+            key, j = buf[j : j + 4], j + 4
+        if j + n > len(buf):
+            break
+        p = buf[j : j + n]
+        if masked:
+            p = bytes(c ^ key[k % 4] for k, c in enumerate(p))
+        out.append((op, p))
+        i = j + n
+    return out, i
+
+
+def air_frame(p):
+    """Decode the MeshCore packet the bridge captured, plus its length.
+
+    Offset 3 is verified by arithmetic against frames of known length, not
+    guessed: our own 53-byte group text, our 121-byte advert, and the captured
+    134/135-byte advert-and-stamped-copy pair all satisfy `len(p) - 3` == the
+    length the frame's own content implies.
+    """
+    hdr, plen = p[3], p[4]
+    name = TYPES.get(hdr >> 2, f"t0x{hdr >> 2:02x}")
+    route, hops = (hdr >> 4) & 3, hdr & 3
+    count = plen & 0x3F  # flood-path entries; hash size is (plen >> 6) + 1 = 1
+    path = p[5 : 5 + count]
+    body = p[5 + count :]
+    extra = ""
+    if name in ("GRP_TXT", "GRP_DATA", "GRP_DAT") and body:
+        extra = f" ch={body[0]:02x}"  # first payload byte = channel hash
+    elif name == "ADVERT" and len(body) >= 3:
+        # An advert carries its sender's identity as the public-key prefix (fact
+        # 19), so the payload's first 3 bytes are that node's id.
+        extra = f" node={body[:3].hex()}"
+    return name, hops, route, path, extra, len(p) - 3
+
+
+def decode(p):
+    """One pushed record -> (human line, flood-path hex or '')."""
+    if len(p) < 4:
+        return f"?? short {p.hex(' ')}", ""
+    marker = p[0]
+    if marker == 0x88:
+        # [0x88][record id][unidentified byte][entire air frame].
+        # The id is what pairs this record with the 0x11 chat record for the same
+        # frame (verified on a capture where both carried 0x2f). It is NOT a
+        # signal level: read as a signed dBm it gives -1 dBm for a copy heard
+        # across the room, and read as MeshCore's `-rssi/2` byte it gives -458
+        # dBm, so no measurement is printed rather than a wrong one.
+        name, hops, route, path, extra, flen = air_frame(p)
+        return (
+            f"RX  {name:<8} hops={hops} path={path.hex() or '-':<8} id={p[1]:02x} "
+            f"b2={p[2]:02x} route={route}{extra} len={flen}",
+            path.hex(),
+        )
+    if marker == 0x80:
+        # The node stored an advert: the record opens with the advertised public
+        # key, so this is "this identity is now known to that node".
+        who = p[1:4].hex()
+        return f"ADV stored node={who} len={len(p) - 1} {p[1:9].hex()}", ""
+    if marker == 0x11 and len(p) > 12:
+        # Decoded chat record: 4-byte timestamp then "<sender>: <text>". The
+        # offsets come from the timestamp landing at [7:11] — the first version
+        # read the text from [9:] and printed two junk bytes before the name.
+        ts = struct.unpack("<I", p[7:11])[0]
+        txt = "".join(chr(c) if 32 <= c < 127 else "." for c in p[11:])
+        return f'    chat ts={ts} "{txt}"', ""
+    return f"?? marker=0x{marker:02x} {p[:24].hex(' ')}", ""
+
+
+def main():
+    seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 600
+    stamps = sys.argv[2:]
+    key = base64.b64encode(os.urandom(16)).decode()
+    req = (
+        f"GET / HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nUpgrade: websocket\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+        f"Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    try:
+        s = socket.create_connection((HOST, PORT), timeout=5)
+    except OSError as e:
+        print(f"cannot reach {HOST}:{PORT}: {e}", flush=True)
+        return 1
+    s.settimeout(0.3)
+    s.sendall(req.encode())
+    head = b""
+    end = time.time() + 4
+    while time.time() < end and b"\r\n\r\n" not in head:
+        r, _, _ = select.select([s], [], [], 0.2)
+        if r:
+            head += s.recv(4096)
+    if b"101" not in head:
+        print(f"no WebSocket upgrade from {HOST}:{PORT}: {head[:80]!r}", flush=True)
+        return 1
+
+    raw = open(RAW, "ab") if RAW else None
+    print(
+        f"[{time.strftime('%H:%M:%S')}] attached {HOST}:{PORT} for {seconds}s"
+        + (f", watching path {'/'.join(stamps)}" if stamps else ""),
+        flush=True,
+    )
+    buf = head.split(b"\r\n\r\n", 1)[1]
+    deadline = time.time() + seconds
+    last_beat = time.time()
+    tally, hits = {}, 0
+    while time.time() < deadline:
+        r, _, _ = select.select([s], [], [], 0.5)
+        if not r:
+            if time.time() - last_beat > 60:
+                last_beat = time.time()
+                print(f"[{time.strftime('%H:%M:%S')}] alive", flush=True)
+            continue
+        try:
+            chunk = s.recv(65536)
+        except (socket.timeout, OSError):
+            continue
+        if not chunk:
+            print(f"[{time.strftime('%H:%M:%S')}] closed by node", flush=True)
+            break
+        buf += chunk
+        msgs, used = parse_frames(buf)
+        buf = buf[used:]
+        for op, p in msgs:
+            if op == 9:  # ping: answer it or the node drops us
+                s.sendall(ws_frame(p, opcode=10))
+                continue
+            if op != 2 or not p:
+                continue
+            if raw:
+                raw.write(struct.pack("!I", len(p)) + p)
+                raw.flush()
+            line, path = decode(p)
+            print(f"[{time.strftime('%H:%M:%S')}] {line}", flush=True)
+            tally[path or "-"] = tally.get(path or "-", 0) + 1
+            for stamp in stamps:
+                if stamp in path:
+                    hits += 1
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] >>> path carries {stamp!r} "
+                        f"(#{hits}) — that repeater's copy reached this node",
+                        flush=True,
+                    )
+    if raw:
+        raw.close()
+    print(f"done. path tally: {tally}  stamp hits: {hits}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
