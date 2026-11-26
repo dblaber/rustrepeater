@@ -120,11 +120,13 @@ impl Table {
     }
 
     /// Heard a Meshtastic frame from `from` (cleartext header).
-    pub fn note_mt(&mut self, from: u32, rssi: i8, snr4: i8, now: u64) {
+    /// `rssi`/`snr4` are `Option` because `GetPacketStatus` can fail: a failed
+    /// read is not a measurement of 0 dBm (which would read as "this node is
+    /// next to us"), and must not overwrite the last real one.
+    pub fn note_mt(&mut self, from: u32, rssi: Option<i8>, snr4: Option<i8>, now: u64) {
         let id = format!("mt:{from:08X}");
         let r = self.touch(&id, PROTO_MT, now);
-        r.rssi = Some(rssi);
-        r.snr4 = Some(snr4.max(r.snr4.unwrap_or(i8::MIN)));
+        note_signal(r, rssi, snr4);
     }
 
     /// Heard a MeshCore advert; `key` identifies the sender, `a` decodes it.
@@ -132,8 +134,8 @@ impl Table {
         &mut self,
         key: &str,
         a: &rr_meshcore::relay::Advert,
-        rssi: i8,
-        snr4: i8,
+        rssi: Option<i8>,
+        snr4: Option<i8>,
         now: u64,
     ) -> bool {
         let id = format!("mc:{key}");
@@ -149,10 +151,18 @@ impl Table {
             r.lat = a.lat;
             r.lon = a.lon;
         }
-        r.rssi = Some(rssi);
-        r.snr4 = Some(snr4.max(r.snr4.unwrap_or(i8::MIN)));
+        note_signal(r, rssi, snr4);
         fresh
     }
+}
+
+/// Record a radio measurement, keeping the previous best when this frame's
+/// `GetPacketStatus` failed.
+fn note_signal(r: &mut Neighbour, rssi: Option<i8>, snr4: Option<i8>) {
+    if rssi.is_some() {
+        r.rssi = rssi;
+    }
+    r.snr4 = snr4.max(r.snr4);
 }
 
 #[cfg(test)]
@@ -173,8 +183,8 @@ mod tests {
     #[test]
     fn advert_rows_merge_and_count() {
         let mut t = Table::new(8, 3600);
-        assert!(t.note_mc_advert("aabbcc", &advert("repeater-1", 2), -70, 24, 100));
-        assert!(!t.note_mc_advert("aabbcc", &advert("repeater-1", 2), -66, 30, 120));
+        assert!(t.note_mc_advert("aabbcc", &advert("repeater-1", 2), Some(-70), Some(24), 100));
+        assert!(!t.note_mc_advert("aabbcc", &advert("repeater-1", 2), Some(-66), Some(30), 120));
         let r = t.get("mc:aabbcc").unwrap();
         assert_eq!(r.heard, 2);
         assert_eq!(r.name.as_deref(), Some("repeater-1"));
@@ -184,11 +194,27 @@ mod tests {
         assert_eq!(t.len(), 1);
     }
 
+    /// A frame whose `GetPacketStatus` read failed reports no measurement.
+    /// Recording that as `0` dBm did happen, and it is worse than nothing: it
+    /// reads as an exceptionally strong signal (the live log carried `rssi=0`
+    /// for frames a second receiver measured at −1 dBm), it beats every real
+    /// reading in any "best RSSI" comparison, and it silently overwrites the
+    /// last honest number.
+    #[test]
+    fn a_failed_radio_read_keeps_the_last_real_measurement() {
+        let mut t = Table::new(8, 3600);
+        t.note_mt(0xF00D_1A2B, Some(-55), Some(50), 100);
+        t.note_mt(0xF00D_1A2B, None, None, 120);
+        let r = t.get("mt:F00D1A2B").unwrap();
+        assert_eq!((r.rssi, r.snr4), (Some(-55), Some(50)));
+        assert_eq!(r.heard, 2, "the frame was still heard");
+    }
+
     #[test]
     fn mt_and_mc_coexist_and_prune() {
         let mut t = Table::new(8, 100);
-        t.note_mt(0xDEAD_BEEF, -80, 8, 1000);
-        t.note_mc_advert("112233", &advert("c", 1), -70, 8, 1001);
+        t.note_mt(0xDEAD_BEEF, Some(-80), Some(8), 1000);
+        t.note_mc_advert("112233", &advert("c", 1), Some(-70), Some(8), 1001);
         assert_eq!(t.len(), 2);
         assert_eq!(t.get("mt:DEADBEEF").unwrap().proto, PROTO_MT);
         assert_eq!(t.snapshot()[0].id, "mc:112233", "newest first");
@@ -200,7 +226,7 @@ mod tests {
     fn cap_evicts_stalest() {
         let mut t = Table::new(2, 3600);
         for (i, id) in ["aa", "bb", "cc"].iter().enumerate() {
-            t.note_mc_advert(id, &advert("x", 1), -70, 0, 100 + i as u64);
+            t.note_mc_advert(id, &advert("x", 1), Some(-70), Some(0), 100 + i as u64);
         }
         assert_eq!(t.len(), 2);
         assert!(t.get("mc:aa").is_none(), "stalest evicted");
@@ -214,7 +240,7 @@ mod tests {
         let mut t = Table::new(8, 3600);
         let a = advert("corruptedstack", 1);
         assert_eq!(a.node_id(), "aaaaaa");
-        t.note_mc_advert(&a.node_id(), &a, -70, 8, 10);
+        t.note_mc_advert(&a.node_id(), &a, Some(-70), Some(8), 10);
         assert!(t.get("mc:aaaaaa").is_some());
     }
 }

@@ -691,7 +691,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
             run.stats.crc_err += 1;
             run.counts[idx].rx += 1;
-            let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+            let (rssi, snr4) = packet_status_opt(&mut radio);
             let (blen, bptr) = radio.rx_buffer_status().unwrap_or((0, 0));
             let dump = if blen > 0 {
                 radio
@@ -701,13 +701,13 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             } else {
                 String::new()
             };
-            let snr = f64::from(snr4) / 4.0;
+            let snr = snr_s(snr4);
             emit(
                 shared,
                 "phy",
                 format!(
-                    "  phy-err slot {} ({} SF{}/{}k sw={:#06X}) irq={irq:#06X} rssi={rssi} \
-                     snr={snr:.2} buf={blen}@{bptr:#04X} {dump}",
+                    "  phy-err slot {} ({} SF{}/{}k sw={:#06X}) irq={irq:#06X} rssi={} \
+                     snr={} buf={blen}@{bptr:#04X} {dump}",
                     // The slot is named because a PHY error is *evidence about
                     // the air*: a preamble with a bad header and an SNR below the
                     // SF's floor means "right sync word, wrong PHY parameters",
@@ -718,11 +718,13 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     plan[idx].sf,
                     plan[idx].bw_khz,
                     plan[idx].sync_word(),
+                    rssi_s(rssi),
+                    snr,
                 ),
             );
         } else if irq & IRQ_RX_DONE != 0 {
             let (len, offset) = radio.rx_buffer_status().unwrap_or((0, 0));
-            let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+            let (rssi, snr4) = packet_status_opt(&mut radio);
             if std::env::var("RR_DEBUG_IRQ").is_ok() {
                 let raw = radio.read_buffer(0, 64).unwrap_or_default();
                 let pstat = radio.read_register(0x0440, 12).unwrap_or_default();
@@ -736,7 +738,9 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
                 println!(
-                    "  RXDUMP len={len} off={offset:#04x} rssi={rssi} snr4={snr4}\n    buf={}\n    p440={}\n    bank760={}",
+                    "  RXDUMP len={len} off={offset:#04x} rssi={} snr4={:?}\n    buf={}\n    p440={}\n    bank760={}",
+                    rssi_s(rssi),
+                    snr4,
                     hex::encode(&raw),
                     hex::encode(&pstat),
                     hex::encode(&bank),
@@ -922,8 +926,31 @@ pub(crate) struct RxEv<'a> {
     /// Plan index of the slot this frame was heard in (decides the airframe).
     pub slot: usize,
     pub frame: &'a [u8],
-    pub rssi: i8,
-    pub snr4: i8,
+    /// `GetPacketStatus`, `None` when that read failed. Kept separate from the
+    /// frame rather than defaulted, because a printed `rssi=0` on a frame that
+    /// arrived is read as "very strong signal" and has already misled diagnosis
+    /// here (AGENTS fact 21: silence and false numbers are both bad evidence).
+    pub rssi: Option<i8>,
+    pub snr4: Option<i8>,
+}
+
+/// Formats a radio measurement that may not exist: `?`, never a made-up 0.
+fn rssi_s(rssi: Option<i8>) -> String {
+    rssi.map_or_else(|| "?".to_string(), |r| r.to_string())
+}
+
+fn snr_s(snr4: Option<i8>) -> String {
+    snr4.map_or_else(|| "?".to_string(), |s| format!("{:.2}", f64::from(s) / 4.0))
+}
+
+/// RSSI/SNR for the frame that just arrived, or `(None, None)` when the read
+/// failed — which happens on this bridge and must not become a fake number.
+fn packet_status_opt(radio: &mut rr_radio::Radio) -> (Option<i8>, Option<i8>) {
+    radio
+        .packet_status()
+        .ok()
+        .map(|(rssi, snr4, _)| (Some(rssi), Some(snr4)))
+        .unwrap_or((None, None))
 }
 
 /// Decode one received frame for the slot it arrived on: print/emit it,
@@ -952,7 +979,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         emit(
             sink,
             "rx-mt",
-            format!("  rx {} B rssi={rssi} (no header)", frame.len()),
+            format!("  rx {} B rssi={} (no header)", frame.len(), rssi_s(rssi)),
         );
         return;
     };
@@ -961,7 +988,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         sink,
         "rx-mt",
         format!(
-            "  rx from={:08X} to={:08X} id={:08X} hop={}/{} ch={:02X} len={} rssi={} snr={:.2}",
+            "  rx from={:08X} to={:08X} id={:08X} hop={}/{} ch={:02X} len={} rssi={} snr={}",
             h.from,
             h.to,
             h.id,
@@ -969,8 +996,8 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             h.hop_start,
             h.channel_hash,
             frame.len(),
-            rssi,
-            f64::from(snr4) / 4.0,
+            rssi_s(rssi),
+            snr_s(snr4),
         ),
     );
     if let Some((_, hash, psk)) = chan {
@@ -1104,7 +1131,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         emit(
             sink,
             "rx-mc",
-            format!("  mc {} B unparseable rssi={rssi} {head}", frame.len()),
+            format!(
+                "  mc {} B unparseable rssi={} {head}",
+                frame.len(),
+                rssi_s(rssi)
+            ),
         );
         return;
     };
@@ -1155,11 +1186,13 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             sink,
             "rx-mc",
             format!(
-                "  mc dup {} {route} len={} hops={} path={} rssi={rssi} slot {on}",
+                "  mc dup {} {route} len={} hops={} path={} rssi={} snr={} slot {on}",
                 f.type_name(),
                 frame.len(),
                 f.path_hops(),
-                hex::encode(f.path)
+                hex::encode(f.path),
+                rssi_s(rssi),
+                snr_s(snr4)
             ),
         );
         return;
@@ -1168,13 +1201,13 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         sink,
         "rx-mc",
         format!(
-            "  mc {} {route} hops={} ver={} len={} rssi={} snr={:.2} slot {on}",
+            "  mc {} {route} hops={} ver={} len={} rssi={} snr={} slot {on}",
             f.type_name(),
             f.path_hops(),
             f.payload_ver(),
             frame.len(),
-            rssi,
-            f64::from(snr4) / 4.0
+            rssi_s(rssi),
+            snr_s(snr4)
         ),
     );
     let pt = f.payload_type();

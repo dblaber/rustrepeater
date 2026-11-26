@@ -142,8 +142,11 @@ impl Session {
                 sink: Some(&self.sink),
                 slot,
                 frame,
-                rssi: -60,
-                snr4: 28,
+                // No radio, so no measurement: replay grades frames from a
+                // capture, and an invented -60 dBm would be a claim about air
+                // that the capture cannot support.
+                rssi: None,
+                snr4: None,
             },
             &mut self.run,
         );
