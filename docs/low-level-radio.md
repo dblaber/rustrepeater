@@ -436,6 +436,19 @@ C0                                # GetStatus
 # restore RX expectation: set_payload_len(0xFF)
 ```
 
+- **`SetTx` is only valid from STBY_RC/STBY_XOSC, and this clone silently ignores it
+  from RX** (2026-11-25, `AGENTS.md` fact 32). Nothing on the bus complains, no IRQ is
+  raised, and DIO1 never pulses, so a transmit issued while the chip sat in RX looks
+  exactly like one that went out and was not heard. RadioLib calls
+  `setMode(RF_MODE_STANDBY)` before it configures TX; `tx_frame` now does the same
+  (`standby_rc()` first, before any TX register), so no caller can send from the RX
+  dwell, and `rr-sim` refuses `SetTx` unless the modelled chip is in standby — which is
+  what gives the rule a failing test
+  (`rr-radio::tests::a_transmit_from_the_rx_dwell_reaches_the_air_because_tx_frame_leaves_rx`).
+  Re-assert the slot's frequency and `SetModulationParams`/`SetPacketParams` too, not
+  just the mode: the engine's `tune_for_tx` does standby → freq → params on every
+  transmit, because the RX gain errata (§13) already proved this chip drops register
+  state across mode changes.
 - `SetTx` timeout 0 is RadioLib’s immediate mode; completion is detected
   via DIO1 or a deterministic airtime guard. This clone often does not
   latch TxDone after a full packet; benign clock/RC error bits may appear
@@ -444,6 +457,8 @@ C0                                # GetStatus
   MC GRP_TXT frames used here are ~4.8–5.4 s depending on payload/LDRO.
 - If the packet is not heard: re-check sync (§7) and LDRO (§5) **first**,
   before blaming RF/PA. Those two settings caused the 2026-11 MC deafness.
+  Then check the mode (§10): a transmit issued from RX is the third member of
+  that family, and unlike the other two it also lies in our own log.
 - PA/ramp bytes must remain RadioLib-exact: `95 04 07 00 01`,
   `8E 16 04`, `0D 08 89 04`.
 
@@ -819,7 +834,7 @@ Useful checks:
 | MISO all `0xA8` after RX arm | over-clocked reads, RX gain/re-arm missing |
 | TX not heard, MT works | sync 0x0740, LDRO, packet length, CR byte not inserted |
 | "Did our MeshCore TX reach anyone?" | `[mc_advertise]` + wait for a copy: path byte = theirs, pubkey prefix = ours ⇒ received and signature-accepted (`AGENTS.md` fact 31). No copy ≠ not received — the air must be proven live first (fact 21) |
-| "Our repeats are never counted by the app" | If `mc tx-witness` appears, the wire is fine: a duplicate group text is dropped by `_tables->wasSeen()` before the chat layer at the pinned SHA, so the badge is MeshFDK/app policy — stop re-auditing the frame (fact 31b) |
+| "Our forwarded MeshCore copies are heard by nobody, though our own texts are repeated" | Not the frame, not the stamp, not timing: check that the transmit **left the chip**. A `SetTx` issued from the RX dwell does nothing and `tx_frame` cannot report it (§10, fact 32). Ask an independent node (`tools/mc-node-watch`) for a frame whose flood path holds our byte — a repeater that heard the original drops our copy at its own `wasSeen` gate and never stamps it (fact 20), so peers cannot show this for us |
 | Both directions deaf on MeshCore | sync must be `14 24`, LDRO ON, preamble 16, BW 62.5 |
 | MT deaf | `0x0740` must be `24 B4`, LDRO off, SF11/250 |
 | TCXO not locking | `97 02 …`, wait 100 ms, no calibration gating |

@@ -140,6 +140,22 @@ what a forwarded flood copy can never show (facts 20/23). The radio had been off
 the bus since a clean disconnect at uptime 8068 s; see fact 26 for why that is not
 a driver bug.
 
+**The MeshCore relay gap is explained (2026-11-25 evening, fact 32).** Our forwarded
+copies had never been received *anywhere* while our own texts and adverts are copied by
+both repeaters, and the reason is a mode bug, not the wire format: the relay queue
+issued `SetTx` straight out of the RX dwell (the scan loop re-arms RX every iteration,
+and the queue re-tuned only on a *slot change*), this clone ignores SetTx from RX, and
+`tx_frame` still returned `Ok(())` because the airtime guard, not TxDone, is its
+completion condition (§1.3-16). `tx_frame` now does `standby_rc()` first like RadioLib,
+the queue re-asserts the slot's frequency and LoRa parameters through `tune_for_tx`, and
+`rr-sim` refuses SetTx from RX so the rule has a failing-test proof. `rr-spike` 6x
+`[PASS]` afterwards. The witness for the fix on air is `tools/mc-node-watch` (a second
+MeshCore node's WebSocket companion bridge at `10.0.1.162:8765`, read-only): it records
+every frame that node's radio receives, flood path included, and it is the instrument
+that measured zero `path=7d` copies before this fix — including our own texts and both
+repeaters' copies of the same frames, which is what ruled out timing, stamp value and
+framing. Awaiting a third-party text on air to record the first `path=7d`.
+
 Remaining Phase-2 items are listed in PLAN.md §4 (spidev on real hardware,
 yayrf-sim cross-check needs the absent repos — `rr-sim` covers inject→expect
 meanwhile): the round-robin
@@ -581,6 +597,41 @@ All in PLAN.md §1.3; highlights that bite hardest:
      excluded), so whatever increments the app's repeat badge lives below this
      library (MeshFDK/MeshCoreApp, not vendored). Do not re-audit the wire format for
      this symptom; ask the operator what the badge is counting instead.
+     **SUPERSEDED by fact 32** the same evening: our forwarded copies were not on
+     the air at all, so there was never a badge question to ask. What survives here is
+     the witness mechanism, rule (a), and the observation that our framing is
+     byte-identical to a foreign repeater's.
+ 32. **A transmit issued from the RX dwell never leaves this chip, and `tx_frame`
+     cannot tell you** (2026-11-25 — the explanation the MeshCore relay mystery was
+     waiting for). SetTx is valid only from STBY_RC/STBY_XOSC. `enter_rx(u32::MAX)`
+     runs at the end of every scan-loop iteration and the relay queue re-tuned only
+     when the *slot changed*, so on a one-radio bench a queued MeshCore forward wrote
+     the FIFO and issued SetTx **from RX**: the chip ignores it, no preamble goes out,
+     and because this clone never latches TxDone (§1.3-16) the airtime guard expiring
+     made `tx_frame` return `Ok(())`. Our own frames and adverts go through
+     `emit_frame`, which does standby→freq→params first, and both repeaters copy
+     those — which is how one radio came to have "proven MeshCore TX" next to a
+     relay nobody had ever received. The split is exact and it is not about content:
+     our copy's header, stamp and length are byte-identical to a foreign repeater's
+     (fact 20's fixture). Three fixes, each wanted on its own: `tx_frame` calls
+     `standby_rc()` before any TX register (as RadioLib does) so no caller can send
+     from RX; the queue re-asserts the slot's frequency and LoRa parameters through
+     `tune_for_tx`, the call `emit_frame` already made; and `rr-sim` refuses SetTx
+     from RX, which turns the rule into a test —
+     `rr-radio::tests::a_transmit_from_the_rx_dwell_reaches_the_air_because_tx_frame_leaves_rx`
+     fails the moment the standby is removed (verified by removing it). Afterwards
+     `rr-spike`: 6x `[PASS]`, TX one-shot TxDone in 562 ms.
+     **How to confirm it on air, and what does not count.** It needs a *third-party*
+     text (a node never repeats its own frames, fact 29): the operator sends on
+     `dmb`, our log shows `mc fwd ...` then `on air slot ... prio=Relay`, and
+     `tools/mc-node-watch` prints `RX GRP_TXT ... path=7d` — an independent node
+     holding our copy. Two tempting substitutes are invalid. A `path=7d b4` chain
+     cannot form, because both repeaters hear every original and drop our copy at
+     their own `wasSeen` gate without stamping it (fact 20). And the bench does not
+     reliably hear its own air — `tx-test` now reports "no echo heard (normal if the
+     antenna is radiating into free space)" — so the 2026-11-22 `[PASS] loopback
+     echo` was probably someone else copying us, not self-loopback. Silence after a
+     transmit is still not evidence (fact 21).
 
 ## Code map
 
