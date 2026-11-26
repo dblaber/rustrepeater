@@ -151,9 +151,12 @@ def decode(p):
     return f"?? marker=0x{marker:02x} {p[:24].hex(' ')}", ""
 
 
-def main():
-    seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 600
-    stamps = sys.argv[2:]
+def connect():
+    """Attach to the node's companion bridge.
+
+    Returns `(socket, leftover_bytes)` or `None`; never raises, because the
+    caller loops on it.
+    """
     key = base64.b64encode(os.urandom(16)).decode()
     req = (
         f"GET / HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nUpgrade: websocket\r\n"
@@ -163,8 +166,8 @@ def main():
     try:
         s = socket.create_connection((HOST, PORT), timeout=5)
     except OSError as e:
-        print(f"cannot reach {HOST}:{PORT}: {e}", flush=True)
-        return 1
+        print(f"[{stamp()}] cannot reach {HOST}:{PORT}: {e}", flush=True)
+        return None
     s.settimeout(0.3)
     s.sendall(req.encode())
     head = b""
@@ -174,60 +177,92 @@ def main():
         if r:
             head += s.recv(4096)
     if b"101" not in head:
-        print(f"no WebSocket upgrade from {HOST}:{PORT}: {head[:80]!r}", flush=True)
-        return 1
+        print(f"[{stamp()}] no WebSocket upgrade: {head[:80]!r}", flush=True)
+        s.close()
+        return None
+    return s, head.split(b"\r\n\r\n", 1)[1]
 
+
+def main():
+    seconds = int(sys.argv[1]) if len(sys.argv) > 1 else 600
+    stamps = sys.argv[2:]
     raw = open(RAW, "ab") if RAW else None
-    print(
-        f"[{time.strftime('%H:%M:%S')}] attached {HOST}:{PORT} for {seconds}s"
-        + (f", watching path {'/'.join(stamps)}" if stamps else ""),
-        flush=True,
-    )
-    buf = head.split(b"\r\n\r\n", 1)[1]
     deadline = time.time() + seconds
-    last_beat = time.time()
     tally, hits = {}, 0
+    last_beat = 0.0
+    s, buf = None, b""
     while time.time() < deadline:
-        r, _, _ = select.select([s], [], [], 0.5)
+        if s is None:
+            got = connect()
+            if got is None:
+                # The node's bridge restarts when the node does. Keep trying: a
+                # watcher that exits quietly turns "no path=7d" into a lie.
+                time.sleep(2.0)
+                continue
+            s, buf = got
+            print(
+                f"[{stamp()}] attached {HOST}:{PORT}"
+                + (f", watching path {'/'.join(stamps)}" if stamps else ""),
+                flush=True,
+            )
+            last_beat = time.time()
+        try:
+            r, _, _ = select.select([s], [], [], 0.5)
+        except (OSError, ValueError):
+            print(f"[{stamp()}] socket gone — reconnecting", flush=True)
+            s, buf = None, b""
+            continue
         if not r:
             if time.time() - last_beat > 60:
                 last_beat = time.time()
-                print(f"[{time.strftime('%H:%M:%S')}] alive", flush=True)
+                print(f"[{stamp()}] alive", flush=True)
             continue
         try:
             chunk = s.recv(65536)
         except (socket.timeout, OSError):
             continue
         if not chunk:
-            print(f"[{time.strftime('%H:%M:%S')}] closed by node", flush=True)
-            break
+            print(f"[{stamp()}] closed by node — reconnecting", flush=True)
+            s.close()
+            s, buf = None, b""
+            time.sleep(1.0)
+            continue
         buf += chunk
         msgs, used = parse_frames(buf)
         buf = buf[used:]
-        for op, p in msgs:
+        for op, payload in msgs:
             if op == 9:  # ping: answer it or the node drops us
-                s.sendall(ws_frame(p, opcode=10))
+                try:
+                    s.sendall(ws_frame(payload, opcode=10))
+                except OSError:
+                    pass
                 continue
-            if op != 2 or not p:
+            if op != 2 or not payload:
                 continue
             if raw:
-                raw.write(struct.pack("!I", len(p)) + p)
+                raw.write(struct.pack("!I", len(payload)) + payload)
                 raw.flush()
-            line, path = decode(p)
-            print(f"[{time.strftime('%H:%M:%S')}] {line}", flush=True)
+            line, path = decode(payload)
+            print(f"[{stamp()}] {line}", flush=True)
             tally[path or "-"] = tally.get(path or "-", 0) + 1
-            for stamp in stamps:
-                if stamp in path:
+            for stamp_byte in stamps:
+                if stamp_byte in path:
                     hits += 1
                     print(
-                        f"[{time.strftime('%H:%M:%S')}] >>> path carries {stamp!r} "
-                        f"(#{hits}) — that repeater's copy reached this node",
+                        f"[{stamp()}] >>> path carries {stamp_byte!r} (#{hits}) "
+                        "— that repeater's copy reached this node",
                         flush=True,
                     )
+    if s is not None:
+        s.close()
     if raw:
         raw.close()
     print(f"done. path tally: {tally}  stamp hits: {hits}", flush=True)
     return 0
+
+
+def stamp():
+    return time.strftime("%H:%M:%S")
 
 
 if __name__ == "__main__":
