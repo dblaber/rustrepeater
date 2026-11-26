@@ -564,12 +564,35 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 run.stats.slot_switches += 1;
                 idx = item.slot;
             }
+            let queued_for = now.saturating_duration_since(item.not_before);
             match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
                 Ok(()) => {
                     run.stats.relayed += 1;
                     let c = &mut run.counts[idx];
                     c.tx += 1;
                     c.tx_ms += item.airtime.as_millis() as u64;
+                    // The moment the frame is really on air, which is NOT the moment
+                    // we decided to repeat it (`mc fwd`) nor the moment a local send was
+                    // asked for: a queued item waits for the dwell and the TX queue.
+                    // Whether a peer heard us is only answerable against this line, and
+                    // a forward that is decided but never reaches it is a different bug
+                    // than one that goes out unheard.
+                    let kind = rr_meshcore::Frame::parse(&item.frame)
+                        .map(|f| f.type_name().to_string())
+                        .unwrap_or_else(|| "mt".to_string());
+                    emit(
+                        shared,
+                        "tx",
+                        format!(
+                            "  on air slot {} {} len={} prio={:?} late={:?} airtime={:?}",
+                            plan[idx].name,
+                            kind,
+                            item.frame.len(),
+                            item.priority,
+                            queued_for,
+                            item.airtime
+                        ),
+                    );
                 }
                 Err(e) => {
                     run.stats.tx_err += 1;
@@ -1453,8 +1476,16 @@ fn event_clock() -> f32 {
         .as_secs_f32()
 }
 
+/// Prefix a log line with that clock. Both directions need it from the same
+/// base: our transmit and the copies that come back are one story, and half of
+/// it is told outside [`emit`] (our own TX is printed straight from
+/// [`emit_frame`]'s callers).
+fn stamp(line: String) -> String {
+    format!("t={:>9.3}s{line}", event_clock())
+}
+
 fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
-    let line = format!("t={:>9.3}s{line}", event_clock());
+    let line = stamp(line);
     if !sink.is_some_and(|s| s.is_quiet()) {
         println!("{line}");
     }
@@ -1516,7 +1547,7 @@ fn emit_frame(
         }
     }
     Ok((
-        format!("{line} len={} airtime={:?}", frame.len(), airtime),
+        stamp(format!("{line} len={} airtime={:?}", frame.len(), airtime)),
         slot_idx,
     ))
 }
