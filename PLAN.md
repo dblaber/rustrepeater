@@ -777,6 +777,61 @@ under it started 2026-11-24)*
   tool that already works, because two implementations disagreeing by two bytes is
   the cheapest witness there is.
 
+- 3f **Meshtastic device roles: the rebroadcast is a role-derived delay, not
+  a flat 200 ms** (2026-11-26): `[relay] backoff_ms = 200` was a flat 200 ms for
+  every relayed packet regardless of how the node is configured to behave. Real
+  firmware picks a device *role* — `client`, `router`, `router_late` — and uses it
+  to pick the rebroadcast window (early vs late), the contention window size, and
+  the dupe handling. This lands the same semantics on the MT relay path.
+
+  What landed (`rr-meshtastic::role`, ~150 lines, 18 tests; engine + queue +
+  config):
+  - **`role = "client"` default** (`[relay] role`, case-insensitive, accepts
+    `router_late`/`router-late`/`routerlate`, rejects anything else —
+    `CLIENT_BASE` included — at config validation). `ROUTER` rebroadcasts in the
+    early window (`random(0, 2*CWsize) * slotTime`); `CLIENT` and
+    `ROUTER_LATE` wait in the late window (`2 * CW_MAX * slotTime +
+    random(0, 2^CWsize) * slotTime`); both derive CWsize from the SNR the frame
+    arrived with (`map(trunc(snr), -20, 10, 3, 8)`, clamped — firmware's Arduino
+    `map` has no clamp; the deviation is documented).
+  - **Dupe handling** (`FloodingRouter::perhapsCancelDupe`, roleAllowsCanceling
+    Dupe): a duplicate copy of a packet we already rebroadcast — `ROUTER` keeps
+    the pending relay (`roleAllowsCancelingDupe == false`); `CLIENT` cancels it
+    (the packet is already on the air somewhere; repeating it would storm the
+    net — `roleAllowsCancelingDupe == true`); `ROUTER_LATE` keeps it but pushes
+    it out to the end of the late window (`clampToLateRebroadcastWindow`:
+    `p->tx_after = now + getTxDelayMsecWeightedWorst(p->rx_snr)`). The SNR travels
+    on the queued `TxItem`, so the clamp reads the *original* packet's SNR, as
+    firmware does.
+  - **Queue ordering**: `push` inserts by priority then by `not_before` so the
+    earliest-due relay goes first; `cancel_relays` / `retarget_relays` (with
+    re-sort) implement the two dupe paths.
+  - **`rebroadcast_verdict` now rejects id-0** (`NextHopRouter::perhapsRebroadcast`
+    ignores id-0 packets entirely, broadcasts included).
+  - **Timing math**: slot time `max(2.25, 4.5) * 2^sf/bw_khz + 7.6` ms (SX126x,
+    CAD symbols 4). A frame without a measured SNR (offline replay, a failed
+    `GetPacketStatus` read) takes the unweighted path: utilization 0 → CW_MIN →
+    `random(0, 2^CW_MIN) * slotTime`, identical for every role.
+
+  Escape hatch: `[relay] backoff_ms = N` pins the delay (lab configs — rr-sim
+  reports a fixed +10 dB SNR, and a weighted CLIENT path would delay seconds per
+  relay in a test). The MeshCore path is untouched: it keeps its own grid/fixed
+  delay model (`[mc_relay] forward_delay_ms`/`contention`), falling back to 200
+  ms when `[relay] backoff_ms` is unset — the fallback constant is unchanged from
+  before, only the *role model* is new.
+
+  Same-air bridge shifts carry no SNR yet: `queue_shifts` uses the unweighted
+  role model (documented deviation; a bridge shift re-airs a frame the egress
+  radio never heard, and inventing a SNR for it would be a lie about the egress
+  slot's airtime).
+
+  **Deferred**: `next_hop` rebroadcast rule; hop-upgrade (`removePendingTXPacket`,
+  a worse-hop_limit copy replacing a pending one); the `isRepeated` re-relay of
+  reliability-retransmission frames; `CLIENT_BASE` with its favorited-node rule;
+  the LoRa-only guard in `perhapsCancelDupe` (our decode carries no explicit
+  `transport_mechanism` field — the dupe handling applies to any decodable
+  broadcast frame, documented); bridge-shift SNR carrying.
+
 **Phase 4 — observability + WebUI**
 - axum REST (config get/apply/validate, status, neighbors, packet log, radio
   scan) + WS live packets; live noise/RSSI/SNR + airtime charts; JWT auth;

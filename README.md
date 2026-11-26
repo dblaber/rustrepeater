@@ -469,6 +469,21 @@ interval_s = 7200         # MeshCore nodes re-advertise every 2 h
 # slot = "meshcore-us"    # which MeshCore slot; required in a [[radios]] fabric
 ```
 
+`[relay]` governs the Meshtastic rebroadcast. A fixed `backoff_ms = N` is a lab
+escape hatch (and pins the bridge-shift delay too); the default is the device
+role — `[relay] role = "client"` (other values: `"router"`, `"router_late"`).
+The role picks the rebroadcast window: `router` rebroadcasts early
+(`random(0, 2 * CWsize) * slotTime`), `client` and `router_late` wait in the
+late window (`2 * CW_MAX * slotTime + random(0, 2 ^ CWsize) * slotTime`), with
+CWsize derived from the SNR the frame arrived with — at SF11/250 that puts a
+client relay ~0.7 s out even at zero SNR, up to ~12 s at +10 dB. The dupe
+handling follows the same role: on a second copy of a packet we already
+rebroadcast, `client` cancels the pending relay (another node already sent it,
+so a repeat would storm the net), `router` keeps it, `router_late` keeps it but
+pushes it out to the end of the late window. Frames heard without a measured
+SNR (replays, failed reads) take the unweighted path — CW_MIN — for every role.
+MeshCore forwarding is governed by its own `[mc_relay]` model and is unchanged.
+
 MeshCore forwarding is opt-in because a flood relay that gets it wrong storms a
 live net. By default it needs two MeshCore slots on different air (a second
 preset or frequency): a heard flood is forwarded to the *other* MeshCore slots,

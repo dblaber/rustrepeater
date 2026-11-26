@@ -663,6 +663,33 @@ All in PLAN.md §1.3; highlights that bite hardest:
      "no `path=7d`" into a lie — the previous one died mid-capture at 23:59 and
      07:15, and the 07:04 relays flew unwitnessed.
 
+ 33. **A rebroadcast is a role-derived delay, not a flat 200 ms** (2026-11-26;
+     the MT relay path now implements firmware's `DeviceConfig` roles). `[relay]
+     role` picks the rebroadcast window: `router` (early, `random(0, 2 * CWsize) *
+     slotTime`), `client` and `router_late` (late, `2 * CW_MAX * slotTime +
+     random(0, 2^CWsize) * slotTime`), with CWsize derived from the SNR the frame
+     arrived with (`map(trunc(snr), -20, 10, CW_MIN=3, CW_MAX=8)`). A frame with no
+     measured SNR (offline replay, a failed `GetPacketStatus` read) takes the
+     unweighted path — utilization 0 → CW_MIN — so `random(0, 2^CW_MIN) * slotTime`
+     for every role. Dupe handling: ROUTER never cancels a pending relay; CLIENT
+     cancels it (another node already rebroadcast it — repeating would storm the
+     net); ROUTER_LATE keeps it but pushes it out to the late window end
+     (`clampToLateRebroadcastWindow`, which reads the queued packet's own SNR).
+     `rebroadcast_verdict` now also rejects id-0 packets outright
+     (`NextHopRouter::perhapsRebroadcast`). A fixed `[relay] backoff_ms` pins the
+     delay as an escape hatch (lab configs); committed examples use the model
+     (`role = "client"`, the default). Documented deviations: the Arduino `map`
+     clamp, no CLIENT_BASE (no favorited-node rule), no `transport_mechanism` in
+     our header decode (the LoRa-only guard in `perhapsCancelDupe` cannot be
+     implemented — the dupe handling applies to every decodable broadcast frame),
+     no hop-upgrade path (`removePendingTXPacket`), no `isRepeated` re-relay, and
+     same-air bridge shifts carry no SNR (the egress radio never heard the frame,
+     so a SNR would be invented). MeshCore is unchanged: its forward delay keeps
+     the fixed-or-contention grid model, falling back to 200 ms (constant) when
+     `[relay] backoff_ms` is unset. The cost of the default-client path is real:
+     at SF11/250 with a good SNR, the late window is ~0.7 s floor and up to ~12 s;
+     a repeater that wants the early window sets `role = "router"`.
+
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
@@ -691,10 +718,19 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `cmd`/`cmd_read` + `wait_busy` (GPIO4), md-exact Get* framing).
   Re-exported from `lib.rs`.
 - `crates/rr-core/src/` — protocol-agnostic: `airtime.rs`, `dedup.rs`,
-  `queue.rs`. (Meshtastic wire codec moved to `rr-meshtastic`.)
+  `queue.rs` (priority + `not_before` ordering, `cancel_relays` /
+  `retarget_relays` for the dupe paths, `mt_from`/`mt_id`/`snr4` on `TxItem` so
+  a dupe can find the pending relay and the clamp can read the queued SNR).
+  (Meshtastic wire codec moved to `rr-meshtastic`.)
 - `crates/rr-meshtastic/src/lib.rs` — Meshtastic 2.x air frames: header
   codec, rebroadcast verdicts, channel crypto (AES-CTR, Node-validated
-  vectors). `rr-meshcore` = MeshCore air frames: `Frame::parse`,
+  vectors).
+- `crates/rr-meshtastic/src/role.rs` — device roles (CLIENT default / ROUTER /
+  ROUTER_LATE): slot-time math (`4.5 * 2^sf/bw + 7.6`), contention window from
+  SNR (`map(trunc(snr), -20, 10, 3, 8)`, clamped — firmware's Arduino `map` has
+  no clamp, deviation documented), the early (ROUTER) vs late (CLIENT /
+  ROUTER_LATE) rebroadcast delay, the late-window worst-case clamp, and the
+  unweighted path (no SNR → utilization 0 → CW_MIN → `random(0, 2^CW_MIN) * slot`). `rr-meshcore` = MeshCore air frames: `Frame::parse`,
   `packet_hash`, `channel::{channel_hash_variants, calc_mac,
   decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC), `relay`
   (SeenRing packet-hash dedup, flood_would_loop guard, parse_advert).
