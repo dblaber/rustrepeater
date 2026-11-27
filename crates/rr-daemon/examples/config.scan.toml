@@ -16,7 +16,8 @@ freq_hz = 906_875_000
 bw_khz = 250
 sf = 11
 cr = 5
-dwell_ms = 1500
+# Dwell is derived (airtime of a 128 B frame + headroom): a flat dwell here
+# would be blind for SF11/250 — a 1500 ms window cannot hold a 2.0 s frame.
 
 [[slots]]
 name = "meshcore-us"
@@ -27,7 +28,7 @@ sf = 7                  # MeshCore region standard (US/Canada): SF7/BW62.5/CR5
 cr = 5
 ldro = "auto"           # RadioLib auto-LDRO: OFF here (2.0 ms symbols)
 sync_word = 5156        # 0x1424 = MeshCore/RadioLib private sync 0x12 (0x0740)
-dwell_ms = 1500
+# SF7/62.5k derives ~1.05 s from the computed default — let it.
 
 # Older/narrower MeshCore nets run SF11 at the same frequency — including the
 # one on this bench, which is the only MC link confirmed here. Set `sf = 11`

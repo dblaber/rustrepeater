@@ -7,6 +7,7 @@
 mod advertise;
 mod bridge;
 mod config;
+mod coverage;
 mod engine;
 mod fabric;
 mod neighbours;

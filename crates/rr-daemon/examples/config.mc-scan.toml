@@ -25,6 +25,13 @@
 # Dwell is sized per SF on purpose: an SF12/62.5k text needs a few seconds of
 # continuous RX to arrive, an SF7 one needs under a second, and a dwell longer
 # than it takes to *detect* a preset is just time not spent on the others.
+#
+# Note for the startup coverage table: it models a 128 B frame, so SF9+ slots
+# here print window=0 and WARN. That is the honest read of a 128 B frame at
+# these SF — this config is a *detection* sweep sized for short texts, not a
+# full-frame receiver. If you want full-frame coverage, size the dwells per
+# the `dwell` line in the coverage report (the derived default) and accept the
+# longer cycle.
 
 [device]
 name = "rustrepeater-mc-scan"

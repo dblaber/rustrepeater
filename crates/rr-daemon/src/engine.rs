@@ -79,13 +79,32 @@ fn slot_params(s: &Slot) -> LoRaParams {
 /// is dead on this clone, §1.3-17). ~10-15 ms over USB incl. freq lock.
 /// `set_lora_params` re-writes sync-word register 0x0740, so each switch
 /// re-asserts the protocol's sync word (MT 0x24B4 / MC 0x1424, §1.3-18).
-fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot) -> Result<()> {
+fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, timeout_ms: u32) -> Result<()> {
     radio.standby_rc().context("slot standby")?;
     radio.set_rf_frequency(s.freq_hz).context("slot freq")?;
     radio
         .set_lora_params(&slot_params(s))
         .context("slot params")?;
-    enter_rx(radio, rxen, u32::MAX).context("slot rx")
+    enter_rx(radio, rxen, timeout_ms).context("slot rx")
+}
+
+/// The RX window this daemon arms with, from `[relay] rx_timeout_s`.
+///
+/// Zero means "no timeout" — the same infinite window every run has used,
+/// which is right for one-shot listeners and for tests; the daemon's case is
+/// the default 10 s, where the chip drops out of RX and back to standby on its
+/// own and the engine re-arms it in the idle branch below. That re-arm is also
+/// the one place the RX-gain reg (which this clone resets on every standby)
+/// gets refreshed for a slot that has been silently armed for a long while.
+fn rx_timeout_ms(cfg: &Config) -> u32 {
+    if cfg.relay.rx_timeout_s == 0 {
+        u32::MAX
+    } else {
+        cfg.relay
+            .rx_timeout_s
+            .saturating_mul(1000)
+            .min(u32::MAX as u64) as u32
+    }
 }
 
 /// Put the radio in the exact state every transmit must start from: standby, then
@@ -388,6 +407,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     let shared: Option<&server::Shared> = Some(&shared);
     let started = Instant::now();
     let mut last_report = started;
+    let rx_timeout_ms = rx_timeout_ms(cfg);
 
     let multi = plan.len() > 1;
     // The sync word is in the header line for one reason: it is the only radio
@@ -425,12 +445,29 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     s.bw_khz,
                     s.sync_word(),
                     s.protocol,
-                    s.dwell_ms,
+                    s.dwell_ms(),
                     pcts[i]
                 )
             })
             .collect();
         println!("scan: {}", list.join(" | "));
+    }
+    // RX coverage for the plan, printed at startup: the dwell policy and the
+    // numbers that say how much of the cycle each slot can actually hear.
+    // A slot whose dwell is shorter than a modeled frame is printed in WARN —
+    // it is blind for that frame size whatever the switch order says.
+    let slot_refs = plan.clone();
+    let cov = crate::coverage::coverage(&slot_refs, crate::config::DWELL_FRAME_BYTES);
+    for line in crate::coverage::report(&cov).lines() {
+        println!("{line}");
+    }
+    for slot in &cov.slots {
+        if slot.window_ms == 0 {
+            eprintln!(
+                "WARN: slot {} is blind for a {} B frame (airtime {} ms >= dwell {} ms) — raise dwell_ms or shrink the frame expectation",
+                slot.name, crate::config::DWELL_FRAME_BYTES, slot.airtime_ms, slot.dwell_ms
+            );
+        }
     }
     if cfg.mc_relay.enabled {
         let targets: usize = (0..plan.len()).map(|i| cfg.mc_egress_slots(i).len()).sum();
@@ -459,12 +496,15 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     }
 
     let mut idx = 0usize;
+    let mut rx_armed_at;
     if multi {
-        apply_slot(&mut radio, rxen_pin, plan[0]).context("enter slot 0")?;
+        apply_slot(&mut radio, rxen_pin, plan[0], rx_timeout_ms).context("enter slot 0")?;
+        rx_armed_at = Instant::now();
     } else {
-        enter_rx(&mut radio, rxen_pin, u32::MAX).context("enter RX")?;
+        enter_rx(&mut radio, rxen_pin, rx_timeout_ms).context("enter RX")?;
+        rx_armed_at = Instant::now();
     }
-    let mut slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms);
+    let mut slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms());
 
     loop {
         // `ctl shutdown` (or a fabric teardown), read through the companion
@@ -497,7 +537,8 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
             }
-            enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+            enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+            rx_armed_at = Instant::now();
             slot_deadline += Duration::from_millis(500);
             push_views(shared, &plan, &mut run, idx);
             continue;
@@ -561,7 +602,8 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
             }
-            enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+            enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+            rx_armed_at = Instant::now();
             slot_deadline += Duration::from_millis(500);
             push_views(shared, &plan, &mut run, idx);
             continue;
@@ -584,7 +626,8 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         // frame would go out on another protocol's air parameters.
         if let Some(item) = run.queue.pop_ready(now) {
             if item.slot != idx {
-                apply_slot(&mut radio, rxen_pin, plan[item.slot])?;
+                apply_slot(&mut radio, rxen_pin, plan[item.slot], rx_timeout_ms)?;
+                rx_armed_at = Instant::now();
                 run.stats.slot_switches += 1;
                 idx = item.slot;
             }
@@ -642,7 +685,8 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                         eprintln!("TX failed: {e}");
                     }
                 }
-                enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+                enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+                rx_armed_at = Instant::now();
                 slot_deadline = Instant::now()
                     + item.airtime
                     + Duration::from_millis(cfg.relay.backoff_ms.unwrap_or(200));
@@ -667,6 +711,23 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             // RX window expired / stray timeout bits (§1.3-12); clear and
             // stay in RX.
             radio.clear_irq(IRQ_TIMEOUT).ok();
+        }
+        // Finite RX window expired and the chip dropped out of RX on its own,
+        // or the window simply elapsed: re-arm. This is also the only place
+        // the RX gain boost (dropped by every standby on this clone) is
+        // refreshed for a slot that has been silently armed for a long while.
+        //
+        // Standby first: SetRx is only valid from standby, the same mode rule
+        // that made a SetTx issued from RX vanish in fact 32. The chip usually
+        // got here by timing out into standby itself; the standby makes the
+        // recovery explicit when the host clock ran ahead of the chip's timer.
+        if rx_timeout_ms != u32::MAX
+            && rx_armed_at.elapsed() >= Duration::from_millis(rx_timeout_ms as u64)
+        {
+            if radio.standby_rc().is_ok() {
+                enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+            }
+            rx_armed_at = Instant::now();
         }
         if irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0 {
             if last_report.elapsed() >= Duration::from_secs(30) {
@@ -719,8 +780,9 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             if multi && Instant::now() >= slot_deadline {
                 idx = (idx + 1) % plan.len();
                 run.stats.slot_switches += 1;
-                apply_slot(&mut radio, rxen_pin, plan[idx])?;
-                slot_deadline = Instant::now() + Duration::from_millis(plan[idx].dwell_ms);
+                apply_slot(&mut radio, rxen_pin, plan[idx], rx_timeout_ms)?;
+                rx_armed_at = Instant::now();
+                slot_deadline = Instant::now() + Duration::from_millis(plan[idx].dwell_ms());
                 if std::env::var("RR_DEBUG_IRQ").is_ok() {
                     println!("  slot-> {} ({})", plan[idx].name, plan[idx].protocol);
                 }
@@ -819,7 +881,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                         // the rest of a burst before scanning away.
                         if multi {
                             slot_deadline =
-                                Instant::now() + Duration::from_millis(plan[idx].dwell_ms);
+                                Instant::now() + Duration::from_millis(plan[idx].dwell_ms());
                         }
                     }
                     Err(e) => eprintln!("read_buffer: {e}"),
@@ -830,7 +892,8 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         } else if irq == 0 {
             // spurious edge (glitch during standby) — ignore.
         }
-        enter_rx(&mut radio, rxen_pin, u32::MAX).ok();
+        enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+        rx_armed_at = Instant::now();
     }
     // Reached only when the loop was asked to stop — it is infinite otherwise —
     // and a clean stop is exactly when the seen-cache and event-log tail are
@@ -932,7 +995,7 @@ fn slot_row(s: &Slot) -> server::SlotRow {
         },
         sync_word: s.sync_word(),
         preamble: s.preamble(),
-        dwell_ms: s.dwell_ms,
+        dwell_ms: s.dwell_ms(),
         rx: 0,
         tx: 0,
         tx_ms: 0,

@@ -693,8 +693,13 @@ pub struct Slot {
     #[serde(default)]
     pub ldro: Option<String>,
     /// RX dwell before switching to the next slot (Phase 2 scan loop).
-    #[serde(default = "default_dwell_ms")]
-    pub dwell_ms: u64,
+    ///
+    /// Omit it and the default is derived from the slot's own airtime: the
+    /// dwell must absorb a full frame of the size we expect plus headroom, or
+    /// every frame near the tail of the window is missed (PLAN §3a). See
+    /// [`Slot::dwell_ms`] for the calculation.
+    #[serde(default)]
+    pub dwell_ms: Option<u64>,
     /// Which radio scans this slot: `[radio] name` or a `[[radios]] name`.
     /// Unset means the primary radio, so single-radio configs are unchanged.
     #[serde(default)]
@@ -758,10 +763,75 @@ impl Slot {
             }
         }
     }
+
+    /// Effective dwell, in milliseconds: the configured value, else the
+    /// family-aware default ([`dwell_default_ms`]).
+    pub fn dwell_ms(&self) -> u64 {
+        if let Some(ms) = self.dwell_ms {
+            return ms;
+        }
+        let ldro = self
+            .ldro()
+            .unwrap_or(symbol_us(self.sf, self.bw_khz) >= 16_000);
+        dwell_default_ms(self.sf, self.bw_khz, self.cr, self.preamble(), ldro)
+    }
+
+    /// Expected airtime in milliseconds for [`DWELL_FRAME_BYTES`] bytes, with
+    /// the slot's own LDRO policy — the number the dwell is built around.
+    pub fn frame_airtime_ms(&self, payload_bytes: usize) -> u64 {
+        let ldro = self
+            .ldro()
+            .unwrap_or(symbol_us(self.sf, self.bw_khz) >= 16_000);
+        let ms = rr_core::airtime::airtime_ms(
+            payload_bytes,
+            &rr_core::airtime::AirtimeParams {
+                sf: self.sf,
+                bw_khz: self.bw_khz,
+                cr: self.cr,
+                preamble: self.preamble(),
+                crc: true,
+                ldro,
+                explicit_header: true,
+            },
+        );
+        ms as u64
+    }
 }
 
-fn default_dwell_ms() -> u64 {
-    1500
+/// Symbol time in microseconds for a slot's SF/BW — the same formula as
+/// `rr_sx1262::LoRaParams::symbol_us`, kept here so the dwell policy and the
+/// TX path agree on the LDRO threshold without dragging a LoRaParams type into
+/// the config layer.
+pub fn symbol_us(sf: u8, bw_khz: u32) -> u64 {
+    (1_000_000u64 << sf) / (bw_khz as u64 * 1000)
+}
+
+/// The payload size the dwell policy assumes — 128 bytes. Real Meshtastic
+/// payloads cap out well below that; MeshCore group texts and adverts sit
+/// under half of it. Choosing the *largest realistic* frame is what keeps a
+/// frame starting at the head of the dwell out of the tail of the window.
+pub(crate) const DWELL_FRAME_BYTES: usize = 128;
+
+/// The dwell before switching to the next slot, for a slot whose airtime
+/// is computed from its own settings: the airtime of a
+/// [`DWELL_FRAME_BYTES`] frame plus headroom, floored so a slot that is fast
+/// enough still gets a sensible window. This is deliberately not a fixed
+/// number — SF11/250 takes ~2.0 s to demodulate 128 B while SF7/62.5k takes
+/// ~0.8 s, and a flat dwell would make one family blind.
+pub fn dwell_default_ms(sf: u8, bw_khz: u32, cr: u8, preamble: u16, ldro_on: bool) -> u64 {
+    let ms = rr_core::airtime::airtime_ms(
+        DWELL_FRAME_BYTES,
+        &rr_core::airtime::AirtimeParams {
+            sf,
+            bw_khz,
+            cr,
+            preamble,
+            crc: true,
+            ldro: ldro_on,
+            explicit_header: true,
+        },
+    );
+    (ms as u64).saturating_add(250).max(500)
 }
 
 /// MeshCore's `RadioLibWrappers.h`: `preambleLengthForSF(sf) { return sf <= 8
@@ -2108,6 +2178,70 @@ cr = 5
             16,
             "Meshtastic's preamble is not SF-derived"
         );
+    }
+
+    #[test]
+    fn symbol_time_matches_the_sx1262_formula() {
+        // 2^sf / bw_hz — the same numbers `rr_sx1262::LoRaParams::symbol_us`
+        // uses, so the dwell policy and the TX path agree on the 16 ms LDRO line.
+        assert_eq!(symbol_us(11, 250), 8192);
+        assert_eq!(symbol_us(7, 62), 2064);
+        assert_eq!(symbol_us(11, 62), 33032);
+    }
+
+    #[test]
+    fn sf11_62khz_auto_enables_ldro_and_costs_airtime() {
+        // Symbols are 32.8 ms >= 16 ms, so the auto rule turns LDRO on — the
+        // same rule the TX path applies. LDRO widens the frame, and this is
+        // the whole point of deriving the dwell: the slot must absorb a
+        // frame that is this long.
+        let s = Slot {
+            name: "mc".into(),
+            protocol: "meshcore".into(),
+            freq_hz: 910_525_000,
+            bw_khz: 62,
+            sf: 11,
+            cr: 5,
+            preamble: None,
+            sync_word: None,
+            ldro: None,
+            dwell_ms: None,
+            radio: None,
+            duty_pct: None,
+        };
+        let auto = s.frame_airtime_ms(DWELL_FRAME_BYTES);
+        let mut off = s.clone();
+        off.ldro = Some("off".into());
+        let forced = off.frame_airtime_ms(DWELL_FRAME_BYTES);
+        assert!(
+            auto > forced,
+            "auto LDRO must cost airtime (auto {auto} vs off {forced})"
+        );
+        // 128 B at SF11/62.5k LDRO-on: ~9.3 s — the dwell default must absorb it.
+        let d = s.dwell_ms();
+        assert!(d >= auto, "dwell {d} must cover the frame airtime {auto}");
+    }
+
+    #[test]
+    fn sf7_62khz_auto_leaves_ldro_off_and_stays_short() {
+        // Symbols are 2.06 ms < 16 ms: LDRO stays off, the dwell is under 2 s.
+        let s = Slot {
+            name: "mc".into(),
+            protocol: "meshcore".into(),
+            freq_hz: 910_525_000,
+            bw_khz: 62,
+            sf: 7,
+            cr: 5,
+            preamble: None,
+            sync_word: None,
+            ldro: None,
+            dwell_ms: None,
+            radio: None,
+            duty_pct: None,
+        };
+        let airtime = s.frame_airtime_ms(DWELL_FRAME_BYTES);
+        assert!(airtime < 1000, "airtime {airtime}");
+        assert!(s.dwell_ms() >= airtime, "dwell must absorb the frame");
     }
 
     #[test]
