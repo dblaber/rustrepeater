@@ -679,15 +679,40 @@ under it started 2026-11-24)*
   MT↔MC pairing. The code and its tests stay; the bench has one CH341 and the
   operator's deployment has one radio.
 
-  **Remaining, single-radio multi-preset:** (a) **RX coverage** — quantify what a
-  2- or 3-slot scan actually hears (a frame whose preamble starts during another
-  slot's dwell is lost; `rr-sim` can measure the loss, and the fix is dwell policy,
-  not more radios); (b) dwell/`rx_timeout` tuning per preset family, since SF11/250
-  and SF7/62.5 have very different symbol and preamble times; (c) `[mc_advertise]`
-  plus `[mc_relay]` and MT relay armed on one slot plan together, under a duty
-  budget, on air; (d) `rr-spidev` on real hardware — an SBC hat *is* the normal
-  one-radio scenario, so this matters more than the fabric did; (e) per-slot views
-  in one socket/WebUI (Phase 4).
+  **Single-radio multi-preset status (updated 2026-11-27, Phase 3 closed here):**
+  - **(a) RX coverage — DONE, quantified.** `coverage.rs` (pure, 7 tests) models
+    a slot as heard only when a frame *completes* inside its dwell: `window =
+    dwell − airtime`, `cycle = Σdwell + 15 ms/switch`, `coverage = window/cycle`.
+    `relay_run_stop` prints the table at startup and WARNs on a zero window (a
+    dwell shorter than the frame is blind whatever the switch order). It is a
+    model, not a sim hit-rate: the loss is structural (a frame starting in the
+    last airtime of a dwell is lost), and a longer dwell trades one slot's share
+    for another's — the deliverable is the number, not a false fix. At 128 B the
+    two-slot combined plan reads `cycle=3327 ms`, 250 ms window, 7.5 %/slot;
+    smaller real frames score higher (~60 B MT text ⇒ ~36 % for the same dwell).
+  - **(b) Dwell / `rx_timeout` per family — DONE.** `Slot.dwell_ms` is `Option`;
+    unset ⇒ airtime(128 B) + 250 ms headroom, floored at 500 ms. Derived values:
+    SF11/250 ⇒ 2250 ms (MT), SF7/62.5k ⇒ 1047 ms (MC), SF11/62.5k(LDRO-on) ⇒
+    ~9.5 s. The flat 1500 ms was blind for SF11. `[relay] rx_timeout_s` is now
+    consumed (default 10 s; `0` = infinite): finite RX windows, re-armed in the
+    idle branch **after `standby_rc()`** (SetRx from RX is ignored by this clone,
+    the fact-32 rule), so a window cannot leave the radio deaf.
+  - **(c) Combined armed plan — DONE (on air for scan + TX).** MT relay +
+    `[mc_relay]` + `[mc_advertise]` on one slot plan (MT 909.375/SF11/250 + MC
+    910.525/SF7/62) under a duty budget. Committed template
+    `examples/config.combined.toml`; the operator's secrets live in gitignored
+    `*.local.*`. Offline: `replay` resolves `path_hash = "auto"` from an existing
+    identity file (read-only), so the local combined config replays green (MT relay
+    queued; `mc fwd GRP_TXT`/`ADVERT stamp=7d1b09`; echoes dedup). On air: both
+    slots armed (`sw=0x24B4` / `0x1424`), coverage banner correct, signed advert
+    TX `mode=0x20 irq=0x0001` (121 B / 760 ms) while the MT slot is in the scan.
+    A peer's advert copy is not caught in the 2-slot window because it can land on
+    the other dwell (~2.8 s after TX in the single-slot run) — silence remains no
+    evidence (fact 21); the phone confirms the relay legs.
+  - **(d) `rr-spidev` on real hardware — BACKLOG** (no SBC hat on the bench; an
+    SBC hat is the normal one-radio deployment, so this is the one still-open
+    Phase-3 item).
+  - **(e) Per-slot views in one socket/WebUI** — Phase 4 (observability + WebUI).
 
 - 3c **`replay` speaks fabric** (2026-11-24, same night as `rr-sim`): a
   `[[radios]]` config now drives the real `Plan` + `Bridge` + `route()` over a

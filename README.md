@@ -440,7 +440,9 @@ cr = 5
 ldro = "auto"             # auto => symbols >= 16 ms, so off at SF7, on at SF11
 sync_word = 5156          # 0x1424
 # preamble omitted: defaults per airframe (MT 16; MC 32 at SF<=8, else 16)
-dwell_ms = 1500
+# dwell_ms omitted: derived from the slot's own airtime (a 128 B frame plus
+# 250 ms headroom, floored at 500 ms) so an SF11 slot is not given a window
+# too short for the frames it will hear. Set it to pin one explicitly.
 
 [server]                  # newline-JSON companion socket on 127.0.0.1
 port = 7789
@@ -579,8 +581,20 @@ hears against a `dmb`-armed egress granted nothing at all until
 `mt_require_channel = false`.
 
 A two-slot (Meshtastic + MeshCore) demo config is
-[`examples/config.scan.toml`](crates/rr-daemon/examples/config.scan.toml).
+[`examples/config.scan.toml`](crates/rr-daemon/examples/config.scan.toml); the
+fully armed one-radio deployment shape (MT relay + `[mc_relay]` +
+`[mc_advertise]` on one slot plan) is
+[`examples/config.combined.toml`](crates/rr-daemon/examples/config.combined.toml).
 Keep secrets in a gitignored local config; only the examples are committed.
+
+At startup the daemon prints a **coverage table** for the plan: per slot the
+modeled 128 B airtime, the effective dwell, the `dwell − airtime` window a frame
+must start in, and `window / cycle`. It is the honest cost of time-slicing one
+radio (`cycle = Σdwell + ~15 ms/switch`): a slot whose window is zero is blind
+and is WARNed. Coverage is frame-size dependent — a small text scores much better
+than the 128 B worst case — so treat the table as a lower bound at the size it
+states, not a promise about every frame. `[relay] rx_timeout_s` (default 10 s;
+`0` = infinite) bounds each RX window and the loop re-arms standby-first.
 
 ### Companion socket
 

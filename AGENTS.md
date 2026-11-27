@@ -191,6 +191,44 @@ caught a rot bug: `examples/config.scan.toml` had a duplicate `dwell_ms` and did
 not parse at all, so `Config` now has `every_example_config_loads`, which parses
 **and** validates every committed example.
 
+
+**PHASE 3 IS DONE except `rr-spidev` (backlogged, no hat on the bench).**
+Single-radio multi-preset quality landed 2026-11-27:
+- **3a RX coverage is quantified, honestly.** New `coverage.rs` computes each
+  slot's usable window (`dwell − airtime` of a 128 B frame), the plan cycle
+  (`Σdwell + 15 ms/switch`), and `coverage% = window/cycle`; `relay_run_stop`
+  prints the table at startup and WARNs when a slot's window is 0 (dwell shorter
+  than the frame it expects ⇒ blind whatever the switch order). It is a model,
+  not a sim hit-rate: the loss is structural (a frame starting in the last
+  airtime of a dwell is lost), and a longer dwell trades one slot's share for
+  another's — the point is to *state* the number, not to claim it away.
+- **3b dwell is derived per family, and `rx_timeout_s` is wired.** `Slot.dwell_ms`
+  is `Option<u64>`; unset ⇒ airtime(128 B) + 250 ms headroom, floored at 500 ms
+  (SF11/250 ⇒ 2250 ms, SF7/62.5k ⇒ 1047 ms). The old flat 1500 ms was blind for
+  SF11 Meshtastic. `[relay] rx_timeout_s` (default 10 s, `0` = infinite) now arms
+  finite RX windows; the scan loop re-arms in the idle branch **standby-first**
+  (SetRx from RX is ignored by this clone, the fact-32 mode rule) so the radio is
+  never left deaf after its window expires.
+- **3c the combined plan is armed and verified.** MT relay + `[mc_relay]` +
+  `[mc_advertise]` on one scan plan (`examples/config.combined.toml` template;
+  operator's real secrets in gitignored `*.local.*`), with MT 909.375/SF11/250
+  and MC 910.525/SF7/62. The offline harness needed one fix to grade it:
+  `replay` now resolves `path_hash = "auto"` from an existing identity file
+  (read-only; it never creates a key), so an `auto` config's MC forwards are
+  exercised offline. A local combined config replays green: MT relay queued,
+  `mc fwd GRP_TXT`/`ADVERT … stamp=7d1b09`, echoed copies dedup. **On air**
+  (90 s + 130 s runs): both slots scan (`sw=0x24B4` and `0x1424` on the banner),
+  coverage table prints `cycle=3327 ms … 7.5%/slot @128 B`, and the signed advert
+  leaves from the MC slot with `mode=0x20 irq=0x0001` (a real 121 B / 760 ms
+  burst) while the plan scans the MT slot too. No peer copy of the advert was
+  heard in the 120 s combined window — expected: in the single-slot standing run
+  every advert was witnessed (`mc tx-witness ADVERT … path=35`) ~2.8 s after TX,
+  but under the 2-slot scan that copy can land on the MT dwell, and silence is
+  never evidence (fact 21). Repeating the two separate relay proofs (MT on the
+  dedicated 909.375 air, MC on the SF7 net) belongs to the operator's phone.
+  `rr-spidev` on real hardware is the only Phase-3 item left and is explicitly
+  backlogged (PLAN §4).
+
 ## Commands
 
 `monitor` really is RX-only from 2026-11-24 on (`main.rs::is_monitor`): the
@@ -690,6 +728,32 @@ All in PLAN.md §1.3; highlights that bite hardest:
      at SF11/250 with a good SNR, the late window is ~0.7 s floor and up to ~12 s;
      a repeater that wants the early window sets `role = "router"`.
 
+ 34. **RX coverage is structural, and the dwell is derived per preset family**
+     (2026-11-27, Phase 3). Two facts the bench now states instead of discovering
+     the hard way. (a) `coverage.rs` models a slot as heard only if a frame
+     *completes* inside the dwell: usable window = `dwell − airtime`, cycle =
+     `Σdwell + 15 ms/switch`, coverage = `window/cycle`; a dwell below the frame
+     airtime is 0 % (the startup banner WARNs). For the two-slot combined plan at
+     a 128 B frame that is `cycle=3327 ms`, window `250 ms` per slot, **7.5 %**
+     each — the honest read of time-sliced RX. Smaller real frames score better
+     (a ~60 B MT text at SF11/250 is ~1.04 s ⇒ ~36 % for the same dwell), which
+     is why the dwell default assumes 128 B and prints its coverage rather than
+     hiding it. (b) Dwell is **derived, not a flat 1500 ms**: `dwell = airtime(128 B)
+     + 250 ms headroom`, floored at 500 ms — 2250 ms at SF11/250 (MT) vs 1047 ms
+     at SF7/62.5k (MC). The flat old value was *blind* for the SF11 slot (a
+     1500 ms window cannot hold a 2.0 s frame); with the derived values both slots
+     have a nonzero window. `[relay] rx_timeout_s` is now consumed (default 10 s;
+     `0` = infinite): the chip drops out of RX on its own and the idle branch
+     re-arms **after `standby_rc()`** — SetRx from RX is ignored by this clone,
+     exactly the fact-32 mode rule — so a finite window cannot leave the radio
+     deaf. `replay` also resolves `path_hash = "auto"` from an existing identity
+     file (read-only, never creating a key), so the combined shape is gradeable
+     with no radio. On-air smoke 2026-11-27: both slots armed (`sw=0x24B4` /
+     `0x1424`), coverage banner correct, advert TX `mode=0x20 irq=0x0001` on the
+     MC slot; a peer's copy (~2.8 s later in the single-slot run) can fall on the
+     other dwell in a 2-slot scan, and silence is still not evidence (fact 21).
+
+
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
@@ -753,6 +817,12 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `backend_sim()`; validate accepts `ch341 | spidev | sim` and rejects an empty
   medium),
   `Slot::preamble()` (unset ⇒ MT 16, MC 32 at SF≤8 else 16),
+  `Slot::dwell_ms()` (configured else airtime(128 B)+250 ms, floored),
+  `frame_airtime_ms()`/`symbol_us()`/`dwell_default_ms()`,
+  `coverage.rs` (pure coverage model: window = dwell−airtime(128 B),
+  cycle = Σdwell+15 ms/switch, coverage = window/cycle; startup table + blind
+  WARN), `replay.rs` resolves `path_hash="auto"` from an existing identity
+  (read-only; `Run::set_own_path_hash`),
   `per_radio()` = one derived Config per radio: `[server] port + n`,
   `path-<radio>.json`), `engine.rs` (relay/monitor scan loop, handle_rx,
   companion-socket TX between dwells; `Stop` = the cooperative stop the loop
