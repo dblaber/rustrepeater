@@ -43,3 +43,8 @@ seen_ttl_s = 600
 rx_timeout_s = 10
 # The whole point: CAD probes instead of time-sliced RX dwell.
 scan = "cad"
+# yayrf's listen-before-talk on the transmit path (opt-in here): one CAD
+# probe on the egress slot before a queued relay leaves. A busy channel
+# defers the item (120/240/360/480 ms retries) and forces it out after
+# `lbt_force_ms` (yayrf 4000) of continuous busy.
+lbt = true

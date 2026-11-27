@@ -220,6 +220,22 @@ impl Medium {
         self.lock().get(node).is_some_and(|n| n.is_rx())
     }
 
+    /// Harness hook: pretend a foreign carrier is audible on this board's
+    /// channel, so its next CAD reports *busy* although no frame is delivered
+    /// (a weak signal, a non-LoRa interferer, or a collision — all of which CAD
+    /// sees and RX does not). This is how a listen-before-talk deferral gets
+    /// tested without racing a real transmitter; there is no physical model
+    /// behind it, only the harness's say-so.
+    pub fn set_channel_busy(&self, node: usize, busy: bool) -> bool {
+        match self.lock().get_mut(node) {
+            Some(n) => {
+                n.channel_busy = busy;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Forget every counter (not the modem state): lets one medium be reused
     /// across assertions without leaking traffic between them.
     pub fn clear_counts(&self) {
@@ -470,6 +486,26 @@ mod tests {
         let seen = wait_rx_done(&mut r, 500).is_some();
         assert!(seen, "set_rx after CAD did not deliver the frame");
         assert_eq!(air.received(0).last().cloned(), Some(frame));
+    }
+
+    #[test]
+    fn cad_reports_a_foreign_carrier_that_delivers_no_frame() {
+        // The LBT case: a weak/interfering carrier keeps the channel busy, so
+        // CAD detects, but there is no frame to receive. The harness hook is
+        // the only way to ask that question without racing a real sender.
+        let mut r = radio("cad-foreign", 0, 20.0, &airframe(0x24B4));
+        let air = medium("cad-foreign");
+        assert!(air.set_channel_busy(0, true));
+        r.enter_cad(0x01, 24, 10, 0x00, 0).expect("enter cad");
+        let irq = wait_bits(&mut r, IRQ_CAD_DONE, 500).expect("CAD_DONE");
+        assert!(irq & IRQ_CAD_DETECTED != 0, "CAD must see the carrier");
+        assert!(air.received(0).is_empty(), "a carrier is not a frame");
+        assert!(air.set_channel_busy(0, false));
+        rx(&mut r);
+        assert!(
+            wait_bits(&mut r, IRQ_RX_DONE, 40).is_none(),
+            "the foreign carrier must not materialise as a frame"
+        );
     }
 
     #[test]

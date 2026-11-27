@@ -883,6 +883,17 @@ pub struct Relay {
     /// planner sizes symbols per slot so the cycle fits the shortest
     /// preamble (`crate::cad`, AGENTS fact 35).
     pub scan: String,
+    /// Listen-before-talk on the transmit path (yayrf's `TxScheduler`): one
+    /// CAD probe on the egress slot before a queued transmit. Busy defers the
+    /// item by `rand(1..4) * 120 ms` and requeues it; a channel that stays
+    /// busy for `lbt_force_ms` is transmitted anyway (`TxForce`). Off by
+    /// default so an existing deployment's air behaviour does not change;
+    /// turn it on to match yayrf's relay scheduler.
+    pub lbt: bool,
+    /// Continuous-busy ceiling before LBT forces the transmit, milliseconds
+    /// (yayrf `CAD_FAIL_MAX_MS = 4000`). Lab configs shorten it to test the
+    /// force path without waiting four seconds.
+    pub lbt_force_ms: u64,
     pub queue_depth: usize,
 }
 
@@ -895,6 +906,8 @@ impl Default for Relay {
             seen_capacity: 160,
             rx_timeout_s: 10,
             scan: "dwell".into(),
+            lbt: false,
+            lbt_force_ms: 4000,
             queue_depth: 16,
         }
     }
@@ -1218,6 +1231,12 @@ impl Config {
                 "[relay] scan {other:?} unknown — want dwell (time-sliced RX) | \
                  cad (probe each visit, arm RX on detection)"
             ),
+        }
+        if self.relay.lbt && self.relay.lbt_force_ms == 0 {
+            anyhow::bail!(
+                "[relay] lbt_force_ms must be > 0 (seconds of continuous busy before the \
+                 transmit is forced; yayrf uses 4000)"
+            );
         }
         if rr_meshtastic::role::Role::parse(&self.relay.role).is_none() {
             anyhow::bail!(

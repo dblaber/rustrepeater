@@ -548,6 +548,30 @@ probe did not:
   scanner path is tested offline; `examples/config.cad-scan.toml` is the
   committed template.
 
+### Listen-before-talk on TX (`[relay] lbt`, 2026-11-27)
+
+yayrf's `TxScheduler` decides not to talk over a frame already on the air,
+and the daemon now does the same when `[relay] lbt = true`:
+
+- Before a queued relay leaves, one CAD runs on the egress slot
+  (`cad::symbols_for`: 4 symbols above SF9, 2 below) with the same
+  `sf+13 / 10 / 0x00` parameters as a scan visit. A clear answer sends
+  the frame; a busy answer requeues it with a 120/240/360/480 ms retry
+  (`getCADFailRetryDelay`).
+- A channel continuously busy past `lbt_force_ms` (default 4000 ms,
+  yayrf `CAD_FAIL_MAX_MS`) is transmitted anyway (`TxForce`) — the
+  escape hatch that stops a repeater starving behind a chatty channel.
+  A clear CAD, a forced TX, or any other transmit ends the episode; a
+  CAD *command* error logs and transmits, because a probe failure is
+  not evidence of a busy channel.
+- Companion `ctl send` and scheduled adverts still leave immediately
+  (operator/identity traffic) and reset the episode, mirroring yayrf's
+  `on_tx_done`.
+- Off by default; `config.cad-scan.toml` / `config.combined.toml` enable
+  it. The decision half (`lbt_decide`) is pure and unit-tested, and
+  `rr-sim`'s `Medium::set_channel_busy` supplies a foreign-carrier busy
+  answer so the defer/force paths are tested without racing a sender.
+
 RX duty-cycle (`0x94`) exists but is not the slot-scan mechanism; use it
 only as a later power-saving option.
 

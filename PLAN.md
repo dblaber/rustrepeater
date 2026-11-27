@@ -258,6 +258,24 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     a frame; an injected frame or a peer mid-TX is detected. The
     default remains `scan = "dwell"` for configs that relied on it;
     `examples/config.cad-scan.toml` is the template.
+ 18. **LBT on the transmit path mirrors yayrf's `TxScheduler`** (2026-11-27,
+    opt-in `[relay] lbt = true`). Before a queued relay leaves, one CAD on
+    the egress slot (RadioLib's symbols for the SF: 4 above SF9, 2 below)
+    answers "is the air free". Busy requeues the item with a
+    120/240/360/480 ms retry (yayrf `getCADFailRetryDelay`); a channel
+    continuously busy past `lbt_force_ms` (default 4000, yayrf
+    `CAD_FAIL_MAX_MS = 4s`) is transmitted anyway (`TxForce`). A clear
+    answer, a forced TX, or any other transmit ends the busy episode. A
+    CAD command error logs and transmits — a probe error is not evidence
+    the channel is busy. Companion `ctl send` and scheduled adverts still
+    go out immediately (operator-originated / identity traffic) and reset
+    the episode like `on_tx_done`. Off by default so an existing
+    deployment's air behaviour does not change silently; enabled in
+    `examples/config.cad-scan.toml` and `config.combined.toml`.
+    `rr-sim` gained a foreign-carrier hook (`Medium::set_channel_busy`)
+    so the defer and force paths are tested without racing a real
+    transmitter, and `lbt_decide` is a pure function with the yayrf
+    retry/force semantics pinned by tests.
 
 ---
 

@@ -6,7 +6,7 @@
 
 use std::io::Write;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, OnceLock,
 };
 use std::time::{Duration, Instant};
@@ -151,6 +151,49 @@ fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Re
         anyhow::bail!("CAD_DONE did not arrive within {budget:?}");
     }
     Ok(irq & IRQ_CAD_DETECTED != 0)
+}
+
+/// yayrf `getCADFailRetryDelay`: `rand(1, 4) * 120 ms`. A counter makes the
+/// same spread deterministic (and testable) instead of drawing random numbers.
+const LBT_RETRY_UNIT_MS: u64 = 120;
+
+/// Retry counter, so successive defers walk 120/240/360/480 ms.
+static LBT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The LBT decision, kept pure so the retry/force rules can be tested without
+/// a radio: `busy` is the CAD answer, `busy_since` the first busy instant of
+/// the current episode, `force_ms` the continuous-busy ceiling.
+///
+/// `Send` means the channel was clear; `Retry` requeues at `since + delay`;
+/// after `force_ms` of uninterrupted busy the transmit is forced (yayrf
+/// `CAD_FAIL_MAX_MS`, `TxForce`) — the same escape hatch that keeps a repeater
+/// from sitting on a frame forever behind a chatty channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lbt {
+    Send,
+    Retry { since: Instant, delay: Duration },
+    Force,
+}
+
+fn lbt_decide(
+    busy: bool,
+    busy_since: Option<Instant>,
+    now: Instant,
+    force_ms: u64,
+    seq: u64,
+) -> Lbt {
+    if !busy {
+        return Lbt::Send;
+    }
+    if let Some(t) = busy_since {
+        if now.saturating_duration_since(t) > Duration::from_millis(force_ms) {
+            return Lbt::Force;
+        }
+    }
+    Lbt::Retry {
+        since: busy_since.unwrap_or(now),
+        delay: Duration::from_millis(LBT_RETRY_UNIT_MS * (1 + seq % 4)),
+    }
 }
 
 /// The RX window this daemon arms with, from `[relay] rx_timeout_s`.
@@ -615,6 +658,10 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             true
         }
     };
+    // Consecutive-busy episode on the TX path (`[relay] lbt`). Reset when a
+    // probe finds the channel clear or our own frame goes on air; the force
+    // timer needs the *first* busy instant of the current episode.
+    let mut lbt_busy_since: Option<Instant> = None;
 
     loop {
         // `ctl shutdown` (or a fabric teardown), read through the companion
@@ -629,6 +676,9 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         // Companion-socket queued TX: one-shot frames between dwells
         // (the radio belongs to the engine; see server.rs).
         if let Some(req) = shared.as_ref().and_then(|s| s.take_tx()) {
+            // A direct send is its own transmit: whatever LBT episode was
+            // pending ends with it, as yayrf's `on_tx_done` resets the timer.
+            lbt_busy_since = None;
             let line = tx_from_socket(cfg, &mut radio, rxen_pin, &req, &mut run);
             match &line {
                 Ok((l, slot)) => {
@@ -660,6 +710,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         // the companion socket's, so the duty budget and the "record our own
         // frame as seen" rule cannot drift between the two ways a frame leaves.
         if advert.as_ref().is_some_and(|a| a.due(now)) {
+            lbt_busy_since = None;
             let adv = advert.as_mut().expect("checked by due()");
             let (slot, node) = (adv.slot, adv.node_id());
             // `plan_frame` can refuse to build a frame — our own signature not
@@ -759,9 +810,103 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 run.stats.tx_err += 1;
                 eprintln!("TX tune failed: {e}");
             } else {
+                let kind = rr_meshcore::Frame::parse(&item.frame)
+                    .map(|f| f.type_name().to_string())
+                    .unwrap_or_else(|| "mt".to_string());
+                // yayrf's transmit path: CAD decides whether the air is free.
+                // A busy slot defers the item (`on_busy` requeues at the front)
+                // rather than transmitting blind, and only a channel that stays
+                // busy for `lbt_force_ms` is forced out (`TxForce`).
+                if cfg.relay.lbt {
+                    let symbols = crate::cad::symbols_for(plan[idx].sf);
+                    match cad_visit(&mut radio, rxen_pin, plan[idx], symbols) {
+                        Ok(false) => {
+                            lbt_busy_since = None;
+                            if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                                println!(
+                                    "  lbt clear slot {} ({symbols} sym) -> tx",
+                                    plan[idx].name
+                                );
+                            }
+                        }
+                        Ok(true) => {
+                            let at = Instant::now();
+                            let seq = LBT_SEQ.fetch_add(1, Ordering::Relaxed);
+                            match lbt_decide(true, lbt_busy_since, at, cfg.relay.lbt_force_ms, seq)
+                            {
+                                // `busy` is true, so `Send` cannot be returned;
+                                // keep the match exhaustive without a panic path.
+                                Lbt::Send => {}
+                                Lbt::Force => {
+                                    let waited = lbt_busy_since
+                                        .map_or(0, |t| at.saturating_duration_since(t).as_millis());
+                                    lbt_busy_since = None;
+                                    emit(
+                                        shared,
+                                        "tx",
+                                        format!(
+                                            "  lbt force slot {} {kind} len={} — busy {waited} ms \
+                                             (cap {} ms), transmitting anyway",
+                                            plan[idx].name,
+                                            item.frame.len(),
+                                            cfg.relay.lbt_force_ms,
+                                        ),
+                                    );
+                                }
+                                Lbt::Retry { since, delay } => {
+                                    let first = lbt_busy_since.is_none();
+                                    lbt_busy_since = Some(since);
+                                    let mut again = item;
+                                    again.not_before = at + delay;
+                                    if first {
+                                        emit(
+                                            shared,
+                                            "tx",
+                                            format!(
+                                                "  lbt busy slot {} {kind} len={} — channel busy, \
+                                                 retry in {} ms",
+                                                plan[idx].name,
+                                                again.frame.len(),
+                                                delay.as_millis(),
+                                            ),
+                                        );
+                                    }
+                                    // Back to listening while the item waits out
+                                    // its retry delay: the scan must not stop.
+                                    if cad_mode {
+                                        radio.standby_rc().ok();
+                                        rx_armed = false;
+                                    } else {
+                                        if let Err(e) = apply_slot(
+                                            &mut radio,
+                                            rxen_pin,
+                                            plan[idx],
+                                            rx_timeout_ms,
+                                        ) {
+                                            eprintln!("lbt re-arm slot {}: {e:#}", plan[idx].name);
+                                        }
+                                        rx_armed = true;
+                                        rx_armed_at = Instant::now();
+                                        slot_deadline = Instant::now()
+                                            + Duration::from_millis(plan[idx].dwell_ms());
+                                    }
+                                    run.queue.push(again);
+                                    push_views(shared, &plan, &mut run, idx);
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            // A failed probe must not swallow the frame: a CAD
+                            // command error is not evidence the channel is busy.
+                            eprintln!("lbt slot {}: {e:#}", plan[idx].name);
+                        }
+                    }
+                }
                 let queued_for = now.saturating_duration_since(item.not_before);
                 match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
                     Ok(rep) => {
+                        lbt_busy_since = None;
                         run.stats.relayed += 1;
                         let c = &mut run.counts[idx];
                         c.tx += 1;
@@ -774,9 +919,6 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                         // than one that goes out unheard. `mode`/`irq` are the chip's own
                         // receipt: a real burst shows standby before SetTx and TxDone
                         // afterwards; a refused one shows 0x0000 against a cleared register.
-                        let kind = rr_meshcore::Frame::parse(&item.frame)
-                            .map(|f| f.type_name().to_string())
-                            .unwrap_or_else(|| "mt".to_string());
                         emit(
                             shared,
                             "tx",
@@ -2568,6 +2710,56 @@ path = "/tmp/opencode/captured.hexl"
         assert_eq!(run.stats.bridge_tx + run.stats.bridge_drop, 0);
     }
 
+    #[test]
+    fn lbt_keeps_a_clear_channel_on_the_fast_path() {
+        let now = Instant::now();
+        assert_eq!(lbt_decide(false, None, now, 4000, 0), Lbt::Send);
+        // A stale episode is irrelevant to a clear answer.
+        assert_eq!(
+            lbt_decide(false, Some(now - Duration::from_secs(10)), now, 4000, 9),
+            Lbt::Send
+        );
+    }
+
+    #[test]
+    fn lbt_retries_a_busy_channel_with_a_bounded_delay() {
+        let now = Instant::now();
+        // yayrf `getCADFailRetryDelay`: rand(1,4) * 120 ms.
+        for (seq, want) in [(0, 120), (1, 240), (2, 360), (3, 480), (4, 120)] {
+            assert_eq!(
+                lbt_decide(true, None, now, 4000, seq),
+                Lbt::Retry {
+                    since: now,
+                    delay: Duration::from_millis(want)
+                }
+            );
+        }
+        // The episode start is preserved across retries.
+        let since = now - Duration::from_millis(500);
+        assert_eq!(
+            lbt_decide(true, Some(since), now, 4000, 0),
+            Lbt::Retry {
+                since,
+                delay: Duration::from_millis(120)
+            }
+        );
+    }
+
+    #[test]
+    fn lbt_forces_the_transmit_past_the_continuous_busy_cap() {
+        let t = Instant::now();
+        assert!(matches!(
+            lbt_decide(true, Some(t), t + Duration::from_millis(3999), 4000, 0),
+            Lbt::Retry { .. }
+        ));
+        assert_eq!(
+            lbt_decide(true, Some(t), t + Duration::from_millis(4001), 4000, 0),
+            Lbt::Force
+        );
+        // The cap is per-episode, not absolute: clearing the channel ends it.
+        assert_eq!(lbt_decide(false, None, t, 4000, 0), Lbt::Send);
+    }
+
     /// The scanner's end-to-end shape on a simulated board: one CAD probe per
     /// slot, and on a detection the driver's own `set_rx` delivers the frame.
     /// A time-sliced dwell would also receive, so the assertion that matters
@@ -2631,6 +2823,94 @@ rx_timeout_s = 10
         assert!(
             until(&mut || air.received(0).iter().any(|f| f == &frame)),
             "CAD scan never armed RX for the detected frame"
+        );
+
+        stop.request();
+        run.join()
+            .expect("scan loop exits on Stop")
+            .expect("scan loop returns Ok");
+    }
+
+    /// LBT matches yayrf's scheduler: a busy channel defers a queued relay
+    /// (`on_busy` requeues it) and only a channel that stays busy past
+    /// `lbt_force_ms` is transmitted anyway (`TxForce`). The sim supplies the
+    /// busy answer through its foreign-carrier hook, so the test does not race
+    /// a real transmitter.
+    #[test]
+    fn lbt_defers_a_busy_channel_then_forces_past_the_cap() {
+        let tag = "lbt-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "lbt-bench"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[relay]
+role = "router"
+backoff_ms = 0
+lbt = true
+lbt_force_ms = 200
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        assert!(cfg.relay.lbt, "the flag must survive config mapping");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        assert!(until(&mut || air.is_rx(0)), "the board never armed RX");
+        assert!(air.set_channel_busy(0, true), "node 0 is open");
+
+        let h = RadioHeader {
+            to: BROADCAST,
+            from: 0x1122_3344,
+            id: 0x00C0_FFEE,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: 0x08,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        assert!(air.inject(0, &frame), "node 0 is open");
+        assert!(
+            until(&mut || air.received(0).iter().any(|f| f == &frame)),
+            "the relay candidate never landed in RX"
+        );
+
+        // It was queued and its LBT probe answered busy. 40 ms is far below
+        // the first 120 ms retry, so a transmit here would be a blind one.
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            air.tx_count(0),
+            0,
+            "a busy channel must defer the queued relay, not transmit blind"
+        );
+
+        // ... and the cap forces it out once the busy episode outlives it.
+        assert!(
+            until(&mut || air.tx_count(0) >= 1),
+            "lbt_force_ms never forced the deferred transmit"
         );
 
         stop.request();

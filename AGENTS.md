@@ -248,6 +248,12 @@ Single-radio multi-preset quality landed 2026-11-27:
   detection (`cad_is_not_modelled_yet` is gone), the engine has a sim CAD-scan
   test, and `examples/config.cad-scan.toml` is the template. Default stays
   `scan = "dwell"`; CAD is opt-in per config.
+  **LBT on TX matches yayrf's `TxScheduler` (fact 36)**, opt-in as
+  `[relay] lbt = true`: one CAD on the egress slot before a queued relay,
+  busy defers the item (120/240/360/480 ms retries) and forces it after
+  `lbt_force_ms` (4000 ms) of continuous busy. `rr-sim` has a
+  foreign-carrier hook and `lbt_decide` is unit-tested; on air the CAD
+  clear path wraps a real relay TX (`on air … irq=0x0001`).
   `rr-spidev` on real hardware is the only Phase-3 item left and is explicitly
   backlogged (PLAN §4).
 
@@ -841,6 +847,27 @@ All in PLAN.md §1.3; highlights that bite hardest:
        and a truncated header window cuts real SF11 frames before
        RX_DONE.
 
+ 36. **LBT on TX is yayrf's scheduler, and a busy channel defers rather than
+     talks over it** (2026-11-27, opt-in `[relay] lbt = true`). Before a
+     queued relay leaves, one CAD on the egress slot (RadioLib's symbols
+     for the SF — 4 above SF9, 2 below) answers "is the air free". Busy
+     requeues the item with a 120/240/360/480 ms retry (`getCADFailRetryDelay`);
+     a channel continuously busy past `lbt_force_ms` (default 4000 ms, yayrf
+     `CAD_FAIL_MAX_MS = 4s`) is transmitted anyway (`TxForce`). A clear CAD,
+     a forced TX, or any other transmit ends the episode. A CAD *command*
+     error logs and transmits — a probe failure is not evidence of a busy
+     channel. Companion `ctl send` and scheduled adverts still leave at once
+     (operator/identity traffic) and reset the episode like `on_tx_done`.
+     Off by default so an existing deployment's air behaviour does not
+     change silently; `config.cad-scan.toml` and `config.combined.toml`
+     enable it. Testability was the design constraint: `lbt_decide` is a
+     pure function (retry spread and 4 s force pinned by tests), and
+     `rr-sim` gained `Medium::set_channel_busy`, the foreign-carrier hook
+     that makes a CAD busy answer without a real transmitter — the engine
+     test proves a queued relay is deferred at 40 ms and then forced past
+     the cap. Do not put `set_channel_busy` into a production path: it is a
+     harness lie that only CAD is allowed to see.
+
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
@@ -906,6 +933,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `Slot::preamble()` (unset ⇒ MT 16, MC 32 at SF≤8 else 16),
   `Slot::dwell_ms()` (configured else airtime(128 B)+250 ms, floored),
   `frame_airtime_ms()`/`symbol_us()`/`dwell_default_ms()`,
+  `cad.rs` (CAD scan planner + report: symbols per slot, visit cost, cycle vs
+  shortest preamble), `lbt_decide` in `engine.rs` (yayrf retry/force),
   `coverage.rs` (pure coverage model: window = dwell−airtime(128 B),
   cycle = Σdwell+15 ms/switch, coverage = window/cycle; startup table + blind
   WARN), `replay.rs` resolves `path_hash="auto"` from an existing identity

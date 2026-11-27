@@ -143,6 +143,10 @@ pub(crate) struct Node {
     /// Set by `CAD_RX` (`0x01`): the chip is in RX but never delivers a frame
     /// until something re-arms it. This clone's CAD_RX is unusable (fact 35).
     cad_rx_broken: bool,
+    /// Harness hook: a *foreign* carrier (too weak or too different to
+    /// demodulate) is keeping the channel busy. CAD sees it, RX does not; it
+    /// is the only way to test a listen-before-talk deferral deterministically.
+    pub(crate) channel_busy: bool,
 
     // --- time-based events, resolved on the next bus touch ---
     tx_done: Option<Instant>,
@@ -193,6 +197,7 @@ impl Node {
             cad_timeout_ticks: 0,
             cad_until: None,
             cad_rx_broken: false,
+            channel_busy: false,
             tx_done: None,
             rx_timeout: None,
             fs_until: None,
@@ -237,6 +242,7 @@ impl Node {
         self.cad_timeout_ticks = 0;
         self.cad_until = None;
         self.cad_rx_broken = false;
+        self.channel_busy = false;
         self.tx_done = None;
         self.rx_timeout = None;
         self.fs_until = None;
@@ -630,13 +636,14 @@ pub(crate) fn command(
                 (n.cad_symbols, n.cad_exit, n.cad_timeout_ticks)
             });
             let queued = nodes.get(node).is_some_and(|n| !n.queued.is_empty());
+            let foreign = nodes.get(node).is_some_and(|n| n.channel_busy);
             let peer_tx = nodes.iter().enumerate().any(|(i, p)| {
                 i != node
                     && p.mode == Mode::Tx
                     && p.tx_done.is_some_and(|t| t > now)
                     && Some(p.airframe()) == airframe
             });
-            let detected = queued || peer_tx;
+            let detected = queued || foreign || peer_tx;
             let n_syms: u64 = match symbols {
                 0 | 1 => 1,
                 2 | 3 => 2,

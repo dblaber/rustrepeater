@@ -54,6 +54,10 @@ secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
 role = "router"
 seen_ttl_s = 600
 rx_timeout_s = 10
+# yayrf's listen-before-talk: CAD on the egress slot first; a busy channel
+# defers a relay (bounded retries) and forces it after 4 s of continuous
+# busy. Keeps a repeater from talking over a frame already on the air.
+lbt = true
 
 [mc_relay]
 enabled = true
