@@ -480,7 +480,8 @@ C0                                # GetStatus
 
 ---
 
-## 12. CAD works — the old "absent" verdict was SetFS
+## 12. CAD works — the old "absent" verdict was SetFS, and the hand-off
+matters
 
 The 2026-11-22 probe concluded CAD was stripped because the chip sat in
 FS (`status & 0x70 == 0x40`) with a zero IRQ. That is exactly what
@@ -489,20 +490,32 @@ FS (`status & 0x70 == 0x40`) with a zero IRQ. That is exactly what
 - Correct opcodes: `SetCadParams 0x88`, `SetCAD 0xC5` (RadioLib, openhop
   LoRaRF and yayrf agree). Params are `[symbols, detPeak, detMin,
   exitMode, timeout(24 bit)]`, issued from STBY.
-- Re-probe 2026-11-27, SF11/250, 8 symbols: `cad_done=50/50`,
-  `detected=10` in 10 s, `avg_visit=101 ms` over CH341 (commands are
-  sub-ms; the time is the CAD window plus the chip's ~2-symbol tail).
-- `exit_mode=0x00` = back to STBY_RC after CAD; `0x01` = CAD_RX, drop
-  straight into receive on detection (observed live).
-- A multi-slot scan is viable only when its whole cycle fits inside the
-  shortest preamble (MeshCore SF7/62.5: 32 symbols = 65.5 ms), so the
-  planner must use 1-symbol CAD on the SF11 slot. The post-detection RX
-  path bypasses our `0x88/0x11/0x0736` re-arm and still needs a probe.
+- **Exit mode `0x00` + explicit RX is the working path.** On
+  `CAD_DETECTED` the scanner calls the normal `set_rx()`; measured
+  2 decodable frames from 3 detections at SF11/250. `CAD_RX`
+  (`exit_mode 0x01`) makes the chip enter RX itself, which bypasses this
+  clone's `0x88/0x11/0x0736` RX re-arm: mode reads `0x50`, no RX_DONE
+  arrives. `SetTimerOnPreamble 0x9F` does not rescue it.
+- **CAD is not the receive path, it is the trigger.** Spend one CAD per
+  slot visit; only a detection pays the RX arm and header wait.
+- **Visit cost is dominated by the programmed TCXO delay.** With
+  `97 02 00 01 40` (5 ms) the measured visit (retune + CAD) is MT
+  SF11/250 `n=1 ~28 ms`, MC SF7/62 `n=1 ~16 ms`. The 2026-11-27
+  "~36 ms fixed cost" was `97 02 00 05 60` (21.5 ms) — the helper's
+  doc claimed 5 ms. CAD time tracks the delay one-for-one, so a bigger
+  value appears in full on every visit that powers the TCXO from
+  STBY_RC. The scanner must keep the verified 5 ms value and re-arm it
+  once after reset/reinit.
+- A multi-slot cycle must fit inside the shortest preamble (MeshCore
+  SF7/62.5: 32 symbols = 65.5 ms, minus a ~3 ms margin). MT(2)+MC(2)
+  symbols ≈ 53 ms on this bench, so 2 symbols on the SF11 slot is the
+  workable plan; 4 does not fit.
+- `rr-spike --cad-cost` prints the model per preset/symbol count and
+  `--cad-tcxo` isolates the TCXO-delay term; `RR_FREQ` moves a probe run
+  off the primary channel.
 
 RX duty-cycle (`0x94`) exists but is not the slot-scan mechanism; use it
 only as a later power-saving option.
-
----
 
 ## 13. Register/errata details that matter
 

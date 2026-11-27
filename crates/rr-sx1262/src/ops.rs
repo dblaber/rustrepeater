@@ -23,6 +23,9 @@ pub const OP_SET_CAD_PARAMS: u8 = 0x88;
 pub const OP_SET_PACKET_TYPE: u8 = 0x8A;
 pub const OP_SET_MODULATION: u8 = 0x8B;
 pub const OP_SET_PACKET_PARAMS: u8 = 0x8C;
+/// Stop the RX timeout at preamble detection (1 byte enable). Needed for
+/// CAD_RX: without it an 8-symbol RX timeout aborts a real frame mid-air.
+pub const OP_SET_TIMER_ON_PREAMBLE: u8 = 0x9F;
 pub const OP_SET_REGULATOR_MODE: u8 = 0x96;
 
 /// GetStatus chip-mode field (`status & 0x70`, §1.3-3 — the field is *not*

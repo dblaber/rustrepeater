@@ -205,28 +205,35 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     - Every Get* is bracketed by the `[11 00 00]` filler and clocks
       EXACTLY `out+read+1` IN bytes; longer reads wedge MISO. With the
       0x43FF clear mask and this framing the post-TX wedge is gone.
- 17. **CAD works; §1.3-17's "absent" verdict was our own SetFS byte**
-    (retracted 2026-11-27). The 2026-11-22 probe sent `0xC1` for SetCAD,
-    but `0xC1` is **SetFS**; the datasheet/RadioLib value is **0xC5**
-    (SetCadParams **0x88**, params `[symbols, detPeak, detMin,
-    exitMode, timeout24]`). `enter_cad` also had those fields in the
-    wrong order. Re-probed with the right bytes at SF11/250, 8 symbols:
-    `cad_done=50/50`, `detected=10` in 10 s, `avg_visit=101 ms`
-    (commands 2.9 ms; ~8.1 ms/symbol + ~36 ms fixed TCXO/XOSC restart).
-    `exit_mode=0x01` (CAD_RX) observed live detections. **Consequences:**
-    (a) the time-sliced dwell was a consequence of the wrong verdict,
-    not a hardware limit — a yayrf-style CAD_RX scan is the better
-    multi-slot shape **iff** its cycle fits inside the shortest preamble
-    (SF7/62.5 preamble 32 symbols = 65.5 ms) — but the cheapest
-    1-symbol visit measures 44.7 ms here, so a two-slot cycle is ~83 ms,
-    *above* the SF7 preamble. It catches only a share of SF7 preambles
-    until the ~36 ms TCXO/XOSC restart is removed (next probe), so it
-    does not replace the dwell on air yet; (b) post-detection the chip
-    enters RX itself, bypassing the
-    clone's `0x88/0x11/0x0736` re-arm, so that hand-off must be proved
-    before the scan loop is replaced; (c) RX duty-cycle 0x94 stays a
-    power option, not the slot-scan mechanism. The existing dwell mode
-    remains the fallback until the scanner tests green.
+ 17. **CAD works; the hand-off is CAD→`set_rx`, and the "fixed cost" was
+    our TCXO delay** (revised 2026-11-27, retracting the 2026-11-22
+    "absent" verdict). The old probe sent `0xC1` (SetFS) for SetCAD; the
+    datasheet/RadioLib opcodes are **SetCAD `0xC5`** and **SetCadParams
+    `0x88`**, params `[symbols, detPeak, detMin, exitMode, timeout24]`
+    (our `enter_cad` also had the fields misordered). Re-probed at
+    SF11/250 with 8 symbols: `cad_done=50/50`, live detections.
+    **What works:** exit mode `0x00`, then on `CAD_DETECTED` call the
+    normal `set_rx()`; 2 of 3 detections decoded
+    (`[PASS] CAD->SetRx delivered a decodable frame`). **What does not:**
+    `CAD_RX` (exit `0x01`) enters RX inside the chip, bypassing this
+    clone's `0x88/0x11/0x0736` RX re-arm — mode `0x50` but zero
+    RX_DONE. So CAD is the trigger, not the receive path.
+    **Visit cost** (median, daemon's 5 ms TCXO delay, includes a retune
+    from the other slot, `CadStart::Current`-equivalent): MT SF11/250
+    `n=1 28 ms / n=2 36 / n=4 51`; MC SF7/62 `n=1 16 / n=2 17 /
+    n=4 21`. The 2026-11-27 "~36 ms fixed TCXO/XOSC restart" was
+    `set_dio3_tcxo_voltage` writing a 21.5 ms delay (`00 05 60`) while
+    its doc said 5 ms (`00 01 40`); CAD time tracks the programmed
+    delay one-for-one (SF7/62 one symbol: 31 ms at 21.5 ms delay,
+    12 ms at 5 ms, 5.5 ms at 0.25 ms). `open_radio` always wrote the
+    5 ms value, so only the lab probe paid it.
+    **Consequence:** a two-slot plan MT(2 sym)+MC(2 sym) is ~53 ms,
+    inside SF7/62.5's 65.5 ms preamble (−3 ms margin = 62.5 ms);
+    yayrf's 4-symbol SF≥9 default (~68 ms) does not fit. So a
+    yayrf-shaped CAD scanner is viable **with 2 symbols on the SF11
+    slot** and the 5 ms TCXO delay, with `CAD→set_rx` as the receive
+    half. The dwell mode remains the fallback until the scanner's tests
+    are green.
 
 ---
 

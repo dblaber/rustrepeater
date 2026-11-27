@@ -216,7 +216,7 @@ fn modes_probe(radio: &mut Sx1262<&mut Ch341Bus>) {
     let st = radio.get_status().unwrap_or(0);
     println!("standby_xtal: {st:#04X} {}", mode_name(st));
     println!("ERR in XOSC: {:?}", raw_read(radio, 0x17, 4));
-    radio.set_rf_frequency(906_875_000).ok();
+    radio.set_rf_frequency(lab_freq()).ok();
     radio.set_lora().ok();
     radio.set_rx(0xFF_FFFF).ok();
     std::thread::sleep(Duration::from_millis(5));
@@ -480,6 +480,17 @@ fn open_adapter() -> Result<Ch341, rr_ch341::Error> {
     }
 }
 
+/// Frequency for probes that put the radio on air. Default is the verified
+/// LongFast bring-up frequency; `RR_FREQ` moves a run elsewhere so a dummy
+/// TX probe does not spend primary-channel air (the frames are junk bytes,
+/// not Meshtastic traffic, but the airtime is still real).
+fn lab_freq() -> u32 {
+    std::env::var("RR_FREQ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(906_875_000)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let long = args.iter().any(|a| a == "--tx");
@@ -500,6 +511,7 @@ fn main() {
         .position(|a| a == "--rx")
         .and_then(|i| args.get(i + 1).and_then(|s| s.parse::<u64>().ok()))
         .unwrap_or(0);
+    let cad_cost = args.iter().any(|a| a == "--cad-cost");
     let cad_secs = args
         .iter()
         .position(|a| a == "--cad")
@@ -590,9 +602,9 @@ fn main() {
         std::thread::sleep(Duration::from_millis(150));
         r.set_lora().ok();
         r.set_buffer_base(0x00, 0x80).ok();
-        r.set_rf_frequency(906_875_000).ok();
+        r.set_rf_frequency(lab_freq()).ok();
         let mut p = LoRaParams {
-            freq_hz: 906_875_000,
+            freq_hz: lab_freq(),
             bw_khz: 250,
             sf: 11,
             cr: 5,
@@ -718,11 +730,11 @@ fn main() {
         r.set_dio3_tcxo_voltage(0x06).ok();
         std::thread::sleep(Duration::from_millis(150));
         r.set_lora().ok();
-        r.set_rf_frequency(906_875_000).ok();
+        r.set_rf_frequency(lab_freq()).ok();
         let d2 = r.read_register(0x088B, 3).unwrap_or_default();
         println!("after SetRfFrequency cmd: {d2:02X?}");
         let p = LoRaParams {
-            freq_hz: 906_875_000,
+            freq_hz: lab_freq(),
             bw_khz: 250,
             sf: 11,
             cr: 5,
@@ -829,7 +841,7 @@ fn main() {
     }
 
     // 5. LoRa config + TX one-shot (LongFast-ish, antenna may be absent)
-    if let Err(e) = radio.set_rf_frequency(906_875_000) {
+    if let Err(e) = radio.set_rf_frequency(lab_freq()) {
         println!("[FAIL] set_rf_frequency: {e}");
         std::process::exit(1);
     }
@@ -838,7 +850,7 @@ fn main() {
         std::process::exit(1);
     }
     let params = LoRaParams {
-        freq_hz: 906_875_000,
+        freq_hz: lab_freq(),
         bw_khz: 250,
         sf: 11,
         cr: 5,
@@ -975,6 +987,14 @@ fn main() {
             std::thread::sleep(Duration::from_millis(20));
         }
         println!("== RX probe done: {n} events ==");
+        return;
+    }
+    if args.iter().any(|a| a == "--cad-tcxo") {
+        probe_cad_tcxo(&mut radio);
+        return;
+    }
+    if cad_cost {
+        probe_cad_cost(&mut radio);
         return;
     }
     if cad_secs > 0 {
@@ -1403,8 +1423,30 @@ fn probe_cad<B: LoraBus>(radio: &mut Sx1262<B>, secs: u64) {
         IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT,
     };
 
+    // 11 = bring-up LongFast. Override for a peer on another preset (e.g.
+    // the ACM1 Meshtastic node is SF10/250): the probe retunes in place.
+    let sf: u8 = std::env::var("RR_CAD_SF")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(11);
+    if sf != 11 {
+        radio.standby_rc().ok();
+        let p = LoRaParams {
+            freq_hz: lab_freq(),
+            bw_khz: 250,
+            sf,
+            cr: 5,
+            preamble: 16,
+            payload_len: 0xFF,
+            crc: true,
+            invert_iq: false,
+            sync_word: 0x24B4,
+            ldro_override: None,
+        };
+        radio.set_lora_params(&p).expect("retune probe slot");
+        radio.set_rf_frequency(lab_freq()).ok();
+    }
     radio.set_payload_len(0xFF).ok();
-    let sf = 11u8; // bring-up air is LongFast SF11/250
     let det_peak = sf + 13; // AN1200.48: 1-2 below RadioLib's table
                             // Encoded RadioLib count: 0=1, 1=2, 2=4, 3=8, 4=16 symbols. Env knob is
                             // for the CAD planner measurement (a lab probe, not a product path).
@@ -1412,7 +1454,7 @@ fn probe_cad<B: LoraBus>(radio: &mut Sx1262<B>, secs: u64) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0x03);
-    let sym_us = (10_000u64 << sf) / 2500; // 250 kHz -> 8192 us at SF11
+    let sym_us = (10_000u64 << sf) / 2500; // 250 kHz: 8192 us SF11, 4096 us SF10
     println!("== CAD re-probe: SetCAD 0xC5 / SetCadParams 0x88, SF{sf}/250k, {secs} s ==");
 
     // A) CAD completion liveness. One-shot CAD, exit to standby, re-armed by
@@ -1471,20 +1513,19 @@ fn probe_cad<B: LoraBus>(radio: &mut Sx1262<B>, secs: u64) {
         return;
     }
 
-    // B) Exit to RX on detection. If a preamble is caught, the copy carries
-    // RSSI/SNR and a decodable header; that is the scanner's whole value.
-    let rx_ticks = ((sym_us * 8 * 64) / 1000) as u32;
+    // B) CAD probe, then hand the detected slot to the known-good RX path.
+    // Do NOT rely on CAD_RX on this clone: mode did become 0x50, but no
+    // RX_DONE ever followed (2 detected visits, 0 headers). A CAD hit is a
+    // preamble; a normal SetRx, which the scan loop already trusts, catches
+    // the rest. This is yayrf's "CAD decides, RX receives" shape without the
+    // chip-internal CAD_RX path.
     let (mut frames_seen, mut frames_decoded) = (0u32, 0u32);
     let t1 = Instant::now();
     while t1.elapsed() < Duration::from_secs((secs - secs / 2).max(1)) {
-        if radio
-            .enter_cad(sym_code, det_peak, 10, 0x01, rx_ticks)
-            .is_err()
-        {
-            println!("[FAIL] enter_cad (CAD_RX) errored");
+        if radio.enter_cad(sym_code, det_peak, 10, 0x00, 0).is_err() {
+            println!("[FAIL] enter_cad errored");
             return;
         }
-        // Wait for the CAD verdict, or its own 8-symbol cost plus slack.
         let cad_by = Instant::now() + Duration::from_millis(sym_us * 8 / 1000 + 300);
         let mut irq = 0u16;
         while Instant::now() < cad_by {
@@ -1496,12 +1537,18 @@ fn probe_cad<B: LoraBus>(radio: &mut Sx1262<B>, secs: u64) {
         }
         radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
         if irq & IRQ_CAD_DETECTED == 0 {
-            continue; // silent visit; next one
+            continue;
         }
         frames_seen += 1;
-
-        // The chip is in RX now; wait for a frame (255 B of SF11/250 is ~3.7 s).
-        let rx_by = Instant::now() + Duration::from_millis(sym_us * 300 / 1000 + 4000);
+        if std::env::var("RR_CAD_DEBUG").is_ok() {
+            let m = radio.get_status().unwrap_or(0) & 0x70;
+            println!("  det irq={irq:#06X} mode={m:#04x} -> set_rx");
+        }
+        // CAD exit 0x00 leaves the chip in STBY_RC; arm the normal RX.
+        if radio.set_rx(u32::MAX).is_err() {
+            break;
+        }
+        let rx_by = Instant::now() + Duration::from_millis(sym_us * 300 / 1000 + 3000);
         loop {
             if Instant::now() > rx_by {
                 break;
@@ -1512,26 +1559,229 @@ fn probe_cad<B: LoraBus>(radio: &mut Sx1262<B>, secs: u64) {
                 if let Ok(f) = radio.read_buffer(off, len.max(1) as usize) {
                     if rr_meshtastic::RadioHeader::decode(&f).is_some() {
                         frames_decoded += 1;
-                        println!("  cad->rx frame {len} B header OK");
+                        println!("  cad->set_rx frame {len} B header OK");
                     }
                 }
-                radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
                 break;
             }
             if st & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR | IRQ_TIMEOUT) != 0 {
-                radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+                if std::env::var("RR_CAD_DEBUG").is_ok() {
+                    let m = radio.get_status().unwrap_or(0) & 0x70;
+                    println!("  rx-end irq={st:#06X} mode={m:#04x}");
+                }
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        radio.standby_rc().ok();
+        radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
     }
-    println!("exit-to-RX: detections={frames_seen} headers_ok={frames_decoded}");
+    println!("cad->rx: detections={frames_seen} headers_ok={frames_decoded}");
     step(
-        "CAD exit-to-RX observed detection (scan viable)",
+        "CAD detected a preamble (scan trigger works)",
         frames_seen > 0,
     );
-    step(
-        "CAD exit-to-RX delivered a decodable frame",
-        frames_decoded > 0,
-    );
+    step("CAD->SetRx delivered a decodable frame", frames_decoded > 0);
+}
+
+/// Price one scan visit: retune, standby prelude, and the CAD detection
+/// window, per preset and symbol count.
+///
+/// This is the input the scanner's `plan_cad` needs. yayrf's model
+/// (`(n + 1.75) * T_sym + 1 ms` on an nRF52) will not transfer to a CH341
+/// bridge, and the "~36 ms fixed cost" in fact 35 has to be attributed: is
+/// it an RC→XOSC/TCXO restart per visit, or the chip's own CAD window?
+fn probe_cad_cost<B: LoraBus>(radio: &mut Sx1262<B>) {
+    use rr_sx1262::{CadStart, IRQ_CAD_DONE};
+
+    fn tune<B: LoraBus>(radio: &mut Sx1262<B>, p: &LoRaParams) {
+        radio.standby_rc().ok();
+        radio.set_rf_frequency(p.freq_hz).ok();
+        radio.set_lora_params(p).ok();
+        radio.set_payload_len(0xFF).ok();
+    }
+
+    fn med(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v[v.len() / 2]
+    }
+
+    let mk = |freq_hz, bw_khz, sf, preamble, sync_word| LoRaParams {
+        freq_hz,
+        bw_khz,
+        sf,
+        cr: 5,
+        preamble,
+        payload_len: 0xFF,
+        crc: true,
+        invert_iq: false,
+        sync_word,
+        ldro_override: None,
+    };
+    let presets = [
+        ("mt-sf11/250", mk(lab_freq(), 250, 11, 16, 0x24B4)),
+        ("mt-sf10/250", mk(lab_freq(), 250, 10, 16, 0x24B4)),
+        ("mc-sf7/62", mk(910_525_000, 62, 7, 32, 0x1424)),
+        ("mt-sf7/250", mk(lab_freq(), 250, 7, 16, 0x24B4)),
+    ];
+    let starts = [
+        ("rc", CadStart::StandbyRc),
+        ("xosc", CadStart::StandbyXosc),
+        ("none", CadStart::Current),
+    ];
+
+    // Re-assert the verified 5 ms TCXO start before pricing visits. It is
+    // idempotent, `open_radio` writes the same bytes, and a scanner should
+    // do it once after reset/reinit. `--cad-tcxo` shows why: visit time
+    // tracks whatever delay is programmed, one-for-one.
+    radio.standby_rc().ok();
+    radio.raw_cmd(0x97, &[0x02, 0x00, 0x01, 0x40]).ok();
+    println!("== CAD cost: retune + prelude + CAD window, median of 3 ==");
+    println!("DIO3 TCXO config re-armed; visit = switch -> retune -> prelude/params -> CAD_DONE");
+    for (i, (name, p)) in presets.iter().enumerate() {
+        let other = presets[(i + 1) % presets.len()].1;
+        let sym_ms = p.symbol_us() as f64 / 1000.0;
+        println!("\n{name}: sym={sym_ms:.3} ms pre={} syms", p.preamble);
+        for n in [1u8, 2, 4, 8] {
+            let code = match n {
+                1 => 0x00,
+                2 => 0x01,
+                4 => 0x02,
+                _ => 0x03,
+            };
+            let det_peak = p.sf + 13;
+            let mut parts: Vec<String> = Vec::new();
+            for (sname, start) in starts.iter() {
+                let (mut totals, mut cads) = (Vec::new(), Vec::new());
+                for _ in 0..3 {
+                    tune(radio, &other); // force a real slot switch
+                    let t = Instant::now();
+                    tune(radio, p);
+                    let t_cad = Instant::now();
+                    if radio
+                        .enter_cad_from(*start, code, det_peak, 10, 0x00, 0)
+                        .is_err()
+                    {
+                        println!("[FAIL] enter_cad_from");
+                        return;
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(800);
+                    while Instant::now() < deadline {
+                        if radio.irq_status().unwrap_or(0) & IRQ_CAD_DONE != 0 {
+                            break;
+                        }
+                    }
+                    cads.push(t_cad.elapsed().as_secs_f64() * 1000.0);
+                    totals.push(t.elapsed().as_secs_f64() * 1000.0);
+                    radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+                }
+                parts.push(format!("{sname} {:.1} (cad {:.1})", med(totals), med(cads)));
+            }
+            println!("  n={n}: {}", parts.join("  "));
+        }
+    }
+
+    // The fixed ~30 ms per visit does not move with the standby prelude, so
+    // it is not something the caller can dodge at the start of a visit.
+    // Decide where it lives: inside CAD, or in the TCXO power-down the chip
+    // forces after CAD (exit mode 0x00 falls back to STBY_RC). Back-to-back
+    // CADs with no standby prelude, under both fallbacks, separate the two.
+    println!("\nback-to-back CAD, no standby prelude (SF7/62, n=1):");
+    let p = presets[2].1;
+    tune(radio, &p);
+    for fb in [0x20u8, 0x30] {
+        radio.raw_cmd(0x93, &[fb]).ok(); // SetRxTxFallbackMode
+        tune(radio, &p);
+        let mut line = format!("  fallback {fb:#04x}:");
+        for _ in 0..6 {
+            let t = Instant::now();
+            if radio
+                .enter_cad_from(CadStart::Current, 0x00, p.sf + 13, 10, 0x00, 0)
+                .is_err()
+            {
+                break;
+            }
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                if radio.irq_status().unwrap_or(0) & IRQ_CAD_DONE != 0 {
+                    break;
+                }
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let mode = radio.get_status().unwrap_or(0) & 0x70;
+            radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+            line.push_str(&format!(" {ms:.1}ms/{mode:#04x}"));
+        }
+        println!("{line}");
+    }
+    radio.raw_cmd(0x93, &[0x20]).ok();
+}
+
+/// Prove that a CAD visit's fixed cost is the *programmed* TCXO start.
+///
+/// Same SF7/62 one-symbol CAD, only the `SetDio3AsTcxoCtrl` delay differs.
+/// 0x0560 is 21.5 ms (what the helper used to write while claiming 5 ms),
+/// 0x0140 is the verified 5 ms, 0x0010 is 0.25 ms. If visit time tracks
+/// the delay, the "~36 ms fixed cost" was never the CAD engine.
+fn probe_cad_tcxo<B: LoraBus>(radio: &mut Sx1262<B>) {
+    let p = LoRaParams {
+        freq_hz: 910_525_000,
+        bw_khz: 62,
+        sf: 7,
+        cr: 5,
+        preamble: 32,
+        payload_len: 0xFF,
+        crc: true,
+        invert_iq: false,
+        sync_word: 0x1424,
+        ldro_override: None,
+    };
+
+    fn tune<B: LoraBus>(radio: &mut Sx1262<B>, p: &LoRaParams) {
+        radio.standby_rc().ok();
+        radio.set_rf_frequency(p.freq_hz).ok();
+        radio.set_lora_params(p).ok();
+        radio.set_payload_len(0xFF).ok();
+    }
+
+    fn visits<B: LoraBus>(radio: &mut Sx1262<B>, p: &LoRaParams, k: usize) -> String {
+        use rr_sx1262::{CadStart, IRQ_CAD_DONE};
+        let mut v: Vec<String> = Vec::new();
+        for _ in 0..k {
+            let t = Instant::now();
+            if radio
+                .enter_cad_from(CadStart::Current, 0x00, p.sf + 13, 10, 0x00, 0)
+                .is_err()
+            {
+                v.push("ERR".into());
+                break;
+            }
+            let deadline = Instant::now() + Duration::from_millis(1000);
+            while Instant::now() < deadline {
+                if radio.irq_status().unwrap_or(0) & IRQ_CAD_DONE != 0 {
+                    break;
+                }
+            }
+            v.push(format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0));
+            radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+        }
+        v.join(" / ")
+    }
+
+    println!("== CAD visit cost vs programmed TCXO delay (SF7/62, n=1, Current) ==");
+    for d in [0x0560u32, 0x0140, 0x0060, 0x0010, 0x0140] {
+        // SetDio3TcxoCtrl is a configuration command: issue it from STBY_RC.
+        radio.standby_rc().ok();
+        let b = d.to_be_bytes();
+        if radio.raw_cmd(0x97, &[0x02, b[1], b[2], b[3]]).is_err() {
+            println!("  delay {d:#08x}: SetDio3TcxoCtrl failed");
+            continue;
+        }
+        tune(radio, &p);
+        let ms = d as f64 * 15.625 / 1000.0;
+        println!("  delay {d:#08x} ({ms:.2} ms): {}", visits(radio, &p, 4));
+    }
+    // Leave the verified value in place; later probes rely on it.
+    radio.standby_rc().ok();
+    radio.raw_cmd(0x97, &[0x02, 0x00, 0x01, 0x40]).ok();
 }

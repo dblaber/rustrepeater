@@ -23,6 +23,23 @@ pub enum PacketType {
     LoRa,
 }
 
+/// Standby mode used before programming a CAD visit.
+///
+/// This matters for the scan cycle: STBY_RC powers the TCXO down, so the
+/// next command pays an RC→XOSC restart (measured ~20 ms on the MeshToad
+/// clone), while STBY_XOSC keeps it powered. CAD itself returns the chip to
+/// STBY_RC (exit mode 0x00) whatever prelude was used, so the cost returns
+/// on the following visit unless the chip is re-primed deliberately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadStart {
+    /// STBY_RC, the RadioLib prelude; TCXO drops, next command restarts it.
+    StandbyRc,
+    /// STBY_XOSC: TCXO stays powered.
+    StandbyXosc,
+    /// Leave the current mode alone (caller knows it is already standby).
+    Current,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderType {
     Explicit,
@@ -223,7 +240,7 @@ impl<B: LoraBus> Sx1262<B> {
         self.cmd(OP_SET_DIO2_AS_RF_SWITCH, &[0x01])
     }
 
-    /// Enable DIO3 as TCXO supply (1.8 V, 5 ms ramp). The E22-900M30S
+    /// Enable DIO3 as TCXO supply (1.8 V, 5 ms start-up). The E22-900M30S
     /// module feeds its TCXO from DIO3; without this the XAP error bit is
     /// set and the RF chain never locks.
     pub fn set_dio3_tcxo(&mut self) -> Result<()> {
@@ -232,8 +249,16 @@ impl<B: LoraBus> Sx1262<B> {
 
     /// DIO3 TCXO supply with explicit voltage code (0=1.6V, 1=1.8V?, 2=1.8V,
     /// ... 6=3.3V per MeshCore constants; undocumented chips vary).
+    ///
+    /// Args are `[voltage, delay 3 bytes big-endian]`, delay in 15.625 µs
+    /// ticks. `0x00_01_40` = 320 ticks = 5 ms — the value
+    /// `open_radio` writes verbatim and the one the CAD scans are priced
+    /// against. **The delay is paid on every TCXO power-up**, and a CAD
+    /// visit after STBY_RC powers the TCXO from cold, so a larger value
+    /// appears one-for-one in `rr-spike --cad-cost` (0x0560 = 21.5 ms was
+    /// the "~30 ms fixed cost" once mis-attributed to the CAD engine).
     pub fn set_dio3_tcxo_voltage(&mut self, voltage: u8) -> Result<()> {
-        self.cmd(OP_SET_DIO3_TCXO, &[voltage, 0x00, 0x05, 0x60])?;
+        self.cmd(OP_SET_DIO3_TCXO, &[voltage, 0x00, 0x01, 0x40])?;
         self.bus.delay_ms(50);
         self.standby_rc()
     }
@@ -543,8 +568,49 @@ impl<B: LoraBus> Sx1262<B> {
         exit_mode: u8,
         timeout_ticks: u32,
     ) -> Result<()> {
-        self.standby_rc()?;
-        self.set_rx_gain_boosted()?;
+        self.enter_cad_from(
+            CadStart::StandbyRc,
+            symbols_code,
+            det_peak,
+            det_min,
+            exit_mode,
+            timeout_ticks,
+        )
+    }
+
+    /// [`Self::enter_cad`] with the standby prelude chosen by the caller.
+    /// `rr-spike --cad-cost` uses this to price a scan visit: the fixed cost
+    /// is part CAD's own detection window and part the RC→XOSC restart that
+    /// the chip inflicts on itself after every CAD.
+    pub fn enter_cad_from(
+        &mut self,
+        start: CadStart,
+        symbols_code: u8,
+        det_peak: u8,
+        det_min: u8,
+        exit_mode: u8,
+        timeout_ticks: u32,
+    ) -> Result<()> {
+        match start {
+            CadStart::StandbyRc => {
+                self.standby_rc()?;
+                self.set_rx_gain_boosted()?;
+            }
+            CadStart::StandbyXosc => {
+                self.standby_xtal()?;
+                self.set_rx_gain_boosted()?;
+            }
+            // Already standby: setting CAD params from STBY_RC/STBY_XOSC is
+            // legal, and skipping the standby command saves the USB cost of
+            // re-powering the TCXO (but not the chip's own restart).
+            CadStart::Current => {}
+        }
+        // CAD_RX relies on the RX timeout stopping at preamble detection;
+        // without it the chip abandons a 16-symbol Meshtastic preamble
+        // before the header completes (probe: detections but no RX_DONE).
+        if exit_mode == 0x01 {
+            self.cmd(OP_SET_TIMER_ON_PREAMBLE, &[0x01])?;
+        }
         let t = (timeout_ticks & 0xFF_FFFF).to_be_bytes();
         self.cmd(
             OP_SET_CAD_PARAMS,

@@ -15,4 +15,4 @@ pub mod radio;
 
 pub use bus::{BusError, LoraBus, Pin};
 pub use ops::*;
-pub use radio::{Error, HeaderType, LoRaParams, PacketType, Result, Sx1262};
+pub use radio::{CadStart, Error, HeaderType, LoRaParams, PacketType, Result, Sx1262};

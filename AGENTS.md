@@ -759,29 +759,48 @@ All in PLAN.md §1.3; highlights that bite hardest:
      other dwell in a 2-slot scan, and silence is still not evidence (fact 21).
 
 
- 35. **CAD_RX is real on this bench; the old verdict was a SetFS byte**
-     (2026-11-27, retracting fact 13). With `enter_cad` fixed to
-     `SetCadParams 0x88` + `SetCAD 0xC5` (standby first, then the
-     `[symbols, detPeak, detMin, exitMode, timeout(24)]` layout), a
-     10 s probe at SF11/250 with 8 symbols gives `cad_done=50/50`,
-     `detected=10`, `avg_visit=101 ms`; the five setup commands cost
-     2.9 ms; measured visits are `44.7 / 52.6 / 68.6 / 101.4 ms` for
-     1/2/4/8 symbols — an ~8.1 ms/symbol slope plus a ~36 ms fixed
-     TCXO/XOSC restart on this clone. `exit_mode=0x01` (CAD_RX) observed detections on live air,
-     so a yayrf-shaped scan is viable in principle. Two measured
-     cautions: (a) a two-slot plan must fit **inside the shortest
-     preamble** (MeshCore SF7/62.5 = 32 symbols = 65.5 ms). Even the
-     cheapest 1-symbol visit measures 44.7 ms here, so a two-slot cycle
-     is ~83 ms — *above* that preamble. The scanner would catch only a
-     share of SF7 preambles until the ~36 ms TCXO/XOSC restart is
-     removed (the obvious next probe); do not claim it replaces the dwell
-     on air before that. (b) after a CAD_RX detection the chip enters
-     RX by itself, bypassing this clone's `0x88/0x11/0x0736` RX re-arm,
-     so the post-detection bus needs testing before the scan loop
-     replaces the dwell (1 detection, 0 decoded headers in the first
-     10 s). `rr-sim` still models no CAD (`cad_is_not_modelled_yet`);
-     that changes when the scanner lands.
-
+ 35. **CAD works; `CAD→set_rx` is the hand-off, and the "~36 ms fixed
+     cost" was our own TCXO delay** (revised 2026-11-27).
+     Fact 13's "CAD is absent" is retracted: the old probe sent `0xC1`
+     (SetFS) instead of SetCAD `0xC5`, and `enter_cad` had the
+     SetCadParams fields misordered. After the fix
+     (`0x88`+`0xC5`, standby first, `[symbols, detPeak, detMin,
+     exitMode, timeout24]`) the bench gives `cad_done=50/50` and real
+     detections. Three findings that shape the scanner:
+     - **`CAD_RX` (exit_mode `0x01`) is not usable here.** The chip
+       enters RX itself, bypassing this clone's `0x88/0x11/0x0736` RX
+       re-arm: mode becomes `0x50` and no RX_DONE ever follows (verified
+       twice, `SetTimerOnPreamble 0x9F` added). What works is yayrf's
+       "CAD decides" half only: CAD with exit `0x00`, then on
+       CAD_DETECTED call the known-good `set_rx()`; the bench decoded
+       2 of 3 detections (`[PASS] CAD->SetRx delivered a decodable
+       frame`). So the scanner may use CAD as the *trigger*, not as the
+       receive path.
+     - **The fixed visit cost was self-inflicted.** `rr-spike` called
+       `set_dio3_tcxo_voltage(0x02)`, whose bytes wrote a **21.5 ms**
+       TCXO start (`00 05 60`) while its doc comment claimed 5 ms.
+       CAD visit time tracks the *programmed* delay one-for-one: at
+       SF7/62 one symbol was 31 ms before and 12 ms after restoring the
+       verified 5 ms value (`00 01 40`), and 5.5 ms at 0.25 ms.
+       `open_radio` already wrote `00 01 40`, so the daemon never paid
+       the "36 ms"; the lab probe did. The helper now sends the 5 ms
+       value, and `--cad-cost` prints the real model.
+     - **The two-slot scan fits.** Measured full visits (retune from the
+       other slot + standby prelude + CAD params + CAD, median of 3,
+       5 ms TCXO): MT SF11/250 `n=1 28 ms`, `n=2 36`, `n=4 51`;
+       MC SF7/62 `n=1 16 ms`, `n=2 17`, `n=4 21` (`CadStart::Current`
+       is ~1 ms cheaper than `StandbyRc`; `StandbyXosc` is never
+       better). MT(2 sym)+MC(2 sym) ≈ **53 ms**, inside MeshCore SF7's
+       65.5 ms preamble minus a 3 ms margin (62.5 ms). yayrf's 4-symbol
+       SF≥9 default does *not* fit (≈68 ms), so the planner must halve
+       the costliest slot to 2 symbols. That makes the yayrf-shaped CAD
+       scan viable on this bench with the daemon's TCXO delay.
+       `CadStart::{StandbyRc, StandbyXosc, Current}` +`enter_cad_from`
+       expose the prelude, and `rr-spike --cad-cost` / `--cad-tcxo`
+       measure it; `RR_FREQ` moves a probe run off the primary channel.
+     - `rr-sim` still models no CAD (`cad_is_not_modelled_yet`); it
+       must learn the visit cost and the CAD→RX hand-off before the
+       scanner port's offline tests mean anything.
 
 ## Code map
 
