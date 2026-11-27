@@ -877,6 +877,12 @@ pub struct Relay {
     pub seen_capacity: usize,
     /// RX re-arm timeout; USB IRQ polling makes long continuous RX risky.
     pub rx_timeout_s: u64,
+    /// Multi-slot receive mechanism: `"dwell"` (default) time-slices
+    /// continuous RX across the plan; `"cad"` makes one CAD probe per visit
+    /// and only arms RX on a detection — yayrf's scanner shape. The CAD
+    /// planner sizes symbols per slot so the cycle fits the shortest
+    /// preamble (`crate::cad`, AGENTS fact 35).
+    pub scan: String,
     pub queue_depth: usize,
 }
 
@@ -888,6 +894,7 @@ impl Default for Relay {
             seen_ttl_s: 600,
             seen_capacity: 160,
             rx_timeout_s: 10,
+            scan: "dwell".into(),
             queue_depth: 16,
         }
     }
@@ -1204,6 +1211,13 @@ impl Config {
                     missing.join(", ")
                 );
             }
+        }
+        match self.relay.scan.as_str() {
+            "dwell" | "cad" => {}
+            other => anyhow::bail!(
+                "[relay] scan {other:?} unknown — want dwell (time-sliced RX) | \
+                 cad (probe each visit, arm RX on detection)"
+            ),
         }
         if rr_meshtastic::role::Role::parse(&self.relay.role).is_none() {
             anyhow::bail!(

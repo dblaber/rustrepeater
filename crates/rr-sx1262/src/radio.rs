@@ -471,6 +471,18 @@ impl<B: LoraBus> Sx1262<B> {
         Ok(())
     }
 
+    /// Enable/disable `SetStopRxTimerOnPreambleDetect` (0x9F).
+    ///
+    /// With it on, the RX timeout armed by [`Self::set_rx`] stops the moment a
+    /// preamble is detected, so a scanner can afford a *short* probe window:
+    /// noise expires the timer cheaply, while a real preamble switches the
+    /// receiver into open-ended full-frame listening. This is the mechanism
+    /// yayrf's `CAD_RX` path relies on; this clone has no working CAD_RX
+    /// (§1.3-35) but honours the same register bit for a plain `SetRx`.
+    pub fn set_stop_rx_timer_on_preamble(&mut self, enable: bool) -> Result<()> {
+        self.cmd(OP_SET_TIMER_ON_PREAMBLE, &[u8::from(enable)])
+    }
+
     /// meshtasticd brackets every unaddressed Get* read with the raw
     /// `[11 00 00]` filler command and clocks EXACTLY `out+read+1` IN bytes;
     /// over-clocking is what wedged MISO earlier (§1.3-16 re-revised: the

@@ -4,10 +4,11 @@
 //! This is deliberately a *behavioural* model of the commands our own driver
 //! sends (see `rr_sx1262::ops`), not a copy of the datasheet: unknown opcodes
 //! are accepted and ignored exactly as a real chip ignores what it does not
-//! know, and the two clone behaviours the bench proved are reproduced on
-//! purpose — the sync word lives in register `0x0740` and is honoured (fact 14),
-//! and CAD never fires (fact 13), so a CAD-based scheduler cannot pass here and
-//! then fail on hardware.
+//! know, and the clone behaviours the bench proved are reproduced on purpose —
+//! the sync word lives in register `0x0740` and is honoured (fact 14), and CAD
+//! with exit mode `0x00` works while `CAD_RX` (`0x01`) enters RX without ever
+//! delivering a frame (fact 35), so a scanner written against the working shape
+//! can pass here, and one written against the broken shape cannot.
 //!
 //! One thing is modelled *stricter* than the real clone: the RX buffer status
 //! reads `(0, base)` until something has actually been delivered, so a listener
@@ -41,8 +42,9 @@ pub enum Mode {
     Fs,
     Rx,
     Tx,
-    /// SetCAD entered. Like this clone, the sim then sits in CAD and never
-    /// raises CADDone/CadDetected (§1.3-17).
+    /// SetCAD entered and still running. Resolved by [`Node::tick`]: exit mode
+    /// `0x00` returns to standby and latches CADDone/CadDetected; `CAD_RX`
+    /// (`0x01`) enters RX but never delivers a frame (fact 35).
     Cad,
 }
 
@@ -129,6 +131,18 @@ pub(crate) struct Node {
     header_type: u8,
     tx_base: u8,
     rx_base: u8,
+    /// SetCadParams (0x88) as last written: RadioLib's encoded symbol count,
+    /// detection peak/floor, exit mode (`0x00` CAD-only, `0x01` CAD_RX) and the
+    /// CAD_RX timeout.
+    cad_symbols: u8,
+    cad_exit: u8,
+    cad_timeout_ticks: u32,
+    /// A CAD that has been started and resolves at the given instant with
+    /// whether it detected activity.
+    cad_until: Option<(Instant, bool)>,
+    /// Set by `CAD_RX` (`0x01`): the chip is in RX but never delivers a frame
+    /// until something re-arms it. This clone's CAD_RX is unusable (fact 35).
+    cad_rx_broken: bool,
 
     // --- time-based events, resolved on the next bus touch ---
     tx_done: Option<Instant>,
@@ -174,6 +188,11 @@ impl Node {
             header_type: 0,
             tx_base: 0,
             rx_base: 0,
+            cad_symbols: 0,
+            cad_exit: 0,
+            cad_timeout_ticks: 0,
+            cad_until: None,
+            cad_rx_broken: false,
             tx_done: None,
             rx_timeout: None,
             fs_until: None,
@@ -213,6 +232,11 @@ impl Node {
         self.header_type = 0;
         self.tx_base = 0;
         self.rx_base = 0;
+        self.cad_symbols = 0;
+        self.cad_exit = 0;
+        self.cad_timeout_ticks = 0;
+        self.cad_until = None;
+        self.cad_rx_broken = false;
         self.tx_done = None;
         self.rx_timeout = None;
         self.fs_until = None;
@@ -267,6 +291,11 @@ impl Node {
             sync_word: sync,
             invert_iq: self.invert_iq,
         }
+    }
+
+    /// LoRa symbol time in microseconds for this node's SF/BW.
+    fn symbol_us(&self) -> u64 {
+        (1_000_000u64 << self.sf) / (self.bw_khz() as u64 * 1000)
     }
 
     fn airtime(&self, len: usize) -> Duration {
@@ -336,8 +365,34 @@ impl Node {
                 }
             }
         }
+        if let Some((t, detected)) = self.cad_until {
+            if now >= t {
+                self.cad_until = None;
+                self.irq |= IRQ_CAD_DONE;
+                if detected {
+                    self.irq |= IRQ_CAD_DETECTED;
+                }
+                if self.cad_exit == 0x01 {
+                    // CAD_RX: the chip enters RX itself, bypassing the
+                    // driver's RX re-arm. On the bench no RX_DONE ever follows
+                    // (fact 35), and the same here: deliveries are suppressed
+                    // until something re-arms.
+                    self.mode = Mode::Rx;
+                    self.cad_rx_broken = true;
+                } else {
+                    // Exit mode 0x00: CAD only, back to STBY_RC.
+                    self.mode = Mode::StandbyRc;
+                }
+            }
+        }
         while let Some(f) = self.inbound.front() {
             if now < f.arrive {
+                break;
+            }
+            if self.cad_rx_broken {
+                // Never delivered: a CAD_RX hand-off without the driver's own
+                // SetRx is the dead end the bench measured (fact 35). Leave
+                // the frame parked; a real re-arm clears the flag.
                 break;
             }
             let f = self.inbound.pop_front().expect("front checked above");
@@ -374,6 +429,9 @@ impl Node {
     /// the engine's constant `enter_rx` cycling needs.
     fn set_rx(&mut self, timeout_ticks: u32, now: Instant, speed: f64) {
         self.mode = Mode::Rx;
+        // A driver re-arm is the documented workaround for CAD_RX (fact 35):
+        // it makes the next frame deliverable again.
+        self.cad_rx_broken = false;
         // The driver asks for continuous RX with 0xFFFFFFFF; the register itself
         // is 24 bits, so treat anything at or above that as "no timeout".
         self.rx_timeout = if timeout_ticks >= 0x00FF_FFFF {
@@ -456,7 +514,12 @@ pub(crate) fn command(
                 } else {
                     Mode::StandbyRc
                 };
-            })
+                // Standby is the re-arm that ends any CAD and heals the
+                // CAD_RX dead end (fact 32's mode rule: SetRx/SetTx are only
+                // valid from standby, and SetCAD is cancelled by it).
+                n.cad_until = None;
+                n.cad_rx_broken = false;
+            });
         }
         OP_SET_DIO3_TCXO => {
             return write(nodes, node, |n| n.tcxo = arg(1) != 0);
@@ -547,11 +610,53 @@ pub(crate) fn command(
                 }
             });
         }
+        OP_SET_CAD_PARAMS => {
+            let (symbols, exit) = (arg(1), arg(4));
+            let ticks = be24(5);
+            return write(nodes, node, |n| {
+                n.cad_symbols = symbols;
+                n.cad_exit = exit;
+                n.cad_timeout_ticks = ticks;
+            });
+        }
         OP_SET_CAD => {
-            // Fact 13 is retracted (it was our own SetFS byte, 2026-11-27),
-            // but the sim has not learned CAD yet: keep it silent so CAD
-            // code fails here too until the scanner model lands.
-            return write(nodes, node, |n| n.mode = Mode::Cad);
+            // CAD is started from standby, exactly as the driver does it, and
+            // resolves after the programmed symbol count. Detection is the
+            // physical question the bench asked: is there activity on this
+            // airframe? A frame the harness injected *for us* counts, and so
+            // does a peer that is mid-transmit on a matching airframe.
+            let airframe = nodes.get(node).map(Node::airframe);
+            let (symbols, exit, timeout_ticks) = nodes.get(node).map_or((0, 0, 0), |n| {
+                (n.cad_symbols, n.cad_exit, n.cad_timeout_ticks)
+            });
+            let queued = nodes.get(node).is_some_and(|n| !n.queued.is_empty());
+            let peer_tx = nodes.iter().enumerate().any(|(i, p)| {
+                i != node
+                    && p.mode == Mode::Tx
+                    && p.tx_done.is_some_and(|t| t > now)
+                    && Some(p.airframe()) == airframe
+            });
+            let detected = queued || peer_tx;
+            let n_syms: u64 = match symbols {
+                0 | 1 => 1,
+                2 | 3 => 2,
+                4..=7 => 4,
+                8..=15 => 8,
+                _ => 16,
+            };
+            let sym_us = nodes.get(node).map_or(1000, Node::symbol_us);
+            let visit = if exit == 0x01 {
+                // CAD_RX's own timeout, in 15.625 µs ticks. It is modelled
+                // because it bounds a *hit* on this clone, not because the
+                // path works — see `cad_rx_broken`.
+                Duration::from_secs_f64(f64::from(timeout_ticks) * 15.625e-6 / speed)
+            } else {
+                Duration::from_secs_f64(n_syms as f64 * sym_us as f64 * 1e-6 / speed)
+            };
+            return write(nodes, node, |n| {
+                n.mode = Mode::Cad;
+                n.cad_until = Some((now + visit, detected));
+            });
         }
         _ => {}
     }

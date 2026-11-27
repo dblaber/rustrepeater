@@ -227,6 +227,27 @@ Single-radio multi-preset quality landed 2026-11-27:
   but under the 2-slot scan that copy can land on the MT dwell, and silence is
   never evidence (fact 21). Repeating the two separate relay proofs (MT on the
   dedicated 909.375 air, MC on the SF7 net) belongs to the operator's phone.
+  **3d the CAD scanner landed and is verified on air (2026-11-27).**
+  `[relay] scan = "cad"` replaces the time-sliced dwell with yayrf's shape:
+  `cad.rs` sizes one probe per slot (RadioLib's 4 symbols above SF9, halved
+  costliest-first until the cycle fits the shortest preamble — MT 2 + MC 2 ≈
+  54 ms under MC SF7/62.5's 65.5 ms), `cad_visit` runs `SetCadParams 0x88` +
+  `SetCAD 0xC5` from `CadStart::Current` with **RXEN HIGH** (the FEM RX enable
+  is low outside RX/TX — a CAD with it low latches detections on the noise
+  floor: 75 hits, 0 frames), and a hit arms the proven `set_rx()` (CAD_RX
+  `0x01` stays the dead end it is on the bench). A hit's short header window is
+  extended to the frame's full airtime once `IRQ_HEADER_VALID` latches, and a
+  hit is armed with an **8-symbol probe timeout + `SetStopRxTimerOnPreamble
+  Detect 0x9F`**: a real preamble stops the timer and keeps listening, while a
+  false alarm (2 symbols at SF11 false-alarms often) costs ~65 ms instead of a
+  whole header window. On air, monitor, two slots: `scan cad: symbols [2, 2]
+  cycle 54 ms … fits`, and two dmb texts (`--ch-index 5`, ch hash `0x78`)
+  decoded as `dec portnum=1 "cad scan alpha"` / `"cad scan beta"`, each heard
+  2–3 times including hop-decremented repeater copies. Offline: `rr-sim` now
+  models both CAD exits and treats an injected frame or a peer mid-TX as
+  detection (`cad_is_not_modelled_yet` is gone), the engine has a sim CAD-scan
+  test, and `examples/config.cad-scan.toml` is the template. Default stays
+  `scan = "dwell"`; CAD is opt-in per config.
   `rr-spidev` on real hardware is the only Phase-3 item left and is explicitly
   backlogged (PLAN §4).
 
@@ -258,6 +279,7 @@ cargo run -p rr-cli -- devices              # radios present + how to pick one
 cargo run -p rr-cli -- devices --all-usb    # every USB device, CH34x ids annotated
 cargo run -p rr-cli -- probe                # + reset each radio: does it answer?
 cargo run -p rr-daemon -- devices cfg.toml --probe   # same, probe EVERY radio cfg names
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.cad-scan.toml  # CAD-probe scanner
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.fabric.toml  # [[radios]] → N tasks + bridge
 cargo run -p rr-cli -- ctl --port 7791 status       # per-radio socket (base port + radio index)
 cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml  # 2 sim boards + bridge, NO hardware
@@ -798,9 +820,26 @@ All in PLAN.md §1.3; highlights that bite hardest:
        `CadStart::{StandbyRc, StandbyXosc, Current}` +`enter_cad_from`
        expose the prelude, and `rr-spike --cad-cost` / `--cad-tcxo`
        measure it; `RR_FREQ` moves a probe run off the primary channel.
-     - `rr-sim` still models no CAD (`cad_is_not_modelled_yet`); it
-       must learn the visit cost and the CAD→RX hand-off before the
-       scanner port's offline tests mean anything.
+     - `rr-sim` now models CAD (2026-11-27): exit `0x00` latches
+       CADDone/CadDetected and returns to standby, `CAD_RX` `0x01`
+       enters RX and never delivers a frame (fact 35's dead end),
+       and an injected frame or a peer mid-TX is detection. The
+       scanner path (`[relay] scan = "cad"`) is covered by an engine
+       sim test, so the offline suite means something.
+     - **The scanner is on air**: `[relay] scan = "cad"` (opt-in;
+       default stays `"dwell"`) reads `CadStart::Current` + 2 symbols
+       on SF11 and 2 on SF7, RXEN high, exit `0x00` then `set_rx()`.
+       On a two-slot monitor run the banner printed
+       `scan cad: symbols [2, 2] cycle 54 ms … fits` and both dmb
+       texts (`ch=78`) decoded, repeats included. Two fixes without
+       which it did not work: (a) **RXEN must be high during CAD**
+       (else the FEM is off and the chip detects noise: 75 hits, 0
+       frames); (b) a hit must be armed with a **short 8-symbol probe
+       window + `SetStopRxTimerOnPreambleDetect 0x9F`**, then extended
+       to the frame's full airtime once `HEADER_VALID` latches —
+       otherwise a 2-symbol false alarm pays a whole header window,
+       and a truncated header window cuts real SF11 frames before
+       RX_DONE.
 
 ## Code map
 

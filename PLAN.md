@@ -232,8 +232,32 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     yayrf's 4-symbol SF≥9 default (~68 ms) does not fit. So a
     yayrf-shaped CAD scanner is viable **with 2 symbols on the SF11
     slot** and the 5 ms TCXO delay, with `CAD→set_rx` as the receive
-    half. The dwell mode remains the fallback until the scanner's tests
-    are green.
+    half.
+    **The scanner landed and is verified on air** (2026-11-27,
+    `[relay] scan = "cad"`). `cad.rs` plans symbols per slot
+    (RadioLib 4 above SF9, halved costliest-until-fits against the
+    shortest preamble), the scan loop runs one CAD per visit on
+    `CadStart::Current`, and a hit arms the known-good `set_rx()`.
+    Two refinements the bench forced: (a) **RXEN must be HIGH during
+    CAD** — `open_radio` leaves the FEM RX-enable low outside RX/TX,
+    and a CAD run with the front end disabled latches detections on
+    its own noise floor (first run: 75 hits, 0 frames); (b) a short
+    probe needs **`SetStopRxTimerOnPreambleDetect 0x9F`** plus a
+    header check, or a detected preamble is cut off before RX_DONE
+    (a 2-symbol CAD on SF11 false-alarms often, and each false alarm
+    would otherwise cost a full header window). With the 8-symbol
+    probe, a hit that reaches `HEADER_VALID` is extended to the rest
+    of the frame's airtime.
+    On air (2 slots, MT 906.875/SF11 + MC 910.525/SF7, monitor):
+    `scan cad: symbols [2, 2] cycle 54 ms … fits`; two dmb texts
+    (`--ch-index 5`, ch hash `0x78`) decoded as
+    `dec portnum=1 "cad scan alpha"` / `"cad scan beta"`, each heard
+    2–3 times including hop-decremented repeater copies. `rr-sim`
+    now models CAD: exit `0x00` latches CADDone/CadDetected and
+    returns to standby; `CAD_RX` (`0x01`) enters RX and never delivers
+    a frame; an injected frame or a peer mid-TX is detected. The
+    default remains `scan = "dwell"` for configs that relied on it;
+    `examples/config.cad-scan.toml` is the template.
 
 ---
 

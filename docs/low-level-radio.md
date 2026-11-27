@@ -514,6 +514,40 @@ FS (`status & 0x70 == 0x40`) with a zero IRQ. That is exactly what
   `--cad-tcxo` isolates the TCXO-delay term; `RR_FREQ` moves a probe run
   off the primary channel.
 
+### The scanner that uses it (`[relay] scan = "cad"`, 2026-11-27)
+
+The daemon's CAD mode is one probe per slot visit (`CadStart::Current`,
+2 symbols on the SF11 slot, 2 on MC SF7 above) and then, on a detection,
+the proven `set_rx()`. Four things the on-air bring-up taught that the
+probe did not:
+
+- **RXEN (GPIO1) must be HIGH during CAD.** `open_radio` leaves the FEM
+  RX-enable low outside RX/TX. A CAD with the front end disabled still
+  latches `CAD_DONE`/`CAD_DETECTED` on the chip's own noise floor — the
+  first daemon run produced 75 "hits" and zero frames. Raise RXEN before
+  `SetCadParams`, not just in `enter_rx`.
+- **A detection is not a frame.** At 2 symbols SF11/250 the detector
+  false-alarms on a busy channel (RadioLib wants 4 above SF9, which does
+  not fit the cycle). A real preamble latches `IRQ_HEADER_VALID`; noise
+  does not. The scan loop gives the hit a short header window
+  (preamble + 14 symbols) and extends to the rest of the frame's airtime
+  once `HEADER_VALID` arrives — a header precedes `RX_DONE` by up to
+  seconds at SF11/250, and cutting at the header window truncated real
+  frames until this was added.
+- **`SetStopRxTimerOnPreambleDetect` (`0x9F`) makes false alarms cheap.**
+  Arm a hit with an 8-symbol probe timeout and `0x9F` on: a preamble
+  stops the timer and the receiver keeps listening for the whole frame;
+  a false alarm expires the timer in ~65 ms at SF11/250 instead of
+  paying a 300 ms header window. This is the mechanism yayrf's CAD_RX
+  relies on, reproduced here without CAD_RX (which is still dead, see
+  above).
+- **Banner and budget.** `cad::plan` prints
+  `scan cad: symbols [2, 2] cycle 54 ms vs shortest preamble 66 ms — fits`
+  at startup. `rr-sim` reproduces the two CAD exits (working `0x00`,
+  dead-end `0x01`) and treats an injected frame as CAD activity, so the
+  scanner path is tested offline; `examples/config.cad-scan.toml` is the
+  committed template.
+
 RX duty-cycle (`0x94`) exists but is not the slot-scan mechanism; use it
 only as a later power-saving option.
 

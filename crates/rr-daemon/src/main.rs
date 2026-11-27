@@ -6,6 +6,7 @@
 
 mod advertise;
 mod bridge;
+mod cad;
 mod config;
 mod coverage;
 mod engine;

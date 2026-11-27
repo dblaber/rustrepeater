@@ -17,7 +17,10 @@ use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_meshcore::relay::{flood_would_loop, SeenRing};
 use rr_meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
-use rr_sx1262::{IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT};
+use rr_sx1262::{
+    CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
+    IRQ_HEADER_VALID, IRQ_RX_DONE, IRQ_TIMEOUT,
+};
 
 use crate::bridge::{mt_key, Proto};
 use crate::config::{Config, Slot};
@@ -86,6 +89,68 @@ fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, timeout_ms: u32) 
         .set_lora_params(&slot_params(s))
         .context("slot params")?;
     enter_rx(radio, rxen, timeout_ms).context("slot rx")
+}
+
+/// One CAD visit to a slot: retune, program CAD (exit `0x00`), wait for
+/// `CAD_DONE`, and report whether a preamble was detected.
+///
+/// This is the scanner's *decision* step, not its receive path. On a hit the
+/// caller arms RX through the normal [`enter_rx`], because `CAD_RX`
+/// (`exit_mode 0x01`) leaves this clone in RX without the `0x88/0x11/0x0736`
+/// re-arm and never delivers a frame (AGENTS fact 35). An empty probe returns
+/// `false` in one CAD window; that is the whole scan cycle.
+fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Result<bool> {
+    // The FEM must be in RX for the detector to see anything: RXEN is LOW
+    // outside RX/TX by design (`open_radio` starts it low and only
+    // `enter_rx` raises it), and a CAD run with the front end disabled
+    // still latches CAD_DONE/DETECTED but hears its own noise floor — the
+    // first on-air run produced 75 "hits" and zero frames for exactly this.
+    radio
+        .bus()
+        .gpio_write(rxen, true)
+        .map_err(|e| anyhow::anyhow!("cad rxen: {e}"))?;
+    radio.standby_rc().context("cad standby")?;
+    radio.set_rf_frequency(s.freq_hz).context("cad freq")?;
+    radio
+        .set_lora_params(&slot_params(s))
+        .context("cad params")?;
+    // Standby drops the RX gain reg to power-saving (§1.3-8); re-boost so the
+    // detection threshold matches what the RX path will see.
+    radio.set_rx_gain_boosted().context("cad gain")?;
+    // RadioLib's encoded symbol count: 0=1, 1=2, 2=4, 3=8, 4=16.
+    let code = match symbols {
+        0 | 1 => 0x00,
+        2 | 3 => 0x01,
+        4..=7 => 0x02,
+        8..=15 => 0x03,
+        _ => 0x04,
+    };
+    // Already in standby: `Current` saves one USB command per visit (measured
+    // ~1 ms), and CAD from STBY_RC is legal.
+    radio
+        .enter_cad_from(
+            CadStart::Current,
+            code,
+            s.sf.saturating_add(13),
+            10,
+            0x00,
+            0,
+        )
+        .context("cad start")?;
+    let budget = Duration::from_millis(crate::cad::visit_ms(s, symbols).ceil() as u64 + 60);
+    let deadline = Instant::now() + budget;
+    let mut irq = 0u16;
+    while Instant::now() < deadline {
+        irq = radio.irq_status().unwrap_or(0);
+        if irq & IRQ_CAD_DONE != 0 {
+            break;
+        }
+    }
+    radio.clear_irq(IRQ_ALL).ok();
+    if irq & IRQ_CAD_DONE == 0 {
+        anyhow::bail!("CAD_DONE did not arrive within {budget:?}");
+    }
+    Ok(irq & IRQ_CAD_DETECTED != 0)
 }
 
 /// The RX window this daemon arms with, from `[relay] rx_timeout_s`.
@@ -501,9 +566,36 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         );
     }
 
+    // `[relay] scan = "cad"` is a different receive mechanism, not a dwell
+    // tweak: one CAD probe per visit and RX armed only after a detection
+    // (yayrf's scanner). The planner sizes the probes so the whole cycle fits
+    // inside the shortest preamble; `coverage` above describes the dwell it
+    // replaces, this prints the cycle it gets instead.
+    let cad_mode = multi && cfg.relay.scan == "cad";
+    let cad_plan = crate::cad::plan(&plan);
+    if cad_mode {
+        println!("{}", cad_plan.report());
+        if !cad_plan.fits {
+            eprintln!(
+                "WARN: scan cad cycle {:.0} ms is over the {:.0} ms budget under the shortest \
+                 preamble — a frame starting just after a visit is still missed",
+                cad_plan.cycle_ms,
+                cad_plan.budget_ms()
+            );
+        }
+    }
     let mut idx = 0usize;
-    let mut rx_armed_at;
-    if multi {
+    // Dwell mode keeps RX armed continuously; CAD mode is at standby between
+    // probes and only arms RX for a detected preamble.
+    let mut rx_armed = !cad_mode;
+    // A CAD detection that produced a header keeps the slot past its short
+    // header window; set once per visit so the extension cannot loop.
+    let mut cad_ext = false;
+    let mut rx_deadline = Instant::now();
+    let mut rx_armed_at = Instant::now();
+    if cad_mode {
+        radio.standby_rc().ok();
+    } else if multi {
         apply_slot(&mut radio, rxen_pin, plan[0], rx_timeout_ms).context("enter slot 0")?;
         rx_armed_at = Instant::now();
     } else {
@@ -511,6 +603,18 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         rx_armed_at = Instant::now();
     }
     let mut slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms());
+    // After a transmit: dwell mode goes back to continuous RX, CAD mode goes
+    // back to standby and lets the next iteration probe the slot with CAD —
+    // a reply is caught by that probe, not by sitting in RX.
+    let arm_after_tx = |radio: &mut rr_radio::Radio| -> bool {
+        if cad_mode {
+            radio.standby_rc().ok();
+            false
+        } else {
+            enter_rx(radio, rxen_pin, rx_timeout_ms).ok();
+            true
+        }
+    };
 
     loop {
         // `ctl shutdown` (or a fabric teardown), read through the companion
@@ -543,9 +647,11 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
             }
-            enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
-            rx_armed_at = Instant::now();
-            slot_deadline += Duration::from_millis(500);
+            rx_armed = arm_after_tx(&mut radio);
+            if rx_armed {
+                rx_armed_at = Instant::now();
+                slot_deadline += Duration::from_millis(500);
+            }
             push_views(shared, &plan, &mut run, idx);
             continue;
         }
@@ -608,9 +714,11 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
             }
-            enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
-            rx_armed_at = Instant::now();
-            slot_deadline += Duration::from_millis(500);
+            rx_armed = arm_after_tx(&mut radio);
+            if rx_armed {
+                rx_armed_at = Instant::now();
+                slot_deadline += Duration::from_millis(500);
+            }
             push_views(shared, &plan, &mut run, idx);
             continue;
         }
@@ -691,14 +799,75 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                         eprintln!("TX failed: {e}");
                     }
                 }
-                enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
-                rx_armed_at = Instant::now();
-                slot_deadline = Instant::now()
-                    + item.airtime
-                    + Duration::from_millis(cfg.relay.backoff_ms.unwrap_or(200));
+                rx_armed = arm_after_tx(&mut radio);
+                if rx_armed {
+                    rx_armed_at = Instant::now();
+                    slot_deadline = Instant::now()
+                        + item.airtime
+                        + Duration::from_millis(cfg.relay.backoff_ms.unwrap_or(200));
+                }
                 push_views(shared, &plan, &mut run, idx);
             }
             continue;
+        }
+
+        // CAD scan: no RX on this slot is armed, so probe it with one CAD.
+        // A hit arms the known-good RX path and sets a header deadline; an
+        // empty probe rotates to the next slot in one CAD window, which is
+        // the scan cycle the planner printed above.
+        if cad_mode && !rx_armed {
+            match cad_visit(&mut radio, rxen_pin, plan[idx], cad_plan.symbols[idx]) {
+                Ok(true) => {
+                    // yayrf's CAD_RX trick, reproduced with the plain RX
+                    // path: a *short* probe window (8 symbols) plus
+                    // `SetStopRxTimerOnPreambleDetect`. A false alarm — most
+                    // CAD hits at 2 symbols above SF9 are (RadioLib wants 4
+                    // there, which the cycle cannot afford) — costs only the
+                    // probe window instead of a whole header window, while a
+                    // real preamble stops the timer and keeps listening for
+                    // the full frame. This clone's CAD_RX is unusable
+                    // (fact 35); the register bit is not.
+                    let probe_ms = (crate::config::symbol_us(plan[idx].sf, plan[idx].bw_khz) * 8
+                        / 1000)
+                        .max(40) as u32;
+                    radio.set_stop_rx_timer_on_preamble(true).ok();
+                    enter_rx(&mut radio, rxen_pin, probe_ms).context("cad rx")?;
+                    rx_armed = true;
+                    cad_ext = false;
+                    rx_armed_at = Instant::now();
+                    // A real preamble must yield a header in what is left of
+                    // it plus a few symbols (yayrf: preamble + 14 symbols);
+                    // a CAD probe that heard the tail of a frame, or noise,
+                    // will not (RadioLib wants 4 symbols above SF9; the
+                    // planner only affords 2 here, so false alarms happen).
+                    let sym = crate::config::symbol_us(plan[idx].sf, plan[idx].bw_khz);
+                    rx_deadline = Instant::now()
+                        + Duration::from_micros(sym * (u64::from(plan[idx].preamble()) + 14))
+                        + Duration::from_millis(50);
+                    if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                        let m = radio.get_status().unwrap_or(0) & 0x70;
+                        println!(
+                            "  cad hit slot {} ({} sym) -> rx mode={m:#04x}",
+                            plan[idx].name, cad_plan.symbols[idx]
+                        );
+                    }
+                    continue;
+                }
+                Ok(false) => {
+                    run.stats.slot_switches += 1;
+                    cad_ext = false;
+                    idx = (idx + 1) % plan.len();
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("cad visit slot {}: {e:#}", plan[idx].name);
+                    radio.standby_rc().ok();
+                    std::thread::sleep(Duration::from_millis(20));
+                    cad_ext = false;
+                    idx = (idx + 1) % plan.len();
+                    continue;
+                }
+            }
         }
 
         // meshtasticd-style: RX stays armed continuously and GetIRQ is
@@ -714,9 +883,20 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             }
         };
         if irq & IRQ_TIMEOUT != 0 {
-            // RX window expired / stray timeout bits (§1.3-12); clear and
-            // stay in RX.
+            // RX window expired / stray timeout bits (§1.3-12); clear. In CAD
+            // mode this is the probe window closing with no preamble: the
+            // detection was noise, so rotate at once rather than paying the
+            // whole header window (fact 10: mask bit 9 first).
             radio.clear_irq(IRQ_TIMEOUT).ok();
+            if cad_mode {
+                radio.standby_rc().ok();
+                rx_armed = false;
+                cad_ext = false;
+                run.stats.slot_switches += 1;
+                idx = (idx + 1) % plan.len();
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
         }
         // Finite RX window expired and the chip dropped out of RX on its own,
         // or the window simply elapsed: re-arm. This is also the only place
@@ -727,7 +907,8 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         // that made a SetTx issued from RX vanish in fact 32. The chip usually
         // got here by timing out into standby itself; the standby makes the
         // recovery explicit when the host clock ran ahead of the chip's timer.
-        if rx_timeout_ms != u32::MAX
+        if !cad_mode
+            && rx_timeout_ms != u32::MAX
             && rx_armed_at.elapsed() >= Duration::from_millis(rx_timeout_ms as u64)
         {
             if radio.standby_rc().is_ok() {
@@ -781,9 +962,43 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 push_views(shared, &plan, &mut run, idx);
                 flush_state(cfg, &mut run, shared);
             }
-            // Time-sliced scan: switch on dwell expiry while the slot is
-            // idle (never mid-packet — we only get here with no IRQ event).
-            if multi && Instant::now() >= slot_deadline {
+            if cad_mode {
+                if Instant::now() >= rx_deadline {
+                    let seen = radio.irq_status().unwrap_or(0);
+                    // A header latch is what separates a frame from a CAD
+                    // false alarm: a false alarm never produces one. The
+                    // header is also not the end of the frame — at SF11/250
+                    // the payload runs for seconds after it — so wait out the
+                    // rest of the airtime instead of rotating on the header
+                    // window. `cad_ext` bounds this to once per visit.
+                    if !cad_ext && seen & IRQ_HEADER_VALID != 0 {
+                        cad_ext = true;
+                        let full = plan[idx].frame_airtime_ms(255);
+                        rx_deadline = Instant::now() + Duration::from_millis(full + 250);
+                        if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                            println!(
+                                "  cad header slot {} irq={seen:#06X} -> full frame ({full} ms)",
+                                plan[idx].name
+                            );
+                        }
+                        continue;
+                    }
+                    if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                        let m = radio.get_status().unwrap_or(0) & 0x70;
+                        println!(
+                            "  cad rx deadline slot {} irq={seen:#06X} mode={m:#04x}",
+                            plan[idx].name
+                        );
+                    }
+                    radio.standby_rc().ok();
+                    rx_armed = false;
+                    cad_ext = false;
+                    run.stats.slot_switches += 1;
+                    idx = (idx + 1) % plan.len();
+                }
+            } else if multi && Instant::now() >= slot_deadline {
+                // Time-sliced dwell: switch on dwell expiry while the slot is
+                // idle (never mid-packet — we only get here with no IRQ event).
                 idx = (idx + 1) % plan.len();
                 run.stats.slot_switches += 1;
                 apply_slot(&mut radio, rxen_pin, plan[idx], rx_timeout_ms)?;
@@ -898,8 +1113,18 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         } else if irq == 0 {
             // spurious edge (glitch during standby) — ignore.
         }
-        enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
-        rx_armed_at = Instant::now();
+        if cad_mode {
+            // The visit is over: one frame handled (or a PHY error). yayrf
+            // moves to the next slot on the same round-robin, and so do we.
+            radio.standby_rc().ok();
+            rx_armed = false;
+            cad_ext = false;
+            run.stats.slot_switches += 1;
+            idx = (idx + 1) % plan.len();
+        } else {
+            enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+            rx_armed_at = Instant::now();
+        }
     }
     // Reached only when the loop was asked to stop — it is infinite otherwise —
     // and a clean stop is exactly when the seen-cache and event-log tail are
@@ -2341,5 +2566,76 @@ path = "/tmp/opencode/captured.hexl"
         queue_shifts(&cfg, &plan, &mut run, None, vec![shift(9)]);
         assert_eq!(run.queue.len(), 0);
         assert_eq!(run.stats.bridge_tx + run.stats.bridge_drop, 0);
+    }
+
+    /// The scanner's end-to-end shape on a simulated board: one CAD probe per
+    /// slot, and on a detection the driver's own `set_rx` delivers the frame.
+    /// A time-sliced dwell would also receive, so the assertion that matters
+    /// is that this path went through `cad_visit` — which the sim can now
+    /// model (rr-sim: CAD exit `0x00` resolves, `CAD_RX` stays the dead end).
+    #[test]
+    fn a_cad_scan_detects_and_receives_an_injected_frame() {
+        let tag = "cad-scan-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[relay]
+scan = "cad"
+rx_timeout_s = 10
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.relay.scan, "cad");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, true, None, stop))
+        };
+
+        let frame = vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut injected = false;
+        assert!(
+            until(&mut || {
+                if air.inject(0, &frame) {
+                    injected = true;
+                }
+                injected
+            }),
+            "the simulated board never opened"
+        );
+        assert!(
+            until(&mut || air.received(0).iter().any(|f| f == &frame)),
+            "CAD scan never armed RX for the detected frame"
+        );
+
+        stop.request();
+        run.join()
+            .expect("scan loop exits on Stop")
+            .expect("scan loop returns Ok");
     }
 }

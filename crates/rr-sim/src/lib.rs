@@ -329,7 +329,7 @@ impl LoraBus for SimBus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rr_sx1262::{LoRaParams, Sx1262, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_TX_DONE};
+    use rr_sx1262::{LoRaParams, Sx1262, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_RX_DONE, IRQ_TX_DONE};
 
     /// A plain LoRa airframe for the chip-level tests: SF7/500 kHz is only a few
     /// milliseconds of airtime, so the suite stays fast at any speed.
@@ -425,17 +425,72 @@ mod tests {
         assert_eq!(r.read_register(0x0740, 2).unwrap(), vec![0x14, 0x24]);
     }
 
+    /// Poll until one of `mask` latches, like the scan loop polls CADDone.
+    fn wait_bits(r: &mut Sx1262<SimBus>, mask: u16, ms: u64) -> Option<u16> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            let irq = r.irq_status().ok()?;
+            if irq & mask != 0 {
+                return Some(irq);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    }
+
     #[test]
-    fn cad_is_not_modelled_yet() {
-        // The 2026-11-22 verdict (fact 13) is retracted: it was our own
-        // SetFS byte, not the clone. The sim has not learned CAD yet, so it
-        // still answers nothing — that keeps a CAD scheduler from passing
-        // here and dying on air. Replace this test when CAD_RX is modelled.
-        let mut r = radio("cad", 0, 20.0, &airframe(0x24B4));
-        r.enter_cad(0x03, 24, 10, 0x01, 0).expect("enter cad");
-        std::thread::sleep(Duration::from_millis(20));
-        let irq = r.irq_status().unwrap();
-        assert_eq!(irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED), 0, "{irq:#06x}");
+    fn cad_on_an_empty_air_reports_done_and_no_detection() {
+        // The "channel is idle" answer every scanner is built on.
+        let mut r = radio("cad-idle", 0, 20.0, &airframe(0x24B4));
+        r.enter_cad(0x01, 24, 10, 0x00, 0).expect("enter cad");
+        let irq = wait_bits(&mut r, IRQ_CAD_DONE, 500).expect("CAD_DONE");
+        assert_eq!(irq & IRQ_CAD_DETECTED, 0, "{irq:#06x}");
+        assert_eq!(r.get_status().unwrap() & 0x70, 0x20, "exit 0 -> standby");
+    }
+
+    #[test]
+    fn cad_exit_zero_detects_and_then_the_drivers_set_rx_delivers() {
+        // The scanner's whole shape: CAD detects a preamble, exit mode `0x00`
+        // returns to standby, and the driver re-arms RX itself. The queued
+        // frame is delivered only by that re-arm, which is the hand-off the
+        // bench proved on air (fact 35) and the reason `CAD_RX` is not used.
+        let p = airframe(0x24B4);
+        let mut r = radio("cad-hit", 0, 20.0, &p);
+        let air = medium("cad-hit");
+        let frame = vec![0x11, 0x22, 0x33, 0x44];
+        assert!(air.inject(0, &frame), "node 0 is open");
+
+        r.enter_cad(0x01, 24, 10, 0x00, 0).expect("enter cad");
+        let irq = wait_bits(&mut r, IRQ_CAD_DONE, 500).expect("CAD_DONE");
+        assert!(irq & IRQ_CAD_DETECTED != 0, "no detection: {irq:#06x}");
+        assert_eq!(r.get_status().unwrap() & 0x70, 0x20, "CAD only, standby");
+
+        // The hand-off: re-arm RX and the frame the CAD saw arrives.
+        rx(&mut r);
+        let seen = wait_rx_done(&mut r, 500).is_some();
+        assert!(seen, "set_rx after CAD did not deliver the frame");
+        assert_eq!(air.received(0).last().cloned(), Some(frame));
+    }
+
+    #[test]
+    fn cad_rx_is_the_dead_end_it_is_on_the_bench() {
+        // Exit mode `0x01` (CAD_RX) enters RX itself and bypasses the driver's
+        // re-arm: the mode is right, no frame ever follows (fact 35). The sim
+        // keeps that failure so a scheduler cannot pass here on CAD_RX.
+        let p = airframe(0x24B4);
+        let mut r = radio("cad-rx", 0, 20.0, &p);
+        let air = medium("cad-rx");
+        assert!(air.inject(0, &[0x01, 0x02, 0x03, 0x04]));
+        // 8 symbols of RX-on-detection, the yayrf setting.
+        r.enter_cad(0x01, 24, 10, 0x01, 8 * 128 * 64 / 1000)
+            .expect("enter cad rx");
+        let irq = wait_bits(&mut r, IRQ_CAD_DONE, 500).expect("CAD_DONE");
+        assert!(irq & IRQ_CAD_DETECTED != 0, "no detection: {irq:#06x}");
+        assert_eq!(r.get_status().unwrap() & 0x70, 0x50, "CAD_RX is in RX");
+        assert!(
+            wait_bits(&mut r, IRQ_RX_DONE, 100).is_none(),
+            "CAD_RX must never deliver a frame on this clone"
+        );
     }
 
     #[test]

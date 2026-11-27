@@ -1,7 +1,8 @@
-# Phase-2 multi-slot scan demo: Meshtastic LongFast + MeshCore US preset
-# on one radio (round-robin RX dwell; CAD unavailable on this clone,
-# PLAN §1.3-17). Sync words differ per protocol (MT 0x24B4, MC 0x1424);
-# the scan loop re-writes register 0x0740 on every slot switch.
+# Multi-slot scan demo: Meshtastic LongFast + MeshCore US preset on one
+# radio, time-sliced RX dwell (the default `[relay] scan`). Sync words
+# differ per protocol (MT 0x24B4, MC 0x1424); the scan loop re-writes
+# register 0x0740 on every slot switch. For the CAD-probe scanner see
+# config.cad-scan.toml.
 [device]
 name = "rustrepeater-scan"
 
