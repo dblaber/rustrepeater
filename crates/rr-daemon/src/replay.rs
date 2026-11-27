@@ -93,7 +93,17 @@ impl Session {
             None => None,
         };
         let mc_chans = engine::mc_channels(&cfg)?;
-        let run = engine::Run::new(&cfg);
+        let mut run = engine::Run::new(&cfg);
+        // `[mc_relay] path_hash = "auto"` resolves to our identity's public-key
+        // prefix. The live loop has the advertiser in hand; a replay has no
+        // radio and must not *create* a key (a live-run side effect), so only an
+        // existing identity file can supply the hash — no file leaves the
+        // forwarder refusing exactly as it would on air.
+        if cfg.mc_relay.enabled && cfg.mc_relay.path_hash_is_auto() {
+            if let Some(h) = identity_path_hash(&cfg) {
+                run.set_own_path_hash(h);
+            }
+        }
         let sink = Shared::new("replay", Vec::new());
         // The harness prints the captured lines itself (to `out`).
         sink.set_quiet(true);
@@ -198,6 +208,16 @@ impl Session {
     pub fn stats(&self) -> &engine::Stats {
         &self.run.stats
     }
+}
+
+/// The hash `[mc_relay] path_hash = "auto"` should stamp, read from an
+/// *existing* identity file and never created here: a replay is a read-only
+/// exercise, and an identity is a private key.
+fn identity_path_hash(cfg: &Config) -> Option<[u8; 3]> {
+    let path = cfg.mc_advertise.key_path(cfg.state.path.as_deref());
+    let text = std::fs::read_to_string(path).ok()?;
+    let seed = rr_meshcore::identity::parse_seed_text(&text)?;
+    Some(rr_meshcore::identity::Keys::from_seed(seed).path_hash())
 }
 
 /// Outcome of a replay run.
@@ -1110,6 +1130,77 @@ enabled = true
             "relay forwarding not exercised:\n{log}"
         );
         assert!(log.contains("adv chat"), "advert not exercised:\n{log}");
+    }
+
+    /// `[mc_relay] path_hash = "auto"` in a **replay**: the live loop derives
+    /// the stamp from the advertiser, which a replay does not build. Reading the
+    /// identity file must be enough — and must not create one.
+    #[test]
+    fn a_replay_resolves_auto_path_hash_from_an_existing_identity() {
+        use rr_meshcore::identity::{format_seed_file, Keys};
+        use rr_meshcore::{build_flood_frame, channel::build_group_txt, Frame, PT_GRP_TXT};
+        let seed = [7u8; 32];
+        let expected = Keys::from_seed(seed).path_hash();
+        let dir = std::env::temp_dir().join("rr-replay-auto-hash");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("id.key");
+        std::fs::write(&key, format_seed_file(&seed, "replay")).unwrap();
+        let before = std::fs::read_to_string(&key).unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "test"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[[mc_channels]]
+name = "ut"
+secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+[mc_advertise]
+enabled = true
+name = "replay bench"
+key = {key:?}
+"#,
+            key = key.to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+
+        let mut s = Session::new(cfg).unwrap();
+        s.monitor = false;
+        let frame = build_flood_frame(
+            PT_GRP_TXT,
+            &build_group_txt(&[0x55u8; 16], "alice", "identity stamped", 1_700_000_000),
+        );
+        let lines = s.inject(0, "mc", &frame);
+        assert!(
+            lines.iter().any(|l| l.contains("mc fwd")),
+            "auto must resolve from the identity file: {lines:?}"
+        );
+        let out = s.queued_frames();
+        assert_eq!(out.len(), 1);
+        let f = Frame::parse(&out[0]).unwrap();
+        assert_eq!(
+            f.path,
+            &[expected[0]],
+            "the copy carries our public-key prefix"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&key).unwrap(),
+            before,
+            "a replay is read-only: the identity is not rewritten"
+        );
     }
 
     /// The live-capture fixture (`examples/airframes-live.hexl`): frames a real

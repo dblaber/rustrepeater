@@ -183,6 +183,12 @@ impl Run {
             adv: None,
         }
     }
+
+    /// Offline replay has no advertiser to derive `path_hash = "auto"` from, so
+    /// [`crate::replay`] supplies the identity's public-key prefix itself.
+    pub(crate) fn set_own_path_hash(&mut self, h: [u8; 3]) {
+        self.own_path_hash = Some(h);
+    }
 }
 
 pub(crate) fn mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
