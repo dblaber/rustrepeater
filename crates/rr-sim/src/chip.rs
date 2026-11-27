@@ -548,8 +548,9 @@ pub(crate) fn command(
             });
         }
         OP_SET_CAD => {
-            // Fact 13: this clone accepts SetCAD, idles, and never raises
-            // CADDone/CadDetected. Reproduced so CAD code fails here too.
+            // Fact 13 is retracted (it was our own SetFS byte, 2026-11-27),
+            // but the sim has not learned CAD yet: keep it silent so CAD
+            // code fails here too until the scanner model lands.
             return write(nodes, node, |n| n.mode = Mode::Cad);
         }
         _ => {}

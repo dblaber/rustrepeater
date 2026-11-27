@@ -23,8 +23,9 @@ implemented; the old "unimplemented/wedge" verdict was our over-clocked
 framing), IRQ clear mask 0x43FF, RSSI = −raw/2. Post-TX wedge is gone.
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
-started:** first finding — CAD is not implemented on this clone (fact 13),
-so multi-slot scan = time-sliced RX dwell (PLAN §1.3-17). 2b multi-slot
+started:** first finding — CAD appeared absent (fact 13; **retracted
+2026-11-27, it was our own SetFS byte**), so Phase-2 multi-slot scan used a
+time-sliced RX dwell (PLAN §1.3-17); a CAD_RX scanner is now possible. 2b multi-slot
 engine + 2c MeshCore RX codec are landed (`rr-meshcore`: framing, dedup
 hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
 stays opt-in (`[mc_relay] enabled`, and `path_hash` is mandatory — fact
@@ -340,10 +341,14 @@ All in PLAN.md §1.3; highlights that bite hardest:
      byte-exact against corruptedmesh/meshmonitor + Node.js**; don't
      re-audit it, extend it. Local PSK config: `examples/config.local.toml`
      (gitignored, contains the user's dmb channel PSK).
- 13. **No CAD on this clone** (spike `--cad`, §1.3-17): SetCAD accepted
-     but never fires CADDone/CadDetected (register or DIO1); chip idles at
-     FS. Phase-2 slot scan = time-sliced RX dwell (RxDone is sync-word
-     filtered → self-classifying), not CAD. Do not re-probe CAD.
+ 13. **CAD works — fact 13 was our own wrong command byte** (retracted
+     2026-11-27). The 2026-11-22 probe sent `0xC1` as SetCAD, but `0xC1`
+     is **SetFS**; SetCAD is **0xC5** and SetCadParams **0x88** (RadioLib,
+     openhop LoRaRF and yayrf's proven driver all agree). The old
+     `enter_cad` also had the params in the wrong order. With the
+     datasheet bytes, `rr-spike --cad 10` on the bench reports
+     `cad_done=50/50, detected=10, avg_visit=101 ms` at SF11/250 with 8
+     symbols — CADDone/CadDetected were never stripped. See fact 35.
 
  14. **Sync word is register 0x0740, and this clone HONOURS its writes**
      (§1.3-18 revised 2026-11-24). It is NOT part of SetPacketParams.
@@ -752,6 +757,30 @@ All in PLAN.md §1.3; highlights that bite hardest:
      `0x1424`), coverage banner correct, advert TX `mode=0x20 irq=0x0001` on the
      MC slot; a peer's copy (~2.8 s later in the single-slot run) can fall on the
      other dwell in a 2-slot scan, and silence is still not evidence (fact 21).
+
+
+ 35. **CAD_RX is real on this bench; the old verdict was a SetFS byte**
+     (2026-11-27, retracting fact 13). With `enter_cad` fixed to
+     `SetCadParams 0x88` + `SetCAD 0xC5` (standby first, then the
+     `[symbols, detPeak, detMin, exitMode, timeout(24)]` layout), a
+     10 s probe at SF11/250 with 8 symbols gives `cad_done=50/50`,
+     `detected=10`, `avg_visit=101 ms`; the five setup commands cost
+     2.9 ms; measured visits are `44.7 / 52.6 / 68.6 / 101.4 ms` for
+     1/2/4/8 symbols — an ~8.1 ms/symbol slope plus a ~36 ms fixed
+     TCXO/XOSC restart on this clone. `exit_mode=0x01` (CAD_RX) observed detections on live air,
+     so a yayrf-shaped scan is viable in principle. Two measured
+     cautions: (a) a two-slot plan must fit **inside the shortest
+     preamble** (MeshCore SF7/62.5 = 32 symbols = 65.5 ms). Even the
+     cheapest 1-symbol visit measures 44.7 ms here, so a two-slot cycle
+     is ~83 ms — *above* that preamble. The scanner would catch only a
+     share of SF7 preambles until the ~36 ms TCXO/XOSC restart is
+     removed (the obvious next probe); do not claim it replaces the dwell
+     on air before that. (b) after a CAD_RX detection the chip enters
+     RX by itself, bypassing this clone's `0x88/0x11/0x0736` RX re-arm,
+     so the post-detection bus needs testing before the scan loop
+     replaces the dwell (1 detection, 0 decoded headers in the first
+     10 s). `rr-sim` still models no CAD (`cad_is_not_modelled_yet`);
+     that changes when the scanner lands.
 
 
 ## Code map

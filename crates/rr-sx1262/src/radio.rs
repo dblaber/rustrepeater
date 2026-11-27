@@ -423,9 +423,11 @@ impl<B: LoraBus> Sx1262<B> {
         )?;
         self.cmd(OP_SET_BUFFER_BASE_ADDR, &[0x00, 0x00])?;
         self.cmd(OP_CLEAR_IRQ_STATUS, &[0x43, 0xFF])?;
-        // Clone-only 0x88 with the RE-ARM parameters from the meshtasticd RX
-        // window ([03 16] at init, [02 18] at every RX re-arm). Without it
-        // the clone wedges MISO dead once armed in RX (all reads echo 0xA8).
+        // SetCadParams 0x88 (4 symbols, detPeak 24, detMin 10), the block
+        // meshtasticd writes before RX ([03 16] at init, [02 18] per
+        // re-arm). Formerly logged as a "clone-only re-arm"; with the
+        // corrected opcode it is just the CAD parameter block. Without it
+        // the clone wedges MISO dead once armed in RX (reads echo 0xA8).
         self.cmd(0x88, &[0x02, 0x18, 0x0A, 0x00, 0x00, 0x00, 0x00])?;
         self.cmd(0x11, &[0x00, 0x00])?;
         // md RX window: WriteReg(0x0736, 0x0D) + readback immediately before
@@ -510,33 +512,43 @@ impl<B: LoraBus> Sx1262<B> {
         self.write_register(0x029F, &[0x01, 0x08, 0xAC])
     }
 
-    /// Enter CAD mode (SetCADParams + SetCAD, datasheet §13.5). `exit_mode`:
-    /// 0x00 = exit to RX on preamble detect, 0x01 = exit to RX on sync-word
-    /// valid, 0x02 = restart CAD, 0x03 = none (standby). Duty bytes are
-    /// wake/sleep ratios in units of the CAD period (0 = always listening);
-    /// `exit_timeout` is the 24-bit RX-on-detection timeout (16 µs ticks?
-    /// treat as opaque until probed, 0 = infinite). RX LNA gain is re-boosted
-    /// first — CAD uses the same front end and standby resets it (§1.3-8).
+    /// Program CAD parameters and start one CAD (datasheet §13.5 / RadioLib
+    /// `setCADParams` + `setCAD`). All of this is one command sequence
+    /// because the chip only offers one-shot CAD here.
+    ///
+    /// * `symbols_code` — RadioLib's encoded count: `0x00`=1, `0x01`=2,
+    ///   `0x02`=4, `0x03`=8, `0x04`=16 symbols.
+    /// * `det_peak` / `det_min` — AN1200.48 detection thresholds. Our
+    ///   scanner uses peak `sf + 13`, min `10` (yayrf's measured choice;
+    ///   RadioLib's table is 1–2 higher and misses strong SF7 packets).
+    /// * `exit_mode` — `0x00` = CAD only, back to STBY_RC when done;
+    ///   `0x01` = on detection continue into RX (CAD_RX, what the scanner
+    ///   wants: no USB turnaround in the detection path).
+    /// * `timeout_ticks` — 24-bit RX-on-detection timeout in 15.625 µs
+    ///   ticks (`symbol_us * symbols * 64 / 1000`); `0` disables it.
+    ///
+    /// The command bytes matter: **SetCAD is 0xC5**, not 0xC1 — `0xC1` is
+    /// SetFS. The 2026-11-22 "CAD is stripped on this clone" probe sent
+    /// 0xC1 and saw the chip sit in FS (mode 0x40) with a zero IRQ, which
+    /// is exactly SetFS's signature, not a missing CAD engine. Re-probed
+    /// 2026-11-27 with the datasheet opcodes.
+    ///
+    /// Standby comes first: SetCAD is ignored from RX/TX (§1.3-32 mode
+    /// rule), and standby resets the LNA boost, so re-boost after it.
     pub fn enter_cad(
         &mut self,
-        sym_num: u8,
+        symbols_code: u8,
+        det_peak: u8,
+        det_min: u8,
         exit_mode: u8,
-        duty_pre: u8,
-        duty_sync: u8,
-        exit_timeout: u32,
+        timeout_ticks: u32,
     ) -> Result<()> {
+        self.standby_rc()?;
         self.set_rx_gain_boosted()?;
+        let t = (timeout_ticks & 0xFF_FFFF).to_be_bytes();
         self.cmd(
             OP_SET_CAD_PARAMS,
-            &[
-                sym_num,
-                exit_mode,
-                duty_pre,
-                duty_sync,
-                (exit_timeout >> 16) as u8,
-                (exit_timeout >> 8) as u8,
-                exit_timeout as u8,
-            ],
+            &[symbols_code, det_peak, det_min, exit_mode, t[1], t[2], t[3]],
         )?;
         self.set_irq(IRQ_CAD_DONE | IRQ_CAD_DETECTED)?;
         self.clear_irq(IRQ_ALL)?;

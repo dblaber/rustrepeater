@@ -480,16 +480,24 @@ C0                                # GetStatus
 
 ---
 
-## 12. CAD is absent on this clone
+## 12. CAD works — the old "absent" verdict was SetFS
 
-Verified with `rr-spike --cad`:
+The 2026-11-22 probe concluded CAD was stripped because the chip sat in
+FS (`status & 0x70 == 0x40`) with a zero IRQ. That is exactly what
+**SetFS** does: `0xC1` is SetFS, not SetCAD.
 
-- `SetCadParams 0x91` and `SetCAD 0xC1` are accepted (busy releases).
-- Neither `CADDone` (`0x0080`) nor `CadDetected` (`0x0100`) ever fires —
-  not in IRQ, not on DIO1. Mode remains FS (`status & 0x70 == 0x40`).
-- Therefore Phase-2 slot scanning must use **time-sliced RX dwell**, not
-  CAD. `RxDone` is sync-word filtered and self-classifies the protocol.
-- Do not re-probe CAD on this unit; it is a stripped SX1261 die.
+- Correct opcodes: `SetCadParams 0x88`, `SetCAD 0xC5` (RadioLib, openhop
+  LoRaRF and yayrf agree). Params are `[symbols, detPeak, detMin,
+  exitMode, timeout(24 bit)]`, issued from STBY.
+- Re-probe 2026-11-27, SF11/250, 8 symbols: `cad_done=50/50`,
+  `detected=10` in 10 s, `avg_visit=101 ms` over CH341 (commands are
+  sub-ms; the time is the CAD window plus the chip's ~2-symbol tail).
+- `exit_mode=0x00` = back to STBY_RC after CAD; `0x01` = CAD_RX, drop
+  straight into receive on detection (observed live).
+- A multi-slot scan is viable only when its whole cycle fits inside the
+  shortest preamble (MeshCore SF7/62.5: 32 symbols = 65.5 ms), so the
+  planner must use 1-symbol CAD on the SF11 slot. The post-detection RX
+  path bypasses our `0x88/0x11/0x0736` re-arm and still needs a probe.
 
 RX duty-cycle (`0x94`) exists but is not the slot-scan mechanism; use it
 only as a later power-saving option.

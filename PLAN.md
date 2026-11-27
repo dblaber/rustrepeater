@@ -205,19 +205,28 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     - Every Get* is bracketed by the `[11 00 00]` filler and clocks
       EXACTLY `out+read+1` IN bytes; longer reads wedge MISO. With the
       0x43FF clear mask and this framing the post-TX wedge is gone.
- 17. **CAD is absent on this clone** (`rr-spike --cad`, 2026-11-22):
-    SetCADParams 0x91 + SetCAD 0xC1 are accepted (busy releases,
-    enter_cad ≈ 4.3 ms) but NO CADDone/CadDetected ever fires — not in
-    the IRQ register (raw stays 0x0000), not on DIO1 — and GetStatus mode
-    sits at 0x40 (FS) forever. The chip is an SX1261 die with the CAD
-    engine stripped, like its missing GetVersion (§1.3-7). **Slot scan
-    therefore uses time-sliced RX dwell instead of CAD**: RxDone only
-    fires for the slot's sync word, so per-slot RX is self-classifying
-    (Meshtastic 0x344 vs MeshCore word can even share one dwell if
-    SF/BW/freq match); mode-switch cost standby→SetRx is ~5-10 ms over
-    USB, acceptable against ≥1 s dwells. RX-duty-cycle 0x94 remains a
-    later power-saving option. (exit-to-RX-on-CAD, the ideal path, is
-    unavailable — no USB turnaround was ever in the loop.)
+ 17. **CAD works; §1.3-17's "absent" verdict was our own SetFS byte**
+    (retracted 2026-11-27). The 2026-11-22 probe sent `0xC1` for SetCAD,
+    but `0xC1` is **SetFS**; the datasheet/RadioLib value is **0xC5**
+    (SetCadParams **0x88**, params `[symbols, detPeak, detMin,
+    exitMode, timeout24]`). `enter_cad` also had those fields in the
+    wrong order. Re-probed with the right bytes at SF11/250, 8 symbols:
+    `cad_done=50/50`, `detected=10` in 10 s, `avg_visit=101 ms`
+    (commands 2.9 ms; ~8.1 ms/symbol + ~36 ms fixed TCXO/XOSC restart).
+    `exit_mode=0x01` (CAD_RX) observed live detections. **Consequences:**
+    (a) the time-sliced dwell was a consequence of the wrong verdict,
+    not a hardware limit — a yayrf-style CAD_RX scan is the better
+    multi-slot shape **iff** its cycle fits inside the shortest preamble
+    (SF7/62.5 preamble 32 symbols = 65.5 ms) — but the cheapest
+    1-symbol visit measures 44.7 ms here, so a two-slot cycle is ~83 ms,
+    *above* the SF7 preamble. It catches only a share of SF7 preambles
+    until the ~36 ms TCXO/XOSC restart is removed (next probe), so it
+    does not replace the dwell on air yet; (b) post-detection the chip
+    enters RX itself, bypassing the
+    clone's `0x88/0x11/0x0736` re-arm, so that hand-off must be proved
+    before the scan loop is replaced; (c) RX duty-cycle 0x94 stays a
+    power option, not the slot-scan mechanism. The existing dwell mode
+    remains the fallback until the scanner tests green.
 
 ---
 

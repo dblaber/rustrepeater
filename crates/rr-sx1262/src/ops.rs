@@ -11,11 +11,15 @@ pub const OP_SET_STANDBY: u8 = 0x80;
 pub const OP_SET_TX: u8 = 0x83;
 pub const OP_SET_RX: u8 = 0x82;
 /// Start channel activity detection (datasheet §13.5; enters CAD mode).
-pub const OP_SET_CAD: u8 = 0xC1;
+/// **0xC5, not 0xC1** — 0xC1 is SetFS, which is what the old CAD probe
+/// actually sent (see fact 13 / 2026-11-27 correction).
+pub const OP_SET_CAD: u8 = 0xC5;
 pub const OP_SET_SLEEP: u8 = 0x84;
 pub const OP_SET_PA_CONFIG: u8 = 0x95;
 pub const OP_SET_RX_DUTY_CYCLE: u8 = 0x94;
-pub const OP_SET_CAD_PARAMS: u8 = 0x91;
+/// SetCadParams: `[symbols, detPeak, detMin, exitMode, timeout(24)]`.
+/// **0x88, not 0x91** (RadioLib/openhop `setCadParams`).
+pub const OP_SET_CAD_PARAMS: u8 = 0x88;
 pub const OP_SET_PACKET_TYPE: u8 = 0x8A;
 pub const OP_SET_MODULATION: u8 = 0x8B;
 pub const OP_SET_PACKET_PARAMS: u8 = 0x8C;

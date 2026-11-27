@@ -1386,103 +1386,152 @@ fn probe_inlen() {
     }
 }
 
-/// Phase-2 CAD feasibility (PLAN §6 USB-latency risk): how fast does CAD
-/// cycle on this clone over CH341, do CadDone/CadDetected fire against live
-/// LongFast traffic, and does exit-to-RX-on-sync-word deliver a decoded
-/// frame without a USB turnaround in the critical path?
+/// 2026-11-27 CAD re-probe. The 2026-11-22 "CAD is stripped on this clone"
+/// verdict sent **0xC1** as SetCAD — but 0xC1 is SetFS. That is why the chip
+/// sat in FS (mode 0x40) with a zero IRQ and no CAD IRQ ever latched: it was
+/// doing exactly what SetFS asks. Datasheet/RadioLib SetCAD is **0xC5** and
+/// SetCadParams is **0x88**. This probe asks the two questions the old one
+/// answered "no" to, with the right bytes:
+///
+///   A) does CAD_DONE/CAD_DETECTED latch, and what does one visit cost over
+///      CH341 (yayrf measures ~1 ms/visit on real SPI and a 33 ms two-slot
+///      cycle on a T114 — USB and this clone are the open question);
+///   B) does exit-to-RX (CAD_RX) deliver decoded frames from live air, which
+///      is the whole basis of a yayrf-style scan.
 fn probe_cad<B: LoraBus>(radio: &mut Sx1262<B>, secs: u64) {
-    use rr_sx1262::{IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_RX_DONE};
-    radio.set_payload_len(0xFF).ok();
-    println!("== CAD probe: {secs} s total, SF11/250k (8-sym cycle ≈ 66 ms) ==");
+    use rr_sx1262::{
+        IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_RX_DONE, IRQ_TIMEOUT,
+    };
 
-    // A) CAD-loop mode (exit 0x02): cycle cadence + detection rate.
-    let t_enter = Instant::now();
-    if let Err(e) = radio.enter_cad(8, 0x02, 0, 0, 0) {
-        println!("[FAIL] enter_cad: {e}");
-        return;
-    }
-    println!("enter_cad took {:?} (busy+USB)", t_enter.elapsed());
+    radio.set_payload_len(0xFF).ok();
+    let sf = 11u8; // bring-up air is LongFast SF11/250
+    let det_peak = sf + 13; // AN1200.48: 1-2 below RadioLib's table
+                            // Encoded RadioLib count: 0=1, 1=2, 2=4, 3=8, 4=16 symbols. Env knob is
+                            // for the CAD planner measurement (a lab probe, not a product path).
+    let sym_code: u8 = std::env::var("RR_CAD_SYM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x03);
+    let sym_us = (10_000u64 << sf) / 2500; // 250 kHz -> 8192 us at SF11
+    println!("== CAD re-probe: SetCAD 0xC5 / SetCadParams 0x88, SF{sf}/250k, {secs} s ==");
+
+    // A) CAD completion liveness. One-shot CAD, exit to standby, re-armed by
+    // hand each time; the loop is the scan visit in miniature.
     let t0 = Instant::now();
-    let (mut cycles, mut dets) = (0u32, 0u32);
-    let (mut last_cycle, mut sum_cycle) = (None::<Instant>, 0.0f64);
-    let (mut dio_edges, mut dio_prev) = (0u32, radio.bus().gpio_read(6).unwrap_or(false));
-    let mut raw_seen: Vec<u16> = Vec::new();
-    while t0.elapsed() < Duration::from_secs(secs / 2) {
-        let irq = radio.irq_status().unwrap_or(0);
-        if irq != 0 && raw_seen.len() < 8 && !raw_seen.contains(&irq) {
-            raw_seen.push(irq);
+    let (mut visits, mut done, mut dets) = (0u32, 0u32, 0u32);
+    let mut sum = Duration::ZERO;
+    let mut enter_sum = Duration::ZERO;
+    while t0.elapsed() < Duration::from_secs((secs / 2).max(1)) && done < 50 {
+        let t = Instant::now();
+        let te = Instant::now();
+        if radio.enter_cad(sym_code, det_peak, 10, 0x00, 0).is_err() {
+            println!("[FAIL] enter_cad errored");
+            return;
         }
-        let dio = radio.bus().gpio_read(6).unwrap_or(false);
-        if dio && !dio_prev {
-            dio_edges += 1;
-        }
-        dio_prev = dio;
-        if irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED) != 0 {
-            cycles += 1;
-            if irq & IRQ_CAD_DETECTED != 0 {
-                dets += 1;
+        enter_sum += te.elapsed();
+        let mut irq = 0u16;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            irq = radio.irq_status().unwrap_or(0);
+            if irq & IRQ_CAD_DONE != 0 {
+                break;
             }
-            if let Some(l) = last_cycle {
-                sum_cycle += l.elapsed().as_secs_f64();
-            }
-            last_cycle = Some(Instant::now());
-            radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if irq & IRQ_CAD_DONE != 0 {
+            done += 1;
+        }
+        if irq & IRQ_CAD_DETECTED != 0 {
+            dets += 1;
+        }
+        sum += t.elapsed();
+        visits += 1;
+        radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
     }
     let st = radio.get_status().unwrap_or(0);
     println!(
-        "CAD-loop: cycles={cycles} detections={dets} avg={:.1} ms mode={:#04x} dio_edges={dio_edges} raw_irq={raw_seen:04X?}",
-        if cycles > 1 {
-            sum_cycle / (cycles - 1) as f64 * 1000.0
+        "one-shot CAD: visits={visits} cad_done={done} detected={dets} avg_visit={:.1} ms avg_enter={:.1} ms mode={:#04x}",
+        if visits > 0 {
+            sum.as_secs_f64() * 1000.0 / visits as f64
+        } else {
+            0.0
+        },
+        if visits > 0 {
+            enter_sum.as_secs_f64() * 1000.0 / visits as f64
         } else {
             0.0
         },
         st & 0x70
     );
-    let cad_alive = cycles >= 5;
-    step("CAD cycles observed (SetCAD 0xC1 implemented)", cad_alive);
-    if !cad_alive {
+    step(
+        "CAD_DONE latches (SetCAD 0xC5, SetCadParams 0x88)",
+        done >= 5,
+    );
+    if done < 5 {
         return;
     }
 
-    // B) Exit to RX on sync-word valid (0x01): detection must hand us a
-    // decodable frame; the mode switch is chip-internal (no USB in path).
-    let (mut det, mut rxdone, mut hdr_ok) = (0u32, 0u32, 0u32);
-    let mut det_t = None::<Instant>;
-    radio.standby_rc().ok();
-    radio.enter_cad(8, 0x01, 0, 0, 0).ok();
+    // B) Exit to RX on detection. If a preamble is caught, the copy carries
+    // RSSI/SNR and a decodable header; that is the scanner's whole value.
+    let rx_ticks = ((sym_us * 8 * 64) / 1000) as u32;
+    let (mut frames_seen, mut frames_decoded) = (0u32, 0u32);
     let t1 = Instant::now();
-    while t1.elapsed() < Duration::from_secs(secs - secs / 2) {
-        let irq = radio.irq_status().unwrap_or(0);
-        if irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED) != 0 {
-            if irq & IRQ_CAD_DETECTED != 0 {
-                det += 1;
-                det_t = Some(Instant::now());
-            }
-            radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+    while t1.elapsed() < Duration::from_secs((secs - secs / 2).max(1)) {
+        if radio
+            .enter_cad(sym_code, det_peak, 10, 0x01, rx_ticks)
+            .is_err()
+        {
+            println!("[FAIL] enter_cad (CAD_RX) errored");
+            return;
         }
-        if irq & (IRQ_RX_DONE | IRQ_CRC_ERROR) != 0 {
-            rxdone += 1;
-            if let Some(dt) = det_t.take() {
-                println!("  detect->rxdone {:?}", dt.elapsed());
+        // Wait for the CAD verdict, or its own 8-symbol cost plus slack.
+        let cad_by = Instant::now() + Duration::from_millis(sym_us * 8 / 1000 + 300);
+        let mut irq = 0u16;
+        while Instant::now() < cad_by {
+            irq = radio.irq_status().unwrap_or(0);
+            if irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED) != 0 {
+                break;
             }
-            radio.standby_rc().ok();
-            let (len, off) = radio.rx_buffer_status().unwrap_or((0, 0));
-            if let Ok(f) = radio.read_buffer(off, len.max(1) as usize) {
-                if rr_meshtastic::RadioHeader::decode(&f).is_some() {
-                    hdr_ok += 1;
-                    println!("  cad->rx frame {len} B header OK");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+        if irq & IRQ_CAD_DETECTED == 0 {
+            continue; // silent visit; next one
+        }
+        frames_seen += 1;
+
+        // The chip is in RX now; wait for a frame (255 B of SF11/250 is ~3.7 s).
+        let rx_by = Instant::now() + Duration::from_millis(sym_us * 300 / 1000 + 4000);
+        loop {
+            if Instant::now() > rx_by {
+                break;
+            }
+            let st = radio.irq_status().unwrap_or(0);
+            if st & IRQ_RX_DONE != 0 {
+                let (len, off) = radio.rx_buffer_status().unwrap_or((0, 0));
+                if let Ok(f) = radio.read_buffer(off, len.max(1) as usize) {
+                    if rr_meshtastic::RadioHeader::decode(&f).is_some() {
+                        frames_decoded += 1;
+                        println!("  cad->rx frame {len} B header OK");
+                    }
                 }
+                radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+                break;
             }
-            radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
-            radio.enter_cad(8, 0x01, 0, 0, 0).ok();
+            if st & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR | IRQ_TIMEOUT) != 0 {
+                radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
-    println!("exit-to-RX: detections={det} rxdone={rxdone} headers_ok={hdr_ok}");
+    println!("exit-to-RX: detections={frames_seen} headers_ok={frames_decoded}");
     step(
-        "CAD exit-to-RX delivers decoded frames (slot-scan viable)",
-        hdr_ok > 0,
+        "CAD exit-to-RX observed detection (scan viable)",
+        frames_seen > 0,
+    );
+    step(
+        "CAD exit-to-RX delivered a decodable frame",
+        frames_decoded > 0,
     );
 }

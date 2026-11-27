@@ -426,11 +426,13 @@ mod tests {
     }
 
     #[test]
-    fn cad_never_fires_on_this_clone() {
-        // Fact 13: SetCAD is accepted and nothing ever comes back. If the sim
-        // answered CAD, a CAD-based scheduler could pass here and die on air.
+    fn cad_is_not_modelled_yet() {
+        // The 2026-11-22 verdict (fact 13) is retracted: it was our own
+        // SetFS byte, not the clone. The sim has not learned CAD yet, so it
+        // still answers nothing — that keeps a CAD scheduler from passing
+        // here and dying on air. Replace this test when CAD_RX is modelled.
         let mut r = radio("cad", 0, 20.0, &airframe(0x24B4));
-        r.enter_cad(8, 0x01, 0, 0, 0).expect("enter cad");
+        r.enter_cad(0x03, 24, 10, 0x01, 0).expect("enter cad");
         std::thread::sleep(Duration::from_millis(20));
         let irq = r.irq_status().unwrap();
         assert_eq!(irq & (IRQ_CAD_DONE | IRQ_CAD_DETECTED), 0, "{irq:#06x}");
