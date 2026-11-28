@@ -63,6 +63,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 | `GET /api/nodes?n=` | neighbours heard (MeshCore adverts, Meshtastic headers) |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
 | `GET /api/config/effective` | what the config *derives to*: dwell, preamble, sync word, coverage, CAD plan, duty, channel hashes |
+| `GET /api/config/slots` | the scan plan as editable slot drafts, each with what it derives to |
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
@@ -130,6 +131,66 @@ curl -s -X POST localhost:8080/api/config/apply    --data-binary @new.toml | jq
   `restart_required: true`. It refuses with `409 {"code":"secret_loss"}` when the
   candidate drops a secret the running config holds — override with
   `?allow_secret_loss=true` if that is genuinely the intent.
+
+### The slot editor
+
+```sh
+curl -s localhost:8080/api/config/slots | jq '.data.slots[] | {name, draft, dwell: .effective.dwell_ms}'
+curl -s localhost:8080/api/config/slots?base=true --get --data-urlencode "toml@candidate.toml" | jq
+
+# Build the candidate from the drafts, read the diff, then hand the file to apply.
+curl -s -X POST localhost:8080/api/config/slots -H 'content-type: application/json' \
+     -d '{"slots":[
+            {"name":"longfast","protocol":"meshtastic","freq_hz":906875000,"bw_khz":250,"sf":11,"cr":5},
+            {"name":"meshcore-us","protocol":"meshcore","freq_hz":910525000,"bw_khz":62,"sf":7,"cr":5}
+          ]}' | jq '.data | {changed, restart_required, diff}'
+```
+
+`GET` answers the plan as one draft per slot, in scan order, read from **the file
+on disk** — the same text `POST /api/config/apply` would overwrite — so after an
+apply that nobody has restarted into, this answers the plan the *next* run will
+arm and `matches_running: false` says the live run is behind it. A file that no
+longer parses falls back to the plan this run armed with and says why in `note`,
+because the run that cannot start is exactly the run someone opens this page for.
+A draft carries only the keys the file actually set: an absent `sync_word` is what
+keeps a slot tracking its protocol (MeshCore on Meshtastic's `0x24B4` hears nothing
+at all, fact 30) and an absent `dwell_ms` is what keeps a dwell following the
+slot's own airtime — so posting a plan back untouched changes nothing about the
+slots it did not mention. Next to each draft, `effective` splits the two answers:
+`preamble`/`sync_word`/`ldro` are what the file said (a string, null when it said
+nothing) and `derived_*` is what the radio is told; `dwell_ms`,
+`airtime_128b_ms`, `rx_window_ms` and `coverage_pct` are the coverage model
+`coverage.rs` computes, the same numbers the startup banner prints.
+
+`POST` takes the whole plan and answers what applying it would do. Only the
+`[slot]`/`[[slots]]` region is rewritten — every other table keeps its bytes,
+comments included — and inside it a key whose value did not move keeps the text
+the file used for it, so `freq_hz = 906_875_000` and `sync_word = 0x1424` come
+back unchanged and the diff lists only what was actually edited. The blocks
+themselves are rebuilt from the canonical key set, so a comment sitting *between*
+two slot blocks leaves with them, visibly, in the diff. A plan interleaved with
+another table (`[duty]` between two slot blocks) is refused with 400 rather than
+flattened, and so is a file with no slot block at all: guessing where one goes is
+not this endpoint's call.
+
+* The candidate then goes through `validate`'s checks, so a MeshCore slot on
+  `sync_word = 0x24B4` is a **400** here and never a file — and the refusal still
+  carries `new_toml`, `diff` and the per-slot view, because that is the text the
+  operator has to fix.
+* It **writes nothing**. `apply` owns the `.bak`, the file mode and the
+  `restart_required` answer; a second writer would be a second set of those rules.
+* `changed: false` means the file already says exactly this plan, and then
+  `restart_required` is false too. Because an untouched key keeps the file's own
+  text, that is a byte-for-byte no-op — `906_875_000` and `0x1424` are not turned
+  into decimals. The one thing that does move itself is `ldro`: the driver knows
+  only `auto|on|off` in lower case, so a file that wrote `"Auto"` gets that one
+  line normalised, and the diff says so.
+* No config file behind the run (`--config` was not a file, or the run came from
+  the fabric's derived config) answers **409** — post the text you mean to edit as
+  `base_toml` and the same call works. A posted `base_toml` is the text that gets
+  rewritten, but the diff is still against the **file on disk**, because that is
+  what `apply` will overwrite: a stale buffer shows up as the change it would make
+  to the file, not as a no-op.
 
 ## `GET /api/events` — the live stream
 

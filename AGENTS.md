@@ -43,8 +43,23 @@ histogram; a failed packet-status read is skipped, never stored as 0 dBm) — th
 is no active sweep endpoint, because that would be the HTTP thread doing radio
 work. The SPA landed 2026-11-27 too (`ui/`, embedded by `web/assets.rs` —
 `cargo run -p rr-daemon` serves the dashboard with no extra files): Vite +
-React + TypeScript, hand-rolled CSS, routes `/` `/events` `/nodes` `/tx` `/config`.
-See *The UI* below.
+React + TypeScript, hand-rolled CSS, routes `/` `/events` `/nodes` `/tx` `/config`. **`/api/config/slots` landed on top of
+it** (`web/slots_api.rs`): GET answers the scan plan as editable per-slot drafts
+with what each derives to (dwell, airtime, RX window, coverage — the same numbers
+the banner prints), POST rebuilds only the `[slot]`/`[[slots]]` region of the file
+from the plan it is given and answers the unified diff, `changed` and
+`restart_required` — and writes nothing, because `apply` owns the `.bak`, the file
+mode and the single write path. A key whose value did not move keeps the file's own text, so
+posting a plan back untouched is a byte-for-byte no-op; a region interleaved with
+another table is refused rather than flattened; and the candidate goes through the
+same `Config::validate` (a MeshCore slot on `0x24B4` is a 400 that still carries
+`new_toml` and the diff, because that is the text the operator has to fix). **The
+base is the file on disk, not `api.running_text`** — `apply` writes the file and
+never reloads the loop, so both handlers re-read the file, diff against it and
+answer `matches_running` the way `GET /api/config` does (`false` = a restart is
+pending); rebuilding from the startup text would put a replaced slot region back
+over the operator's new file. A file that no longer parses falls back to the
+running plan with a one-line `note` naming the error. See *The UI* below.
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD appeared absent (fact 13; **retracted

@@ -30,6 +30,8 @@ axum = { version = "0.8.9", features = ["ws"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time", "macros"] }
 futures-util = "0.3.34"
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+toml_edit = "0.22"
+similar = "2"
 
 [dev-dependencies]
 http-body-util = "0.1.5"

@@ -348,7 +348,7 @@ pub async fn validate(Query(q): Query<ValidateQ>, body: axum::body::Bytes) -> Re
 }
 
 /// Parse, validate, then look for the things that are legal and still wrong.
-fn check(text: &str) -> Result<(Config, Vec<String>), String> {
+pub(crate) fn check(text: &str) -> Result<(Config, Vec<String>), String> {
     let cfg: Config = toml::from_str(text).map_err(|e| format!("{e}"))?;
     cfg.validate().map_err(|e| format!("{e:#}"))?;
     let mut warnings = Vec::new();

@@ -6,7 +6,8 @@
 //! *reader* of the same views the companion socket serves ([`Shared`]) or a
 //! writer of the same two parked requests (`send`, `shutdown`) that the loop
 //! picks up between dwells. That is also why `POST /api/config/apply` answers
-//! `restart_required` instead of pretending it retuned a live run.
+//! `restart_required` instead of pretending it retuned a live run, and why
+//! [`slots_api`] hands back a diff and a candidate file instead of retuning one.
 //!
 //! The read endpoints are thin adapters over [`crate::server::dispatch`], so the
 //! socket (`rr-cli ctl`) and the API cannot drift apart: one implementation,
@@ -20,6 +21,7 @@ mod assets;
 mod config_api;
 mod live;
 mod openapi;
+mod slots_api;
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -55,6 +57,9 @@ pub const ROUTES: &[(&str, Method)] = &[
     ("/api/config/effective", Method::GET),
     ("/api/config/validate", Method::POST),
     ("/api/config/apply", Method::POST),
+    // The scan plan as editable drafts, and the diff a new plan would make.
+    ("/api/config/slots", Method::GET),
+    ("/api/config/slots", Method::POST),
 ];
 
 /// What a handler may reach: the engine's views, the config it is running, the
@@ -168,6 +173,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/config/effective", get(config_api::effective))
         .route("/config/validate", post(config_api::validate))
         .route("/config/apply", post(config_api::apply))
+        .route(
+            "/config/slots",
+            get(slots_api::get_slots).post(slots_api::post_slots),
+        )
         .route_layer(auth);
     Router::new()
         .route("/", get(index))

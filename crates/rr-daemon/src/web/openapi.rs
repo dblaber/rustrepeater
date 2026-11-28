@@ -199,6 +199,72 @@ pub fn doc(token_required: bool) -> Value {
                         "content": {"application/json": {"schema": error}}}
             }}}),
         ),
+        (
+            "/api/config/slots",
+            json!({"get": {
+            "summary": "The scan plan as editable slot drafts, with what each one derives to",
+            "description": "`GET /api/config` answers the file's text; this answers the same plan as one object per slot, so an editor can show it without parsing TOML. It reads the **file on disk** — the same text `POST /api/config/apply` would overwrite — so after an apply that has not been restarted into you get the plan the next run will arm, and `matches_running: false` says the current run is behind it. A file that no longer parses falls back to the plan this run armed with and explains itself in `note`. A draft carries only the keys that were actually set: an absent `sync_word` is what keeps a slot tracking its protocol (a MeshCore slot on Meshtastic's sync word hears nothing at all), and an absent `dwell_ms` is what keeps a dwell following the slot's own airtime. Posting a plan back therefore changes nothing about the slots it did not touch. Per-slot `effective` is the derived answer; inside it, `preamble`/`sync_word`/`ldro` are what the file said (null when it said nothing) and `derived_*` is what the radio is told. The plan-wide `effective` is the same view `GET /api/config/effective` gives.",
+            "parameters": [
+                {"name": "base", "in": "query", "schema": {"type": "boolean", "default": false},
+                 "description": "Describe the TOML in `toml` instead of the file on disk."},
+                {"name": "toml", "in": "query", "schema": {"type": "string"},
+                 "description": "Text to describe; required with `base=true`, and it must validate."}
+            ],
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "source": {"type": ["string", "null"], "description": "The file this run loaded, null when it did not come from one."},
+                    "rewritable": {"type": "boolean", "description": "Whether POST has a region to rewrite."},
+                    "matches_running": {"type": ["boolean", "null"], "description": "Whether the file still says what this run armed with. `false` is a pending restart, not an error; `null` when there is no file."},
+                    "is_fabric": {"type": "boolean", "description": "True when `[[radios]]` is configured: the plan is the whole file's, shared by every radio's API."},
+                    "radios": {"type": "array", "items": {"type": "object"}},
+                    "frame_bytes": {"type": "integer", "description": "The frame size airtime and coverage are modelled at."},
+                    "cycle_ms": {"type": "integer", "description": "One round of the plan: dwells plus switch overhead."},
+                    "note": {"type": ["string", "null"]},
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}},
+                    "effective": {"$ref": "#/components/schemas/Effective"}}})),
+                "400": {"description": "`base=true` with no `toml`, or text that does not validate",
+                        "content": {"application/json": {"schema": error}}}
+            }},
+            "post": {
+            "summary": "Rewrite the slot region from a full plan and answer the diff — writes nothing",
+            "description": "`slots` replaces the whole plan, in scan order: the first slot becomes `[slot]` (the primary) and the rest `[[slots]]`. The text it rewrites is the **file on disk** unless `base_toml` is posted, and the diff is against that file too, because that is what `apply` will overwrite — `matches_running: false` says the run itself is behind the file. Only the `[slot]`/`[[slots]]` region is touched — every other table keeps its bytes, comments included — and inside it a key whose value did not move keeps the text the file used for it, so `freq_hz = 906_875_000` and `sync_word = 0x1424` survive the round trip and the diff contains only what was actually changed. The blocks themselves are rebuilt from the canonical key set, so a comment sitting between two slot blocks leaves with them; the diff shows it going. A region interleaved with other tables is refused rather than flattened. The result goes through the same checks as `POST /api/config/validate`, and a refusal still answers with the candidate file and the diff, because that is the text the operator has to fix. Writing is `POST /api/config/apply`'s job: this endpoint has no write path at all, and `changed: false` means the file already says exactly this.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "slots": {"type": "array", "minItems": 1, "items": {"$ref": "#/components/schemas/SlotDraft"}},
+                    "base_toml": {"type": "string", "description": "The text to rewrite; defaults to the file on disk, which may be ahead of this run."}
+                },
+                "required": ["slots"]
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "description": "The plan is valid; nothing was written.", "properties": {
+                    "changed": {"type": "boolean", "description": "False when the file already says exactly this plan."},
+                    "restart_required": {"type": "boolean", "description": "A new plan is a new run: the scan loop keeps the config it armed with."},
+                    "matches_running": {"type": ["boolean", "null"], "description": "Whether the file this candidate is based on still says what the live run is doing."},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
+                    "new_toml": {"type": "string", "description": "The candidate file: hand it to POST /api/config/apply."},
+                    "diff": {"type": "string", "description": "Unified diff, `running` against `proposed` — the file on disk against the candidate, even when `base_toml` was posted."},
+                    "note": {"type": ["string", "null"]},
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}},
+                    "effective": {"$ref": "#/components/schemas/Effective"}}})),
+                "400": {"description": "A draft that cannot be a slot, a file whose slot region cannot be replaced safely, or a plan `Config::validate` refuses. Once the file was reached the refusal is the flat error envelope with the preview beside the reason: the text to fix travels with the complaint.",
+                        "content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {
+                                "ok": {"type": "boolean", "examples": [false]},
+                                "error": {"type": "string", "description": "Why the plan was refused; `Config::validate`'s own words when the rewrite got that far."},
+                                "changed": {"type": "boolean", "description": "Whether the candidate differs from the file on disk — true even for a refused plan."},
+                                "matches_running": {"type": ["boolean", "null"], "description": "Whether that file still says what the live run is doing."},
+                                "new_toml": {"type": "string", "description": "The candidate that was refused, so the fix is an edit and not a guess."},
+                                "diff": {"type": "string"},
+                                "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}}
+                            },
+                            "required": ["ok", "error"]
+                        }}}},
+                "409": {"description": "This run has no config file to rewrite and no `base_toml` was posted",
+                        "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
     ] {
         for (verb, op) in ops.as_object().expect("operations") {
             let mut entry = paths
@@ -214,6 +280,158 @@ pub fn doc(token_required: bool) -> Value {
         }
     }
 
+    // The schemas are their own expansion: one `json!` holding the paths *and*
+    // every schema runs out of macro recursion budget, and the two are separate
+    // questions anyway — the paths are what this function assembles, the schemas
+    // are the vocabulary the paths speak.
+    let components = json!({
+        "schemas": {
+            "LogEvent": {
+                "type": "object",
+                "properties": {
+                    "seq": {"type": "integer", "description": "Monotonic cursor, 1-based"},
+                    "ts": {"type": "integer", "description": "Unix seconds"},
+                    "kind": {"type": "string", "examples": ["rx-mt", "rx-mc", "tx", "tx-err"]},
+                    "line": {"type": "string", "description": "The same text the daemon prints"}
+                },
+                "required": ["seq", "ts", "kind", "line"]
+            },
+            "SlotRow": {
+                "type": "object",
+                "description": "One slot's plan and counters. `sync_word` is on every row because a slot on a foreign sync word reports rx=0 with no error at all.",
+                "properties": {
+                    "name": {"type": "string"},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "freq_hz": {"type": "integer"},
+                    "sf": {"type": "integer"},
+                    "bw_khz": {"type": "integer"},
+                    "cr": {"type": "integer"},
+                    "ldro": {"type": "string", "enum": ["on", "off", "auto"]},
+                    "sync_word": {"type": "integer"},
+                    "preamble": {"type": "integer"},
+                    "dwell_ms": {"type": "integer"},
+                    "rx": {"type": "integer"},
+                    "tx": {"type": "integer"},
+                    "tx_ms": {"type": "integer"},
+                    "active": {"type": "boolean", "description": "The slot being dwelled in right now"},
+                    "duty_used_ms": {"type": "integer"},
+                    "duty_budget_ms": {"type": "integer"},
+                    "signal": {"$ref": "#/components/schemas/SignalView"}
+                }
+            },
+            "SignalView": {
+                "type": "object",
+                "description": "What arriving frames measured — not a noise sweep. A failed packet-status read is skipped, never recorded as 0 dBm.",
+                "properties": {
+                    "samples": {"type": "integer"},
+                    "rssi_last": {"type": ["integer", "null"], "description": "dBm"},
+                    "rssi_min": {"type": ["integer", "null"]},
+                    "rssi_max": {"type": ["integer", "null"]},
+                    "snr_last": {"type": ["number", "null"], "description": "dB"},
+                    "snr_min": {"type": ["number", "null"]},
+                    "snr_max": {"type": ["number", "null"]},
+                    "rssi_hist": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "16 buckets of 4 dB from −124 dBm"
+                    }
+                }
+            },
+            "Neighbour": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "proto": {"type": "string"},
+                    "name": {"type": ["string", "null"], "description": "From an advert: a claim, not a verified identity"},
+                    "kind": {"type": ["string", "null"]},
+                    "heard": {"type": "integer"},
+                    "last_seen": {"type": "integer"},
+                    "rssi": {"type": ["integer", "null"]},
+                    "snr4": {"type": ["integer", "null"], "description": "Quarter-dB"},
+                    "lat": {"type": ["number", "null"]},
+                    "lon": {"type": ["number", "null"]}
+                }
+            },
+            "SlotDraft": {
+                "type": "object",
+                "description": "One slot exactly as the file states it. Absent optional keys are derived by the daemon at startup, and that is the point: an editor that filled them in would freeze today's answer into the file. Unknown keys are refused rather than ignored, so a typo cannot silently drop a setting.",
+                "properties": {
+                    "name": {"type": "string"},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "freq_hz": {"type": "integer", "description": "Hz, not MHz."},
+                    "bw_khz": {"type": "integer", "description": "kHz; 62 means 62.5 like the config file does."},
+                    "sf": {"type": "integer", "minimum": 5, "maximum": 12},
+                    "cr": {"type": "integer", "minimum": 5, "maximum": 8},
+                    "preamble": {"type": ["integer", "null"], "description": "Omit it and Meshtastic uses 16; MeshCore uses 32 at SF<=8 and 16 above."},
+                    "sync_word": {"type": ["integer", "null"], "description": "The 0x0740 register value: 0x24B4 Meshtastic, 0x1424 MeshCore. Omit it and it follows `protocol`."},
+                    "ldro": {"type": ["string", "null"], "enum": ["auto", "on", "off"], "description": "Lower-case on the wire; an accepted value spelled another way (`\"Auto\"`) is answered as a one-line change to the spelling the driver implements."},
+                    "dwell_ms": {"type": ["integer", "null"], "description": "Omit it and it is derived: airtime of a 128-byte frame plus headroom."},
+                    "radio": {"type": ["string", "null"], "description": "Which radio scans it; omit it for the primary."},
+                    "duty_pct": {"type": ["integer", "null"], "description": "Omit it for `[duty] budget_pct`."}
+                },
+                "required": ["name", "protocol", "freq_hz", "bw_khz", "sf", "cr"]
+            },
+            "SlotView": {
+                "type": "object",
+                "description": "A draft plus the truth about it: what the daemon will arm, and what that means for RX coverage of the scan cycle.",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "primary": {"type": "boolean", "description": "The first slot: the one written as `[slot]`."},
+                    "name": {"type": "string", "description": "The draft's own fields are mirrored at this level too, so a table can render without unwrapping `draft`."},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "freq_hz": {"type": "integer"},
+                    "sf": {"type": "integer"},
+                    "bw_khz": {"type": "integer"},
+                    "cr": {"type": "integer"},
+                    "radio": {"type": ["string", "null"], "description": "Resolved against `[radio] name`, null when there is no file to resolve it from."},
+                    "duty_pct": {"type": ["integer", "null"], "description": "Resolved against `[duty] budget_pct`."},
+                    "draft": {"$ref": "#/components/schemas/SlotDraft"},
+                    "effective": {
+                        "type": "object",
+                        "properties": {
+                            "preamble": {"type": ["string", "null"], "description": "A string, and null when unset, so a derived 16 cannot be read as a set 16."},
+                            "derived_preamble": {"type": "integer"},
+                            "sync_word": {"type": ["string", "null"], "description": "As written, hex."},
+                            "derived_sync_word": {"type": "string", "examples": ["0x24B4", "0x1424"]},
+                            "ldro": {"type": ["string", "null"]},
+                            "derived_ldro": {"type": "string", "enum": ["on", "off", "auto"]},
+                            "dwell_ms": {"type": "integer", "description": "Always the derived one: the dwell a slot can never not have."},
+                            "airtime_128b_ms": {"type": "integer"},
+                            "airtime_preamble_ms": {"type": "integer", "description": "Preamble only: the shortest frame that can be detected."},
+                            "rx_window_ms": {"type": "integer", "description": "dwell - airtime: where a frame may start and still be heard."},
+                            "coverage_pct": {"type": "number", "description": "rx_window / cycle: the share of the scan cycle this slot can hear."},
+                            "blind": {"type": "boolean", "description": "True when the dwell cannot hold a modelled frame at all."}
+                        }
+                    }
+                }
+            },
+            "Effective": {
+                "type": "object",
+                "description": "The derived plan: what the radio will be told, not what the file happened to spell.",
+                "properties": {
+                    "scan": {"type": "string", "enum": ["dwell", "cad"]},
+                    "role": {"type": "string"},
+                    "slots": {"type": "array", "items": {"type": "object"}},
+                    "coverage": {"type": "object"},
+                    "cad": {"type": "object"},
+                    "channels": {"type": "array", "items": {"type": "object"}}
+                }
+            }
+        },
+        "responses": {
+            "Unauthorized": {
+                "description": "Missing or incorrect bearer token",
+                "content": {"application/json": {"schema": error}}
+            }
+        },
+        "securitySchemes": {
+            "bearerAuth": {
+                "type": "http",
+                "scheme": "bearer",
+                "description": "The `[web] token` (or the variable named by `token_env`). Websocket clients may pass it as `?token=`."
+            }
+        }
+    });
     let mut doc = json!({
         "openapi": "3.1.0",
         "info": {
@@ -222,101 +440,7 @@ pub fn doc(token_required: bool) -> Value {
             "description": "One repeater run: its slots, what it has heard, and the two things it will do on request (transmit, stop). The scan loop owns the radio, so nothing here touches the chip directly."
         },
         "paths": paths,
-        "components": {
-            "schemas": {
-                "LogEvent": {
-                    "type": "object",
-                    "properties": {
-                        "seq": {"type": "integer", "description": "Monotonic cursor, 1-based"},
-                        "ts": {"type": "integer", "description": "Unix seconds"},
-                        "kind": {"type": "string", "examples": ["rx-mt", "rx-mc", "tx", "tx-err"]},
-                        "line": {"type": "string", "description": "The same text the daemon prints"}
-                    },
-                    "required": ["seq", "ts", "kind", "line"]
-                },
-                "SlotRow": {
-                    "type": "object",
-                    "description": "One slot's plan and counters. `sync_word` is on every row because a slot on a foreign sync word reports rx=0 with no error at all.",
-                    "properties": {
-                        "name": {"type": "string"},
-                        "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
-                        "freq_hz": {"type": "integer"},
-                        "sf": {"type": "integer"},
-                        "bw_khz": {"type": "integer"},
-                        "cr": {"type": "integer"},
-                        "ldro": {"type": "string", "enum": ["on", "off", "auto"]},
-                        "sync_word": {"type": "integer"},
-                        "preamble": {"type": "integer"},
-                        "dwell_ms": {"type": "integer"},
-                        "rx": {"type": "integer"},
-                        "tx": {"type": "integer"},
-                        "tx_ms": {"type": "integer"},
-                        "active": {"type": "boolean", "description": "The slot being dwelled in right now"},
-                        "duty_used_ms": {"type": "integer"},
-                        "duty_budget_ms": {"type": "integer"},
-                        "signal": {"$ref": "#/components/schemas/SignalView"}
-                    }
-                },
-                "SignalView": {
-                    "type": "object",
-                    "description": "What arriving frames measured — not a noise sweep. A failed packet-status read is skipped, never recorded as 0 dBm.",
-                    "properties": {
-                        "samples": {"type": "integer"},
-                        "rssi_last": {"type": ["integer", "null"], "description": "dBm"},
-                        "rssi_min": {"type": ["integer", "null"]},
-                        "rssi_max": {"type": ["integer", "null"]},
-                        "snr_last": {"type": ["number", "null"], "description": "dB"},
-                        "snr_min": {"type": ["number", "null"]},
-                        "snr_max": {"type": ["number", "null"]},
-                        "rssi_hist": {
-                            "type": "array",
-                            "items": {"type": "integer"},
-                            "description": "16 buckets of 4 dB from −124 dBm"
-                        }
-                    }
-                },
-                "Neighbour": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string"},
-                        "proto": {"type": "string"},
-                        "name": {"type": ["string", "null"], "description": "From an advert: a claim, not a verified identity"},
-                        "kind": {"type": ["string", "null"]},
-                        "heard": {"type": "integer"},
-                        "last_seen": {"type": "integer"},
-                        "rssi": {"type": ["integer", "null"]},
-                        "snr4": {"type": ["integer", "null"], "description": "Quarter-dB"},
-                        "lat": {"type": ["number", "null"]},
-                        "lon": {"type": ["number", "null"]}
-                    }
-                },
-                "Effective": {
-                    "type": "object",
-                    "description": "The derived plan: what the radio will be told, not what the file happened to spell.",
-                    "properties": {
-                        "scan": {"type": "string", "enum": ["dwell", "cad"]},
-                        "role": {"type": "string"},
-                        "slots": {"type": "array", "items": {"type": "object"}},
-                        "coverage": {"type": "object"},
-                        "cad": {"type": "object"},
-                        "channels": {"type": "array", "items": {"type": "object"}}
-                    }
-                }
-            },
-            "responses": {
-                "Unauthorized": {
-                    "description": "Missing or incorrect bearer token",
-                    "content": {"application/json": {"schema": error}}
-                }
-            },
-            "securitySchemes": {
-                "bearerAuth": {
-                    "type": "http",
-                    "scheme": "bearer",
-                    "description": "The `[web] token` (or the variable named by `token_env`). Websocket clients may pass it as `?token=`."
-                }
-            }
-        }
+        "components": components
     });
     if token_required {
         doc["security"] = json!([{"bearerAuth": []}]);
