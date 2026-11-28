@@ -43,7 +43,7 @@ histogram; a failed packet-status read is skipped, never stored as 0 dBm) — th
 is no active sweep endpoint, because that would be the HTTP thread doing radio
 work. The SPA landed 2026-11-27 too (`ui/`, embedded by `web/assets.rs` —
 `cargo run -p rr-daemon` serves the dashboard with no extra files): Vite +
-React + TypeScript, hand-rolled CSS, routes `/` `/events` `/nodes` `/tx` `/slots` `/channels` `/config`. **`/api/config/slots` landed on top of
+React + TypeScript, hand-rolled CSS, routes `/` `/events` `/snoop` `/metrics` `/nodes` `/tx` `/slots` `/channels` `/config`. **`/api/config/slots` landed on top of
 it** (`web/slots_api.rs`): GET answers the scan plan as editable per-slot drafts
 with what each derives to (dwell, airtime, RX window, coverage — the same numbers
 the banner prints), POST rebuilds only the `[slot]`/`[[slots]]` region of the file
@@ -85,6 +85,34 @@ prints a startup warning), because a key typed into a browser over cleartext is
 readable on the path — which is also why the dashboard carries a strict
 `Content-Security-Policy` (`script-src 'self'`, no inline script). `rename` and
 `remove` carry no key at all, and every refusal leaves the file byte-identical.
+
+**The snoop feed, metrics and the air pulse landed 2026-11-28.** `/api/snoop` +
+`/api/snoop/events` (`web/snoop_api.rs`) are a second ring beside the event log —
+`SNOOP_CAP = 5000` **structured** rows (`server::SnoopEntry`: airframe, slot, channel
+hash and name, `kind`, `decoded`, `dup`, addressing/flood path, rssi/snr, plaintext),
+pushed from the MT and MC RX paths beside the log line, because "which slot heard it"
+and "was it readable" cannot be parsed back out of prose. Its cursor is its own (never
+`LogEvent::seq`), it has its own fan-out (`Shared::attach_snoop_live`), and
+`SnoopFilter`/`Shared::snoop_rows()` live in `server.rs` so REST, WS and tests share one
+filtered walk. `/api/metrics?minutes=` (`web/metrics_api.rs`) buckets the engine's
+since-start counters per minute (`METRIC_CAP = 720` ≈ 12 h, sampled in `set_stats`, not
+persisted — a fresh run starts a fresh series rather than subtracting one process's
+totals from another's). The identity every stack depends on is **`frames == mt + mc +
+crc`**: per-slot `rx` counts every hearing the PHY reported, so CRC failures are a third
+term and `mt = rx − mc_raw`; an earlier `mt = rx` put a MeshCore frame in two stacks of
+one column. `decoded` is event-driven (there is no engine counter for decrypts) and
+`neighbours` is a gauge — the value at the end of the minute, never a delta. On the
+page: `/snoop` (newest-first, slot + channel chips, an explicit "encrypted — no armed
+channel for hash 0x…" rather than a blank; retention incl. "all the daemon holds" in
+`localStorage` `rustrepeater.snoop.limit`), `/metrics` (hand-rolled SVG in
+`TimeSeriesChart.tsx`, no chart dependency, `binMinutes` capped at 240 columns with the
+column width named in the caption, both endpoint caveats printed), and the overview's
+**air activity** row (`AirActivity.tsx`), which pulses a mark for a heard frame *and*
+for one this radio put on air — `tx`/`mc-adv` are on-air receipts,
+`tx-err`/`tx-refused` count as failures beside the TX mark, never as a transmit.
+Browser-verified on live air (RX LED hot, `air-flash` 0.26 s, 24 trail marks, rows
+carrying an unreadable public `0x08` because only `dmb` is armed) and on two `rr-sim`
+boards (TX LED hot, decoded snoop rows, charts with positioned nonzero columns).
 
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
@@ -362,6 +390,8 @@ curl -s "localhost:8080/api/packets?since=1400"   # cursor read; `truncated` say
 curl -s localhost:8080/api/config | jq '.data.redacted'   # the file, secrets redacted, paths listed
 curl -s -X POST localhost:8080/api/config/apply --data-binary @new.toml   # writes + restart_required
 curl -s localhost:8080/api/config/presets | jq '.data | {applies, caveats}'   # menu data: physical params only
+curl -s 'localhost:8080/api/snoop?n=20' | jq '.data | {cursor, retained, heard}'   # every heard frame, as fields
+curl -s 'localhost:8080/api/metrics?minutes=180' | jq '.data.summary'   # per-minute deltas of the same counters
 curl -s localhost:8080/openapi.json | jq '.paths | keys'  # the contract (a test keeps it true)
 ```
 
@@ -374,9 +404,11 @@ scan loop. `docs/web-api.md` is the endpoint reference.
 ## The UI
 
 `ui/` is the dashboard — Vite + React + TypeScript, hand-rolled CSS design system
-(`ui/src/styles.css`), lucide-react icons, no component kit, no router library
-(seven routes over the history API — `/` `/events` `/nodes` `/tx` `/slots`
-`/channels` `/config`). It is **embedded into the daemon binary**
+(`ui/src/styles.css` for the tokens and the shared primitives; each page's own rules
+live in `ui/src/styles/<page>.css`, imported by the component that owns them),
+lucide-react icons, no component kit, no router library
+(nine routes over the history API, in nav order: `/` `/events` `/snoop` `/metrics`
+`/nodes` `/tx` `/slots` `/channels` `/config`). It is **embedded into the daemon binary**
 (`crates/rr-daemon/build.rs` copies `ui/dist` into `OUT_DIR`; `web/assets.rs`
 serves it), so a daemon install is a single binary with no node toolchain:
 `cargo run -p rr-daemon -- monitor cfg.toml` with `[web] listen` serves the
@@ -453,7 +485,11 @@ multiples of 4 px; every interactive target is at least 44 px; press feedback is
 `scale(0.96)`; transitions are transform/opacity only, ≤300 ms, entry ease-out,
 and `prefers-reduced-motion` is honoured globally. The one deliberately unusual
 rule: hover filter transitions (`filter: brightness` on `.btn`) stay — they are
-state hover, not motion.
+state hover, not motion. One trap that bit here: **the shared stylesheet's
+single-word classes are global**, so a local element must not borrow one — the RSSI
+histogram gave an empty bucket `.empty` and inherited the padded "nothing here"
+placeholder block, which measured 88 px inside a 44 px strip and drew over the
+caption. Empty buckets are `.none` now.
 
 A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
 `bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that
@@ -1089,7 +1125,12 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `[[radios]]` is set, and sends `monitor`/`run` to the fabric when
   `cfg.is_fabric()`), `build.rs` (`ui/dist` → `OUT_DIR/dist`, placeholder when
   absent), `web/assets.rs` (embedded SPA serving: `GET /` Accept branch,
-  `/api/*` JSON 404, extension fallback), `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
+  `/api/*` JSON 404, extension fallback), `web/snoop_api.rs` (`/api/snoop` + the
+  `/api/snoop/events` stream: the same `SnoopFilter` walk as REST, `hello` carries
+  `capacity`/`retained`/`heard`, a live row is a bare `SnoopEntry`), `web/metrics_api.rs`
+  (`/api/metrics?minutes=`: per-minute deltas of the since-start counters, the
+  `frames == mt + mc + crc` identity, `decoded` event-driven and `neighbours` a gauge),
+  `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
   `[[slots]]`/`[[mc_channels]]`/`ldro`, `[[radios]]` + `[bridge]`,
   `[radio.sim]`/`[[radios.sim]]` (`medium`/`node`/`speed` → `Backend::Sim` via
   `backend_sim()`; validate accepts `ch341 | spidev | sim` and rejects an empty

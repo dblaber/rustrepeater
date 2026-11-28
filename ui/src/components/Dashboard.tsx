@@ -1,6 +1,7 @@
 import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch } from "lucide-react";
 import { StatCard } from "./StatCard";
 import { SlotCard } from "./SlotCard";
+import { AirActivity } from "./AirActivity";
 import { usePoll } from "../hooks/usePoll";
 import { get, type Effective, type Status } from "../api";
 import { useToken } from "../context/TokenContext";
@@ -72,6 +73,9 @@ export function Dashboard() {
           </span>
         </div>
       ) : null}
+
+      <Row label="Air activity" hint="heard and sent, live from the event stream" />
+      <AirActivity />
 
       <Row label="Slots" hint={`${data.slots.length} armed`} />
       <div className="slot-grid">

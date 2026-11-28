@@ -1,0 +1,39 @@
+/* Metrics page: the window picker and the per-slot signal cell. The charts
+   themselves are styled by styles/charts.css (imported by the chart module). */
+
+.window-pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* The active window is a pressed button (`aria-pressed`) plus a border and a
+   tint — state is never carried by colour alone. */
+.window-pick .btn.on {
+  border-color: rgba(70, 214, 192, 0.45);
+  background: var(--teal-soft);
+  color: var(--teal);
+}
+
+/* One slot's signal column: the passive histogram, and its numbers next to it,
+   because a bar chart with no numbers is a colour. */
+.slot-signal {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 260px;
+}
+
+.slot-signal .hist { flex: none; width: 130px; }
+
+.slot-signal span {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .slot-signal { flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+  .slot-signal span { white-space: normal; }
+}

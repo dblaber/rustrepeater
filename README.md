@@ -617,14 +617,18 @@ radio that has stopped is worse than stopping.
 
 ### Web dashboard
 
-With `[web] listen`, the daemon serves a single-page dashboard at `/` — a read-only
-live view (overview, events, nodes, transmit queue, config) plus the `/slots`
-editor. The frontend is compiled into the binary (`ui/dist`, never node at
-runtime), so `cargo run -p rr-daemon` ships it with no extra files. Interactive
-design rule: the page reads the API and never touches the radio; the one
-write path is the slot editor, and its apply goes through
-`POST /api/config/apply` (the same contract as `curl` — the file is written,
-`restart_required` is answered, and nothing reloads the loop). The paste-a-
+With `[web] listen`, the daemon serves a single-page dashboard at `/` — a live view
+(overview with an RX/TX pulse, the event console, `/snoop`, `/metrics`, neighbours,
+transmit) plus the two editors, `/slots` and `/channels`. The frontend is compiled
+into the binary (`ui/dist`, never node at runtime), so `cargo run -p rr-daemon` ships
+it with no extra files. Interactive
+design rule: the page reads the API and never touches the radio, and the two
+editors are the only writes. Both write the config file and answer
+`restart_required` — they never reload a live loop, because the scan loop owns the
+radio: `/slots` rebuilds the slot region and applies through
+`POST /api/config/apply` (the same contract as `curl`), `/channels` posts single
+actions to `POST /api/config/channels`, and a channel key is write-only — no page
+and no endpoint serves one back. The paste-a-
 candidate-TOML editor stays on `/config` as the escape hatch.
 
 ```sh

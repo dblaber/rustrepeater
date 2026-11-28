@@ -1,0 +1,182 @@
+/* Snoop: one row per frame the receiver heard. The row is built so the source
+   (airframe, slot, channel) is a separate line from the content, because "where
+   did this come from" is the question this page exists to answer — a flat text
+   dump cannot be read back as evidence of which preset or channel heard what. */
+
+.snoop-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 16px;
+}
+
+.snoop-bar .field { min-width: 168px; flex: 1 1 168px; max-width: 240px; }
+
+.snoop-bar select {
+  min-height: 44px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 12px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.snoop-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.snoop-check input { width: 18px; height: 18px; accent-color: var(--teal); cursor: pointer; }
+
+.snoop-actions { display: flex; gap: 8px; margin-left: auto; }
+
+/* Whether the feed is live is a word as well as a colour: the dot alone is not
+   the state. It goes bright on each delivered row, then fades — the same
+   "alive right now" reading as the overview lamps, and quieter than them. */
+.snoop-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--red);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.snoop-state.live { color: var(--teal); border-color: rgba(70, 214, 192, 0.35); }
+
+.snoop-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--red);
+  opacity: 0.6;
+}
+
+.snoop-state.live .snoop-dot { background: var(--teal); opacity: 1; }
+
+.snoop-note,
+.snoop-bar + .notice,
+.notice.snoop-state-note { margin-bottom: 0; }
+
+.snoop-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  padding-bottom: 14px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  color: var(--dim);
+  font-size: 11px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  font-weight: 650;
+}
+
+.snoop-facts b { color: var(--text); font-family: var(--mono); font-size: 12.5px; }
+
+.snoop-list { display: flex; flex-direction: column; }
+
+.srow {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 13px 2px;
+  border-bottom: 1px solid var(--border);
+}
+
+.srow:last-child { border-bottom: none; }
+
+/* A repeat hearing is the same packet again (the engine's dedup gate): dimmer
+   and marked with a badge, because it is the least interesting line on air and
+   the most likely to hide the one that is not. */
+.srow.dup { opacity: 0.68; }
+
+.srow.open { box-shadow: inset 3px 0 0 var(--teal); padding-left: 12px; }
+
+.srow-head,
+.srow-body { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.srow-where { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+.srow-signal {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.srow-signal b { color: var(--muted); font-weight: 600; }
+
+.sage { color: var(--dim); min-width: 52px; text-align: right; }
+
+.stime { color: var(--muted); font-size: 12px; }
+
+.sslot {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.sslot b { color: var(--text); font-weight: 600; }
+
+.sfrom {
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 3px 8px;
+  white-space: nowrap;
+}
+
+.srow-body .chip { margin-left: 0; }
+
+/* Decrypted text is the only thing on the row that is worth reading, so it gets
+   the body size and the reading measure; the chrome stays mono and small. */
+.stext {
+  font-size: 14.5px;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  max-width: 65ch;
+}
+
+.stext-none {
+  font-size: 12.5px;
+  color: var(--dim);
+  font-style: normal;
+  max-width: 65ch;
+}
+
+.snoop-more { width: 100%; justify-content: center; margin-top: 12px; }
+
+@media (max-width: 700px) {
+  .snoop-bar .field,
+  .snoop-actions { max-width: none; flex: 1 1 100%; margin-left: 0; }
+  .srow-signal { margin-left: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .snoop-state .snoop-dot { transition: none; }
+}

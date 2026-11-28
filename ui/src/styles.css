@@ -193,7 +193,10 @@ input:focus-visible {
 .signal-row .snr { font-family: var(--mono); color: var(--muted); font-size: 12px; }
 .hist { display: flex; align-items: flex-end; gap: 3px; height: 44px; }
 .hist .bar { flex: 1; min-width: 0; background: var(--teal); border-radius: 3px 3px 2px 2px; min-height: 3px; }
-.hist .bar.empty { background: var(--surface-3); }
+/* An empty bucket is `.none`: `.empty` elsewhere in this file is the padded
+   "nothing here" placeholder block, and a bucket that borrowed it measured
+   88 px tall inside a 44 px strip. */
+.hist .bar.none { background: var(--surface-3); }
 .hist-label { color: var(--dim); font-size: 9.5px; letter-spacing: 0.08em; text-transform: uppercase; }
 
 /* ── Buttons / forms ────────────────────────────────────────────────────── */

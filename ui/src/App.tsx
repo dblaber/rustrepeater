@@ -1,20 +1,33 @@
 import { useEffect, useMemo, useState } from "react";
-import { LayoutDashboard, ScrollText, Users, Send, Layers, KeyRound, Settings, LogOut } from "lucide-react";
+import { LayoutDashboard, ScrollText, Users, Send, Layers, KeyRound, Settings, LogOut, MessagesSquare, ChartNoAxesGantt } from "lucide-react";
 import { useEvents } from "./hooks/useEvents";
 import { useRoute } from "./router";
 import { useToken } from "./context/TokenContext";
 import { Dashboard } from "./components/Dashboard";
 import { EventsConsole } from "./components/EventsConsole";
+import { SnoopPage } from "./components/SnoopPage";
+import { MetricsPage } from "./components/MetricsPage";
 import { NodesPage } from "./components/NodesPage";
 import { TxPage } from "./components/TxPage";
 import { SlotsPage } from "./components/SlotsPage";
 import { ChannelsPage } from "./components/ChannelsPage";
 import { ConfigPage } from "./components/ConfigPage";
 
-type NavTarget = "/" | "/events" | "/nodes" | "/tx" | "/slots" | "/channels" | "/config";
+type NavTarget =
+  | "/"
+  | "/events"
+  | "/snoop"
+  | "/metrics"
+  | "/nodes"
+  | "/tx"
+  | "/slots"
+  | "/channels"
+  | "/config";
 const NAV: Array<{ to: NavTarget; label: string; icon: typeof LayoutDashboard }> = [
   { to: "/", label: "Overview", icon: LayoutDashboard },
   { to: "/events", label: "Live events", icon: ScrollText },
+  { to: "/snoop", label: "Snoop", icon: MessagesSquare },
+  { to: "/metrics", label: "Metrics", icon: ChartNoAxesGantt },
   { to: "/nodes", label: "Neighbours", icon: Users },
   { to: "/tx", label: "Transmit", icon: Send },
   { to: "/slots", label: "Slots", icon: Layers },
@@ -90,6 +103,8 @@ function Shell() {
     switch (route) {
       case "/": return <Dashboard />;
       case "/events": return <EventsConsole />;
+      case "/snoop": return <SnoopPage />;
+      case "/metrics": return <MetricsPage />;
       case "/nodes": return <NodesPage />;
       case "/tx": return <TxPage />;
       case "/slots": return <SlotsPage />;

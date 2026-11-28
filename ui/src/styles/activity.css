@@ -1,0 +1,152 @@
+/* Live air-activity strip — components/AirActivity.tsx.
+ *
+ * Two lamps that read as a pair: RX is the filled disc (the radio heard
+ * something), TX is the hollow ring (we put something on the air). Shape and
+ * word carry the difference — one accent colour serves both, because a
+ * transmit is not a warning. The pulse is a transform/opacity ripple keyed off
+ * a counter, so each new frame restarts it rather than stacking one animation
+ * per event.
+ *
+ * Colours are the tokens styles.css already defines — this file invents none.
+ */
+
+.air-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.air-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.air-leds { display: flex; align-items: center; gap: 8px; }
+
+/* Non-interactive: a readout, not a target. The pill is the label's plate, so
+   the lamp cannot be read without its word. */
+.air-led {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 12px 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.air-led .tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+}
+
+.air-led .cnt {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Quiet air is a dim lamp; a frame in the last few seconds leaves it lit. This
+   is the state that survives prefers-reduced-motion, so the pulse is decoration
+   and this is the measurement. */
+.air-dot {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  opacity: 0.4;
+  transition: opacity 0.2s ease-out;
+}
+
+.air-led.hot .air-dot { opacity: 1; }
+
+/* One accent, two shapes: a filled disc was heard, a hollow ring is ours. The
+   word next to each is the primary distinction; the shape is the second one. */
+.air-led.rx .air-dot { background: var(--teal); }
+.air-led.tx .air-dot { background: transparent; border: 2px solid var(--teal); }
+
+/* The ripple is restarted by remount: the dot's React key is the pulse
+   counter, so N frames in one render still draw one ripple, not N. */
+.air-ripple {
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 1px solid var(--teal);
+  opacity: 0;
+  pointer-events: none;
+  animation: air-ripple 0.28s ease-out;
+}
+
+.air-dot.flash { animation: air-flash 0.26s ease-out; }
+
+@keyframes air-flash {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.45); }
+  100% { transform: scale(1); }
+}
+
+@keyframes air-ripple {
+  from { transform: scale(0.6); opacity: 0.75; }
+  to { transform: scale(2.4); opacity: 0; }
+}
+
+/* The fixed-length trail: the last TRAIL frames, newest at the right; the rest
+   is a flat baseline. */
+.air-trail {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 20px;
+  flex: 1 1 140px;
+  min-width: 96px;
+  max-width: 260px;
+}
+
+.air-mark {
+  flex: 1 1 0;
+  min-width: 2px;
+  max-width: 6px;
+  border-radius: 2px;
+}
+
+/* Height plus fill: a tall solid bar was heard, a short outlined one is ours —
+   the same filled-vs-hollow story the lamps tell. */
+.air-mark.rx { height: 20px; background: var(--teal); }
+.air-mark.tx { height: 12px; background: transparent; border: 1px solid var(--teal); }
+.air-mark.empty { height: 2px; background: var(--surface-3); }
+
+.air-counts {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 65ch;
+}
+
+.air-counts b {
+  color: var(--text);
+  font-family: var(--mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.air-counts .sep { color: var(--dim); }
+.air-counts .air-stale { color: var(--amber); font-weight: 600; }
+
+/* styles.css already zeroes animation/transition durations globally; this is
+   the part that rule cannot do for us — a ripple with no motion to show is
+   just a ring sitting on the lamp. */
+@media (prefers-reduced-motion: reduce) {
+  .air-ripple { display: none; }
+  .air-led.hot .air-dot { transition: none; }
+}

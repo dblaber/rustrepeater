@@ -965,9 +965,34 @@ under it started 2026-11-24)*
   with validate + apply + restart_required — never a round-trip of the redacted
   file). The token lives in `localStorage`, sent as a bearer header on REST and
   as `?token=` on the WS handshake, to the same origin only.
-- **Still open**: `rr-spidev` on real hardware (3d); browser-side validation of
-  the UI (no browser on the bench — the SPA is verified by curl/WS-handshake/
-  JSON only). The per-slot views landed with the slot editor (`/slots`).
+- **Snoop + metrics + the air pulse landed 2026-11-28.** `/api/snoop` and
+  `/api/snoop/events` are a second, larger ring (`SNOOP_CAP = 5000`) of
+  **structured** decode records — airframe, slot, channel hash and (once a key
+  opened the frame) channel name and plaintext, rssi/snr, addressing, flood
+  path — filled in the RX path beside the log line, because "which slot heard
+  it" and "was it readable" are the two questions the page has to answer and
+  neither survives being parsed back out of prose. `/api/metrics?minutes=` is
+  the engine's counters bucketed per minute (`METRIC_CAP = 720` ≈ 12 h), every
+  value a **delta of a since-start counter `/api/status` also serves** — no
+  second probe that could measure the same thing differently. The identity a
+  stacked chart depends on is **`frames == mt + mc + crc`**: the per-slot
+  counters count every hearing the PHY reported, so unparsed frames are the
+  third term, and an earlier `mt = rx` put a MeshCore frame in two stacks of
+  one column. On the page: `/snoop` (newest first, slot + channel chips, an
+  explicit *encrypted — no armed channel for hash 0x…* instead of a blank,
+  retention including "all the daemon holds" in `localStorage`), `/metrics`
+  (hand-rolled SVG — stacked columns and step lines, minute columns capped at
+  240 — both of the endpoint's caveats printed on the page), and an **air
+  activity** row on `/` that pulses for a heard frame *and* for one this radio
+  put on air, with failures counted beside the TX mark rather than as a
+  transmit. Verified in a real browser on live air (RX LED hot, `air-flash`
+  0.26 s, 24 trail marks, rows carrying `channel 0x08` unreadable because only
+  `dmb` is armed) and on two `rr-sim` boards (TX LED hot, decoded snoop rows,
+  charts with positioned nonzero columns).
+- **Still open**: `rr-spidev` on real hardware (3d). The per-slot views landed
+  with the slot editor (`/slots`), and browser-side validation is no longer
+  open — the dashboard has been driven in a real browser over the LAN and in a
+  headless one against both live air and the sim fabric.
 - Original plan line, for the record: axum REST (config get/apply/validate,
   status, neighbors, packet log, radio scan) + WS live packets; live noise/RSSI/SNR
   + airtime charts; JWT auth; minimal SPA; OpenAPI contract from day one.

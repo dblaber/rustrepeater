@@ -293,6 +293,153 @@ export function wsUrl(token: string | null, since: number, n: number): string {
 }
 
 
+/* ── Snoop (every frame the receiver heard, as fields) ────────────────────── */
+
+/**
+ * One row of the snoop ring: one frame the radio heard, with the two facts that
+ * answer "where did this come from" (`slot`, and `channel` or `channel_hash`)
+ * kept separate from what it carried.
+ *
+ * Optional keys are **absent** rather than null when the frame did not carry
+ * them, so `undefined` is the normal case — and `text` exists only where an
+ * armed channel actually opened the frame. A row with `decoded: false` is the
+ * record of hearing something nobody here can read, which is a different fact
+ * from hearing nothing at all.
+ */
+export interface SnoopEntry {
+  seq: number;
+  ts: number;
+  protocol: "meshtastic" | "meshcore" | string;
+  slot: string;
+  kind: "text" | "advert" | "frame" | string;
+  decoded: boolean;
+  dup: boolean;
+  len: number;
+  channel?: string;
+  channel_hash?: number;
+  from?: string;
+  to?: string;
+  id?: string;
+  portnum?: number;
+  text?: string;
+  name?: string;
+  path?: string;
+  hops?: number;
+  route?: string;
+  /** Absent when `GetPacketStatus` failed — a failed read is not a 0 dBm sample.
+   * `snr` is already decibels (the driver's quarter-dB word is divided server-side). */
+  rssi?: number;
+  snr?: number;
+}
+
+export interface SnoopPage {
+  events: SnoopEntry[];
+  cursor: number;
+  count: number;
+  truncated?: boolean;
+  retained: number;
+  capacity: number;
+  /** Rows ever recorded, including the ones the ring has evicted. */
+  heard: number;
+}
+
+/** The filters the ring answers. Empty string means "any", which is what a
+ * `<select>` with an empty value gives, and is not sent at all. */
+export interface SnoopFilters {
+  protocol: string;
+  kind: string;
+  decodedOnly: boolean;
+}
+
+/** Query string for both the REST page and the stream, so a filter means the
+ * same thing in both — the server applies it inside the scan either way. */
+export function snoopQuery(f: SnoopFilters, extra: Record<string, string | number | undefined> = {}): string {
+  const p = new URLSearchParams();
+  if (f.protocol) p.set("protocol", f.protocol);
+  if (f.kind) p.set("kind", f.kind);
+  if (f.decodedOnly) p.set("decoded", "1");
+  for (const [k, v] of Object.entries(extra)) {
+    if (v !== undefined && v !== "") p.set(k, String(v));
+  }
+  const q = p.toString();
+  return q ? `?${q}` : "";
+}
+
+export function snoopWsUrl(token: string | null, f: SnoopFilters, since: number, n: number): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const q = snoopQuery(f, { since: since > 0 ? since : undefined, n });
+  const sep = q ? "&" : "?";
+  const auth = token ? `${sep}token=${encodeURIComponent(token)}` : "";
+  return `${proto}//${window.location.host}/api/snoop/events${q}${auth}`;
+}
+
+/** `GET /api/snoop` — a filtered page of the ring, oldest first. */
+export async function getSnoop(token: string | null, f: SnoopFilters, since: number, n: number): Promise<SnoopPage> {
+  const q = snoopQuery(f, { since: since > 0 ? since : undefined, n });
+  return get<SnoopPage>(`/api/snoop${q}`, token);
+}
+
+
+/* ── Metrics (engine counters bucketed per minute) ────────────────────────── */
+
+/** One minute of activity. Everything except `decoded` (counted at the decrypt)
+ * and `neighbours` (a gauge) is a delta of a counter `/api/status` also serves,
+ * so a chart and `ctl status` cannot disagree. */
+export interface MetricBucket {
+  minute: number;
+  frames: number;
+  mt: number;
+  mc: number;
+  decoded: number;
+  tx: number;
+  relayed: number;
+  dup: number;
+  drop: number;
+  errors: number;
+  crc: number;
+  duty_ms: number;
+  neighbours: number;
+  /** Per-slot RX/TX, in plan order (`slot_order`), so a stacked chart cannot shuffle. */
+  slots: Array<{ name: string; rx: number; tx: number }>;
+}
+
+export interface MetricsData {
+  window: {
+    minutes: number;
+    from: number;
+    to: number;
+    /** What the ring actually holds — less than `minutes` means the run is
+     * shorter than the question, which is not the same as a quiet hour. */
+    retained_minutes: number;
+    capacity_minutes: number;
+  };
+  series: MetricBucket[];
+  summary: {
+    frames: number;
+    mt: number;
+    mc: number;
+    decoded: number;
+    tx: number;
+    relayed: number;
+    dup: number;
+    drop: number;
+    crc: number;
+    errors: number;
+    duty_ms: number;
+    peak_frames_per_minute: number;
+    active_minutes: number;
+  };
+  slots: SlotRow[];
+  totals: Stats;
+  duty: { used_ms: number; budget_ms: number };
+  slot_order: string[];
+}
+
+export async function getMetrics(token: string | null, minutes: number): Promise<MetricsData> {
+  return get<MetricsData>(`/api/metrics?minutes=${minutes}`, token);
+}
+
+
 /* ── Slots (the scan plan as editable drafts) ─────────────────────────────── */
 
 /** One slot as the editor holds it. Optional keys are absent when unset —
