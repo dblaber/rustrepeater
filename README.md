@@ -3,7 +3,7 @@
 Linux LoRa repeater daemon that drives USB radios directly — a MeshToad V3
 (CH341 USB→SPI/GPIO bridge + SX1262-class module), no intermediate MCU
 firmware. Speaks both **Meshtastic** and **MeshCore** airframes from one
-radio, time-sliced across slots, with a WebUI planned later.
+radio, time-sliced across slots, with a web dashboard (the `/slots` editor included).
 
 - Design, roadmap and the verified hardware findings: [PLAN.md](PLAN.md)
 - Low-level radio behaviour (read before touching the driver):
@@ -614,6 +614,28 @@ be stopped mid-command, so it leaves at the top of its next iteration — throug
 its normal exit path, which is what still writes the seen-cache and event log. On
 a fabric one request stops every radio, because keeping traffic moving into a
 radio that has stopped is worse than stopping.
+
+### Web dashboard
+
+With `[web] listen`, the daemon serves a single-page dashboard at `/` — a read-only
+live view (overview, events, nodes, transmit queue, config) plus the `/slots`
+editor. The frontend is compiled into the binary (`ui/dist`, never node at
+runtime), so `cargo run -p rr-daemon` ships it with no extra files. Interactive
+design rule: the page reads the API and never touches the radio; the one
+write path is the slot editor, and its apply goes through
+`POST /api/config/apply` (the same contract as `curl` — the file is written,
+`restart_required` is answered, and nothing reloads the loop). The paste-a-
+candidate-TOML editor stays on `/config` as the escape hatch.
+
+```sh
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml
+# open http://127.0.0.1:8080/
+curl -s localhost:8080/api/status | jq        # the same payload `ctl status` prints
+```
+
+`--usb <bus:addr|port=<path>>` and `monitor`/`run` flags behave as for the
+companion socket; a monitor run answers `409` for sends, at the endpoint and in
+the scan loop. Full contract: [`docs/web-api.md`](docs/web-api.md).
 
 A systemd unit template lives in [`docs/systemd/rustrepeater.service`](docs/systemd/rustrepeater.service).
 

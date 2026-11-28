@@ -965,9 +965,9 @@ under it started 2026-11-24)*
   with validate + apply + restart_required — never a round-trip of the redacted
   file). The token lives in `localStorage`, sent as a bearer header on REST and
   as `?token=` on the WS handshake, to the same origin only.
-- **Still open**: per-slot views in one screen (Phase 3(e)); `rr-spidev` on real
-  hardware (3d); browser-side validation of the UI (no browser on the bench —
-  the SPA is verified by curl/WS-handshake/JSON only).
+- **Still open**: `rr-spidev` on real hardware (3d); browser-side validation of
+  the UI (no browser on the bench — the SPA is verified by curl/WS-handshake/
+  JSON only). The per-slot views landed with the slot editor (`/slots`).
 - Original plan line, for the record: axum REST (config get/apply/validate,
   status, neighbors, packet log, radio scan) + WS live packets; live noise/RSSI/SNR
   + airtime charts; JWT auth; minimal SPA; OpenAPI contract from day one.

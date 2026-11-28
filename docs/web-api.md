@@ -243,7 +243,7 @@ Routing rules:
   (`Accept: text/html` — what a browser sends) and the machine-readable index
   otherwise, so `curl /` still tells you what this is.
 * Every other extensionless path falls through to `index.html` — the client
-  router owns `/events`, `/nodes`, `/tx`, `/config`.
+  router owns `/events`, `/nodes`, `/tx`, `/slots`, `/config`.
 * A path under `/api/` never returns HTML: unknown `/api/*` is a JSON 404.
 * Cache: hashed `/assets/*` files are `public, max-age=31536000, immutable`;
   `index.html` and the fixed-name public files are always `no-cache`, so an
@@ -257,6 +257,34 @@ config file. Secrets stay behind the `/api/config` redaction; the editor is a
 paste-a-candidate-TOML box, never a round-trip of the redacted file. The token
 lives in browser `localStorage` and is sent as a bearer header on REST calls
 and as `?token=` on the websocket handshake, to the same origin only.
+
+### The slot editor (`/slots`)
+
+The `/slots` page is the one piece of the dashboard that *edits*: it holds the
+scan plan as drafts and applies them through two calls.
+
+* **Drafts.** Each slot is held as a structured draft (name, protocol,
+  `freq_hz`, `bw_khz`, `sf`, `cr`, preamble, `sync_word`, `ldro`, `dwell_ms`,
+  `radio`, `duty_pct`) — exactly the keys a slot block carries. An absent
+  optional key stays absent, which is how a sync word that follows the
+  protocol (a MeshCore slot never hears with Meshtastic's `0x24B4`) and a dwell
+  that follows the slot's own airtime survive an edit. Drafts live in browser
+  `localStorage` (`rustrepeater.slots`) between visits, so a page reload never
+  throws away an in-progress plan. A draft from storage is badged and marked
+  unapplied; a reload re-reads the file on disk.
+* **Preview.** `POST /api/config/slots` takes the whole plan, rewrites only the
+  `[slot]`/`[[slots]]` region of the file, and answers the unified diff plus
+  the candidate TOML. It is also how a refusal surfaces: an invalid plan gets a
+  400 whose body carries the same `new_toml`, `diff` and per-slot view, which is
+  the text the operator has to fix. Either way, nothing is written.
+* **Apply.** `POST /api/config/apply` with the preview's `new_toml` writes the
+  `.bak` and the file and answers `restart_required: true`. The UI shows the
+  diff before the apply and refuses to apply without one; the draft is dropped
+  on success, because the file on disk is now the draft.
+
+The page shows what the file says next to each slot while the draft matches it
+(preamble, sync word, LDRO, dwell, window, coverage) — and nothing at all once
+the drafts drift, because stale numbers on screen are worse than none.
 
 `cd ui && npm ci && npm run build` rebuilds the bundle; `cd ui && npm run dev`
 serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md`).

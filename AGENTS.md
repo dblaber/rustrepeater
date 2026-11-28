@@ -348,7 +348,7 @@ scan loop. `docs/web-api.md` is the endpoint reference.
 
 `ui/` is the dashboard — Vite + React + TypeScript, hand-rolled CSS design system
 (`ui/src/styles.css`), lucide-react icons, no component kit, no router library
-(five routes over the history API). It is **embedded into the daemon binary**
+(six routes over the history API — `/` `/events` `/nodes` `/tx` `/slots` `/config`). It is **embedded into the daemon binary**
 (`crates/rr-daemon/build.rs` copies `ui/dist` into `OUT_DIR`; `web/assets.rs`
 serves it), so a daemon install is a single binary with no node toolchain:
 `cargo run -p rr-daemon -- monitor cfg.toml` with `[web] listen` serves the
@@ -370,6 +370,24 @@ answers `restart_required`, never a live reload; the token gate renders whenever
 no token is stored, and every 401 maps to the same gate. Tests: none — the
 build is `tsc -b && vite build`; UI logic is verified by the curl/WS smoke test
 against a `backend = "sim"` run, not by a browser (none on the bench).
+
+The `/slots` page is the one edit surface. It holds the scan plan as structured
+drafts (the twelve slot keys, optional keys absent not empty) in `localStorage`
+(`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
+applies through `POST /api/config/apply` — the same contract as curl. Drafts
+never silently become the file: the draft is dropped on a successful apply,
+because the file on disk is then the draft, and reloading re-reads the file.
+
+Design rules (see `ui/src/styles.css`): dark surfaces only — no gradients, no
+border+shadow pairs; body copy stays within 65 `ch` (`.n`, `.notice`,
+`.page-head .sub`, `.page-foot`); two type families max (sans + mono); emphasis
+is weight, never italic; one accent (`--teal`); state is never carried by color
+alone — counters, badges, and text accompany every tinted value; spacing is in
+multiples of 4 px; every interactive target is at least 44 px; press feedback is
+`scale(0.96)`; transitions are transform/opacity only, ≤300 ms, entry ease-out,
+and `prefers-reduced-motion` is honoured globally. The one deliberately unusual
+rule: hover filter transitions (`filter: brightness` on `.btn`) stay — they are
+state hover, not motion.
 
 A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
 `bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that
