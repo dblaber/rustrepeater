@@ -61,6 +61,13 @@ listen = "127.0.0.1:8080"
 # How far a slow websocket may fall behind before it is told to resync by
 # cursor instead of silently missing events.
 live_capacity = 512
+# Who may write a channel key through POST /api/config/channels:
+#   "loopback" (default) — the request's peer must be loopback. Over a LAN that
+#             means an SSH forward: a token authenticates, it does not encrypt,
+#             and a key typed into a browser is readable on a cleartext path.
+#   "any"     — network peers may write a key too. Needs a token (validate
+#             refuses it without one) and prints a warning at startup.
+# key_edits = "loopback"
 
 # The event ring and the seen-cache are flushed here, and restored at startup —
 # which is why the API's `seq` cursor survives a restart.

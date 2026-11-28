@@ -13,7 +13,12 @@ plus a live stream, a config surface, and a machine-readable contract.
   run.
 * **Secrets never leave.** `GET /api/config` serves the file with every
   `*psk*`/`*secret*`/`token`/`password`-shaped value replaced by
-  `{"redacted": true, "len": n}` and lists the paths it hid.
+  `{"redacted": true, "len": n}` and lists the paths it hid. No endpoint serves a
+  key value in any encoding, including the one that writes a new one: see
+  *Channel keys* below. The dashboard that holds the token carries a
+  `Content-Security-Policy` (`script-src 'self'`, no inline script,
+  `frame-ancestors 'none'`), so the page that has the token cannot be turned into
+  someone else's page.
 
 ## Enabling it
 
@@ -23,11 +28,20 @@ listen = "127.0.0.1:8080"        # absent → no API
 # token = "long-random-string"   # or:
 token_env = "RR_WEB_TOKEN"       # keep the secret out of the file
 live_capacity = 512              # how far a slow websocket may fall behind
+key_edits = "loopback"           # who may write a channel key: loopback | any
 ```
 
 `Config::validate` refuses a `listen` outside loopback with no token: this API
 reads the config and can ask for a transmit. Terminate TLS in a reverse proxy
 and keep the bind on `127.0.0.1`.
+
+`key_edits` is the one scope switch on the key endpoint. The default,
+`"loopback"`, accepts a key write only from a peer on loopback — over a LAN that
+means an SSH forward (`ssh -L 8080:127.0.0.1:8080 bench`), because a token
+authenticates but does not encrypt, and a key typed into a browser is readable by
+anything on a cleartext path. `"any"` accepts network peers instead; it requires
+a token (validate refuses it without one, never falls back) and prints a warning
+line at startup.
 
 A `[[radios]]` fabric serves one API per radio at `listen` + i, exactly like
 `[server] port + i`, so `curl` can tell the radios apart instead of racing them.
@@ -128,10 +142,13 @@ curl -s -X POST localhost:8080/api/config/apply    --data-binary @new.toml | jq
   it expects, a CAD plan that cannot fit the shortest preamble, an
   unauthenticated API.
 * **`apply`** validates, writes `<path>.bak`, then swaps the new file in
-  (same-directory temp + rename, preserving the file's mode) and answers
-  `restart_required: true`. It refuses with `409 {"code":"secret_loss"}` when the
-  candidate drops a secret the running config holds — override with
-  `?allow_secret_loss=true` if that is genuinely the intent.
+  (same-directory temp + rename) and answers `restart_required: true`. It refuses
+  with `409 {"code":"secret_loss"}` when the candidate drops a secret the running
+  config holds — override with `?allow_secret_loss=true` if that is genuinely the
+  intent. The backup is written `0600`, and a document that holds a key loses its
+  group/other bits (`0644` → `0600`) with a `warnings` line saying so: keeping the
+  file's own mode is right for a slot edit and wrong for a file whose key should
+  not be readable by every local account. A config with no keys keeps its mode.
 
 ### The slot editor
 
@@ -231,6 +248,100 @@ protocol value a slot takes (`meshtastic`, `meshcore`).
   conflict instead of picking a side silently, because a coding-rate mismatch is
   deaf and the fix is one field.
 
+### Channel table edits — set, rename, remove
+
+One route edits a channel; `action` picks what happens. `set` is the default, so
+a body written before the field existed still means "set the key".
+
+```sh
+# Add or rekey. With no entry of that name, set creates one — that is the add.
+curl -s -X POST localhost:8080/api/config/channels -H 'content-type: application/json' \
+     -d '{"protocol":"meshcore","name":"dmb","generate":true}' \
+  | jq '.data | {action, changed, bytes, hash: .channel.hash, restart_required}'
+
+# Take a key someone handed you, once. It is never served back.
+curl -s -X POST localhost:8080/api/config/channels -H 'content-type: application/json' \
+     -d '{"protocol":"meshtastic","name":"dmb","secret_b64":"<16 or 32 bytes, base64>"}' \
+  | jq '.data.channel'
+
+# Rename without touching the key.
+curl -s -X POST localhost:8080/api/config/channels -H 'content-type: application/json' \
+     -d '{"protocol":"meshcore","name":"dmb","action":"rename","new_name":"dmb-2"}' \
+  | jq '.data | {channel, warnings}'
+
+# Remove it, and say what stops working.
+curl -s -X POST localhost:8080/api/config/channels -H 'content-type: application/json' \
+     -d '{"protocol":"meshcore","name":"dmb","action":"remove"}' \
+  | jq '.data | {removed, tx_default_changed, warnings}'
+```
+
+| `action` | Body | Effect |
+| --- | --- | --- |
+| `set` (default) | `name` + exactly one of `secret_b64` / `"generate": true` [+ `bytes`] | writes that key; **appends the entry when `name` is absent** |
+| `rename` | `name`, `new_name` | renames the entry; the key is untouched |
+| `remove` | `name` | deletes the entry |
+
+**Write-only by design.** No action returns a key. `set` takes either
+`secret_b64` or `"generate": true` (`bytes` — 16 or 32, default 32 — only with
+`generate`), and the answer carries `.data.channel` (the `effective.channels[]`
+object below), `bytes`, `generated`, `diff`, `new_toml`, `restart_required`, the
+`warnings` list and `tx_default_changed` — never the value, and the diff moves
+the key's *line* without showing it. A generated key never enters the browser at
+all, which is why this endpoint writes the file instead of handing text to
+`POST /api/config/apply`: there is no text to hand over.
+
+* **`set` is an upsert, not a rename.** Meshtastic is one `[channel]` table: a
+  `name` that differs from the file's is refused `409 name_mismatch` (the message
+  names `action: "rename"`), because name ⊕ key is the on-air channel hash —
+  moving it changes what every peer hears. Absent, `set` appends the table.
+  MeshCore matches `[[mc_channels]]` by name, appends a block when the name is
+  new, and refuses a duplicate with `409 ambiguous_channel`.
+* **`rename`** needs the name to exist (`409 no_such_channel`), a free
+  `new_name` (`409 name_taken`), trimmed non-empty ≤ 64 chars with no control
+  characters, different from `name` (400). Meshtastic's channel hash **moves**
+  (name ⊕ key), so `warnings` states old → new and `channel.hash` is the new
+  value; MeshCore's hash derives from the key alone and does not move, so no such
+  warning. Renaming touches no other field — `preamble`/`sync`/`ldro`/`dwell`
+  are slot facts.
+* **`remove`** needs the name to exist (`409 no_such_channel`). It answers
+  `removed: {protocol, name, index}` and `tx_default_changed: true` when the row
+  was the one a send signs with (`[channel]`, or `mc_channels[0]`), and its
+  `warnings` name the row that takes over or state that sends of that protocol
+  are refused until a channel exists. `channel` is null.
+* The candidate goes through the same checks as `validate`; a refusal is a 400
+  that still carries `new_toml` and `diff`, and the file is untouched. Every
+  other table keeps its bytes — a value is moved with `toml_edit` in place, not
+  re-rendered, and a new block is appended as text.
+* It writes, and `restart_required` is true: the scan loop keeps the config it
+  armed with, so nothing is on air until a restart. `matches_running` is false
+  afterwards for the same reason.
+* The peer gate is `[web] key_edits` (see *Enabling it*) and covers all three
+  actions: a `loopback` run refuses a network peer with `403 not_loopback` and
+  names the SSH forward.
+
+### Reading a channel without reading its key
+
+`GET /api/config/effective` answers one object per channel:
+
+```json
+{"protocol":"meshtastic","name":"dmb","index":0,"hash":"78",
+ "key":{"ok":true,"error":null,"bytes":32},"is_tx_default":true}
+```
+
+* `hash` is the two hex digits every frame header carries — public air, not key
+  material. It is `null` when the key will not decode, and then `key.error`
+  carries the decoder's own sentence; the old shape put that sentence in `hash`
+  and made "no such channel" and "broken key" the same field.
+* `key.bytes` is 16 or 32 (or null); the config file's redacted marker already
+  serves the same length. `is_tx_default` marks the row a send signs with — the
+  Meshtastic `[channel]`, or MeshCore `mc_channels[0]`. It is file order, not a
+  setting.
+* `.data.channels` is the **armed** table; `.data.channels_file` is the same
+  facts read from the **file on disk** (null when this run has no file, or it no
+  longer parses). A key edit writes the file and answers `restart_required`, so
+  the editor reads the file half — the armed half is exactly the table the edit
+  replaced. Neither half is shaped differently, and neither carries a key.
+
 ## `GET /api/events` — the live stream
 
 A websocket. Frames are JSON objects; `kind` says which:
@@ -282,20 +393,28 @@ Routing rules:
   (`Accept: text/html` — what a browser sends) and the machine-readable index
   otherwise, so `curl /` still tells you what this is.
 * Every other extensionless path falls through to `index.html` — the client
-  router owns `/events`, `/nodes`, `/tx`, `/slots`, `/config`.
+  router owns `/events`, `/nodes`, `/tx`, `/slots`, `/channels`, `/config`.
 * A path under `/api/` never returns HTML: unknown `/api/*` is a JSON 404.
 * Cache: hashed `/assets/*` files are `public, max-age=31536000, immutable`;
   `index.html` and the fixed-name public files are always `no-cache`, so an
   update is never invisible to a browser holding a stale shell.
+* Security headers on every HTML/static response: `Content-Security-Policy`
+  with `script-src 'self'` (no inline script), `connect-src 'self'` for the
+  websocket, `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY` on the shell.
+  `style-src` is the one place with `'unsafe-inline'`, because React writes
+  `style=` attributes — and an attribute cannot execute.
 * `GET /` and `/openapi.json` stay public (no token): the contract contains no
   secrets and the dashboard needs to render its own auth gate.
 
 The SPA reads only this API — `/api/*` and the `/api/events` websocket — and
 never touches the radio, never opens the companion socket, never reads the
 config file. Secrets stay behind the `/api/config` redaction; the editor is a
-paste-a-candidate-TOML box, never a round-trip of the redacted file. The token
-lives in browser `localStorage` and is sent as a bearer header on REST calls
-and as `?token=` on the websocket handshake, to the same origin only.
+paste-a-candidate-TOML box, never a round-trip of the redacted file. The one
+key path is write-only: `/channels` can set or generate a channel key and no
+page or endpoint can read one back. The token lives in browser `localStorage`
+and is sent as a bearer header on REST calls and as `?token=` on the websocket
+handshake, to the same origin only.
 
 ### The slot editor (`/slots`)
 
@@ -335,6 +454,38 @@ The page shows what the file says next to each slot while the draft matches it
 (preamble, sync word, LDRO, dwell, window, coverage) — and nothing at all once
 the drafts drift, because stale numbers on screen are worse than none.
 
+### The channel editor (`/channels`)
+
+The one page that touches a secret, and it never holds one. It reads
+`effective.channels_file` (the file's table — hash, `key.ok`, bytes, which row a
+send signs with) so an edit is visible before a restart, and falls back to the
+armed `channels` on a run with no file. One write, `POST /api/config/channels`,
+in the shapes above:
+
+* **Add channel…** appears when a protocol has none — or a MeshCore row is
+  wanted alongside the first. Protocol, name, and key mode (generate by default,
+  or paste). Meshtastic is a single `[channel]`, so the panel refuses a second
+  one and points at that row's actions instead.
+* **Set key…** is a write-only field (`type="password"`, no autofill, no browser
+  storage, cleared on submit and on close). The pasted value is sent once and
+  never read back; the notice afterwards shows the resulting `hash` so the
+  operator can compare it with the net's own hash, and `restart_required`.
+* **Generate** asks the daemon to mint the key. That is destructive for a
+  channel already in use — peers on the old key stop decoding — so it confirms
+  first and says so in the notice.
+* **Rename…** carries no key material. For Meshtastic it says the on-air hash
+  moves (name ⊕ key) and names old → new; for MeshCore it says the hash is
+  unchanged.
+* **Remove** is a confirm that names the consequence in words: the default
+  egress moves to the next row, or Meshtastic sends are refused until a
+  `[channel]` exists. Every action ends in the same outcome notice, refetches
+  effective + config, and states `tx_default_changed` when it fired.
+
+A `loopback` run is refused with `403 not_loopback` for a network browser; the
+page repeats the remedy (an SSH forward, or `[web] key_edits = "any"` on a
+network you have accepted), because the alternative is an operator concluding
+the button is broken.
+
 `cd ui && npm ci && npm run build` rebuilds the bundle; `cd ui && npm run dev`
 serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md`).
 
@@ -346,3 +497,12 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
   arriving frames measured — the honest version of that number.
 * No JWT. A single-tenant local daemon with one shared bearer token; the plan
   said JWT and this is the documented deviation.
+* No endpoint reads a key. One writes one (`POST /api/config/channels`) and it
+  is never served back in any encoding; the read side is a hash, a length and
+  whether the value decodes. The same route renames and removes a channel, and
+  a Meshtastic rename states that it moves the on-air hash (name ⊕ key) rather
+  than doing it silently.
+* No secret editor beyond a channel key. The MeshCore identity seed is minted by
+  the daemon (`[mc_advertise]`), and the node id *is* the public-key prefix
+  (facts 23/29) — a text field for it would be a way to silently orphan every
+  peer's view of who is talking.

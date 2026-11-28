@@ -2484,4 +2484,49 @@ cr = 5
         assert!(rr_radio::parse_usb_selector("bus=abc").is_err());
         assert!(rr_radio::parse_usb_selector("mode=3").is_err());
     }
+
+    /// `[web] key_edits` decides whether a channel key may cross a network, so
+    /// it is a scope with a wider and a narrower reading — and the failure mode
+    /// to prevent is a typo that quietly takes the wider one, not a spelling.
+    #[test]
+    fn key_edits_is_a_scope_and_a_typo_is_never_the_wider_one() {
+        let net = |k: &str| {
+            format!("[web]\nlisten = \"0.0.0.0:8080\"\ntoken = \"t\"\nkey_edits = \"{k}\"\n")
+        };
+        assert!(!parse(&net("loopback")).web.allows_network_key_edits());
+        assert!(parse(&net("any")).web.allows_network_key_edits());
+        // Case is not a scope: the wider reading survives "Any".
+        assert!(parse(&net("Any")).web.allows_network_key_edits());
+        // An unknown word is a config error, never a fall back to "any".
+        let cfg: Config = toml::from_str(&format!("{BASE}{}", net("network"))).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("key_edits"), "{err}");
+        assert!(err.contains("loopback"), "{err}");
+        // And the wider reading is not allowed without a token: a bind that
+        // looks like loopback still gets the token requirement for key writes.
+        let cfg: Config = toml::from_str(&format!(
+            "{BASE}[web]\nlisten = \"127.0.0.1:8080\"\nkey_edits = \"any\"\n"
+        ))
+        .unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("token"), "{err}");
+    }
+
+    /// A hostname is not a loopback address: `localhost` resolves to loopback on
+    /// this host and could resolve elsewhere on another, so the safe reading is
+    /// "not loopback" (token required) rather than the optimistic one.
+    #[test]
+    fn a_hostname_is_not_treated_as_loopback() {
+        let cfg: Config =
+            toml::from_str(&format!("{BASE}[web]\nlisten = \"localhost:8080\"\n")).unwrap();
+        assert!(!cfg.web.binds_loopback());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("not a loopback address"), "{err}");
+        let cfg: Config =
+            toml::from_str(&format!("{BASE}[web]\nlisten = \"[::1]:8080\"\n")).unwrap();
+        assert!(
+            cfg.web.binds_loopback(),
+            "an IPv6 literal loopback is loopback"
+        );
+    }
 }

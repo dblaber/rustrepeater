@@ -346,8 +346,28 @@ fn hex_or_auto(raw: &str) -> String {
 
 /// `GET /api/config/effective` — [`summary`] on its own, for a dashboard that
 /// does not want the file too.
+///
+/// `channels` is the *armed* table (what the scan loop holds). `channels_file`
+/// is the same three public facts read from the file on disk, and it is the
+/// half the channel editor uses: a key edit writes the file and answers
+/// `restart_required`, so the run's channels are the rows being replaced. Both
+/// carry only hash, decodability and length — no key appears in either.
 pub async fn effective(State(api): State<Arc<Api>>) -> Json<Value> {
-    Json(json!({"ok": true, "data": summary(&api.running)}))
+    Json(json!({"ok": true, "data": effective_payload(&api)}))
+}
+
+pub(crate) fn effective_payload(api: &Api) -> Value {
+    let mut data = summary(&api.running);
+    // Parse-only on purpose: this only has to name and hash what the file says,
+    // so a hand edit that would fail `validate` still shows its rows instead of
+    // hiding them behind the run's older table.
+    let file =
+        super::slots_api::disk_text(api).and_then(|text| toml::from_str::<Config>(&text).ok());
+    data["channels_file"] = file
+        .as_ref()
+        .map(|cfg| summary(cfg)["channels"].clone())
+        .unwrap_or(Value::Null);
+    data
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -838,6 +858,47 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert_eq!(v["channels"][0]["key"]["bytes"], Value::Null);
         let err = v["channels"][0]["key"]["error"].as_str().unwrap();
         assert!(err.contains("16 or 32"), "{err}");
+    }
+
+    /// A key edit is a file write (`restart_required`), so the run's own table
+    /// is the one being replaced. `effective` therefore carries the file's
+    /// channels beside the armed ones, and the editor reads the file half; both
+    /// halves speak only hash, decodability and length.
+    #[test]
+    fn effective_carries_the_file_channels_beside_the_armed_ones() {
+        let path = scratch("file-channels");
+        std::fs::write(&path, WITH_SECRETS).unwrap();
+        let cfg = crate::config::load(&path).expect("the fixture loads");
+        let api = crate::web::Api::new(
+            Arc::new(crate::server::Shared::new("web", vec![])),
+            &cfg,
+            None,
+        );
+
+        let v = effective_payload(&api);
+        assert_eq!(v["channels"].as_array().unwrap().len(), 2);
+        assert_eq!(v["channels_file"].as_array().unwrap().len(), 2);
+
+        // A third entry that only ever reached the file: the run cannot see it,
+        // and neither can a stale reader.
+        let text = format!(
+            "{WITH_SECRETS}\n[[mc_channels]]\nname = \"late\"\nsecret_b64 = \"VVVVVVVVVVVVVVVVVVVVVQ==\"\n"
+        );
+        std::fs::write(&path, &text).unwrap();
+        let v = effective_payload(&api);
+        assert_eq!(
+            v["channels"].as_array().unwrap().len(),
+            2,
+            "the run did not move"
+        );
+        let file = v["channels_file"].as_array().expect("file half present");
+        assert_eq!(file.len(), 3);
+        assert!(file.iter().any(|c| c["name"] == "late"));
+        assert!(
+            !v.to_string().contains("AAECAwQFBgcICQoLDA0ODx"),
+            "neither half serves a key"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {

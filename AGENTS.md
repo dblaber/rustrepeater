@@ -43,7 +43,7 @@ histogram; a failed packet-status read is skipped, never stored as 0 dBm) — th
 is no active sweep endpoint, because that would be the HTTP thread doing radio
 work. The SPA landed 2026-11-27 too (`ui/`, embedded by `web/assets.rs` —
 `cargo run -p rr-daemon` serves the dashboard with no extra files): Vite +
-React + TypeScript, hand-rolled CSS, routes `/` `/events` `/nodes` `/tx` `/config`. **`/api/config/slots` landed on top of
+React + TypeScript, hand-rolled CSS, routes `/` `/events` `/nodes` `/tx` `/slots` `/channels` `/config`. **`/api/config/slots` landed on top of
 it** (`web/slots_api.rs`): GET answers the scan plan as editable per-slot drafts
 with what each derives to (dwell, airtime, RX window, coverage — the same numbers
 the banner prints), POST rebuilds only the `[slot]`/`[[slots]]` region of the file
@@ -60,6 +60,32 @@ answer `matches_running` the way `GET /api/config` does (`false` = a restart is
 pending); rebuilding from the startup text would put a replaced slot region back
 over the operator's new file. A file that no longer parses falls back to the
 running plan with a one-line `note` naming the error. See *The UI* below.
+
+**The channel table is editable, write-only, and gated (2026-11-28)** —
+`POST /api/config/channels` (`web/channels_api.rs`), one route with an `action`:
+`set` (the default; an upsert that appends a block when the name is new — this is
+the only "add"), `rename` (moves the name, never the key) and `remove`. The rule
+the route is built around is unchanged: **no endpoint serves a key**, including
+the one that writes one. The read side (`effective.channels`, and
+`effective.channels_file` from the file on disk — the editor's half, because a
+write is pending until restart) carries only the channel hash (public air),
+whether the key decodes, its byte length and which row a send signs with. A
+Meshtastic `set` under a different name is `409 name_mismatch`, not a rename: the
+name ⊕ key is the on-air hash, so `rename` is its own action, warns `old → new`
+for MT and says nothing for MeshCore (hash from the secret alone). `remove`
+answers `tx_default_changed` and names the successor row, or says that protocol's
+sends are refused until a row exists. Candidates go through the same
+`Config::validate`; a refusal is a 400 that still carries `new_toml`/`diff` and
+leaves the file untouched; values move with `toml_edit`, everything else keeps its
+bytes. `config_api::write_toml` is the single write path: `.bak` at `0600`, and a
+document holding a key loses group/other bits (`0644 → 0600`) with a `warnings`
+line — a slot edit keeps its mode, a key edit must not stay world-readable. The
+peer gate is `[web] key_edits` (`"loopback"` default; `"any"` needs a token and
+prints a startup warning), because a key typed into a browser over cleartext is
+readable on the path — which is also why the dashboard carries a strict
+`Content-Security-Policy` (`script-src 'self'`, no inline script). `rename` and
+`remove` carry no key at all, and every refusal leaves the file byte-identical.
+
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD appeared absent (fact 13; **retracted
@@ -349,7 +375,8 @@ scan loop. `docs/web-api.md` is the endpoint reference.
 
 `ui/` is the dashboard — Vite + React + TypeScript, hand-rolled CSS design system
 (`ui/src/styles.css`), lucide-react icons, no component kit, no router library
-(six routes over the history API — `/` `/events` `/nodes` `/tx` `/slots` `/config`). It is **embedded into the daemon binary**
+(seven routes over the history API — `/` `/events` `/nodes` `/tx` `/slots`
+`/channels` `/config`). It is **embedded into the daemon binary**
 (`crates/rr-daemon/build.rs` copies `ui/dist` into `OUT_DIR`; `web/assets.rs`
 serves it), so a daemon install is a single binary with no node toolchain:
 `cargo run -p rr-daemon -- monitor cfg.toml` with `[web] listen` serves the
@@ -368,16 +395,36 @@ in `localStorage` (`rustrepeater.token`) and travels as a bearer header or
 `?token=` on the WS handshake, same origin only; the config editor is a
 paste-a-candidate-TOML box (never a round-trip of the redacted file) and apply
 answers `restart_required`, never a live reload; the token gate renders whenever
-no token is stored, and every 401 maps to the same gate. Tests: none — the
+no token is stored, and every 401 maps to the same gate. The `/channels` editor
+asks for a key once (`type="password"`, no autofill, no `localStorage`, cleared
+on submit and unmount) and never renders one back, because no endpoint serves
+one. Tests: none — the
 build is `tsc -b && vite build`; UI logic is verified by the curl/WS smoke test
-against a `backend = "sim"` run, not by a browser (none on the bench).
+against a `backend = "sim"` run, and now also by a real browser round-trip
+(Brave over the LAN, `[web] key_edits = "any"`) that added, renamed, rekeyed,
+regenerated and removed channels with an empty console.
 
-The `/slots` page is the one edit surface. It holds the scan plan as structured
+The `/slots` page is one edit surface. It holds the scan plan as structured
 drafts (the twelve slot keys, optional keys absent not empty) in `localStorage`
 (`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
 applies through `POST /api/config/apply` — the same contract as curl. Drafts
 never silently become the file: the draft is dropped on a successful apply,
 because the file on disk is then the draft, and reloading re-reads the file.
+
+**The other edit surface is `/channels`**, and it is the only page that ever
+handles a secret. It reads `effective.channels_file` (the file's table: hash,
+`key.ok`, bytes, `is_tx_default`) and offers five writes against
+`POST /api/config/channels`: Add (an upsert that appends a block; Meshtastic is
+one `[channel]`, so a second is refused in the panel), Set key… (a write-only
+`password` field whose value lives only inside the mounted dialog), Generate
+(two-step, because it replaces a key peers may be using), Rename… (name-only; the
+Meshtastic copy says the hash moves, `old → new`, and the MeshCore copy says it
+does not) and Remove (two-step, naming the successor egress or that the
+protocol's sends are refused until a row exists). Every action goes through one
+`write()`, one outcome notice and one refetch; `new_toml`/`diff` are deliberately
+not rendered, because the page must not paint server text that contains the key
+line on the assumption the server masked it. A 403 `not_loopback` notice repeats
+the server's remedy (`ssh -L …`, or `key_edits = "any"`).
 
 **`GET /api/config/presets` is that page's menu data** (`web/presets_api.rs`):
 the curated tables from `rr_meshtastic::presets` and `rr_meshcore::presets`, every

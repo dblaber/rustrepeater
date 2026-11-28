@@ -286,36 +286,45 @@ pub fn doc(token_required: bool) -> Value {
         (
             "/api/config/channels",
             json!({"post": {
-            "summary": "Write one channel key — write-only by design",
-            "description": "Sets the Meshtastic `[channel].psk_b64`, sets one `[[mc_channels]].secret_b64`, or generates a new key server-side, then writes the file and answers `restart_required`. Send either `secret_b64` or `generate: true`, never both. **No endpoint ever serves a key**: the answer carries the channel hash (public — it is in every frame header), whether the key decodes, and its byte length; never the value. A generated key is never handed back at all, which is why this route has to write the file itself instead of returning text for `POST /api/config/apply`.",
+            "summary": "Edit the channel table — key, rename, remove",
+            "description": "One route, three `action`s. `set` (the default) writes a key — pasted `secret_b64` or `generate: true` — and **creates the entry when `name` is absent**, which is the only add. `rename` moves the name and leaves the key alone. `remove` deletes the entry. Every action writes the file itself and answers `restart_required`. **No endpoint ever serves a key**: the answer carries the channel hash (public — it is in every frame header), whether the key decodes, and its byte length; never the value. A generated key is never handed back at all, which is why this route writes the file instead of returning text for `POST /api/config/apply`.",
             "requestBody": {"required": true, "content": {"application/json": {"schema": {
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": ["set", "rename", "remove"], "default": "set", "description": "Absent means `set`, so a set-only body written before this field existed still works."},
                     "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
-                    "name": {"type": "string", "description": "The channel name. Meshtastic's must match the existing `[channel]` name: the name is XOR-hashed with the key into the on-air channel hash, so a silent rename moves the air."},
-                    "secret_b64": {"type": "string", "description": "Standard base64 decoding to 16 or 32 bytes. Sent once, never read back."},
-                    "generate": {"type": "boolean", "description": "Ask the daemon for a fresh key from the OS CSPRNG."},
-                    "bytes": {"type": "integer", "enum": [16, 32], "default": 32, "description": "Length of a generated key; 16-byte Meshtastic PSKs speak AES-128."}
+                    "name": {"type": "string", "description": "The channel the action names. For `set` on an existing Meshtastic `[channel]` it must match that name: name ⊕ key is the on-air channel hash, so a silent change moves the air — use `rename`."},
+                    "new_name": {"type": "string", "description": "`rename` only: the replacement name, trimmed, non-empty, ≤ 64 characters, no control characters. Must not already name another entry of the same protocol."},
+                    "secret_b64": {"type": "string", "description": "`set` only: standard base64 decoding to 16 or 32 bytes. Sent once, never read back."},
+                    "generate": {"type": "boolean", "description": "`set` only: ask the daemon for a fresh key from the OS CSPRNG."},
+                    "bytes": {"type": "integer", "enum": [16, 32], "default": 32, "description": "`set`+`generate` only: length of the minted key; 16-byte Meshtastic PSKs speak AES-128."}
                 },
                 "required": ["protocol", "name"]
             }}}},
             "responses": {
                 "200": ok(json!({"type": "object", "properties": {
+                    "action": {"type": "string", "enum": ["set", "rename", "remove"], "description": "Echoed, so a client that sent no action can see what ran."},
                     "written": {"type": "string"},
                     "backup": {"type": "string"},
                     "restart_required": {"type": "boolean", "examples": [true]},
-                    "changed": {"type": "boolean"},
-                    "channel": {"$ref": "#/components/schemas/ChannelRow"},
-                    "bytes": {"type": "integer", "description": "Length of the key just written — never the key."},
-                    "generated": {"type": "boolean"},
+                    "changed": {"type": "boolean", "description": "False only for a `set` whose candidate equals the file byte-for-byte."},
+                    "channel": {"anyOf": [{"$ref": "#/components/schemas/ChannelRow"}, {"type": "null"}], "description": "The row as written; null for `remove`."},
+                    "removed": {"anyOf": [{"type": "object", "properties": {
+                        "protocol": {"type": "string"},
+                        "name": {"type": "string"},
+                        "index": {"type": "integer", "description": "Position it held before deletion"}
+                    }}, {"type": "null"}], "description": "`remove` only: what left the file."},
+                    "tx_default_changed": {"type": "boolean", "description": "True when the removed row was the one a send signs with (`[channel]`, or `mc_channels[0]`) and the next row took over, or no row is left."},
+                    "bytes": {"type": ["integer", "null"], "description": "Length of the key just written — never the key. Null for rename/remove."},
+                    "generated": {"type": "boolean", "description": "True only for `set`+`generate`."},
                     "new_toml": {"type": "string", "description": "The file as written, so the diff can be read without this run's disk."},
                     "diff": {"type": "string", "description": "Unified diff of the file, key line included: an operator who must not see the value still sees that one line moved."},
-                    "matches_running": {"type": "boolean", "description": "False: this writes the file, it does not arm the key."},
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Includes the mode tightening this endpoint performs on its own: a document holding a key loses group/other read bits (`0600`)."},
+                    "matches_running": {"type": "boolean", "description": "False: this writes the file, it does not arm the change."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Includes the mode tightening this endpoint performs on its own (a document holding a key loses group/other read bits, `0600`), the Meshtastic hash move on rename, and the consequence of removing a default egress or the last row of a protocol."},
                     "note": {"type": "string"}}})),
-                "400": {"description": "`bad_key`, both or neither of `secret_b64` and `generate`, or a config whose candidate will not validate", "content": {"application/json": {"schema": error}}},
-                "403": {"description": "`not_loopback`: a `[web] key_edits = \"loopback\"` run (the default) only accepts key writes from a loopback peer — forward the port over SSH, or opt in to `key_edits = \"any\"`", "content": {"application/json": {"schema": error}}},
-                "409": {"description": "No config file to write, a Meshtastic `name` that differs from `[channel].name`, or a name that appears twice in the table", "content": {"application/json": {"schema": error}}}
+                "400": {"description": "`bad_key`, both or neither of `secret_b64` and `generate`, `bytes` without `generate`, an unknown `action`, a `new_name` that is empty or equal to `name`, or a config whose candidate will not validate (that 400 still carries `new_toml` and `diff`, because that is the text to fix)", "content": {"application/json": {"schema": error}}},
+                "403": {"description": "`not_loopback`: a `[web] key_edits = \"loopback\"` run (the default) only accepts channel writes from a loopback peer — forward the port over SSH, or opt in to `key_edits = \"any\"`", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "No config file to write; `name_mismatch` (Meshtastic `set` under a different name); `ambiguous_channel` (the name appears twice); `no_such_channel` (rename/remove of a name the file does not have); `name_taken` (rename onto an existing name)", "content": {"application/json": {"schema": error}}}
             }}}),
         ),
     ] {
@@ -484,7 +493,8 @@ pub fn doc(token_required: bool) -> Value {
                     "slots": {"type": "array", "items": {"type": "object"}},
                     "coverage": {"type": "object"},
                     "cad": {"type": "object"},
-                    "channels": {"type": "array", "items": {"$ref": "#/components/schemas/ChannelRow"}}
+                    "channels": {"type": "array", "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "What the run armed. A channel write answers `restart_required` and changes the file, so this list is the table being replaced."},
+                    "channels_file": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "The same three public facts read from the file on disk — the editor's view, because a key edit is a file write. Null when this run has no config file (or it no longer parses)."}
                 }
             },
             "ChannelRow": {
