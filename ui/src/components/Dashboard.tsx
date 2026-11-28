@@ -77,6 +77,157 @@ export function Dashboard() {
       <div className="slot-grid">
         {data.slots.map((slot) => <SlotCard key={slot.name} slot={slot} />)}
       </div>
+
+      <Policy effective={effective} />
     </>
+  );
+}
+
+/**
+ * The armed plan. `/api/config/effective` reports every default the daemon
+ * derived (dwell, preamble, sync word) plus the policy that decides whether a
+ * frame gets repeated at all — the scan mode, the role, LBT, the MeshCore relay
+ * and advert schedule. The dashboard used to read one key from it. Nothing here
+ * is editable: the two write paths are the scan plan on /slots and the
+ * candidate file on /config, and both end in `restart_required`. Shown as text
+ * because an operator asking "why did it not repeat" needs to read the answer,
+ * not infer it from a counter that stayed at zero.
+ */
+function Policy({ effective }: { effective: Effective | null }) {
+  if (!effective) return null;
+  const relay = effective.mc_relay;
+  const advert = effective.mc_advertise;
+  return (
+    <>
+      <Row label="Runtime policy" hint="what this run armed — derived defaults included" />
+      <div className="card pad">
+        <table className="data facts">
+          <tbody>
+            <Fact
+              k="Scan mode"
+              v={
+                effective.scan === "cad"
+                  ? `CAD probe${
+                      effective.cad
+                        ? ` — ${effective.cad.symbols.join("/")} symbols, cycle ${Math.round(
+                            effective.cad.cycle_ms,
+                          )} ms (${effective.cad.fits ? "fits" : "too slow for"}) the shortest preamble`
+                        : ""
+                    }`
+                  : "time-sliced RX dwell"
+              }
+              note={
+                effective.scan === "cad"
+                  ? "a CAD hit arms the known-good RX path; a miss costs one probe"
+                  : "each slot listens for its dwell in turn"
+              }
+            />
+            <Fact
+              k="Plan cycle"
+              v={`${effective.coverage?.cycle_ms ?? "—"} ms over ${effective.slots.length} slot(s)`}
+              note={`modelled on a ${effective.coverage?.frame_bytes ?? 128} B frame — per-slot coverage is on /slots`}
+            />
+            <Fact
+              k="Role"
+              v={effective.role.replace(/_/g, " ")}
+              note={
+                effective.backoff_ms != null
+                  ? `relay delay pinned to ${effective.backoff_ms} ms`
+                  : "rebroadcast delay drawn from the role's window and the SNR the frame arrived with"
+              }
+            />
+            <Fact
+              k="LBT before TX"
+              v={effective.lbt ? "on" : "off"}
+              note={
+                effective.lbt
+                  ? `a busy channel defers the relay, forced after ${effective.lbt_force_ms} ms`
+                  : "a queued relay transmits without probing the air first"
+              }
+            />
+            <Fact
+              k="RX window"
+              v={effective.rx_timeout_s === 0 ? "continuous" : `${effective.rx_timeout_s} s per arm`}
+              note="the loop re-arms after each window expires"
+            />
+            <Fact
+              k="MeshCore relay"
+              v={
+                relay?.enabled
+                  ? `on — up to ${relay.max_hops} hops, ${
+                      relay.same_slot ? "repeats on the air it heard" : "other slots only"
+                    }, ${relay.contention ? "contention grid" : "fixed delay"}`
+                  : "off"
+              }
+              note={
+                relay?.enabled
+                  ? relay.path_hash
+                    ? `path stamp ${relay.path_hash} — peers resolve it to this node's id`
+                    : "no path stamp configured, so forwards are dropped"
+                  : "MeshCore frames are decoded and counted, never re-transmitted"
+              }
+            />
+            <Fact
+              k="MeshCore adverts"
+              v={
+                advert?.enabled
+                  ? `every ${Math.round(advert.interval_s / 60)} min as “${advert.name ?? "?"}”`
+                  : "off"
+              }
+              note={
+                advert?.enabled
+                  ? advert.slot
+                    ? `from slot ${advert.slot}`
+                    : "from the first MeshCore slot in the plan"
+                  : "an un-advertised relay is counted by peers but never named"
+              }
+            />
+            <Fact
+              k="Channels armed"
+              v={
+                effective.channels.length
+                  ? effective.channels
+                      .map((c) => `${c.name} — ${c.protocol ?? "meshtastic"} hash ${c.hash}`)
+                      .join(", ")
+                  : "none"
+              }
+              note="a frame on any other channel hash is counted but not decrypted"
+            />
+            {effective.fabric && effective.bridge ? (
+              <Fact
+                k="Cross-radio bridge"
+                v={
+                  effective.bridge.enabled
+                    ? `on — Meshtastic ${effective.bridge.mt_shift ? "shifts" : "held"}${
+                        effective.bridge.mt_require_channel ? ", same channel only" : ", any channel"
+                      }; MeshCore ${effective.bridge.mc_shift ? "shifts" : "held"}`
+                    : "off"
+                }
+                note={`radios ${effective.radios.join(", ")}`}
+              />
+            ) : null}
+            <Fact
+              k="Reachable at"
+              v={`${effective.web_listen ?? "no web listener"} · companion 127.0.0.1:${effective.server_port}`}
+              note={`state ${effective.state_path}${
+                effective.monitor_only ? " · monitor run: every transmit is refused" : ""
+              }`}
+            />
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+function Fact({ k, v, note }: { k: string; v: string; note?: string }) {
+  return (
+    <tr>
+      <th scope="row">{k}</th>
+      <td>
+        {v}
+        {note ? <div className="hist-label">{note}</div> : null}
+      </td>
+    </tr>
   );
 }

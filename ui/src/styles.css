@@ -139,6 +139,10 @@ input:focus-visible {
 .badge.violet { color: var(--violet); border-color: rgba(199,155,255,0.35); background: rgba(199,155,255,0.12); }
 .badge.dim { color: var(--muted); }
 
+/* A badge that quotes TOML syntax must not be uppercased: `[[slots]]` is a
+   table name the operator has to type into a file, and `[[SLOTS]]` is not it. */
+.badge.mono { font-family: var(--mono); text-transform: none; letter-spacing: 0; font-size: 10.5px; }
+
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 16px; }
 .stat {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -277,6 +281,14 @@ table.data th {
 table.data td { padding: 12px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
 table.data tr:last-child td { border-bottom: none; }
 table.data tbody tr:hover { background: rgba(255,255,255,0.025); }
+
+/* A fact table is read, never clicked: the row hover that marks a navigable row
+   would lie about it, and the label column is a label, not a column header. */
+table.data.facts tbody tr:hover { background: none; }
+table.data.facts th {
+  width: 200px; font-size: 12px; letter-spacing: 0.01em; text-transform: none;
+  color: var(--muted); font-weight: 600; vertical-align: top; padding-top: 13px;
+}
 .mono { font-family: var(--mono); }
 table.data .mono { font-family: var(--mono); }
 
@@ -329,7 +341,24 @@ table.data .mono { font-family: var(--mono); }
 
 .slot-editor { padding: 20px; display: flex; flex-direction: column; gap: 16px; }
 
-.slot-editor-head { display: flex; align-items: center; gap: 12px; }
+.slot-editor-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+.preset-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px;
+  align-items: center; margin-top: 12px;
+}
+@media (max-width: 900px) { .preset-row { grid-template-columns: 1fr; } }
+.preset-note { margin: 0; font-size: 12.5px; color: var(--dim); line-height: 1.5; max-width: 65ch; }
+/* The preset select's column partner: the matched preset's note, then the
+   caveat as a disclosure, so the row cannot grow into a wall of prose. The
+   disclosure borrows `.adv` but drops its box: this one sits inside a row, not
+   between sections. */
+.preset-side { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.preset-caveat { border: 0; background: transparent; }
+.preset-caveat > summary { padding: 8px 0; }
+.preset-caveat > .preset-note { padding: 0 0 12px 24px; }
+
+.slot-order { display: inline-flex; gap: 2px; }
 
 .slot-editor-radio { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--dim); }
 .slot-editor-radio b { color: var(--muted); font-weight: 600; }

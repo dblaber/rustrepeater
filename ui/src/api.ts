@@ -112,8 +112,89 @@ export interface SlotRow {
   signal: SignalView;
 }
 
+/**
+ * `GET /api/config/effective` — the whole armed plan: every default the daemon
+ * derived, not just the keys the file wrote. The dashboard used to read only
+ * `fabric` from it, which wasted the only endpoint that answers "what is this
+ * run actually doing" (dwell, role, LBT, relay policy, channel hashes).
+ */
 export interface Effective {
+  device: { name: string; node_id: string | null };
+  radios: string[];
   fabric: boolean;
+  monitor_only: boolean;
+  slots: EffectiveSlot[];
+  channels: EffectiveChannel[];
+  scan: string;
+  cad: EffectiveCad | null;
+  coverage: { cycle_ms: number; frame_bytes: number } | null;
+  role: string;
+  backoff_ms: number | null;
+  rx_timeout_s: number;
+  lbt: boolean;
+  lbt_force_ms: number;
+  duty: { budget_pct: number; window_s: { secs: number; nanos: number } };
+  mc_relay: {
+    enabled: boolean;
+    same_slot: boolean;
+    contention: boolean;
+    max_hops: number;
+    path_hash: string | null;
+  } | null;
+  mc_advertise: {
+    enabled: boolean;
+    name: string | null;
+    slot: string | null;
+    interval_s: number;
+    type: string;
+    key: string | null;
+  } | null;
+  bridge: {
+    enabled: boolean;
+    mt_shift: boolean;
+    mc_shift: boolean;
+    mt_require_channel: boolean;
+  } | null;
+  server_port: number;
+  web_listen: string | null;
+  state_path: string;
+}
+
+/** One entry of `GET /api/config/effective`'s `slots`: the armed values, with
+ * the derived ones (dwell, preamble, sync word, and the coverage model's
+ * airtime/window) resolved to numbers rather than left as "unset". */
+export interface EffectiveSlot {
+  name: string;
+  protocol: string;
+  freq_hz: number;
+  bw_khz: number;
+  sf: number;
+  cr: number;
+  ldro: string;
+  preamble: number;
+  /** Hex text, as the radio programs register 0x0740. */
+  sync_word: string;
+  dwell_ms: number;
+  duty_pct: number;
+  airtime_128b_ms: number;
+  /** `dwell − airtime`: 0 means this slot cannot receive the modelled frame. */
+  window_ms: number;
+  coverage_pct: number;
+}
+
+export interface EffectiveChannel {
+  name: string;
+  /** Hex, no `0x`. The value the radio header actually carries. */
+  hash: string;
+  protocol?: string;
+}
+
+export interface EffectiveCad {
+  symbols: number[];
+  cycle_ms: number;
+  shortest_preamble_ms: number;
+  fits: boolean;
+  report: string;
 }
 
 export interface Stats {
@@ -285,3 +366,41 @@ export async function postSlots(slots: SlotDraft[], token: string | null): Promi
   );
   return unwrap(body) as SlotsPreview;
 }
+
+/* ── Radio presets (menu data for the slot editor) ────────────────────────── */
+
+/** A curated radio preset. It carries ONLY the physical parameters: preamble,
+ * sync word and LDRO are deliberately absent, because the daemon derives them
+ * from the protocol and the SF — and a MeshCore slot left on Meshtastic's sync
+ * word is deaf in both directions while looking exactly like a quiet net. */
+export interface RadioPreset {
+  id: string;
+  label: string;
+  protocol: string;
+  freq_hz: number;
+  bw_khz: number;
+  sf: number;
+  cr: number;
+  region: string;
+  note: string;
+  /** Whether this bench has received this air itself. `false` means the numbers
+   * are cited from firmware or upstream docs — a different kind of claim, and
+   * the reason a picker must not present the two identically. */
+  verified: boolean;
+}
+
+export interface PresetsData {
+  meshtastic: RadioPreset[];
+  meshcore: RadioPreset[];
+  applies: string[];
+  note: string;
+  /** Per airframe: what that table does not cover, and why guessing is not
+   * free (a wrong frequency reads as silence, not as an error). */
+  caveats: Partial<Record<"meshtastic" | "meshcore", string>>;
+}
+
+export async function getPresets(token: string | null): Promise<PresetsData> {
+  const body = await raw("/api/config/presets", { method: "GET" }, token);
+  return unwrap(body) as PresetsData;
+}
+

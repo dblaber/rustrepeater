@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Plus, Trash2, RefreshCw, ShieldCheck, Save, AlertTriangle, CheckCircle2,
-  AlertCircle, Eraser, Layers, FileWarning,
+  AlertCircle, Eraser, Layers, FileWarning, ChevronUp, ChevronDown,
 } from "lucide-react";
 import {
-  ApiError, post, getSlots, postSlots,
+  ApiError, post, getSlots, postSlots, getPresets,
   type SlotDraft, type SlotView, type SlotsData, type SlotsPreview, type SlotsErrorBody,
+  type PresetsData, type RadioPreset,
 } from "../api";
 import { useToken } from "../context/TokenContext";
 import { freqMHz } from "../format";
@@ -70,10 +71,53 @@ function renderedDiffLines(diff: string): Array<{ text: string; kind: "add" | "d
 
 const LIMIT_NOTE = "Nothing is written until you apply — the diff shows the exact file change, and the apply writes it and asks the daemon to restart.";
 
+/** The keys a preset writes. Everything else on the slot — name, duty budget,
+ * target radio — is deliberately left alone. The derived four (preamble, sync
+ * word, LDRO, dwell) are CLEARED so they re-derive from the new protocol and
+ * SF: a preset that kept the old slot's sync word would reintroduce the failure
+ * AGENTS.md fact 30 records (a MeshCore slot on Meshtastic's sync word is deaf
+ * in both directions and looks exactly like a quiet net), and a dwell tuned for
+ * SF11/250 left on an SF7 slot — or the other way round — is blind. */
+function presetPatch(p: RadioPreset): Partial<SlotDraft> {
+  return {
+    protocol: p.protocol,
+    freq_hz: p.freq_hz,
+    bw_khz: p.bw_khz,
+    sf: p.sf,
+    cr: p.cr,
+    preamble: undefined,
+    sync_word: undefined,
+    ldro: undefined,
+    dwell_ms: undefined,
+  };
+}
+
+/** Which preset a slot currently matches, exactly. A slot the operator has
+ * nudged by one key reads "Custom", which is the truth, rather than silently
+ * claiming a preset it no longer describes. */
+function presetsFor(presets: PresetsData): RadioPreset[] {
+  return [...presets.meshtastic, ...presets.meshcore];
+}
+
+function presetMatch(presets: PresetsData | null, d: SlotDraft): RadioPreset | null {
+  if (!presets) return null;
+  return (
+    presetsFor(presets).find(
+      (p) =>
+        p.protocol === d.protocol &&
+        p.freq_hz === d.freq_hz &&
+        p.bw_khz === d.bw_khz &&
+        p.sf === d.sf &&
+        p.cr === d.cr,
+    ) ?? null
+  );
+}
+
 export function SlotsPage() {
   const { token } = useToken();
 
   const [data, setData] = useState<SlotsData | null>(null);
+  const [presets, setPresets] = useState<PresetsData | null>(null);
   const [loadError, setLoadError] = useState<Error | null>(null);
   const [drafts, setDrafts] = useState<SlotDraft[]>([]);
   const [fileDrafts, setFileDrafts] = useState<SlotDraft[]>([]);
@@ -117,8 +161,14 @@ export function SlotsPage() {
         setDraftOrigin("file");
       }
     })();
+    // The preset menu is optional: a daemon that predates the endpoint answers
+    // 404, and the slot editor is fully usable without it, so a failure here
+    // hides the picker instead of alarming the operator.
+    void getPresets(token)
+      .then((p) => { if (alive) setPresets(p); })
+      .catch(() => { if (alive) setPresets(null); });
     return () => { alive = false; };
-  }, [refresh]);
+  }, [refresh, token]);
 
   const updateSlot = useCallback((i: number, patch: Partial<SlotDraft>) => {
     setDrafts((prev) => {
@@ -144,6 +194,25 @@ export function SlotsPage() {
     setDrafts((prev) => {
       if (prev.length <= 1) return prev;
       const next = prev.filter((_, j) => j !== i);
+      persistDrafts(next);
+      return next;
+    });
+    setDraftOrigin("storage");
+    invalidate();
+  }, [invalidate]);
+
+  /** Order is not cosmetic here: slot 0 becomes the file's `[slot]` table — the
+   * one the derived single-radio plan and `rr-cli` treat as primary — and the
+   * scan visits slots in plan order. So moving a slot is how you switch the
+   * primary slot; there is deliberately no separate "make primary" toggle that
+   * would have to reorder behind the operator's back. */
+  const moveSlot = useCallback((i: number, delta: number) => {
+    setDrafts((prev) => {
+      const j = i + delta;
+      if (i < 0 || j < 0 || j >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(i, 1);
+      next.splice(j, 0, moved);
       persistDrafts(next);
       return next;
     });
@@ -298,6 +367,12 @@ export function SlotsPage() {
             <span key={r.name} className="chip"><b>{r.name}</b>{r.primary ? " · primary" : ""}</span>
           ))}
           <span className="chip"><b>{drafts.length}</b> slot(s)</span>
+          {presets ? (
+            // The legend for the picker's only marker: state is never carried by
+            // colour alone, and a preset list mixing measured and cited numbers
+            // without saying which is which is how a wrong frequency gets trusted.
+            <span className="chip">presets · <b>{presetsFor(presets).length}</b> · “heard here” = received by this bench</span>
+          ) : null}
           {data ? <span className="chip">cycle <b>{data.cycle_ms}</b> ms · <b>{data.frame_bytes}</b> B frame</span> : null}
         </div>
       ) : null}
@@ -307,14 +382,17 @@ export function SlotsPage() {
           <SlotCard
             key={`${i}-${draft.name}`}
             index={i}
+            total={drafts.length}
             draft={draft}
             primary={i === 0}
             fileView={fileSnapshotCurrent ? data?.slots[i]?.effective ?? null : null}
             radios={radios}
             fabric={fabric}
             canRemove={drafts.length > 1}
+            presets={presets}
             onChange={(patch) => updateSlot(i, patch)}
             onRemove={() => removeSlot(i)}
+            onMove={(delta) => moveSlot(i, delta)}
           />
         ))}
       </section>
@@ -416,18 +494,27 @@ export function SlotsPage() {
 /* ── per-slot card ──────────────────────────────────────────────────────── */
 
 function SlotCard({
-  index, draft, primary, fileView, radios, fabric, canRemove, onChange, onRemove,
+  index, total, draft, primary, fileView, radios, fabric, canRemove, presets, onChange, onRemove, onMove,
 }: {
   index: number;
+  total: number;
   draft: SlotDraft;
   primary: boolean;
   fileView: SlotView["effective"] | null;
   radios: { name: string; primary: boolean }[];
   fabric: boolean;
   canRemove: boolean;
+  presets: PresetsData | null;
   onChange: (patch: Partial<SlotDraft>) => void;
   onRemove: () => void;
+  onMove: (delta: number) => void;
 }) {
+  const matched = presetMatch(presets, draft);
+  // The caveat belongs to the airframe the slot is being edited as, not to
+  // whichever table happens to be listed first: an operator on a MeshCore slot
+  // needs to know MeshCore's SF is an owner setting, and Meshtastic's caveat
+  // (a frequency is a band plus a name hash) is a different warning.
+  const caveat = presets?.caveats?.[draft.protocol === "meshcore" ? "meshcore" : "meshtastic"];
   const setNum = (key: keyof SlotDraft, raw: string) => {
     if (raw === "") {
       const patch: Partial<SlotDraft> = { [key]: undefined } as Partial<SlotDraft>;
@@ -442,7 +529,31 @@ function SlotCard({
   return (
     <div className="card pad slot-editor">
       <div className="slot-editor-head">
-        <span className={`badge ${primary ? "teal" : "dim"}`}>{primary ? "primary · [slot]" : `[[slots]] · ${index + 1}`}</span>
+        <span className={`badge mono ${primary ? "teal" : "dim"}`} title={primary ? "slot 1 of the plan — this is the file's [slot] table" : `position ${index + 1} of the plan — written as a [[slots]] entry`}>
+          {primary ? "primary · [slot]" : `[[slots]] · ${index + 1}`}
+        </span>
+        <span className="slot-order">
+          <button
+            type="button"
+            className="btn ghost sm icon-only"
+            onClick={() => onMove(-1)}
+            disabled={index === 0}
+            title={index === 0 ? "Already first — this is the primary slot" : "Move earlier in the scan plan"}
+            aria-label={`Move slot ${draft.name || index + 1} earlier`}
+          >
+            <ChevronUp size={15} />
+          </button>
+          <button
+            type="button"
+            className="btn ghost sm icon-only"
+            onClick={() => onMove(1)}
+            disabled={index === total - 1}
+            title={index === total - 1 ? "Already last in the scan plan" : "Move later in the scan plan"}
+            aria-label={`Move slot ${draft.name || index + 1} later`}
+          >
+            <ChevronDown size={15} />
+          </button>
+        </span>
         {fabric && radios.length > 0 ? (
           <span className="slot-editor-radio" title={`assigned to ${draft.radio ?? radios.find((r) => r.primary)?.name ?? "primary"}`}>
             <span className="hist-label">radio</span> <b className="mono">{draft.radio ?? radios.find((r) => r.primary)?.name ?? "—"}</b>
@@ -485,6 +596,54 @@ function SlotCard({
           </select>
         </label>
       </div>
+
+      {presets ? (
+        <div className="preset-row">
+          <label className="field">
+            Preset
+            <select
+              className="input"
+              value={matched?.id ?? "custom"}
+              onChange={(e) => {
+                const hit = presetsFor(presets).find((p) => p.id === e.target.value);
+                if (hit) onChange(presetPatch(hit));
+              }}
+              title="A preset fills frequency, bandwidth, SF and CR; the preamble, sync word, LDRO and dwell are cleared so they re-derive from the protocol and SF"
+            >
+              <option value="custom">{matched ? matched.label : "Custom — no preset matches"}</option>
+              <optgroup label="Meshtastic">
+                {presets.meshtastic.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.verified ? `${p.label} · heard here` : p.label}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="MeshCore">
+                {presets.meshcore.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.verified ? `${p.label} · heard here` : p.label}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+          </label>
+          <div className="preset-side">
+            <p className="preset-note">
+              {matched
+                ? matched.verified
+                  ? matched.note
+                  : `${matched.note} This bench has not received this air — those numbers are cited, not measured here.`
+                : "Custom values. A preset fills frequency, bandwidth, SF and CR only — the preamble, sync word and LDRO follow the protocol and the SF, so choosing one cannot leave a MeshCore slot on Meshtastic’s sync word."}
+            </p>
+            {caveat ? (
+              <details className="adv preset-caveat">
+                <summary>What this menu leaves out</summary>
+                <p className="preset-note">{caveat}</p>
+              </details>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       <div className="fgrid fgrid-4">
         <label className="field">
