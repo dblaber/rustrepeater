@@ -17,6 +17,15 @@
 //! them (Philly Mesh's 2-byte path hash) has to be told in a note, not silently
 //! mis-set.
 //!
+//! Two places that transcription has to say out loud rather than pick a side:
+//! meshmonitor and MeshCore's own example preset response
+//! (`references/meshcore/docs/radio_presets.md`) give Australia (Narrow) the same
+//! frequency, SF and bandwidth with **different coding rates**, and that same
+//! response marks New Zealand (Narrow) as a **2-byte path-hash** network — a
+//! network setting no four-number preset can carry. Both rows state the conflict
+//! in their note, because a coding-rate mismatch is deaf, not slow, and an
+//! operator with a silent slot needs to know which single field to try.
+//!
 //! `preamble`, `sync_word` and `ldro` are deliberately absent: MeshCore derives
 //! the preamble from the SF ([`preamble_for_sf`]: 32 at SF≤8, else 16), every one
 //! of these uses sync byte 0x12 → 0x1424, and LDRO follows the SF — so a preset
@@ -170,7 +179,15 @@ pub const AU_WIDE: Preset = Preset {
     verified: false,
 };
 
-/// Australia's narrow preset.
+/// Australia's narrow preset — and the one row the two sources disagree on.
+///
+/// meshmonitor's picker ships **CR8**; MeshCore's own example preset response
+/// (`references/meshcore/docs/radio_presets.md`) states the same frequency, SF and
+/// bandwidth with **CR7**. Both are shipped builds' numbers, so this table keeps
+/// meshmonitor's (the file the rest of the rows come from) and the note says the
+/// other value exists, because a coding-rate mismatch is deaf, not slow: an
+/// operator who picks this row and hears nothing has to change one field, and
+/// needs to know which one to try.
 pub const AU_NARROW: Preset = Preset {
     id: "au-narrow",
     label: "Australia (narrow)",
@@ -179,7 +196,7 @@ pub const AU_NARROW: Preset = Preset {
     sf: 7,
     cr: 8,
     region: "AU",
-    note: "meshmonitor's `au-narrow` preset: note CR8, not CR5. Never received by this bench.",
+    note: "meshmonitor's `au-narrow` (CR8); MeshCore's own example config gives the same air as CR7 — a coding-rate mismatch is deaf, so try the other value before concluding the air is quiet. Never received by this bench.",
     verified: false,
 };
 
@@ -313,7 +330,11 @@ pub const NZ_WIDE: Preset = Preset {
     verified: false,
 };
 
-/// New Zealand narrow.
+/// New Zealand narrow — same air, and the same thing a four-number preset cannot
+/// carry: MeshCore's own example preset response gives this entry a
+/// `network_settings.path_hash_size` of **2**, so a repeater that stamps one byte
+/// (AGENTS.md fact 20) is forwarded here but cannot be resolved to a node id by a
+/// client matching 2-byte hashes (fact 29).
 pub const NZ_NARROW: Preset = Preset {
     id: "nz-narrow",
     label: "New Zealand (narrow)",
@@ -322,7 +343,7 @@ pub const NZ_NARROW: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "NZ",
-    note: "meshmonitor's `nz-narrow` preset. Never received by this bench.",
+    note: "meshmonitor's `nz-narrow` preset. MeshCore's example config marks this net as a 2-byte path-hash network, so a 1-byte stamp here is forwarded but unattributed. Never received by this bench.",
     verified: false,
 };
 
@@ -604,5 +625,43 @@ mod tests {
             }
         }
         assert!(narrow >= 10, "the narrow presets are most of this table");
+    }
+
+    /// The rule the whole table is graded by: `verified` means *this bench heard
+    /// it*, and only the standard preset and the same frequency at the older SF
+    /// qualify (AGENTS.md fact 16 — one net, both settings, one day). Everything
+    /// else is transcribed, and a picker that showed the two identically would
+    /// teach an operator to trust a copied number over a measured one.
+    #[test]
+    fn only_the_air_this_bench_received_claims_to_be_received() {
+        let verified: Vec<&str> = ALL.iter().filter(|p| p.verified).map(|p| p.id).collect();
+        assert_eq!(
+            verified,
+            vec![US_STANDARD_SF7.id, US_LEGACY_SF11.id],
+            "a preset claims to be air this bench has received"
+        );
+    }
+
+    /// Two rows carry a caveat that is easy to mistake for filler and delete: the
+    /// contested Australian coding rate, and the New Zealand network's 2-byte path
+    /// hash. Both decide whether a silent slot has a one-field fix, so they are
+    /// pinned here rather than left to the reader's attention.
+    #[test]
+    fn the_rows_with_a_contested_or_unpresent_number_say_so() {
+        assert!(
+            AU_NARROW.note.contains("CR7") && AU_NARROW.cr == 8,
+            "the disputed coding rate is no longer stated: {}",
+            AU_NARROW.note
+        );
+        assert!(
+            NZ_NARROW.note.contains("2-byte"),
+            "the 2-byte path hash is no longer stated: {}",
+            NZ_NARROW.note
+        );
+        assert!(
+            US_PHILLY_500.note.contains("2-byte"),
+            "the other 2-byte net lost its note: {}",
+            US_PHILLY_500.note
+        );
     }
 }
