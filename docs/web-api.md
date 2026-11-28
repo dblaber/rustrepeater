@@ -85,6 +85,11 @@ curl -s "localhost:8080/api/packets?since=1400&n=200" | jq '.data | {cursor, tru
 stream is not contiguous, and the API says so instead of letting a client believe
 it saw everything.
 
+`cursor` is in every `/api/packets` reply, with or without `since`: it is the
+newest `seq` the daemon has issued, so a client's first page is also the point
+its websocket should start from (`/api/events?since=<cursor>`) with no gap and no
+repeat.
+
 ## Write endpoints
 
 ```sh

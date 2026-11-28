@@ -509,6 +509,9 @@ cr = 5
         let events = v["data"]["events"].as_array().unwrap();
         assert_eq!(events.len(), 1, "newest first, capped");
         assert!(events[0]["line"].as_str().unwrap().contains("mc GRP_TXT"));
+        // The newest-first page still hands back the cursor, so a client's
+        // first poll is also where its websocket starts.
+        assert_eq!(v["data"]["cursor"], 2);
 
         let (_, v) = get(a.clone(), "/api/packets?since=1").await;
         assert_eq!(v["data"]["events"].as_array().unwrap().len(), 1);

@@ -486,7 +486,10 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 .take(n)
                 .cloned()
                 .collect();
-            json!({"ok": true, "data": {"events": events}})
+            // `cursor` even without `since`: a dashboard's first call is
+            // "give me the last page", and the number it needs from that page
+            // is where to start the live stream without a gap or a repeat.
+            json!({"ok": true, "data": {"events": events, "cursor": shared.event_count()}})
         }
         "nodes" => {
             let n = req.get("n").and_then(Value::as_u64).unwrap_or(50) as usize;
