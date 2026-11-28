@@ -280,8 +280,10 @@ pub fn summary(cfg: &Config) -> Value {
             "slot": cfg.mc_advertise.slot,
             "key": cfg.mc_advertise.key,
         },
+        // The bridge is inert without a second radio; claiming it is on for a
+        // one-radio config would tell the operator something that is not true.
         "bridge": {
-            "enabled": cfg.bridge.enabled,
+            "enabled": cfg.is_fabric() && cfg.bridge.enabled,
             "mt_shift": cfg.bridge.mt_shift,
             "mt_require_channel": cfg.bridge.mt_require_channel,
             "mc_shift": cfg.bridge.mc_shift,
@@ -623,6 +625,9 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert_eq!(v["web_listen"], Value::Null);
         assert_eq!(v["authenticated"], false);
         assert!(v["cad"]["report"].as_str().unwrap().contains("symbols"));
+        // A one-radio config has no bridge to report, even if the file enables one.
+        assert_eq!(v["fabric"], false);
+        assert_eq!(v["bridge"]["enabled"], false);
         assert!(
             !v.to_string().contains("AAECAwQFBgcICQoLDA0ODx"),
             "the summary must never carry a key"

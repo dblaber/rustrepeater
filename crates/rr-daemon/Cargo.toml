@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "rustrepeater Phase-1 repeater daemon: single radio, Meshtastic LongFast relay"
 
+build = "build.rs"
+
 [[bin]]
 name = "rustrepeater"
 path = "src/main.rs"
@@ -27,6 +29,7 @@ rand_core.workspace = true
 axum = { version = "0.8.9", features = ["ws"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time", "macros"] }
 futures-util = "0.3.34"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"

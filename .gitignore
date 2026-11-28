@@ -9,3 +9,8 @@ tools/usbreset
 
 # built by tools/mc-advert-oracle/build.sh
 /tools/mc-advert-oracle/verify
+
+# UI build artifacts (built by `cd ui && npm ci && npm run build`)
+ui/dist/
+ui/node_modules/
+ui/*.tsbuildinfo

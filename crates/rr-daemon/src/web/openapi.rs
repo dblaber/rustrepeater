@@ -37,7 +37,7 @@ pub fn doc(token_required: bool) -> Value {
     for (path, ops) in [
         (
             "/",
-            json!({"get": {"summary": "Service index: name, version, radio, mode, routes",
+            json!({"get": {"summary": "The dashboard (serves the React SPA) for a browser; otherwise the machine-readable index",
                            "responses": ok(json!({"type": "object"}))}}),
         ),
         (

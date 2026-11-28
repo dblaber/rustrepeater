@@ -16,11 +16,13 @@
 //! a token is refused by [`Config::validate`] — this API serves the config file
 //! (redacted) and can ask for a transmit.
 
+mod assets;
 mod config_api;
 mod live;
 mod openapi;
 
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -171,6 +173,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/", get(index))
         .route("/openapi.json", get(openapi_json))
         .nest("/api", api_routes)
+        .fallback(fallback)
         .with_state(api)
 }
 
@@ -254,14 +257,26 @@ fn reply(v: Value) -> Response {
     (status, Json(v)).into_response()
 }
 
-/// `GET /` — a machine-readable index. Not a dashboard (that is the frontend
-/// piece); it exists so `curl http://host:port/` tells you what this is.
-async fn index(State(api): State<Arc<Api>>) -> Json<Value> {
+/// `GET /` — the dashboard when the client asks for an HTML page (this is what
+/// a browser does), otherwise a machine-readable index. The JSON form exists
+/// so `curl http://host:port/` still tells you what this is and what it can do.
+async fn index(
+    State(api): State<Arc<Api>>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    let wants_html = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"));
+    if wants_html {
+        return assets::index_html();
+    }
     let routes: Vec<Value> = ROUTES
         .iter()
         .map(|(path, m)| json!({"method": m.as_str(), "path": path}))
         .collect();
-    Json(json!({
+    let body = serde_json::to_vec(&json!({
         "name": "rustrepeater",
         "version": env!("CARGO_PKG_VERSION"),
         "radio": api.shared.radio,
@@ -270,6 +285,14 @@ async fn index(State(api): State<Arc<Api>>) -> Json<Value> {
         "routes": routes,
         "openapi": "/openapi.json",
     }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    assets::index_json(Bytes::from(body))
+}
+
+/// Unknown paths: the SPA owns them (`/api/*` 404s with JSON and never HTML).
+async fn fallback(req: axum::extract::Request) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    assets::respond(&path)
 }
 
 async fn openapi_json(State(api): State<Arc<Api>>) -> Json<Value> {
@@ -562,6 +585,32 @@ cr = 5
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["data"]["stopping"], true);
         assert!(stop.requested());
+    }
+
+    #[tokio::test]
+    async fn root_serves_the_dashboard_to_a_browser_and_json_to_curl() {
+        let a = api("");
+        let res = router(a.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("accept", "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ctype = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ctype.contains("text/html"), "{ctype}");
+        // A bare client (curl) still gets the machine-readable index.
+        let (_, body) = get(a, "/").await;
+        assert_eq!(body["name"], "rustrepeater");
     }
 
     #[tokio::test]
