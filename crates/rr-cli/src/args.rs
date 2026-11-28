@@ -84,13 +84,12 @@ impl Proto {
     /// must move it too or the frame's preamble no longer matches what the net
     /// expects: `RadioLibWrappers.h` has
     /// `preambleLengthForSF(sf) { return sf <= 8 ? 32 : 16; }` and
-    /// `setParams()` calls `updatePreamble(sf)` on every change.
+    /// `setParams()` calls `updatePreamble(sf)` on every change. The rule lives
+    /// in [`rr_meshcore::preamble_for_sf`], which the MeshCore presets table and
+    /// the daemon's slot defaults also use — one copy, so a preset and a CLI flag
+    /// cannot disagree about what the net expects.
     pub fn meshcore_preamble(sf: u8) -> u16 {
-        if sf <= 8 {
-            32
-        } else {
-            16
-        }
+        rr_meshcore::preamble_for_sf(sf)
     }
 }
 

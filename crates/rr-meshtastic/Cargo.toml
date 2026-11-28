@@ -8,3 +8,7 @@ description = "Meshtastic 2.x air-frame codec: radio header, rebroadcast verdict
 [dependencies]
 aes.workspace = true
 ctr.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

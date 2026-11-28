@@ -929,13 +929,12 @@ pub fn dwell_default_ms(sf: u8, bw_khz: u32, cr: u8, preamble: u16, ldro_on: boo
 }
 
 /// MeshCore's `RadioLibWrappers.h`: `preambleLengthForSF(sf) { return sf <= 8
-/// ? 32 : 16; }`, applied by `setParams()` on every SF change.
+/// ? 32 : 16; }`, applied by `setParams()` on every SF change. The rule lives in
+/// [`rr_meshcore::preamble_for_sf`] because the MeshCore presets table has to
+/// state the same consequence — this is the derivation those presets leave
+/// unstated on purpose.
 pub fn meshcore_preamble(sf: u8) -> u16 {
-    if sf <= 8 {
-        32
-    } else {
-        16
-    }
+    rr_meshcore::preamble_for_sf(sf)
 }
 
 #[derive(Debug, Clone, Deserialize)]

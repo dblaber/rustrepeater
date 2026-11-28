@@ -17,6 +17,10 @@ use aes::Aes128;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
+pub mod presets;
+
+pub use presets::{preamble_for_sf, Preset};
+
 // Payload types (`Packet.h`).
 pub const PT_REQ: u8 = 0x00;
 pub const PT_RESPONSE: u8 = 0x01;

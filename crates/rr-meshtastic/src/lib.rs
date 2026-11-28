@@ -4,8 +4,10 @@
 
 pub use meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 
+pub mod presets;
 pub mod role;
 
+pub use presets::Preset;
 pub use role::{
     clamp_delay_ms, cw_size_for_snr, slot_time_ms, snr_db, tx_delay_ms, worst_delay_ms, Role,
     CW_MAX, CW_MIN, SNR_MAX_DB, SNR_MIN_DB,

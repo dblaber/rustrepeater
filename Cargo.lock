@@ -844,6 +844,8 @@ dependencies = [
  "ed25519-dalek",
  "hmac",
  "rand_core 0.6.4",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
 ]
 
@@ -853,6 +855,8 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "ctr",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
