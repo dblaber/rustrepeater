@@ -906,6 +906,77 @@ budget_pct = 30
 "#;
 
 #[test]
+fn a_tail_table_that_happens_to_spell_a_slot_key_is_left_untouched() {
+    // The rewrite is positional: it replaces the region's lines and keeps the
+    // head and tail byte for byte. It never searches the file for `key = value`
+    // text, because a rewrite that did would let editing one slot's duty budget
+    // clobber an unrelated table that spelled the same name. This file is
+    // deliberately nonsense as a config (`[duty] sf` is not a key `Config`
+    // accepts) — `check` is what refuses it, and only after the rewrite has
+    // proved it touches nothing outside the region.
+    let text = r#"[radio]
+backend = "sim"
+[radio.sim]
+medium = "scope-test"
+
+[slot]
+name = "a"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+duty_pct = 25
+
+[duty]
+window_s = 3600
+duty_pct = 99
+sf = 12
+"#;
+    let drafts = vec![SlotDraft {
+        name: "a".into(),
+        protocol: "meshtastic".into(),
+        freq_hz: 906875000,
+        bw_khz: 250,
+        sf: 11,
+        cr: 5,
+        preamble: None,
+        sync_word: None,
+        ldro: None,
+        dwell_ms: None,
+        radio: None,
+        duty_pct: Some(7),
+    }];
+
+    let new = rewrite_slots(text, &drafts).expect("rewrite");
+    assert!(
+        new.contains("[duty]\nwindow_s = 3600\nduty_pct = 99\nsf = 12\n"),
+        "the tail was rewritten, not kept:\n{new}"
+    );
+    // And the region did change, so the assertion above is not just a no-op.
+    assert!(
+        new.contains("duty_pct = 7"),
+        "the slot's own duty budget did not move:\n{new}"
+    );
+    let (changed, diff) = unified_diff(text, &new);
+    assert!(changed);
+    // Context lines quote the tail; only the two `duty_pct` lines may change.
+    let moved: Vec<&str> = diff
+        .lines()
+        .filter(|l| {
+            (l.starts_with("+") || l.starts_with("-"))
+                && !l.starts_with("+++")
+                && !l.starts_with("---")
+        })
+        .collect();
+    assert_eq!(
+        moved,
+        vec!["-duty_pct = 25", "+duty_pct = 7"],
+        "the diff reaches outside the region:\n{diff}"
+    );
+}
+
+#[test]
 fn a_plan_that_did_not_move_keeps_the_files_own_number_style() {
     let cfg: Config = toml::from_str(STYLED).expect("STYLED parses");
     let drafts: Vec<SlotDraft> = cfg
