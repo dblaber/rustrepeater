@@ -37,6 +37,24 @@ pub fn serve(path: &str) -> Option<(StatusCode, Bytes, &'static str)> {
     Some((StatusCode::OK, data, content_type))
 }
 
+/// The dashboard is the one surface that holds a bearer token and — once the
+/// key endpoint is in use — a channel key. It executes its own bundle and
+/// nothing else: **no `'unsafe-inline'` on `script-src`**, which is the half
+/// that matters, and no framing. `style-src` keeps `'unsafe-inline'` only
+/// because React writes `style=` attributes; a style attribute cannot execute.
+/// `connect-src 'self'` is what lets the websocket open and refuses an origin
+/// anybody else named.
+const CSP: &str = "default-src 'self'; \
+                   script-src 'self'; \
+                   style-src 'self' 'unsafe-inline'; \
+                   img-src 'self' data:; \
+                   font-src 'self'; \
+                   connect-src 'self'; \
+                   frame-ancestors 'none'; \
+                   base-uri 'none'; \
+                   form-action 'self'; \
+                   object-src 'none'";
+
 /// Response headers for an embedded asset. Hashed `/assets/*` bundles are
 /// immutable (the name changes when the content changes); everything else —
 /// index.html and the fixed-name public files — is always re-validated, so an
@@ -98,6 +116,18 @@ pub fn respond(path: &str) -> Response {
             [
                 (header::CONTENT_TYPE, HeaderValue::from_str(ctype).unwrap()),
                 (header::CACHE_CONTROL, cache_header(&clean)),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(CSP),
+                ),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+                (
+                    header::REFERRER_POLICY,
+                    HeaderValue::from_static("no-referrer"),
+                ),
             ],
             body,
         )
@@ -124,6 +154,18 @@ fn respond_index(_path: &str) -> Response {
             // to a visitor whose browser holds a stale bundle of the page shell.
             (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
             (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(CSP),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
         ],
         body,
     )
@@ -176,5 +218,39 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(ctype.contains("text/html"), "{ctype}");
+    }
+
+    /// The page that holds a bearer token — and, with key writes in play, a
+    /// channel key — executes only its own bundle. This is checked on the page
+    /// the operator actually loads, and on the fallback path a client router
+    /// route lands on, because both go through `respond_index`.
+    #[test]
+    fn the_dashboard_carries_a_script_policy_and_refuses_framing() {
+        for (what, res) in [
+            ("index", index_html()),
+            ("spa route", respond("/some/client/route")),
+        ] {
+            let csp = res
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap_or_else(|| panic!("{what}: no CSP header"))
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(csp.contains("default-src 'self'"), "{what}: {csp}");
+            assert!(csp.contains("frame-ancestors 'none'"), "{what}: {csp}");
+            assert!(csp.contains("connect-src 'self'"), "{what}: {csp}");
+            assert!(csp.contains("object-src 'none'"), "{what}: {csp}");
+            let script = csp
+                .split(';')
+                .map(str::trim)
+                .find(|d| d.starts_with("script-src"))
+                .unwrap_or_else(|| panic!("{what}: no script-src in {csp}"));
+            assert!(
+                !script.contains("unsafe-inline"),
+                "the script policy allows inline script: {what}: {script}"
+            );
+            assert!(script.contains("'self'"), "{what}: {script}");
+        }
     }
 }

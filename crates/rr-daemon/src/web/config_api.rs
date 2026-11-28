@@ -22,7 +22,6 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use super::Api;
@@ -218,30 +217,67 @@ pub fn summary(cfg: &Config) -> Value {
         .collect();
 
     // Channel *hashes* are public facts about the air (they are in every frame
-    // header); the keys that produce them are not shown.
-    let channels: Vec<Value> = cfg
-        .channel
-        .iter()
-        .map(|c| {
-            let hash = c
-                .psk()
-                .map(|psk| {
-                    format!(
-                        "{:02X}",
-                        rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk)
-                    )
-                })
-                .unwrap_or_else(|e| format!("unreadable: {e}"));
-            json!({"name": c.name, "hash": hash})
-        })
-        .chain(cfg.mc_channels.iter().map(|c| {
-            let hash = c
-                .secret()
-                .map(|s| format!("{:02X}", rr_meshcore::channel::channel_hash_variants(&s).0))
-                .unwrap_or_else(|e| format!("unreadable: {e}"));
-            json!({"name": c.name, "protocol": "meshcore", "hash": hash})
-        }))
-        .collect();
+    // header). The key behind one never appears here, and this object is the
+    // only thing served about a key: its hash, whether it decodes at all, and
+    // how many bytes it is — three facts that leak nothing, because the wire
+    // already carries the first and the file already carries the other two.
+    //
+    // One shape change from before: an unreadable key used to put the sentence
+    // into `hash` (`"unreadable: …"`), which made "no such channel" and "broken
+    // key" the same field. `hash` is `null` now and `key.error` carries the
+    // sentence, because only a decoded key has a hash to show.
+    let mut channels: Vec<Value> = Vec::new();
+    if let Some(c) = &cfg.channel {
+        let (hash, key) = match c.psk() {
+            Ok(psk) => (
+                Some(format!(
+                    "{:02X}",
+                    rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk)
+                )),
+                json!({"ok": true, "error": null, "bytes": psk.len()}),
+            ),
+            Err(e) => (
+                None,
+                json!({"ok": false, "error": format!("{e:#}"), "bytes": null}),
+            ),
+        };
+        channels.push(json!({
+            "protocol": "meshtastic",
+            "name": c.name,
+            "index": 0,
+            "hash": hash,
+            "key": key,
+            // `[channel]` is one table and the Meshtastic copy path signs with
+            // it, so the only channel there is the egress by construction.
+            "is_tx_default": true,
+        }));
+    }
+    for (i, c) in cfg.mc_channels.iter().enumerate() {
+        let (hash, key) = match c.secret() {
+            Ok(s) => (
+                Some(format!(
+                    "{:02X}",
+                    rr_meshcore::channel::channel_hash_variants(&s).0
+                )),
+                json!({"ok": true, "error": null, "bytes": s.len()}),
+            ),
+            Err(e) => (
+                None,
+                json!({"ok": false, "error": format!("{e:#}"), "bytes": null}),
+            ),
+        };
+        channels.push(json!({
+            "protocol": "meshcore",
+            "name": c.name,
+            "index": i,
+            "hash": hash,
+            "key": key,
+            // The MeshCore companion send takes `mc_channels.first()`
+            // (`engine::mc_send`), so the first entry is the egress — a fact
+            // about file order, not a setting.
+            "is_tx_default": i == 0,
+        }));
+    }
 
     json!({
         "device": {"name": cfg.device.name, "node_id": cfg.node_id().map(|id| format!("{id:08X}"))},
@@ -396,7 +432,7 @@ pub async fn apply(
                 .into_response()
         }
     };
-    let (_cfg, warnings) = match check(&text) {
+    let (_cfg, mut warnings) = match check(&text) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -438,49 +474,144 @@ pub async fn apply(
         )
             .into_response();
     }
-    let backup = format!("{path}.bak");
-    if !running_text.is_empty() {
-        if let Err(e) = std::fs::write(&backup, &running_text) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"ok": false, "error": format!("writing {backup}: {e}")})),
+    let previous = (!running_text.is_empty()).then_some(running_text.as_str());
+    match write_toml(std::path::Path::new(&path), &text, previous) {
+        Ok(report) => {
+            if let Some(w) = report.warning {
+                warnings.push(w);
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "data": {
+                        "written": report.written,
+                        "backup": report.backup,
+                        "restart_required": true,
+                        "warnings": warnings,
+                        "note": "the scan loop keeps the config it armed with; restart to apply",
+                    }
+                })),
             )
-                .into_response();
+                .into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
     }
-    // Same-directory temp file, then rename: the operator either sees the old
-    // config or the new one, never half of the new one at 3 a.m.
-    let tmp = format!("{path}.rr-new");
-    // Keep the file's own mode (a config may hold PSKs and be 0600 already;
-    // silently widening or narrowing that from an HTTP call would be rude).
-    let mode = std::fs::metadata(&path)
-        .map(|m| m.permissions())
-        .unwrap_or_else(|_| std::fs::Permissions::from_mode(0o600));
-    if let Err(e) = std::fs::write(&tmp, &text)
-        .and_then(|()| std::fs::set_permissions(&tmp, mode))
-        .and_then(|()| std::fs::rename(&tmp, &path))
+}
+
+/// What [`write_toml`] did, in the terms the operator cares about: where the
+/// file is, where the previous copy went, and whether the mode moved.
+pub(crate) struct WriteReport {
+    pub written: String,
+    pub backup: String,
+    /// The one warning this helper can add on its own: a document that holds a
+    /// key no longer keeps group/other permission bits.
+    pub warning: Option<String>,
+}
+
+/// The API's one write path: back up what is replaced, write a same-directory
+/// temp with the target mode, rename. `previous` is the text the file held in
+/// this run's hands (`None` when the run did not start from a file).
+///
+/// Two things this helper exists to make impossible, both older bugs of the
+/// same shape — a mode is not a policy the umask gets to choose:
+///
+/// * **The backup is a copy of the secrets.** `File::create` would give it the
+///   umask's `0644`, i.e. a world-readable second copy of every PSK in the
+///   config, made by the endpoint whose job is to protect them. It is written
+///   `0600` and *forced* to `0600` (the mode argument on open only counts when
+///   the file is created, so an existing wider backup is re-tightened).
+/// * **A document with keys in it is not left group-readable.** Keeping the
+///   file's mode is right for a slot edit — the numbers are not sensitive —
+///   but a key edit re-writes a file that holds a key, and `0644` there is a
+///   secret published to every local account. Group and other bits are dropped
+///   (`mode & !0o077`); a file that had nothing but group/other bits gets
+///   `0600`, never `000`.
+pub(crate) fn write_toml(
+    path: &std::path::Path,
+    text: &str,
+    previous: Option<&str>,
+) -> Result<WriteReport, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let (old_mode, mut mode) = match std::fs::metadata(path) {
+        Ok(m) => {
+            let m = m.permissions().mode() & 0o777;
+            (Some(m), m)
+        }
+        Err(_) => (None, 0o600),
+    };
+    let mut warning = None;
+    let holds_secret = !secret_paths(text).is_empty();
+    if holds_secret {
+        let tight = {
+            let t = mode & !0o077;
+            if t & 0o700 == 0 {
+                0o600
+            } else {
+                t
+            }
+        };
+        if Some(tight) != old_mode {
+            warning = Some(match old_mode {
+                Some(o) => format!(
+                    "tightened the file mode {o:03o} -> {tight:03o}: this document holds a \
+                     channel key, and a group/other-readable key is a key published"
+                ),
+                None => format!(
+                    "wrote this config {tight:03o}: it holds a channel key, so it is not \
+                     group/other readable"
+                ),
+            });
+        }
+        mode = tight;
+    }
+
+    let backup = format!("{}.bak", path.display());
+    if let Some(prev) = previous {
+        debug_assert!(!prev.is_empty());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&backup)
+            .and_then(|mut f| f.write_all(prev.as_bytes()))
+            .map_err(|e| format!("writing {backup}: {e}"))?;
+        // An existing `.bak` keeps whatever mode it had; the open-mode above
+        // only counts on create. Re-tighten explicitly.
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("setting the mode on {backup}: {e}"))?;
+    }
+
+    let tmp = format!("{}.rr-new", path.display());
+    let write = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) =
+        write.and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)))
     {
         let _ = std::fs::remove_file(&tmp);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": format!("writing {path}: {e}")})),
-        )
-            .into_response();
+        return Err(format!("writing {tmp}: {e}"));
     }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "data": {
-                "written": path,
-                "backup": backup,
-                "restart_required": true,
-                "warnings": warnings,
-                "note": "the scan loop keeps the config it armed with; restart to apply",
-            }
-        })),
-    )
-        .into_response()
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("renaming {tmp} onto {}: {e}", path.display()));
+    }
+    Ok(WriteReport {
+        written: path.display().to_string(),
+        backup,
+        warning,
+    })
 }
 
 #[cfg(test)]
@@ -662,5 +793,110 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         // Plain text that is not JSON at all is still handed to the parser, so
         // the validator's own message is what the operator sees.
         assert_eq!(body_text(b"not toml at all").unwrap(), "not toml at all");
+    }
+
+    /// The channel list answers three things and no others: the hash every frame
+    /// header carries, whether the key decodes, and how long it is. The one
+    /// thing it must never carry is the key, in any encoding.
+    #[test]
+    fn a_channel_is_described_by_hash_key_state_and_default() {
+        let cfg = check(WITH_SECRETS).unwrap().0;
+        let v = summary(&cfg);
+        let ch = &v["channels"][0];
+        assert_eq!(ch["protocol"], "meshtastic");
+        assert_eq!(ch["name"], "dmb");
+        assert_eq!(ch["index"], 0);
+        assert_eq!(ch["key"]["ok"], true);
+        assert_eq!(ch["key"]["bytes"], 32);
+        assert_eq!(ch["key"]["error"], Value::Null);
+        assert_eq!(ch["is_tx_default"], true);
+        let hash = ch["hash"].as_str().expect("a 2-hex hash");
+        assert_eq!(hash.len(), 2);
+        assert_eq!(v["channels"][1]["protocol"], "meshcore");
+        assert_eq!(v["channels"][1]["key"]["bytes"], 16);
+        assert_eq!(v["channels"][1]["is_tx_default"], true);
+        assert!(
+            !v.to_string().contains("AAECAwQFBgcICQoLDA0ODx"),
+            "no channel key may appear in the summary"
+        );
+    }
+
+    /// A key that will not decode has *no* hash to show: `hash` is null and the
+    /// sentence lives in `key.error`. Keeping the sentence in `hash` (as a
+    /// string) made "absent channel" and "broken key" the same field.
+    #[test]
+    fn an_unreadable_key_is_null_hash_plus_a_reason() {
+        let broken = WITH_SECRETS.replace(
+            r#"psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=""#,
+            r#"psk_b64 = "AAAA""#,
+        );
+        assert_ne!(broken, WITH_SECRETS);
+        let cfg: Config = toml::from_str(&broken).expect("parses; only the key is wrong");
+        let v = summary(&cfg);
+        assert_eq!(v["channels"][0]["hash"], Value::Null);
+        assert_eq!(v["channels"][0]["key"]["ok"], false);
+        assert_eq!(v["channels"][0]["key"]["bytes"], Value::Null);
+        let err = v["channels"][0]["key"]["error"].as_str().unwrap();
+        assert!(err.contains("16 or 32"), "{err}");
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = if std::path::Path::new("/tmp/opencode").is_dir() {
+            std::path::PathBuf::from("/tmp/opencode")
+        } else {
+            std::env::temp_dir()
+        };
+        dir.join(format!(
+            "rr-mode-{}-{tag}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// A backup of a config that holds a key is a copy of that key. It must not
+    /// be world-readable just because the umask says `0644`, and the config
+    /// itself must not stay group-readable once it holds one.
+    #[test]
+    fn a_key_bearing_config_and_its_backup_are_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = scratch("tighten");
+        std::fs::write(&path, WITH_SECRETS).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let report = write_toml(&path, WITH_SECRETS, Some(WITH_SECRETS)).expect("write");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&path),
+            0o600,
+            "a config with a key is not group-readable"
+        );
+        assert_eq!(
+            mode(std::path::Path::new(&report.backup)),
+            0o600,
+            "the backup is a copy of the key and must be private too"
+        );
+        let w = report.warning.expect("the mode change is reported");
+        assert!(w.contains("644 -> 600"), "{w}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&report.backup);
+    }
+
+    /// The other half of the rule: a config with no keys in it keeps the mode it
+    /// had, because a slot edit has no business narrowing a file.
+    #[test]
+    fn a_slot_only_config_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let text = WITH_SECRETS.split("[channel]").next().unwrap().to_owned();
+        let path = scratch("keep");
+        std::fs::write(&path, &text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let report = write_toml(&path, &text, None).expect("write");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert!(report.warning.is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -151,7 +151,9 @@ pub(crate) struct SlotsQ {
 /// restarted into, the two differ, and rebuilding from the startup text would put
 /// the old slot region back over the one the operator just wrote. `None` is the
 /// no-file case (a fabric's derived config), which is why `rewritable` exists.
-fn disk_text(api: &Api) -> Option<String> {
+/// The text on disk behind this run's file, when there is a file. `None` is a
+/// run that was not started from one; a file that has since gone is `None` too.
+pub(crate) fn disk_text(api: &Api) -> Option<String> {
     let path = api.running.source.as_deref()?;
     std::fs::read_to_string(path).ok()
 }
@@ -539,7 +541,7 @@ fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
 
 /// A unified diff of the file, or of the running text when the base came from a
 /// request buffer.
-fn unified_diff(base: &str, new: &str) -> (bool, String) {
+pub(crate) fn unified_diff(base: &str, new: &str) -> (bool, String) {
     let changed = base != new;
     let text = similar::TextDiff::from_lines(base, new);
     let mut d = text.unified_diff();

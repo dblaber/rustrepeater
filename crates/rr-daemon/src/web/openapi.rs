@@ -20,8 +20,7 @@ pub fn doc(token_required: bool) -> Value {
             "error": {"type": "string"},
             "code": {
                 "type": "string",
-                "description": "Machine-readable reason: `monitor` (TX refused in RX-only mode) or `secret_loss` (an apply would drop keys).",
-                "enum": ["monitor", "secret_loss"]
+                "description": "Machine-readable refusal: `monitor` (TX refused in RX-only mode), `secret_loss` (an apply would drop keys), `not_loopback` / `bad_key` / `name_mismatch` / `ambiguous_channel` (channel key writes)."
             }
         },
         "required": ["ok", "error"]
@@ -284,6 +283,41 @@ pub fn doc(token_required: bool) -> Value {
                         "content": {"application/json": {"schema": error}}}
             }}}),
         ),
+        (
+            "/api/config/channels",
+            json!({"post": {
+            "summary": "Write one channel key — write-only by design",
+            "description": "Sets the Meshtastic `[channel].psk_b64`, sets one `[[mc_channels]].secret_b64`, or generates a new key server-side, then writes the file and answers `restart_required`. Send either `secret_b64` or `generate: true`, never both. **No endpoint ever serves a key**: the answer carries the channel hash (public — it is in every frame header), whether the key decodes, and its byte length; never the value. A generated key is never handed back at all, which is why this route has to write the file itself instead of returning text for `POST /api/config/apply`.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "name": {"type": "string", "description": "The channel name. Meshtastic's must match the existing `[channel]` name: the name is XOR-hashed with the key into the on-air channel hash, so a silent rename moves the air."},
+                    "secret_b64": {"type": "string", "description": "Standard base64 decoding to 16 or 32 bytes. Sent once, never read back."},
+                    "generate": {"type": "boolean", "description": "Ask the daemon for a fresh key from the OS CSPRNG."},
+                    "bytes": {"type": "integer", "enum": [16, 32], "default": 32, "description": "Length of a generated key; 16-byte Meshtastic PSKs speak AES-128."}
+                },
+                "required": ["protocol", "name"]
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "written": {"type": "string"},
+                    "backup": {"type": "string"},
+                    "restart_required": {"type": "boolean", "examples": [true]},
+                    "changed": {"type": "boolean"},
+                    "channel": {"$ref": "#/components/schemas/ChannelRow"},
+                    "bytes": {"type": "integer", "description": "Length of the key just written — never the key."},
+                    "generated": {"type": "boolean"},
+                    "new_toml": {"type": "string", "description": "The file as written, so the diff can be read without this run's disk."},
+                    "diff": {"type": "string", "description": "Unified diff of the file, key line included: an operator who must not see the value still sees that one line moved."},
+                    "matches_running": {"type": "boolean", "description": "False: this writes the file, it does not arm the key."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Includes the mode tightening this endpoint performs on its own: a document holding a key loses group/other read bits (`0600`)."},
+                    "note": {"type": "string"}}})),
+                "400": {"description": "`bad_key`, both or neither of `secret_b64` and `generate`, or a config whose candidate will not validate", "content": {"application/json": {"schema": error}}},
+                "403": {"description": "`not_loopback`: a `[web] key_edits = \"loopback\"` run (the default) only accepts key writes from a loopback peer — forward the port over SSH, or opt in to `key_edits = \"any\"`", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "No config file to write, a Meshtastic `name` that differs from `[channel].name`, or a name that appears twice in the table", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
     ] {
         for (verb, op) in ops.as_object().expect("operations") {
             let mut entry = paths
@@ -450,7 +484,26 @@ pub fn doc(token_required: bool) -> Value {
                     "slots": {"type": "array", "items": {"type": "object"}},
                     "coverage": {"type": "object"},
                     "cad": {"type": "object"},
-                    "channels": {"type": "array", "items": {"type": "object"}}
+                    "channels": {"type": "array", "items": {"$ref": "#/components/schemas/ChannelRow"}}
+                }
+            },
+            "ChannelRow": {
+                "type": "object",
+                "description": "One armed channel as the API reveals it: the hash (public on the air), whether the key decodes, how long it is, and whether it is the send's default. Never the key, and never a `redacted` marker either — that is `GET /api/config`'s business.",
+                "properties": {
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "name": {"type": "string"},
+                    "index": {"type": "integer", "description": "Position in its table; `[channel]` is always 0 and MeshCore order is file order."},
+                    "hash": {"type": ["string", "null"], "description": "Two hex digits — the channel hash stamped in every frame header. Null when the key does not decode."},
+                    "key": {
+                        "type": "object",
+                        "properties": {
+                            "ok": {"type": "boolean"},
+                            "error": {"type": ["string", "null"], "description": "The decoder's own words when `ok` is false"},
+                            "bytes": {"type": ["integer", "null"], "description": "16 or 32; null when unreadable"}
+                        }
+                    },
+                    "is_tx_default": {"type": "boolean", "description": "The entry a send signs with: Meshtastic's single `[channel]`, or `mc_channels[0]` — a fact about file order, not a setting."}
                 }
             }
         },

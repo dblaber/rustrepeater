@@ -131,6 +131,19 @@ pub struct Web {
     /// Live-stream fan-out depth per run: how many events a slow websocket may
     /// fall behind before it is told to resync by cursor.
     pub live_capacity: usize,
+    /// Who may **write a key** through `POST /api/config/channels`: `"loopback"`
+    /// (default — the request's peer must be loopback) or `"any"`.
+    ///
+    /// The rest of the API is only ever as exposed as the bearer token, and a
+    /// token authenticates without encrypting: a key typed into a browser is
+    /// readable by anything that can read a cleartext request, which is the
+    /// reason the *default* is loopback-only — on a LAN that means an SSH
+    /// forward (`ssh -L 8090:127.0.0.1:8090 bench`), not a wider bind. `"any"`
+    /// exists for the operator who has accepted that trade on a trusted
+    /// network, needs a token (validate refuses it without one) and prints a
+    /// warning line at startup, because a default that quietly widens is how a
+    /// key ends up in a hotspot's access log.
+    pub key_edits: String,
 }
 
 impl Default for Web {
@@ -140,6 +153,7 @@ impl Default for Web {
             token: None,
             token_env: None,
             live_capacity: 512,
+            key_edits: "loopback".into(),
         }
     }
 }
@@ -177,6 +191,26 @@ impl Web {
             .as_deref()
             .and_then(|l| l.rsplit_once(':'))
             .and_then(|(_, p)| p.parse().ok())
+    }
+
+    /// Whether `listen` names a loopback address. A hostname that does not
+    /// parse as an IP is *not* loopback: the safe reading of "I do not know
+    /// where that points" is the wider exposure, not the narrower one.
+    pub fn binds_loopback(&self) -> bool {
+        self.host()
+            .and_then(|h| {
+                h.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|ip| ip.is_loopback())
+    }
+
+    /// `key_edits = "any"`: channel keys may be written by a non-loopback peer.
+    /// Only ever true with a token — [`Config::validate`] refuses otherwise.
+    pub fn allows_network_key_edits(&self) -> bool {
+        self.key_edits.trim().eq_ignore_ascii_case("any")
     }
 
     /// A fabric gives radio *i* the port `listen` + i, exactly as `[server]
@@ -1348,11 +1382,7 @@ impl Config {
             // so a bind that leaves the machine has to be authenticated. A
             // hostname we cannot resolve here is treated as non-loopback: the
             // safe reading of "I don't know where that points".
-            let loopback = self
-                .web
-                .host()
-                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-                .is_some_and(|ip| ip.is_loopback());
+            let loopback = self.web.binds_loopback();
             let authed = self
                 .web
                 .token
@@ -1365,6 +1395,25 @@ impl Config {
                      the API reads the config and can request a transmit. Set [web] token (or \
                      token_env), or bind 127.0.0.1:{port} and put a TLS reverse proxy in front."
                 );
+            }
+            // `key_edits` only means anything with a listener, and `"any"` is
+            // the wider promise: keys over a network. It still needs the token
+            // for the same reason the rest of the API does — a bind is not a
+            // credential — and a typo here must not fall back to a *wider*
+            // reading than the operator asked for.
+            match self.web.key_edits.trim().to_ascii_lowercase().as_str() {
+                "loopback" => {}
+                "any" if authed => {}
+                "any" => anyhow::bail!(
+                    "[web] key_edits = \"any\" accepts channel keys from network peers and \
+                     has no token set. Give the API a token ([web] token / token_env) or \
+                     leave key_edits = \"loopback\"."
+                ),
+                other => anyhow::bail!(
+                    "[web] key_edits = {other:?} unknown — want \"loopback\" (the default: \
+                     key writes only from a loopback peer) | \"any\" (also network peers; \
+                     token required)"
+                ),
             }
             if self.radios.len() > 1 && self.web.offset_listen(1).is_none() {
                 anyhow::bail!(

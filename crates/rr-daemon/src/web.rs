@@ -18,6 +18,7 @@
 //! (redacted) and can ask for a transmit.
 
 mod assets;
+mod channels_api;
 mod config_api;
 mod live;
 mod openapi;
@@ -63,6 +64,11 @@ pub const ROUTES: &[(&str, Method)] = &[
     // The scan plan as editable drafts, and the diff a new plan would make.
     ("/api/config/slots", Method::GET),
     ("/api/config/slots", Method::POST),
+    // Write one channel key. Write-only by design: no endpoint ever serves a
+    // key, and this is the only route that writes a file *without* handing the
+    // text back for a separate apply — a key generated here must never travel
+    // to the client at all.
+    ("/api/config/channels", Method::POST),
 ];
 
 /// What a handler may reach: the engine's views, the config it is running, the
@@ -121,6 +127,16 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
             " (no auth: loopback bind)"
         }
     );
+    if cfg.web.allows_network_key_edits() {
+        // One line, and it is a warning rather than a note: [web] key_edits =
+        // "any" is the one way a channel key can cross a cleartext network
+        // here, and an operator who set it three configs ago needs the run log
+        // to keep saying so.
+        println!(
+            "web API: key edits ENABLED for network peers ([web] key_edits = \"any\") — a \
+             channel key crosses this listener in cleartext unless a TLS proxy is in front"
+        );
+    }
     std::thread::Builder::new()
         .name("rr-web".into())
         .spawn(move || {
@@ -136,7 +152,12 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
                     eprintln!("web API stopped: could not hand the listener to tokio");
                     return;
                 };
-                if let Err(e) = axum::serve(listener, router(api)).await {
+                if let Err(e) = axum::serve(
+                    listener,
+                    router(api).into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                {
                     eprintln!("web API stopped: {e}");
                 }
             });
@@ -181,6 +202,7 @@ pub fn router(api: Arc<Api>) -> Router {
             "/config/slots",
             get(slots_api::get_slots).post(slots_api::post_slots),
         )
+        .route("/config/channels", post(channels_api::post_channel))
         .route_layer(auth);
     Router::new()
         .route("/", get(index))
