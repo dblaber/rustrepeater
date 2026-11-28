@@ -76,7 +76,9 @@ input:focus-visible {
 .brand .wordmark b { display: block; font-size: 15px; letter-spacing: 0.01em; }
 .brand .wordmark span { color: var(--dim); font-size: 10.5px; letter-spacing: 0.14em; text-transform: uppercase; }
 
-.nav { display: flex; flex-direction: column; gap: 3px; }
+/* Seven sections at 44 px each do not fit a short window, and the sidebar
+   cannot scroll: the nav scrolls on its own so no section is unreachable. */
+.nav { display: flex; flex-direction: column; gap: 3px; min-height: 0; overflow-y: auto; }
 .nav-link {
   display: flex; align-items: center; gap: 11px;
   padding: 10px 12px; min-height: 44px; border-radius: 10px;
@@ -313,7 +315,7 @@ table.data .mono { font-family: var(--mono); }
 .auth-logo { width: 46px; height: 46px; border-radius: 12px; margin-bottom: 2px; }
 .auth-card h1 { margin: 0; font-size: 21px; letter-spacing: -0.01em; }
 .auth-card .n { color: var(--muted); font-size: 13.5px; line-height: 1.6; }
-.auth-card .n code, .notice code, .n code {
+.auth-card .n code, .notice code, .n code, .empty code {
   font-family: var(--mono); font-size: 12px; background: var(--surface-2);
   border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; color: var(--text);
 }
@@ -425,6 +427,31 @@ table.data .mono { font-family: var(--mono); }
 .diff-del { color: #ff9b9b; background: rgba(255,107,107,0.10); display: block; }
 .diff-hunk { color: var(--dim); font-weight: 700; display: block; }
 .diff-ctx { color: #b8c2d4; display: block; }
+
+/* ── Channels: an editable table, keys still write-only ─────────────── */
+
+/* A channel row's actions, all in one cell at the end of the row: add, rekey,
+   rename and remove are the only things the page can do to a channel, so there
+   is one place to look for them. They wrap rather than overflow on a narrow
+   window, and each keeps its 44 px target. */
+.channel-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* The row a confirm below the table is about. The row also says so in words, so
+   this is orientation, not the only signal. */
+table.data tbody tr.pending { background: var(--surface-2); }
+
+/* The key and name panels. The field is capped so a long base64 paste cannot
+   stretch the input across a wide monitor — it is one value, not a document. */
+.key-form { display: flex; flex-direction: column; gap: 12px; }
+.key-form label.field { max-width: 560px; }
+.key-form-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+/* The second click on a destructive action. The tint groups the panel; the
+   consequences are sentences and the button says which row it deletes, so no
+   state here is carried by colour alone. */
+.confirm-panel { border-color: rgba(255, 107, 107, 0.45); }
+.confirm-list { margin: 12px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.confirm-list li::marker { color: var(--dim); }
 
 /* ── Motion: transform/opacity only, reduced motion respected ─────── */
 

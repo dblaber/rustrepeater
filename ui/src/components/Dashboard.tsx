@@ -187,7 +187,12 @@ function Policy({ effective }: { effective: Effective | null }) {
               v={
                 effective.channels.length
                   ? effective.channels
-                      .map((c) => `${c.name} — ${c.protocol ?? "meshtastic"} hash ${c.hash}`)
+                      .map(
+                        (c) =>
+                          `${c.name} — ${c.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} ${
+                            c.hash ? `hash ${c.hash}` : "key unreadable"
+                          }`,
+                      )
                       .join(", ")
                   : "none"
               }

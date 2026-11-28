@@ -124,7 +124,12 @@ export interface Effective {
   fabric: boolean;
   monitor_only: boolean;
   slots: EffectiveSlot[];
+  /** What the run armed; a channel write is a file write, so this is the table
+   * being replaced once a key edit answers `restart_required`. */
   channels: EffectiveChannel[];
+  /** The same facts read from the file on disk — what the editor must show,
+   * because the key edit already wrote the file. Null with no file to read. */
+  channels_file: ChannelRow[] | null;
   scan: string;
   cad: EffectiveCad | null;
   coverage: { cycle_ms: number; frame_bytes: number } | null;
@@ -182,12 +187,38 @@ export interface EffectiveSlot {
   coverage_pct: number;
 }
 
-export interface EffectiveChannel {
-  name: string;
-  /** Hex, no `0x`. The value the radio header actually carries. */
-  hash: string;
-  protocol?: string;
+/** The two airframes a channel belongs to. */
+export type ChannelProtocol = "meshtastic" | "meshcore";
+
+/** Everything the API reveals about a channel key: whether it decodes, the
+ * decoder's own words if it does not, and how long it is. Never the value —
+ * no endpoint serves a key in any encoding, including the one that writes it. */
+export interface ChannelKey {
+  ok: boolean;
+  error: string | null;
+  /** 16 or 32; null when the key does not decode. */
+  bytes: number | null;
 }
+
+/** One armed channel, as `GET /api/config/effective` answers it. `hash` is the
+ * two hex digits every frame header carries — public air, not key material —
+ * and is null exactly when the key will not decode. */
+export interface ChannelRow {
+  protocol: ChannelProtocol;
+  name: string;
+  /** Position in its table: `[channel]` is always 0, `[[mc_channels]]` is file
+   * order. Paired with `protocol` it addresses the row for a write. */
+  index: number;
+  hash: string | null;
+  key: ChannelKey;
+  /** The row a send signs with: Meshtastic's single `[channel]`, or MeshCore's
+   * `mc_channels[0]`. A fact about file order, not a setting. */
+  is_tx_default: boolean;
+}
+
+/** The name this type had before `hash` became nullable and `key`/`index`/
+ * `is_tx_default` arrived. Same object; kept so existing readers stay honest. */
+export type EffectiveChannel = ChannelRow;
 
 export interface EffectiveCad {
   symbols: number[];
@@ -404,3 +435,112 @@ export async function getPresets(token: string | null): Promise<PresetsData> {
   return unwrap(body) as PresetsData;
 }
 
+/* ── Channel keys (write-only) ────────────────────────────────────────────── */
+
+/** What a `POST /api/config/channels` may do. The server defaults it to `set`. */
+export type ChannelAction = "set" | "rename" | "remove";
+
+/**
+ * The body of `POST /api/config/channels`, discriminated by `action` so a caller
+ * cannot build a body that the daemon would refuse:
+ *
+ * * `set` — **an upsert**: `name` + exactly one of `secret_b64` / `generate`,
+ *   and it creates the entry when the name is absent. That is the only "add".
+ *   `bytes` belongs to `generate` alone.
+ * * `rename` — `name` + `new_name`, key untouched. For Meshtastic the channel
+ *   hash moves with it (hash = name ⊕ key); for MeshCore it does not.
+ * * `remove` — `name`, deletes the entry.
+ *
+ * `secret_b64` is the one value in this client that must never be persisted,
+ * echoed, or routed: it is not stored in `localStorage`, never appears in a URL,
+ * and no endpoint serves it back. `rename` and `remove` carry no secret at all,
+ * which is why neither can leak one by being logged, cached or re-rendered.
+ */
+export type ChannelWrite =
+  | (ChannelTarget & { action: "set"; secret_b64: string; generate?: never; bytes?: never })
+  | (ChannelTarget & { action: "set"; generate: true; secret_b64?: never; bytes?: 16 | 32 })
+  | (ChannelTarget & { action: "rename"; new_name: string; secret_b64?: never; generate?: never; bytes?: never })
+  | (ChannelTarget & { action: "remove"; secret_b64?: never; generate?: never; bytes?: never });
+
+interface ChannelTarget {
+  protocol: ChannelProtocol;
+  /** The entry the action is addressed to. For `set`, the entry to create when
+   * the file does not name it yet. */
+  name: string;
+}
+
+/** The entry a `remove` deleted, echoed so the page can say what it did. */
+export interface RemovedChannel {
+  protocol: ChannelProtocol;
+  name: string;
+  index: number;
+}
+
+/**
+ * The answer to a channel write, for any action. It states the *facts* about
+ * what changed — the row as written, the entry removed, whether the send's
+ * default moved, `restart_required` — and never a key.
+ *
+ * `new_toml` and `diff` are the file text. `/channels` deliberately does not
+ * render them: a page whose rule is "never put a key in the DOM" does not paint
+ * server-supplied document text into itself on the assumption that the key line
+ * is masked. Read them with `curl` if you need the text.
+ */
+export interface ChannelWriteResult {
+  /** Echoed back: which of the three actions this answer is for. */
+  action?: ChannelAction | null;
+  written: string | null;
+  backup: string | null;
+  restart_required: boolean;
+  changed: boolean;
+  /** The row as written — `null` for a `remove`. */
+  channel: ChannelRow | null;
+  /** The entry a `remove` deleted; `null` for every other action. */
+  removed: RemovedChannel | null;
+  /** The row a send signs with moved (a MeshCore `mc_channels[0]` was renamed
+   * away or removed, or the Meshtastic `[channel]` went away). Stated in words
+   * by the page — an operator must not have to infer it from a table. */
+  tx_default_changed: boolean;
+  /** The length of the key just written. The length, never the key. Null for
+   * rename and remove, which touch no key. */
+  bytes: number | null;
+  generated: boolean;
+  new_toml?: string;
+  diff?: string;
+  matches_running: boolean | null;
+  warnings: string[];
+  note: string | null;
+}
+
+/** `GET /api/config/effective` — the whole armed plan, channels included. */
+export async function getEffective(token: string | null): Promise<Effective> {
+  return get<Effective>("/api/config/effective", token);
+}
+
+/** The two facts `/channels` reads from `GET /api/config`: which file backs this
+ * run, and whether that file still says what the run armed (`false` = a restart
+ * is pending). Narrow on purpose — this page has no use for the redacted
+ * document itself, and asking for less is the cheaper promise to keep. */
+export interface ConfigFileState {
+  source: string | null;
+  matches_running: boolean | null;
+  redacted: string[];
+}
+
+export async function getConfigState(token: string | null): Promise<ConfigFileState> {
+  return get<ConfigFileState>("/api/config", token);
+}
+
+/**
+ * One channel write — add, set, generate, rename or remove. JSON only: the
+ * daemon takes `secret_b64` in the body and never in a query string, so the value
+ * cannot end up in a URL, a history entry or an access log.
+ */
+export async function postChannel(token: string | null, body: ChannelWrite): Promise<ChannelWriteResult> {
+  const parsed = await raw(
+    "/api/config/channels",
+    { method: "POST", body: JSON.stringify(body) },
+    token,
+  );
+  return unwrap(parsed) as ChannelWriteResult;
+}

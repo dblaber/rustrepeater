@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, ApiError } from "../api";
+import { get, post, ApiError, type ChannelRow } from "../api";
 import { useToken } from "../context/TokenContext";
 import { usePoll } from "../hooks/usePoll";
 import { freqMHz } from "../format";
@@ -24,7 +24,9 @@ interface EffectivePlan {
     ldro: string; sync_word: string; preamble: number; dwell_ms: number;
     airtime_128b_ms: number; window_ms: number; coverage_pct: number; duty_pct: number;
   }>;
-  channels: Array<{ name: string; hash: string; protocol?: string }>;
+  /** The shared row type, not a local copy: `hash` is null exactly when the key
+   * does not decode, and a page that re-declared the shape would print "null". */
+  channels: ChannelRow[];
   mc_relay: { enabled: boolean; same_slot: boolean; contention: boolean; max_hops: number; path_hash: string | null };
   mc_advertise: { enabled: boolean; name: string | null; type: string; interval_s: number; slot: string | null; key: string | null };
   bridge: { enabled: boolean; mt_shift: boolean; mt_require_channel: boolean; mc_shift: boolean };
@@ -166,7 +168,7 @@ export function ConfigPage() {
           }
           mono
         />
-        <Row k="Channels" v={eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash}`).join(" · ") : "none"} mono />
+        <Row k="Channels" v={eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash ?? "unreadable"}`).join(" · ") : "none"} mono />
         <Row k="MeshCore relay" v={eff.mc_relay.enabled ? `on · ${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${eff.mc_relay.contention ? "on" : "off"} · path ${eff.mc_relay.path_hash ?? "unset"}` : "off"} mono />
         <Row k="MeshCore advert" v={eff.mc_advertise.enabled ? `${eff.mc_advertise.name ?? "?"} (${eff.mc_advertise.type}) every ${eff.mc_advertise.interval_s} s` : "off"} mono />
         {eff.fabric ? (
