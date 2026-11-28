@@ -21,9 +21,11 @@ mod assets;
 mod channels_api;
 mod config_api;
 mod live;
+mod metrics_api;
 mod openapi;
 mod presets_api;
 mod slots_api;
+mod snoop_api;
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -55,6 +57,12 @@ pub const ROUTES: &[(&str, Method)] = &[
     ("/api/send", Method::POST),
     ("/api/shutdown", Method::POST),
     ("/api/events", Method::GET),
+    // The snoop ring (structured per-frame capture, its own cursor) as a page
+    // and as a stream, and the per-minute metric buckets. Readers only, like
+    // everything else here: the scan loop owns the radio.
+    ("/api/snoop", Method::GET),
+    ("/api/snoop/events", Method::GET),
+    ("/api/metrics", Method::GET),
     ("/api/config", Method::GET),
     ("/api/config/effective", Method::GET),
     ("/api/config/validate", Method::POST),
@@ -117,8 +125,11 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
     listener.set_nonblocking(true).ok();
     let api = Arc::new(Api::new(shared.clone(), cfg, token.clone()));
     // The live fan-out exists only while the API does; `push` skips it when it
-    // does not, so a run without `[web]` pays nothing per event.
+    // does not, so a run without `[web]` pays nothing per event. The snoop
+    // fan-out is attached the same way for the same reason: a daemon with no
+    // API does not build frames nobody will read.
     let _ = shared.attach_live(cfg.web.live_capacity);
+    let _ = shared.attach_snoop_live(cfg.web.live_capacity.max(64));
     println!(
         "web API: http://{bound}{} — REST + /api/events, contract at /openapi.json",
         if token.is_some() {
@@ -193,6 +204,13 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/send", post(send))
         .route("/shutdown", post(shutdown))
         .route("/events", get(live::events))
+        // The snoop ring: every heard frame as fields. Two routes, because the
+        // page and the stream answer different questions (see
+        // `web/snoop_api.rs`): the page is a cursor read with filters, the
+        // stream is the same ring pushed as it fills.
+        .route("/snoop", get(snoop_api::snoop))
+        .route("/snoop/events", get(snoop_api::stream))
+        .route("/metrics", get(metrics_api::metrics))
         .route("/config", get(config_api::get_config))
         .route("/config/effective", get(config_api::effective))
         .route("/config/validate", post(config_api::validate))
@@ -445,6 +463,7 @@ cr = 5
         // `start` attaches the live fan-out; a test that reaches the streaming
         // path needs the same, since `subscribe()` is `None` without it.
         let _ = shared.attach_live(c.web.live_capacity);
+        let _ = shared.attach_snoop_live(c.web.live_capacity.max(64));
         let api = Arc::new(Api::new(shared, &c, c.web.resolve_token().unwrap()));
         // A couple of events so the read endpoints have something to return.
         api.shared.push("rx-mt", "  rx from=AABBCCDD len=42");

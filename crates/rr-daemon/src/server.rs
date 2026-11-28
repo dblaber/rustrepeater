@@ -17,6 +17,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LOG_CAP: usize = 200;
 
+/// How many heard frames the snoop ring keeps for a reconnecting reader.
+/// Deliberately much larger than [`LOG_CAP`]: the event log is a diagnostic
+/// tail, while snoop is the thing an operator watches. The dashboard's own
+/// retention setting can keep less (or, live, grow past this), but a fresh
+/// page load never sees more than the ring holds.
+pub const SNOOP_CAP: usize = 5000;
+
+/// One-minute buckets the metrics view keeps. Twelve hours by default; a
+/// restart starts a new history (the engine's counters are since-start, and a
+/// bucket of numbers from a previous run would be a lie about this one).
+pub const METRIC_CAP: usize = 720;
+
 /// One captured event (RX line, TX line, state change).
 ///
 /// `seq` is a monotonic cursor (1-based, never reused), which is what lets a
@@ -146,6 +158,351 @@ pub struct StatsView {
     pub bridge_drop: u64,
 }
 
+/// One frame the receiver heard, in the form the snoop view reads it.
+///
+/// This is deliberately *not* [`LogEvent`]: a log line is stamped prose, while
+/// this is the structured thing a UI can sort and filter. It carries only what
+/// the wire already made public — header fields, the channel hash, RSSI/SNR —
+/// plus the plaintext **when an armed channel decrypted it**. A frame that no
+/// channel can open is still an entry (`decoded: false`, no `text`), because
+/// "heard but not decryptable here" is a different fact from "heard nothing".
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SnoopEntry {
+    /// Monotonic snoop cursor, 1-based. Independent of [`LogEvent::seq`].
+    pub seq: u64,
+    pub ts: u64,
+    pub protocol: String,
+    pub slot: String,
+    /// `text` | `advert` | `frame` — a frame that decrypted is still labelled by
+    /// what it carried, so the UI does not have to infer it from `text.is_some`.
+    pub kind: String,
+    pub decoded: bool,
+    /// A repeat hearing of something already seen (the engine's dedup gate).
+    pub dup: bool,
+    pub len: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_hash: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portnum: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// MeshCore advert: the advertised node id prefix and its claimed name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// MeshCore flood path as hex, and its hop count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hops: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snr: Option<f32>,
+}
+
+impl SnoopEntry {
+    pub fn new(protocol: &str, slot: &str, len: usize) -> Self {
+        Self {
+            ts: unix_now(),
+            protocol: protocol.to_string(),
+            slot: slot.to_string(),
+            len,
+            ..Self::default()
+        }
+    }
+
+    /// RSSI/SNR as the chip measured them; `None` stays `None` (a failed status
+    /// read is not a 0 dBm sample — AGENTS §1.3-16).
+    pub fn signal(mut self, rssi: Option<i8>, snr4: Option<i8>) -> Self {
+        self.rssi = rssi;
+        self.snr = snr4.map(|s| f32::from(s) / 4.0);
+        self
+    }
+}
+
+/// What one slot contributed to a minute.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SlotMinute {
+    pub name: String,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+/// One aggregated minute. Everything except `decoded` and `neighbours` is a
+/// **delta** of a since-start counter, so the series and `ctl status` can never
+/// disagree about a total — there is one counter, and the bucket records what
+/// moved since the last sample. Quiet minutes are zeros, which are meaningful.
+///
+/// The three RX fields are one identity, and a stacked chart depends on it:
+/// `frames == mt + mc + crc`. The slot counters count *every* hearing the PHY
+/// reported, so the frames that never parsed are the third term, not part of
+/// either airframe's share.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct MetricBucket {
+    /// Unix minutes (`unix seconds / 60`).
+    pub minute: u64,
+    /// Frames heard in the minute, including repeats and frames that failed
+    /// their CRC. Every hearing the PHY reported, per slot.
+    pub frames: u64,
+    /// The Meshtastic share of `frames` that parsed (`rx − mc_raw`, the same
+    /// split the status view prints). Not the total RX: `rx` counts every frame
+    /// the PHY delivered, MeshCore included, so stacking `mt` on `mc` would
+    /// count a MeshCore frame twice.
+    pub mt: u64,
+    /// The MeshCore share of `frames`, counted where a MeshCore frame parsed.
+    pub mc: u64,
+    /// Frames any armed channel opened. Counted where the decrypt happened
+    /// ([`Shared::push_snoop`]) because no engine counter tracks it.
+    pub decoded: u64,
+    /// Frames this radio transmitted.
+    pub tx: u64,
+    pub relayed: u64,
+    pub dup: u64,
+    pub drop: u64,
+    pub errors: u64,
+    /// Frames that arrived with a CRC error: counted by the PHY, never decoded.
+    pub crc: u64,
+    /// Transmit duty charged during the minute.
+    pub duty_ms: u64,
+    /// Gauge: neighbours known at the end of the minute.
+    pub neighbours: u64,
+    /// Per-slot RX/TX, in plan order (so a chart can stack them consistently).
+    pub slots: Vec<SlotMinute>,
+}
+
+/// A cumulative snapshot, one per sample, so the next sample can subtract it.
+/// `slots` is per-slot `(rx, tx)` in plan order.
+#[derive(Debug, Clone, Default)]
+struct Counters {
+    rx: u64,
+    mc_raw: u64,
+    crc_err: u64,
+    relayed: u64,
+    dup: u64,
+    drop: u64,
+    errors: u64,
+    duty_ms: u64,
+    slots: Vec<(u64, u64)>,
+}
+
+impl Counters {
+    fn tx_total(&self) -> u64 {
+        self.slots.iter().map(|(_, tx)| tx).sum()
+    }
+
+    fn rx_total(&self) -> u64 {
+        self.slots.iter().map(|(rx, _)| rx).sum()
+    }
+
+    /// `rx` is every frame the PHY delivered, MeshCore included, so the
+    /// Meshtastic share is the difference — the same split the status view and
+    /// the dashboard use. Derived here rather than stored so the two can never
+    /// disagree by a sample.
+    fn mt_only(&self) -> u64 {
+        self.rx.saturating_sub(self.mc_raw)
+    }
+}
+
+/// The metrics ring, its last cumulative sample, and the one-minute bucket
+/// currently being filled.
+#[derive(Debug, Default)]
+struct MetricsState {
+    buckets: VecDeque<MetricBucket>,
+    prev: Option<Counters>,
+}
+
+impl MetricsState {
+    /// The bucket for `now`'s minute, creating it (and evicting the oldest)
+    /// when the minute moves on.
+    fn bucket(&mut self, now: u64) -> &mut MetricBucket {
+        let minute = now / 60;
+        if self.buckets.back().is_none_or(|b| b.minute != minute) {
+            self.buckets.push_back(MetricBucket {
+                minute,
+                ..MetricBucket::default()
+            });
+            while self.buckets.len() > METRIC_CAP {
+                self.buckets.pop_front();
+            }
+        }
+        self.buckets
+            .back_mut()
+            .expect("a bucket exists after the push")
+    }
+
+    /// One decrypted frame landed in the current minute.
+    fn note_decoded(&mut self, now: u64) {
+        self.bucket(now).decoded += 1;
+    }
+
+    /// Fold the engine's since-start counters into the current minute.
+    ///
+    /// Called from [`Shared::set_stats`], i.e. after every engine event and on
+    /// each 30 s report, so a minute is filled by whoever observed it. The
+    /// subtraction handles both cases that matter: a sample that lands twice in
+    /// one minute adds nothing (counters unchanged), and a gap of several quiet
+    /// minutes lands all its movement in the minute it was finally seen.
+    fn sample(&mut self, now: u64, stats: &StatsView, slots: &[SlotRow], duty_ms: u64) {
+        let cur = Counters {
+            rx: stats.rx,
+            mc_raw: stats.mc_raw,
+            crc_err: stats.crc_err,
+            relayed: stats.relayed,
+            dup: stats.dup.saturating_add(stats.mc_dup),
+            drop: stats.budget_drops.saturating_add(stats.bridge_drop),
+            errors: stats.tx_err,
+            duty_ms,
+            slots: slots.iter().map(|s| (s.rx, s.tx)).collect(),
+        };
+        let neighbours = stats.neighbours;
+        if let Some(prev) = self.prev.take() {
+            let b = self.bucket(now);
+            // Every frame the PHY delivered, CRC failures included: the slot
+            // counters are what the scan loop increments per hearing.
+            b.frames += cur.rx_total().saturating_sub(prev.rx_total());
+            b.mt += cur.mt_only().saturating_sub(prev.mt_only());
+            b.mc += cur.mc_raw.saturating_sub(prev.mc_raw);
+            b.crc += cur.crc_err.saturating_sub(prev.crc_err);
+            b.tx += cur.tx_total().saturating_sub(prev.tx_total());
+            b.relayed += cur.relayed.saturating_sub(prev.relayed);
+            b.dup += cur.dup.saturating_sub(prev.dup);
+            b.drop += cur.drop.saturating_sub(prev.drop);
+            b.errors += cur.errors.saturating_sub(prev.errors);
+            b.duty_ms += cur.duty_ms.saturating_sub(prev.duty_ms);
+            for (i, (rx, tx)) in cur.slots.iter().enumerate() {
+                let (prx, ptx) = prev.slots.get(i).copied().unwrap_or((0, 0));
+                let name = slots.get(i).map(|s| s.name.clone()).unwrap_or_default();
+                let d_rx = rx.saturating_sub(prx);
+                let d_tx = tx.saturating_sub(ptx);
+                if d_rx == 0 && d_tx == 0 {
+                    continue;
+                }
+                match b.slots.iter_mut().find(|s| s.name == name) {
+                    Some(s) => {
+                        s.rx += d_rx;
+                        s.tx += d_tx;
+                    }
+                    None => b.slots.push(SlotMinute {
+                        name,
+                        rx: d_rx,
+                        tx: d_tx,
+                    }),
+                }
+            }
+        }
+        // A gauge is never a delta: it is the value at the end of the minute.
+        self.bucket(now).neighbours = neighbours;
+        self.prev = Some(cur);
+    }
+
+    /// Build a continuous minute series ending at `now`; a quiet minute is a
+    /// zero bucket, not a gap, so the chart has an x-axis. `shapes` is the
+    /// current plan order, so every row lists the same slots in the same order
+    /// and a stacked chart cannot shuffle between points.
+    fn series(&self, now: u64, minutes: usize, shapes: &[String]) -> Vec<MetricBucket> {
+        let last = now / 60;
+        let want = minutes.max(1) as u64;
+        let start = last.saturating_sub(want - 1);
+        (start..=last)
+            .map(|m| {
+                let mut b = self
+                    .buckets
+                    .iter()
+                    .find(|x| x.minute == m)
+                    .cloned()
+                    .unwrap_or(MetricBucket {
+                        minute: m,
+                        ..MetricBucket::default()
+                    });
+                b.slots =
+                    shapes
+                        .iter()
+                        .map(|name| {
+                            b.slots.iter().find(|s| &s.name == name).cloned().unwrap_or(
+                                SlotMinute {
+                                    name: name.clone(),
+                                    rx: 0,
+                                    tx: 0,
+                                },
+                            )
+                        })
+                        .collect();
+                b
+            })
+            .collect()
+    }
+}
+
+/// A read of the snoop ring. Field filters are ANDed; `None` means "any".
+///
+/// It lives next to the ring rather than in the HTTP layer because the same
+/// read answers the REST page, the websocket backlog and the tests, and a
+/// filtered page must stay contiguous in the cursor a client keeps — which is
+/// only true if the filter is applied *inside* the scan, not after it.
+#[derive(Debug, Clone, Default)]
+pub struct SnoopFilter {
+    /// Return entries with `seq > since`, oldest first. `None` returns the
+    /// newest `n`, still oldest first.
+    pub since: Option<u64>,
+    /// Maximum rows to return.
+    pub n: usize,
+    /// `"meshtastic"` | `"meshcore"`.
+    pub protocol: Option<String>,
+    /// `"text"` | `"advert"` | `"frame"`.
+    pub kind: Option<String>,
+    /// Only rows a channel decrypted.
+    pub decoded_only: bool,
+}
+
+impl Shared {
+    /// A page of the snoop ring honouring [`SnoopFilter`]. Returns the rows
+    /// (always oldest first), the cursor to keep for the next read (the highest
+    /// seq seen by the scan, filtered or not, so a filtered page cannot stall a
+    /// client's cursor), and whether the ring had already evicted a row the
+    /// caller had not seen.
+    pub fn snoop_rows(&self, f: &SnoopFilter) -> (Vec<SnoopEntry>, u64, bool) {
+        // Clamp, and `n = 0` becomes 1: an empty page is a fine answer, an
+        // unbounded one is not.
+        let n = f.n.clamp(1, SNOOP_CAP);
+        let ring = self.snoop.lock().unwrap_or_else(|p| p.into_inner());
+        let oldest = ring.front().map(|e| e.seq).unwrap_or(0);
+        let newest = ring.back().map(|e| e.seq).unwrap_or(0);
+        let keep = |e: &SnoopEntry| {
+            f.protocol.as_deref().is_none_or(|p| e.protocol == p)
+                && f.kind.as_deref().is_none_or(|k| e.kind == k)
+                && (!f.decoded_only || e.decoded)
+        };
+        let mut rows: Vec<SnoopEntry> = match f.since {
+            Some(since) => ring
+                .iter()
+                .filter(|e| e.seq > since && keep(e))
+                .cloned()
+                .collect(),
+            None => ring.iter().filter(|e| keep(e)).cloned().collect(),
+        };
+        // Keep the *newest* `n` of what matched: a client that asked for 200
+        // rows wants the last 200, and they still arrive oldest first so a list
+        // can append them without reversing anything itself.
+        let skip = rows.len().saturating_sub(n);
+        rows.drain(..skip);
+        // The ring's oldest row being newer than the caller's cursor means rows
+        // were lost. A filtered read can also come back empty for that reason,
+        // so this is answered from the ring's state, not from the page length.
+        let truncated = f.since.is_some_and(|s| s + 1 < oldest);
+        (rows, newest.max(f.since.unwrap_or(0)), truncated)
+    }
+}
+
 /// State shared between the engine scan loop and the socket server.
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -160,6 +517,14 @@ pub struct Shared {
     duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
     events: AtomicU64,
+    /// Structured RX view, kept apart from `log` on purpose: 200 prose lines is
+    /// enough for a diagnostic tail, not enough for "show me every message".
+    snoop: Mutex<VecDeque<SnoopEntry>>,
+    snoop_events: AtomicU64,
+    /// Live fan-out for `/api/snoop/events`, attached only when the API runs.
+    snoop_live: OnceLock<tokio::sync::broadcast::Sender<SnoopEntry>>,
+    /// One-minute aggregates for `/api/metrics`.
+    metrics: Mutex<MetricsState>,
     /// Live fan-out for streaming subscribers (`/api/events`). Attached once by
     /// the web server; `push` sends to it *after* taking the log lock, so a
     /// slow or absent subscriber can never block the scan loop (`send` is
@@ -272,6 +637,83 @@ impl Shared {
         self.live.get().map(|tx| tx.subscribe())
     }
 
+    /// Record one heard frame for the snoop view.
+    ///
+    /// The cursor is independent of the event log's: a snoop subscriber asks
+    /// "what came after this?", and the event tail may be a different length
+    /// (its ring is smaller and it persists across restarts). The frame is also
+    /// fed to the one-minute metrics ring here, so "frames per minute" and the
+    /// snoop list can never disagree about how many arrived.
+    pub fn push_snoop(&self, mut e: SnoopEntry) {
+        if e.ts == 0 {
+            e.ts = unix_now();
+        }
+        let now = e.ts;
+        e.seq = self.snoop_events.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut ring = self.snoop.lock().unwrap_or_else(|p| p.into_inner());
+            if ring.len() >= SNOOP_CAP {
+                ring.pop_front();
+            }
+            ring.push_back(e.clone());
+        }
+        if e.decoded {
+            self.metrics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_decoded(now);
+        }
+        if let Some(tx) = self.snoop_live.get() {
+            let _ = tx.send(e);
+        }
+    }
+
+    /// Snoop entries by cursor, or the newest `n` when `since` is absent.
+    /// `(rows, cursor, truncated)`: `truncated` is true only when the ring has
+    /// already evicted the row after the caller's cursor.
+    pub fn snoop_count(&self) -> u64 {
+        self.snoop_events.load(Ordering::Relaxed)
+    }
+
+    pub fn snoop_retained(&self) -> usize {
+        self.snoop.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn attach_snoop_live(
+        &self,
+        capacity: usize,
+    ) -> Result<tokio::sync::broadcast::Receiver<SnoopEntry>, ()> {
+        let tx = tokio::sync::broadcast::Sender::new(capacity.max(1));
+        if self.snoop_live.set(tx.clone()).is_err() {
+            return Err(());
+        }
+        Ok(tx.subscribe())
+    }
+
+    pub fn subscribe_snoop(&self) -> Option<tokio::sync::broadcast::Receiver<SnoopEntry>> {
+        self.snoop_live.get().map(|tx| tx.subscribe())
+    }
+
+    /// The last `minutes` one-minute buckets, zeros included for quiet minutes,
+    /// each listing the current plan's slots in plan order.
+    pub fn metrics_series(&self, minutes: usize) -> Vec<MetricBucket> {
+        let shapes: Vec<String> = self.slots().iter().map(|s| s.name.clone()).collect();
+        self.metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .series(unix_now(), minutes, &shapes)
+    }
+
+    /// How many minutes the ring actually holds. Lets `/api/metrics` tell a
+    /// quiet window from one longer than the ring.
+    pub fn metrics_retained(&self) -> usize {
+        self.metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .buckets
+            .len()
+    }
+
     pub fn set_monitor(&self, monitor: bool) {
         self.monitor.store(monitor, Ordering::Relaxed);
     }
@@ -302,7 +744,16 @@ impl Shared {
     }
 
     pub fn set_stats(&self, s: StatsView) {
-        *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = s;
+        *self.stats.lock().unwrap_or_else(|p| p.into_inner()) = s.clone();
+        // The metrics ring reads the same cumulative counters the API already
+        // serves; the previous sample is what turns them into per-minute
+        // deltas. Slots carry their own RX/TX counts, duty carries airtime.
+        let slots = self.slots();
+        let (used_ms, _) = self.duty_total();
+        self.metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sample(unix_now(), &s, &slots, used_ms);
     }
 
     pub fn stats(&self) -> StatsView {
@@ -579,6 +1030,49 @@ mod tests {
         }]);
         s.set_duty_total(1937, 1_080_000);
         s
+    }
+
+    /// The engine's numbers, twice, one minute apart in shape but not in time.
+    ///
+    /// `crc_err` moves the way the scan loop moves it: a frame that failed its
+    /// CRC is still a hearing, so the slot's own counter counts it and `rx` does
+    /// not. That is the whole reason `frames` is a slot sum and not `rx`.
+    fn counted(s: &Shared, rx: u64, mc_raw: u64, crc_err: u64) {
+        s.set_slots(vec![SlotRow {
+            rx: rx + crc_err,
+            ..row("longfast", "meshtastic")
+        }]);
+        s.set_stats(StatsView {
+            rx,
+            mc_raw,
+            crc_err,
+            ..StatsView::default()
+        });
+    }
+
+    #[test]
+    fn a_minute_splits_rx_the_way_status_does_so_a_stacked_chart_is_true() {
+        // `rx` is every frame the PHY delivered, MeshCore included. A bucket
+        // that put `rx` in `mt` *and* `mc_raw` in `mc` would count every
+        // MeshCore frame twice the moment a chart stacked the two shares — and
+        // the totals would still look plausible against `ctl status`. The split
+        // has to be the one the status card prints: Meshtastic is the remainder.
+        // The unreadable frames are the third term, because they were heard and
+        // never parsed.
+        let s = Shared::new("a", vec![row("longfast", "meshtastic")]);
+        counted(&s, 0, 0, 0);
+        counted(&s, 10, 4, 3);
+        let minute = s.metrics_series(1).pop().expect("the current minute");
+        assert_eq!(
+            (minute.frames, minute.mt, minute.mc, minute.crc),
+            (13, 6, 4, 3),
+            "13 hearings: 6 Meshtastic, 4 MeshCore, 3 the PHY could not read"
+        );
+        assert_eq!(
+            minute.mt + minute.mc + minute.crc,
+            minute.frames,
+            "three terms of one counter, not three totals"
+        );
     }
 
     #[test]

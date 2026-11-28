@@ -1523,6 +1523,12 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             "rx-mt",
             format!("  rx {} B rssi={} (no header)", frame.len(), rssi_s(rssi)),
         );
+        if let Some(s) = sink {
+            let mut e = server::SnoopEntry::new("meshtastic", &slot_def.name, frame.len())
+                .signal(rssi, snr4);
+            e.kind = "frame".into();
+            s.push_snoop(e);
+        }
         return;
     };
     run.neighbours.note_mt(h.from, rssi, snr4, unix_now());
@@ -1542,25 +1548,52 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             snr_s(snr4),
         ),
     );
-    if let Some((_, hash, psk)) = chan {
+    let mut decoded: Option<(u32, String)> = None;
+    let mut channel_name: Option<String> = None;
+    if let Some((name, hash, psk)) = chan {
         if h.channel_hash == *hash && frame.len() > HEADER_LEN {
             use rr_meshtastic::crypto::{data_decode, encrypt_channel};
             let plain = encrypt_channel(psk, h.from, h.id, &frame[HEADER_LEN..]);
             if let Some((portnum, payload)) = data_decode(&plain) {
-                let text = String::from_utf8_lossy(&payload);
+                let text = String::from_utf8_lossy(&payload).trim_end().to_string();
                 emit(
                     sink,
                     "dec-mt",
-                    format!("    dec portnum={portnum} {:?}", text.trim_end()),
+                    format!("    dec portnum={portnum} {text:?}"),
                 );
+                channel_name = Some(name.clone());
+                decoded = Some((portnum, text));
             }
         }
     }
+    let mut sn =
+        server::SnoopEntry::new("meshtastic", &slot_def.name, frame.len()).signal(rssi, snr4);
+    sn.channel_hash = Some(h.channel_hash);
+    sn.from = Some(format!("{:08X}", h.from));
+    sn.to = Some(format!("{:08X}", h.to));
+    sn.id = Some(format!("{:08X}", h.id));
+    sn.hops = Some(h.hop_limit);
+    sn.kind = "frame".into();
+    if let Some((portnum, text)) = decoded {
+        sn.channel = channel_name;
+        sn.portnum = Some(portnum);
+        sn.text = Some(text);
+        sn.kind = "text".into();
+        sn.decoded = true;
+    }
     if monitor {
+        if let Some(s) = sink {
+            s.push_snoop(sn);
+        }
         return;
     }
     match rebroadcast_verdict(&h, run.my_id) {
-        Verdict::Skip => run.stats.skipped += 1,
+        Verdict::Skip => {
+            run.stats.skipped += 1;
+            if let Some(s) = sink {
+                s.push_snoop(sn);
+            }
+        }
         Verdict::Relay => {
             let now = Instant::now();
             if !run.seen.check_and_record(h.from, h.id, now) {
@@ -1606,7 +1639,15 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                         None => format!("    dup from={:08X} id={:08X} (seen)", h.from, h.id),
                     },
                 );
+                if let Some(s) = sink {
+                    let mut e = sn;
+                    e.dup = true;
+                    s.push_snoop(e);
+                }
                 return;
+            }
+            if let Some(s) = sink {
+                s.push_snoop(sn);
             }
             let mut out = frame.to_vec();
             let relay = RadioHeader {
@@ -1738,6 +1779,13 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 rssi_s(rssi)
             ),
         );
+        if let Some(s) = sink {
+            let mut e =
+                server::SnoopEntry::new("meshcore", &cfg.scan_plan()[slot].name, frame.len())
+                    .signal(rssi, snr4);
+            e.kind = "frame".into();
+            s.push_snoop(e);
+        }
         return;
     };
     let route = if f.is_flood() { "flood" } else { "direct" };
@@ -1745,6 +1793,19 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     // net has changed under the bench more than once, so a line that does not
     // say where a frame came from cannot be used as evidence (AGENTS fact 16).
     let on = cfg.scan_plan()[slot].name.clone();
+    let pt = f.payload_type();
+    let mut sn = server::SnoopEntry::new("meshcore", &on, frame.len()).signal(rssi, snr4);
+    sn.route = Some(route.to_string());
+    sn.hops = Some(f.path_hops() as u8);
+    sn.path = Some(hex::encode(f.path));
+    sn.kind = if pt == rr_meshcore::PT_ADVERT {
+        "advert".into()
+    } else if pt == rr_meshcore::PT_GRP_TXT {
+        sn.channel_hash = f.payload.first().copied();
+        "text".into()
+    } else {
+        "frame".into()
+    };
     // Positive witness that our own MeshCore TX reaches the net. A flood path is
     // written only by a node that put the frame on air (`routeRecvPacket`
     // appends its own hash before retransmitting), so a path carrying *our*
@@ -1796,6 +1857,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 snr_s(snr4)
             ),
         );
+        if let Some(s) = sink {
+            let mut e = sn;
+            e.dup = true;
+            s.push_snoop(e);
+        }
         return;
     }
     emit(
@@ -1811,7 +1877,6 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             snr_s(snr4)
         ),
     );
-    let pt = f.payload_type();
     if pt == rr_meshcore::PT_GRP_TXT {
         if let Some(&hb) = f.payload.first() {
             for mc in mc_chans {
@@ -1830,6 +1895,14 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                                 msg.timestamp
                             ),
                         );
+                        // A bad MAC still means the channel hash matched, so the
+                        // row says which channel it was; `decoded` is only set
+                        // when we actually produced text the MAC vouches for.
+                        sn.channel = Some(mc.name.clone());
+                        if msg.mac_ok {
+                            sn.text = Some(msg.text.trim_end().to_string());
+                            sn.decoded = true;
+                        }
                     }
                     break;
                 }
@@ -1858,7 +1931,15 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                     a.timestamp
                 ),
             );
+            sn.from = Some(key);
+            sn.name = a.name.clone();
+            // An advert's identity is *claimed* (the signature is not verified
+            // here, AGENTS fact 19), so it is not `decoded`: the snoop view
+            // shows it as an advert with a name, not as a decrypted message.
         }
+    }
+    if let Some(s) = sink {
+        s.push_snoop(sn);
     }
     if monitor || !cfg.mc_relay.enabled || !f.is_flood() {
         return;

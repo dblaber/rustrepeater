@@ -138,6 +138,72 @@ pub fn doc(token_required: bool) -> Value {
             }}}),
         ),
         (
+            "/api/snoop",
+            json!({"get": {
+            "summary": "Every frame the receiver heard, as fields (the snoop ring)",
+            "description": "Separate from `/api/packets`: a larger ring with its own cursor, and structured rows instead of prose. `text` appears only for frames an armed channel decrypted — there is no option that decrypts more, because there is no key here the operator did not put there. A frame nobody can open is still a row (`decoded: false`), which is a different fact from hearing nothing.",
+            "parameters": [
+                {"name": "n", "in": "query", "schema": {"type": "integer", "default": 200, "maximum": 5000}},
+                {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Rows with `seq` greater than this, oldest first"},
+                {"name": "protocol", "in": "query", "schema": {"type": "string", "enum": ["meshtastic", "meshcore", "mt", "mc"]}},
+                {"name": "kind", "in": "query", "schema": {"type": "string", "enum": ["text", "advert", "frame"]}},
+                {"name": "decoded", "in": "query", "schema": {"type": "string"}, "description": "`1`/`true`/`yes`: only rows a channel opened"}
+            ],
+            "responses": ok(json!({
+                "type": "object",
+                "properties": {
+                    "events": {"type": "array", "items": {"$ref": "#/components/schemas/SnoopEntry"}},
+                    "cursor": {"type": "integer", "description": "Highest `seq` seen by the scan; pass it back as `since`."},
+                    "count": {"type": "integer"},
+                    "truncated": {"type": "boolean", "description": "True when the ring had already evicted rows after `since`."},
+                    "retained": {"type": "integer", "description": "Rows the ring holds now"},
+                    "capacity": {"type": "integer"},
+                    "heard": {"type": "integer", "description": "Rows ever recorded, including evicted ones"}
+                }
+            }))}}),
+        ),
+        (
+            "/api/snoop/events",
+            json!({"get": {
+            "summary": "The snoop ring as a stream (websocket)",
+            "description": "Same contract as `/api/events`: subscribe before the backlog is read, follow by cursor, `lag` when this connection fell behind. With `since` it replays first; without it, live rows only. Filters apply to the stream as well as the backlog.",
+            "parameters": [
+                {"name": "since", "in": "query", "schema": {"type": "integer"}},
+                {"name": "n", "in": "query", "schema": {"type": "integer", "default": 200}},
+                {"name": "protocol", "in": "query", "schema": {"type": "string"}},
+                {"name": "kind", "in": "query", "schema": {"type": "string"}},
+                {"name": "decoded", "in": "query", "schema": {"type": "string"}}
+            ],
+            "responses": {
+                "101": {"description": "Switching protocols; each message is a `SnoopEntry`, or a `hello`/`backlog`/`truncated`/`lag` frame"},
+                "400": {"description": "A plain GET: this route only answers a websocket upgrade"},
+                "401": {"$ref": "#/components/responses/Unauthorized"}
+            }}}),
+        ),
+        (
+            "/api/metrics",
+            json!({"get": {
+            "summary": "Engine counters aggregated into one-minute buckets",
+            "description": "Every value except `decoded` (counted where the decrypt happens) and `neighbours` (a gauge) is a delta of a counter `/api/status` also serves, so the chart and `ctl status` cannot disagree. Buckets are zero-filled for quiet minutes and are not persisted across a restart, because the counters they are differenced from are since-start.",
+            "parameters": [
+                {"name": "minutes", "in": "query", "schema": {"type": "integer", "default": 60, "maximum": 720}, "description": "Window length; clamped to the ring"}
+            ],
+            "responses": ok(json!({
+                "type": "object",
+                "properties": {
+                    "window": {"type": "object", "properties": {
+                        "minutes": {"type": "integer"}, "from": {"type": "integer"}, "to": {"type": "integer"},
+                        "retained_minutes": {"type": "integer"}, "capacity_minutes": {"type": "integer"}}},
+                    "series": {"type": "array", "items": {"$ref": "#/components/schemas/MetricBucket"}},
+                    "summary": {"type": "object", "description": "Sums over the window, plus `peak_frames_per_minute` and `active_minutes`"},
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotRow"}},
+                    "totals": {"type": "object", "description": "The since-start counters"},
+                    "duty": {"type": "object"},
+                    "slot_order": {"type": "array", "items": {"type": "string"}, "description": "Plan order, so a stacked chart's series cannot shuffle"}
+                }
+            }))}}),
+        ),
+        (
             "/api/config",
             json!({"get": {
             "summary": "The running config file, with secrets redacted, plus what it derives to",
@@ -346,8 +412,11 @@ pub fn doc(token_required: bool) -> Value {
     // every schema runs out of macro recursion budget, and the two are separate
     // questions anyway — the paths are what this function assembles, the schemas
     // are the vocabulary the paths speak.
-    let components = json!({
-        "schemas": {
+    // Built in two expansions on purpose: a single `json!` holding every schema
+    // runs out of macro recursion budget (it did, once the snoop and metric rows
+    // were added), and the halves are a real split anyway — what the air
+    // delivered, versus what the operator configured.
+    let air = json!({
             "LogEvent": {
                 "type": "object",
                 "properties": {
@@ -357,6 +426,57 @@ pub fn doc(token_required: bool) -> Value {
                     "line": {"type": "string", "description": "The same text the daemon prints"}
                 },
                 "required": ["seq", "ts", "kind", "line"]
+            },
+            "SnoopEntry": {
+                "type": "object",
+                "description": "One frame the receiver heard. Optional keys are absent rather than null when the frame did not carry them, so a table can render what is there without guessing. `rssi`/`snr` are absent when `GetPacketStatus` failed — a failed read is not a 0 dBm sample.",
+                "properties": {
+                    "seq": {"type": "integer", "description": "Snoop cursor, 1-based; independent of `LogEvent::seq`"},
+                    "ts": {"type": "integer", "description": "Unix seconds"},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "slot": {"type": "string", "description": "Which slot heard it — the source, along with `channel`"},
+                    "kind": {"type": "string", "enum": ["text", "advert", "frame"], "description": "What it carried: a group text or portnum payload, a MeshCore advert, or a frame that carried neither"},
+                    "decoded": {"type": "boolean", "description": "An armed channel opened it (MeshCore group text only when its MAC verified)"},
+                    "dup": {"type": "boolean", "description": "A repeat hearing of something already seen"},
+                    "len": {"type": "integer", "description": "Air-frame length"},
+                    "channel": {"type": "string", "description": "Channel name when it is one of ours"},
+                    "channel_hash": {"type": "integer", "description": "Channel hash: public on air, and the only channel identity ever served for a foreign frame"},
+                    "from": {"type": "string", "description": "Meshtastic node id, or a MeshCore advert's public-key prefix"},
+                    "to": {"type": "string"},
+                    "id": {"type": "string", "description": "Meshtastic packet id"},
+                    "portnum": {"type": "integer"},
+                    "text": {"type": "string", "description": "Plaintext, and only when `decoded`"},
+                    "name": {"type": "string", "description": "Advert name: a claim, not a verified identity"},
+                    "path": {"type": "string", "description": "MeshCore flood path as hex"},
+                    "hops": {"type": "integer"},
+                    "route": {"type": "string", "description": "MeshCore route flags"},
+                    "rssi": {"type": "integer", "description": "dBm"},
+                    "snr": {"type": "number", "description": "dB"}
+                },
+                "required": ["seq", "ts", "protocol", "slot", "kind", "decoded", "dup", "len"]
+            },
+            "MetricBucket": {
+                "type": "object",
+                "description": "One minute. Everything except `decoded` and `neighbours` is a delta of a since-start counter; quiet minutes are zeros, which are meaningful.",
+                "properties": {
+                    "minute": {"type": "integer", "description": "Unix minutes (`unix seconds / 60`)"},
+                    "frames": {"type": "integer", "description": "Frames heard, repeats and CRC failures included"},
+                    "mt": {"type": "integer"},
+                    "mc": {"type": "integer"},
+                    "decoded": {"type": "integer", "description": "Frames any armed channel opened"},
+                    "tx": {"type": "integer", "description": "Frames this radio put on air"},
+                    "relayed": {"type": "integer"},
+                    "dup": {"type": "integer"},
+                    "drop": {"type": "integer", "description": "Dropped for duty budget or by the bridge"},
+                    "errors": {"type": "integer", "description": "Transmit errors"},
+                    "crc": {"type": "integer", "description": "Counted by the PHY, never decoded"},
+                    "duty_ms": {"type": "integer", "description": "Transmit duty charged"},
+                    "neighbours": {"type": "integer", "description": "Gauge: nodes known at the end of the minute"},
+                    "slots": {"type": "array", "items": {"type": "object", "properties": {
+                        "name": {"type": "string"}, "rx": {"type": "integer"}, "tx": {"type": "integer"}}},
+                        "description": "Per-slot RX/TX in plan order"}
+                },
+                "required": ["minute"]
             },
             "SlotRow": {
                 "type": "object",
@@ -414,6 +534,8 @@ pub fn doc(token_required: bool) -> Value {
                     "lon": {"type": ["number", "null"]}
                 }
             },
+    });
+    let plan = json!({
             "SlotDraft": {
                 "type": "object",
                 "description": "One slot exactly as the file states it. Absent optional keys are derived by the daemon at startup, and that is the point: an editor that filled them in would freeze today's answer into the file. Unknown keys are refused rather than ignored, so a typo cannot silently drop a setting.",
@@ -516,7 +638,18 @@ pub fn doc(token_required: bool) -> Value {
                     "is_tx_default": {"type": "boolean", "description": "The entry a send signs with: Meshtastic's single `[channel]`, or `mc_channels[0]` — a fact about file order, not a setting."}
                 }
             }
-        },
+    });
+    let mut schemas = air
+        .as_object()
+        .expect("the air schemas are an object")
+        .clone();
+    schemas.extend(
+        plan.as_object()
+            .expect("the plan schemas are an object")
+            .clone(),
+    );
+    let components = json!({
+        "schemas": schemas,
         "responses": {
             "Unauthorized": {
                 "description": "Missing or incorrect bearer token",

@@ -79,6 +79,8 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 | `GET /api/config/effective` | what the config *derives to*: dwell, preamble, sync word, coverage, CAD plan, duty, channel hashes |
 | `GET /api/config/slots` | the scan plan as editable slot drafts, each with what it derives to |
 | `GET /api/config/presets` | the curated radio presets a slot can start from, both airframes |
+| `GET /api/snoop?n=&since=&protocol=&kind=&decoded=` | every frame the receiver heard, as fields: source, channel, plaintext where a key opened it |
+| `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view |
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
@@ -378,6 +380,111 @@ decrypted), `phy` (a CRC/header failure — still a signal measurement), `tx`,
 Things like `mc fwd`, `mc dup` or `mc tx-witness` are text inside those lines,
 not kinds: filter on the protocol, grep the line.
 
+## The snoop feed — `GET /api/snoop` and `GET /api/snoop/events`
+
+`/api/packets` is the event ring: 200 formatted lines, right for "what just
+happened" and useless for "show me every message of the afternoon". The snoop
+ring is a second, larger ring (`SNOOP_CAP = 5000` rows) whose entries are
+**fields, not prose**, because the page has to sort by source, name the channel
+a frame was addressed to, and show plaintext only where a channel actually
+opened the frame.
+
+```sh
+curl -s 'localhost:8080/api/snoop?n=20' | jq '.data.events[0]'
+curl -s 'localhost:8080/api/snoop?protocol=meshcore&decoded=1&since=400' \
+     | jq '.data | {cursor, truncated, count, retained, heard}'
+```
+
+One row, as the receiver built it:
+
+| Field | Meaning |
+| --- | --- |
+| `seq`, `ts` | the snoop cursor (1-based, its own — *not* `LogEvent::seq`) and the unix second |
+| `protocol`, `slot` | which airframe parsed it and **which slot in the plan heard it** — the source the page leads with |
+| `kind` | `text` \| `advert` \| `frame` — what it carried, not whether it decrypted |
+| `decoded` | an armed channel opened it (plaintext follows); an advert is deliberately *not* `decoded` — its payload was read, not decrypted |
+| `dup` | a repeat hearing of something already seen; kept, because a hearing is a fact |
+| `channel`, `channel_hash` | the configured name when the frame decrypted, and the hash that is on air. A Meshtastic row has `channel_hash` as soon as the header parsed and `channel` only once the PSK worked (which is when `kind` becomes `text`) |
+| `from`, `to`, `id`, `portnum` | Meshtastic addressing, when the header parsed |
+| `name` | MeshCore advert: the claimed name. A claim — the signature is not verified here |
+| `path`, `hops`, `route` | MeshCore flood path as hex, its count, and the route flags |
+| `text` | plaintext, only where `decoded` is true |
+| `rssi`, `snr` | the chip's own measurement, **absent** when `GetPacketStatus` failed — a failed read is never stored as 0 dBm |
+
+Filters are the same on the REST read and the stream, and the server applies
+them inside the ring walk, not in the browser:
+
+| Param | Values | Notes |
+| --- | --- | --- |
+| `since` | cursor | everything after it, oldest first; `truncated` says if the ring already evicted part of that span |
+| `n` | 1…5000 | default 200, clamped to the ring |
+| `protocol` | `meshtastic`/`mt`, `meshcore`/`mc` | both spellings are accepted — the config and the CLI disagree and both are typed by hand |
+| `kind` | `text`, `advert`, `frame` | |
+| `decoded` | `1`/`true`/`yes` | only frames a channel opened |
+
+The response also carries `retained` (rows in the ring now), `capacity` and
+`heard` (rows ever issued), so a client can tell a quiet afternoon from a ring
+that wrapped. There is no filter that would decrypt more, because there is no
+key in this process the operator did not put there.
+
+`GET /api/snoop/events` is the same ring as a websocket, with the same contract
+as `/api/events` — `hello` (including the filter it accepted and the ring's
+`capacity`/`retained`/`heard`, so a client knows what it is looking at before it
+asks for anything), `backlog`, `truncated`, `lag`, then **one row per frame** — a
+bare `SnoopEntry`, whose own `kind` is `text`/`advert`/`frame`. There is no
+`kind:"event"` wrapper on a live row, which is why a row is recognised by
+carrying `seq` and `protocol` and not by a control kind the reader hopes no frame
+ever takes. The ordering problem is
+identical: **subscribe before reading the backlog**, follow by cursor, and say
+`lag` rather than letting a slow client draw a gap as silence. The dashboard's
+retention control (including "all") is a *display* setting in `localStorage`;
+the ring is what bounds memory, and `retained` is what the daemon will admit to
+holding.
+
+## Metrics — `GET /api/metrics?minutes=`
+
+The engine's counters, bucketed per minute, for as long as the ring is
+(`METRIC_CAP = 720` minutes ≈ 12 h; the default window is 60). Every bucket is
+a **delta of a since-start counter that `/api/status` also serves**, sampled
+when something happens — so a chart and `ctl status` cannot disagree about a
+total, and there is no second probe that could measure the same thing
+differently.
+
+```sh
+curl -s 'localhost:8080/api/metrics?minutes=180' | jq '.data | {window, summary}'
+curl -s 'localhost:8080/api/metrics' | jq '.data.series[-1]'
+```
+
+One identity holds across the whole document, and a stacked chart depends on
+it: **`frames == mt + mc + crc`**. The per-slot counters count every hearing the
+PHY reported, so the frames that never parsed are the third term — not part of
+either airframe's share. `mt` is `rx − mc_raw` for exactly that reason: an
+earlier draft of it put total RX in that field, and a MeshCore frame then
+appeared twice in the same column.
+
+| Field | Meaning |
+| --- | --- |
+| `window` | `minutes` (buckets returned), `from`/`to`, `retained_minutes` (what the ring holds) and `capacity_minutes` — a young run and a quiet hour look different here |
+| `series[]` | the buckets: `minute` (unix minutes), `frames`, `mt`, `mc`, `crc`, `decoded`, `tx`, `relayed`, `dup`, `drop`, `errors`, `duty_ms`, `neighbours`, and `slots[]` (`{name, rx, tx}`) |
+| `summary` | the same fields summed over the window, plus `peak_frames_per_minute` and `active_minutes` |
+| `slots` | the per-slot rows `/api/status` serves, each with its passive RSSI/SNR histogram |
+| `totals` | the since-start counters, so an hour of chart sits next to the whole run |
+| `duty`, `slot_order` | TX airtime used/budget, and the plan order the per-slot series is stored in (a renamed or reordered plan cannot shuffle a stack between refreshes) |
+
+`decoded` is the one event-driven counter (there is no engine counter for
+decrypts, so it is incremented where the decrypt happens) and `neighbours` is a
+gauge — the value at the end of the minute, never a delta. Two limits travel
+with the numbers:
+
+* The sample is taken when something happens, so movement spread over several
+  quiet minutes lands in the minute it was finally observed. A run that hears
+  nothing for ten minutes and then one frame shows it at the end of the gap —
+  which is when we learned about it, and the only thing a passive reader can
+  claim.
+* History is **not persisted**. The counters are since-start; subtracting one
+  process's totals from another's would print a plausible-looking fiction, so a
+  fresh run starts a fresh series.
+
 ## The dashboard (SPA)
 
 A Vite + React + TypeScript SPA (`ui/`) compiled into the daemon binary. The
@@ -393,7 +500,8 @@ Routing rules:
   (`Accept: text/html` — what a browser sends) and the machine-readable index
   otherwise, so `curl /` still tells you what this is.
 * Every other extensionless path falls through to `index.html` — the client
-  router owns `/events`, `/nodes`, `/tx`, `/slots`, `/channels`, `/config`.
+  router owns `/events`, `/snoop`, `/metrics`, `/nodes`, `/tx`, `/slots`,
+  `/channels`, `/config`.
 * A path under `/api/` never returns HTML: unknown `/api/*` is a JSON 404.
 * Cache: hashed `/assets/*` files are `public, max-age=31536000, immutable`;
   `index.html` and the fixed-name public files are always `no-cache`, so an
@@ -407,7 +515,8 @@ Routing rules:
 * `GET /` and `/openapi.json` stay public (no token): the contract contains no
   secrets and the dashboard needs to render its own auth gate.
 
-The SPA reads only this API — `/api/*` and the `/api/events` websocket — and
+The SPA reads only this API — `/api/*`, the `/api/events` websocket and the
+`/api/snoop/events` websocket — and
 never touches the radio, never opens the companion socket, never reads the
 config file. Secrets stay behind the `/api/config` redaction; the editor is a
 paste-a-candidate-TOML box, never a round-trip of the redacted file. The one
@@ -415,6 +524,35 @@ key path is write-only: `/channels` can set or generate a channel key and no
 page or endpoint can read one back. The token lives in browser `localStorage`
 and is sent as a bearer header on REST calls and as `?token=` on the websocket
 handshake, to the same origin only.
+
+### Air activity, snoop and metrics
+
+The overview (`/`) carries an **air activity** row with two pulse marks: one for
+a frame heard, one for a frame this radio put on air. Both are first-class,
+because a repeater whose RX pulses and whose TX only increments a number is a
+box that hides the half of its job that can interfere with someone else. The
+marks are driven by the same `/api/events` stream as the event page — RX kinds
+fill the first, `tx`/`mc-adv` (the on-air receipts) fill the second, and
+`tx-err`/`tx-refused` count as failures beside it, never as a transmit. A trail
+of recent beats sits under each mark, and `prefers-reduced-motion` turns the
+pulse into a static dot with the same counts next to it.
+
+`/snoop` is the live message list: every frame the receiver heard, newest first,
+each row naming its **slot** and its channel (hash always, name once a key
+opened it), with plaintext only where decryption succeeded and an explicit
+"encrypted — no armed channel for hash 0x…" where it did not. It reads
+`/api/snoop/events` over the websocket and re-reads `/api/snoop` on a `lag`
+frame, so a browser that fell behind says so instead of showing a gap as
+quiet. Retention, including an "all" option, is a display choice held in
+`localStorage` (`rustrepeater.snoop.limit`); the ring in the daemon is what
+bounds memory, and the page prints what the daemon says it holds rather than
+what the browser kept.
+
+`/metrics` is the per-minute view of the counters, with the window picker
+(15 min – 12 h) and the charts described under *Metrics* above. It draws only
+what `/api/metrics` answers: no client-side extrapolation, no per-minute rate
+derived from a gauge, and both of the endpoint's honest limits printed on the
+page — because a chart with no caveat on it is a claim.
 
 ### The slot editor (`/slots`)
 
