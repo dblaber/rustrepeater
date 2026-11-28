@@ -7,7 +7,7 @@ findings in §1.3). Do not re-derive what is written here; it cost hours.
 
 Linux LoRa repeater daemon: host-side SX1262 control over CH341 USB radios
 (MeshToad), Meshtastic+MeshCore airframes, multi-slot CAD scheduler, axum
-WebUI later.
+WebUI + embedded React dashboard.
 
 ## Current phase
 
@@ -41,7 +41,10 @@ client sees each event exactly once. `/openapi.json` is hand-written and *checke
 entry answers). RSSI/SNR are a passive per-slot view (last/min/max + a 16-bucket
 histogram; a failed packet-status read is skipped, never stored as 0 dBm) — there
 is no active sweep endpoint, because that would be the HTTP thread doing radio
-work. Remaining Phase 4 is the SPA on top of it.
+work. The SPA landed 2026-11-27 too (`ui/`, embedded by `web/assets.rs` —
+`cargo run -p rr-daemon` serves the dashboard with no extra files): Vite +
+React + TypeScript, hand-rolled CSS, routes `/` `/events` `/nodes` `/tx` `/config`.
+See *The UI* below.
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD appeared absent (fact 13; **retracted
@@ -325,6 +328,33 @@ same parked requests the companion socket uses; it never touches the radio, so a
 `backend = "sim"` run is an honest smoke test of it (`rr-sim` emits no RF). A
 monitor run refuses `POST /api/send` with 409 — at the endpoint and again in the
 scan loop. `docs/web-api.md` is the endpoint reference.
+
+## The UI
+
+`ui/` is the dashboard — Vite + React + TypeScript, hand-rolled CSS design system
+(`ui/src/styles.css`), lucide-react icons, no component kit, no router library
+(five routes over the history API). It is **embedded into the daemon binary**
+(`crates/rr-daemon/build.rs` copies `ui/dist` into `OUT_DIR`; `web/assets.rs`
+serves it), so a daemon install is a single binary with no node toolchain:
+`cargo run -p rr-daemon -- monitor cfg.toml` with `[web] listen` serves the
+SPA at `/` (browser `Accept: text/html`) or the JSON index (curl), unknown
+extensionless paths fall through to `index.html`, unknown `/api/*` answers a
+JSON 404. `ui/dist` and `ui/node_modules` are build artifacts — never committed;
+a missing `ui/dist` yields a placeholder page (API unaffected).
+
+```sh
+cd ui && npm ci && npm run build   # tsc -b && vite build → ui/dist/
+cd ui && npm run dev               # Vite on 5173, /api proxied to the daemon
+```
+
+Rules: the page reads only the API (`/api/*`, `/api/events` WS); the token lives
+in `localStorage` (`rustrepeater.token`) and travels as a bearer header or
+`?token=` on the WS handshake, same origin only; the config editor is a
+paste-a-candidate-TOML box (never a round-trip of the redacted file) and apply
+answers `restart_required`, never a live reload; the token gate renders whenever
+no token is stored, and every 401 maps to the same gate. Tests: none — the
+build is `tsc -b && vite build`; UI logic is verified by the curl/WS smoke test
+against a `backend = "sim"` run, not by a browser (none on the bench).
 
 A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
 `bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that
@@ -958,7 +988,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
   and `tx_frame` against `rr-sim`.
 - `crates/rr-daemon/src/` — `main.rs` (CLI; refuses `--usb`/`--spi` when
   `[[radios]]` is set, and sends `monitor`/`run` to the fabric when
-  `cfg.is_fabric()`), `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
+  `cfg.is_fabric()`), `build.rs` (`ui/dist` → `OUT_DIR/dist`, placeholder when
+  absent), `web/assets.rs` (embedded SPA serving: `GET /` Accept branch,
+  `/api/*` JSON 404, extension fallback), `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
   `[[slots]]`/`[[mc_channels]]`/`ldro`, `[[radios]]` + `[bridge]`,
   `[radio.sim]`/`[[radios.sim]]` (`medium`/`node`/`speed` → `Backend::Sim` via
   `backend_sim()`; validate accepts `ch341 | spidev | sim` and rejects an empty

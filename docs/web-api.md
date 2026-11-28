@@ -3,8 +3,9 @@
 Phase 4's backend: the same views `rr-cli ctl` reads over the companion socket,
 plus a live stream, a config surface, and a machine-readable contract.
 
-* **Off unless you ask.** No `[web] listen`, no server. `docs` of every route:
-  `GET /openapi.json`.
+* **Off unless you ask.** No `[web] listen`, no server. The dashboard is served
+  from the same bind, when the binary carries it (see *The dashboard*). Route
+  docs: `GET /openapi.json`.
 * **The scan loop owns the radio.** No handler touches the chip. Reads come from
   the engine's published views; the two writes (`send`, `shutdown`) park a
   request the loop picks up between dwells. `POST /api/config/apply` writes the
@@ -56,7 +57,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 
 | Route | What it answers |
 | --- | --- |
-| `GET /` | name, version, radio, `mode` (`monitor`/`run`), route list |
+| `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
 | `GET /api/status` | version, radio, `monitor`, `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=` | neighbours heard (MeshCore adverts, Meshtastic headers) |
@@ -166,6 +167,39 @@ decrypted), `phy` (a CRC/header failure — still a signal measurement), `tx`,
 Things like `mc fwd`, `mc dup` or `mc tx-witness` are text inside those lines,
 not kinds: filter on the protocol, grep the line.
 
+## The dashboard (SPA)
+
+A Vite + React + TypeScript SPA (`ui/`) compiled into the daemon binary. The
+build copies `ui/dist` into `OUT_DIR` and `web/assets.rs` embeds it with
+`rust-embed`, so `cargo run -p rr-daemon` serves the frontend with no extra
+files and no node toolchain on the host. If `ui/dist` is absent (a fresh
+clone, or a deliberate headless build), `build.rs` emits a self-contained
+placeholder page instead — the API stays fully functional either way.
+
+Routing rules:
+
+* `GET /` serves the bundle when the client asks for an HTML page
+  (`Accept: text/html` — what a browser sends) and the machine-readable index
+  otherwise, so `curl /` still tells you what this is.
+* Every other extensionless path falls through to `index.html` — the client
+  router owns `/events`, `/nodes`, `/tx`, `/config`.
+* A path under `/api/` never returns HTML: unknown `/api/*` is a JSON 404.
+* Cache: hashed `/assets/*` files are `public, max-age=31536000, immutable`;
+  `index.html` and the fixed-name public files are always `no-cache`, so an
+  update is never invisible to a browser holding a stale shell.
+* `GET /` and `/openapi.json` stay public (no token): the contract contains no
+  secrets and the dashboard needs to render its own auth gate.
+
+The SPA reads only this API — `/api/*` and the `/api/events` websocket — and
+never touches the radio, never opens the companion socket, never reads the
+config file. Secrets stay behind the `/api/config` redaction; the editor is a
+paste-a-candidate-TOML box, never a round-trip of the redacted file. The token
+lives in browser `localStorage` and is sent as a bearer header on REST calls
+and as `?token=` on the websocket handshake, to the same origin only.
+
+`cd ui && npm ci && npm run build` rebuilds the bundle; `cd ui && npm run dev`
+serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md`).
+
 ## What is deliberately not here
 
 * No live radio control: no tuning, no dwell changes, no CAD sweep. The loop
@@ -174,4 +208,3 @@ not kinds: filter on the protocol, grep the line.
   arriving frames measured — the honest version of that number.
 * No JWT. A single-tenant local daemon with one shared bearer token; the plan
   said JWT and this is the documented deviation.
-* No SPA. `/` is a machine-readable index; the dashboard is the next piece.

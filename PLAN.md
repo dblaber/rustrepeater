@@ -950,8 +950,24 @@ under it started 2026-11-24)*
     redaction, `secret_loss` refusal + override, a raw-handshake websocket (hello,
     live event, `since=` backlog, kind filter), token 401/200, and the
     non-loopback refusal at startup. Reference: `docs/web-api.md`.
-- **Still open**: the SPA (setup wizard, dashboard, config editor) on top of this;
-  per-slot views in one screen (Phase 3(e)); `rr-spidev` on real hardware (3d).
+- **SPA landed 2026-11-27** (`ui/`): Vite + React + TypeScript, hand-rolled CSS
+  design system, no component kit, no router library. `build.rs` copies
+  `ui/dist` into `OUT_DIR` and `web/assets.rs` embeds it with `rust-embed` —
+  `cargo run -p rr-daemon` serves the frontend with zero extra files and no node
+  toolchain on the host. `GET /` speaks HTML to a browser and JSON to curl;
+  unknown extensionless paths fall through to `index.html` (client router
+  owns them); unknown `/api/*` never returns HTML (JSON 404); hashed `/assets/*`
+  are immutable, `index.html` is always `no-cache`. Routes: `/` (overview:
+  per-slot coverage/duty bars, signal histograms, signal stats), `/events`
+  (live console: grouped rx/tx/adv/phy chips, frozen pause, resync on
+  `lag`/`truncated`), `/nodes` (neighbours), `/tx` (send, monitor→409, honest
+  shutdown), `/config` (effective plan read-only; a paste-a-candidate TOML editor
+  with validate + apply + restart_required — never a round-trip of the redacted
+  file). The token lives in `localStorage`, sent as a bearer header on REST and
+  as `?token=` on the WS handshake, to the same origin only.
+- **Still open**: per-slot views in one screen (Phase 3(e)); `rr-spidev` on real
+  hardware (3d); browser-side validation of the UI (no browser on the bench —
+  the SPA is verified by curl/WS-handshake/JSON only).
 - Original plan line, for the record: axum REST (config get/apply/validate,
   status, neighbors, packet log, radio scan) + WS live packets; live noise/RSSI/SNR
   + airtime charts; JWT auth; minimal SPA; OpenAPI contract from day one.
