@@ -3,11 +3,17 @@
 export class ApiError extends Error {
   status: number;
   code: string | undefined;
-  constructor(status: number, message: string, code?: string) {
+  /** The parsed refusal body, when the daemon answered one — lets a caller
+   * read a rejected plan's diff, per-slot views or warnings without a second
+   * request. Never carries secrets: endpoints that do not serve secrets do
+   * not produce any. */
+  detail: unknown;
+  constructor(status: number, message: string, code?: string, detail?: unknown) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.detail = detail ?? null;
   }
 }
 
@@ -38,10 +44,10 @@ async function raw(path: string, init: RequestInit, token: string | null): Promi
   }
   const env = (json as Envelope | null) ?? null;
   if (env && env.ok === false) {
-    throw new ApiError(res.status || 400, env.error ?? "request refused", env.code);
+    throw new ApiError(res.status || 400, env.error ?? "request refused", env.code, json);
   }
   if (!res.ok) {
-    throw new ApiError(res.status, env?.error ?? `HTTP ${res.status}`);
+    throw new ApiError(res.status, env?.error ?? `HTTP ${res.status}`, undefined, json);
   }
   return json;
 }
@@ -172,4 +178,110 @@ export function wsUrl(token: string | null, since: number, n: number): string {
   params.set("n", String(n));
   if (token) params.set("token", token);
   return `${proto}//${window.location.host}/api/events?${params.toString()}`;
+}
+
+
+/* ── Slots (the scan plan as editable drafts) ─────────────────────────────── */
+
+/** One slot as the editor holds it. Optional keys are absent when unset —
+ * that is how a derived default (a sync word following the protocol, a dwell
+ * derived from the airtime) survives an edit. */
+export interface SlotDraft {
+  name: string;
+  protocol: string;
+  freq_hz: number;
+  bw_khz: number;
+  sf: number;
+  cr: number;
+  preamble?: number;
+  sync_word?: number;
+  ldro?: string;
+  dwell_ms?: number;
+  radio?: string;
+  duty_pct?: number;
+}
+
+/** The derived values a file cannot state: what the slot would arm with. */
+export interface SlotEffective {
+  preamble: string | null;
+  derived_preamble: number;
+  sync_word: string | null;
+  derived_sync_word: string;
+  ldro: string | null;
+  derived_ldro: string;
+  dwell_ms: number;
+  airtime_128b_ms: number;
+  airtime_preamble_ms: number;
+  rx_window_ms: number;
+  coverage_pct: number;
+  blind: boolean;
+}
+
+export interface SlotView {
+  index: number;
+  primary: boolean;
+  name: string;
+  protocol: string;
+  freq_hz: number;
+  sf: number;
+  bw_khz: number;
+  cr: number;
+  radio: string | null;
+  duty_pct: number | null;
+  draft: SlotDraft;
+  effective: SlotEffective;
+}
+
+export interface SlotRadio { name: string; primary: boolean }
+
+export interface SlotsData {
+  source: string | null;
+  rewritable: boolean;
+  matches_running: boolean | null;
+  is_fabric: boolean;
+  note: string | null;
+  radios: SlotRadio[];
+  frame_bytes: number;
+  cycle_ms: number;
+  slots: SlotView[];
+  /** Present on GET/POST; deliberately not re-typed — the /config page owns it. */
+  effective?: unknown;
+}
+
+export interface SlotsPreview {
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean | null;
+  warnings: string[];
+  new_toml: string;
+  diff: string;
+  slots: SlotView[];
+  effective: unknown;
+  note: string;
+}
+
+/** 400 cases carry the drafts' derived views and the diff in the refusal —
+ * the same shape callers read on a successful preview. */
+export interface SlotsErrorBody {
+  ok?: boolean;
+  error?: string;
+  changed?: boolean;
+  matches_running?: boolean | null;
+  new_toml?: string;
+  diff?: string;
+  slots?: SlotView[];
+}
+
+export async function getSlots(token: string | null): Promise<SlotsData> {
+  const body = await raw("/api/config/slots", { method: "GET" }, token);
+  return unwrap(body) as SlotsData;
+}
+
+export async function postSlots(slots: SlotDraft[], token: string | null): Promise<SlotsPreview> {
+  const body = await raw(
+    "/api/config/slots",
+    { method: "POST", body: JSON.stringify({ slots }) },
+    token,
+  );
+  return unwrap(body) as SlotsPreview;
 }

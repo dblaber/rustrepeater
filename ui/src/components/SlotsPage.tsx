@@ -1,0 +1,621 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Plus, Trash2, RefreshCw, ShieldCheck, Save, AlertTriangle, CheckCircle2,
+  AlertCircle, Eraser, Layers, FileWarning,
+} from "lucide-react";
+import {
+  ApiError, post, getSlots, postSlots,
+  type SlotDraft, type SlotView, type SlotsData, type SlotsPreview, type SlotsErrorBody,
+} from "../api";
+import { useToken } from "../context/TokenContext";
+import { freqMHz } from "../format";
+
+/** The draft lives in localStorage between visits — a page reload must never
+ * throw away an in-progress slot plan. Cleared after a successful apply, when
+ * the file on disk is the draft. */
+const DRAFT_KEY = "rustrepeater.slots";
+
+const DEFAULT_SLOT: SlotDraft = {
+  name: "slot-1",
+  protocol: "meshtastic",
+  freq_hz: 906_875_000,
+  bw_khz: 250,
+  sf: 11,
+  cr: 5,
+};
+
+function loadStoredDrafts(): SlotDraft[] | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    return parsed as SlotDraft[];
+  } catch {
+    return null;
+  }
+}
+
+function persistDrafts(drafts: SlotDraft[]): void {
+  try {
+    window.localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts));
+  } catch { /* private mode; the draft still works for this visit */ }
+}
+
+function uniqueName(drafts: SlotDraft[]): string {
+  const used = new Set(drafts.map((d) => d.name));
+  for (let i = 1; ; i++) {
+    const candidate = `slot-${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+}
+
+function sameDraft(a: SlotDraft, b: SlotDraft): boolean {
+  const keys = ["name", "protocol", "freq_hz", "bw_khz", "sf", "cr", "preamble", "sync_word", "ldro", "dwell_ms", "radio", "duty_pct"] as const;
+  return keys.every((k) => (a[k] ?? null) === (b[k] ?? null));
+}
+
+function renderedDiffLines(diff: string): Array<{ text: string; kind: "add" | "del" | "hunk" | "meta" | "ctx" }> {
+  if (!diff) return [];
+  return diff
+    .split("\n")
+    .filter((l, i, arr) => !(i === arr.length - 1 && l === ""))
+    .map((l) => {
+      if (l.startsWith("@@") || l.startsWith("+++") || l.startsWith("---")) return { text: l, kind: "hunk" as const };
+      if (l.startsWith("+")) return { text: l, kind: "add" as const };
+      if (l.startsWith("-")) return { text: l, kind: "del" as const };
+      return { text: l, kind: "ctx" as const };
+    });
+}
+
+const LIMIT_NOTE = "Nothing is written until you apply — the diff shows the exact file change, and the apply writes it and asks the daemon to restart.";
+
+export function SlotsPage() {
+  const { token } = useToken();
+
+  const [data, setData] = useState<SlotsData | null>(null);
+  const [loadError, setLoadError] = useState<Error | null>(null);
+  const [drafts, setDrafts] = useState<SlotDraft[]>([]);
+  const [fileDrafts, setFileDrafts] = useState<SlotDraft[]>([]);
+  const [draftOrigin, setDraftOrigin] = useState<"storage" | "file" | "loading">("loading");
+  const [preview, setPreview] = useState<SlotsPreview | null>(null);
+  const [refused, setRefused] = useState<{ message: string; detail: SlotsErrorBody | null } | null>(null);
+  const [applyMsg, setApplyMsg] = useState<{ kind: "ok" | "err"; msg: string; warnings?: string[] } | null>(null);
+  const [busy, setBusy] = useState<"preview" | "apply" | null>(null);
+
+  const invalidate = useCallback(() => {
+    setPreview(null);
+    setRefused(null);
+    setApplyMsg(null);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      const d = await getSlots(token);
+      setData(d);
+      setLoadError(null);
+      return d;
+    } catch (e) {
+      setLoadError(e as Error);
+      return null;
+    }
+  }, [token]);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      const d = await refresh();
+      if (!alive || !d) return;
+      const fromFile = d.slots.map((s) => ({ ...s.draft }));
+      setFileDrafts(fromFile);
+      const stored = loadStoredDrafts();
+      if (stored && stored.length > 0) {
+        setDrafts(stored);
+        setDraftOrigin("storage");
+      } else {
+        setDrafts(fromFile);
+        setDraftOrigin("file");
+      }
+    })();
+    return () => { alive = false; };
+  }, [refresh]);
+
+  const updateSlot = useCallback((i: number, patch: Partial<SlotDraft>) => {
+    setDrafts((prev) => {
+      const next = prev.map((d, j) => (j === i ? { ...d, ...patch } : d));
+      persistDrafts(next);
+      return next;
+    });
+    setDraftOrigin("storage");
+    invalidate();
+  }, [invalidate]);
+
+  const addSlot = useCallback(() => {
+    setDrafts((prev) => {
+      const next = [...prev, { ...DEFAULT_SLOT, name: uniqueName(prev) }];
+      persistDrafts(next);
+      return next;
+    });
+    setDraftOrigin("storage");
+    invalidate();
+  }, [invalidate]);
+
+  const removeSlot = useCallback((i: number) => {
+    setDrafts((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((_, j) => j !== i);
+      persistDrafts(next);
+      return next;
+    });
+    setDraftOrigin("storage");
+    invalidate();
+  }, [invalidate]);
+
+  const reloadFromFile = useCallback(() => {
+    void (async () => {
+      const d = await refresh();
+      if (!d) return;
+      const next = d.slots.map((s) => ({ ...s.draft }));
+      setFileDrafts(next);
+      setDrafts(next);
+      setDraftOrigin("file");
+      try { window.localStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ }
+      invalidate();
+    })();
+  }, [refresh, invalidate]);
+
+  const discardDraft = useCallback(() => {
+    // The same thing as reload: the file is the untouched source of truth.
+    reloadFromFile();
+  }, [reloadFromFile]);
+
+  const rewritable = data?.rewritable === true;
+  const matchesRunning = data?.matches_running ?? null;
+  const isFabric = data?.is_fabric === true;
+  const radios = data?.radios ?? [];
+  const source = data?.source ?? null;
+  const isPendingRestart = matchesRunning === false;
+
+  const fileSnapshotCurrent = useMemo(() => {
+    return drafts.length === fileDrafts.length && drafts.every((d, i) => sameDraft(d, fileDrafts[i]));
+  }, [drafts, fileDrafts]);
+
+  const runPreview = useCallback(async () => {
+    setBusy("preview");
+    setRefused(null);
+    setApplyMsg(null);
+    try {
+      const res = await postSlots(drafts, token);
+      setPreview(res);
+    } catch (e) {
+      if (e instanceof ApiError) {
+        setPreview(null);
+        setRefused({ message: e.message, detail: (e.detail ?? null) as SlotsErrorBody | null });
+      } else {
+        setPreview(null);
+        setRefused({ message: (e as Error).message, detail: null });
+      }
+    } finally {
+      setBusy(null);
+    }
+  }, [drafts, token]);
+
+  const runApply = useCallback(async () => {
+    if (!preview) return;
+    setBusy("apply");
+    setApplyMsg(null);
+    try {
+      const res = await post<{ written?: string; backup?: string; restart_required?: boolean; warnings?: string[] }>(
+        "/api/config/apply", preview.new_toml, token,
+      );
+      setApplyMsg({
+        kind: "ok",
+        msg: `Written — restart to apply${res.backup ? ` · backup: ${res.backup}` : ""}`,
+        warnings: res.warnings,
+      });
+      // The file now holds the draft: drop the stored copy and re-read the plan.
+      try { window.localStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ }
+      setPreview(null);
+      setRefused(null);
+      setDraftOrigin("file");
+      const d = await refresh();
+      if (d) setFileDrafts(d.slots.map((s) => ({ ...s.draft })));
+    } catch (e) {
+      setApplyMsg({ kind: "err", msg: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  }, [preview, token, refresh]);
+
+  // Derived views for the current drafts come from a fresh preview (or the
+  // refusal, which carries the same data). The file's own view is shown only
+  // while the drafts are unchanged — an edit never keeps stale numbers on
+  // screen.
+  const refusedSlots = refused?.detail?.slots ?? null;
+  const diffLines = preview ? renderedDiffLines(preview.diff) : refused?.detail?.diff ? renderedDiffLines(refused.detail.diff) : [];
+  const showDiff = preview ? preview.changed && diffLines.length > 0 : false;
+
+  const applyEnabled = !busy && rewritable && !!preview && preview.changed;
+
+  if (loadError && !data) {
+    return (
+      <div className="card pad">
+        <div className="empty">
+          <div className="big">⚠</div>
+          <p>Could not read the slot plan.</p>
+          <p className="n">{loadError.message}</p>
+          <button type="button" className="btn" style={{ marginTop: 12 }} onClick={() => void refresh()}>
+            <RefreshCw size={14} /> Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!data && !drafts.length) {
+    return <div className="card pad"><div className="empty">Loading the slot plan…</div></div>;
+  }
+
+  const fabric = isFabric;
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Slots</h1>
+          <div className="sub">The scan plan, edited as drafts. Nothing is written until you apply — the diff shows exactly what would change.</div>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          {fabric ? <span className="badge violet">fabric</span> : null}
+          {isPendingRestart ? <span className="badge amber">restart pending</span> : null}
+          {matchesRunning === true && !isPendingRestart ? <span className="badge dim">file in sync</span> : null}
+        </div>
+      </div>
+
+      {data?.note ? (
+        <div className="notice warn">
+          <FileWarning size={16} />
+          <span>{data.note}</span>
+        </div>
+      ) : null}
+
+      {draftOrigin === "storage" && !fileSnapshotCurrent ? (
+        <div className="notice">
+          <CheckCircle2 size={16} />
+          <span>
+            Draft from this browser (localStorage) — it is not applied yet. Use <b>Preview</b> to see the diff, or{" "}
+            <button type="button" className="btn ghost sm" style={{ padding: "2px 8px", verticalAlign: "middle" }} onClick={discardDraft}>
+              <Eraser size={12} /> Discard draft
+            </button>{" "}
+            to drop it and reload the file.
+          </span>
+        </div>
+      ) : null}
+
+      {radios.length > 0 ? (
+        <div className="chips" aria-label="radios in this config">
+          {radios.map((r) => (
+            <span key={r.name} className="chip"><b>{r.name}</b>{r.primary ? " · primary" : ""}</span>
+          ))}
+          <span className="chip"><b>{drafts.length}</b> slot(s)</span>
+          {data ? <span className="chip">cycle <b>{data.cycle_ms}</b> ms · <b>{data.frame_bytes}</b> B frame</span> : null}
+        </div>
+      ) : null}
+
+      <section aria-label="slots" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        {drafts.map((draft, i) => (
+          <SlotCard
+            key={`${i}-${draft.name}`}
+            index={i}
+            draft={draft}
+            primary={i === 0}
+            fileView={fileSnapshotCurrent ? data?.slots[i]?.effective ?? null : null}
+            radios={radios}
+            fabric={fabric}
+            canRemove={drafts.length > 1}
+            onChange={(patch) => updateSlot(i, patch)}
+            onRemove={() => removeSlot(i)}
+          />
+        ))}
+      </section>
+
+      <button type="button" className="add-slot" onClick={addSlot}>
+        <Plus size={15} /> Add slot
+      </button>
+
+      {/* ── Preview ─────────────────────────────────────────────────── */}
+      {preview && preview.changed ? (
+        <section className="card pad" aria-label="proposed change">
+          <div className="section-title"><h2>Proposed change</h2><span className="rule" /></div>
+          {preview.warnings && preview.warnings.length > 0 ? (
+            <div className="notice warn" style={{ marginTop: 10 }}>
+              <AlertTriangle size={16} />
+              <span>
+                <b>{preview.warnings.length} warning(s)</b>
+                <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                  {preview.warnings.map((w, k) => <li key={k}>{w}</li>)}
+                </ul>
+              </span>
+            </div>
+          ) : null}
+          {showDiff ? (
+            <Diff lines={diffLines} />
+          ) : null}
+          <PerSlotDerived slots={preview.slots} />
+          {preview.note ? <p className="n" style={{ marginTop: 10 }}>{preview.note}</p> : null}
+        </section>
+      ) : preview && !preview.changed ? (
+        <section className="card pad" aria-label="preview result">
+          <div className="section-title"><h2>Nothing to apply</h2><span className="rule" /></div>
+          <p className="n" style={{ marginTop: 8 }}>{preview.note}</p>
+          <PerSlotDerived slots={preview.slots} />
+        </section>
+      ) : refused ? (
+        <section className="card pad" aria-label="refused plan">
+          <div className="section-title"><h2>Refused</h2><span className="rule" /></div>
+          <div className="notice err" style={{ marginTop: 10 }}>
+            <AlertCircle size={16} />
+            <span><b>The plan is not valid.</b> {refused.message}</span>
+          </div>
+          {refused.detail?.diff ? <Diff lines={diffLines} /> : null}
+          {refusedSlots ? <PerSlotDerived slots={refusedSlots} /> : null}
+        </section>
+      ) : (
+        <section className="card pad" aria-label="preview hint">
+          <div className="empty">
+            <div className="big">◉</div>
+            <p>Edit a slot, then press <b>Preview changes</b> to see the exact file change.</p>
+            <p className="n">{LIMIT_NOTE}</p>
+          </div>
+        </section>
+      )}
+
+      {applyMsg ? (
+        <div className={`notice ${applyMsg.kind === "ok" ? "ok" : "err"}`}>
+          {applyMsg.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+          <span>
+            <b>{applyMsg.kind === "ok" ? "Written" : "Not applied"}</b> — {applyMsg.msg}
+            {applyMsg.warnings?.map((w, i) => <div key={i} style={{ marginTop: 4, fontSize: 12.5 }}>· {w}</div>)}
+          </span>
+        </div>
+      ) : null}
+
+      <div className="sticky-bar">
+        <div className="sticky-status">
+          {applyMsg ? (
+            applyMsg.kind === "ok" ? "written — restart to apply" : "apply refused"
+          ) : preview ? (
+            preview.changed ? "plan differs — review the diff" : "plan unchanged — nothing to apply"
+          ) : refused ? (
+            "fix the plan — preview refused it"
+          ) : fileSnapshotCurrent ? (
+            "no edits since the file"
+          ) : (
+            "draft differs — preview to see the diff"
+          )}
+        </div>
+        <button type="button" className="btn ghost sm" onClick={reloadFromFile} title="drop the draft and reload the file">
+          <RefreshCw size={13} /> Reload
+        </button>
+        <button type="button" className="btn" onClick={() => void runPreview()} disabled={!rewritable || busy !== null}>
+          <ShieldCheck size={14} /> {busy === "preview" ? "Previewing…" : "Preview changes"}
+        </button>
+        <button type="button" className="btn primary" onClick={() => void runApply()} disabled={!applyEnabled} title={!preview ? "Preview first" : !preview.changed ? "Nothing to apply" : !rewritable ? "No config file to apply" : undefined}>
+          <Save size={14} /> {busy === "apply" ? "Applying…" : "Apply"}
+        </button>
+      </div>
+
+      <footer className="page-foot">
+        <Layers size={13} />
+        <span>{source ?? "no config file"} · slots are the only keys this page rewrites — other tables stay untouched</span>
+      </footer>
+    </>
+  );
+}
+
+/* ── per-slot card ──────────────────────────────────────────────────────── */
+
+function SlotCard({
+  index, draft, primary, fileView, radios, fabric, canRemove, onChange, onRemove,
+}: {
+  index: number;
+  draft: SlotDraft;
+  primary: boolean;
+  fileView: SlotView["effective"] | null;
+  radios: { name: string; primary: boolean }[];
+  fabric: boolean;
+  canRemove: boolean;
+  onChange: (patch: Partial<SlotDraft>) => void;
+  onRemove: () => void;
+}) {
+  const setNum = (key: keyof SlotDraft, raw: string) => {
+    if (raw === "") {
+      const patch: Partial<SlotDraft> = { [key]: undefined } as Partial<SlotDraft>;
+      onChange(patch);
+      return;
+    }
+    const n = Number(raw);
+    if (Number.isNaN(n)) return; // keep the raw field; the server refuses it, clearly
+    onChange({ [key]: n } as Partial<SlotDraft>);
+  };
+
+  return (
+    <div className="card pad slot-editor">
+      <div className="slot-editor-head">
+        <span className={`badge ${primary ? "teal" : "dim"}`}>{primary ? "primary · [slot]" : `[[slots]] · ${index + 1}`}</span>
+        {fabric && radios.length > 0 ? (
+          <span className="slot-editor-radio" title={`assigned to ${draft.radio ?? radios.find((r) => r.primary)?.name ?? "primary"}`}>
+            <span className="hist-label">radio</span> <b className="mono">{draft.radio ?? radios.find((r) => r.primary)?.name ?? "—"}</b>
+          </span>
+        ) : null}
+        <span style={{ flex: 1 }} />
+        <button
+          type="button"
+          className="btn ghost sm icon-only"
+          onClick={onRemove}
+          disabled={!canRemove}
+          title={canRemove ? "Remove this slot" : "Keep at least one slot"}
+          aria-label={`Remove slot ${draft.name || index + 1}`}
+        >
+          <Trash2 size={15} />
+        </button>
+      </div>
+
+      <div className="fgrid fgrid-2">
+        <label className="field">
+          Name
+          <input
+            className="input"
+            type="text"
+            value={draft.name}
+            onChange={(e) => onChange({ name: e.target.value })}
+            placeholder="longfast"
+            autoComplete="off"
+          />
+        </label>
+        <label className="field">
+          Protocol
+          <select
+            className="input"
+            value={draft.protocol}
+            onChange={(e) => onChange({ protocol: e.target.value })}
+          >
+            <option value="meshtastic">meshtastic</option>
+            <option value="meshcore">meshcore</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="fgrid fgrid-4">
+        <label className="field">
+          Freq (Hz)
+          <input
+            className="input mono"
+            type="number"
+            min={1}
+            step={1}
+            value={draft.freq_hz || ""}
+            onChange={(e) => setNum("freq_hz", e.target.value)}
+            title={draft.freq_hz ? `= ${freqMHz(draft.freq_hz)} MHz` : "required"}
+          />
+        </label>
+        <label className="field">
+          BW (kHz)
+          <input className="input mono" type="number" min={10} max={900} step={1} value={draft.bw_khz || ""} onChange={(e) => setNum("bw_khz", e.target.value)} />
+        </label>
+        <label className="field">
+          SF
+          <input className="input mono" type="number" min={5} max={12} step={1} value={draft.sf || ""} onChange={(e) => setNum("sf", e.target.value)} />
+        </label>
+        <label className="field">
+          CR
+          <input className="input mono" type="number" min={5} max={8} step={1} value={draft.cr || ""} onChange={(e) => setNum("cr", e.target.value)} />
+        </label>
+      </div>
+
+      <details className="adv">
+        <summary>Advanced — leave empty to keep the derived default</summary>
+        <div className="fgrid fgrid-4" style={{ marginTop: 12 }}>
+          <label className="field">
+            Preamble
+            <input className="input mono" type="number" min={8} step={1} value={draft.preamble ?? ""} onChange={(e) => setNum("preamble", e.target.value)} title="derived when empty" />
+          </label>
+          <label className="field">
+            Sync word
+            <input className="input mono" type="number" min={0} max={65535} step={1} value={draft.sync_word ?? ""} onChange={(e) => setNum("sync_word", e.target.value)} title={`decimal, e.g. 5156 = 0x1424`} />
+          </label>
+          <label className="field">
+            LDRO
+            <select
+              className="input"
+              value={draft.ldro ?? ""}
+              onChange={(e) => onChange({ ldro: e.target.value ? e.target.value : undefined })}
+            >
+              <option value="">derived (auto)</option>
+              <option value="auto">auto</option>
+              <option value="on">on</option>
+              <option value="off">off</option>
+            </select>
+          </label>
+          <label className="field">
+            Dwell (ms)
+            <input className="input mono" type="number" min={50} step={50} value={draft.dwell_ms ?? ""} onChange={(e) => setNum("dwell_ms", e.target.value)} title="derived when empty" />
+          </label>
+        </div>
+        <div className="fgrid fgrid-2" style={{ marginTop: 12 }}>
+          <label className="field">
+            Duty budget %
+            <input className="input mono" type="number" min={1} max={100} step={1} value={draft.duty_pct ?? ""} onChange={(e) => setNum("duty_pct", e.target.value)} title="derived from the global budget when empty" />
+          </label>
+          {fabric && radios.length > 1 ? (
+            <label className="field">
+              Radio
+              <select
+                className="input"
+                value={draft.radio ?? ""}
+                onChange={(e) => onChange({ radio: e.target.value ? e.target.value : undefined })}
+              >
+                <option value="">primary (derived)</option>
+                {radios.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
+              </select>
+            </label>
+          ) : (
+            <label className="field">Note
+              <span className="muted-note">Single-radio config — slots belong to the primary radio.</span>
+            </label>
+          )}
+        </div>
+      </details>
+
+      {fileView ? (
+        <div className="slot-derived">
+          <span className="hist-label">as written</span>
+          <span className="mono">preamble {fileView.preamble ?? `derived (${fileView.derived_preamble})`}</span>
+          <span className="mono">sync {fileView.sync_word ?? `auto (${fileView.derived_sync_word})`}</span>
+          <span className="mono">ldro {fileView.ldro ?? `auto (${fileView.derived_ldro})`}</span>
+          <span className="mono">dwell {fileView.dwell_ms} ms</span>
+          <span className="mono">{fileView.coverage_pct}% coverage</span>
+          {fileView.blind ? <span className="badge amber">blind — window 0</span> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* ── diff ─────────────────────────────────────────────────────────────── */
+
+function Diff({ lines }: { lines: Array<{ text: string; kind: string }> }) {
+  return (
+    <pre className="diff" aria-label="proposed diff">
+      {lines.map((l, i) => (
+        <span key={i} className={`diff-${l.kind}`}>{l.text}{"\n"}</span>
+      ))}
+    </pre>
+  );
+}
+
+function PerSlotDerived({ slots }: { slots: SlotView[] }) {
+  if (!slots.length) return null;
+  return (
+    <table className="data" style={{ marginTop: 12 }}>
+      <thead>
+        <tr><th>Slot</th><th>Air</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th></tr>
+      </thead>
+      <tbody>
+        {slots.map((s) => (
+          <tr key={`${s.index}-${s.name}`}>
+            <td className="mono">{s.name}</td>
+            <td className="mono">{freqMHz(s.freq_hz)} MHz · SF{s.sf} · {s.bw_khz} kHz</td>
+            <td className="mono">{s.effective.derived_preamble}</td>
+            <td className="mono">{s.effective.derived_sync_word}</td>
+            <td className="mono">{s.effective.dwell_ms} ms</td>
+            <td className="mono">{s.effective.rx_window_ms} ms</td>
+            <td className="mono">
+              {s.effective.blind ? <span className="badge amber" style={{ fontSize: 9.5 }}>blind</span> : `${s.effective.coverage_pct}%`}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}

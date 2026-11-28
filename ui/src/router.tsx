@@ -1,13 +1,14 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 
-export type Route = "/" | "/events" | "/nodes" | "/tx" | "/config";
+export type Route = "/" | "/events" | "/nodes" | "/tx" | "/slots" | "/config";
 
-const ROUTES: Route[] = ["/", "/events", "/nodes", "/tx", "/config"];
+const ROUTES: Route[] = ["/", "/events", "/nodes", "/tx", "/slots", "/config"];
 const ROUTE_LABELS: Record<Route, string> = {
   "/": "Overview",
   "/events": "Live events",
   "/nodes": "Neighbours",
   "/tx": "Transmit",
+  "/slots": "Slots",
   "/config": "Config",
 };
 
