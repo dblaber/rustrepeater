@@ -200,6 +200,25 @@ pub fn doc(token_required: bool) -> Value {
             }}}),
         ),
         (
+            "/api/config/presets",
+            json!({"get": {
+            "summary": "The curated radio presets a slot can start from, Meshtastic and MeshCore",
+            "description": "Static data compiled into the daemon, cited to the firmware and MeshCore references. A preset carries only the physical radio parameters: `applies` names the keys an editor copies (`protocol`, `freq_hz`, `bw_khz`, `sf`, `cr`), and `preamble`, `sync_word` and `LDRO` are deliberately absent — the daemon derives them from the protocol and the SF, and freezing them has already been a real bug (a MeshCore slot on Meshtastic's sync word is deaf in both directions). `bw_khz` is integer kHz like the config file, so MeshCore's 62.5 kHz is carried as 62 and the entry's `note` says so in words.",
+            "responses": ok(json!({
+                "type": "object",
+                "properties": {
+                    "meshtastic": {"type": "array", "items": {"$ref": "#/components/schemas/Preset"}},
+                    "meshcore": {"type": "array", "items": {"$ref": "#/components/schemas/Preset"}},
+                    "applies": {"type": "array", "items": {"type": "string"},
+                                "description": "The slot keys a preset sets; everything else on an entry is display metadata."},
+                    "note": {"type": "string", "description": "Why the derived keys are missing, for the UI to repeat."},
+                    "caveats": {"type": "object",
+                        "description": "Per airframe, what that table does not cover and why guessing is not free.",
+                        "properties": {"meshtastic": {"type": "string"}, "meshcore": {"type": "string"}}}
+                }
+            }))}}),
+        ),
+        (
             "/api/config/slots",
             json!({"get": {
             "summary": "The scan plan as editable slot drafts, with what each one derives to",
@@ -404,6 +423,23 @@ pub fn doc(token_required: bool) -> Value {
                         }
                     }
                 }
+            },
+            "Preset": {
+                "type": "object",
+                "description": "A curated radio preset: the physical parameters only. `preamble`, `sync_word` and `ldro` are not fields here on purpose — the daemon derives them from the protocol and the SF, and a preset that froze them would re-create fact 30's deaf-MeshCore bug. `bw_khz` is integer kHz like the config file: 62 means 62.5, and the `note` states it in words.",
+                "properties": {
+                    "id": {"type": "string", "description": "Stable kebab-case id, e.g. `longfast-us`."},
+                    "label": {"type": "string", "description": "Human label for a menu."},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "freq_hz": {"type": "integer", "description": "Hz, not MHz."},
+                    "bw_khz": {"type": "integer", "description": "kHz; 62 means 62.5 like the config file does."},
+                    "sf": {"type": "integer", "minimum": 5, "maximum": 12},
+                    "cr": {"type": "integer", "minimum": 5, "maximum": 8},
+                    "region": {"type": "string", "description": "The region the preset belongs to (firmware region code, or MeshCore region name)."},
+                    "verified": {"type": "boolean", "description": "Whether this bench has received this air itself. `false` means the numbers come from a cited source this bench has not verified on air."},
+                    "note": {"type": "string", "description": "One sentence an operator needs — including the real bandwidth where the field is rounded."}
+                },
+                "required": ["id", "label", "protocol", "freq_hz", "bw_khz", "sf", "cr", "region", "note", "verified"]
             },
             "Effective": {
                 "type": "object",

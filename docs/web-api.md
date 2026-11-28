@@ -64,6 +64,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
 | `GET /api/config/effective` | what the config *derives to*: dwell, preamble, sync word, coverage, CAD plan, duty, channel hashes |
 | `GET /api/config/slots` | the scan plan as editable slot drafts, each with what it derives to |
+| `GET /api/config/presets` | the curated radio presets a slot can start from, both airframes |
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
@@ -192,6 +193,44 @@ not this endpoint's call.
   what `apply` will overwrite: a stale buffer shows up as the change it would make
   to the file, not as a no-op.
 
+### Radio presets
+
+```sh
+curl -s localhost:8080/api/config/presets | jq '.data | {applies, note, caveats}'
+curl -s localhost:8080/api/config/presets | jq '.data.meshtastic[0]'
+```
+
+Static menu data for a slot editor: a curated table per airframe, keyed by the
+protocol value a slot takes (`meshtastic`, `meshcore`).
+
+* **A preset carries only the physical parameters** — `protocol`, `freq_hz`,
+  `bw_khz`, `sf`, `cr` — and nothing else. `applies` names exactly those keys.
+  `preamble`, `sync_word` and `ldro` are deliberately absent, because the daemon
+  derives them from the protocol and the SF: freezing a derived value into a
+  preset is AGENTS fact 30 (a MeshCore slot left on Meshtastic's `0x24B4` is deaf
+  in both directions and looks exactly like a quiet net). An editor that copies a
+  preset into a draft must **clear** the derived keys so they re-derive — which is
+  what `/slots` does.
+* **`verified: true`** means this bench has received that air itself. Exactly two
+  entries say so (`longfast-us`, `us-ca`); the rest are cited from firmware or
+  upstream docs. A picker must not present the two identically, because the first
+  silence is otherwise indistinguishable from a wrong number.
+* **`bw_khz` is integer kHz** — the unit the config field and the radio's
+  bandwidth byte use — so `62` is 62.5 kHz and `31` is 31.25. The `note` states
+  the real bandwidth for those rows.
+* **Curated, not enumerated.** `caveats` says what each table leaves out and why.
+  Meshtastic firmware picks the default *slot* from the primary channel's name
+  hash, so no source fixes a centre frequency for most regional plans; MeshCore's
+  SF is an owner setting that has changed under this bench more than once. A wrong
+  frequency reads as silence, not as an error.
+* **Where the sources disagree, the row says so.** MeshCore's own example preset
+  response and meshmonitor's picker give Australia (Narrow) the same air with
+  different coding rates, and MeshCore marks New Zealand (Narrow) as a **2-byte
+  path-hash** network — a network setting four radio parameters cannot carry, and
+  one this repeater's 1-byte stamp cannot be resolved against. Both notes state the
+  conflict instead of picking a side silently, because a coding-rate mismatch is
+  deaf and the fix is one field.
+
 ## `GET /api/events` — the live stream
 
 A websocket. Frames are JSON objects; `kind` says which:
@@ -272,6 +311,16 @@ scan plan as drafts and applies them through two calls.
   `localStorage` (`rustrepeater.slots`) between visits, so a page reload never
   throws away an in-progress plan. A draft from storage is badged and marked
   unapplied; a reload re-reads the file on disk.
+* **Presets.** The editor offers a curated preset menu from
+  `GET /api/config/presets` — see *Radio presets* above. Choosing one writes the
+  five physical keys and **clears** `preamble`, `sync_word`, `ldro` and
+  `dwell_ms`, so the new protocol's own defaults apply; the select also shows
+  which preset the slot currently matches, and says `Custom` when it matches none
+  exactly. A preset the bench has not itself received is labelled as cited.
+* **Reorder.** Up/down controls move a slot in the plan, which is what decides
+  the primary slot: slot 0 of the list is the file's `[slot]` table and the
+  others are `[[slots]]`, in order. There is no separate "primary" flag to get
+  out of sync with the list.
 * **Preview.** `POST /api/config/slots` takes the whole plan, rewrites only the
   `[slot]`/`[[slots]]` region of the file, and answers the unified diff plus
   the candidate TOML. It is also how a refusal surfaces: an invalid plan gets a

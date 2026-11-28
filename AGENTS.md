@@ -335,6 +335,7 @@ curl -s localhost:8080/api/status | jq            # same payload as `ctl status`
 curl -s "localhost:8080/api/packets?since=1400"   # cursor read; `truncated` says if the ring wrapped
 curl -s localhost:8080/api/config | jq '.data.redacted'   # the file, secrets redacted, paths listed
 curl -s -X POST localhost:8080/api/config/apply --data-binary @new.toml   # writes + restart_required
+curl -s localhost:8080/api/config/presets | jq '.data | {applies, caveats}'   # menu data: physical params only
 curl -s localhost:8080/openapi.json | jq '.paths | keys'  # the contract (a test keeps it true)
 ```
 
@@ -377,6 +378,24 @@ drafts (the twelve slot keys, optional keys absent not empty) in `localStorage`
 applies through `POST /api/config/apply` — the same contract as curl. Drafts
 never silently become the file: the draft is dropped on a successful apply,
 because the file on disk is then the draft, and reloading re-reads the file.
+
+**`GET /api/config/presets` is that page's menu data** (`web/presets_api.rs`):
+the curated tables from `rr_meshtastic::presets` and `rr_meshcore::presets`, every
+row cited line-by-line to `references/firmware` (`MeshRadio.h` for SF/BW/CR,
+`RadioInterface.cpp` for the band edges and the slot formula) or to MeshCore's
+docs and meshmonitor's picker, served as one envelope with `applies` — the five
+keys an editor copies — and a per-airframe `caveats`. The rule both tables are
+built around is the one this project already lives by: **a preset is the physical
+layer only.** `preamble`, `sync_word` and `ldro` are not fields anywhere, because
+the daemon derives them from the protocol and the SF and freezing a derived value
+is fact 30's deaf-MeshCore bug; choosing a preset therefore *clears* those three
+draft keys plus `dwell_ms`, so a dwell tuned for SF11/250 cannot survive a move to
+an SF7 slot and leave it blind. `verified` separates the three airs this bench has
+received itself (`longfast-us`, and the MeshCore net at both SFs it has run:
+`us-ca`, `us-ca-legacy-sf11`) from the cited ones, and each table leads with its
+verified row so a picker's default is measured air, not transcribed air. `bw_khz`
+stays integer kHz like the config file, so a 62.5 kHz row carries `62` and its
+`note` states the real bandwidth in words.
 
 Design rules (see `ui/src/styles.css`): dark surfaces only — no gradients, no
 border+shadow pairs; body copy stays within 65 `ch` (`.n`, `.notice`,

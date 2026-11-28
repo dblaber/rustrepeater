@@ -21,6 +21,7 @@ mod assets;
 mod config_api;
 mod live;
 mod openapi;
+mod presets_api;
 mod slots_api;
 
 use anyhow::{Context, Result};
@@ -57,6 +58,8 @@ pub const ROUTES: &[(&str, Method)] = &[
     ("/api/config/effective", Method::GET),
     ("/api/config/validate", Method::POST),
     ("/api/config/apply", Method::POST),
+    // Curated radio presets a slot editor pre-populates from (static data).
+    ("/api/config/presets", Method::GET),
     // The scan plan as editable drafts, and the diff a new plan would make.
     ("/api/config/slots", Method::GET),
     ("/api/config/slots", Method::POST),
@@ -173,6 +176,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/config/effective", get(config_api::effective))
         .route("/config/validate", post(config_api::validate))
         .route("/config/apply", post(config_api::apply))
+        .route("/config/presets", get(presets_api::presets))
         .route(
             "/config/slots",
             get(slots_api::get_slots).post(slots_api::post_slots),
