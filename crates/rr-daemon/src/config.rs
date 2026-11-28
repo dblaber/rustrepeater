@@ -54,6 +54,16 @@ pub struct Config {
     /// Raw air-frame capture (disabled when absent).
     #[serde(default)]
     pub capture: Capture,
+    /// HTTP/WS API (Phase 4). Disabled while `[web] listen` is unset.
+    #[serde(default)]
+    pub web: Web,
+    /// The file this config was read from, when it came from one
+    /// (`load` sets it; it is never written). The API's `/api/config` reads it
+    /// back so the operator sees the file they own — comments and all — rather
+    /// than a re-serialisation that would silently drop everything serde does
+    /// not model.
+    #[serde(skip, default)]
+    pub source: Option<String>,
 }
 
 /// Raw capture of every frame the scan loop reads, appended to `path` as
@@ -98,6 +108,90 @@ pub struct StateConf {
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConf {
     pub port: Option<u16>,
+}
+
+/// The HTTP/WS API (`[web]`, Phase 4). Absent, or `listen` absent → no API.
+///
+/// It is a *reader* of the same views the companion socket serves and a writer
+/// of the same two parked requests (`send`, `shutdown`): the scan loop owns the
+/// radio, so no HTTP handler may touch it. That is also why applying a config
+/// file says `restart_required` instead of pretending to retune a live run.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Web {
+    /// `host:port` to serve on, e.g. `"127.0.0.1:8080"`. Absent → disabled.
+    pub listen: Option<String>,
+    /// Bearer token required on `/api/*`. Absent → the API is unauthenticated,
+    /// which [`Config::validate`] allows only on a loopback bind.
+    pub token: Option<String>,
+    /// Read the token from this environment variable instead of putting a
+    /// secret in the config file (the file is world-readable on many hosts,
+    /// and `/api/config` hands its contents back over HTTP).
+    pub token_env: Option<String>,
+    /// Live-stream fan-out depth per run: how many events a slow websocket may
+    /// fall behind before it is told to resync by cursor.
+    pub live_capacity: usize,
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            token: None,
+            token_env: None,
+            live_capacity: 512,
+        }
+    }
+}
+
+impl Web {
+    /// The token to require, or `None` for an unauthenticated (loopback-only)
+    /// API. A named environment variable that is not set is an error, not a
+    /// silent downgrade to no auth.
+    pub fn resolve_token(&self) -> anyhow::Result<Option<String>> {
+        if let Some(name) = &self.token_env {
+            let v = std::env::var(name).map_err(|_| {
+                anyhow::anyhow!(
+                    "[web] token_env = {name:?} is set but {name} is not in the environment"
+                )
+            })?;
+            if v.trim().is_empty() {
+                anyhow::bail!("[web] token_env = {name:?} resolved to an empty token");
+            }
+            return Ok(Some(v));
+        }
+        Ok(self.token.clone().filter(|t| !t.trim().is_empty()))
+    }
+
+    /// `host` half of [`Self::listen`], for the loopback check.
+    pub fn host(&self) -> Option<&str> {
+        self.listen
+            .as_deref()
+            .and_then(|l| l.rsplit_once(':'))
+            .map(|(h, _)| h)
+    }
+
+    /// `port` half of [`Self::listen`].
+    pub fn port(&self) -> Option<u16> {
+        self.listen
+            .as_deref()
+            .and_then(|l| l.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse().ok())
+    }
+
+    /// A fabric gives radio *i* the port `listen` + i, exactly as `[server]
+    /// port` already does, so two radios do not fight over one listener.
+    pub fn offset_listen(&self, i: u16) -> Option<String> {
+        let l = self.listen.as_deref()?;
+        let (host, p) = l.rsplit_once(':')?;
+        let port = p.parse::<u16>().ok()?.checked_add(i)?;
+        Some(if host.contains(':') {
+            // IPv6 literal: keep the brackets the parser needs.
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1108,6 +1202,11 @@ impl Config {
                 if let Some(p) = c.server.port {
                     c.server.port = Some(p + i as u16);
                 }
+                // Same rule for the HTTP API: one listener per radio, so
+                // `ctl`/curl can tell the radios apart instead of racing them.
+                if let Some(l) = c.web.offset_listen(i as u16) {
+                    c.web.listen = Some(l);
+                }
                 if let Some(p) = &c.state.path {
                     let stem = match p.rfind('.') {
                         Some(k) if k > p.rfind('/').unwrap_or(0) => Some(k),
@@ -1192,7 +1291,8 @@ fn same_freq_other_phy(a: &Slot, b: &Slot) -> bool {
 pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
-    let cfg: Config = toml::from_str(&text)?;
+    let mut cfg: Config = toml::from_str(&text)?;
+    cfg.source = Some(path.display().to_string());
     cfg.validate()?;
     Ok(cfg)
 }
@@ -1237,6 +1337,44 @@ impl Config {
                 "[relay] lbt_force_ms must be > 0 (seconds of continuous busy before the \
                  transmit is forced; yayrf uses 4000)"
             );
+        }
+        if let Some(listen) = &self.web.listen {
+            let port = self.web.port().ok_or_else(|| {
+                anyhow::anyhow!("[web] listen {listen:?} is not host:port (try \"127.0.0.1:8080\")")
+            })?;
+            if self.web.live_capacity == 0 {
+                anyhow::bail!("[web] live_capacity must be > 0 (0 drops every live event)");
+            }
+            // The API serves the config (redacted) and can ask for a transmit,
+            // so a bind that leaves the machine has to be authenticated. A
+            // hostname we cannot resolve here is treated as non-loopback: the
+            // safe reading of "I don't know where that points".
+            let loopback = self
+                .web
+                .host()
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback());
+            let authed = self
+                .web
+                .token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+                || self.web.token_env.is_some();
+            if !loopback && !authed {
+                anyhow::bail!(
+                    "[web] listen {listen:?} is not a loopback address and no token is set: \
+                     the API reads the config and can request a transmit. Set [web] token (or \
+                     token_env), or bind 127.0.0.1:{port} and put a TLS reverse proxy in front."
+                );
+            }
+            if self.radios.len() > 1 && self.web.offset_listen(1).is_none() {
+                anyhow::bail!(
+                    "[web] listen {listen:?} has no numeric port to offset, and this config \
+                     has {} radios — each radio serves its own API (listen = \
+                     \"127.0.0.1:{port}\")",
+                    self.radios.len()
+                );
+            }
         }
         if rr_meshtastic::role::Role::parse(&self.relay.role).is_none() {
             anyhow::bail!(

@@ -916,10 +916,45 @@ under it started 2026-11-24)*
   broadcast frame, documented); bridge-shift SNR carrying.
 
 **Phase 4 — observability + WebUI**
-- axum REST (config get/apply/validate, status, neighbors, packet log, radio
-  scan) + WS live packets; live noise/RSSI/SNR + airtime charts; JWT auth;
-  minimal SPA (setup wizard for radio discovery, dashboard, config editor);
-  OpenAPI contract from day one.
+- **Backend landed 2026-11-27** (`[web]`, `crates/rr-daemon/src/web/`): axum REST
+  + websocket over the *same* views the companion socket serves — `server::dispatch`
+  is one implementation with two transports, so `rr-cli ctl status` and
+  `GET /api/status` cannot drift. Routes: `/`, `/openapi.json`, `/api/status`,
+  `/api/packets` (newest-first or `?since=` cursor + `truncated`), `/api/nodes`,
+  `/api/send`, `/api/shutdown`, `/api/events` (WS: `hello`/`backlog`/event/`lag`),
+  `/api/config` (redacted), `/api/config/effective`, `/api/config/validate`,
+  `/api/config/apply`.
+  - **The scan loop owns the radio**: no handler touches the chip. `send` and
+    `shutdown` park requests; `apply` writes the file (backup + atomic rename)
+    and answers `restart_required` instead of pretending to retune a live run.
+  - **Auth is a bearer token, not JWT** (documented deviation — a single-tenant
+    local daemon has no session to issue). `Config::validate` refuses a non-loopback
+    `listen` with no token; `?token=` is accepted for the WS handshake; the
+    comparison is constant-time; `/` and `/openapi.json` stay public.
+  - **Secrets never leave**: redaction is by key-name substring (`psk`, `secret`,
+    `token`, `password`, `private`, …) over the *file*, so it over-redacts rather
+    than leak; `[mc_advertise] key` is a path and stays. `apply` refuses
+    `409 secret_loss` when a candidate drops a secret the running config holds —
+    the redacted document cannot be round-tripped.
+  - **Cursor**: `LogEvent.seq` is monotonic and survives a restart (`[state]`
+    restores the tail *and* the counter), which is what makes `?since=` and the
+    WS `lag` frame meaningful.
+  - **RSSI/SNR "survey" is passive** — per-slot last/min/max + a 16-bucket
+    histogram from arriving frames; a failed packet-status read is skipped, never
+    recorded as 0 dBm. An active CAD sweep is not exposed (it would mean the HTTP
+    thread doing radio work).
+  - **OpenAPI 3.1 is hand-written and checked**: a test asserts the document's
+    path/method set equals `web::ROUTES`, and that every entry answers on the live
+    router (no 404) while a wrong verb is 405.
+  - Smoke-tested against a `backend = "sim"` run: status/packets/nodes/send,
+    redaction, `secret_loss` refusal + override, a raw-handshake websocket (hello,
+    live event, `since=` backlog, kind filter), token 401/200, and the
+    non-loopback refusal at startup. Reference: `docs/web-api.md`.
+- **Still open**: the SPA (setup wizard, dashboard, config editor) on top of this;
+  per-slot views in one screen (Phase 3(e)); `rr-spidev` on real hardware (3d).
+- Original plan line, for the record: axum REST (config get/apply/validate,
+  status, neighbors, packet log, radio scan) + WS live packets; live noise/RSSI/SNR
+  + airtime charts; JWT auth; minimal SPA; OpenAPI contract from day one.
 
 **Phase 5 — stretch**
 - KISS serial modem backend (ESP32 modems, RNode), meshtasticd-TCP companion

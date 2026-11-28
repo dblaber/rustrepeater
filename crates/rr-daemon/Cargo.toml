@@ -24,3 +24,10 @@ rr-sim.workspace = true
 rr-spidev.workspace = true
 base64.workspace = true
 rand_core.workspace = true
+axum = { version = "0.8.9", features = ["ws"] }
+tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time", "macros"] }
+futures-util = "0.3.34"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }

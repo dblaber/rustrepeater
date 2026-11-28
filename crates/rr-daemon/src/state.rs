@@ -80,6 +80,7 @@ mod tests {
         let st = StateFile {
             seen: vec![(1, 10, 12345), (2, 20, 12345)],
             log: vec![LogEvent {
+                seq: 7,
                 ts: 12345,
                 kind: "rx-mt".into(),
                 line: "  rx from=AABBCCDD len=42".into(),
@@ -107,6 +108,9 @@ mod tests {
         assert_eq!(back.seen, st.seen);
         assert_eq!(back.log.len(), 1);
         assert_eq!(back.log[0].line, st.log[0].line);
+        // The cursor survives a restart: a client's `since=` must not be
+        // pointed at an event that has been renumbered.
+        assert_eq!(back.log[0].seq, 7);
         assert_eq!(back.neighbours.len(), 1);
         assert_eq!(back.neighbours[0].id, "mt:11223344");
         // The advert schedule survives verbatim: `last_ts` is what stops a

@@ -55,12 +55,14 @@ pub struct Stats {
     pub bridge_drop: u64,
 }
 
-/// Per-slot traffic counters, reported through the companion socket.
+/// Per-slot traffic counters, reported through the companion socket and the
+/// HTTP API (`signal` is what a dashboard charts).
 #[derive(Default, Clone, Copy)]
 pub struct SlotCount {
     pub rx: u64,
     pub tx: u64,
     pub tx_ms: u64,
+    pub signal: server::SignalView,
 }
 
 fn slot_params(s: &Slot) -> LoRaParams {
@@ -444,6 +446,9 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     let (_window, pct) = cfg.duty.budget();
     let pcts: Vec<u8> = plan.iter().map(|s| cfg.duty_pct_for(s)).collect();
     let mut restored_advert: Option<crate::advertise::Restored> = None;
+    // The event tail goes back into `Shared`, which does not exist yet, so it
+    // waits here.
+    let mut restored_log: Vec<server::LogEvent> = Vec::new();
 
     if let Some(path) = &cfg.state.path {
         let st = crate::state::load(path);
@@ -460,6 +465,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 None => String::new(),
             }
         );
+        restored_log = st.log;
         restored_advert = st.advert.map(crate::advertise::Restored::from_state);
     }
 
@@ -514,9 +520,20 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         plan.iter().map(|s| slot_row(s)).collect(),
         stop.clone(),
     ));
+    // Say which mode this is: a monitor that transmits anyway is a bug this
+    // project has already had, so the mode belongs on every status surface.
+    shared.set_monitor(monitor);
+    // History first, then the listeners: a client that connects to the socket or
+    // the API should see what the last run heard, not an empty ring.
+    shared.restore_log(std::mem::take(&mut restored_log));
     if let Some(port) = cfg.server.port {
         server::start(port, shared.clone())
             .unwrap_or_else(|e| eprintln!("companion socket disabled: {e}"));
+    }
+    // The HTTP/WS API reads the same views and parks the same TX requests: it
+    // never touches the radio, which this loop owns.
+    if let Err(e) = crate::web::start(cfg, shared.clone()) {
+        eprintln!("web API disabled: {e}");
     }
     let shared: Option<&server::Shared> = Some(&shared);
     let started = Instant::now();
@@ -531,7 +548,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     println!(
         "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — role {}{}, budget {}%/{} s{}",
         cfg.slot.name,
-        cfg.slot.freq_hz,
+        mhz(cfg.slot.freq_hz),
         cfg.slot.sf,
         cfg.slot.bw_khz,
         cfg.slot.cr,
@@ -662,6 +679,11 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     // probe finds the channel clear or our own frame goes on air; the force
     // timer needs the *first* busy instant of the current episode.
     let mut lbt_busy_since: Option<Instant> = None;
+    // Publish the armed plan before the first dwell: the first thing a client
+    // does is ask for status, and on a quiet band the loop may not push views
+    // for minutes. A dashboard should see the duty budget and the active slot
+    // from the first request, not zeros until something is heard.
+    push_views(shared, &plan, &mut run, 0);
 
     loop {
         // `ctl shutdown` (or a fabric teardown), read through the companion
@@ -676,6 +698,22 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         // Companion-socket queued TX: one-shot frames between dwells
         // (the radio belongs to the engine; see server.rs).
         if let Some(req) = shared.as_ref().and_then(|s| s.take_tx()) {
+            if monitor {
+                // Both entry points (`ctl send`, `POST /api/send`) refuse in
+                // monitor mode, so this is the last line before the PA: a mode
+                // whose entire promise is "RX only" must not transmit because
+                // some future caller forgot to ask.
+                let line = format!(
+                    "  tx refused: {} is a monitor run (RX only) — start `rustrepeater run` to \
+                     transmit ({} {:?} not sent)",
+                    cfg.radio.name, req.protocol, req.text
+                );
+                eprintln!("{line}");
+                if let Some(s) = shared {
+                    s.push_tx("tx-refused", &line);
+                }
+                continue;
+            }
             // A direct send is its own transmit: whatever LBT episode was
             // pending ends with it, as yayrf's `on_tx_done` resets the timer.
             lbt_busy_since = None;
@@ -1162,6 +1200,9 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             run.stats.crc_err += 1;
             run.counts[idx].rx += 1;
             let (rssi, snr4) = packet_status_opt(&mut radio);
+            // A CRC failure is still a signal measurement, and the noise floor
+            // of a slot is mostly made of these.
+            run.counts[idx].signal.note(rssi, snr4);
             let (blen, bptr) = radio.rx_buffer_status().unwrap_or((0, 0));
             let dump = if blen > 0 {
                 radio
@@ -1221,6 +1262,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     Ok(frame) => {
                         run.stats.rx += 1;
                         run.counts[idx].rx += 1;
+                        run.counts[idx].signal.note(rssi, snr4);
                         if let Some(c) = capture.as_mut() {
                             c.record(&plan, idx, &frame);
                         }
@@ -1277,6 +1319,14 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
 
 /// Mirror per-slot counters, duty usage, totals and the neighbour table into
 /// the companion-socket view (called after every event and on each report).
+/// Hz as the MHz an operator writes in a config (`906_875_000` → `906.875`).
+/// The banner used to print the raw hertz under a "MHz" label, which is the
+/// kind of wrong number that makes someone retune a working radio.
+fn mhz(hz: impl Into<u64>) -> String {
+    let text = format!("{:.3}", hz.into() as f64 / 1e6);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, active: usize) {
     let Some(s) = shared else { return };
     let now = Instant::now();
@@ -1292,6 +1342,7 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
             row.active = i == active;
             row.duty_used_ms = run.budgets.used_ms(i, now);
             row.duty_budget_ms = run.budgets.budget_ms(i);
+            row.signal = c.signal;
             row
         })
         .collect();
@@ -1375,6 +1426,7 @@ fn slot_row(s: &Slot) -> server::SlotRow {
         active: false,
         duty_used_ms: 0,
         duty_budget_ms: 0,
+        signal: Default::default(),
     }
 }
 

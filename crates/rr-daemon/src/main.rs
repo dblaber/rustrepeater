@@ -16,6 +16,7 @@ mod replay;
 mod server;
 mod state;
 mod txtest;
+mod web;
 
 pub mod hex {
     pub fn encode(b: &[u8]) -> String {

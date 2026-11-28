@@ -21,6 +21,27 @@ MISO disabled in RX), meshtasticd-exact unaddressed-read framing
 (`[11 00 00]` spacer + exactly `out+read+1` IN bytes — 0x13/0x14 ARE
 implemented; the old "unimplemented/wedge" verdict was our over-clocked
 framing), IRQ clear mask 0x43FF, RSSI = −raw/2. Post-TX wedge is gone.
+**Phase 4's backend is landed (2026-11-27)**: `[web] listen` starts an axum
+REST + websocket API in a second thread (`crates/rr-daemon/src/web/`,
+reference `docs/web-api.md`). The rule it is built around is the one this
+project already lives by: **the scan loop owns the radio** — every read is
+`server::Shared` (the same views `rr-cli ctl` reads, via one `server::dispatch`
+shared by both transports), and the only writes are the two parked requests
+(`send`, `shutdown`) plus a config file write that answers `restart_required`
+instead of pretending to retune a live run. Auth is a **bearer token, not JWT**
+(documented deviation: a single-tenant local daemon has no session to issue);
+`Config::validate` refuses a non-loopback bind with no token, because
+`GET /api/config` serves the file (redacted by key-name substring, and `apply`
+refuses `409 secret_loss` because that redacted document cannot be round-tripped).
+`LogEvent.seq` is a monotonic cursor that survives a restart (`Shared::restore_log`
+restores the tail *and* the counter), which is what `/api/packets?since=` and the
+WS `lag` frame depend on; the WS subscribes **before** reading the backlog so a
+client sees each event exactly once. `/openapi.json` is hand-written and *checked*
+(a test asserts the document's path/method set equals `web::ROUTES` and that each
+entry answers). RSSI/SNR are a passive per-slot view (last/min/max + a 16-bucket
+histogram; a failed packet-status read is skipped, never stored as 0 dBm) — there
+is no active sweep endpoint, because that would be the HTTP thread doing radio
+work. Remaining Phase 4 is the SPA on top of it.
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD appeared absent (fact 13; **retracted
@@ -291,7 +312,19 @@ cargo run -p rr-cli -- ctl --port 7791 status       # per-radio socket (base por
 cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml  # 2 sim boards + bridge, NO hardware
 cargo run -p rr-cli -- ctl --port 7792 send "hi"    # sim: up TX → "down" hears → bridge shifts back
 cargo run -p rr-daemon -- replay cfg.toml capture.hexl --relay   # offline inject→expect; a [[radios]] config drives the bridge too
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml  # + HTTP/WS API on [web] listen
+curl -s localhost:8080/api/status | jq            # same payload as `ctl status`
+curl -s "localhost:8080/api/packets?since=1400"   # cursor read; `truncated` says if the ring wrapped
+curl -s localhost:8080/api/config | jq '.data.redacted'   # the file, secrets redacted, paths listed
+curl -s -X POST localhost:8080/api/config/apply --data-binary @new.toml   # writes + restart_required
+curl -s localhost:8080/openapi.json | jq '.paths | keys'  # the contract (a test keeps it true)
 ```
+
+The HTTP API (`[web] listen`) is a *reader* of `server::Shared` and a writer of the
+same parked requests the companion socket uses; it never touches the radio, so a
+`backend = "sim"` run is an honest smoke test of it (`rr-sim` emits no RF). A
+monitor run refuses `POST /api/send` with 409 — at the endpoint and again in the
+scan loop. `docs/web-api.md` is the endpoint reference.
 
 A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
 `bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that

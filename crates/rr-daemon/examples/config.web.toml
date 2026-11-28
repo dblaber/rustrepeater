@@ -1,0 +1,68 @@
+# The HTTP/WS API (`[web]`): the same views `rr-cli ctl` reads, plus a live
+# stream and the config endpoints. Copy this, add your channels, and serve it:
+#
+#   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml
+#   curl -s localhost:8080/api/status | jq
+#   curl -s localhost:8080/openapi.json | jq '.paths | keys'
+#   curl -s localhost:8080/api/config | jq '.data.redacted'
+#
+# The API never touches the radio: the scan loop owns it. `/api/send` parks a
+# request the loop picks up between dwells, and `/api/config/apply` writes the
+# file and answers `restart_required` instead of pretending to retune a live run.
+[device]
+name = "rustrepeater-web"
+# node_id = "0xDEADBEEF"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10
+
+# The companion socket stays useful for scripts on the same host; the API is an
+# addition, not a replacement.
+[server]
+port = 7790
+
+[web]
+# Absent `listen` = no API at all. A bind outside loopback without a token is
+# refused by `Config::validate`: this API serves the config file (redacted) and
+# can ask for a transmit, so it is not a status page you can expose. Put a TLS
+# reverse proxy in front and keep this on 127.0.0.1.
+listen = "127.0.0.1:8080"
+# Either of these turns on `Authorization: Bearer <token>` for /api/* (and
+# ?token= for the websocket, which cannot set headers). Prefer the env var: the
+# config file is how secrets tend to end up in git.
+#   token = "long-random-string"
+#   token_env = "RR_WEB_TOKEN"
+# How far a slow websocket may fall behind before it is told to resync by
+# cursor instead of silently missing events.
+live_capacity = 512
+
+# The event ring and the seen-cache are flushed here, and restored at startup —
+# which is why the API's `seq` cursor survives a restart.
+[state]
+path = "rustrepeater-web.json"
