@@ -1,0 +1,257 @@
+import { useState } from "react";
+import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
+import { get, post, ApiError } from "../api";
+import { useToken } from "../context/TokenContext";
+import { usePoll } from "../hooks/usePoll";
+import { freqMHz } from "../format";
+
+interface EffectivePlan {
+  device: { name?: string; node_id?: string | null };
+  radios: string[];
+  fabric: boolean;
+  monitor_only: boolean;
+  scan: string;
+  role: string;
+  backoff_ms: number | null;
+  lbt: boolean;
+  lbt_force_ms: number;
+  rx_timeout_s: number;
+  duty: { window_s: number; budget_pct: number };
+  coverage: { cycle_ms: number; frame_bytes: number };
+  cad: { symbols: number[]; cycle_ms: number; shortest_preamble_ms: number; fits: boolean; report: string };
+  slots: Array<{
+    name: string; protocol: string; freq_hz: number; sf: number; bw_khz: number; cr: number;
+    ldro: string; sync_word: string; preamble: number; dwell_ms: number;
+    airtime_128b_ms: number; window_ms: number; coverage_pct: number; duty_pct: number;
+  }>;
+  channels: Array<{ name: string; hash: string; protocol?: string }>;
+  mc_relay: { enabled: boolean; same_slot: boolean; contention: boolean; max_hops: number; path_hash: string | null };
+  mc_advertise: { enabled: boolean; name: string | null; type: string; interval_s: number; slot: string | null; key: string | null };
+  bridge: { enabled: boolean; mt_shift: boolean; mt_require_channel: boolean; mc_shift: boolean };
+  state_path: string;
+  server_port: number;
+  web_listen: string | null;
+  authenticated: boolean;
+}
+
+interface ConfigData {
+  source: string | null;
+  matches_running: boolean;
+  redacted: string[];
+  config: unknown;
+  effective: EffectivePlan;
+}
+
+interface ValidateOk { valid: boolean; warnings: string[]; effective?: EffectivePlan }
+interface ApplyOk { written: string; backup: string; restart_required: boolean; warnings: string[]; note: string }
+
+function pct(n: number): string { return `${n.toFixed(1)}%`; }
+
+function Section({ title, open, onToggle, children }: { title: string; open: boolean; onToggle: () => void; children: React.ReactNode }) {
+  return (
+    <div className="card pad" style={{ padding: 0 }}>
+      <button type="button" onClick={onToggle} style={{ width: "100%", background: "none", border: "none", color: "var(--text)", cursor: "pointer", display: "flex", alignItems: "center", gap: 10, padding: "14px 18px", textAlign: "left" }}>
+        <span style={{ flex: 1, fontSize: 12, letterSpacing: "0.14em", textTransform: "uppercase", color: "var(--muted)", fontWeight: 700 }}>{title}</span>
+        {open ? <ChevronUp size={15} color="var(--dim)" /> : <ChevronDown size={15} color="var(--dim)" />}
+      </button>
+      {open ? <div style={{ padding: "0 18px 16px" }}>{children}</div> : null}
+    </div>
+  );
+}
+
+function Row({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boolean }) {
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", gap: 16, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
+      <span style={{ color: "var(--muted)", fontSize: 13 }}>{k}</span>
+      <span className={mono ? "mono" : undefined} style={mono ? undefined : { fontSize: 13, color: "var(--text)", textAlign: "right" }}>{v}</span>
+    </div>
+  );
+}
+
+export function ConfigPage() {
+  const { token } = useToken();
+  const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config", token), 5000, [token]);
+  const [editor, setEditor] = useState("");
+  const [result, setResult] = useState<{ kind: "idle" | "ok" | "err"; title: string; msg?: string; warnings?: string[] }>({ kind: "idle", title: "" });
+  const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
+  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, slots: true, editor: true });
+  const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
+
+  const runValidate = async () => {
+    if (!editor.trim()) return;
+    setBusy("validate");
+    setResult({ kind: "idle", title: "" });
+    try {
+      const res = await post<ValidateOk>("/api/config/validate", editor, token);
+      setResult({
+        kind: "ok",
+        title: "Valid",
+        msg: res.warnings?.length ? `${res.warnings.length} warning(s)` : "no warnings",
+        warnings: res.warnings,
+      });
+      void refresh();
+    } catch (e) {
+      setResult({ kind: "err", title: "Invalid", msg: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runApply = async () => {
+    if (!editor.trim()) return;
+    setBusy("apply");
+    setResult({ kind: "idle", title: "" });
+    try {
+      const res = await post<ApplyOk>("/api/config/apply", editor, token);
+      setResult({ kind: "ok", title: "Written — restart to apply", msg: `backup: ${res.backup}`, warnings: res.warnings });
+      void refresh();
+    } catch (e) {
+      setResult({ kind: "err", title: "Refused", msg: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (error && !data) {
+    return (
+      <div className="card pad">
+        <div className="empty"><div className="big">⚠</div><p>Could not read the running config.</p><p className="n">{error.message}</p></div>
+      </div>
+    );
+  }
+  if (loading && !data) {
+    return <div className="card pad"><div className="empty">Reading the config…</div></div>;
+  }
+
+  const eff = data?.effective;
+  if (!eff) return null;
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Config</h1>
+          <div className="sub">The derived plan — what the radio is actually told — plus the file behind it.</div>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <span className={`badge ${eff.authenticated ? "teal" : "red"}`}>
+            {eff.authenticated ? <Lock size={12} /> : <ShieldAlert size={12} />}
+            {eff.authenticated ? "authenticated" : "unauthenticated"}
+          </span>
+          {eff.fabric ? <span className="badge violet">fabric</span> : null}
+        </div>
+      </div>
+
+      <div className="notice">
+        <ShieldCheck size={16} />
+        <span>
+          Secrets are never served: <b>{data?.redacted.length ?? 0}</b> field(s) are redacted.
+          A config pasted below must carry the real keys itself — applying one that drops a secret the running config holds is refused.
+        </span>
+      </div>
+
+      <Section title="Effective plan" open={open.plan} onToggle={() => toggle("plan")}>
+        <Row k="Device" v={`${eff.device.name ?? "—"}${eff.device.node_id ? ` · ${eff.device.node_id}` : ""}`} />
+        <Row k="Scan" v={`${eff.scan} · role ${eff.role}${eff.backoff_ms ? ` · backoff ${eff.backoff_ms} ms` : ""}`} mono />
+        <Row k="LBT on TX" v={eff.lbt ? `on (force after ${eff.lbt_force_ms} ms)` : "off"} />
+        <Row k="RX window" v={eff.rx_timeout_s > 0 ? `${eff.rx_timeout_s} s` : "infinite"} mono />
+        <Row k="Duty budget" v={`${eff.duty.budget_pct}% over ${eff.duty.window_s} s`} mono />
+        <Row k="Coverage model" v={`cycle ${eff.coverage.cycle_ms} ms · ${eff.coverage.frame_bytes} B frame`} mono />
+        <Row
+          k="CAD plan"
+          v={
+            eff.cad.fits
+              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${eff.cad.cycle_ms} ms · fits (${eff.cad.shortest_preamble_ms} ms preamble)`
+              : `does not fit: ${eff.cad.report}`
+          }
+          mono
+        />
+        <Row k="Channels" v={eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash}`).join(" · ") : "none"} mono />
+        <Row k="MeshCore relay" v={eff.mc_relay.enabled ? `on · ${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${eff.mc_relay.contention ? "on" : "off"} · path ${eff.mc_relay.path_hash ?? "unset"}` : "off"} mono />
+        <Row k="MeshCore advert" v={eff.mc_advertise.enabled ? `${eff.mc_advertise.name ?? "?"} (${eff.mc_advertise.type}) every ${eff.mc_advertise.interval_s} s` : "off"} mono />
+        {eff.fabric ? (
+          <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
+        ) : null}
+        <Row k="State file" v={eff.state_path} mono />
+        <Row k="Server" v={`127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
+      </Section>
+
+      <Section title="Slots" open={open.slots} onToggle={() => toggle("slots")}>
+        <table className="data">
+          <thead>
+            <tr><th>Slot</th><th>Air</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Duty</th></tr>
+          </thead>
+          <tbody>
+            {eff.slots.map((s) => (
+              <tr key={s.name}>
+                <td className="mono">{s.name}</td>
+                <td className="mono">{freqMHz(s.freq_hz)} MHz · SF{s.sf} · {s.bw_khz} kHz · CR{s.cr} · {s.sync_word}</td>
+                <td className="mono">{s.dwell_ms} ms</td>
+                <td className="mono">{s.window_ms} ms</td>
+                <td className="mono">{pct(s.coverage_pct)}</td>
+                <td className="mono">{pct(s.duty_pct)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Section>
+
+      <Section title="Candidate editor" open={open.editor} onToggle={() => toggle("editor")}>
+        <p className="n" style={{ marginTop: 0 }}>
+          Paste a candidate TOML to check it or apply it. The running config is never writable from this screen — applying
+          rewrites the file on disk; the scan loop keeps the config it armed with until restart.
+        </p>
+        <div className="notice" style={{ marginBottom: 12 }}>
+          <FileText size={16} />
+          <span>
+            <b>{data?.source ?? "(no config file)"}</b>
+            {data?.source ? (
+              data.matches_running ? (
+                <> — file matches the running config.</>
+              ) : (
+                <> — <b>file differs from the running config</b> (apply or another process changed it).</>
+              )
+            ) : null}
+            {data && data.redacted.length > 0 ? ` · ${data.redacted.length} redacted field(s): ${data.redacted.join(", ")}` : null}
+          </span>
+        </div>
+
+        <textarea
+          className="textarea"
+          placeholder={"# paste a candidate config here\n[device]\nname = \"bench\"\n\n[radio]\nbackend = \"ch341\"\n\n[slot]\nname = \"longfast\"\nprotocol = \"meshtastic\"\nfreq_hz = 906875000\nbw_khz = 250\nsf = 11\ncr = 5\n"}
+          value={editor}
+          onChange={(e) => setEditor(e.target.value)}
+          spellCheck={false}
+        />
+        <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
+          <button type="button" className="btn" disabled={!editor.trim() || busy !== null} onClick={() => void runValidate()}>
+            {busy === "validate" ? <RefreshCw size={14} className="spin" /> : <ShieldCheck size={14} />}
+            Validate
+          </button>
+          <button type="button" className="btn primary" disabled={!editor.trim() || busy !== null} onClick={() => void runApply()}>
+            {busy === "apply" ? <RefreshCw size={14} className="spin" /> : <Save size={14} />}
+            Apply
+          </button>
+        </div>
+
+        {result.kind !== "idle" ? (
+          <div className={`notice ${result.kind === "ok" ? "ok" : "err"}`} style={{ marginTop: 12 }}>
+            {result.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+            <span>
+              <b>{result.title}</b>
+              {result.msg ? ` — ${result.msg}` : null}
+              {result.warnings?.map((w, i) => <div key={i} style={{ marginTop: 6, fontSize: 12.5 }}>· {w}</div>)}
+            </span>
+          </div>
+        ) : null}
+
+        <details style={{ marginTop: 14 }}>
+          <summary style={{ color: "var(--dim)", cursor: "pointer", fontSize: 12 }}>Show the redacted file as served</summary>
+          <pre style={{ background: "#0d131d", border: "1px solid var(--border)", borderRadius: 10, padding: 12, overflowX: "auto", fontSize: 11.5, color: "var(--muted)", marginTop: 10 }}>
+            {JSON.stringify(data?.config, null, 2)}
+          </pre>
+        </details>
+      </Section>
+    </>
+  );
+}
