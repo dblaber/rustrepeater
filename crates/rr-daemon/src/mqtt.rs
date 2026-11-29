@@ -37,8 +37,20 @@
 //! [`Mqtt::client_id_for`]): MQTT-3.1.4-2 makes two connections that share an
 //! identifier disconnect each other in a loop, and one retained `status` topic for
 //! two radios would have each one's `offline` erase the other's `online`.
+//!
+//! **`[mqtt] format` chooses the bus shape, and one broker gets one shape.**
+//! `"firmware"` (the default) uplinks each heard Meshtastic frame as the binary
+//! `ServiceEnvelope` protobuf firmware publishes, on
+//! `<root>/2/e/<channel>/!<gateway>` — the only shape a stock Meshtastic client,
+//! `meshmonitor` or `mesh_web_client` subscribes to — with the same
+//! `encryption_enabled` rule the app labels "Send encrypted packets to MQTT":
+//! as-heard ciphertext, or the opened payload and *nothing* when we could not
+//! open it. `"json"` is this project's own row set, which is what `mosquitto_sub`
+//! reads and what MeshCore frames only ever exist in. `status`, `tx`, `metrics`
+//! and the gap row stay ours either way: they describe *this daemon*, and no
+//! firmware consumer has a schema for them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -47,11 +59,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use crate::config::{Config, Mqtt, MqttAddr};
+use crate::config::{BusFormat, Config, Mqtt, MqttAddr};
 use crate::engine::Stop;
 use crate::mqtt_proto::{self as proto, Packet, Publish};
-use crate::server::{BusView, Shared, SnoopFilter};
+use crate::server::{BusView, Shared, SnoopEntry, SnoopFilter};
 use crate::state::unix_now;
+use rr_meshtastic::envelope::{self, AirPayload, Heard};
 
 /// How long a socket read may block before the loop returns to its own work. The
 /// publisher only ever *drains* inbound packets, so a short timeout costs nothing.
@@ -159,15 +172,31 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             return Err(e);
         }
     };
-    let ses = Session::new(
+    let mut ses = Session::new(
         &cfg.mqtt,
         shared.clone(),
         &cfg.radio.name,
         cfg.fabric,
         addr.clone(),
         stop,
+        // Resolved from the whole config, because the fallback chain is
+        // `[mqtt] gateway_id` → `[device] node_id` → the node number an existing
+        // `[nodeinfo]` key implies, and a publisher thread must never be the thing
+        // that creates a private key in order to have an identity to name itself with.
+        cfg.mqtt.gateway_id(cfg),
     )?;
-    ses.shared.set_bus(ses.bus_view(false, None));
+    // A firmware-shaped uplink with no gateway node id publishes nothing on `2/e/`,
+    // and that has to be a sentence the operator reads now rather than a broker that
+    // looks idle. Inventing an id is worse: every app on that broker would then list
+    // a node that does not exist and cannot be reached.
+    let no_gateway = ses.format == BusFormat::Firmware && ses.gateway.is_none();
+    let note = no_gateway.then_some(
+        "format = \"firmware\" uplinks on <root>/2/e/<channel>/!<gateway> and this run has no \
+         gateway node id: no heard frames go up until [mqtt] gateway_id, [device] node_id or \
+         an existing [nodeinfo] key names one (status, tx and metrics still do)",
+    );
+    ses.shared.set_bus(ses.bus_view(false, note));
+    ses.note = note.map(str::to_string);
     // Every topic here is named from `ses.root`. An earlier version reached for
     // `{0}` and printed "127.0.0.1/rx": the positional index was the broker
     // host, and that is not a topic anyone can subscribe to.
@@ -176,22 +205,65 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
     } else {
         String::new()
     };
-    let clear = if cfg.mqtt.plaintext {
-        "plaintext ON — decoded message text goes on the bus"
-    } else {
-        "plaintext off (decoded text stays in the daemon)"
+    let frames = match (&ses.gateway, ses.format) {
+        // One topic per heard channel, this node's id as the last level: that is
+        // the level a Meshtastic consumer filters on.
+        (Some(gw), BusFormat::Firmware) => {
+            format!("{}/2/e/<channel>/{gw} as binary ServiceEnvelope", ses.root)
+        }
+        (None, BusFormat::Firmware) => "no heard frames (no gateway node id)".to_string(),
+        (_, BusFormat::Json) => format!("{}/rx", ses.root),
+    };
+    // Both firmware branches are behind the same gate: `Router.cpp:1650` publishes
+    // a heard packet only when `decodedState == DECODE_SUCCESS`. `encryption`
+    // chooses *which* variant goes up (the ciphertext as heard, or the opened
+    // payload), not whether an unreadable frame goes up — so "it publishes
+    // everything" is wrong in the default mode too, and the line says so.
+    let clear = match (ses.format, cfg.mqtt.encryption) {
+        (BusFormat::Firmware, true) => "as heard — every frame this daemon decoded goes up as \
+                                        the ciphertext it arrived with; one it could not open \
+                                        publishes nothing, as firmware does"
+            .to_string(),
+        (BusFormat::Firmware, false) => {
+            "decoded payload only — a frame this daemon cannot open publishes nothing".to_string()
+        }
+        (BusFormat::Json, true) => {
+            "plaintext ON — decoded message text goes on the bus".to_string()
+        }
+        (BusFormat::Json, false) => "plaintext off (decoded text stays in the daemon)".to_string(),
     };
     println!(
-        "mqtt: publishing to {host}:{port} as {client:?} — {root}/status (retained), \
-         {root}/rx, {root}/tx{metrics} · qos {qos} · {clear}",
+        "mqtt: publishing to {host}:{port} as {client:?} — {frames}, {root}/status (retained), \
+         {root}/tx{metrics} · qos {qos} · {clear}",
         host = broker.host,
         port = broker.port,
         client = ses.client_id,
+        frames = frames,
         root = ses.root,
-        qos = cfg.mqtt.qos,
         metrics = metrics,
+        qos = cfg.mqtt.qos,
         clear = clear,
     );
+    if no_gateway {
+        eprintln!(
+            "mqtt: format = \"firmware\" and no gateway node id — this run publishes its \
+             status, its transmits and its counters, and no heard frames. Set \
+             [mqtt] gateway_id or [device] node_id."
+        );
+    }
+    if ses.format == BusFormat::Firmware
+        && cfg
+            .scan_plan()
+            .iter()
+            .any(|s| s.protocol.trim().eq_ignore_ascii_case("meshcore"))
+    {
+        // Worth one line, and only where it is true: a MeshCore frame has no
+        // ServiceEnvelope, so a broker fed by this bench gets one shape, not two.
+        eprintln!(
+            "mqtt: format = \"firmware\" uplinks Meshtastic frames only; this plan also scans \
+             MeshCore, and those rows exist only in format = \"json\""
+        );
+    }
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("rr-mqtt".into())
@@ -227,7 +299,7 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
 ///
 /// `connected` and `since_epoch` stay `false`/absent for one reason — no
 /// publisher thread was ever here to observe a CONNACK.
-fn bus_view_off(mqtt: &Mqtt, radio: &str, fabric: bool) -> BusView {
+pub(crate) fn bus_view_off(mqtt: &Mqtt, radio: &str, fabric: bool) -> BusView {
     if !mqtt.enabled {
         return BusView::off("[mqtt] is absent or has enabled = false: this run publishes nothing");
     }
@@ -240,6 +312,13 @@ fn bus_view_off(mqtt: &Mqtt, radio: &str, fabric: bool) -> BusView {
         topic_root: Some(mqtt.root_for(radio, fabric)),
         qos: mqtt.qos,
         plaintext: mqtt.plaintext,
+        // Both are the table's own words, so an enabled-but-refused start still
+        // says what shape it wanted. `gateway` is absent here because the fallback
+        // chain reaches into `[device]` and `[nodeinfo]`, which this function
+        // cannot see: a row that named no broker *and* no gateway would read as a
+        // file that configured neither.
+        format: Some(mqtt.bus_format().as_str().to_string()),
+        encryption: Some(mqtt.encryption),
         ..BusView::off("this run is not publishing")
     }
 }
@@ -309,6 +388,22 @@ struct Session {
     /// QoS 1 bookkeeping: identifiers we have sent and not been acknowledged for.
     pid: u16,
     inflight: BTreeSet<u16>,
+    /// `[mqtt] format`, resolved once: it decides what one heard frame *is* on the
+    /// wire, so it is not a per-row question.
+    format: BusFormat,
+    /// This gateway's `!<8 hex>` id, the last topic level of a firmware-shaped
+    /// uplink and `ServiceEnvelope.gateway_id`. `None` is stated at startup and in
+    /// the bus view, because in that shape it means heard frames do not go up.
+    gateway: Option<String>,
+    /// Firmware-shape frames that could not be uplinked, by reason. A `2/e/` tree
+    /// that stays empty is the failure an operator would otherwise have to
+    /// diagnose from silence, so the tally goes out on `metrics` with the other
+    /// counters. Always empty in the JSON shape, which drops nothing.
+    skips: BTreeMap<&'static str, u64>,
+    /// The standing sentence about this run's shape, so that a bus view refreshed
+    /// later (the status tick pushes one to keep `skipped` current) does not erase
+    /// the one true thing said at startup: a firmware run with no gateway id.
+    note: Option<String>,
 }
 
 impl Session {
@@ -319,6 +414,7 @@ impl Session {
         shared_bus: bool,
         broker: String,
         stop: Stop,
+        gateway: Option<String>,
     ) -> Result<Self> {
         let radio = if radio.is_empty() {
             shared.radio.clone()
@@ -336,6 +432,10 @@ impl Session {
             broker,
             last_error: None,
             radio,
+            format: cfg.bus_format(),
+            gateway,
+            skips: BTreeMap::new(),
+            note: None,
             shared,
             stop,
             snoop: 0,
@@ -364,10 +464,19 @@ impl Session {
             topic_root: Some(self.root.clone()),
             qos: self.cfg.qos,
             plaintext: self.cfg.plaintext,
+            format: Some(self.format.as_str().to_string()),
+            encryption: Some(self.cfg.encryption),
+            gateway: self.gateway.clone(),
             since_epoch: connected.then(crate::state::unix_now),
             publishes: 0, // `Shared::bus` overwrites this from the counter
-            note: note.map(str::to_string),
+            note: note.map(str::to_string).or_else(|| self.note.clone()),
             last_error: self.last_error.clone(),
+            skipped: (!self.skips.is_empty()).then(|| {
+                self.skips
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), *v))
+                    .collect()
+            }),
         }
     }
 
@@ -376,7 +485,7 @@ impl Session {
         w: &mut TcpStream,
         r: &mut BufReader<TcpStream>,
         topic: &str,
-        payload: &str,
+        payload: &[u8],
         retain: bool,
     ) -> Result<()> {
         if self.qos == proto::Qos::AtLeastOnce && self.inflight.len() >= MAX_INFLIGHT {
@@ -407,7 +516,7 @@ impl Session {
         };
         let bytes = Publish {
             topic,
-            payload: payload.as_bytes(),
+            payload,
             qos: self.qos,
             retain,
             dup: false,
@@ -518,15 +627,19 @@ impl Session {
         self.publish_tx(w, r)?;
 
         if now >= self.next_status {
+            // The status tick is also how `GET /api/status` learns this thread's
+            // skip tally: the row it stores is a snapshot of the last *connection*
+            // change, and a frame that could not be uplinked is not one of those.
+            self.shared.set_bus(self.bus_view(true, None));
             let body = self.status_json(true);
             let topic = format!("{}/status", self.root);
-            self.publish(w, r, &topic, &body, true)?;
+            self.publish(w, r, &topic, body.as_bytes(), true)?;
             self.next_status = now + Duration::from_secs(self.cfg.status_interval_s.max(1));
         }
         if self.cfg.metrics_interval_s > 0 && now >= self.next_metrics {
             let body = self.metrics_json();
             let topic = format!("{}/metrics", self.root);
-            self.publish(w, r, &topic, &body, false)?;
+            self.publish(w, r, &topic, body.as_bytes(), false)?;
             self.next_metrics = now + Duration::from_secs(self.cfg.metrics_interval_s);
         }
         Ok(true)
@@ -535,6 +648,21 @@ impl Session {
     /// The RX feed: one message per frame the PHY reported, decoded or not — the
     /// snoop ring, because "which slot heard it" and "was it readable" are fields
     /// there and prose in the event log.
+    ///
+    /// The two formats are two different claims, which is why they share only the
+    /// walk and not the body:
+    ///
+    /// * [`BusFormat::Firmware`] puts a binary `ServiceEnvelope` on
+    ///   `<root>/2/e/<channel>/!<gateway>` for a **Meshtastic** frame, with the
+    ///   payload as heard when `[mqtt] encryption` is on and opened when it is off
+    ///   — the shape firmware's `MQTT::onSend` produces and the only one a stock
+    ///   client or `meshmonitor` subscribes to.
+    /// * [`BusFormat::Json`] puts one JSON row per hearing on `<root>/rx`, MeshCore
+    ///   included, which is this project's own diagnostic feed.
+    ///
+    /// A frame the first shape cannot carry is **counted** in `skips`, never
+    /// quietly dropped: `metrics` publishes the tally, so a `2/e/` tree that stays
+    /// empty has an explanation instead of a shrug.
     fn publish_rx(&mut self, w: &mut TcpStream, r: &mut BufReader<TcpStream>) -> Result<()> {
         if self.snoop >= self.shared.snoop_count() {
             return Ok(());
@@ -549,31 +677,110 @@ impl Session {
         self.snoop = cursor;
         let topic = format!("{}/rx", self.root);
         for row in rows {
-            let body = rx_payload(&row, self.cfg.plaintext);
-            self.publish(w, r, &topic, &body.to_string(), false)?;
+            match self.format {
+                BusFormat::Json => {
+                    let body = rx_payload(&row, self.cfg.plaintext);
+                    self.publish(w, r, &topic, body.to_string().as_bytes(), false)?;
+                }
+                BusFormat::Firmware => match self.envelope_for(&row) {
+                    Ok((topic, bytes)) => self.publish(w, r, &topic, &bytes, false)?,
+                    Err(why) => {
+                        *self.skips.entry(why).or_insert(0) += 1;
+                    }
+                },
+            }
         }
         if truncated {
             // A wrapped ring is a hole in a per-frame feed, and a subscriber
-            // counting frames cannot tell one from a quiet minute by itself. Same
-            // topic, its own `kind`, so a row-driven consumer sees a row.
-            let body = json!({
-                "seq": self.snoop,
-                "ts": unix_now(),
-                "protocol": "daemon",
-                "slot": self.radio,
-                "kind": "gap",
-                "decoded": false,
-                "dup": false,
-                "tried_default": false,
-                "len": 0,
-                "text": Option::<String>::None,
-                "note": "the daemon's snoop ring wrapped before this publisher read it: \
-                         frames before this point were not published",
-            })
-            .to_string();
-            self.publish(w, r, &topic, &body, false)?;
+            // counting frames cannot tell one from a quiet minute by itself.
+            //
+            // In `json` format that gets a row of its own, on the same topic, with
+            // its own `kind` — a row-driven consumer sees a row. In the firmware
+            // shape it is **counted instead**: a JSON row on `<root>/rx` is a topic
+            // firmware never publishes, and on a shared broker every client
+            // subscribed to `<root>/#` would then receive a payload its schema has
+            // no name for. The wrap is one event of unknown size (the cursor moved
+            // past rows we cannot count), so it is a tally, not a frame count.
+            if self.format == BusFormat::Firmware {
+                *self.skips.entry("ring_wrap").or_insert(0) += 1;
+            } else {
+                let body = json!({
+                    "seq": self.snoop,
+                    "ts": unix_now(),
+                    "protocol": "daemon",
+                    "slot": self.radio,
+                    "kind": "gap",
+                    "decoded": false,
+                    "dup": false,
+                    "tried_default": false,
+                    "len": 0,
+                    "text": Option::<String>::None,
+                    "note": "the daemon's snoop ring wrapped before this publisher read it: \
+                             frames before this point were not published",
+                })
+                .to_string();
+                self.publish(w, r, &topic, body.as_bytes(), false)?;
+            }
         }
         Ok(())
+    }
+
+    /// One heard frame as firmware would put it on the bus: the topic it belongs
+    /// to and the encoded `ServiceEnvelope`.
+    ///
+    /// `Err(reason)` is a frame this shape cannot carry, and every reason here is
+    /// a sentence about the config or the frame, counted in [`Session::skips`]:
+    ///
+    /// * `meshcore` — the firmware envelope is a Meshtastic message. A MeshCore
+    ///   frame on a bus a Meshtastic client subscribes to would be a lie about
+    ///   what node sent it. `format = "json"` is where those rows go.
+    /// * `no_gateway_id` — the topic ends with the publishing node's id and
+    ///   `ServiceEnvelope.gateway_id` is the same string. Without one there is no
+    ///   truthful topic, and an invented id would list a node that does not exist.
+    /// * `no_channel_name` — the topic's channel level is firmware's
+    ///   `channels.getGlobalId()`; a frame whose header we never parsed has no
+    ///   hash to name it by either.
+    /// * `no_ciphertext` — `encryption` is on, so firmware would uplink the bytes
+    ///   as heard, and this row has none (a frame with no radio header at all).
+    /// * `not_decrypted` — `encryption` is off, and so is firmware: it publishes
+    ///   the decoded packet or nothing at all (`MQTT.cpp` logs "nothing, pkt not
+    ///   decrypted"). This is the one people expect to be the other way round, so
+    ///   it is worth saying plainly: `encryption` chooses *which* variant goes up,
+    ///   not whether unreadable traffic goes up.
+    fn envelope_for(
+        &self,
+        row: &SnoopEntry,
+    ) -> std::result::Result<(String, Vec<u8>), &'static str> {
+        if row.protocol != "meshtastic" {
+            return Err("meshcore");
+        }
+        let gateway = self.gateway.as_deref().ok_or("no_gateway_id")?;
+        let channel = channel_level(row).ok_or("no_channel_name")?;
+        let payload = if self.cfg.encryption {
+            AirPayload::Encrypted(row.raw.clone().ok_or("no_ciphertext")?)
+        } else {
+            AirPayload::Decoded {
+                portnum: row.portnum.ok_or("not_decrypted")?,
+                payload: row.decoded_payload.clone().ok_or("not_decrypted")?,
+            }
+        };
+        let heard = Heard {
+            from: node_num(&row.from).ok_or("no_ciphertext")?,
+            to: node_num(&row.to).unwrap_or(u32::MAX),
+            id: node_num(&row.id).unwrap_or(0),
+            // Firmware's channel *index* is a position in its own channel array.
+            // A gateway that holds one key does not know the sender's array, and a
+            // made-up index is a fact about a device we are not.
+            channel_index: None,
+            hop_limit: row.hops,
+            hop_start: row.hop_start,
+            rx_time: Some(row.ts as u32),
+            snr_db: row.snr,
+            rssi_dbm: row.rssi.map(i32::from),
+            payload,
+        };
+        let topic = self.cfg.envelope_topic(&self.root, &channel, gateway);
+        Ok((topic, envelope::service_envelope(&heard, &channel, gateway)))
     }
 
     /// The TX feed: this radio's own transmits, read out of the event ring.
@@ -591,7 +798,7 @@ impl Session {
                 continue;
             }
             let body = tx_payload(&self.radio, &ev).to_string();
-            self.publish(w, r, &topic, &body, false)?;
+            self.publish(w, r, &topic, body.as_bytes(), false)?;
         }
         if truncated {
             let body = json!({
@@ -602,7 +809,7 @@ impl Session {
                 "line": "the daemon's event ring wrapped before this publisher read it",
             })
             .to_string();
-            self.publish(w, r, &topic, &body, false)?;
+            self.publish(w, r, &topic, body.as_bytes(), false)?;
         }
         Ok(())
     }
@@ -707,9 +914,68 @@ impl Session {
                 "meshcore": { "sent": id.meshcore.sent, "next_epoch": id.meshcore.next_epoch },
                 "meshtastic": { "sent": id.meshtastic.sent, "next_epoch": id.meshtastic.next_epoch },
             },
+            // What this publisher is doing with what it reads, and what it could
+            // not put on the bus. A `2/e/` tree that stays empty is otherwise
+            // indistinguishable from a quiet air — this is the difference between
+            // "nothing was heard" and "it was heard and this shape cannot carry it".
+            "bus": {
+                "format": self.format.as_str(),
+                "encryption": self.cfg.encryption,
+                "gateway": self.gateway,
+                "topics": if self.format == BusFormat::Firmware { "2/e" } else { "rx" },
+                "skipped": self.skips.iter().map(|(why, n)| (why.to_string(), json!(*n))).collect::<serde_json::Map<_, _>>(),
+            },
         })
         .to_string()
     }
+}
+
+/// The channel level of a firmware-shaped topic, and of `ServiceEnvelope.channel_id`
+/// (they must be the same string — `MQTT.cpp:815` builds the topic out of the very
+/// `channelId` it puts in the envelope).
+///
+/// Firmware's value is `channels.getGlobalId(chIndex)`: the channel's configured
+/// **name**, so the same channel has the same topic level on every gateway that
+/// names it the same. Ours is the name of the row whose key opened the frame
+/// (`[channel] name`), which is the closest thing this daemon has to firmware's
+/// channel list — with two honest gaps:
+///
+/// * a frame we could **not** decrypt has no name anywhere, only the header hash,
+///   so the topic says `0x78` rather than pretending to know what it is called;
+/// * a name that cannot be an MQTT topic level — `#`, `+`, `/`, whitespace or a
+///   NUL — is replaced by the hash too. That catches our own built-in row's label
+///   (`default #1`): a `#` in a topic is a wildcard to every subscriber, so a
+///   channel named that would make this gateway's traffic answer a stranger's
+///   subscription. A hash is always safe and always true.
+fn channel_level(row: &crate::server::SnoopEntry) -> Option<String> {
+    let named = row
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.chars().all(topic_safe));
+    match named {
+        Some(name) => Some(name.to_string()),
+        None => row
+            .channel_hash
+            .map(|hash| format!("0x{hash:02X}"))
+            .or_else(|| row.channel.clone()),
+    }
+}
+
+/// Whether a character may appear in one MQTT topic level (§4.7: a level is any
+/// UTF-8 string with no `/` and no wildcard, and a NUL would end the C string this
+/// codec writes).
+fn topic_safe(c: char) -> bool {
+    !matches!(c, '/' | '#' | '+' | '\0') && !c.is_whitespace()
+}
+
+/// The header's node number out of the snoop row's hex string (`"40893FB6"`).
+///
+/// The row stores hex because that is what the console and `/api/snoop` print; the
+/// envelope needs the number, and `from`/`to`/`id` are exactly the three values a
+/// protobuf `fixed32` carries.
+fn node_num(text: &Option<String>) -> Option<u32> {
+    u32::from_str_radix(text.as_deref()?, 16).ok()
 }
 
 /// One heard frame as it goes on the bus.
@@ -924,6 +1190,46 @@ fn sleep_until_stop(stop: &Stop, wait: Duration) -> bool {
 /// One connection: CONNECT, the retained online record, the tick loop, the
 /// retained offline record and DISCONNECT.
 fn session(ses: &mut Session, broker: &MqttAddr, password: Option<&str>) -> Result<()> {
+    let (mut writer, mut reader) = connect(ses, broker, password)?;
+    let status_topic = format!("{}/status", ses.root);
+
+    while ses.tick(&mut writer, &mut reader)? {
+        std::thread::sleep(TICK);
+    }
+
+    // Goodbye, said *before* DISCONNECT so the broker does not publish the Will on
+    // top of our own statement of what just happened.
+    let offline = offline_status(&ses.radio, &ses.client_id, unix_now(), Why::Clean);
+    let _ = ses.publish(
+        &mut writer,
+        &mut reader,
+        &status_topic,
+        offline.as_bytes(),
+        true,
+    );
+    let _ = writer.write_all(&proto::Disconnect.encode());
+    let _ = writer.flush();
+    ses.shared.set_bus(ses.bus_view(
+        false,
+        Some("the run stopped, and the good-bye reached the broker"),
+    ));
+    ses.shared.push("mqtt", "publisher: disconnected cleanly");
+    Ok(())
+}
+
+/// The half of [`session`] that ends with a live session: the socket, the CONNACK,
+/// the retained `online` record, and both ring cursors parked at the newest row.
+///
+/// It is a separate function so a test can stand between the handshake and the
+/// loop — push a hearing into `Shared` *after* the cursors were parked and drive
+/// one [`Session::tick`]. That is the only way to grade what one frame becomes on
+/// the wire, which is the whole question the two formats differ on. `session` is
+/// still the only caller in production, so the order cannot drift.
+fn connect(
+    ses: &mut Session,
+    broker: &MqttAddr,
+    password: Option<&str>,
+) -> Result<(TcpStream, BufReader<TcpStream>)> {
     let stream = TcpStream::connect((broker.host.as_str(), broker.port))
         .with_context(|| {
             format!(
@@ -1015,24 +1321,14 @@ fn session(ses: &mut Session, broker: &MqttAddr, password: Option<&str>) -> Resu
     // The retained online record, before any rows: a subscriber learning we are
     // back should not have to wait for the first frame to arrive.
     let body = ses.status_json(true);
-    ses.publish(&mut writer, &mut reader, &status_topic, &body, true)?;
-
-    while ses.tick(&mut writer, &mut reader)? {
-        std::thread::sleep(TICK);
-    }
-
-    // Goodbye, said *before* DISCONNECT so the broker does not publish the Will on
-    // top of our own statement of what just happened.
-    let offline = offline_status(&ses.radio, &ses.client_id, unix_now(), Why::Clean);
-    let _ = ses.publish(&mut writer, &mut reader, &status_topic, &offline, true);
-    let _ = writer.write_all(&proto::Disconnect.encode());
-    let _ = writer.flush();
-    ses.shared.set_bus(ses.bus_view(
-        false,
-        Some("the run stopped, and the good-bye reached the broker"),
-    ));
-    ses.shared.push("mqtt", "publisher: disconnected cleanly");
-    Ok(())
+    ses.publish(
+        &mut writer,
+        &mut reader,
+        &status_topic,
+        body.as_bytes(),
+        true,
+    )?;
+    Ok((writer, reader))
 }
 
 #[cfg(test)]
@@ -1129,10 +1425,18 @@ mod tests {
             channel_hash: Some(0x78),
             from: Some("40893fb6".into()),
             to: Some("ffffffff".into()),
+            id: Some("1a2b3c4d".into()),
             portnum: text.map(|_| 1),
             text: text.map(String::from),
             rssi: Some(-55),
             snr: Some(12.5),
+            hops: Some(5),
+            hop_start: Some(7),
+            // The two fields the API never serves, filled because the firmware
+            // shape is what reads them: the bytes as heard, and the bytes a key
+            // opened them to.
+            raw: Some(vec![0xa7, 0x11, 0x00, 0x42, 0xff, 0x01]),
+            decoded_payload: text.map(|t| t.as_bytes().to_vec()),
             ..Default::default()
         }
     }
@@ -1159,14 +1463,280 @@ mod tests {
         assert_eq!(none["text"], serde_json::Value::Null);
     }
 
+    /// The firmware shape's routing and its refusals, with no socket involved.
+    ///
+    /// The **bytes** are pinned where they belong — `rr-meshtastic::envelope`'s own
+    /// tests grade them against the official python `mqtt_pb2`. What this module
+    /// owns, and what is asserted here, is which topic a hearing goes to and which
+    /// hearings must not be put there at all.
+    #[test]
+    fn a_firmware_uplink_names_the_channel_and_refuses_what_it_cannot_carry() {
+        let fw = |encryption: bool, gateway: Option<&str>| {
+            let cfg = Mqtt {
+                encryption,
+                ..mqtt("tcp://127.0.0.1:1883")
+            };
+            Session::new(
+                &cfg,
+                Arc::new(Shared::new("primary", Vec::new())),
+                "primary",
+                false,
+                "127.0.0.1:1883".into(),
+                Stop::default(),
+                gateway.map(String::from),
+            )
+            .expect("a session")
+        };
+        let sealed = fw(true, Some("!f00d1a2b"));
+        let heard = snoop_row(Some("cad scan alpha"));
+        let raw = heard.raw.clone().expect("the bytes as heard");
+
+        // `MQTT.cpp:406` builds `<root>/2/e/` and `:815` appends the channel id and
+        // the gateway's node id — with the *name*, because that is what
+        // `channels.getGlobalId()` returns.
+        let (topic, bytes) = sealed
+            .envelope_for(&heard)
+            .expect("a frame this shape carries");
+        assert_eq!(topic, "rustrepeater/2/e/dmb/!f00d1a2b");
+        assert_eq!(bytes[0], 0x0a, "field 1 (`packet`), length-delimited");
+        assert!(
+            bytes.windows(3).any(|w| w == b"dmb"),
+            "the channel id is in the envelope too: {bytes:02x?}"
+        );
+        assert!(
+            bytes.windows(9).any(|w| w == b"!f00d1a2b"),
+            "and so is the gateway id: {bytes:02x?}"
+        );
+        assert!(
+            bytes.windows(raw.len()).any(|w| w == raw),
+            "`encryption` on means the ciphertext goes up exactly as it was heard"
+        );
+
+        // A frame no key opened still goes up in this shape — with no name to
+        // build a topic from, its hash is the level.
+        let deaf = snoop_row(None);
+        let (topic, _) = sealed
+            .envelope_for(&deaf)
+            .expect("the encrypted variant needs no key");
+        assert_eq!(topic, "rustrepeater/2/e/0x78/!f00d1a2b");
+
+        // …and with `encryption` off, firmware publishes the decoded packet **or
+        // nothing at all** (`MQTT.cpp` returns and logs "nothing, pkt not
+        // decrypted"). This is the half people expect to be the other way round.
+        let open = fw(false, Some("!f00d1a2b"));
+        assert_eq!(open.envelope_for(&deaf).err(), Some("not_decrypted"));
+        let (topic, bytes) = open.envelope_for(&heard).expect("the decoded variant");
+        assert_eq!(topic, "rustrepeater/2/e/dmb/!f00d1a2b");
+        assert!(
+            !bytes.windows(raw.len()).any(|w| w == raw),
+            "the ciphertext is not what went up: {bytes:02x?}"
+        );
+        let text = "cad scan alpha";
+        assert!(
+            bytes.windows(text.len()).any(|w| w == text.as_bytes()),
+            "the opened payload is: {bytes:02x?}"
+        );
+
+        // Three refusals, each a sentence the skip tally prints.
+        let mut mc = heard.clone();
+        mc.protocol = "meshcore".into();
+        assert_eq!(
+            sealed.envelope_for(&mc).err(),
+            Some("meshcore"),
+            "a MeshCore frame in a tree a Meshtastic client subscribes to would \
+             lie about who sent it"
+        );
+        assert_eq!(
+            fw(true, None).envelope_for(&heard).err(),
+            Some("no_gateway_id"),
+            "no id, no truthful topic"
+        );
+        let mut headerless = heard.clone();
+        headerless.raw = None;
+        assert_eq!(
+            sealed.envelope_for(&headerless).err(),
+            Some("no_ciphertext")
+        );
+
+        // A name that cannot be one topic level is replaced by the hash. `#` is a
+        // wildcard to every subscriber, and the built-in row's own label is
+        // `default #1`, so this is not hypothetical.
+        let mut weird = heard.clone();
+        weird.channel = Some("default #1".into());
+        let (topic, _) = sealed.envelope_for(&weird).expect("a hash is always safe");
+        assert_eq!(topic, "rustrepeater/2/e/0x78/!f00d1a2b");
+        let mut blank = heard;
+        blank.channel = Some("  ".into());
+        let (topic, _) = sealed.envelope_for(&blank).expect("so is a blank one");
+        assert_eq!(topic, "rustrepeater/2/e/0x78/!f00d1a2b");
+    }
+
+    /// What one hearing becomes on the wire, in each format.
+    ///
+    /// The stub broker is the instrument because the question is *bytes and topic*,
+    /// and the connection is split from the loop ([`connect`]) so the hearing can
+    /// arrive **after** the cursors were parked — the real order, and the only way
+    /// a frame reaches the wire in a test.
+    #[test]
+    fn one_hearing_is_an_envelope_in_the_firmware_shape_and_a_row_in_json() {
+        for format in [BusFormat::Firmware, BusFormat::Json] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            let port = listener.local_addr().expect("its address").port();
+            let broker = stub_broker(listener);
+
+            let shared = Arc::new(Shared::new("primary", Vec::new()));
+            let cfg = Mqtt {
+                topic_root: "shape".into(),
+                format: format.as_str().into(),
+                ..mqtt(&format!("127.0.0.1:{port}"))
+            };
+            let mut ses = Session::new(
+                &cfg,
+                shared.clone(),
+                "primary",
+                false,
+                format!("127.0.0.1:{port}"),
+                Stop::default(),
+                Some("!f00d1a2b".into()),
+            )
+            .expect("a session");
+            let (mut writer, mut reader) = connect(
+                &mut ses,
+                &crate::config::MqttAddr {
+                    host: "127.0.0.1".into(),
+                    port,
+                },
+                None,
+            )
+            .expect("a connection");
+
+            shared.push_snoop(snoop_row(Some("cad scan alpha")));
+            ses.tick(&mut writer, &mut reader).expect("one tick");
+            writer
+                .write_all(&proto::Disconnect.encode())
+                .expect("the test ends the session");
+            writer.flush().ok();
+
+            let told = broker.join().expect("the stub broker");
+            // The two periodic rows are the same in both formats and are not what
+            // this grades, so they are out of the way of the one row that is.
+            let frames: Vec<&(String, bool, Vec<u8>)> = told
+                .published
+                .iter()
+                .filter(|(topic, ..)| topic != "shape/status" && topic != "shape/metrics")
+                .collect();
+            assert_eq!(
+                frames.len(),
+                1,
+                "{format:?}: exactly one row for one hearing: {:?}",
+                told.published.iter().map(|(t, ..)| t).collect::<Vec<_>>()
+            );
+            let (topic, retain, payload) = (&frames[0].0, frames[0].1, &frames[0].2);
+            match format {
+                BusFormat::Firmware => {
+                    assert_eq!(topic, "shape/2/e/dmb/!f00d1a2b");
+                    // Firmware publishes the envelope with retain=false (`MQTT.cpp`
+                    // hands `false` for every queue entry): a stale frame that a
+                    // late subscriber received on connect would be read as fresh
+                    // traffic on the air.
+                    assert!(!retain, "a heard frame is never retained");
+                    assert_eq!(payload[0], 0x0a, "a protobuf, not JSON");
+                }
+                BusFormat::Json => {
+                    assert_eq!(topic, "shape/rx");
+                    assert!(!retain);
+                    let row: serde_json::Value =
+                        serde_json::from_slice(payload).expect("our own JSON row");
+                    assert_eq!(row["text"], serde_json::Value::Null, "no key asked");
+                    assert_eq!(row["channel"], "dmb");
+                    assert_eq!(row["seq"], 1, "the snoop ring's own cursor");
+                }
+            }
+            assert!(
+                told.text("shape/status")
+                    .iter()
+                    .any(|(retain, body)| *retain && body.contains("\"online\":true")),
+                "the retained online record is ours in both formats: {:?}",
+                told.text("shape/status")
+            );
+            // And the periodic counter row describes the shape it is riding with,
+            // so an operator reading either one learns which tree to subscribe to.
+            let metrics = told.text("shape/metrics");
+            let row: serde_json::Value =
+                serde_json::from_str(&metrics[0].1).expect("the metrics row");
+            assert_eq!(row["bus"]["format"], format.as_str());
+            assert_eq!(
+                row["bus"]["topics"],
+                if format == BusFormat::Firmware {
+                    "2/e"
+                } else {
+                    "rx"
+                }
+            );
+        }
+    }
+
+    /// A firmware-shaped run with nothing to say publishes nothing on `2/e/` and
+    /// says why in its own metrics row — the difference between a quiet air and a
+    /// shape that cannot carry what was heard.
+    #[test]
+    fn the_skips_that_keep_2e_empty_are_counted_not_dropped() {
+        let shared = Arc::new(Shared::new("primary", Vec::new()));
+        let cfg = Mqtt {
+            topic_root: "quiet".into(),
+            ..mqtt("tcp://127.0.0.1:1883")
+        };
+        let mut ses = Session::new(
+            &cfg,
+            shared.clone(),
+            "primary",
+            false,
+            "127.0.0.1:1883".into(),
+            Stop::default(),
+            // A run whose file names no `[device] node_id`, `[mqtt] gateway_id` or
+            // existing `[nodeinfo]` key: `start()` resolves that chain and hands
+            // the answer here, and this is the `None` it hands.
+            None,
+        )
+        .expect("a session");
+        assert_eq!(ses.format, BusFormat::Firmware, "the default shape");
+        assert!(ses.gateway.is_none(), "a default config names no node id");
+
+        // Every reason in one walk, so the tally is the whole story.
+        ses.skips.insert("no_gateway_id", 4);
+        ses.skips.insert("meshcore", 2);
+        let row: serde_json::Value =
+            serde_json::from_str(&ses.metrics_json()).expect("our own metrics row");
+        assert_eq!(row["bus"]["format"], "firmware");
+        assert_eq!(row["bus"]["encryption"], true);
+        assert_eq!(row["bus"]["topics"], "2/e");
+        assert_eq!(row["bus"]["gateway"], serde_json::Value::Null);
+        assert_eq!(row["bus"]["skipped"]["no_gateway_id"], 4);
+        assert_eq!(row["bus"]["skipped"]["meshcore"], 2);
+    }
+
     /// What a stub broker saw, in the order it arrived on the wire.
     struct Told {
-        /// `(topic, retain, payload)` for every PUBLISH, oldest first.
-        published: Vec<(String, bool, String)>,
+        /// `(topic, retain, payload)` for every PUBLISH, oldest first. The payload
+        /// is bytes, not a `String`: in the firmware shape a PUBLISH's payload is a
+        /// protobuf, and a `from_utf8_lossy` on the way in would replace the very
+        /// bytes the test exists to grade.
+        published: Vec<(String, bool, Vec<u8>)>,
         /// The CONNECT's own bytes, because our codec is a client's and does not
         /// parse one (§2.2.1 has `decode` report it as `Other { kind: 1 }`).
         connect: Vec<u8>,
         saw_disconnect: bool,
+    }
+
+    impl Told {
+        /// One publish's payload as text, for the rows that are JSON.
+        fn text(&self, topic: &str) -> Vec<(bool, String)> {
+            self.published
+                .iter()
+                .filter(|(t, ..)| t == topic)
+                .map(|(_, retain, bytes)| (*retain, String::from_utf8_lossy(bytes).into_owned()))
+                .collect()
+        }
     }
 
     /// A broker that does nothing but listen: answer the CONNECT, record every
@@ -1219,11 +1789,7 @@ mod tests {
                                 .expect("PUBACK");
                             writer.flush().ok();
                         }
-                        told.published.push((
-                            p.topic,
-                            p.retain,
-                            String::from_utf8_lossy(&p.payload).into_owned(),
-                        ));
+                        told.published.push((p.topic, p.retain, p.payload));
                     }
                     // §3.14: only a client sends DISCONNECT, so an unnamed type 14
                     // is the session ending on purpose rather than on the floor.
@@ -1269,6 +1835,10 @@ mod tests {
             false,
             format!("127.0.0.1:{port}"),
             stop.clone(),
+            // JSON shape on purpose: this test is about the order of the goodbye,
+            // and `json` is the format that publishes something for every hearing,
+            // so a `2/e/` skip could not be mistaken for the ordering under test.
+            None,
         )
         .expect("session");
         stop.request();
@@ -1290,11 +1860,7 @@ mod tests {
             "the CONNECT pinned its Last Will on the status topic: {connect}"
         );
 
-        let status: Vec<&(String, bool, String)> = told
-            .published
-            .iter()
-            .filter(|(topic, ..)| topic == "gbye/status")
-            .collect();
+        let status = told.text("gbye/status");
         assert_eq!(
             status.len(),
             2,
@@ -1302,17 +1868,17 @@ mod tests {
         );
         // Both retained: this topic *is* the answer to "is it up", asked at any
         // moment, including after the run is over (fact 40).
-        assert!(status[0].1 && status[1].1, "both status rows are retained");
+        assert!(status[0].0 && status[1].0, "both status rows are retained");
         assert!(
-            status[0].2.contains("\"online\":true"),
+            status[0].1.contains("\"online\":true"),
             "the first says online: {}",
-            status[0].2
+            status[0].1
         );
         assert!(
-            status[1].2.contains("\"online\":false")
-                && status[1].2.contains("\"reason\":\"clean\""),
+            status[1].1.contains("\"online\":false")
+                && status[1].1.contains("\"reason\":\"clean\""),
             "the goodbye is the clean record, not the Will's wording: {}",
-            status[1].2
+            status[1].1
         );
         // And it is the last thing said: nothing may follow the goodbye, because
         // anything that does has raced past the DISCONNECT into a closed session.

@@ -706,7 +706,7 @@ fn field_bytes(out: &mut Vec<u8>, number: u32, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
-fn varint(mut value: u64) -> Vec<u8> {
+pub(crate) fn varint(mut value: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     loop {
         let byte = u8::try_from(value & 0x7f).unwrap_or(0);

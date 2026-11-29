@@ -114,6 +114,20 @@ pub struct NodeInfo {
     now_epoch: u64,
 }
 
+/// The node number an **existing** `[nodeinfo]` key implies, without creating
+/// one. `Mqtt::gateway_id` needs a gateway identity for the firmware uplink
+/// topic, and a publisher thread must not be the thing that writes a private
+/// key on a run that only meant to listen (the scan loop owns key creation).
+pub fn existing_node_num(cfg: &Config) -> Option<u32> {
+    if !cfg.nodeinfo.enabled {
+        return None;
+    }
+    let path = cfg.nodeinfo.key_path(cfg.state.path.as_deref());
+    let text = std::fs::read_to_string(path).ok()?;
+    let secret = identity::parse_secret_text(&text)?;
+    Some(Identity::from_secret(secret).node_num())
+}
+
 impl NodeInfo {
     /// Load the key the config names, creating it (and only it) on first use.
     ///

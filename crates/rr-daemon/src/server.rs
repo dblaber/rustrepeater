@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -217,6 +217,24 @@ pub struct SnoopEntry {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hops: Option<u8>,
+    /// The header's `hop_start`, when the frame carried one. `hops` alone says
+    /// how far it may still travel; with this the reader can say how far it has
+    /// come (`hops` counts down, this does not).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hop_start: Option<u8>,
+    /// The ciphertext exactly as it was heard, for a Meshtastic frame with a
+    /// header: the bytes after the 16-byte radio header. **Never served** — it
+    /// is on the ring so the MQTT publisher can put the frame on the bus the way
+    /// firmware does, as `ServiceEnvelope.packet.encrypted`. What the API carries
+    /// is what we could read, not a blob nobody asked for.
+    #[serde(skip_serializing)]
+    pub raw: Option<Vec<u8>>,
+    /// The bytes a channel key opened the frame to, when one did (the AES-CTR
+    /// plaintext, before it is shown as lossy text). **Never served** for the
+    /// same reason as [`SnoopEntry::raw`]: it exists for the bus's `decoded`
+    /// variant, which an operator only gets by turning `encryption` off.
+    #[serde(skip_serializing)]
+    pub decoded_payload: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -580,6 +598,28 @@ pub struct BusView {
     /// Whether decoded message text goes on the bus. The one field here that
     /// changes what leaves the building, so it is stated rather than implicit.
     pub plaintext: bool,
+    /// The bus shape in effect: `"firmware"` (a binary `ServiceEnvelope` per heard
+    /// Meshtastic frame on `<root>/2/e/<channel>/!<gateway>`) or `"json"` (this
+    /// project's own rows). A subscriber needs it to interpret *anything* it reads
+    /// from this run, and one broker gets one shape. `None` means there is no
+    /// `[mqtt]` table to read it from — the build's default is not this run's
+    /// answer to a file that says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Firmware's `encryption_enabled`, the app's "Send encrypted packets to MQTT":
+    /// on means frames go up as the ciphertext they arrived with, off means only a
+    /// frame this daemon could decrypt goes up at all. Like [`BusView::plaintext`],
+    /// it changes what leaves the building, so it is stated, not implied by a topic.
+    /// Only `format = "firmware"` acts on it; `json` rows carry no payload unless
+    /// [`BusView::plaintext`] is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<bool>,
+    /// The node id the uplink topics end with and every envelope's `gateway_id`
+    /// carries. `None` is a real answer with a real consequence: a firmware-shaped
+    /// run with no gateway node id publishes no heard frames, and [`BusView::note`]
+    /// says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
     /// Unix seconds of the current connection; `now - sinceEpoch` is how long it
     /// has been up. `None` while nothing is connected.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -594,6 +634,19 @@ pub struct BusView {
     /// so a broker that flapped overnight is still visible in the morning.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Frames this run's `[mqtt] format` could not put on the bus, by reason —
+    /// `meshcore`, `no_gateway_id`, `no_channel_name`, `no_ciphertext`,
+    /// `not_decrypted`, `ring_wrap` (`docs/mqtt.md`). Sparse on purpose: a reason
+    /// that has not happened is absent rather than a zero, because a `meshcore: 0`
+    /// would read as a claim that no MeshCore air was scanned.
+    ///
+    /// This is the API's copy of the tally the `<root>/metrics` row carries, and
+    /// only the publisher builds either, because `[mqtt] format` is what decides a
+    /// frame cannot go up — and a reader cannot tell an empty `2/e/` tree from a
+    /// quiet band (fact 21). Absent for a run that never started a publisher
+    /// thread: no decision was made there, so there is nothing to count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<BTreeMap<String, u64>>,
 }
 
 impl BusView {
@@ -631,6 +684,11 @@ impl Default for BusView {
             topic_root: None,
             qos: 0,
             plaintext: false,
+            // Both belong to a `[mqtt]` table. A row for a run that has none must
+            // not read as a configuration the file never asked for.
+            format: None,
+            encryption: None,
+            gateway: None,
             since_epoch: None,
             publishes: 0,
             // Not "there is no [mqtt] table": the engine pushes the real answer a
@@ -638,6 +696,7 @@ impl Default for BusView {
             // before that, and it must not be readable as a configuration.
             note: Some("this run has not reported its bus state yet".into()),
             last_error: None,
+            skipped: None,
         }
     }
 }
@@ -1345,6 +1404,16 @@ mod tests {
             "nothing to name before a connection: {}",
             v["data"]["mqtt"]
         );
+        // And no format either: a run with no `[mqtt]` table deserialises to the
+        // same defaults as one that asks for the firmware shape, so a row that
+        // claimed a format would report a configuration that was never made.
+        for field in ["format", "encryption", "gateway"] {
+            assert!(
+                v["data"]["mqtt"].get(field).is_none(),
+                "`{field}` belongs to a run that configured a bus: {}",
+                v["data"]["mqtt"]
+            );
+        }
 
         // A row pushed by the publisher, and a publish count that comes from the
         // counter rather than the stored row — the connection row is written on
@@ -1360,6 +1429,12 @@ mod tests {
             since_epoch: Some(1_700_000_000),
             publishes: 0,
             note: None,
+            skipped: None,
+            // The firmware shape's own three fields: a row that says a publisher is
+            // connected has to say what it is putting on the wire.
+            format: Some("firmware".into()),
+            encryption: Some(true),
+            gateway: Some("!f00d1a2b".into()),
             last_error: Some(
                 "broker refused the connection: bad user name or password (code 4)".into(),
             ),
@@ -1372,6 +1447,9 @@ mod tests {
         assert_eq!(v["data"]["mqtt"]["topic_root"], "rustrepeater/primary");
         assert_eq!(v["data"]["mqtt"]["qos"], 1);
         assert_eq!(v["data"]["mqtt"]["plaintext"], false);
+        assert_eq!(v["data"]["mqtt"]["format"], "firmware");
+        assert_eq!(v["data"]["mqtt"]["encryption"], true);
+        assert_eq!(v["data"]["mqtt"]["gateway"], "!f00d1a2b");
         assert!(
             v["data"]["mqtt"]["last_error"]
                 .as_str()

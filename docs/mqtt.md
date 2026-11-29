@@ -34,12 +34,27 @@ topic_root = "rustrepeater"        # first level of every topic this run publish
 # client_id = "rustrepeater-bench" # default: rustrepeater-<radio>
 # username = "rustrepeater"
 # password_env = "RR_MQTT_PASSWORD"
+format = "firmware"                # "firmware" (Meshtastic's own shape) or "json"
+encryption = true                  # firmware format: forward ciphertext as heard
+# gateway_id = "!aabbccdd"         # firmware format: who heard it; default [device] node_id
 qos = 0                            # 0 (fire and forget) or 1 (PUBACK)
 keepalive_s = 30
 status_interval_s = 30             # how often the retained status is refreshed
 metrics_interval_s = 60            # 0 turns the metrics topic off
 plaintext = false                  # decoded text stays in the daemon
 ```
+
+Two formats, because two kinds of consumer ask for this feed. **`firmware`** (the
+default) puts the frames this radio hears on the bus in exactly the shape Meshtastic's
+own firmware does — the same topic levels, the same binary `ServiceEnvelope`, the same
+encrypted-as-heard payload — so `meshtastic --mqtt-address …` and MeshMonitor attach to
+a rustrepeater gateway and work. **`json`** is this project's own topic set: text
+payloads, every airframe including MeshCore, fields named for a dashboard. They differ
+in one more way than the encoding: `firmware` carries only what the program on the
+other end was written to parse, `json` carries everything this radio heard. Both are
+live in one daemon; a run picks one for its frame feed and always publishes its own
+`status`, `tx` and `metrics` rows as JSON, because no firmware consumer cares about a
+duty budget and a dashboard cannot read a `ServiceEnvelope`.
 
 `cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.mqtt.toml` is
 the template run; `mosquitto_sub -h 127.0.0.1 -t 'rustrepeater/#' -v` is how you
@@ -49,6 +64,28 @@ then says so once per episode, see *Connecting*):
 
 ```
 mqtt: publishing to 127.0.0.1:1883 as "rustrepeater-primary" — rustrepeater/status (retained), rustrepeater/rx, rustrepeater/tx, rustrepeater/metrics · qos 0 · plaintext off (decoded text stays in the daemon)
+```
+
+in `json` format, and in `firmware` format:
+
+```
+mqtt: publishing to mqtt.patinhas.example:1883 as "rustrepeater-primary" — msh/US/NY/2/e/<channel>/!24680bdf as binary ServiceEnvelope, msh/US/NY/status (retained), msh/US/NY/tx, msh/US/NY/metrics · qos 0 · as heard — every frame this daemon decoded goes up as the ciphertext it arrived with; one it could not open publishes nothing, as firmware does
+```
+
+Two more lines exist in `firmware` format, each printed only when it is true. A plan
+that also scans MeshCore says so, because a broker fed by this bench then receives one
+airframe and not two:
+
+```
+mqtt: format = "firmware" uplinks Meshtastic frames only; this plan also scans MeshCore, and those rows exist only in format = "json"
+```
+
+and a run with no gateway node id says the louder thing — that it will put **no heard
+frames** on the bus (see *Who is `gateway_id`*), rather than leaving a broker that looks
+idle:
+
+```
+mqtt: format = "firmware" and no gateway node id — this run publishes its status, its transmits and its counters, and no heard frames. Set [mqtt] gateway_id or [device] node_id.
 ```
 
 and a config that cannot publish is refused rather than half-tried — and a refusal
@@ -75,15 +112,143 @@ nothing at all.
 | `topic_root` empty, containing `+`/`#`, starting with `$`, or containing whitespace | a *published* topic may not contain a wildcard (those are subscription filters — the broker drops the message rather than the config), and `$SYS/…` is the broker's own namespace |
 | `status_interval_s = 0` | that topic is retained, so it has to be refreshed on a timer. `metrics_interval_s = 0` is fine: that one is not retained |
 | `password_env` naming an unset (or empty) variable | refused by `mqtt::start` at startup, not by `validate` — deliberately: `validate` runs on every candidate the API is handed, and a posted candidate is not this process's environment, so judging a variable name against it would refuse a file that is fine on the machine that boots it. Either way it is an error, not a silent downgrade to an anonymous connect — that failure would look like a wrong password, the last thing to suspect |
+| `format` anything but `firmware` or `json` | a typo like `"meshtastic-firmware"` would otherwise arm the *default* and put a shape on the broker the operator did not ask for. `meshtastic` is accepted as a spelling of `firmware`, because that is what the shape is called in the wild |
+| `gateway_id` that is not a node number | it is the last level of every `2/e/` topic and the `gateway_id` a client reads as a node, so it has to be a node number: `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42`. `!notanode` would list a node no client can resolve |
+| `encryption = false` with `format = "json"` | not a refusal, and worth knowing: `encryption` is the *firmware* uplink's variant switch. In `json` format the decoded text is `plaintext`'s decision, and the snoop row carries it either way |
+
+## The firmware frame shape (`format = "firmware"`)
+
+Meshtastic's own MQTT client — the one in firmware, and the one `meshtastic --mqtt-address`,
+MeshMonitor and every `paho` subscriber in the wild are written against — puts a heard
+packet on the bus as a **binary protobuf** on a topic whose last two levels are the
+channel and the gateway's node id. This section is that contract, and every line of it
+is read out of `references/firmware/src/mqtt/MQTT.cpp` at the pinned SHA, not inferred
+from a broker capture.
+
+```
+<root>/2/e/<channel-id>/<gateway-node-id>
+msh/US/NY/2/e/dmb/!24680bdf
+```
+
+| level | where it comes from | firmware |
+| --- | --- | --- |
+| `<root>` | `[mqtt] topic_root`, or `msh/US/` + the region from `[slot]`'s band when the root is unset | `MQTT.cpp:407` builds `cryptTopic = root + "/2/e/"` |
+| `2/e/` | fixed | the same literal; `2` is the protobuf-portable-service format version and `e` the encrypted variant |
+| `<channel-id>` | the armed channel's **name**, else the preset's display name, else `Custom` | `channels.getGlobalId(chIndex)`, or `"PKI"` for a PKC packet |
+| `<gateway-node-id>` | who heard it — see *Who is `gateway_id`* | `nodeDB->getNodeId()`, i.e. this gateway's own id, not the sender's |
+
+`retained` is `false`, as it is in firmware: a held frame would be replayed to every new
+subscriber as if it had just been heard.
+
+The payload is `meshtastic.ServiceEnvelope`, hand-encoded in
+`crates/rr-meshtastic/src/envelope.rs` (no protobuf dependency):
+
+| message | field | number | wire | ours |
+| --- | --- | --- | --- | --- |
+| `ServiceEnvelope` | `packet` | 1 | length-delimited | always |
+| | `channel_id` | 2 | string | always |
+| | `gateway_id` | 3 | string | always |
+| `MeshPacket` | `from`, `to` | 1, 2 | `fixed32` | as heard |
+| | `channel` | 3 | `uint32` | **absent** — see deviation 1 |
+| | `decoded` / `encrypted` | 4 / 5 | oneof-ish | exactly one |
+| | `id` | 6 | `fixed32` | as heard |
+| | `rx_time` | 7 | `fixed32` | when measured |
+| | `rx_snr` | 8 | `float` (4 bytes) | when measured |
+| | `hop_limit`, `hop_start` | 9, 15 | `uint32` | when read |
+| | `rx_rssi` | 12 | `int32` (ten-byte varint when negative) | when measured |
+| `Data` | `portnum` | 1 | `enum` | `decoded` branch |
+| | `payload` | 2 | bytes | `decoded` branch |
+
+### The encryption switch, which is not a "publish more" switch
+
+`[mqtt] encryption` is firmware's `Encryption Enabled` + `Send encrypted packets to
+mqtt` pair, and it chooses **which variant goes up**:
+
+| `encryption` | what goes up | firmware |
+| --- | --- | --- |
+| `true` (default) | `packet.encrypted` — the AES-CTR payload **verbatim as heard**, not decrypted, not re-encrypted | `mp_encrypted` |
+| `false` | `packet.decoded` — `portnum` plus the opened payload | `mp_decoded`, after `coerceNodeInfoUserId` |
+
+And in **both** settings, a frame this daemon could not decrypt publishes **nothing**.
+`Router.cpp:1650` publishes a heard packet only when `decodedState == DECODE_SUCCESS`,
+and `MQTT.cpp:800` returns early with "nothing, pkt not decrypted". So the default is
+the *narrower* of the two intuitions about "encrypted": it forwards the ciphertext of a
+frame whose PSK this radio holds, and stays silent about a frame it cannot open. That is
+what the operator's client expects — an MQTT bridge that uplinked undecryptable frames
+would fill a client's `2/e/` subscription with envelopes its own PSK cannot open either.
+
+### Deviations, and why
+
+1. **`packet.channel` (the index) is absent.** Firmware's value is a position in *its
+   own* `channels[]` array. A gateway holding one key cannot know the sender's array, and
+   a made-up index is a fact about a device we are not. Consumers select on
+   `channel_id`, which is the string in the topic anyway. A decoder reads it as `0`.
+2. **The channel level is a name we cannot always use.** `topic_safe` refuses anything
+   MQTT itself refuses or splits — an empty name, whitespace, `#`, `+`, `/`, NUL — and
+   falls back to `0xhh` of the on-air channel hash. Firmware's `getGlobalId` returns a
+   preset display name or `Custom` for an unnamed channel, so the two only diverge for a
+   name that would break the topic.
+3. **MeshCore frames are not uplinked.** There is no `ServiceEnvelope` for them; those
+   rows exist only in `json` format. A run whose plan scans both airs says this at startup.
+4. **`status`, `tx`, `metrics` and the `gap` row stay this project's JSON** in either
+   format. They are not mesh traffic, and a firmware consumer has no schema for a duty
+   budget. `tx` is still, as ever, only on-air receipts (fact 39).
+5. **Unmeasured fields are absent, never `0`.** A failed `GetPacketStatus` read leaves
+   `rx_snr`/`rx_rssi` out rather than writing a 0 dBm that a dashboard would plot.
+   Proto3 suppresses the difference on the wire; the rule matters for why a row was skipped.
+6. **No PKI path.** Firmware also uplinks `2/e/PKI/+` for a PKC-encrypted packet. This
+   build does not do PKC decryption, so it has no `pki_encrypted` rows to write, and it
+   does not subscribe to `2/e/` at all (the bridge is a publisher).
+7. **No nodeinfo coercion.** Firmware rewrites a `NODEINFO_APP` payload's `user` field
+   before uplinking (`coerceNodeInfoUserId`) to work around a firmware-side encoding
+   quirk. We uplink the packet we decoded, byte-identical to the air frame.
+
+### A frame that cannot go up is counted
+
+Six reasons a `firmware`-shape frame stays in the daemon, each with a name, each
+incrementing a counter that is published in the `bus` block of the `<root>/metrics` row
+and answered by `GET /api/status`:
+
+| `skipped` key | the frame |
+| --- | --- |
+| `meshcore` | not Meshtastic air (only counted when the format is `firmware`) |
+| `no_gateway_id` | nothing to put in the topic's last level and `gateway_id` |
+| `no_channel_name` | the row carries neither a usable channel name nor a channel hash — a header we could not fully read |
+| `no_ciphertext` | `encryption = true` and no raw payload was kept for the row |
+| `not_decrypted` | `encryption = false` and the frame never opened |
+| `ring_wrap` | the snoop ring wrapped over unread rows. The `json` format publishes its `gap` row; the firmware format counts it instead, because `<root>/rx` is not a topic firmware publishes and putting a JSON row there would be our own format leaking into the shape that exists to be interchangeable |
+
+Without this the only symptom of a mis-armed channel is a broker that receives nothing,
+which is indistinguishable from a quiet band (fact 21).
+
+### Who is `gateway_id`
+
+The gateway level is a node id every client on the broker will list, so it is resolved,
+in order:
+
+1. `[mqtt] gateway_id` — `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42` all normalise to
+   `!aabbccdd`;
+2. `[device] node_id`, which is what firmware's `nodeDB` would answer;
+3. the node number that an **existing** `[nodeinfo]` key file implies
+   (`nodeinfo::existing_node_num`, read-only — it never creates a key, because a
+   telemetry thread that generates identity on first read is how a repeater ends up with
+   three node ids);
+4. nothing. The run publishes `status`, `tx` and `metrics`, says so at startup, and
+   `BusView.note` says it afterwards. Inventing an id would put a node on every app's
+   node list that does not exist and cannot be reached.
 
 ## The topic tree
+
+The frame feed is the only row whose shape depends on `format`. The other three are
+identical in both formats: they are this daemon's own account of itself, not mesh
+traffic, and a Meshtastic consumer has no schema for a duty budget.
 
 | topic | retained | one message is |
 | --- | --- | --- |
 | `<root>/status` | **yes** | the run's whole account of itself, refreshed every `status_interval_s` and rewritten by the broker's Last Will if this process dies |
-| `<root>/rx` | no | one frame the PHY reported, decoded or not |
+| `<root>/rx` | no | **`json` format only** — one frame the PHY reported, decoded or not, both airframes. In `firmware` format the frames are on `<root>/2/e/<channel>/<node>` instead, as binary protobuf |
 | `<root>/tx` | no | one transmit this radio put on the air |
-| `<root>/metrics` | no | the counter and gauge snapshot, every `metrics_interval_s` |
+| `<root>/metrics` | no | the counter and gauge snapshot, every `metrics_interval_s`, plus the `bus` block that names the frames this format could not uplink |
 
 In a `[[radios]]` fabric every radio runs its own publisher and the radio name goes
 into both the topics and the client id (`Mqtt::root_for`, `Mqtt::client_id_for`):

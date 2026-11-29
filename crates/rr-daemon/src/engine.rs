@@ -2065,24 +2065,28 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         ),
     );
     let mut decoded: Option<(u32, String)> = None;
+    let mut decoded_bytes: Option<Vec<u8>> = None;
     let mut channel_name: Option<String> = None;
     let mut tried_default = false;
+    let mut heard_bytes: Option<Vec<u8>> = None;
     if frame.len() > HEADER_LEN {
         use rr_meshtastic::crypto::{data_decode, encrypt_channel};
         let ct = &frame[HEADER_LEN..];
+        // Kept for the MQTT uplink: firmware's `encryption_enabled` row *is*
+        // these bytes, so a gateway that holds no key can still uplink the air
+        // it hears, and cannot leak a plaintext it never had.
+        heard_bytes = Some(ct.to_vec());
         let open = |k: &crate::config::MtKey| {
             data_decode(&encrypt_channel(&k.psk, h.from, h.id, ct)).map(|(portnum, payload)| {
-                (
-                    portnum,
-                    String::from_utf8_lossy(&payload).trim_end().to_string(),
-                )
+                let text = String::from_utf8_lossy(&payload).trim_end().to_string();
+                (portnum, payload, text)
             })
         };
         // Fast path: the header's hash byte *is* what this key produces for its
         // own name, which is also how a peer's channel is identified when the
         // key is a real secret.
         for k in keys.iter().filter(|k| k.hash == h.channel_hash) {
-            if let Some((portnum, text)) = open(k) {
+            if let Some((portnum, plain, text)) = open(k) {
                 emit(
                     sink,
                     "dec-mt",
@@ -2090,6 +2094,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 );
                 channel_name = Some(k.name.clone());
                 decoded = Some((portnum, text));
+                decoded_bytes = Some(plain);
                 break;
             }
         }
@@ -2104,7 +2109,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 .filter(|k| k.published() && k.hash != h.channel_hash)
             {
                 tried_default = true;
-                if let Some((portnum, text)) = open(k) {
+                if let Some((portnum, plain, text)) = open(k) {
                     emit(
                         sink,
                         "dec-mt",
@@ -2112,6 +2117,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                     );
                     channel_name = Some(k.name.clone());
                     decoded = Some((portnum, text));
+                    decoded_bytes = Some(plain);
                     break;
                 }
             }
@@ -2124,7 +2130,13 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     sn.to = Some(format!("{:08X}", h.to));
     sn.id = Some(format!("{:08X}", h.id));
     sn.hops = Some(h.hop_limit);
+    sn.hop_start = Some(h.hop_start);
     sn.kind = "frame".into();
+    // The two byte vectors exist for the MQTT publisher, which uplinks a Meshtastic
+    // frame the way firmware does: as heard when `encryption` is on, opened when it
+    // is off. Neither is served by the API.
+    sn.raw = heard_bytes;
+    sn.decoded_payload = decoded_bytes;
     // "Nobody's key covers this hash" and "we also tried firmware's published
     // default key and it is not that either" are different things for whoever
     // reads the feed, so the second is said rather than implied.

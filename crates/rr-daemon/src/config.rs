@@ -305,7 +305,38 @@ pub struct Mqtt {
     /// How often the counter snapshot is published. `0` turns that topic off.
     pub metrics_interval_s: u64,
     /// Include decrypted payload text in `rx` messages. See the struct docs.
+    /// Only the `json` format reads this: the firmware format's equivalent is
+    /// `encryption`, because that is the knob firmware itself exposes.
     pub plaintext: bool,
+    /// What goes on the bus.
+    ///
+    /// `"firmware"` (the default) is what a Meshtastic gateway publishes: a
+    /// binary `ServiceEnvelope` protobuf on
+    /// `<topic_root>/2/e/<channel name>/!<gateway node id>`, the only shape a
+    /// stock Meshtastic client, `meshmonitor` or `mesh_web_client` subscribes
+    /// to (`MQTT.cpp:815`). `"json"` is this project's own row set
+    /// (`<root>/<radio>/rx`, human-readable, MeshCore included) — useful to
+    /// `mosquitto_sub`, unreadable by a Meshtastic app.
+    ///
+    /// The two shapes are not mixed on one broker: a consumer that sees both
+    /// cannot tell which is authoritative. `status`/`tx`/`metrics` stay
+    /// ours in either format (`docs/mqtt.md`).
+    pub format: String,
+    /// Firmware's `encryption_enabled`, which the app labels **"Send encrypted
+    /// packets to MQTT"** (`MQTT.cpp:789-802`).
+    ///
+    /// On: every Meshtastic frame this radio hears goes up as the ciphertext it
+    /// arrived with, so the bus carries the air whether or not we hold the key
+    /// — and cannot carry a plaintext we never had. Off: the `decoded`
+    /// variant goes up instead, and a frame this daemon cannot decrypt publishes
+    /// **nothing**, exactly as firmware does.
+    pub encryption: bool,
+    /// The node id the uplink topic and `ServiceEnvelope.gateway_id` carry:
+    /// `!f00d1a2b` or bare hex. Defaults to the identity this run transmits as
+    /// (`[nodeinfo]`'s node number, else `[device] node_id`): a gateway has
+    /// to name itself, and a `2/e/` topic whose last level was invented is a
+    /// phantom node on everybody's node list.
+    pub gateway_id: Option<String>,
 }
 
 impl Default for Mqtt {
@@ -323,8 +354,63 @@ impl Default for Mqtt {
             status_interval_s: 30,
             metrics_interval_s: 60,
             plaintext: false,
+            format: default_mqtt_format(),
+            encryption: true,
+            gateway_id: None,
         }
     }
+}
+
+/// Which wire shape `[mqtt] format` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusFormat {
+    /// A binary `ServiceEnvelope` protobuf per heard Meshtastic frame, on
+    /// `<root>/2/e/<channel name>/!<gateway>` — what firmware publishes and the
+    /// only shape a stock Meshtastic client or `meshmonitor` subscribes to.
+    Firmware,
+    /// This project's own JSON rows (`<root>/<radio>/rx` and friends).
+    Json,
+}
+
+impl BusFormat {
+    /// The two spellings this build implements. Anything else is a typo, and a
+    /// publisher that quietly picked one would put the operator's traffic in a
+    /// shape nobody asked for, so [`Config::validate`] refuses it instead.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "firmware" | "meshtastic" => Some(Self::Firmware),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Firmware => "firmware",
+            Self::Json => "json",
+        }
+    }
+}
+
+fn default_mqtt_format() -> String {
+    BusFormat::Firmware.as_str().to_string()
+}
+
+/// The `!<8 hex>` form of a node id typed any of the ways an operator types it:
+/// `!f00d1a2b`, `f00d1a2b` or `0xf00d1a2b`. `None` when it is not a node number,
+/// which [`Config::validate`] turns into a refusal.
+///
+/// `pub(crate)` so `POST /api/config/mqtt` can refuse a bad `gateway_id` while it
+/// is still reading the body, and answer the *normalised* form it will write: the
+/// startup refusal is the same rule, and one spelling of it lives here.
+pub(crate) fn node_id_form(text: &str) -> Option<String> {
+    let body = text.trim().trim_start_matches('!');
+    let hex = body.trim_start_matches("0x").trim_start_matches("0X");
+    if hex.is_empty() || hex.len() > 8 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let num = u32::from_str_radix(hex, 16).ok()?;
+    Some(format!("!{num:08x}"))
 }
 
 /// Where [`Mqtt::url`] points, parsed once at startup.
@@ -356,6 +442,53 @@ fn url_for_log(raw: &str) -> String {
 }
 
 impl Mqtt {
+    /// The parsed `[mqtt] format`. An unrecognised spelling falls back to
+    /// firmware's shape because [`Config::validate`] has already refused a file
+    /// that says anything else, and a hand-built `Mqtt` in a test should not
+    /// have to care — `validate` is what keeps the file honest.
+    pub fn bus_format(&self) -> BusFormat {
+        BusFormat::parse(&self.format).unwrap_or(BusFormat::Firmware)
+    }
+
+    /// The `!<8 hex>` this run reports as its own identity on the bus: the
+    /// gateway segment of every `2/e/` topic and the `gateway_id` of every
+    /// envelope. Order: `[mqtt] gateway_id`, then `[device] node_id`, then the
+    /// node number an **existing** `[nodeinfo]` key implies.
+    ///
+    /// `None` means this run has no Meshtastic node number at all, and then the
+    /// firmware format publishes nothing on `2/e/` rather than inventing one: a
+    /// made-up id is a node every app lists and nobody can reach. A `[nodeinfo]`
+    /// table whose key file does not exist yet is deliberately not resolved here
+    /// either — the scan loop creates it on first run, and a publisher thread
+    /// must not be the thing that writes a private key.
+    pub fn gateway_id(&self, cfg: &Config) -> Option<String> {
+        let explicit = self
+            .gateway_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cfg.device
+                    .node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        match explicit {
+            Some(text) => node_id_form(text),
+            None => crate::nodeinfo::existing_node_num(cfg).map(|num| format!("!{num:08x}")),
+        }
+    }
+
+    /// The firmware uplink topic for one heard frame: `<root>/2/e/<channel>/<gw>`.
+    /// `MQTT.cpp:406-407` builds `cryptTopic = root + "/2/e/"` and `:815` appends
+    /// the channel id and the gateway's node id. `root` is [`Mqtt::root_for`], so
+    /// a fabric member keeps its own radio level and two gateways never publish
+    /// into one another's tree.
+    pub fn envelope_topic(&self, root: &str, channel: &str, gateway: &str) -> String {
+        format!("{root}/2/e/{channel}/{gateway}")
+    }
+
     /// Whether anything will be published.
     pub fn on(&self) -> bool {
         self.enabled && self.url.as_deref().is_some_and(|u| !u.trim().is_empty())
@@ -2258,6 +2391,36 @@ impl Config {
                      one configured",
                     self.mqtt.qos
                 );
+            }
+            // The bus shape is a switch with two positions, and a typo that
+            // quietly fell through to the other one would put this run's traffic
+            // in a format no consumer on the broker is subscribed to.
+            if BusFormat::parse(&self.mqtt.format).is_none() {
+                anyhow::bail!(
+                    "[mqtt] format = {:?} is not a bus shape this build writes: use \
+                     \"firmware\" (the binary ServiceEnvelope a Meshtastic client or \
+                     meshmonitor reads, which is also the default) or \"json\" (this \
+                     project's own rows, readable by mosquitto_sub)",
+                    self.mqtt.format
+                );
+            }
+            // The gateway segment is the last level of every `2/e/` topic and the
+            // `gateway_id` of every envelope, so a malformed one is a phantom node
+            // on every app's node list. Refused here rather than at the first frame.
+            if let Some(gw) = self
+                .mqtt
+                .gateway_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if node_id_form(gw).is_none() {
+                    anyhow::bail!(
+                        "[mqtt] gateway_id = {gw:?} is not a Meshtastic node number: write it as \
+                         `!f00d1a2b` (or bare hex), or drop the key and let the daemon use the \
+                         node number this run already transmits as",
+                    );
+                }
             }
             // Topic names with a wildcard or a `$` prefix are not this run's
             // name to take: a `+` in a root would make every published topic an

@@ -55,6 +55,92 @@ backoff_ms = 100
 seen_ttl_s = 600
 rx_timeout_s = 10
 
+# The MeshCore identity broadcast, on. In this profile it costs nothing and shows
+# something real: the advert is signed, scheduled, counted and put on the
+# *simulated* medium (rr-sim emits no RF), so the dashboard's identity card, the
+# `mc advert` log line and `[state]`'s monotonic `last_ts` are all exercised with
+# no antenna. It creates its seed file at 0600 on first run.
+[mc_advertise]
+enabled = true
+
+# Name peers would show. MeshCore requires one and forbids `[] \ : , ? *`.
+name = "rustrepeater-sim"
+
+# Seconds between adverts. MeshCore's own default is 7200; minimum 60.
+interval_s = 7200
+
+# Under /var/lib/rustrepeater because that is the only writable volume in the
+# container, and it is a PATH, never a key.
+key = "/var/lib/rustrepeater/mc-identity.key"
+
+# Which MeshCore slot carries it; defaults to the first one in the plan.
+slot = "sim-meshcore"
+
+# The Meshtastic identity broadcast, off, for the same structural reason as in
+# config.example.toml: Config::validate refuses `[nodeinfo]` without `[channel]`
+# (a nodeinfo is encrypted like every other Meshtastic frame), `[channel]`
+# requires `psk_b64`, and `every_example_config_loads` refuses any line in
+# container/*.toml starting with "psk" — this file is baked into a
+# redistributable image. A lab run has no business announcing an identity anyway.
+[nodeinfo]
+enabled = false
+
+# `User.long_name` (24 UTF-8 bytes) / `User.short_name` (1–4).
+long_name = "rustrepeater-sim"
+short_name = "SIM"
+
+# Seconds. Minimum 3600.
+interval_s = 7200
+
+# The slot to send on; defaults to the first Meshtastic slot.
+slot = "sim-longfast"
+
+# A path in the state volume, created 0600 when missing.
+key = "/var/lib/rustrepeater/mt-identity.key"
+
+# The bus, configured but inert unless asked for. The compose `sim` profile
+# deliberately does NOT pass RR_MQTT_PASSWORD, so `password_env` names a variable
+# that is not set, the publisher disables itself, prints `mqtt publisher disabled:
+# …`, and the run keeps scanning — and `GET /api/status`'s `mqtt` block answers
+# `configured: true, connected: false` with that reason. That is the state a lab
+# run should be in: nothing on a shared broker from a laptop.
+#
+# Export the password and this run DOES publish, so the topic root is its own
+# branch: a simulated board's frames must not land on the real
+# msh/rustrepeater/NY tree, and its gateway id is the placeholder node_id above
+# (`!deadbeef`), which is a phantom node on anybody's map.
+[mqtt]
+enabled = true
+
+# Cleartext TCP. A TLS scheme (`mqtts://`, `ssl://`, `tls://`) is refused at
+# startup rather than downgraded — this build has no TLS, and there is no `tls`
+# key because there is nothing behind it.
+url = "tcp://mqtt.patinhas.da4.org:1883"
+
+# Its own branch, for the reason above.
+topic_root = "msh/rustrepeater/NY-sim"
+
+# Broker user; the password is never in this file.
+username = "meshdev"
+
+# Environment variable to read the password from. Unset disables the publisher.
+password_env = "RR_MQTT_PASSWORD"
+
+# 0 = fire and forget, 1 = PUBACK; 2 is refused (no four-way handshake here).
+qos = 1
+
+# "firmware" = the binary ServiceEnvelope a Meshtastic app subscribes to; "json" =
+# this project's own rows, which mosquitto_sub reads. Never both on one broker.
+format = "firmware"
+
+# Firmware's "Send encrypted packets to MQTT": on, heard Meshtastic frames go up
+# as ciphertext; off, only frames we can decrypt go up, as decoded rows.
+encryption = true
+
+# Resolves to `[device] node_id` above (0xDEADBEEF) — a lab placeholder, which is
+# exactly why the topic root above is a `-sim` branch.
+# gateway_id = "!deadbeef"
+
 [server]
 port = 7799
 
