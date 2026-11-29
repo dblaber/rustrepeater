@@ -1437,6 +1437,7 @@ mod tests {
             // opened them to.
             raw: Some(vec![0xa7, 0x11, 0x00, 0x42, 0xff, 0x01]),
             decoded_payload: text.map(|t| t.as_bytes().to_vec()),
+            decoded_data: None,
             ..Default::default()
         }
     }

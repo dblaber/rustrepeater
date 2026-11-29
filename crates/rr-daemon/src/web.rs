@@ -20,19 +20,21 @@
 mod advert_api;
 mod assets;
 mod channels_api;
-mod config_api;
+pub(crate) mod config_api;
 mod live;
 mod metrics_api;
 mod mqtt_api;
+mod noise_api;
 mod openapi;
+mod packet_api;
 mod presets_api;
-mod slots_api;
+pub(crate) mod slots_api;
 mod snoop_api;
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -64,7 +66,16 @@ pub const ROUTES: &[(&str, Method)] = &[
     // everything else here: the scan loop owns the radio.
     ("/api/snoop", Method::GET),
     ("/api/snoop/events", Method::GET),
+    // One row of that ring, opened: the frame's own bytes plus what it **is**
+    // (the port name, the text, the addressing) from `crate::viewer`. The
+    // parameter is a snoop cursor or `latest` — see `web/packet_api.rs`.
+    ("/api/snoop/packet/{seq}", Method::GET),
     ("/api/metrics", Method::GET),
+    // The channel-condition read: the background floor, the packet cadence and
+    // the channel usage per slot. A reader of the rings the scan loop fills —
+    // there is no "go and measure now" endpoint, because that would be this
+    // thread doing radio work (see `web/noise_api.rs`).
+    ("/api/noise", Method::GET),
     ("/api/config", Method::GET),
     ("/api/config/effective", Method::GET),
     ("/api/config/validate", Method::POST),
@@ -102,7 +113,13 @@ pub struct Api {
     /// The file's text at load time, for that comparison (`None` when the run
     /// was not started from a file).
     pub running_text: Option<String>,
+    /// The machine credential: compared in constant time by [`require_token`].
     token: Option<String>,
+    /// The human credential — the admin password, as an Argon2id hash — with the
+    /// verification cache in front of it. `password_configured` is all the routes
+    /// ever read from it; the check itself happens in the middleware, once per
+    /// connection rather than once per request.
+    admin: crate::auth::Verifier,
 }
 
 impl Api {
@@ -111,12 +128,64 @@ impl Api {
             .source
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok());
+        // Built from the same config the listener was armed with, so the gate
+        // cannot disagree with the file. [`start`] resolves this once already and
+        // refuses to bind if it fails, so a failure here means a caller that built
+        // an `Api` without going through `start` — a test, or a future embedded
+        // start. Saying so beats a listener that quietly asks for no password.
+        let admin = match cfg.web.resolve_admin_secret() {
+            Ok(secret) => crate::auth::Verifier::new(secret),
+            Err(e) => {
+                eprintln!("web API: no admin password ({e:#})");
+                crate::auth::Verifier::new(None)
+            }
+        };
         Self {
             shared,
             running: Arc::new(cfg.clone()),
             running_text,
             token,
+            admin,
         }
+    }
+
+    /// Does this listener ask for any credential at all? A 401 challenge only makes
+    /// sense when it does, and the banner says which kind.
+    fn asks_for_something(&self) -> bool {
+        self.token.is_some() || self.admin.password_configured()
+    }
+
+    /// Which credentials the contract may claim. Derived from what this listener
+    /// actually holds, because a document that advertises a door that is not there
+    /// is worse than one that says nothing.
+    fn credential_claims(&self) -> Vec<openapi::Credential> {
+        let mut claims = Vec::new();
+        if self.token.is_some() {
+            claims.push(openapi::Credential::Bearer);
+        }
+        if self.admin.password_configured() {
+            claims.push(openapi::Credential::Basic);
+        }
+        claims
+    }
+}
+
+/// What the startup banner says about the credential, built from the two *resolved*
+/// values so it can never describe a credential the listener does not have.
+/// What the listener asks for, in the line the operator reads at startup — and in
+/// which form the admin password is held, because `argon2id` and `plaintext` are
+/// different things to have committed to a repo. The value is never in here.
+fn credential_note(token: &Option<String>, admin: Option<&crate::auth::AdminSecret>) -> String {
+    match (token.is_some(), admin) {
+        (true, Some(secret)) => format!(
+            " (bearer token or admin password ({}) — either opens it)",
+            secret.kind()
+        ),
+        (true, None) => " (bearer token required)".into(),
+        (false, Some(secret)) => {
+            format!(" (admin password ({}) required: Basic auth)", secret.kind())
+        }
+        (false, None) => " (no credential: open to whoever can reach this bind)".into(),
     }
 }
 
@@ -128,6 +197,17 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
         return Ok(());
     };
     let token = cfg.web.resolve_token()?;
+    // Resolved here, not inside `Api::new`, because a named environment variable
+    // that is not set is a refused start, not a listener that quietly asks for no
+    // password: an operator who points at `$RR_ADMIN_PASSWORD` expects it to be
+    // read, and an API that silently opened because it was not is the worst
+    // outcome of a typo.
+    let admin_secret = cfg.web.resolve_admin_secret()?;
+    if admin_secret.is_none() && cfg.web.admin_password_env.is_some() {
+        // Unreachable (`resolve_admin_secret` errors on that case), but the
+        // invariant is worth stating where the credential is built.
+        anyhow::bail!("[web] admin_password_env resolved to nothing");
+    }
     let listener = std::net::TcpListener::bind(resolve_addr(&listen)?)
         .with_context(|| format!("binding web API {listen}"))?;
     let bound = listener
@@ -144,12 +224,31 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
     let _ = shared.attach_snoop_live(cfg.web.live_capacity.max(64));
     println!(
         "web API: http://{bound}{} — REST + /api/events, contract at /openapi.json",
-        if token.is_some() {
-            " (bearer token required)"
-        } else {
-            " (no auth: loopback bind)"
-        }
+        credential_note(&token, admin_secret.as_ref())
     );
+    // What the listener is really comparing, said out loud. A plaintext value may
+    // have come from the file (the common case, and the one `Config::load` tightens
+    // the mode of) or from the variable the file names, and the remedy differs: only
+    // the first is something `passwd` can rewrite.
+    if admin_secret.as_ref().is_some_and(|s| s.is_plaintext()) {
+        if cfg.web.admin_password_in_file() {
+            println!(
+                "web API: [web] admin_password is in the config file as cleartext — run \
+                 `rustrepeater passwd {}` to replace it with an Argon2id hash \
+                 (the file's mode is tightened to 0600 while it is there)",
+                cfg.source.as_deref().unwrap_or("<config file>")
+            );
+        } else {
+            println!(
+                "web API: the admin password is compared exactly as the environment gave it \
+                 ([web] admin_password_env) — `rustrepeater passwd <config.toml>` writes an \
+                 Argon2id hash that is verified instead"
+            );
+        }
+    }
+    if let Some(note) = cfg.web.open_api_note() {
+        println!("WARNING: {note}");
+    }
     if cfg.web.allows_network_key_edits() {
         // One line, and it is a warning rather than a note: [web] key_edits =
         // "any" is the one way a channel key can cross a cleartext network
@@ -222,7 +321,9 @@ pub fn router(api: Arc<Api>) -> Router {
         // stream is the same ring pushed as it fills.
         .route("/snoop", get(snoop_api::snoop))
         .route("/snoop/events", get(snoop_api::stream))
+        .route("/snoop/packet/{seq}", get(packet_api::packet))
         .route("/metrics", get(metrics_api::metrics))
+        .route("/noise", get(noise_api::noise))
         .route("/config", get(config_api::get_config))
         .route("/config/effective", get(config_api::effective))
         .route("/config/validate", post(config_api::validate))
@@ -249,45 +350,145 @@ pub fn router(api: Arc<Api>) -> Router {
         .with_state(api)
 }
 
-/// Bearer-token gate for `/api/*`. Unset token (only legal on a loopback bind,
-/// per `Config::validate`) means no gate.
+/// The auth gate for `/api/*` (the whole nested router carries it, so nothing here
+/// needs to know the route table).
 ///
-/// A websocket client cannot set a header, so `?token=` is accepted too. That is
-/// a deliberate, documented trade: a query string can end up in a proxy's access
-/// log, which is one more reason the token is required the moment the bind stops
-/// being loopback.
+/// Two credentials, two shapes: the **bearer token** is the machine credential
+/// (`curl -H 'Authorization: Bearer …'`), the **admin password** is the human one
+/// and arrives as HTTP Basic, because that is what a browser can offer without a
+/// bespoke login endpoint. Either one opens the API. With neither configured the
+/// API serves unauthenticated — `Web::open_api_note` says that out loud at startup,
+/// because a bearer token over cleartext authenticates without encrypting and so
+/// was never what made a wide bind safe.
+///
+/// A credential is read from the query **only on a websocket handshake**, which
+/// cannot set headers: a URL is what a proxy and an access log record, so the same
+/// password in one is a different exposure than in a header.
+///
+/// A refusal is `401` + `WWW-Authenticate: Basic`, which is what makes a browser
+/// prompt and tells a script what to send. It never says which half was wrong
+/// beyond what the client already knows it sent.
 async fn require_token(
     State(api): State<Arc<Api>>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let Some(want) = &api.token else {
+    if !api.asks_for_something() {
         return next.run(req).await;
-    };
-    let header = req
+    }
+    let upgrading = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    let mut header: Option<String> = None;
+    if let Some(v) = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-                .unwrap_or(v)
-                .to_string()
-        });
-    let query = req.uri().query().unwrap_or("").to_string();
-    let presented = match header {
-        Some(h) if !h.is_empty() => Some(h),
-        _ => query_pairs(&query)
-            .into_iter()
-            .find(|(k, _)| k == "token")
-            .map(|(_, v)| v),
-    };
-    if presented.is_some_and(|got| ct_eq(got.as_bytes(), want.as_bytes())) {
-        return next.run(req).await;
+    {
+        header = Some(v.to_string());
     }
+    let query = req.uri().query().unwrap_or("").to_string();
+
+    // Bearer: header always, query (`?token=`) on a handshake.
+    if let Some(presented) = auth_scheme_value(header.as_deref(), "bearer")
+        .or_else(|| upgrading.then(|| query_value(&query, "token")).flatten())
+    {
+        let ok = api
+            .token
+            .as_deref()
+            .is_some_and(|want| ct_eq(presented.as_bytes(), want.as_bytes()));
+        return if ok {
+            next.run(req).await
+        } else {
+            unauthorized("the bearer token is not the one this daemon was given")
+        };
+    }
+
+    // Basic: header always, query (`?auth=<base64>`) on a handshake.
+    let basic = auth_scheme_value(header.as_deref(), "basic")
+        .or_else(|| upgrading.then(|| query_value(&query, "auth")).flatten());
+    if let Some(b64) = basic {
+        let Some((user, password)) = decode_basic(&b64) else {
+            return unauthorized("that Basic credential is not base64 of `user:password`");
+        };
+        if !username_is_admin(&user) {
+            return unauthorized(
+                "this API has one account: use `admin` as the user, or leave it empty",
+            );
+        }
+        // Argon2id, believed for a few minutes afterwards (`auth::Verifier`), which
+        // is why a page that polls every second does not burn a core hashing.
+        return if api.admin.verify(&password) {
+            next.run(req).await
+        } else {
+            unauthorized("the admin password is not the one this daemon has")
+        };
+    }
+
+    unauthorized(if api.token.is_some() {
+        "no credential: send Authorization: Bearer <token>, or the admin password as Basic"
+    } else {
+        "no credential: this daemon asks for its admin password (Basic auth)"
+    })
+}
+
+/// The single account this API has: `admin`, or empty (what `curl -u :hunter2`
+/// sends). Any other name is refused rather than treated as an alias, so a typo in
+/// the user half is a `401` and not a mystery.
+fn username_is_admin(user: &str) -> bool {
+    // Case-insensitive, because this field is a person's keyboard, not a protocol
+    // negotiation: an uppercase `ADMIN` is a caps-lock typo, and the *password* is
+    // the credential. Anything else is a different account this API does not have.
+    user.is_empty() || user.eq_ignore_ascii_case("admin")
+}
+
+/// `"Bearer abc"` / `"bearer abc"` → `Some("abc")`, scheme case-insensitive per
+/// RFC 7235. Anything else (including a bare value with no scheme, which older
+/// clients send) is `None` so the other credential gets its chance.
+fn auth_scheme_value(header: Option<&str>, scheme: &str) -> Option<String> {
+    let value = header?;
+    let (got, rest) = value.split_once(char::is_whitespace)?;
+    if !got.eq_ignore_ascii_case(scheme) {
+        return None;
+    }
+    let rest = rest.trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Decode `base64("user:password")`. Not valid base64, not UTF-8, or no `:` → no
+/// credential at all: a client that mangles its own header gets a `401` like any
+/// other. The colon rule is RFC 7617's — the first colon separates, and the password
+/// may contain more.
+fn decode_basic(b64: &str) -> Option<(String, String)> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let (user, password) = text.split_once(':')?;
+    Some((user.to_string(), password.to_string()))
+}
+
+/// The `401` every refusal shares: the same envelope shape as the rest of the API,
+/// plus the challenge header a browser needs to show its prompt.
+fn unauthorized(reason: &str) -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        Json(json!({"ok": false, "error": "missing or incorrect bearer token"})),
+        [
+            (
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"rustrepeater\", charset=\"UTF-8\""),
+            ),
+            // So a client that speaks only one scheme knows the other door exists.
+            (
+                HeaderName::from_static("x-auth-methods"),
+                HeaderValue::from_static("Basic, Bearer"),
+            ),
+        ],
+        Json(json!({"ok": false, "error": reason})),
     )
         .into_response()
 }
@@ -315,6 +516,45 @@ fn query_pairs(q: &str) -> Vec<(String, String)> {
             (k.to_string(), v.to_string())
         })
         .collect()
+}
+
+/// The value of one query key, with `%XX` unescaped. `+` is deliberately left
+/// alone: a bearer token and a base64 blob are both compared byte for byte, and the
+/// form-encoding rule that turns `+` into a space would corrupt either. So a client
+/// that needs a literal `+` sends `%2B`, and one that sends a raw `+` keeps it.
+fn query_value(q: &str, key: &str) -> Option<String> {
+    query_pairs(q)
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| pct_unescape(&v))
+}
+
+/// `%41` → `A`. Invalid escapes are passed through rather than rejected: a
+/// credential that cannot be decoded is a `401` from the compare, which is the
+/// honest answer, whereas a parse error here would be a mystery to the client.
+fn pct_unescape(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&b'%') {
+        return s.to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &s[i + 1..i + 3];
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // The credential is a token or base64, both ASCII; invalid UTF-8 is no
+    // credential, and `String::from_utf8` says so by returning the lossy form which
+    // then fails the compare.
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Map a `dispatch` reply onto a status code. `ok:false` is the client's fault
@@ -368,7 +608,7 @@ async fn fallback(req: axum::extract::Request) -> axum::response::Response {
 }
 
 async fn openapi_json(State(api): State<Arc<Api>>) -> Json<Value> {
-    Json(openapi::doc(api.token.is_some()))
+    Json(openapi::doc(&api.credential_claims()))
 }
 
 async fn status(State(api): State<Arc<Api>>) -> Response {
@@ -399,12 +639,31 @@ async fn packets(State(api): State<Arc<Api>>, Query(q): Query<PacketsQ>) -> Resp
 #[derive(Debug, Default, Deserialize)]
 struct NodesQ {
     n: Option<u64>,
+    /// `1` (or `ever`) keeps only nodes heard at zero relays; `0` or absent is all
+    /// of them. Anything else is refused: a page that misspells the filter should
+    /// find out now, not be handed the unfiltered list it did not ask for.
+    direct_only: Option<String>,
 }
 
+/// `GET /api/nodes?n=&direct_only=` — the merged neighbour table: every node this
+/// run has heard, with the name it announced (and which packet announced it), the
+/// hardware and role it claimed, whether its last frame arrived at zero relays,
+/// and the relay bytes it was heard through. Plus `relays[]`: every relay byte this
+/// air has carried, with the named nodes each byte could be.
 async fn nodes(State(api): State<Arc<Api>>, Query(q): Query<NodesQ>) -> Response {
-    let mut req = json!({"cmd": "nodes", "n": q.n.unwrap_or(50)});
-    if let Some(n) = q.n {
-        req["n"] = json!(n);
+    let mut req = json!({"cmd": "nodes", "n": q.n.unwrap_or(200)});
+    if let Some(d) = &q.direct_only {
+        if crate::neighbours::Direct::from_query(d).is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": format!(
+                    "direct_only wants 1 (last frame at zero relays), ever (heard direct \
+                     at some point) or 0; got {d:?}"
+                )})),
+            )
+                .into_response();
+        }
+        req["direct_only"] = json!(d);
     }
     reply(server::dispatch(&api.shared, req))
 }
@@ -431,6 +690,12 @@ async fn send(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response 
     }
     if let Some(p) = req.get("protocol") {
         cmd["protocol"] = p.clone();
+    }
+    // Passed through untouched: `dispatch` resolves the name against the rows
+    // the scan loop armed and refuses one it does not have, so this handler does
+    // not need to know which channels exist — and cannot invent a default.
+    if let Some(c) = req.get("channel") {
+        cmd["channel"] = c.clone();
     }
     reply(server::dispatch(&api.shared, cmd))
 }
@@ -474,8 +739,11 @@ cr = 5
         c
     }
 
-    /// Shared with `web::live::tests`: a run with views to read and no radio.
-    pub(super) fn api(extra: &str) -> Arc<Api> {
+    /// A run with views to read and no radio, **empty**: the web fixtures minus
+    /// the rows [`api`] seeds. A test about "this run has heard nothing" cannot
+    /// use the seeded one and subtract, because then it would be testing its own
+    /// subtraction.
+    pub(super) fn bare(extra: &str) -> Arc<Api> {
         let c = cfg(extra);
         let shared = Arc::new(Shared::new("web", vec![]));
         shared.set_monitor(false);
@@ -483,11 +751,52 @@ cr = 5
         // path needs the same, since `subscribe()` is `None` without it.
         let _ = shared.attach_live(c.web.live_capacity);
         let _ = shared.attach_snoop_live(c.web.live_capacity.max(64));
-        let api = Arc::new(Api::new(shared, &c, c.web.resolve_token().unwrap()));
-        // A couple of events so the read endpoints have something to return.
+        // The token is whatever the file resolves to — `None` for the tests that
+        // exercise a listener with no credential at all.
+        Arc::new(Api::new(
+            shared,
+            &c,
+            c.web.resolve_token().expect("token resolves"),
+        ))
+    }
+
+    /// Shared with `web::live::tests`: [`bare`] plus a couple of rows, so the
+    /// read endpoints have something to return and the route-answers test can
+    /// prove `/api/snoop/packet/1` exists (an empty ring answers 404, which is
+    /// the right answer for a run that has heard nothing but says nothing about
+    /// whether the route is mounted).
+    pub(super) fn api(extra: &str) -> Arc<Api> {
+        let api = bare(extra);
         api.shared.push("rx-mt", "  rx from=AABBCCDD len=42");
         api.shared.push("rx-mc", "  mc GRP_TXT ch=dmb");
+        api.shared.push_snoop(snoop_row());
         api
+    }
+
+    /// A snoop row the read endpoints can be pointed at. Cursor 1, because
+    /// `push_snoop` assigns it.
+    fn snoop_row() -> crate::server::SnoopEntry {
+        let mut e = crate::server::SnoopEntry::new("meshtastic", "longfast", 42);
+        e.kind = "frame".into();
+        e.from = Some("!aabbccdd".into());
+        e
+    }
+
+    /// A documented path with a `{param}` is asked for with a real value: the
+    /// document names the parameter, the test requests an instance of it.
+    pub(super) fn sample_uri(path: &str) -> String {
+        if let Some(rest) = path.strip_suffix('}') {
+            if let Some(i) = rest.find('{') {
+                return format!("{}1", &path[..i]);
+            }
+        }
+        path.to_string()
+    }
+
+    #[test]
+    fn a_parameterised_route_is_asked_for_with_a_real_value() {
+        assert_eq!(sample_uri("/api/snoop/packet/{seq}"), "/api/snoop/packet/1");
+        assert_eq!(sample_uri("/api/status"), "/api/status");
     }
 
     async fn get(api: Arc<Api>, uri: &str) -> (StatusCode, Value) {
@@ -522,7 +831,7 @@ cr = 5
 
     #[test]
     fn every_route_is_documented_and_the_doc_only_lists_real_routes() {
-        let doc = openapi::doc(false);
+        let doc = openapi::doc(&[]);
         let paths = doc["paths"].as_object().expect("paths object");
         let documented: std::collections::BTreeSet<String> = paths
             .iter()
@@ -548,7 +857,7 @@ cr = 5
                 .oneshot(
                     Request::builder()
                         .method(method.clone())
-                        .uri(*path)
+                        .uri(sample_uri(path))
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -707,11 +1016,12 @@ token = "s3cret-token"
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        // Query form (a websocket handshake cannot set a header).
-        let (status, _) = get(a.clone(), "/api/status?token=s3cret-token").await;
+        // Query form, on the one request it is allowed on: a websocket handshake
+        // cannot set a header.
+        let status = upgrade(a.clone(), "/api/status?token=s3cret-token").await;
         assert_eq!(status, StatusCode::OK);
         // Wrong token, including a prefix of the right one.
-        let (status, _) = get(a.clone(), "/api/status?token=s3cret").await;
+        let status = upgrade(a.clone(), "/api/status?token=s3cret").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         // The contract is public: it contains no secrets and a client needs it
         // to learn that auth is required.
@@ -725,9 +1035,227 @@ token = "s3cret-token"
     }
 
     #[tokio::test]
+    async fn a_query_credential_is_honoured_on_a_websocket_upgrade_only() {
+        // Credentials in a URL get logged — by proxies, by access logs, by browser
+        // history — so the shortcut exists only for the handshake that cannot set
+        // a header. The same value on a plain GET is not a credential.
+        let a = api(r#"
+[web]
+listen = "127.0.0.1:0"
+token = "s3cret-token"
+"#);
+        let (status, body) = get(a.clone(), "/api/status?token=s3cret-token").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("no credential"),
+            "{body}"
+        );
+        let status = upgrade(a.clone(), "/api/status?token=s3cret-token").await;
+        assert_eq!(status, StatusCode::OK);
+        let status = upgrade(a.clone(), "/api/status?token=nope").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Basic travels as `?auth=`, percent-encoded, for the same reason — and a
+        // password this listener was never given is refused on both transports,
+        // because the query is a second *transport*, not a second kind of
+        // credential: `admin:s3cret-token` is a Basic presentation of the bearer
+        // value, and no listener takes a password from `token`.
+        let status = upgrade(a.clone(), "/api/status?auth=YWRtaW46czNjcmV0LXRva2Vu").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // A percent-escape is read, so a `+` in a credential can travel as `%2B`
+        // instead of becoming a space on the way through the parser.
+        let plus = api("[web]\nlisten = \"127.0.0.1:0\"\ntoken = \"a+b\"\n");
+        assert_eq!(
+            upgrade(plus.clone(), "/api/status?token=a%2Bb").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            upgrade(plus, "/api/status?token=a%20b").await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn the_admin_password_is_a_credential_on_its_own() {
+        // No token at all: the password is the whole door, presented as Basic.
+        let hash = crate::auth::cheap_hash("panel-open");
+        let a = api(&format!(
+            r#"
+[web]
+listen = "127.0.0.1:0"
+admin_password_hash = "{hash}"
+"#
+        ));
+        for user in ["admin", ""] {
+            let res = with_auth(a.clone(), "/api/status", &basic(user, "panel-open")).await;
+            assert_eq!(res.status(), StatusCode::OK, "user {user:?}");
+        }
+        // The 401 challenges, so a browser gets the sign-in box.
+        let res = with_auth(a.clone(), "/api/status", &basic("admin", "wrong")).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers()
+                .get(header::WWW_AUTHENTICATE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Basic realm=\"rustrepeater\", charset=\"UTF-8\""
+        );
+        // A bearer token this listener was never given does not open it either.
+        let (status, _) = header_get(a.clone(), "/api/status", "authorization", "Bearer x").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // The contract claims the one credential that works here, and not the
+        // other one.
+        let (_, doc) = get(a, "/openapi.json").await;
+        assert_eq!(
+            doc["components"]["securitySchemes"]["basicAuth"]["type"],
+            "http"
+        );
+        assert!(doc["components"]["securitySchemes"]
+            .get("bearerAuth")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn basic_accepts_the_admin_user_and_nothing_else() {
+        let a = both().await;
+        let cases: Vec<(String, StatusCode)> = vec![
+            (basic("admin", "panel-open"), StatusCode::OK),
+            (basic("", "panel-open"), StatusCode::OK),
+            (basic("ADMIN", "panel-open"), StatusCode::OK),
+            (basic("root", "panel-open"), StatusCode::UNAUTHORIZED),
+            (basic("admin", "panel-open "), StatusCode::UNAUTHORIZED),
+            (basic("admin", ""), StatusCode::UNAUTHORIZED),
+            // Not base64 of `user:password`…
+            ("Basic not base64!!".into(), StatusCode::UNAUTHORIZED),
+            // …and base64 of something that is not `user:password`.
+            (basic_str("strongnocolon"), StatusCode::UNAUTHORIZED),
+        ];
+        for (presented, want) in cases {
+            let res = with_auth(a.clone(), "/api/status", &presented).await;
+            assert_eq!(res.status(), want, "{presented:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn either_credential_opens_the_api_when_the_file_has_both() {
+        let a = both().await;
+        // Bearer still works, because curl and the websocket client still use it.
+        let (status, _) = header_get(a.clone(), "/api/status", "authorization", "Bearer tok").await;
+        assert_eq!(status, StatusCode::OK);
+        // So does the password, and the password is what a browser is prompted for.
+        let res = with_auth(a.clone(), "/api/status", &basic("admin", "panel-open")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        // Neither one is nothing: the challenge names both schemes.
+        let res = router(a.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers()
+                .get("x-auth-methods")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Basic, Bearer"
+        );
+        // A listener with no credential answers, and ignores one that is offered:
+        // it has nothing to compare it against, and refusing would be a lie about
+        // having authenticated the caller. `Web::open_api_note` is what tells the
+        // operator this door is open, at startup.
+        let a = api("[web]\nlisten = \"127.0.0.1:0\"\n");
+        let (status, _) = header_get(a, "/api/status", "authorization", "Bearer whatever").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A listener with both credentials, which is the recommended shape: a
+    /// password for the human, a token for the machine.
+    async fn both() -> Arc<Api> {
+        let hash = crate::auth::cheap_hash("panel-open");
+        api(&format!(
+            r#"
+[web]
+listen = "127.0.0.1:0"
+token = "tok"
+admin_password_hash = "{hash}"
+"#
+        ))
+    }
+
+    fn basic(user: &str, password: &str) -> String {
+        basic_str(&format!("{user}:{password}"))
+    }
+
+    /// A raw `Authorization` value from a pre-encoded credential string, so a
+    /// test can present something that is *not* `user:password`.
+    fn basic_str(raw: &str) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        )
+    }
+
+    async fn with_auth(a: Arc<Api>, uri: &str, auth: &str) -> axum::response::Response {
+        router(a)
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn header_get(a: Arc<Api>, uri: &str, name: &str, value: &str) -> (StatusCode, Value) {
+        let res = router(a)
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(name, value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        (res.status(), body_json(res).await)
+    }
+
+    /// The request shape a websocket handshake has: an `Upgrade: websocket` and no
+    /// way to set `Authorization`. The path is a plain GET route rather than
+    /// `/api/events`, because `oneshot` has no socket to hand over to a real
+    /// upgrade — the gate runs before routing, so what is under test is whether
+    /// the query credential was believed, and the answer is the status the handler
+    /// (200) or the gate (401) produced.
+    async fn upgrade(a: Arc<Api>, uri: &str) -> StatusCode {
+        router(a)
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
     async fn nodes_lists_heard_neighbours() {
         let a = api("");
-        a.shared.set_neighbours(vec![crate::neighbours::Neighbour {
+        let hearing = crate::neighbours::Neighbour {
             id: "mt:aabbccdd".into(),
             proto: "meshtastic".into(),
             name: None,
@@ -742,13 +1270,36 @@ token = "s3cret-token"
             // REST shape has to carry them: `hops: 0` is "this antenna heard it".
             hops: Some(0),
             direct_seen: 7,
-        }]);
-        let (status, v) = get(a, "/api/nodes?n=5").await;
+        };
+        a.shared
+            .set_neighbours(vec![crate::neighbours::NodeRow::new(
+                hearing,
+                crate::neighbours::NodeExtra {
+                    short_name: Some("AB".into()),
+                    name_source: Some("mt-nodeinfo".into()),
+                    // A packet the ring does not hold: the route must answer null
+                    // rather than offer a link to a frame it cannot produce.
+                    name_seq: Some(99),
+                    ..Default::default()
+                },
+            )]);
+        let (status, v) = get(a.clone(), "/api/nodes?n=5").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["data"]["count"], 1);
         assert_eq!(v["data"]["nodes"][0]["id"], "mt:aabbccdd");
         assert_eq!(v["data"]["nodes"][0]["hops"], 0);
         assert_eq!(v["data"]["nodes"][0]["direct_seen"], 7);
+        assert_eq!(v["data"]["nodes"][0]["short_name"], "AB");
+        assert_eq!(v["data"]["nodes"][0]["direct"], true);
+        assert!(v["data"]["nodes"][0]["name_packet"].is_null());
+        assert!(v["data"]["nodes"][0]["last_packet"].is_null());
+        assert_eq!(v["data"]["relays"].as_array().unwrap().len(), 0);
+        assert!(v["data"]["relays_note"].is_string());
+        // A filter the daemon does not know is a 400, not an unfiltered list.
+        assert_eq!(
+            get(a, "/api/nodes?direct_only=maybe").await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[test]

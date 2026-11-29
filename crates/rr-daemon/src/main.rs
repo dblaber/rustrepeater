@@ -1,10 +1,18 @@
 //! rustrepeater: multi-slot LoRa repeater for CH341/SX1262 radios.
+//
+// `web/openapi.rs` writes the API contract as one `json!` literal per block, and
+// `serde_json`'s macro recurses once per key, so the document's own depth is the
+// crate's recursion depth. It grew past the default 128 when `/api/nodes` gained
+// its merged row fields and `/api/noise` its condition tables; the fix is the
+// limit, not a schema cut.
+#![recursion_limit = "512"]
 //!
 //! Modes: `run` (relay), `monitor` (RX dump), `tx-test` (transmit one
 //! frame, then listen for its echo), `replay` (offline inject→expect
 //! harness, no radio), `gen-frames` (write that harness's fixtures).
 
 mod advertise;
+mod auth;
 mod bridge;
 mod cad;
 mod config;
@@ -15,11 +23,13 @@ mod mqtt;
 mod mqtt_proto;
 mod neighbours;
 mod nodeinfo;
+mod passwd;
 mod replay;
 mod server;
 mod signals;
 mod state;
 mod txtest;
+mod viewer;
 mod web;
 
 pub mod hex {
@@ -30,13 +40,14 @@ pub mod hex {
 
 use anyhow::Result;
 
-const MODES: [&str; 6] = [
+const MODES: [&str; 7] = [
     "run",
     "monitor",
     "tx-test",
     "replay",
     "gen-frames",
     "devices",
+    "passwd",
 ];
 
 const USAGE: &str = "\
@@ -47,7 +58,13 @@ usage: rustrepeater [mode] [args]
   replay <config.toml> <script.hexl>       offline inject→expect harness
   gen-frames <config.toml> <script.hexl>   write that harness's fixtures
   devices [config.toml]                    list radios and how to select them
+  passwd [config.toml]                     hash an admin password; with a config,
+                                           store it as [web] admin_password_hash
+                                           (without one, prints the hash only)
   flags: --relay (replay with relay decisions armed), --help
+         --password <pw>  for passwd: take the password here instead of the
+                          terminal — visible in `ps`, so prefer the prompt or a
+                          pipe on a shared machine (piped stdin is read as-is)
          --seconds <n> stop a run/monitor after n seconds, cooperatively
                        (the state flush still happens — prefer this to timeout(1))
          --usb <sel>   override [radio.usb]: 3:7 | port=3-2.4 | serial=ABC
@@ -66,6 +83,10 @@ fn main() -> Result<()> {
     let mut do_probe = false;
     // `--seconds N`: stop a `run`/`monitor` after N seconds, cooperatively.
     let mut run_for: Option<u64> = None;
+    // `passwd --password <pw>`: for scripts and first boots. A command-line
+    // argument is shell history and `ps` output, so the interactive prompt is the
+    // form to prefer; this exists because an operator once has to script it.
+    let mut admin_password: Option<String> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(a) = argv.next() {
         match a.as_str() {
@@ -87,6 +108,12 @@ fn main() -> Result<()> {
             "--pid" => query.pid = Some(parse_hex(&argv.next().unwrap_or_default(), "--pid")?),
             "--all-usb" => query.all_usb = true,
             "--probe" => do_probe = true,
+            "--password" => {
+                admin_password = Some(
+                    argv.next()
+                        .ok_or_else(|| anyhow::anyhow!("--password needs a value\n{USAGE}"))?,
+                );
+            }
             "--usb" | "--spi" => {
                 let v = argv
                     .next()
@@ -131,6 +158,17 @@ fn main() -> Result<()> {
             None => None,
         };
         return list_devices(&query, do_probe, cfg.as_ref());
+    }
+    if admin_password.is_some() && mode != "passwd" {
+        // A flag that carries a password and is silently dropped is not a flag, it
+        // is a leaked password.
+        anyhow::bail!(
+            "--password belongs to `passwd` (it stores an admin password); {mode} does not take \
+             it\n{USAGE}"
+        );
+    }
+    if mode == "passwd" {
+        return run_passwd(&rest, admin_password.as_deref());
     }
     match mode.as_str() {
         "replay" | "gen-frames" => {
@@ -193,6 +231,52 @@ fn main() -> Result<()> {
 /// here until 2026-11-24, because only the fabric arm honoured it).
 fn is_monitor(mode: &str) -> bool {
     mode == "monitor"
+}
+
+/// `passwd`: hash an admin password, and store it in a config file when one is
+/// named.
+///
+/// The hash goes to stdout in both cases — it is the artifact, it is safe to print
+/// (a salted Argon2id hash is not the password), and a container that reads its
+/// credential from the environment needs to see it. What is never printed is the
+/// password, in any form.
+fn run_passwd(rest: &[String], flag: Option<&str>) -> Result<()> {
+    let password = passwd::read_password(flag)?;
+    let Some(path) = rest.first() else {
+        let hash = auth::hash_password(&password)?;
+        println!("{hash}");
+        println!();
+        println!("# paste this into the config file:");
+        println!("[web]");
+        println!("admin_password_hash = \"{hash}\"");
+        println!();
+        println!("# or let this command do it: rustrepeater passwd <config.toml>");
+        return Ok(());
+    };
+    let r = passwd::write_to(std::path::Path::new(path), &password)?;
+    println!("{}", r.hash);
+    println!("changed: {}", if r.changed { "yes" } else { "no" });
+    match &r.written {
+        Some(w) => {
+            println!(
+                "\nwrote {w} (backup {}, mode {})",
+                r.backup.as_deref().unwrap_or("?"),
+                r.mode.as_deref().unwrap_or("?")
+            );
+            if !r.diff.is_empty() {
+                println!("{}", r.diff.trim_end());
+            }
+        }
+        None => println!("\nnothing written"),
+    }
+    for n in &r.notes {
+        println!("note: {n}");
+    }
+    println!(
+        "\nThe daemon asks for this password as Basic auth with user `admin`. Restart it to \
+         apply; every dashboard already open has to sign in again."
+    );
+    Ok(())
 }
 /// `[radio.usb]`/`[radio] backend` overrides from the command line.
 fn apply_overrides(

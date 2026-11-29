@@ -19,6 +19,10 @@ toml.workspace = true
 # Only for the stop-signal handler (signals.rs): std cannot take SIGTERM, and a
 # supervisor's stop is a signal. Already in the tree through tokio.
 libc = "0.2"
+# The admin password's hash (`auth.rs`, `passwd.rs`): Argon2id, the memory-hard
+# KDF, because the file holds the hash and a fast hash of a human password is a
+# catalogue away from the password. Pulled in by nothing else in the tree.
+argon2 = "0.5"
 rr-ch341.workspace = true
 rr-sx1262.workspace = true
 rr-core.workspace = true

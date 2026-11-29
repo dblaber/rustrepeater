@@ -44,10 +44,20 @@ pub fn serve(path: &str) -> Option<(StatusCode, Bytes, &'static str)> {
 /// because React writes `style=` attributes; a style attribute cannot execute.
 /// `connect-src 'self'` is what lets the websocket open and refuses an origin
 /// anybody else named.
+///
+/// `img-src` names **one** foreign host: `tile.openstreetmap.org`, for `/map`.
+/// The map fetches its tiles in the browser, so the daemon still makes no
+/// outbound request on the panel's behalf and the radio's host needs no internet
+/// to serve this page. A named host and not `https:` is deliberate — a wildcard
+/// would let a bundle ask a server of its choosing for pixels, and pixels are a
+/// channel. `connect-src 'self'` still stops that bundle from *reading* anything
+/// it fetched; a tile is displayed, never parsed. The page also has a tiles-off
+/// mode (`localStorage rustrepeater.map.tiles`), and the map draws the same
+/// markers either way.
 const CSP: &str = "default-src 'self'; \
                    script-src 'self'; \
                    style-src 'self' 'unsafe-inline'; \
-                   img-src 'self' data:; \
+                   img-src 'self' data: https://tile.openstreetmap.org; \
                    font-src 'self'; \
                    connect-src 'self'; \
                    frame-ancestors 'none'; \
@@ -251,6 +261,21 @@ mod tests {
                 "the script policy allows inline script: {what}: {script}"
             );
             assert!(script.contains("'self'"), "{what}: {script}");
+            // The one foreign origin this page may reach is named, not opened.
+            // `https:` or `*` would let the bundle ask any server for pixels; the
+            // map's tiles are the only reason a foreign host is here at all.
+            let img = csp
+                .split(';')
+                .map(str::trim)
+                .find(|d| d.starts_with("img-src"))
+                .unwrap_or_else(|| panic!("{what}: no img-src in {csp}"));
+            for open in ["*", "https:", "http:"] {
+                assert!(
+                    !img.split_whitespace().any(|s| s == open),
+                    "the image policy opens every host ({open}): {what}: {img}"
+                );
+            }
+            assert!(img.contains("data:"), "{what}: {img}");
         }
     }
 }

@@ -47,11 +47,24 @@ udevadm verify container/99-rustrepeater-radio.rules
 udevadm test --action=add -D container /sys/bus/usb/devices/3-2 | grep rustrepeater-radio
 ```
 
-## 2. Give the web API a token
+## 2. Give the web API a credential
 
-`RR_WEB_TOKEN` is what `[web] token_env` reads. Without it the daemon refuses to
-start (`[web] token_env = "RR_WEB_TOKEN" is not in the environment`), which is the
-point — the API binds `0.0.0.0` inside the container.
+The radio seed names `[web] token_env = "RR_WEB_TOKEN"`, and a `token_env` that names a
+variable absent from the environment is a hard startup error — so without it the daemon
+refuses to start (`[web] token_env = "RR_WEB_TOKEN" is set but RR_WEB_TOKEN is not in
+the environment`). That is the point: the API binds `0.0.0.0` inside the container, and a
+published port means anything that can route to it can read the config and ask for a
+transmit. (A
+non-loopback bind with **no** credential is allowed and warned about, not refused — a
+bearer token over cleartext authenticates without encrypting, so it was never what made
+a LAN bind safe. The seed just refuses to let you land there by accident.)
+
+The other credential is the admin password: `[web] admin_password_env` (the container
+shape — a variable name, compose passes the value through) or `[web] admin_password_hash`
+(an Argon2id hash, which `rustrepeater passwd <config.toml>` writes for you). Either one
+opens the API on its own, so if you use one, drop the `token_env` line from your copy of
+the seed. Neither is required; a listener with neither answers every request and says so
+once at startup.
 
 ```sh
 { printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env

@@ -49,9 +49,16 @@ name = "dmb"
 secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
 
 [relay]
-# `router` is the early-window, never-cancel-a-dupe role; the deployment default
-# is `client`. MeshCore forwarding keeps its own grid (`contention` below).
-role = "router"
+# `client` is the deployment default — and the code default if this key is left
+# out — so a template that named anything else would be a silent timing choice.
+# The three roles pick the rebroadcast window and the dupe handling (AGENTS fact
+# 33): `client` waits in the late window and CANCELS a pending relay when a dupe
+# arrives (someone already repeated it; repeating again would storm the net),
+# `router` rebroadcasts in the early window and never cancels, `router_late`
+# waits late and keeps a dupe but pushes it to the end of the late window. Set
+# `router` on an air where this radio is the only path. MeshCore forwarding keeps
+# its own grid (`contention` below).
+role = "client"
 seen_ttl_s = 600
 rx_timeout_s = 10
 # yayrf's listen-before-talk: CAD on the egress slot first; a busy channel

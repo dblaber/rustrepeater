@@ -18,6 +18,12 @@
 //! - `decoded` is counted where the decrypt happens ([`Shared::push_snoop`])
 //!   because no engine counter tracks it, and `neighbours` is a gauge, not a
 //!   delta: it is how many nodes were known at the end of the minute.
+//! - Each per-slot row also carries the three channel-condition columns
+//!   (`noise_dbm`, `median_gap_ms`, `busy_pct`) from the rings `GET /api/noise`
+//!   reads. Those rings are ~15 minutes of per-second rows against this
+//!   endpoint's 12 hours of buckets, so minutes older than `condition.oldest_epoch`
+//!   carry `null` — the daemon saying it does not know, which is a different
+//!   statement from a floor of 0 dBm or an idle channel.
 //!
 //! History is not persisted. The counters are since-start, so buckets across a
 //! restart would subtract one process's totals from another's and print a
@@ -95,6 +101,19 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
         // Per-slot view: the same rows /api/status serves, including each
         // slot's passive RSSI/SNR histogram from arriving frames.
         "slots": slots,
+        // Why the per-slot `noise_dbm` / `median_gap_ms` / `busy_pct` columns are
+        // `null` in the older minutes. The rings behind them are ~15 minutes of
+        // per-second rows against this endpoint's 12 hours of buckets, so the
+        // limit is stated once here instead of being implied by a chart that
+        // stops drawing.
+        "condition": {
+            "oldest_epoch": api.shared.condition_oldest_epoch(),
+            "caveats": [
+                "the per-slot noise_dbm, median_gap_ms and busy_pct columns come from the same rings GET /api/noise reads, and reach back about 15 minutes — a minute older than `oldest_epoch` carries null, which is the daemon saying it does not know, not that the floor was 0 dBm or the air was idle",
+                "busy_pct is a LOWER BOUND under a scan_mode of \"dwell\": a frame that starts while another slot is being dwelt on is never counted. Under \"cad\" it is the fraction of probes that found a preamble",
+                "noise_dbm is a median of GetRssiInst reads taken while that slot sat in RX with no frame pending; a run whose clone does not answer opcode 0x15 has no such reads and so no column — GET /api/noise says which case this is"
+            ],
+        },
         "totals": stats,
         "duty": { "used_ms": duty_used_ms, "budget_ms": duty_budget_ms },
         // Plan order, so a stacked chart's series cannot shuffle between

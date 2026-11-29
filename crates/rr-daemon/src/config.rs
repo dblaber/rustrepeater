@@ -142,26 +142,48 @@ pub struct ServerConf {
 pub struct Web {
     /// `host:port` to serve on, e.g. `"127.0.0.1:8080"`. Absent → disabled.
     pub listen: Option<String>,
-    /// Bearer token required on `/api/*`. Absent → the API is unauthenticated,
-    /// which [`Config::validate`] allows only on a loopback bind.
+    /// Bearer token required on `/api/*`, presented as `Authorization: Bearer …`
+    /// (or `?token=` on a websocket handshake, which cannot set headers). Absent →
+    /// no token is asked for. It authenticates without encrypting, so it is the
+    /// machine credential, not the human one: see `admin_password_hash`.
     pub token: Option<String>,
     /// Read the token from this environment variable instead of putting a
     /// secret in the config file (the file is world-readable on many hosts,
     /// and `/api/config` hands its contents back over HTTP).
     pub token_env: Option<String>,
+    /// **The admin password**, as the Argon2id PHC string `rustrepeater passwd`
+    /// prints. This is the credential an operator types into the dashboard, so
+    /// the file holds a hash and never the password: the password is verified per
+    /// connection and believed for a while after (`auth::Verifier`), because a
+    /// browser replays HTTP Basic on every poll and Argon2 on each one would
+    /// compete with the scan loop for the CPU.
+    ///
+    /// Takes precedence over `admin_password_env`. Refused alongside
+    /// `admin_password` — the point of the hash is that the plaintext leaves the
+    /// file.
+    pub admin_password_hash: Option<String>,
+    /// Name of an environment variable holding the admin password in cleartext,
+    /// for a container that gets its credential from the environment rather than
+    /// from a file on disk. Used only when `admin_password_hash` is absent.
+    pub admin_password_env: Option<String>,
+    /// The admin password, in cleartext, in the config file. Accepted so an
+    /// operator can reach a working dashboard in one edit: it is warned about at
+    /// startup and the file's mode is tightened to `0600` when it is read, and
+    /// `rustrepeater passwd` is what removes the need for it.
+    pub admin_password: Option<String>,
     /// Live-stream fan-out depth per run: how many events a slow websocket may
     /// fall behind before it is told to resync by cursor.
     pub live_capacity: usize,
     /// Who may **write a key** through `POST /api/config/channels`: `"loopback"`
     /// (default — the request's peer must be loopback) or `"any"`.
     ///
-    /// The rest of the API is only ever as exposed as the bearer token, and a
-    /// token authenticates without encrypting: a key typed into a browser is
-    /// readable by anything that can read a cleartext request, which is the
-    /// reason the *default* is loopback-only — on a LAN that means an SSH
-    /// forward (`ssh -L 8090:127.0.0.1:8090 bench`), not a wider bind. `"any"`
-    /// exists for the operator who has accepted that trade on a trusted
-    /// network, needs a token (validate refuses it without one) and prints a
+    /// The rest of the API is only ever as exposed as its credential, and a
+    /// credential over cleartext authenticates without encrypting: a key typed
+    /// into a browser is readable by anything that can read a cleartext request,
+    /// which is the reason the *default* is loopback-only — on a LAN that means an
+    /// SSH forward (`ssh -L 8090:127.0.0.1:8090 bench`), not a wider bind. `"any"`
+    /// exists for the operator who has accepted that trade on a trusted network,
+    /// needs some credential (validate refuses it without one) and prints a
     /// warning line at startup, because a default that quietly widens is how a
     /// key ends up in a hotspot's access log.
     pub key_edits: String,
@@ -173,6 +195,9 @@ impl Default for Web {
             listen: None,
             token: None,
             token_env: None,
+            admin_password_hash: None,
+            admin_password_env: None,
+            admin_password: None,
             live_capacity: 512,
             key_edits: "loopback".into(),
         }
@@ -180,9 +205,10 @@ impl Default for Web {
 }
 
 impl Web {
-    /// The token to require, or `None` for an unauthenticated (loopback-only)
-    /// API. A named environment variable that is not set is an error, not a
-    /// silent downgrade to no auth.
+    /// The token to require, or `None` for a listener that asks for no token. A
+    /// named environment variable that is not set is an error, not a silent
+    /// downgrade to no auth: an operator who names a variable expects it to be
+    /// read.
     pub fn resolve_token(&self) -> anyhow::Result<Option<String>> {
         if let Some(name) = &self.token_env {
             let v = std::env::var(name).map_err(|_| {
@@ -196,6 +222,91 @@ impl Web {
             return Ok(Some(v));
         }
         Ok(self.token.clone().filter(|t| !t.trim().is_empty()))
+    }
+
+    /// The admin credential, resolved from the three keys, or `None` when this
+    /// listener asks for no password.
+    ///
+    /// Precedence is the hash first: `[web] admin_password_hash` is the form that
+    /// keeps no secret in the file, so a run that has both uses the hash and says
+    /// so at startup. `admin_password_env` is next (a container's credential), and
+    /// a plaintext `[web] admin_password` last, which is the form the startup
+    /// warning tells the operator to replace.
+    pub fn resolve_admin_secret(&self) -> anyhow::Result<Option<crate::auth::AdminSecret>> {
+        if let Some(hash) = self
+            .admin_password_hash
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+        {
+            return Ok(Some(crate::auth::AdminSecret::from_hash(hash)?));
+        }
+        if let Some(name) = &self.admin_password_env {
+            let v = std::env::var(name).map_err(|_| {
+                anyhow::anyhow!(
+                    "[web] admin_password_env = {name:?} is set but {name} is not in the \
+                     environment: export the admin password, or drop the key and use \
+                     admin_password_hash"
+                )
+            })?;
+            if v.is_empty() {
+                anyhow::bail!("[web] admin_password_env = {name:?} resolved to an empty password");
+            }
+            return Ok(Some(crate::auth::AdminSecret::plaintext(&v)));
+        }
+        Ok(self
+            .admin_password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(crate::auth::AdminSecret::plaintext))
+    }
+
+    /// Whether the file asks for any credential at all, before environment
+    /// resolution: this is what decides whether a refusal is even possible, and
+    /// what `key_edits = "any"` needs to be allowed.
+    pub fn has_credential(&self) -> bool {
+        self.token.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || self.token_env.is_some()
+            || self
+                .admin_password_hash
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty())
+            || self.admin_password_env.is_some()
+            || self
+                .admin_password
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+    }
+
+    /// The password is in the **file** as cleartext, which is the case that gets a
+    /// startup warning and a tightened file mode.
+    pub fn admin_password_in_file(&self) -> bool {
+        self.admin_password
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+    }
+
+    /// What to print at startup when a **non-loopback** listener has no
+    /// credential. `None` means there is nothing to warn about — no listener, a
+    /// loopback bind, or a configured credential.
+    ///
+    /// This used to be a refusal (`validate` required a token off loopback). The
+    /// rule now is that auth is **optional**: a bearer token over cleartext is not
+    /// protection, so a wider bind was never made safe by it — what makes a bind
+    /// safe is the firewall or the reverse proxy in front of it. A run that is
+    /// open to its network therefore has to *say* so, in the run log where the
+    /// operator will see it, rather than pretend a token was the difference.
+    pub fn open_api_note(&self) -> Option<String> {
+        let listen = self.listen.as_deref()?;
+        if self.has_credential() || self.binds_loopback() {
+            return None;
+        }
+        Some(format!(
+            "[web] listen {listen:?} is not loopback and has no credential configured: the API \
+             is open to every host that can reach it, and it serves the config file (redacted), \
+             the packet log and every write endpoint. Set [web] admin_password_hash (run \
+             `rustrepeater passwd`), or bind 127.0.0.1 and use \
+             `ssh -L 8090:127.0.0.1:8090 <host>`."
+        ))
     }
 
     /// `host` half of [`Self::listen`], for the loopback check.
@@ -229,7 +340,9 @@ impl Web {
     }
 
     /// `key_edits = "any"`: channel keys may be written by a non-loopback peer.
-    /// Only ever true with a token — [`Config::validate`] refuses otherwise.
+    /// Only ever true with a credential — a bearer token or an admin password,
+    /// since either one authenticates the peer that types the key.
+    /// [`Config::validate`] refuses the setting otherwise.
     pub fn allows_network_key_edits(&self) -> bool {
         self.key_edits.trim().eq_ignore_ascii_case("any")
     }
@@ -2035,7 +2148,98 @@ pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
     let mut cfg: Config = toml::from_str(&text)?;
     cfg.source = Some(path.display().to_string());
     cfg.validate()?;
+    if cfg.web.admin_password_in_file() {
+        tighten_secret_file_mode(path);
+    }
     Ok(cfg)
+}
+
+/// A file that carries a cleartext admin password is a secret file whatever mode
+/// it arrived in, and the mode is the one protection that exists on a host with
+/// no TLS in front of the API. So loading such a file tightens it to `0600` and
+/// says so, rather than leaving `0644` in place because a tool only *read* it.
+///
+/// The warning points at `rustrepeater passwd`, which is what removes the
+/// cleartext and makes this unnecessary. A file this process may not chmod (not
+/// ours) is reported, not worked around.
+fn tighten_secret_file_mode(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(md) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = md.permissions().mode() & 0o777;
+    if mode & !0o600 == 0 {
+        return;
+    }
+    let hint = "run `rustrepeater passwd <this file>` to store an Argon2id hash instead";
+    let mut perms = md.permissions();
+    perms.set_mode(0o600);
+    match std::fs::set_permissions(path, perms) {
+        Ok(()) => eprintln!(
+            "config: {} holds [web] admin_password in cleartext, so its mode went {mode:04o} → \
+             0600; {hint}",
+            path.display()
+        ),
+        Err(e) => eprintln!(
+            "config: {} holds [web] admin_password in cleartext and is mode {mode:04o}: I could \
+             not tighten it to 0600 ({e}); {hint}",
+            path.display()
+        ),
+    }
+}
+
+impl Config {
+    /// The TX-capable channel rows, in the order the airframes pick a default:
+    /// `[channel]` (the only Meshtastic egress there is) then `[[mc_channels]]`
+    /// in file order. This is what the `/tx` form offers and what `send`'s
+    /// `channel` is validated against, so it is the same derivation the scan
+    /// loop signs with — not a second table that can drift from it.
+    ///
+    /// A row whose key will not decode is still listed, with `key_ok: false`:
+    /// an operator who typos a PSK should see the channel they meant sitting
+    /// there unusable rather than watch it vanish from the list. No key, and no
+    /// hash for those rows either — only a decoded key has a hash.
+    pub fn tx_channels(&self) -> Vec<crate::server::ArmedChannel> {
+        let mut rows = Vec::new();
+        if let Some(c) = &self.channel {
+            let (hash, ok) = match c.key() {
+                Ok(psk) => (
+                    Some(rr_meshtastic::crypto::channel_hash(
+                        c.name.as_bytes(),
+                        &psk.key,
+                    )),
+                    true,
+                ),
+                Err(_) => (None, false),
+            };
+            rows.push(crate::server::ArmedChannel {
+                protocol: "meshtastic",
+                name: c.name.clone(),
+                hash,
+                key_ok: ok,
+                is_default: true,
+            });
+        }
+        for (i, c) in self.mc_channels.iter().enumerate() {
+            let (hash, ok) = match c.secret() {
+                Ok(secret) => (
+                    Some(rr_meshcore::channel::channel_hash_variants(&secret).0),
+                    true,
+                ),
+                Err(_) => (None, false),
+            };
+            rows.push(crate::server::ArmedChannel {
+                protocol: "meshcore",
+                name: c.name.clone(),
+                hash,
+                key_ok: ok,
+                // What `tx_from_socket` signs with when nothing is named: the
+                // first row, the rule this file has always had.
+                is_default: i == 0,
+            });
+        }
+        rows
+    }
 }
 
 impl Config {
@@ -2125,41 +2329,70 @@ impl Config {
             if self.web.live_capacity == 0 {
                 anyhow::bail!("[web] live_capacity must be > 0 (0 drops every live event)");
             }
-            // The API serves the config (redacted) and can ask for a transmit,
-            // so a bind that leaves the machine has to be authenticated. A
-            // hostname we cannot resolve here is treated as non-loopback: the
-            // safe reading of "I don't know where that points".
-            let loopback = self.web.binds_loopback();
-            let authed = self
+            // The API serves the config (redacted) and can ask for a transmit, so
+            // an operator who wants the listener off-loopback should have a
+            // credential — but the credential is **optional** now, because a
+            // bearer token over cleartext authenticates without encrypting and so
+            // was never what made a wide bind safe. `Web::open_api_note` is what
+            // acts on it: a startup line naming exactly what is open. A hostname
+            // we cannot resolve here is treated as non-loopback: the safe reading
+            // of "I don't know where that points".
+            //
+            // What validate does refuse is a credential the file cannot resolve:
+            // an empty password, an admin hash that is not a hash, or a plaintext
+            // sitting next to its own replacement.
+            if let Some(hash) = self.web.admin_password_hash.as_deref() {
+                if !hash.trim().is_empty() {
+                    crate::auth::AdminSecret::from_hash(hash)
+                        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                }
+            }
+            if self
                 .web
-                .token
+                .admin_password_hash
                 .as_deref()
-                .is_some_and(|t| !t.trim().is_empty())
-                || self.web.token_env.is_some();
-            if !loopback && !authed {
+                .is_some_and(|h| !h.trim().is_empty())
+                && self.web.admin_password.as_deref().is_some()
+            {
                 anyhow::bail!(
-                    "[web] listen {listen:?} is not a loopback address and no token is set: \
-                     the API reads the config and can request a transmit. Set [web] token (or \
-                     token_env), or bind 127.0.0.1:{port} and put a TLS reverse proxy in front."
+                    "[web] admin_password_hash and admin_password are both set: the hash wins, so \
+                     delete `admin_password` — leaving a cleartext copy of a credential the file \
+                     no longer uses is the worst of both"
                 );
             }
+            if let Some(p) = self.web.admin_password.as_deref() {
+                anyhow::ensure!(
+                    !p.is_empty(),
+                    "[web] admin_password is empty, which would authenticate nobody: put a \
+                     password there, or remove the key"
+                );
+            }
+            if self
+                .web
+                .admin_password_env
+                .as_deref()
+                .is_some_and(|e| e.trim().is_empty())
+            {
+                anyhow::bail!("[web] admin_password_env is empty: name the variable to read");
+            }
             // `key_edits` only means anything with a listener, and `"any"` is
-            // the wider promise: keys over a network. It still needs the token
+            // the wider promise: keys over a network. It still needs a credential
             // for the same reason the rest of the API does — a bind is not a
             // credential — and a typo here must not fall back to a *wider*
             // reading than the operator asked for.
             match self.web.key_edits.trim().to_ascii_lowercase().as_str() {
                 "loopback" => {}
-                "any" if authed => {}
+                "any" if self.web.has_credential() => {}
                 "any" => anyhow::bail!(
-                    "[web] key_edits = \"any\" accepts channel keys from network peers and \
-                     has no token set. Give the API a token ([web] token / token_env) or \
-                     leave key_edits = \"loopback\"."
+                    "[web] key_edits = \"any\" accepts channel keys from network peers and this \
+                     listener has no credential at all. Give the API an admin password \
+                     (`rustrepeater passwd` → [web] admin_password_hash) or a token, or leave \
+                     key_edits = \"loopback\"."
                 ),
                 other => anyhow::bail!(
                     "[web] key_edits = {other:?} unknown — want \"loopback\" (the default: \
                      key writes only from a loopback peer) | \"any\" (also network peers; \
-                     token required)"
+                     a credential required)"
                 ),
             }
             if self.radios.len() > 1 && self.web.offset_listen(1).is_none() {
@@ -3616,14 +3849,18 @@ cr = 5
 
     /// A hostname is not a loopback address: `localhost` resolves to loopback on
     /// this host and could resolve elsewhere on another, so the safe reading is
-    /// "not loopback" (token required) rather than the optimistic one.
+    /// "not loopback" (the open-API warning fires) rather than the optimistic one.
     #[test]
     fn a_hostname_is_not_treated_as_loopback() {
         let cfg: Config =
             toml::from_str(&format!("{BASE}[web]\nlisten = \"localhost:8080\"\n")).unwrap();
         assert!(!cfg.web.binds_loopback());
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("not a loopback address"), "{err}");
+        assert!(
+            cfg.web.open_api_note().is_some(),
+            "a credential-less wide bind says so"
+        );
+        cfg.validate()
+            .expect("auth is optional, so a wide bind warns instead of refusing");
         let cfg: Config =
             toml::from_str(&format!("{BASE}[web]\nlisten = \"[::1]:8080\"\n")).unwrap();
         assert!(

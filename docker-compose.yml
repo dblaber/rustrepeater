@@ -15,9 +15,14 @@
 #     (server.rs), so publishing it from a bridge network reaches nothing. It is
 #     not published; reach it with `docker compose exec`.
 #   * `[web] listen` must be 0.0.0.0 *inside* the container for a published port
-#     to work, and Config::validate then refuses to start without a token. So a
-#     containerised dashboard always has a bearer token, and it comes from the
-#     environment via `[web] token_env`, never from a file in the image.
+#     to work. A non-loopback bind with no credential is allowed and warned about —
+#     a credential over cleartext authenticates without encrypting — but the seed
+#     names `[web] token_env`, and a named variable that is absent from the
+#     environment is a startup error. So a container started from the seed always has
+#     a bearer token, and it comes from the environment, never from a file in the
+#     image. The other credential is the admin password (`[web] admin_password_hash`,
+#     or `admin_password_env` for a variable): either one opens the API on its own,
+#     and using one means dropping the other from the config.
 #   * Both profiles publish the dashboard on the host's loopback at 127.0.0.1:8081
 #     by default. 8080 is what the daemon listens on *inside* the container, and
 #     it is a common port on a host that already runs other things — this repo's
@@ -147,6 +152,12 @@ services:
       #   : "${RR_WEB_TOKEN:?RR_WEB_TOKEN is required for the radio profile}"
       #
       # Put it in ./.env, not in this file.
+      #
+      # A run that uses the admin password instead of a token deletes
+      # `[web] token_env` from the mounted config and passes the password's variable
+      # through here the same way (`[web] admin_password_env = "RR_ADMIN_PASSWORD"`),
+      # or keeps the Argon2id hash in the file — `rustrepeater passwd
+      # config/config.toml` writes it. Either credential opens the API on its own.
       - RR_WEB_TOKEN
       # The MQTT broker password, if `[mqtt] password_env` is to have one. Bare
       # on purpose: the value stays in the host environment / ./.env and never in
@@ -171,9 +182,10 @@ services:
       # anything (see docs/containerization.md#healthcheck).
       #
       # The port is a literal, not $RR_CTL_PORT, and that is load-bearing: the
-      # companion socket is what answers, and the API's /api/status replies 401
-      # to an unauthenticated probe (web.rs puts `status` inside the token-gated
-      # group), so there is no unauthenticated HTTP route to probe. A healthcheck
+      # companion socket is what answers, and with a credential configured the API's
+      # /api/status replies 401 to a probe that carries none (web.rs puts `status`
+      # inside the credential-gated group), so there is no HTTP route a healthcheck
+      # can rely on. A healthcheck
       # that read the wrong port variable would therefore mark a healthy
       # container unhealthy forever. Keep this number equal to the `[server]
       # port` in the mounted config.

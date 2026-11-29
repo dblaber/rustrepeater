@@ -12,9 +12,20 @@ pub struct StateFile {
     pub seen: Vec<(u32, u32, u64)>,
     #[serde(default)]
     pub log: Vec<LogEvent>,
-    /// Neighbour table (MT nodes heard + MC adverts decoded).
+    /// Neighbour table (MT nodes heard + MC adverts decoded) — the **legacy**
+    /// shape: one row per hearing, no names. Still written and still read,
+    /// because a file from an older daemon has only this, and a newer daemon
+    /// reading it must not lose who it had heard. The merged rows, with the names
+    /// and hardware each node announced, are in [`StoreState::nodes`].
     #[serde(default)]
     pub neighbours: Vec<crate::neighbours::Neighbour>,
+    /// The same table's merged rows, plus the relay-byte table. `flatten`ed, so
+    /// the file has `nodes` and `relays` beside `seen` and `log` rather than a
+    /// nested object, and a file written before either existed loads with both
+    /// empty — which is what [`crate::neighbours::Store::restore`] merging (not
+    /// replacing) is for.
+    #[serde(default, flatten)]
+    pub store: crate::neighbours::StoreState,
     /// `[mc_advertise]` schedule, present only when advertising is on.
     #[serde(default)]
     pub advert: Option<AdvertState>,
@@ -130,12 +141,53 @@ mod tests {
                 last_id: 0x1234_5678,
                 next_epoch: 1_795_603_600,
             }),
+            // The merged rows and the relay bytes ride beside the legacy array,
+            // `flatten`ed into the same object: a file has `nodes` and `relays`,
+            // not a nested `store` nobody asked for.
+            store: crate::neighbours::StoreState {
+                nodes: vec![crate::neighbours::NodeRow::new(
+                    crate::neighbours::Neighbour {
+                        id: "mt:11223344".into(),
+                        proto: "meshtastic".into(),
+                        name: Some("bench".into()),
+                        heard: 3,
+                        last_seen: 12345,
+                        hops: Some(0),
+                        direct_seen: 12_345,
+                        ..Default::default()
+                    },
+                    crate::neighbours::NodeExtra {
+                        short_name: Some("BN".into()),
+                        first_seen: 12_000,
+                        name_source: Some("mt-nodeinfo".into()),
+                        // A cursor from this process: the file may keep it, and
+                        // `Store::restore` is what takes it off again, because the
+                        // snoop ring that answers it is not persisted.
+                        name_seq: Some(4127),
+                        via: vec![0xb4],
+                        ..Default::default()
+                    },
+                )],
+                relays: vec![crate::neighbours::Relay {
+                    byte: 0xb4,
+                    proto: "meshtastic".into(),
+                    heard: 7,
+                    first_seen: 12_000,
+                    last_seen: 12_345,
+                    positions: vec![0],
+                    rssi: Some(-61),
+                    snr4: Some(28),
+                }],
+            },
         };
         save(&path, &st).unwrap();
         let back = load(&path);
         assert_eq!(back.seen, st.seen);
         assert_eq!(back.log.len(), 1);
         assert_eq!(back.log[0].line, st.log[0].line);
+        assert_eq!(back.store, st.store);
+        assert_eq!(back.store.nodes[0].extra.short_name.as_deref(), Some("BN"));
+        assert_eq!(back.store.relays[0].byte, 0xb4);
         // The cursor survives a restart: a client's `since=` must not be
         // pointed at an event that has been renumbered.
         assert_eq!(back.log[0].seq, 7);
@@ -183,6 +235,78 @@ mod tests {
     /// neighbour table: `load` treats an unparseable file as corrupt and starts
     /// the whole state fresh, which resets the dedup seen-cache — the thing that
     /// stops a restart from re-relaying everything it already relayed.
+    #[test]
+    fn the_merged_region_lives_beside_the_legacy_array_not_inside_it() {
+        // Written by a run of this build, read by one of the next: the two regions
+        // are siblings (`nodes`, `relays`), so an older daemon that knows only
+        // `neighbours` still parses the file instead of falling back to empty.
+        let path = format!(
+            "{}/rr-state-merged-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        save(
+            &path,
+            &StateFile {
+                seen: vec![],
+                log: vec![],
+                neighbours: vec![],
+                advert: None,
+                nodeinfo: None,
+                store: crate::neighbours::StoreState {
+                    nodes: vec![crate::neighbours::NodeRow::new(
+                        crate::neighbours::Neighbour {
+                            id: "mc:00b40142".into(),
+                            proto: "meshcore".into(),
+                            name: Some("Corruptedstack Rep".into()),
+                            heard: 2,
+                            last_seen: 100,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )],
+                    relays: vec![],
+                },
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(doc.get("nodes").is_some(), "nodes is a top-level key");
+        assert!(doc.get("relays").is_some(), "relays is a top-level key");
+        assert!(doc.get("store").is_none(), "no nested store object");
+        let back = load(&path);
+        assert_eq!(back.store.nodes.len(), 1);
+        // This file's legacy array was empty, and it stays empty: the engine picks
+        // one shape or the other, so nothing here needs the two to agree.
+        assert!(back.neighbours.is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_state_file_with_no_merged_region_yet_still_loads() {
+        // The file an older daemon wrote. The engine reads `store.nodes` to decide
+        // which shape to restore, so a missing region has to be empty and not an
+        // error — and the legacy rows are what puts the nodes back.
+        let path = format!(
+            "{}/rr-state-legacy-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(
+            &path,
+            r#"{"seen":[],"log":[],"neighbours":[{"id":"mt:0000000a","proto":"meshtastic",
+                 "proto_ignore":1,"heard":9,"last_seen":77,"rssi":-80,"snr4":12}]}"#,
+        )
+        .unwrap();
+        let back = load(&path);
+        assert!(back.store.nodes.is_empty());
+        assert!(back.store.relays.is_empty());
+        assert_eq!(back.neighbours.len(), 1);
+        assert_eq!(back.neighbours[0].heard, 9);
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn a_state_file_whose_neighbours_predate_the_hop_fields_still_loads() {
         let path = format!(

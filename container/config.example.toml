@@ -66,7 +66,12 @@ window_s = 3600
 budget_pct = 30
 
 [relay]
-role = "client"             # router | client | router_late
+# `client` is the default (leave the key out and you get it): the late rebroadcast
+# window, and a pending relay is CANCELLED when a dupe arrives because another node
+# already repeated it. `router` is the early window and never cancels — for an air
+# where this radio is the only path; `router_late` waits late and keeps a dupe,
+# pushing it to the end of the late window.
+role = "client"
 seen_ttl_s = 600
 rx_timeout_s = 10           # 0 = stay in RX until a frame arrives
 default_channel = true      # try the published DEFAULTPSK, for RX only
@@ -169,11 +174,19 @@ contention = true
 port = 7790
 
 [web]
-# 0.0.0.0 is required for a published port to reach the container at all, and
-# Config::validate then refuses to start without a token — so a containerised
-# dashboard always has a bearer token. It comes from the environment (compose:
+# 0.0.0.0 is required for a published port to reach the container at all. A bind
+# outside loopback with no credential is allowed and warned about — a credential over
+# cleartext authenticates without encrypting — but this seed names `token_env`, and a
+# variable that is not in the environment is a startup error, so a container started
+# from it always has a bearer token. It comes from the environment (compose:
 # RR_WEB_TOKEN), never from this file. The host side of the mapping is 8081 by
 # default; this number is the container's own.
+#
+# The alternative is the admin password, which is the credential a person types:
+# `admin_password_hash` (an Argon2id PHC string — `rustrepeater passwd <this file>`
+# computes it and writes it here) or `admin_password_env` for a variable. Either
+# credential opens the API on its own; use one and delete the `token_env` line.
+# `admin_password` in cleartext also works, with a startup warning and a 0600 file.
 listen = "0.0.0.0:8080"
 token_env = "RR_WEB_TOKEN"
 live_capacity = 512

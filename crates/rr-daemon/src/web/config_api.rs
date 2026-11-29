@@ -101,7 +101,7 @@ fn credentials_in(url: &str) -> Option<String> {
 
 /// Replace secret-looking values in a parsed TOML document, collecting the paths
 /// it touched so the client can see what it is *not* being shown.
-fn redact(v: &mut toml::Value, path: &str, out: &mut Vec<String>) {
+pub(crate) fn redact(v: &mut toml::Value, path: &str, out: &mut Vec<String>) {
     match v {
         toml::Value::Table(map) => {
             for (k, child) in map.iter_mut() {

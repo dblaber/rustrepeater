@@ -13,7 +13,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const LOG_CAP: usize = 200;
 
@@ -49,6 +49,37 @@ pub struct LogEvent {
 pub struct TxRequest {
     pub protocol: String,
     pub text: String,
+    /// The egress channel the caller asked for, **by name**: the value that
+    /// decides the on-air channel hash (Meshtastic) or the group secret
+    /// (MeshCore). `None` means "whatever this protocol signs with by default".
+    ///
+    /// A name and never a hash or a key: the hash is derived (name XOR the PSK
+    /// on Meshtastic, MeshCore's own hash of the secret), so accepting a hash
+    /// here would let a caller ask for a frame the daemon cannot produce, and a
+    /// key does not belong in a request body. `dispatch` checks the name against
+    /// `Shared::armed_channels` — the rows the scan loop reported, not the file
+    /// on disk — so an unknown or keyless name is refused *there* instead of
+    /// falling back to a default the caller never chose.
+    pub channel: Option<String>,
+}
+
+/// One TX-capable channel row, as the scan loop reports it for the TX form's
+/// channel picker. Deliberately **no key and no PSK material**: a name, the
+/// on-air hash the name and the armed key produce together (public — it is in
+/// every header), and whether a usable key is actually loaded.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ArmedChannel {
+    pub protocol: &'static str,
+    pub name: String,
+    /// The hash a send on this row puts on air, or `None` when no key is armed
+    /// to derive it from.
+    pub hash: Option<u8>,
+    /// Whether the configured key decodes and is the right length: a row whose
+    /// key is unusable is listed but refused at send time, because the
+    /// alternative is a form that silently sends on another channel.
+    pub key_ok: bool,
+    /// True for the row a send with no `channel` picks.
+    pub is_default: bool,
 }
 
 /// What a slot's air has sounded like since the run started: how many frames
@@ -168,7 +199,42 @@ pub struct StatsView {
     pub bridge_drop: u64,
 }
 
-/// One frame the receiver heard, in the form the snoop view reads it.
+/// Which rows a `nodes` read kept, in the reader's words.
+///
+/// Named per rule because the three answers are different questions (see
+/// [`crate::neighbours::Direct`]) and a page that has to guess which one it got
+/// will eventually label a relayed node "direct".
+fn direct_rule(d: &crate::neighbours::Direct) -> &'static str {
+    match d {
+        crate::neighbours::Direct::All => "every node this run has heard",
+        crate::neighbours::Direct::LastFrameZeroRelays => {
+            "the last frame from each node reached this antenna with no relay in front of it"
+        }
+        crate::neighbours::Direct::EverHeard => {
+            "each node has been heard at zero relays at some point this run"
+        }
+    }
+}
+
+/// A snoop row that still exists, in the shape a neighbour row links to it.
+///
+/// Deliberately tiny: it says which frame this is and whether it was readable,
+/// which is all a link needs. The bytes come from `GET /api/snoop/packet/{seq}`,
+/// so a neighbour row can never carry more than a pointer out of the table.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PacketRef {
+    pub seq: u64,
+    pub ts: u64,
+    /// `"meshtastic"` or `"meshcore"`, spelled as the snoop row spells it.
+    pub protocol: String,
+    pub kind: String,
+    pub slot: String,
+    /// Whether an armed channel opened this frame — the viewer answers 409 for a
+    /// row that did not, so the page can grey the link out instead of offering a
+    /// dialog that will refuse.
+    pub decoded: bool,
+}
+
 ///
 /// This is deliberately *not* [`LogEvent`]: a log line is stamped prose, while
 /// this is the structured thing a UI can sort and filter. It carries only what
@@ -235,6 +301,17 @@ pub struct SnoopEntry {
     /// variant, which an operator only gets by turning `encryption` off.
     #[serde(skip_serializing)]
     pub decoded_payload: Option<Vec<u8>>,
+    /// The whole opened **`Data` message** (`mesh.proto:2325`), for a Meshtastic
+    /// frame. Deliberately *not* the same bytes as
+    /// [`SnoopEntry::decoded_payload`]: that one is the port's own payload — the
+    /// text of a text message — because firmware's `ServiceEnvelope` uplinks
+    /// *that*, and the bus has to match it byte for byte. The packet viewer reads
+    /// `portnum`, `want_ack` and `source` out of the message around it, so it
+    /// needs these bytes: feeding it the payload instead made every live row
+    /// report "opened, but not a parseable `Data`". **Never served**, same rule
+    /// as [`SnoopEntry::raw`].
+    #[serde(skip_serializing)]
+    pub decoded_data: Option<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,12 +340,71 @@ impl SnoopEntry {
     }
 }
 
+/// One packet, with the bytes the list view deliberately leaves out.
+///
+/// `GET /api/snoop` answers what the daemon could *read*, because a list of a
+/// thousand frames is not where a payload belongs. This is the answer to "open
+/// that one": the operator already heard the frame, so showing it back is not a
+/// leak — and `raw`/`plain` are still mutually honest: a frame no key opened has
+/// no `plain`, and a viewer that invented one would be claiming a decrypt.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SnoopDetail {
+    /// Every field of the list row, at the same level, so a viewer can render a
+    /// header from the row it already has.
+    #[serde(flatten)]
+    pub entry: SnoopEntry,
+    /// The frame as it was heard — for a Meshtastic frame with a header, the
+    /// ciphertext after the 16-byte radio header (what a `ServiceEnvelope`
+    /// carries on the MQTT bus).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_hex: Option<String>,
+    /// The bytes a channel key opened the frame to, when one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plain_hex: Option<String>,
+    /// The same bytes, unhexed, for the packet viewer: it interprets `Data`,
+    /// and re-parsing a hex string it was given would be a decoder in the wrong
+    /// layer. `serde(skip)` — the hex form is what the API carries.
+    #[serde(skip)]
+    pub plain: Option<Vec<u8>>,
+}
+
+impl SnoopDetail {
+    /// Build the detail from a ring row. One constructor on purpose: the two
+    /// skipped byte fields have close names and different meanings, and a route
+    /// that picked the wrong one would show a viewer the wrong bytes while every
+    /// test that builds its own row stayed green.
+    ///
+    /// `plain` is the **whole opened message** when the engine kept one — a
+    /// Meshtastic `Data`, which is what [`crate::viewer`] reads `portnum` out of.
+    /// For a MeshCore frame, whose plaintext *is* the message (a group text has
+    /// no protobuf around it), and for a row that carries only a port payload, it
+    /// falls back to that.
+    pub(crate) fn of(e: &SnoopEntry) -> Self {
+        let plain = e.decoded_data.clone().or_else(|| e.decoded_payload.clone());
+        Self {
+            entry: e.clone(),
+            raw_hex: e.raw.as_deref().map(crate::hex::encode),
+            plain_hex: plain.as_deref().map(crate::hex::encode),
+            plain,
+        }
+    }
+}
+
 /// What one slot contributed to a minute.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SlotMinute {
     pub name: String,
     pub rx: u64,
     pub tx: u64,
+    /// Median `GetRssiInst` floor in that minute. `None` means the condition ring
+    /// does not reach back that far, or no read was plausible — **not** that the
+    /// floor was 0 dBm. See the `condition` caveats on `/api/metrics`.
+    pub noise_dbm: Option<i16>,
+    /// Median gap between frames this slot heard in that minute.
+    pub median_gap_ms: Option<u64>,
+    /// Fraction of that minute the air was busy, on the same basis as
+    /// [`UsageRow::busy_pct`] (a lower bound under a dwell scan).
+    pub busy_pct: Option<f64>,
 }
 
 /// One aggregated minute. Everything except `decoded` and `neighbours` is a
@@ -429,6 +565,7 @@ impl MetricsState {
                         name,
                         rx: d_rx,
                         tx: d_tx,
+                        ..SlotMinute::default()
                     }),
                 }
             }
@@ -466,6 +603,7 @@ impl MetricsState {
                                     name: name.clone(),
                                     rx: 0,
                                     tx: 0,
+                                    ..SlotMinute::default()
                                 },
                             )
                         })
@@ -474,6 +612,869 @@ impl MetricsState {
             })
             .collect()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Channel condition: the floor, the cadence and the usage of each scanned air.
+// ---------------------------------------------------------------------------
+//
+// The operator's question was *"the background noise floor that the radio sees,
+// not the rssi/snr of a packet — how much noise our radio makes"*, plus the gap
+// between received packets and how busy the air is. None of those is
+// [`SignalView`], which is per-*frame* signal level and answers a different
+// question; both live side by side and the page labels them apart.
+//
+// Three numbers, measured three ways, so each block carries its own `source` or
+// `basis` and its own caveats:
+//
+//   * **floor** — `GetRssiInst` while the slot sits in RX with nothing pending.
+//     The only read on this chip that answers "how loud is the idle air", on an
+//     opcode this clone has not been proven to implement. A rejected read is
+//     *no sample*, and the row says so rather than showing 0 dBm.
+//   * **cadence** — the gap between frames this slot heard. Real, but in a
+//     time-sliced dwell scan partly an artefact of our own cycle, which is why
+//     the row states what share of the window it was actually listening.
+//   * **usage** — Σ heard-frame airtime over the time we were watching, or the
+//     CAD busy fraction. A dwell scan cannot see the whole air, so the first is
+//     a **lower bound** and says so.
+//
+// Everything is windowed, not since-start: "how busy is this air" over the whole
+// uptime of a daemon is an answer to a question nobody asks.
+
+/// Per-second rows kept per slot. Also the widest window `/api/noise` will
+/// answer, so a windowed question never asks for more than the ring holds:
+/// [`COND_MAX_WINDOW_S`] seconds at one row per second. ~40 bytes a row, so a
+/// two-slot plan holds ~72 KB — the price of being able to say "the last five
+/// minutes" instead of "since the daemon started".
+pub const COND_SEC_CAP: usize = 900;
+/// Floor readings kept per slot. The scan loop reads `GetRssiInst` at most once
+/// per second per armed slot ([`crate::engine::NOISE_PROBE`]), so this is ~17
+/// minutes of samples — comfortably past [`COND_MAX_WINDOW_S`], so a full-window
+/// question is a full-window answer.
+pub const NOISE_SAMPLE_CAP: usize = 1024;
+/// Inter-frame gaps kept per slot. Sized to cover [`COND_MAX_WINDOW_S`] at ~1
+/// frame/s; a busier air fills the ring first, and then the row says its gaps
+/// reach back less than the window asked for instead of quietly averaging fewer
+/// frames than the chart implies.
+pub const GAP_SAMPLE_CAP: usize = 1024;
+/// The window `/api/noise` answers when the caller does not name one. Five
+/// minutes: long enough to have a distribution, short enough that "now" means
+/// something.
+pub const COND_WINDOW_S: u32 = 300;
+/// The widest window the rings can back ([`COND_SEC_CAP`] seconds). A request
+/// above this is answered at this width with `window_s` stating what was used.
+pub const COND_MAX_WINDOW_S: u32 = 900;
+/// Bucket edges for the gap histogram, in ms, and the label the page prints.
+/// The last bucket is open-ended. Chosen around the ~8.5 s median frame gap
+/// measured on this air, so the interesting part of the distribution is not
+/// squashed into one column.
+pub const GAP_BUCKETS: [(&str, u64); 7] = [
+    ("<1 s", 1_000),
+    ("1-2 s", 2_000),
+    ("2-5 s", 5_000),
+    ("5-10 s", 10_000),
+    ("10-30 s", 30_000),
+    ("30-60 s", 60_000),
+    (">1 min", u64::MAX),
+];
+
+/// The two receive mechanisms the scan loop can be running, as `/api/noise`
+/// reports them. A run that names `scan = "cad"` but has one slot is a dwell run
+/// (`cad_mode` needs a multi-slot plan), so the engine publishes what it is doing,
+/// not what the file asked for.
+pub const SCAN_MODE_DWELL: &str = "dwell";
+pub const SCAN_MODE_CAD: &str = "cad";
+
+/// A measurement's two clocks. Both are needed and neither derives from the
+/// other: the window filters on the wall-clock second, while a gap has to be
+/// measured against a monotonic instant (a clock step would otherwise show up as
+/// a 40-year packet interval).
+#[derive(Debug, Clone, Copy)]
+pub struct Stamp {
+    pub epoch: u64,
+    pub at: Instant,
+}
+
+impl Stamp {
+    pub fn now() -> Self {
+        Self {
+            epoch: unix_now(),
+            at: Instant::now(),
+        }
+    }
+}
+
+/// One second of one slot's channel condition.
+#[derive(Debug, Clone, Copy, Default)]
+struct CondSec {
+    /// Wall-clock second this row aggregates.
+    epoch: u64,
+    /// ms this slot spent being watched — armed in RX in dwell mode, CAD-probing
+    /// (or in RX after a hit) in CAD mode. The denominator for `busy_pct`.
+    watched_ms: u64,
+    /// ms of air taken by frames heard in this second.
+    busy_ms: u64,
+    frames: u32,
+    cad_probes: u32,
+    cad_busy: u32,
+}
+
+/// What one slot has been seeing, as bounded rings of timestamped rows.
+///
+/// Written only by the scan loop (which owns the radio and is the only thing that
+/// knows when it was listening), read by `/api/noise` and `/api/metrics`.
+#[derive(Debug, Clone, Default)]
+pub struct ChannelCondition {
+    secs: VecDeque<CondSec>,
+    /// `GetRssiInst` readings that passed the plausibility gate.
+    noise: VecDeque<(u64, i16)>,
+    /// RSSI of frames this slot heard, CRC failures included — the second,
+    /// derived source, and clearly labelled as one.
+    heard: VecDeque<(u64, i16)>,
+    gaps: VecDeque<(u64, u32)>,
+    last_heard: Option<Instant>,
+    /// Reads attempted, and reads rejected as implausible. These two are what
+    /// let an absent opcode be *reported* instead of inferred from an empty chart.
+    reads: u32,
+    rejected: u32,
+    /// Times the loop wanted a floor and the chip said it was not in RX, so no
+    /// read was issued. Kept apart from `rejected` on purpose: one is the opcode
+    /// answering the wrong thing, the other is the loop declining to ask — and
+    /// only the first is evidence about `0x15`.
+    away: u32,
+}
+
+impl ChannelCondition {
+    fn sec(&mut self, epoch: u64) -> &mut CondSec {
+        if self.secs.back().is_none_or(|s| s.epoch != epoch) {
+            self.secs.push_back(CondSec {
+                epoch,
+                ..CondSec::default()
+            });
+            while self.secs.len() > COND_SEC_CAP {
+                self.secs.pop_front();
+            }
+        }
+        self.secs.back_mut().expect("a row exists after the push")
+    }
+
+    /// One `GetRssiInst` read. `None` is a read that failed; a `Some` outside the
+    /// plausible band is a read that answered *something* — a zero byte from an
+    /// unimplemented opcode, or a stale register from a chip that was not in RX.
+    /// Both are counted and neither becomes a sample.
+    pub fn note_noise(&mut self, read: Option<i16>) {
+        self.reads += 1;
+        let Some(v) = read.filter(|v| rr_sx1262::rssi_inst_plausible(*v)) else {
+            self.rejected += 1;
+            return;
+        };
+        let epoch = self.epoch();
+        self.noise.push_back((epoch, v));
+        while self.noise.len() > NOISE_SAMPLE_CAP {
+            self.noise.pop_front();
+        }
+        self.sec(epoch);
+    }
+
+    /// One frame this slot heard. `rssi: None` (a failed `GetPacketStatus`) is
+    /// skipped, never recorded as 0 dBm — the same rule [`SignalView::note`] uses.
+    pub fn note_frame(&mut self, at: Stamp, rssi: Option<i8>, airtime_ms: u64) {
+        if let Some(prev) = self.last_heard.replace(at.at) {
+            let gap = at.at.saturating_duration_since(prev).as_millis();
+            if gap > 0 {
+                let gap = gap.min(u64::from(u32::MAX) as u128) as u32;
+                self.gaps.push_back((at.epoch, gap));
+                while self.gaps.len() > GAP_SAMPLE_CAP {
+                    self.gaps.pop_front();
+                }
+            }
+        }
+        let sec = self.sec(at.epoch);
+        sec.frames += 1;
+        sec.busy_ms += airtime_ms;
+        if let Some(r) = rssi {
+            self.heard.push_back((at.epoch, i16::from(r)));
+            while self.heard.len() > NOISE_SAMPLE_CAP {
+                self.heard.pop_front();
+            }
+        }
+    }
+
+    /// The loop wanted a floor sample and the chip said it was not in RX, so no
+    /// read was issued. Counted, because "we did not look" is a fact the API can
+    /// state and must not let a reader mistake for "the opcode answered nothing".
+    pub fn note_noise_skipped(&mut self) {
+        self.away += 1;
+    }
+
+    /// This slot spent `ms` being watched (RX-armed, or CAD-probing).
+    pub fn note_watch(&mut self, ms: u64) {
+        if ms == 0 {
+            return;
+        }
+        let epoch = self.epoch();
+        self.sec(epoch).watched_ms += ms;
+    }
+
+    /// One CAD probe on this slot, and whether it found a preamble.
+    pub fn note_cad(&mut self, busy: bool) {
+        let epoch = self.epoch();
+        let sec = self.sec(epoch);
+        sec.cad_probes += 1;
+        if busy {
+            sec.cad_busy += 1;
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        unix_now()
+    }
+
+    /// The rows, over the last `window_s` seconds ending at `now`.
+    pub fn view(&self, now: u64, window_s: u32, cad: bool, bw_khz: u32) -> SlotCondition {
+        let from = now.saturating_sub(u64::from(window_s));
+        SlotCondition {
+            noise: self.noise_row(from, bw_khz),
+            cadence: self.cadence_row(now, from, window_s, cad),
+            usage: self.usage_row(from, window_s, cad),
+        }
+    }
+
+    fn noise_row(&self, from: u64, bw_khz: u32) -> NoiseRow {
+        let thermal = thermal_floor_dbm(bw_khz);
+        let live: Vec<i16> = self
+            .noise
+            .iter()
+            .filter(|(e, _)| *e >= from)
+            .map(|(_, v)| *v)
+            .collect();
+        let heard: Vec<i16> = self
+            .heard
+            .iter()
+            .filter(|(e, _)| *e >= from)
+            .map(|(_, v)| *v)
+            .collect();
+
+        // Two sources, and the choice between them is the whole honesty of this
+        // block: a `GetRssiInst` reading measures the idle air; a heard-frame
+        // distribution only bounds it. Never blend them, and never let the second
+        // impersonate the first.
+        if live.is_empty() && heard.is_empty() {
+            let mut caveats = vec![self.noise_absent_note()];
+            if let Some(note) = self.noise_skipped_note() {
+                caveats.push(note);
+            }
+            return with_thermal_note(NoiseRow {
+                source: "unavailable",
+                now_dbm: None,
+                floor_dbm: None,
+                min_dbm: None,
+                max_dbm: None,
+                samples: 0,
+                last_sample_epoch: None,
+                hist: dbm_hist(&[]),
+                thermal_floor_dbm: thermal,
+                margin_db: None,
+                caveats,
+            });
+        }
+
+        let live_n = live.len();
+        let heard_n = heard.len();
+        let (source, samples, floor, min, max, now_dbm, last_epoch, hist, mut caveats) =
+            if live.is_empty() {
+                let floor = percentile(&heard, 10);
+                (
+                    "heard_frames",
+                    heard_n,
+                    floor,
+                    heard.iter().min().copied(),
+                    heard.iter().max().copied(),
+                    // A distribution has no "now"; publishing the last frame's
+                    // level under that name would be the first lie here.
+                    None,
+                    self.heard.back().map(|(e, _)| *e),
+                    dbm_hist(&heard),
+                    vec![format!(
+                        "no plausible GetRssiInst read in the window: floor_dbm is the 10th \
+                         percentile of RSSI from {heard_n} frames this slot heard, CRC failures \
+                         included — the quietest thing that ARRIVED, not the idle-air level, so \
+                         it is an upper bound on the floor"
+                    )],
+                )
+            } else {
+                let mut sorted = live.clone();
+                sorted.sort_unstable();
+                (
+                    "rssi_inst",
+                    live_n,
+                    Some(median(&sorted)),
+                    sorted.first().copied(),
+                    sorted.last().copied(),
+                    self.noise
+                        .iter()
+                        .rev()
+                        .find(|(e, _)| *e >= from)
+                        .map(|(_, v)| *v),
+                    self.noise.back().map(|(e, _)| *e),
+                    dbm_hist(&live),
+                    vec![format!(
+                        "floor_dbm is the median of {live_n} GetRssiInst reads taken while this \
+                         slot sat in RX with no frame pending (one per second at most); now_dbm \
+                         is the most recent of them"
+                    )],
+                )
+            };
+
+        if self.rejected > 0 {
+            caveats.push(format!(
+                "{} of {} GetRssiInst reads this run were rejected as implausible (outside \
+                 -125..=-20 dBm) and are in no number above — a clone that does not implement \
+                 opcode 0x15 shows up here, not as a floor of 0 dBm",
+                self.rejected, self.reads
+            ));
+        }
+        if let Some(note) = self.noise_skipped_note() {
+            caveats.push(note);
+        }
+
+        with_thermal_note(NoiseRow {
+            source,
+            now_dbm,
+            floor_dbm: floor,
+            min_dbm: min,
+            max_dbm: max,
+            samples,
+            last_sample_epoch: last_epoch,
+            hist,
+            thermal_floor_dbm: thermal,
+            margin_db: floor.map(|f| round1(f as f64 - thermal)),
+            caveats,
+        })
+    }
+
+    /// Why there is no floor at all, in the terms this slot's counters support.
+    ///
+    /// Three different absences, and the prose must not claim the wrong one: no
+    /// read has ever been attempted, every read was rejected (the absent-opcode
+    /// signature), or reads exist and were plausible but none of them is inside
+    /// the window being asked about. The third is the one a naive note gets wrong
+    /// — it blames the chip for a window that is simply narrower than the slot's
+    /// last visit.
+    fn noise_absent_note(&self) -> String {
+        if self.reads == 0 {
+            if self.away > 0 {
+                return format!(
+                    "no floor yet: the loop reached the floor window {} times and GetStatus said \
+                     the chip was not in RX every time, so it never read. This slot has not been \
+                     armed in RX long enough for one poll",
+                    self.away
+                );
+            }
+            return "no floor yet: the scan loop reads GetRssiInst once a second only while a \
+                    slot is armed in RX, and this slot has not had one such poll"
+                .to_string();
+        }
+        if self.rejected == self.reads {
+            return format!(
+                "no floor: {}/{} GetRssiInst reads this run were rejected as implausible \
+                 (outside -125..=-20 dBm) and are in no number above. The loop asks GetStatus \
+                 before it reads, so these were taken with the chip reporting RX — which points \
+                 at this clone not implementing opcode 0x15 (fact 7: GetVersion is absent here) \
+                 rather than at a slot that had left RX. `rr-spike --noise` is the probe that \
+                 answers it",
+                self.rejected, self.reads
+            );
+        }
+        format!(
+            "no floor in this window: {} GetRssiInst reads this run, {} rejected as implausible, \
+             and none of the plausible ones is inside the window being asked about — this slot \
+             has not been armed in RX for a second within it",
+            self.reads, self.rejected
+        )
+    }
+
+    /// The floor windows the loop declined to read because the chip reported it
+    /// was not in RX. A separate sentence, because it is a separate fact from
+    /// "the read was rejected": one is the loop not asking, the other is the
+    /// opcode answering the wrong thing, and only the second is evidence about
+    /// whether this clone implements `0x15`.
+    fn noise_skipped_note(&self) -> Option<String> {
+        if self.away == 0 {
+            return None;
+        }
+        Some(format!(
+            "{} times this run the loop reached the floor window and GetStatus said the chip was \
+             not in RX, so it did not read; those are not counted as reads at all. A slot leaves \
+             RX on its own when the chip-side timer from `[relay] rx_timeout_s` expires, and a \
+             level read in any other mode is a number about nothing",
+            self.away
+        ))
+    }
+
+    fn cadence_row(&self, now: u64, from: u64, window_s: u32, cad: bool) -> CadenceRow {
+        let gaps: Vec<u32> = self
+            .gaps
+            .iter()
+            .filter(|(e, _)| *e >= from)
+            .map(|(_, g)| *g)
+            .collect();
+        let frames: u64 = self
+            .secs
+            .iter()
+            .filter(|s| s.epoch >= from)
+            .map(|s| u64::from(s.frames))
+            .sum();
+        let watched = self.watched_ms(from);
+        let mut caveats = vec![
+            "gaps are measured only while this slot was listening, so they are the interval \
+             between frames WE HEARD, not between frames that were on the air"
+                .to_string(),
+        ];
+        if cad {
+            caveats.push(format!(
+                "this plan CAD-probes the slot continuously, so it watched {}% of the {window_s}s \
+                 window and a gap here is close to the true inter-arrival time",
+                watched_pct(watched, window_s)
+            ));
+        } else {
+            caveats.push(format!(
+                "this plan time-slices the radio: the slot watched {}% of the {window_s}s window, \
+                 so the distribution is partly our own scan cycle — a gap can hide up to that \
+                 much silence, and the median is an upper bound on the real one",
+                watched_pct(watched, window_s)
+            ));
+        }
+        if let Some(short) = self.gap_shortfall(now, from, window_s) {
+            caveats.push(short);
+        }
+        let mut sorted = gaps.clone();
+        sorted.sort_unstable();
+        CadenceRow {
+            frames,
+            last_gap_ms: self
+                .gaps
+                .iter()
+                .rev()
+                .find(|(e, _)| *e >= from)
+                .map(|(_, g)| u64::from(*g)),
+            median_gap_ms: if sorted.is_empty() {
+                None
+            } else {
+                Some(u64::from(median(&sorted)))
+            },
+            mean_gap_ms: if sorted.is_empty() {
+                None
+            } else {
+                Some(sorted.iter().map(|g| u64::from(*g)).sum::<u64>() / sorted.len() as u64)
+            },
+            max_gap_ms: sorted.last().map(|g| u64::from(*g)),
+            gap_hist: gap_hist(&gaps),
+            caveats,
+        }
+    }
+
+    /// The ring is bounded, so a window can be wider than what it holds. Say so:
+    /// a median over 400 s of gaps printed under a "300 s" heading is a small
+    /// lie, and one printed under "the last 120 s" is not.
+    fn gap_shortfall(&self, now: u64, from: u64, window_s: u32) -> Option<String> {
+        let oldest = self.gaps.front().map(|(e, _)| *e)?;
+        if self.gaps.len() < GAP_SAMPLE_CAP || oldest <= from {
+            return None;
+        }
+        Some(format!(
+            "only the last {} gaps are kept and they reach back {} s, less than the {window_s}s \
+             window — every number above is over that shorter span",
+            self.gaps.len(),
+            now.saturating_sub(oldest)
+        ))
+    }
+
+    fn usage_row(&self, from: u64, window_s: u32, cad: bool) -> UsageRow {
+        let rows: Vec<&CondSec> = self.secs.iter().filter(|s| s.epoch >= from).collect();
+        let occupied_ms: u64 = rows.iter().map(|s| s.busy_ms).sum();
+        let watched = self.watched_ms(from);
+        let probes: u64 = rows.iter().map(|s| u64::from(s.cad_probes)).sum();
+        let busy_probes: u64 = rows.iter().map(|s| u64::from(s.cad_busy)).sum();
+
+        if cad && probes > 0 {
+            return UsageRow {
+                basis: "cad",
+                busy_pct: Some(round2(busy_probes as f64 * 100.0 / probes as f64)),
+                occupied_ms,
+                listened_ms: watched,
+                cad_probes: Some(probes),
+                cad_busy: Some(busy_probes),
+                caveats: vec![
+                    format!(
+                        "busy_pct is the CAD busy fraction: {busy_probes} of {probes} probes on \
+                         this slot found a preamble. A probe is a few symbols, so this is \
+                         \"how often the air was carrying something when we looked\", and a \
+                         detection is a preamble, not a completed frame"
+                    ),
+                    format!(
+                        "occupied_ms ({occupied_ms} ms) is the airtime of frames that actually \
+                         completed in RX during the {window_s}s window and is a separate \
+                         measurement from the probe fraction, not its numerator"
+                    ),
+                ],
+            };
+        }
+        let mut caveats = vec![
+            "a dwell scan hears a fraction of the air: busy_pct is a LOWER BOUND, because a frame \
+             that starts while this slot is not the one being dwelt on is never counted"
+                .to_string(),
+            format!(
+                "basis is Sum heard-frame airtime / {} ms the slot was armed in RX during the \
+                 {window_s}s window, not / the window itself",
+                watched
+            ),
+        ];
+        if cad {
+            caveats.push(
+                "no CAD probe has been counted for this slot in the window, so the CAD busy \
+                 fraction is not available and this falls back to heard frames"
+                    .to_string(),
+            );
+        }
+        UsageRow {
+            basis: "heard_frames",
+            busy_pct: if watched > 0 {
+                Some(round2(
+                    (occupied_ms as f64 * 100.0 / watched as f64).min(100.0),
+                ))
+            } else {
+                None
+            },
+            occupied_ms,
+            listened_ms: watched,
+            cad_probes: None,
+            cad_busy: None,
+            caveats,
+        }
+    }
+
+    fn watched_ms(&self, from: u64) -> u64 {
+        self.secs
+            .iter()
+            .filter(|s| s.epoch >= from)
+            .map(|s| s.watched_ms)
+            .sum()
+    }
+
+    /// The oldest second the ring still holds, so a caller can skip the minutes it
+    /// cannot answer instead of walking four rings per bucket.
+    pub fn oldest_epoch(&self) -> Option<u64> {
+        self.secs.front().map(|s| s.epoch)
+    }
+
+    /// What the rings say about one unix **minute**, for the `/api/metrics`
+    /// series. Every field is `None` when that minute has nothing to say: the
+    /// floor is absent when no read was plausible, the gap when fewer than two
+    /// frames landed, the usage when the slot was not watched at all. A `null` on
+    /// a chart is a fact about the daemon's knowledge; a `0` would be a lie.
+    pub fn minute(&self, minute: u64) -> CondMinute {
+        let lo = minute * 60;
+        let hi = lo + 60;
+        let mut floors: Vec<i16> = self
+            .noise
+            .iter()
+            .filter(|(e, _)| *e >= lo && *e < hi)
+            .map(|(_, v)| *v)
+            .collect();
+        floors.sort_unstable();
+        let mut gaps: Vec<u32> = self
+            .gaps
+            .iter()
+            .filter(|(e, _)| *e >= lo && *e < hi)
+            .map(|(_, g)| *g)
+            .collect();
+        gaps.sort_unstable();
+        let rows: Vec<&CondSec> = self
+            .secs
+            .iter()
+            .filter(|s| s.epoch >= lo && s.epoch < hi)
+            .collect();
+        let watched: u64 = rows.iter().map(|s| s.watched_ms).sum();
+        let occupied: u64 = rows.iter().map(|s| s.busy_ms).sum();
+        let probes: u64 = rows.iter().map(|s| u64::from(s.cad_probes)).sum();
+        let busy_probes: u64 = rows.iter().map(|s| u64::from(s.cad_busy)).sum();
+        // Same precedence as the windowed view: a CAD plan reports the probe
+        // fraction, because that is the fraction of the air it actually looked at.
+        let busy_pct = if probes > 0 {
+            Some(round2(busy_probes as f64 * 100.0 / probes as f64))
+        } else if watched > 0 {
+            Some(round2(
+                (occupied as f64 * 100.0 / watched as f64).min(100.0),
+            ))
+        } else {
+            None
+        };
+        CondMinute {
+            noise_dbm: if floors.is_empty() {
+                None
+            } else {
+                Some(median(&floors))
+            },
+            median_gap_ms: if gaps.is_empty() {
+                None
+            } else {
+                Some(u64::from(median(&gaps)))
+            },
+            busy_pct,
+        }
+    }
+}
+
+/// One minute of one slot's channel condition, as `/api/metrics` graphs it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CondMinute {
+    pub noise_dbm: Option<i16>,
+    pub median_gap_ms: Option<u64>,
+    pub busy_pct: Option<f64>,
+}
+
+/// The row for slot `n`, grown on demand.
+///
+/// Lazily sized rather than sized from `slots()`: the scan loop calls this on a
+/// 20 ms tick to credit listening time, and taking the slot-table lock (which
+/// clones the whole plan) 50 times a second to find out how long the plan is would
+/// make the cheapest measurement in the daemon the most expensive lock. A slot
+/// that has never been noted simply has no row, and the view reads that as an
+/// empty one.
+fn cond_row(rows: &mut Vec<ChannelCondition>, slot: usize) -> &mut ChannelCondition {
+    while rows.len() <= slot {
+        rows.push(ChannelCondition::default());
+    }
+    &mut rows[slot]
+}
+
+/// How much of the window the slot was actually watched, as a percentage.
+fn watched_pct(watched_ms: u64, window_s: u32) -> f64 {
+    let window = u64::from(window_s) * 1000;
+    if window == 0 {
+        return 0.0;
+    }
+    (watched_ms * 100 / window).min(100) as f64
+}
+
+/// One histogram bucket: its lower edge in dBm, and how many samples landed in it.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct HistBucket {
+    pub dbm: i16,
+    pub n: u32,
+}
+
+/// One gap-histogram bucket: the label the page prints, and the count.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct GapBucket {
+    pub bucket: &'static str,
+    pub n: u32,
+}
+
+/// The background-floor block. `source` is the field that makes the rest of it
+/// readable: `rssi_inst` is a measurement of the idle air, `heard_frames` is a
+/// distribution derived from frames that arrived, and `unavailable` is neither.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NoiseRow {
+    pub source: &'static str,
+    /// Only for `rssi_inst`: an instantaneous read has a "now", a distribution
+    /// does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now_dbm: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_dbm: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_dbm: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_dbm: Option<i16>,
+    pub samples: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sample_epoch: Option<u64>,
+    /// All 16 buckets, in the same 4 dB / -124 dBm grid as
+    /// [`SignalView::rssi_hist`], so a page can put the floor and the packet
+    /// levels on one axis without inventing a second scale. Empty buckets are
+    /// present with `n: 0` — a chart needs its x-axis.
+    pub hist: Vec<HistBucket>,
+    /// Arithmetic, not a measurement. See [`thermal_floor_dbm`].
+    pub thermal_floor_dbm: f64,
+    /// `floor_dbm - thermal_floor_dbm`, rounded to a tenth. Arithmetic too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_db: Option<f64>,
+    pub caveats: Vec<String>,
+}
+
+/// The interval between frames this slot heard.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CadenceRow {
+    /// Frames heard in the window (every hearing the PHY reported, so this
+    /// matches `MetricBucket::frames`, CRC failures included).
+    pub frames: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_gap_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_gap_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_gap_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_gap_ms: Option<u64>,
+    /// All [`GAP_BUCKETS`] in order, zeros included.
+    pub gap_hist: Vec<GapBucket>,
+    pub caveats: Vec<String>,
+}
+
+/// How much of the watched time the air was busy.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UsageRow {
+    pub basis: &'static str,
+    /// `occupied_ms / listened_ms` (or the CAD probe fraction) as a percentage,
+    /// to two decimals. Absent when nothing was watched — "0 % busy" and "we did
+    /// not look" are different answers and only one of them is a fact about the
+    /// air. Under a dwell plan it is a **lower bound**, said in the caveats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_pct: Option<f64>,
+    pub occupied_ms: u64,
+    pub listened_ms: u64,
+    /// CAD mode only: a dwell scan issues no probes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cad_probes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cad_busy: Option<u64>,
+    pub caveats: Vec<String>,
+}
+
+/// One slot's three channel-condition blocks.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SlotCondition {
+    pub noise: NoiseRow,
+    pub cadence: CadenceRow,
+    pub usage: UsageRow,
+}
+
+/// One slot of `GET /api/noise`: identity, then the three blocks.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConditionSlot {
+    pub slot: String,
+    pub protocol: String,
+    pub freq_hz: u32,
+    pub noise: NoiseRow,
+    pub cadence: CadenceRow,
+    pub usage: UsageRow,
+}
+
+/// The whole `GET /api/noise` answer.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConditionView {
+    pub now: u64,
+    /// The window actually answered, which is the requested one clamped to
+    /// [`COND_MAX_WINDOW_S`].
+    pub window_s: u32,
+    /// `"dwell"` or `"cad"` — the mechanism the scan loop is really running,
+    /// which is what lets the page explain why two of the three numbers are
+    /// bounded by our own cycle.
+    pub scan_mode: String,
+    pub slots: Vec<ConditionSlot>,
+}
+
+/// Median of a **sorted** slice. Even lengths take the lower of the two middle
+/// values rather than averaging them, so the answer stays a dBm value the chip
+/// could actually have reported.
+fn median<T: Ord + Clone>(sorted: &[T]) -> T {
+    sorted[(sorted.len() - 1) / 2].clone()
+}
+
+/// The `p`th percentile (0..=99) of an unsorted list of levels.
+fn percentile(values: &[i16], p: usize) -> Option<i16> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    Some(sorted[sorted.len() * p / 100])
+}
+
+/// A dBm histogram on the shared [`HIST_DB`] / [`HIST_FLOOR_DBM`] grid, so the
+/// floor and the per-frame RSSI can share an axis. Every bucket is emitted.
+fn dbm_hist(values: &[i16]) -> Vec<HistBucket> {
+    let mut counts = [0u32; HIST_BUCKETS];
+    for v in values {
+        let i = (*v - HIST_FLOOR_DBM) / HIST_DB;
+        let i = i.clamp(0, HIST_BUCKETS as i16 - 1) as usize;
+        counts[i] += 1;
+    }
+    counts
+        .iter()
+        .enumerate()
+        .map(|(i, n)| HistBucket {
+            dbm: HIST_FLOOR_DBM + (i as i16) * HIST_DB,
+            n: *n,
+        })
+        .collect()
+}
+
+/// Gaps into [`GAP_BUCKETS`]. Every bucket is emitted, in order.
+///
+/// A bucket is the half-open span `[previous edge, its own edge)`, not "less than
+/// its edge": the first version counted a 12 s gap in `10-30 s`, `30-60 s` and
+/// `>1 min` at once, so the columns summed to more than the frames they described.
+fn gap_hist(values: &[u32]) -> Vec<GapBucket> {
+    let mut lo = 0u64;
+    GAP_BUCKETS
+        .iter()
+        .map(|(label, hi)| {
+            let n = values
+                .iter()
+                .filter(|g| {
+                    let g = u64::from(**g);
+                    g >= lo && g < *hi
+                })
+                .count() as u32;
+            lo = *hi;
+            GapBucket { bucket: label, n }
+        })
+        .collect()
+}
+
+/// Round to one decimal, so a percentage or a dB margin never prints as
+/// `4.2000000000000005` in a JSON document an operator reads.
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// Two decimals, for the two percentages in the channel-condition view: a duty
+/// cycle on a quiet air is legitimately `0.04 %`, and rounding that to one
+/// decimal would report `0` — a number that reads as "nothing occupied the air"
+/// about a window that held frames.
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// -174 dBm/Hz (thermal noise in 1 Hz at 290 K) + 10·log10(bw_hz).
+///
+/// **Arithmetic, not a measurement**, and it excludes this receiver's noise
+/// figure: the number says "the quietest anything could be at this bandwidth", so
+/// measured floor minus this is how much of what we hear is *ours and the
+/// environment's*, and it is an upper bound on that. No noise figure is published
+/// anywhere in this API because nothing here measures one.
+pub fn thermal_floor_dbm(bw_khz: u32) -> f64 {
+    if bw_khz == 0 {
+        return 0.0;
+    }
+    // To a tenth, and from here rather than at the call site: `margin_db` is
+    // `floor_dbm - thermal_floor_dbm`, and a reader who checks that subtraction
+    // with the two published numbers must get the published margin.
+    round1(-174.0 + 10.0 * (f64::from(bw_khz) * 1000.0).log10())
+}
+
+fn with_thermal_note(mut row: NoiseRow) -> NoiseRow {
+    row.caveats.push(
+        "thermal_floor_dbm is arithmetic, not a measurement: -174 dBm/Hz + 10*log10(bw_hz) for \
+         this slot's bandwidth. It excludes the receiver's own noise figure, so margin_db \
+         (floor - thermal) is an upper bound on how much of the floor is this radio and its \
+         environment; no noise figure is published, because none is measured"
+            .to_string(),
+    );
+    row
 }
 
 /// A read of the snoop ring. Field filters are ANDed; `None` means "any".
@@ -750,7 +1751,15 @@ pub struct Shared {
     slots: Mutex<Vec<SlotRow>>,
     log: Mutex<VecDeque<LogEvent>>,
     stats: Mutex<StatsView>,
-    neighbours: Mutex<Vec<crate::neighbours::Neighbour>>,
+    /// The merged neighbour table as the reader sees it: one row per node, the
+    /// hearing fields plus what that node has announced. The hearing fields are
+    /// `flatten`ed, so a client that reads `id`/`heard`/`rssi` sees exactly the
+    /// fields it read before names existed.
+    neighbours: Mutex<Vec<crate::neighbours::NodeRow>>,
+    /// Every relay byte this air has carried, with its candidates resolved.
+    /// Resolved in the scan loop, where the table is, so the API's relay list and
+    /// the table can never disagree about which node a byte could be.
+    relays: Mutex<Vec<crate::neighbours::RelayView>>,
     /// Which identities this run broadcasts (`[nodeinfo]`, `[mc_advertise]`).
     identity: Mutex<IdentityView>,
     /// What the MQTT publisher last said about its own connection.
@@ -758,6 +1767,11 @@ pub struct Shared {
     bus_publishes: AtomicU64,
     duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
+    /// The TX-capable channel rows the scan loop armed at startup, for the
+    /// `/tx` form and for validating `send`'s `channel`. Pushed by the engine,
+    /// read by both transports — the same rule as every other view here: the
+    /// answer describes the run, not the file.
+    tx_channels: Mutex<Vec<ArmedChannel>>,
     events: AtomicU64,
     /// Structured RX view, kept apart from `log` on purpose: 200 prose lines is
     /// enough for a diagnostic tail, not enough for "show me every message".
@@ -767,6 +1781,14 @@ pub struct Shared {
     snoop_live: OnceLock<tokio::sync::broadcast::Sender<SnoopEntry>>,
     /// One-minute aggregates for `/api/metrics`.
     metrics: Mutex<MetricsState>,
+    /// Per-slot channel condition — the floor, the cadence and the usage rings.
+    /// Written only by the scan loop, which is the only thing that knows when it
+    /// was listening; read by `/api/noise` and by the `/api/metrics` series.
+    conditions: Mutex<Vec<ChannelCondition>>,
+    /// `"dwell"` or `"cad"`: the receive mechanism the loop is actually running.
+    /// Two of the three condition numbers are bounded by our own scan cycle, and
+    /// this is the field that lets a page say which and why.
+    scan_mode: Mutex<String>,
     /// Live fan-out for streaming subscribers (`/api/events`). Attached once by
     /// the web server; `push` sends to it *after* taking the log lock, so a
     /// slow or absent subscriber can never block the scan loop (`send` is
@@ -798,6 +1820,7 @@ impl Shared {
             started: unix_now(),
             radio: radio.to_string(),
             slots: Mutex::new(slots),
+            scan_mode: Mutex::new(SCAN_MODE_DWELL.to_string()),
             stop,
             ..Self::default()
         }
@@ -886,12 +1909,17 @@ impl Shared {
     /// (its ring is smaller and it persists across restarts). The frame is also
     /// fed to the one-minute metrics ring here, so "frames per minute" and the
     /// snoop list can never disagree about how many arrived.
-    pub fn push_snoop(&self, mut e: SnoopEntry) {
+    ///
+    /// Answers the cursor the row got. The scan loop needs it for one thing: a
+    /// neighbour row that says "this name came from packet 4127" is only allowed
+    /// to say that when it has just pushed packet 4127 and can name it.
+    pub fn push_snoop(&self, mut e: SnoopEntry) -> u64 {
         if e.ts == 0 {
             e.ts = unix_now();
         }
         let now = e.ts;
         e.seq = self.snoop_events.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = e.seq;
         {
             let mut ring = self.snoop.lock().unwrap_or_else(|p| p.into_inner());
             if ring.len() >= SNOOP_CAP {
@@ -908,6 +1936,7 @@ impl Shared {
         if let Some(tx) = self.snoop_live.get() {
             let _ = tx.send(e);
         }
+        seq
     }
 
     /// Snoop entries by cursor, or the newest `n` when `since` is absent.
@@ -919,6 +1948,21 @@ impl Shared {
 
     pub fn snoop_retained(&self) -> usize {
         self.snoop.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// The one row the operator asked to open, with its bytes. `None` when the
+    /// ring has already evicted that `seq` — which is the honest answer, and the
+    /// page has to say it rather than pointing at an empty dialog.
+    pub fn snoop_detail(&self, seq: u64) -> Option<SnoopDetail> {
+        let ring = self.snoop.lock().unwrap_or_else(|p| p.into_inner());
+        Some(SnoopDetail::of(ring.iter().find(|e| e.seq == seq)?))
+    }
+
+    /// The newest row matching `pred`, for a page that wants "the last packet
+    /// this node was heard in" and must not guess a `seq`.
+    pub fn snoop_latest(&self, pred: impl Fn(&SnoopEntry) -> bool) -> Option<SnoopDetail> {
+        let ring = self.snoop.lock().unwrap_or_else(|p| p.into_inner());
+        Some(SnoopDetail::of(ring.iter().rev().find(|e| pred(e))?))
     }
 
     pub fn attach_snoop_live(
@@ -940,10 +1984,33 @@ impl Shared {
     /// each listing the current plan's slots in plan order.
     pub fn metrics_series(&self, minutes: usize) -> Vec<MetricBucket> {
         let shapes: Vec<String> = self.slots().iter().map(|s| s.name.clone()).collect();
-        self.metrics
+        let mut buckets = self
+            .metrics
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .series(unix_now(), minutes, &shapes)
+            .series(unix_now(), minutes, &shapes);
+        // The condition rings are far shorter than the metrics ring — 15 minutes
+        // of per-second rows against 12 hours of minute buckets — so only the
+        // minutes they reach get a floor, a gap and a usage figure. The rest stay
+        // `null`, which `/api/metrics` says once in its caveats rather than
+        // implying that the floor was unmeasurable for the other 11 hours.
+        let conds = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        let oldest = conds.iter().filter_map(|c| c.oldest_epoch()).min();
+        if let Some(oldest) = oldest {
+            for b in &mut buckets {
+                if b.minute * 60 < oldest {
+                    continue;
+                }
+                for (i, s) in b.slots.iter_mut().enumerate() {
+                    let Some(c) = conds.get(i) else { continue };
+                    let m = c.minute(b.minute);
+                    s.noise_dbm = m.noise_dbm;
+                    s.median_gap_ms = m.median_gap_ms;
+                    s.busy_pct = m.busy_pct;
+                }
+            }
+        }
+        buckets
     }
 
     /// How many minutes the ring actually holds. Lets `/api/metrics` tell a
@@ -1010,6 +2077,108 @@ impl Shared {
         self.slots.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    // --- channel condition: the scan loop writes these, the API reads them ---
+
+    /// Publish the receive mechanism the loop is running
+    /// ([`SCAN_MODE_DWELL`] / [`SCAN_MODE_CAD`]).
+    pub fn set_scan_mode(&self, mode: &str) {
+        *self.scan_mode.lock().unwrap_or_else(|p| p.into_inner()) = mode.to_string();
+    }
+
+    pub fn scan_mode(&self) -> String {
+        self.scan_mode
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// One `GetRssiInst` read on one slot. `None` is a read that failed; the
+    /// accumulator also rejects a reading outside the plausible band, and counts
+    /// both, so an unimplemented opcode becomes a stated absence.
+    pub fn note_noise(&self, slot: usize, read: Option<i16>) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_noise(read);
+    }
+
+    /// The loop reached the floor window for `slot` and the chip said it was not
+    /// in RX, so no read was issued. See [`ChannelCondition::note_noise_skipped`].
+    pub fn note_noise_skipped(&self, slot: usize) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_noise_skipped();
+    }
+
+    /// One frame this slot heard, with the airtime the duty budget already
+    /// charged for it (so "how busy was the air" and "how much duty did this cost"
+    /// are the same number measured twice, not two models).
+    pub fn note_frame(&self, slot: usize, at: Stamp, rssi: Option<i8>, airtime_ms: u64) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_frame(at, rssi, airtime_ms);
+    }
+
+    /// This slot spent `ms` being watched: armed in RX under a dwell scan, or
+    /// CAD-probing (or in RX after a hit) under a CAD one.
+    pub fn note_watch(&self, slot: usize, ms: u64) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_watch(ms);
+    }
+
+    /// One CAD probe on this slot, and whether it found a preamble.
+    pub fn note_cad(&self, slot: usize, busy: bool) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_cad(busy);
+    }
+
+    /// The oldest unix second any condition ring still holds, or `None` when no
+    /// slot has been noted at all. `/api/metrics` publishes it so a chart can say
+    /// "the floor series starts here" instead of drawing `null` across nine hours
+    /// and leaving the reader to guess whether the band was quiet or the daemon
+    /// was deaf.
+    pub fn condition_oldest_epoch(&self) -> Option<u64> {
+        self.conditions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|c| c.oldest_epoch())
+            .min()
+    }
+
+    /// The channel-condition read: one row per slot in plan order, over the last
+    /// `window_s` seconds (clamped to [`COND_MAX_WINDOW_S`], with the answer
+    /// stating the width it used).
+    pub fn condition_view(&self, window_s: u32) -> ConditionView {
+        let window = window_s.clamp(1, COND_MAX_WINDOW_S);
+        let now = unix_now();
+        let mode = self.scan_mode();
+        let cad = mode == SCAN_MODE_CAD;
+        let empty = ChannelCondition::default();
+        // Slots first, conditions second — the order every other reader uses, so
+        // a future method cannot invert it and deadlock the scan loop.
+        let slots = self.slots();
+        let conds = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let c = conds.get(i).unwrap_or(&empty);
+                let one = c.view(now, window, cad, s.bw_khz);
+                ConditionSlot {
+                    slot: s.name.clone(),
+                    protocol: s.protocol.clone(),
+                    freq_hz: s.freq_hz,
+                    noise: one.noise,
+                    cadence: one.cadence,
+                    usage: one.usage,
+                }
+            })
+            .collect();
+        ConditionView {
+            now,
+            window_s: window,
+            scan_mode: mode,
+            slots: rows,
+        }
+    }
+
     /// The two scheduled identity frames this run puts on air. The engine sets
     /// this at startup and again after every send, because the countdown the
     /// operator reads is the timer, not a guess.
@@ -1048,15 +2217,46 @@ impl Shared {
         self.bus_publishes.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn set_neighbours(&self, rows: Vec<crate::neighbours::Neighbour>) {
+    pub fn set_neighbours(&self, rows: Vec<crate::neighbours::NodeRow>) {
         *self.neighbours.lock().unwrap_or_else(|p| p.into_inner()) = rows;
     }
 
-    pub fn neighbours(&self) -> Vec<crate::neighbours::Neighbour> {
+    pub fn neighbours(&self) -> Vec<crate::neighbours::NodeRow> {
         self.neighbours
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub fn set_relays(&self, rows: Vec<crate::neighbours::RelayView>) {
+        *self.relays.lock().unwrap_or_else(|p| p.into_inner()) = rows;
+    }
+
+    pub fn relays(&self) -> Vec<crate::neighbours::RelayView> {
+        self.relays
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Resolve a snoop cursor a neighbour row named into the packet it points at,
+    /// or `None` when this run can no longer produce that frame.
+    ///
+    /// The table stores cursors; the ring holds frames, and the ring is neither
+    /// persisted nor infinite. Every read that wants to offer the packet a name
+    /// came from goes through here, so a number is only ever answered once it has
+    /// been looked up in the ring that exists **now** — a cursor that has aged out
+    /// gives `null` instead of a link to somebody else's frame.
+    pub fn packet_cursor_for(&self, seq: u64) -> Option<PacketRef> {
+        let ring = self.snoop.lock().unwrap_or_else(|p| p.into_inner());
+        ring.iter().find(|e| e.seq == seq).map(|e| PacketRef {
+            seq: e.seq,
+            ts: e.ts,
+            protocol: e.protocol.clone(),
+            kind: e.kind.clone(),
+            slot: e.slot.clone(),
+            decoded: e.decoded,
+        })
     }
 
     /// Radio-wide TX airtime: used / budget, ms.
@@ -1119,9 +2319,23 @@ impl Shared {
     pub fn take_tx(&self) -> Option<TxRequest> {
         self.tx_req.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
+
+    /// What the TX form offers. Called once by the scan loop after it has built
+    /// its keyrings, so a row here is a row the loop can actually sign with —
+    /// not a table parsed back out of the config file.
+    pub fn note_tx_channels(&self, rows: Vec<ArmedChannel>) {
+        *self.tx_channels.lock().unwrap_or_else(|p| p.into_inner()) = rows;
+    }
+
+    pub fn tx_channels(&self) -> Vec<ArmedChannel> {
+        self.tx_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1239,9 +2453,86 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             json!({"ok": true, "data": {"events": events, "cursor": shared.event_count()}})
         }
         "nodes" => {
-            let n = req.get("n").and_then(Value::as_u64).unwrap_or(50) as usize;
-            let rows: Vec<_> = shared.neighbours().into_iter().take(n).collect();
-            json!({"ok": true, "data": {"count": rows.len(), "nodes": rows}})
+            // The rows are the scan loop's merged table, already newest-first and
+            // already resolved (names, hardware, the relay bytes seen in front of
+            // each node). This only selects, sizes and links.
+            let n = req.get("n").and_then(Value::as_u64).unwrap_or(200) as usize;
+            let all = shared.neighbours();
+            let direct = match req.get("direct_only") {
+                Some(Value::Bool(b)) => {
+                    crate::neighbours::Direct::from_query(if *b { "1" } else { "0" })
+                        .unwrap_or_default()
+                }
+                Some(Value::String(s)) => {
+                    crate::neighbours::Direct::from_query(s).unwrap_or_default()
+                }
+                _ => crate::neighbours::Direct::All,
+            };
+            // Matched first, then cut to `n`: `total` and `truncated` answer
+            // "how many rows does this rule match", and a count taken after the
+            // `take` could only ever say the list was complete.
+            let matched: Vec<_> = all.iter().filter(|r| direct.matches(&r.base)).collect();
+            let rows: Vec<_> = matched.iter().take(n).copied().collect();
+            let nodes: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    let mut v = serde_json::to_value(r).unwrap_or(Value::Null);
+                    if let Some(o) = v.as_object_mut() {
+                        // Two links, both resolved against the ring that exists
+                        // *now*: the frame a node's name arrived in, and the last
+                        // frame heard from it. A cursor the ring has evicted (or
+                        // that came from a previous process) answers null, so the
+                        // page cannot offer a packet that no longer exists.
+                        o.insert(
+                            "name_packet".into(),
+                            json!(r.extra.name_seq.and_then(|s| shared.packet_cursor_for(s))),
+                        );
+                        o.insert(
+                            "last_packet".into(),
+                            json!(r.extra.last_seq.and_then(|s| shared.packet_cursor_for(s))),
+                        );
+                        // A position in **degrees**, which is what a map plots. The
+                        // stored `lat_e6`/`lon_e6` are also in the row — they are
+                        // what the state file holds — but every consumer that
+                        // divided by 1e6 itself was one unit away from a marker
+                        // 100 000× off the coast. `null` is "this node has never
+                        // told us where it is", and `/map` lists such nodes instead
+                        // of drawing them: `Some(0.0)` would be a node in the sea.
+                        o.insert("lat".into(), json!(r.base.lat_deg()));
+                        o.insert("lon".into(), json!(r.base.lon_deg()));
+                        // The frame the position arrived in, resolved like the two
+                        // links above: the map's "open that advert" is either a real
+                        // packet in the ring or `null`.
+                        o.insert(
+                            "pos_packet".into(),
+                            json!(r.extra.pos_seq.and_then(|s| shared.packet_cursor_for(s))),
+                        );
+                    }
+                    v
+                })
+                .collect();
+            let relays = shared.relays();
+            let mut data = json!({
+                "count": nodes.len(),
+                // Rows matched by the filter, before `n`; `known` is the whole
+                // table, so a filtered read can say "5 of 137 heard directly".
+                "total": matched.len(),
+                "known": all.len(),
+                "direct_rule": direct_rule(&direct),
+                "truncated": matched.len() > nodes.len(),
+                "nodes": nodes,
+                "relays": relays,
+            });
+            if relays.is_empty() {
+                // An empty relay table is a fact about this air, not a gap: it
+                // means nothing has been repeated in front of us since the run
+                // started, which is what the page says rather than a blank table.
+                data["relays_note"] = json!(
+                    "no frame this run has carried a relay byte: nothing has been \
+                     repeated in front of this antenna yet"
+                );
+            }
+            json!({"ok": true, "data": data})
         }
         "send" => {
             if shared.is_monitor() {
@@ -1262,11 +2553,80 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             if protocol != "meshtastic" && protocol != "meshcore" {
                 return json!({"ok": false, "error": format!("send: unknown protocol {protocol:?}")});
             }
+            // The channel is resolved here, against what the scan loop armed,
+            // for two reasons. A name the loop does not have would otherwise be
+            // answered "queued" and then dropped in the loop where nobody looks;
+            // and a name that exists **without a usable key** would otherwise
+            // send on the protocol's default row — a frame on air under a
+            // channel the caller never asked for. An empty table means the loop
+            // has not reported yet (a test, a start that is still arming), and
+            // then the engine's own error is the honest answer, so pass through.
+            let asked = req
+                .get("channel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let armed = shared.tx_channels();
+            let mut chosen: Option<ArmedChannel> = None;
+            if !armed.is_empty() {
+                let for_proto: Vec<&ArmedChannel> =
+                    armed.iter().filter(|c| c.protocol == protocol).collect();
+                if let Some(name) = asked {
+                    match for_proto
+                        .iter()
+                        .copied()
+                        .find(|c| c.name.eq_ignore_ascii_case(name))
+                    {
+                        Some(row) if row.key_ok => chosen = Some(row.clone()),
+                        Some(row) => {
+                            return json!({"ok": false, "code": "no_key", "error": format!(
+                                "send: channel {:?} is configured for {protocol} but its key is \
+                                 unusable, so nothing can be signed for it",
+                                row.name
+                            )});
+                        }
+                        None => {
+                            let have: Vec<&str> =
+                                for_proto.iter().map(|c| c.name.as_str()).collect();
+                            return json!({"ok": false, "code": "no_channel", "error": format!(
+                                "send: no {protocol} channel named {name:?} is armed; \
+                                 this run can send on {}",
+                                if have.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    have.iter()
+                                        .map(|n| format!("{n:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                }
+                            )});
+                        }
+                    }
+                } else {
+                    chosen = for_proto
+                        .iter()
+                        .copied()
+                        .find(|c| c.is_default)
+                        .or_else(|| for_proto.first().copied())
+                        .cloned();
+                }
+            }
             shared.park_tx(TxRequest {
                 protocol: protocol.to_string(),
                 text: text.to_string(),
+                channel: asked
+                    .map(str::to_string)
+                    .or_else(|| chosen.as_ref().map(|c| c.name.clone())),
             });
-            json!({"ok": true, "data": {"queued": true}})
+            json!({"ok": true, "data": {
+                "queued": true,
+                "protocol": protocol,
+                // What it will be signed with, as the loop sees it. Absent when
+                // the loop has not reported its rows yet, rather than a name
+                // this transport guessed.
+                "channel": chosen.as_ref().map(|c| c.name.clone()),
+                "channel_hash": chosen.as_ref().and_then(|c| c.hash.map(|h| format!("{h:02x}"))),
+            }})
         }
         "shutdown" => {
             // Answer first, then stop: a client that gets no reply cannot tell
@@ -1460,6 +2820,101 @@ mod tests {
         );
     }
 
+    /// The TX channel is a **name the run armed**, or the send is refused with
+    /// the list of names it does have. A request that named an unknown channel
+    /// and was answered `queued` would either be dropped in the loop or, worse,
+    /// sign with the default row — a frame on air under a channel nobody chose.
+    #[test]
+    fn a_send_may_name_its_channel_and_an_unknown_one_is_refused() {
+        let s = shared();
+        s.note_tx_channels(vec![
+            ArmedChannel {
+                protocol: "meshtastic",
+                name: "dmb".into(),
+                hash: Some(0x78),
+                key_ok: true,
+                is_default: true,
+            },
+            ArmedChannel {
+                protocol: "meshcore",
+                name: "dmb".into(),
+                hash: Some(0xd9),
+                key_ok: true,
+                is_default: true,
+            },
+            ArmedChannel {
+                protocol: "meshcore",
+                name: "#open".into(),
+                hash: Some(0x11),
+                key_ok: true,
+                is_default: false,
+            },
+        ]);
+
+        // A named row: queued, and the answer says which hash it will carry.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "send", "text": "hi", "protocol": "meshcore", "channel": "#open"}),
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["channel"], "#open");
+        assert_eq!(v["data"]["channel_hash"], "11");
+        assert_eq!(s.take_tx().unwrap().channel.as_deref(), Some("#open"));
+
+        // Case-insensitive, like the airframe's own lookup.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "send", "text": "hi", "protocol": "meshcore", "channel": "DMB"}),
+        );
+        assert_eq!(v["data"]["channel"], "dmb");
+        s.take_tx();
+
+        // An unknown name: refused, and told what exists.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "send", "text": "hi", "protocol": "meshcore", "channel": "secret"}),
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "no_channel");
+        let err = v["error"].as_str().unwrap();
+        assert!(err.contains("#open") && err.contains("dmb"), "{err}");
+        assert!(s.take_tx().is_none(), "a refused send parks nothing");
+
+        // Nothing named: the protocol's default row is reported, not guessed.
+        let v = dispatch(&s, json!({"cmd": "send", "text": "hi"}));
+        assert_eq!(v["data"]["channel"], "dmb");
+        assert_eq!(v["data"]["channel_hash"], "78");
+        s.take_tx();
+
+        // A row whose key will not decode is listed but not usable.
+        s.note_tx_channels(vec![ArmedChannel {
+            protocol: "meshtastic",
+            name: "broken".into(),
+            hash: None,
+            key_ok: false,
+            is_default: true,
+        }]);
+        let v = dispatch(
+            &s,
+            json!({"cmd": "send", "text": "hi", "channel": "broken"}),
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "no_key");
+    }
+
+    /// A `Shared` the engine has not pushed rows to yet (a test, a run still
+    /// arming) must not refuse a channel it cannot see. The engine's own error
+    /// is the honest answer there.
+    #[test]
+    fn a_send_through_an_unpopulated_table_is_passed_to_the_loop() {
+        let v = dispatch(
+            &shared(),
+            json!({"cmd": "send", "text": "hi", "channel": "whatever"}),
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["channel"], Value::Null);
+    }
+
     #[test]
     fn status_shape() {
         let v = dispatch(&shared(), json!({"cmd": "status"}));
@@ -1489,7 +2944,8 @@ mod tests {
             hops: Some(1),
             direct_seen: 0,
         };
-        s.set_neighbours(vec![node("mc:b", 200), node("mc:a", 100)]);
+        let row = |n| crate::neighbours::NodeRow::new(n, crate::neighbours::NodeExtra::default());
+        s.set_neighbours(vec![row(node("mc:b", 200)), row(node("mc:a", 100))]);
         let v = dispatch(&s, json!({"cmd": "nodes", "n": 5}));
         assert_eq!(v["data"]["count"], 2);
         assert_eq!(v["data"]["nodes"][0]["id"], "mc:b");
@@ -1499,6 +2955,201 @@ mod tests {
         // the page has no wording for.
         assert_eq!(v["data"]["nodes"][0]["hops"], 1);
         assert_eq!(v["data"]["nodes"][0]["direct_seen"], 0);
+        // Nothing was cut, so the page must not be told otherwise.
+        assert_eq!(v["data"]["total"], 2);
+        assert_eq!(v["data"]["known"], 2);
+        assert_eq!(v["data"]["truncated"], false);
+    }
+
+    /// The map page's whole contract, graded on one route: coordinates leave this
+    /// process in **degrees** (the row stores deg×1e-6, Meshtastic publishes
+    /// deg×1e-7, and a consumer that divided by the wrong power of ten would plot
+    /// a node 100 000× off the coast while every number still looked like a
+    /// coordinate), and the packet a position arrived in is resolved against the
+    /// ring **now** — a cursor from a previous process is `null`, not a link to
+    /// somebody else's frame.
+    #[test]
+    fn a_position_leaves_as_degrees_with_the_packet_that_still_exists() {
+        let s = shared();
+        let base = crate::neighbours::Neighbour {
+            id: "mc:b40142".into(),
+            proto: "meshcore".into(),
+            name: Some("Corruptedstack Rep".into()),
+            kind: Some("repeater".into()),
+            heard: 3,
+            last_seen: 400,
+            rssi: Some(-71),
+            snr4: Some(28),
+            lat: Some(37_123_456),
+            lon: Some(-122_123_456),
+            hops: Some(0),
+            direct_seen: 400,
+        };
+        let entry = SnoopEntry {
+            kind: "adv".into(),
+            ..SnoopEntry::new("meshcore", "meshcore-us", 134).signal(Some(-71), Some(28))
+        };
+        let seq = s.push_snoop(entry);
+        let extra = crate::neighbours::NodeExtra {
+            pos_via: Some(crate::neighbours::Position::VIA_MC.into()),
+            pos_ts: Some(400),
+            pos_seq: Some(seq),
+            ..Default::default()
+        };
+        s.set_neighbours(vec![
+            crate::neighbours::NodeRow::new(base, extra),
+            crate::neighbours::NodeRow::new(
+                crate::neighbours::Neighbour {
+                    id: "mc:350000".into(),
+                    proto: "meshcore".into(),
+                    name: Some("Deadc0de".into()),
+                    kind: Some("repeater".into()),
+                    heard: 1,
+                    last_seen: 300,
+                    rssi: None,
+                    snr4: None,
+                    // Never published a position: absent, and `/map` lists it.
+                    lat: None,
+                    lon: None,
+                    hops: Some(1),
+                    direct_seen: 0,
+                },
+                crate::neighbours::NodeExtra {
+                    // A cursor from before this run: the ring does not hold it.
+                    pos_seq: Some(seq + 10_000),
+                    pos_via: Some(crate::neighbours::Position::VIA_MC.into()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let v = dispatch(&s, json!({"cmd": "nodes", "n": 5}));
+        let rows = v["data"]["nodes"].as_array().unwrap();
+        assert_eq!(rows[0]["id"], "mc:b40142");
+        assert_eq!(rows[0]["lat"], 37.123456, "degrees, not 37123456");
+        assert_eq!(rows[0]["lon"], -122.123456);
+        assert_eq!(
+            rows[0]["lat_e6"], 37_123_456,
+            "the stored unit is still on the row, named as what it is"
+        );
+        assert_eq!(rows[0]["pos_via"], "meshcore advert");
+        assert_eq!(
+            rows[0]["pos_packet"]["seq"], seq,
+            "and the advert that carried it is openable"
+        );
+        assert_eq!(rows[0]["pos_packet"]["kind"], "adv");
+
+        let other = rows.iter().find(|r| r["id"] == "mc:350000").unwrap();
+        assert_eq!(
+            other["lat"],
+            Value::Null,
+            "a node that never published a position has no coordinate, not 0,0"
+        );
+        assert_eq!(
+            other["pos_packet"],
+            Value::Null,
+            "and a cursor the ring evicted is no link"
+        );
+    }
+
+    #[test]
+    fn a_short_nodes_page_says_so_and_still_counts_what_matched() {
+        // `total`/`truncated` are the only way the page can say "the daemon holds
+        // more rows than it answered", and both were once computed *after* the
+        // `take` — which made `truncated` structurally unable to be true. So:
+        // three rows, ask for two, and grade that the answer admits the third.
+        let s = shared();
+        let node = |id: &str, ts: u64| crate::neighbours::Neighbour {
+            id: id.into(),
+            proto: "meshtastic".into(),
+            name: None,
+            kind: None,
+            heard: 1,
+            last_seen: ts,
+            rssi: None,
+            snr4: None,
+            lat: None,
+            lon: None,
+            // Zero relays: these rows match every reading of "direct".
+            hops: Some(0),
+            direct_seen: 1,
+        };
+        let row = |n| crate::neighbours::NodeRow::new(n, crate::neighbours::NodeExtra::default());
+        s.set_neighbours(vec![
+            row(node("mt:1", 300)),
+            row(node("mt:2", 200)),
+            row(node("mt:3", 100)),
+        ]);
+        let v = dispatch(&s, json!({"cmd": "nodes", "n": 2}));
+        assert_eq!(v["data"]["count"], 2, "the page is still cut to n");
+        assert_eq!(v["data"]["total"], 3, "and still counts what matched");
+        assert_eq!(v["data"]["known"], 3);
+        assert_eq!(v["data"]["truncated"], true);
+    }
+
+    #[test]
+    fn direct_only_is_one_decision_with_several_spellings() {
+        // The REST layer rejects an unknown spelling with a 400, so `dispatch`
+        // only ever sees these. They are the same three answers the page offers,
+        // and `0` must mean "all" rather than being read as a bad filter: a
+        // checkbox that unchecks sends `0`.
+        let s = shared();
+        let direct = crate::neighbours::Neighbour {
+            id: "mt:direct".into(),
+            proto: "meshtastic".into(),
+            name: None,
+            kind: None,
+            heard: 2,
+            last_seen: 200,
+            rssi: None,
+            snr4: None,
+            lat: None,
+            lon: None,
+            hops: Some(0),
+            direct_seen: 1,
+        };
+        let relayed = crate::neighbours::Neighbour {
+            id: "mt:relayed".into(),
+            // Heard direct earlier this run, but its last frame was a copy: the
+            // two readings of "direct" disagree about exactly this row.
+            hops: Some(2),
+            direct_seen: 1,
+            last_seen: 300,
+            ..direct.clone()
+        };
+        let row = |n| crate::neighbours::NodeRow::new(n, crate::neighbours::NodeExtra::default());
+        s.set_neighbours(vec![row(direct), row(relayed)]);
+
+        let counted = |q: &str| {
+            let v = dispatch(&s, json!({"cmd": "nodes", "direct_only": q}));
+            (
+                v["data"]["total"].as_u64().unwrap(),
+                v["data"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for off in ["0", "false", "all", ""] {
+            let (total, ids) = counted(off);
+            assert_eq!((total, ids.len() as u64), (2, 2), "`{off}` means all");
+        }
+        // Last-frame-at-zero-relays: only the row whose own antenna heard it.
+        let (total, ids) = counted("1");
+        assert_eq!((total, ids.len() as u64), (1, 1), "`1` means last frame");
+        assert_eq!(ids[0], "mt:direct");
+        // Ever: the relayed row counts, because it has been heard direct.
+        let (total, _) = counted("ever");
+        assert_eq!(total, 2, "`ever` includes the once-direct row");
+        // And the daemon says which rule it applied, in words, so the page's
+        // subtitle is the server's sentence and not a paraphrase of it.
+        let v = dispatch(&s, json!({"cmd": "nodes", "direct_only": "1"}));
+        assert!(v["data"]["direct_rule"]
+            .as_str()
+            .unwrap()
+            .contains("no relay in front of it"));
     }
 
     #[test]

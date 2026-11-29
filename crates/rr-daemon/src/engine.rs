@@ -26,7 +26,7 @@ use crate::bridge::{mt_key, Proto};
 use crate::config::{Config, Slot};
 use crate::fabric::{IngressFrame, Link};
 use crate::hex;
-use crate::neighbours::Table as Neighbours;
+use crate::neighbours::{mc_id, mt_id, Table as Neighbours};
 use crate::server;
 use crate::state::unix_now;
 use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
@@ -165,6 +165,25 @@ fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Re
 /// a real dropout long before a 10 s window would have.
 const RX_MODE_PROBE: Duration = Duration::from_millis(200);
 const RX_AWAY_READS: u32 = 2;
+
+/// How often the scan loop reads `GetRssiInst` for the noise floor.
+///
+/// One read a second per armed slot: the floor is a slow quantity (the bench's
+/// own air changes on the scale of minutes), and every read on this bridge is a
+/// busy-wait, so a faster rate buys nothing and lengthens the dwell it is meant to
+/// be measuring. Same reasoning as [`RX_MODE_PROBE`], a wider interval because a
+/// floor is not a dropout.
+pub const NOISE_PROBE: Duration = Duration::from_secs(1);
+
+/// The longest loop tick that still counts as "this slot was being watched".
+///
+/// Channel usage needs a denominator, and the only honest one is time the loop
+/// can *attribute* to polling. A tick that spans a transmit, a slot retune or a
+/// descheduled process is not listening time, so it is dropped rather than
+/// truncated: `listened_ms` is then a lower bound on how long we watched, which is
+/// the same direction of honesty as the "a dwell scan misses frames" caveat that
+/// sits next to it in the API.
+const WATCH_TICK_MAX: Duration = Duration::from_millis(250);
 
 /// yayrf `getCADFailRetryDelay`: `rand(1, 4) * 120 ms`. A counter makes the
 /// same spread deterministic (and testable) instead of drawing random numbers.
@@ -526,7 +545,16 @@ pub fn relay_run_view(
         let st = crate::state::load(path);
         let unix = unix_now();
         run.seen.restore(&st.seen, Instant::now(), unix);
-        run.neighbours.load(st.neighbours, unix);
+        // Two file shapes. A run of this build writes the merged rows (names,
+        // hardware, relay bytes) into `store.nodes`, so those come back whole. A
+        // file from before names existed has only the legacy `neighbours` array,
+        // and that is all there is to restore. One branch, never both: the two are
+        // snapshots of the same cumulative counters and would double-count.
+        if st.store.nodes.is_empty() {
+            run.neighbours.load(st.neighbours, unix);
+        } else {
+            run.neighbours.restore(&st.store, unix);
+        }
         println!(
             "state restored from {path}: {} seen entries, {} neighbours, {} events{}",
             st.seen.len(),
@@ -631,6 +659,10 @@ pub fn relay_run_view(
     // Say which mode this is: a monitor that transmits anyway is a bug this
     // project has already had, so the mode belongs on every status surface.
     shared.set_monitor(monitor);
+    // The TX form's channel list comes from here, not from the API re-reading
+    // the file: these are the rows this run can sign with, and `send`'s channel
+    // check compares a requested name against them.
+    shared.note_tx_channels(cfg.tx_channels());
     // And who we are, before the first broadcast is due: a page that shows an
     // enabled `[nodeinfo]` with no next time is indistinguishable from one that
     // is not armed, which is exactly the confusion fact 30 was about.
@@ -781,6 +813,42 @@ pub fn relay_run_view(
                 ""
             }
         );
+    } else {
+        // The disabled case has to say as much, in the same words at the same
+        // place: a bench whose MeshCore traffic is decoded but never repeated is
+        // indistinguishable from a dead radio unless the log states which of the
+        // two it is. Silence here is what made "MeshCore stopped working"
+        // unanswerable from the log alone.
+        println!(
+            "mc relay disabled ([mc_relay] enabled = false): MeshCore frames are heard and \
+             decoded, never repeated"
+        );
+    }
+    // A monitor run cannot repeat anything on either airframe, and the one run
+    // that needs to be told this loudly is the one where someone is watching for
+    // a repeater that will never fire. Plan-level, once, because `[mc_relay]
+    // enabled = true` next to `[mode] monitor` reads as armed to anyone skimming
+    // the banner.
+    if monitor {
+        println!(
+            "[monitor] RX only: no Meshtastic digipeat, no MeshCore forward, no adverts — a \
+             repeater run is `run`, not `monitor`"
+        );
+    }
+    // The other way a MeshCore forward cannot happen is that the plan has no
+    // MeshCore air in it at all: `[mc_relay] enabled` then describes a relay with
+    // no egress, and only the plan can say so.
+    if !monitor
+        && cfg.mc_relay.enabled
+        && !plan.iter().any(|s| s.protocol == "meshcore")
+        && !cfg.mc_channels.is_empty()
+    {
+        eprintln!(
+            "WARN: [mc_relay] is enabled and {} MeshCore channel(s) are armed, but the scan \
+             plan has no slot with protocol = \"meshcore\" — MeshCore air is never listened to, \
+             so nothing can be forwarded",
+            cfg.mc_channels.len()
+        );
     }
 
     // `[relay] scan = "cad"` is a different receive mechanism, not a dwell
@@ -811,6 +879,27 @@ pub fn relay_run_view(
     let mut rx_armed_at = Instant::now();
     let mut rx_mode_at = Instant::now();
     let mut rx_away: u32 = 0;
+    // Channel-condition bookkeeping (see `server::ChannelCondition`): when the
+    // floor was last read, and the start of the tick whose time is about to be
+    // credited to the slot we are watching.
+    let mut noise_at = Instant::now();
+    let mut watch_at = Instant::now();
+    // Which slot the current tick belongs to. Compared against `idx` at the top
+    // of the loop, so a tick that spans a retune is dropped instead of being
+    // charged to whichever slot the switch landed on.
+    let mut watch_idx = 0usize;
+    // The API has to say which mechanism produced these numbers, because two of
+    // the three are bounded by it. Published as what the loop is *doing*: a
+    // `scan = "cad"` config with one slot is a dwell run (`cad_mode` needs a plan
+    // to rotate over), and a page that read the file instead would explain the
+    // numbers with the wrong model.
+    if let Some(s) = shared {
+        s.set_scan_mode(if cad_mode {
+            server::SCAN_MODE_CAD
+        } else {
+            server::SCAN_MODE_DWELL
+        });
+    }
     // A CAD detection that produced a header keeps the slot past its short
     // header window; set once per visit so the extension cannot loop.
     let mut cad_ext = false;
@@ -861,6 +950,25 @@ pub fn relay_run_view(
             break;
         }
         let now = Instant::now();
+
+        // Credit the elapsed tick to the slot that was current when it started,
+        // for the channel-usage denominator. `watch_idx` is the previous
+        // iteration's slot, which is the one this tick was spent on even when the
+        // loop moved on at the end of the last pass — in a CAD plan that move is
+        // the visit itself, so the retune cost belongs to the slot that was just
+        // probed. A tick longer than a poll can account for (`WATCH_TICK_MAX`) is
+        // dropped rather than truncated: it spanned a transmit, a retune or a
+        // descheduled process, and none of those is listening time. `listened_ms`
+        // is therefore a lower bound on how long we watched — the same direction of
+        // honesty as the "a dwell scan misses frames" caveat beside it in the API.
+        let tick = watch_at.elapsed();
+        watch_at = Instant::now();
+        if tick <= WATCH_TICK_MAX && (rx_armed || cad_mode) {
+            if let Some(s) = shared {
+                s.note_watch(watch_idx, tick.as_millis() as u64);
+            }
+        }
+        watch_idx = idx;
 
         // Companion-socket queued TX: one-shot frames between dwells
         // (the radio belongs to the engine; see server.rs).
@@ -1247,6 +1355,14 @@ pub fn relay_run_view(
         if cad_mode && !rx_armed {
             match cad_visit(&mut radio, rxen_pin, plan[idx], cad_plan.symbols[idx]) {
                 Ok(true) => {
+                    // The probe itself is the channel-usage measurement in CAD
+                    // mode: "was the air carrying something when we looked" is a
+                    // probe fraction, not a frame count. A probe that *errored* is
+                    // in neither tally — a command that failed is not evidence of a
+                    // clear channel (the same rule LBT applies to a CAD error).
+                    if let Some(s) = shared {
+                        s.note_cad(idx, true);
+                    }
                     // yayrf's CAD_RX trick, reproduced with the plain RX
                     // path: a *short* probe window (8 symbols) plus
                     // `SetStopRxTimerOnPreambleDetect`. A false alarm — most
@@ -1283,6 +1399,9 @@ pub fn relay_run_view(
                     continue;
                 }
                 Ok(false) => {
+                    if let Some(s) = shared {
+                        s.note_cad(idx, false);
+                    }
                     run.stats.slot_switches += 1;
                     cad_ext = false;
                     idx = (idx + 1) % plan.len();
@@ -1379,6 +1498,38 @@ pub fn relay_run_view(
             }
         }
         if irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0 {
+            // The noise floor. This branch is the only place it can be read: it
+            // runs when the GetIRQ poll came back with **no frame event**, which is
+            // both the honesty condition (a read taken while a frame is landing
+            // reports that frame, not the idle air) and the safety condition fact 37
+            // established for the mode probe — nothing here may delay a buffer read.
+            if rx_armed && noise_at.elapsed() >= NOISE_PROBE {
+                noise_at = Instant::now();
+                // And the mode is asked of the chip, not of the clock (fact 37):
+                // the RX timer armed chip-side can expire inside a dwell, and
+                // `RssiInst` then holds whatever the last reception left in it —
+                // a level read there is a number about nothing. A status read that
+                // fails proves nothing either, so that case falls back to the
+                // loop's own belief, exactly as the dropout probe does.
+                //
+                // This is also what keeps the API's diagnosis honest: with the
+                // mode gate in front, a rejected read can only mean "answered in
+                // RX and was not a level", which is the absent-opcode signature.
+                // Without it, a chip that had simply left RX would produce the
+                // same rejections and the caveat would blame the opcode.
+                let in_rx = match radio.get_status() {
+                    Ok(st) => is_rx_mode(st),
+                    Err(_) => rx_armed,
+                };
+                if in_rx {
+                    let read = radio.get_rssi_inst().ok();
+                    if let Some(s) = shared {
+                        s.note_noise(idx, read);
+                    }
+                } else if let Some(s) = shared {
+                    s.note_noise_skipped(idx);
+                }
+            }
             if last_report.elapsed() >= Duration::from_secs(30) {
                 last_report = Instant::now();
                 let st = &run.stats;
@@ -1486,6 +1637,19 @@ pub fn relay_run_view(
             // of a slot is mostly made of these.
             run.counts[idx].signal.note(rssi, snr4);
             let (blen, bptr) = radio.rx_buffer_status().unwrap_or((0, 0));
+            // Channel condition: a CRC failure is a *heard frame* for the cadence
+            // and the usage figures — it occupied the air, and it is exactly the
+            // kind of frame a noise floor is made of. Its airtime is credited only
+            // when the buffer read said how long it was; an unknown length credits
+            // nothing rather than an invented 255 bytes.
+            if let Some(s) = shared {
+                let airtime = if blen > 0 {
+                    plan[idx].frame_airtime_ms(blen as usize)
+                } else {
+                    0
+                };
+                s.note_frame(idx, server::Stamp::now(), rssi, airtime);
+            }
             let dump = if blen > 0 {
                 radio
                     .read_buffer(bptr, blen as usize)
@@ -1545,6 +1709,15 @@ pub fn relay_run_view(
                         run.stats.rx += 1;
                         run.counts[idx].rx += 1;
                         run.counts[idx].signal.note(rssi, snr4);
+                        // Channel condition, same hearing, different question: the
+                        // gap since this slot's last frame and the airtime this one
+                        // took. The airtime is the number the duty budget charges,
+                        // so "how busy was the air" and "what did this cost" cannot
+                        // drift apart.
+                        if let Some(s) = shared {
+                            let airtime = plan[idx].frame_airtime_ms(frame.len());
+                            s.note_frame(idx, server::Stamp::now(), rssi, airtime);
+                        }
                         if let Some(c) = capture.as_mut() {
                             c.record(&plan, idx, &frame);
                         }
@@ -1665,7 +1838,12 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
     // Cloning the whole table on every RX event is pointless when nobody
     // has been heard yet.
     if !run.neighbours.is_empty() {
-        s.set_neighbours(run.neighbours.snapshot());
+        // Rows, not the legacy hearing shape: the names, the hardware a node
+        // claimed and the bytes it was relayed through are the whole point of the
+        // page. Candidates are resolved here, in the thread that owns the table,
+        // so the API reads an answer instead of computing a second one.
+        s.set_neighbours(run.neighbours.rows());
+        s.set_relays(run.neighbours.relay_views());
     }
 }
 
@@ -1829,6 +2007,7 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
         seen: run.seen.snapshot(),
         log: shared.map(|s| s.log_snapshot(100)).unwrap_or_default(),
         neighbours: run.neighbours.snapshot(),
+        store: run.neighbours.state(),
         advert: run.adv.as_ref().map(|a| crate::state::AdvertState {
             last_ts: a.last_ts,
             next_epoch: a.next_epoch,
@@ -2048,6 +2227,10 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         mt_hops(h.hop_limit, h.hop_start),
         unix_now(),
     );
+    // The header's `relay_node` byte, recorded as a relay and attached to this
+    // sender. Done here, beside the hearing it arrived with, because it is the
+    // same observation: this frame reached us *through* that byte.
+    run.neighbours.note_mt_path(&h, rssi, snr4, unix_now());
     emit(
         sink,
         "rx-mt",
@@ -2066,6 +2249,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     );
     let mut decoded: Option<(u32, String)> = None;
     let mut decoded_bytes: Option<Vec<u8>> = None;
+    let mut decoded_data: Option<Vec<u8>> = None;
     let mut channel_name: Option<String> = None;
     let mut tried_default = false;
     let mut heard_bytes: Option<Vec<u8>> = None;
@@ -2077,16 +2261,24 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         // it hears, and cannot leak a plaintext it never had.
         heard_bytes = Some(ct.to_vec());
         let open = |k: &crate::config::MtKey| {
-            data_decode(&encrypt_channel(&k.psk, h.from, h.id, ct)).map(|(portnum, payload)| {
+            // `encrypt_channel` is the CTR keystream, so it answers both ways:
+            // here it is the opened **`Data` message**, and `data_decode` then
+            // splits it into the port number and that port's own payload. Both
+            // are kept, because they are two different things to two different
+            // consumers: the MQTT uplink carries the payload the way firmware's
+            // `decoded_payload` does, and the packet viewer needs the whole
+            // `Data` to read `portnum`, `want_ack` and `source` from it.
+            let data = encrypt_channel(&k.psk, h.from, h.id, ct);
+            data_decode(&data).map(|(portnum, payload)| {
                 let text = String::from_utf8_lossy(&payload).trim_end().to_string();
-                (portnum, payload, text)
+                (portnum, payload, data, text)
             })
         };
         // Fast path: the header's hash byte *is* what this key produces for its
         // own name, which is also how a peer's channel is identified when the
         // key is a real secret.
         for k in keys.iter().filter(|k| k.hash == h.channel_hash) {
-            if let Some((portnum, plain, text)) = open(k) {
+            if let Some((portnum, payload, data, text)) = open(k) {
                 emit(
                     sink,
                     "dec-mt",
@@ -2094,7 +2286,8 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 );
                 channel_name = Some(k.name.clone());
                 decoded = Some((portnum, text));
-                decoded_bytes = Some(plain);
+                decoded_bytes = Some(payload);
+                decoded_data = Some(data);
                 break;
             }
         }
@@ -2109,7 +2302,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 .filter(|k| k.published() && k.hash != h.channel_hash)
             {
                 tried_default = true;
-                if let Some((portnum, plain, text)) = open(k) {
+                if let Some((portnum, payload, data, text)) = open(k) {
                     emit(
                         sink,
                         "dec-mt",
@@ -2117,12 +2310,33 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                     );
                     channel_name = Some(k.name.clone());
                     decoded = Some((portnum, text));
-                    decoded_bytes = Some(plain);
+                    decoded_bytes = Some(payload);
+                    decoded_data = Some(data);
                     break;
                 }
             }
         }
     }
+    // A `NODEINFO_APP` payload (portnum 4) is the only place a Meshtastic name
+    // appears — the header carries none (fact 19). Decoded here, while the
+    // plaintext is in hand, and *applied* after this frame's snoop row is pushed,
+    // so the neighbour row can name the packet its name came from instead of
+    // claiming a cursor it never saw.
+    let node_user = match (&decoded, &decoded_bytes) {
+        (Some((4, _)), Some(plain)) => rr_meshtastic::nodeinfo::decode_user(plain),
+        _ => None,
+    };
+    // A `POSITION_APP` payload (portnum 3) is the same kind of claim: a node
+    // announcing where it is, unsigned, in a frame whose header names the sender.
+    // Converted here, while the bytes are in hand, so an out-of-range or all-zero
+    // `Position` is refused by [`Position::new`] before it reaches a row — a map
+    // that drew firmware's "no fix" `0,0` would put a node in the Gulf of Guinea.
+    let node_pos = match (&decoded, &decoded_bytes) {
+        (Some((3, _)), Some(plain)) => rr_meshtastic::ports::decode_position(plain)
+            .as_ref()
+            .and_then(crate::neighbours::Position::from_mt),
+        _ => None,
+    };
     let mut sn =
         server::SnoopEntry::new("meshtastic", &slot_def.name, frame.len()).signal(rssi, snr4);
     sn.channel_hash = Some(h.channel_hash);
@@ -2137,6 +2351,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     // is off. Neither is served by the API.
     sn.raw = heard_bytes;
     sn.decoded_payload = decoded_bytes;
+    sn.decoded_data = decoded_data;
     // "Nobody's key covers this hash" and "we also tried firmware's published
     // default key and it is not that either" are different things for whoever
     // reads the feed, so the second is said rather than implied.
@@ -2150,7 +2365,14 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     }
     if monitor {
         if let Some(s) = sink {
-            s.push_snoop(sn);
+            let seq = s.push_snoop(sn);
+            note_frame_cursor(
+                run,
+                &mt_id(h.from),
+                seq,
+                node_user.as_ref().map(|u| (h.from, u)),
+                node_pos,
+            );
         }
         return;
     }
@@ -2158,7 +2380,14 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         Verdict::Skip => {
             run.stats.skipped += 1;
             if let Some(s) = sink {
-                s.push_snoop(sn);
+                let seq = s.push_snoop(sn);
+                note_frame_cursor(
+                    run,
+                    &mt_id(h.from),
+                    seq,
+                    node_user.as_ref().map(|u| (h.from, u)),
+                    node_pos,
+                );
             }
         }
         Verdict::Relay => {
@@ -2209,12 +2438,26 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 if let Some(s) = sink {
                     let mut e = sn;
                     e.dup = true;
-                    s.push_snoop(e);
+                    let seq = s.push_snoop(e);
+                    note_frame_cursor(
+                        run,
+                        &mt_id(h.from),
+                        seq,
+                        node_user.as_ref().map(|u| (h.from, u)),
+                        node_pos,
+                    );
                 }
                 return;
             }
             if let Some(s) = sink {
-                s.push_snoop(sn);
+                let seq = s.push_snoop(sn);
+                note_frame_cursor(
+                    run,
+                    &mt_id(h.from),
+                    seq,
+                    node_user.as_ref().map(|u| (h.from, u)),
+                    node_pos,
+                );
             }
             let mut out = frame.to_vec();
             let relay = RadioHeader {
@@ -2271,6 +2514,33 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 ),
             );
         }
+    }
+}
+
+/// Record, for one node, the snoop cursor of the frame it was just heard in —
+/// plus the name and position claims, if this frame carried either.
+///
+/// All three are only ever called with the cursor of the snoop row this frame just
+/// became, so a neighbour row that says "this name arrived in packet 4127" or
+/// "this is where it said it was, in packet 4127" points at a frame the ring held
+/// at the moment it was written. The API resolves the number again on the way out
+/// (the ring wraps and is not persisted), so a cursor that has aged out answers
+/// `null` instead of a dead link. A frame with no `User` records the cursor only:
+/// a name is not a frame heard, and this must never count a second hearing.
+fn note_frame_cursor(
+    run: &mut Run,
+    id: &str,
+    seq: u64,
+    user: Option<(u32, &rr_meshtastic::nodeinfo::User)>,
+    pos: Option<crate::neighbours::Position>,
+) {
+    run.neighbours.note_seq(id, Some(seq));
+    if let Some((from, user)) = user {
+        run.neighbours
+            .note_mt_name(from, user, Some(seq), unix_now());
+    }
+    if let Some(pos) = pos {
+        run.neighbours.note_position(id, pos, Some(seq), unix_now());
     }
 }
 
@@ -2362,6 +2632,14 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     let on = cfg.scan_plan()[slot].name.clone();
     let pt = f.payload_type();
     let mut sn = server::SnoopEntry::new("meshcore", &on, frame.len()).signal(rssi, snr4);
+    // Which node this frame is *attributable* to, when the frame says: only an
+    // advert carries an identity (fact 19), so this stays `None` for every group
+    // text and path bytes heard on a text belong to the relay table alone.
+    let mut mc_origin: Option<String> = None;
+    // The advert's own coordinates, held until its snoop row gives us a cursor to
+    // attach them to. Only an advert carries an identity *and* a position; a group
+    // text carries neither, so this stays `None` for every other frame type.
+    let mut mc_pos: Option<crate::neighbours::Position> = None;
     sn.route = Some(route.to_string());
     sn.hops = Some(f.path_hops() as u8);
     sn.path = Some(hex::encode(f.path));
@@ -2514,15 +2792,28 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                     a.timestamp
                 ),
             );
-            sn.from = Some(key);
+            sn.from = Some(key.clone());
+            // The one frame type that says who sent it: only an advert carries an
+            // identity, so only an advert can attach its path bytes to a node
+            // (fact 19). A group text's bytes still go in the relay table.
+            mc_pos = crate::neighbours::Position::from_mc(a.lat, a.lon);
+            mc_origin = Some(key);
             sn.name = a.name.clone();
             // An advert's identity is *claimed* (the signature is not verified
             // here, AGENTS fact 19), so it is not `decoded`: the snoop view
             // shows it as an advert with a name, not as a decrypted message.
         }
     }
+    // Every relay byte this fresh frame carried, at its position in the path. A
+    // duplicate copy returned above, so one frame records its path once — which is
+    // the same fact the packet-hash dedup is built on (fact 20).
+    run.neighbours
+        .note_mc_path(&f, mc_origin.as_deref(), rssi, snr4, unix_now());
     if let Some(s) = sink {
-        s.push_snoop(sn);
+        let seq = s.push_snoop(sn);
+        if let Some(key) = mc_origin.as_deref() {
+            note_frame_cursor(run, &mc_id(key), seq, None, mc_pos);
+        }
     }
     if monitor || !cfg.mc_relay.enabled || !f.is_flood() {
         return;
@@ -2909,10 +3200,34 @@ fn tx_from_socket(
         .unwrap_or(0);
     let (slot_idx, line, frame) = match req.protocol.as_str() {
         "meshcore" => {
-            let mc = cfg
-                .mc_channels
-                .first()
-                .context("no [[mc_channels]] configured for meshcore send")?;
+            // The named row, or the first one. `dispatch` has already refused a
+            // name the armed table does not hold; this is the same rule applied
+            // by the loop, so a request parked before a config change cannot
+            // silently sign with a row the caller did not choose.
+            let mc = match req.channel.as_deref() {
+                Some(name) => cfg
+                    .mc_channels
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .with_context(|| {
+                        format!(
+                            "no [[mc_channels]] named {name:?} in this run (it has {})",
+                            if cfg.mc_channels.is_empty() {
+                                "none".to_string()
+                            } else {
+                                cfg.mc_channels
+                                    .iter()
+                                    .map(|c| format!("{:?}", c.name))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            }
+                        )
+                    })?,
+                None => cfg
+                    .mc_channels
+                    .first()
+                    .context("no [[mc_channels]] configured for meshcore send")?,
+            };
             let secret = mc.secret()?;
             let slot = cfg
                 .scan_plan()
@@ -2930,6 +3245,19 @@ fn tx_from_socket(
                 .channel
                 .as_ref()
                 .context("no [channel] configured for meshtastic send")?;
+            // Meshtastic has exactly one egress row, so a request that names a
+            // *different* channel is not a choice the daemon can honour: the
+            // hash in the header is name XOR PSK, and the name is the file's.
+            // Say that instead of quietly sending on the row that exists.
+            if let Some(name) = req.channel.as_deref() {
+                if !ch.name.eq_ignore_ascii_case(name) {
+                    anyhow::bail!(
+                        "meshtastic TX has one egress channel {:?}; {:?} would need its own                          [channel] row (the airframe's hash is the name with the key, so a name                          without its key cannot be transmitted)",
+                        ch.name,
+                        name
+                    );
+                }
+            }
             let psk = ch.psk()?;
             let my = cfg.node_id().unwrap_or(0xF00D_1A2B);
             let id = std::time::SystemTime::now()
@@ -2966,6 +3294,7 @@ fn tx_from_socket(
 mod tests {
     use super::*;
     use crate::advertise;
+    use crate::server::COND_WINDOW_S;
     use std::thread;
 
     /// `--seconds` is worth a test because its whole point is what happens *on
@@ -3769,6 +4098,130 @@ rx_timeout_s = 60
             .expect("scan loop exits on Stop")
             .expect("scan loop returns Ok");
         let _ = std::fs::remove_file(format!("{tag}.json"));
+    }
+
+    /// The channel-condition rings fill from a **live scan loop**, not only from
+    /// a test calling `note_*` by hand.
+    ///
+    /// This is the integration half: the accumulator's arithmetic is unit-tested
+    /// in `web/noise_api.rs`, and the driver's read in `rr-radio`, but neither
+    /// proves the scan loop actually reaches the code that calls them — a sample
+    /// taken in a branch the loop never enters, or credited to the wrong slot
+    /// index, is invisible to both. A simulated board dwelling in RX is enough to
+    /// prove it: the floor appears, the frames appear, and the time the loop spent
+    /// watching appears as a denominator rather than as nothing.
+    #[test]
+    fn a_live_scan_loop_fills_the_channel_condition_the_api_reads() {
+        let tag = "cond-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "cond-sim",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let air = rr_sim::medium(tag);
+        let run = {
+            let stop = stop.clone();
+            let view = view.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || relay_run_view(&cfg, true, None, stop, Some(view)))
+        };
+
+        assert!(until_ms(|| air.is_rx(0), 3_000), "the board never armed RX");
+
+        // The floor: one `GetRssiInst` read per second, taken in the idle branch.
+        // The sim answers its own floor while it sits in RX idle, so a nonzero
+        // sample count here means the loop reached the read *and* the gate passed
+        // it — a read taken outside RX would leave this at zero forever.
+        let floored = until_ms(
+            || view.condition_view(COND_WINDOW_S).slots[0].noise.samples > 0,
+            5_000,
+        );
+        let cond = view.condition_view(COND_WINDOW_S);
+        assert!(
+            floored,
+            "the loop never produced a noise-floor sample: {cond:?}"
+        );
+        let row = &cond.slots[0];
+        assert_eq!(row.slot, "mt", "the row is the plan's slot, in plan order");
+        assert_eq!(cond.scan_mode, server::SCAN_MODE_DWELL);
+        assert_eq!(
+            row.noise.source, "rssi_inst",
+            "a measured floor, not the heard-frame fallback"
+        );
+        let floor = row.noise.floor_dbm.expect("a floor after a sample");
+        assert!(
+            rr_sx1262::rssi_inst_plausible(floor),
+            "the loop's read passed the plausibility gate: {floor} dBm"
+        );
+
+        // The cadence and the usage: keep offering frames (fact 25 — a board only
+        // hears one that arrives while it is armed), then require the hearing to
+        // show up as a frame count, an occupied airtime and a watched denominator.
+        let frame = vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let heard = until_ms(
+            || {
+                air.inject(0, &frame);
+                view.condition_view(COND_WINDOW_S).slots[0].cadence.frames > 0
+            },
+            5_000,
+        );
+        let cond = view.condition_view(COND_WINDOW_S);
+        assert!(heard, "a heard frame never reached the condition ring");
+        let row = &cond.slots[0];
+        assert!(row.cadence.frames >= 1);
+        assert_eq!(
+            row.usage.basis, "heard_frames",
+            "a dwell plan has no probes"
+        );
+        assert!(
+            row.usage.listened_ms > 0,
+            "the loop credited the time it spent watching: {:?}",
+            row.usage
+        );
+        assert!(
+            row.usage.occupied_ms > 0,
+            "the heard frame charged its airtime: {:?}",
+            row.usage
+        );
+        assert!(
+            row.usage.caveats.iter().any(|c| c.contains("LOWER BOUND")),
+            "the dwell caveat travels with the number: {:?}",
+            row.usage.caveats
+        );
+        // And the same view the API reads is the one `/api/metrics` graphs.
+        assert!(
+            view.metrics_series(1)
+                .last()
+                .is_some_and(|b| b.slots.iter().any(|s| s.rx > 0)),
+            "the per-minute series did not see the hearing either"
+        );
+
+        stop.request();
+        run.join()
+            .expect("scan loop exits on Stop")
+            .expect("scan loop returns Ok");
     }
 
     /// LBT matches yayrf's scheduler: a busy channel defers a queued relay

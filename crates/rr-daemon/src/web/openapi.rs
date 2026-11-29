@@ -8,11 +8,23 @@
 
 use serde_json::{json, Value};
 
-/// `token_required` only changes what the document *claims*: with a token
-/// configured, every `/api/*` operation carries the bearer security
-/// requirement, so a client learns it must authenticate before it gets a 401
-/// and starts guessing.
-pub fn doc(token_required: bool) -> Value {
+/// A credential the listener actually has, so the document can claim exactly
+/// that and nothing more.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Credential {
+    /// `[web] token` — `Authorization: Bearer …`.
+    Bearer,
+    /// `[web] admin_password_hash` — `Authorization: Basic …` with user `admin`.
+    Basic,
+}
+
+/// What the document *claims* about auth changes only with the credentials this
+/// listener was given: with a token or an admin password configured, every
+/// `/api/*` operation carries that security requirement, so a client learns it
+/// must authenticate before it gets a 401 and starts guessing. Two credentials
+/// are listed as **alternatives** (OpenAPI's `security` array is OR), which is
+/// what the middleware does: either one opens the API.
+pub fn doc(claims: &[Credential]) -> Value {
     let error = json!({
         "type": "object",
         "properties": {
@@ -89,13 +101,23 @@ pub fn doc(token_required: bool) -> Value {
         (
             "/api/nodes",
             json!({"get": {
-            "summary": "Neighbours heard (MeshCore adverts, Meshtastic headers)",
-            "parameters": [{"name": "n", "in": "query", "schema": {"type": "integer", "default": 50}}],
+            "summary": "Neighbours heard, with the names they announced and the relay bytes that carried them",
+            "description": "One row per node. A name is a **claim**: it is what the node published in a `NODEINFO_APP` packet or a MeshCore advert, and the signature is not verified here (AGENTS fact 19) — `name_source` says which packet said it, and `name_packet` links to that frame while this run still holds it. `relays[]` is every relay byte the air has carried, with the named nodes each byte could be: a Meshtastic `relay_node` is the LOW byte of a node number, a MeshCore path entry the LEADING byte, which is why `protocol` is part of every candidate match.",
+            "parameters": [
+                {"name": "n", "in": "query", "schema": {"type": "integer", "default": 200}},
+                {"name": "direct_only", "in": "query", "schema": {"type": "string", "enum": ["0", "1", "ever"]}, "description": "`1` keeps rows whose LAST frame arrived with no relay in front of it; `ever` keeps rows heard at zero relays at some point; anything else is a 400 rather than the unfiltered list"}
+            ],
             "responses": ok(json!({
                 "type": "object",
                 "properties": {
-                    "count": {"type": "integer"},
-                    "nodes": {"type": "array", "items": {"$ref": "#/components/schemas/Neighbour"}}
+                    "count": {"type": "integer", "description": "Rows in this answer, after `n`"},
+                    "total": {"type": "integer", "description": "Rows that matched the filter, before `n`"},
+                    "known": {"type": "integer", "description": "Every node in the table, filtered or not"},
+                    "direct_rule": {"type": "string", "description": "Which `direct_only` this answer is, in words, so a subtitle cannot claim the wrong one"},
+                    "truncated": {"type": "boolean"},
+                    "nodes": {"type": "array", "items": {"$ref": "#/components/schemas/Neighbour"}},
+                    "relays": {"type": "array", "items": {"$ref": "#/components/schemas/RelayView"}},
+                    "relays_note": {"type": ["string", "null"], "description": "Present when `relays` is empty: nothing has been repeated in front of this antenna yet, which is a fact about the air and not a gap in the data"}
                 }
             }))}}),
         ),
@@ -121,7 +143,8 @@ pub fn doc(token_required: bool) -> Value {
         (
             "/api/shutdown",
             json!({"post": {
-                "summary": "Cooperative stop (the run still flushes its state; Ctrl-C does not)",
+                "summary": "Cooperative stop (the run flushes its state; SIGTERM and Ctrl-C park this \
+                 same stop, a second signal exits without the flush)",
                 "responses": ok(json!({"type": "object", "properties": {"stopping": {"type": "boolean"}}}))}}),
         ),
         (
@@ -184,6 +207,36 @@ pub fn doc(token_required: bool) -> Value {
             }}}),
         ),
         (
+            "/api/snoop/packet/{seq}",
+            json!({"get": {
+            "summary": "One heard frame, opened: its bytes and what it means",
+            "description": "`seq` is a snoop cursor (`/api/snoop`'s `events[].seq`) or `latest` for the newest row the ring holds. Adds `view` to the row: the port name from firmware's own enum, the text or position or nodeinfo behind it, and for a frame no key opened the daemon's own reason (including whether the published default key was tried). `raw_hex` is the frame as heard and `plain_hex` the bytes an armed channel opened — both exist on the ring already for the MQTT bus, so this serves what was heard, nothing more. Filters on `latest` are the list's, so a link from a filtered feed cannot land on a row that feed would have hidden.",
+            "parameters": [
+                {"name": "seq", "in": "path", "required": true, "schema": {"type": "string"}, "description": "A snoop cursor, or `latest`"},
+                {"name": "slot", "in": "query", "schema": {"type": "string"}},
+                {"name": "protocol", "in": "query", "schema": {"type": "string"}},
+                {"name": "kind", "in": "query", "schema": {"type": "string"}},
+                {"name": "ch", "in": "query", "schema": {"type": "string"}, "description": "Channel name or on-air hash (`dmb`, `0x78`, `78`)"},
+                {"name": "node", "in": "query", "schema": {"type": "string"}, "description": "Match `from`, `to`, an advert name, or a flood-path byte"},
+                {"name": "decoded", "in": "query", "schema": {"type": "boolean"}},
+                {"name": "since", "in": "query", "schema": {"type": "integer"}}
+            ],
+            "responses": {
+                "200": ok(json!({
+                    "type": "object",
+                    "properties": {
+                        "seq": {"type": "integer", "description": "The cursor this row is, repeated at the top"},
+                        "raw_hex": {"type": "string", "description": "The frame as heard"},
+                        "plain_hex": {"type": "string", "description": "Only when a channel key opened it"},
+                        "view": {"type": "object", "description": "`summary`, `port`, `content`, `structure`, `reason`, `caveats` — see the description"}
+                    }
+                })),
+                "404": {"description": "`not_found`: the ring no longer holds that cursor; the answer says which rows it does hold"},
+                "400": {"description": "`bad_seq`: neither a cursor nor `latest`"},
+                "401": {"$ref": "#/components/responses/Unauthorized"}
+            }}}),
+        ),
+        (
             "/api/metrics",
             json!({"get": {
             "summary": "Engine counters aggregated into one-minute buckets",
@@ -203,6 +256,24 @@ pub fn doc(token_required: bool) -> Value {
                     "totals": {"type": "object", "description": "The since-start counters"},
                     "duty": {"type": "object"},
                     "slot_order": {"type": "array", "items": {"type": "string"}, "description": "Plan order, so a stacked chart's series cannot shuffle"}
+                }
+            }))}}),
+        ),
+        (
+            "/api/noise",
+            json!({"get": {
+            "summary": "Background noise floor, packet cadence and channel usage per slot",
+            "description": "Three numbers that are not packet RSSI, measured by the scan loop and read here — no endpoint goes and measures on demand, because the loop owns the radio. Each block states how it was measured: `noise.source` is `rssi_inst` (a `GetRssiInst` read of the idle air, the only one of the three that is a direct measurement), `heard_frames` (a distribution derived from frames that arrived, and therefore an upper bound on the floor) or `unavailable`; `usage.basis` is `heard_frames` or `cad`. An unmeasured value is **absent**, never 0 dBm, and every row carries `caveats` naming what its numbers cannot say — chiefly that a `dwell` plan time-slices the radio, so the cadence distribution is partly our own scan cycle and `busy_pct` is a lower bound. `thermal_floor_dbm` is arithmetic (`-174 dBm/Hz + 10*log10(bw_hz)`) and excludes the receiver's noise figure; no noise figure is published anywhere, because none is measured.",
+            "parameters": [
+                {"name": "window_s", "in": "query", "schema": {"type": "integer", "default": 300, "maximum": 900}, "description": "Window in seconds; clamped to what the rings hold, and `window_s` in the answer says what was used"}
+            ],
+            "responses": ok(json!({
+                "type": "object",
+                "properties": {
+                    "now": {"type": "integer", "description": "Unix seconds this was read at"},
+                    "window_s": {"type": "integer", "description": "The window actually answered"},
+                    "scan_mode": {"type": "string", "enum": ["dwell", "cad"], "description": "The receive mechanism the loop is running, which is what bounds two of the three blocks"},
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/ConditionSlot"}}
                 }
             }))}}),
         ),
@@ -593,11 +664,84 @@ pub fn doc(token_required: bool) -> Value {
                     "crc": {"type": "integer", "description": "Counted by the PHY, never decoded"},
                     "duty_ms": {"type": "integer", "description": "Transmit duty charged"},
                     "neighbours": {"type": "integer", "description": "Gauge: nodes known at the end of the minute"},
-                    "slots": {"type": "array", "items": {"type": "object", "properties": {
-                        "name": {"type": "string"}, "rx": {"type": "integer"}, "tx": {"type": "integer"}}},
-                        "description": "Per-slot RX/TX in plan order"}
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotMinute"},
+                        "description": "Per-slot RX/TX in plan order, plus the channel-condition columns from `/api/noise` where the condition rings reach back that far"},
+                    "condition": {"type": "object", "description": "What the per-slot `noise_dbm` / `median_gap_ms` / `busy_pct` columns can and cannot answer: the rings behind them are ~15 minutes of per-second rows against this endpoint's 12 hours of buckets, so older minutes carry `null` — a `null` is the daemon saying it does not know, not that the floor was 0 dBm or the air was idle.", "properties": {
+                        "oldest_epoch": {"type": ["integer", "null"]},
+                        "caveats": {"type": "array", "items": {"type": "string"}}
+                    }}
                 },
                 "required": ["minute"]
+            },
+            "SlotMinute": {
+                "type": "object",
+                "description": "One slot's contribution to a minute. The three condition columns are `null` when the rings do not reach back or nothing plausible was measured — never 0.",
+                "properties": {
+                    "name": {"type": "string"},
+                    "rx": {"type": "integer", "description": "Every hearing the PHY reported, CRC failures included"},
+                    "tx": {"type": "integer"},
+                    "noise_dbm": {"type": ["integer", "null"], "description": "Median `GetRssiInst` floor in that minute"},
+                    "median_gap_ms": {"type": ["integer", "null"], "description": "Median gap between frames this slot heard"},
+                    "busy_pct": {"type": ["number", "null"], "description": "Air busy fraction on the same basis as `/api/noise`'s `usage.busy_pct`; a lower bound under a dwell scan"}
+                }
+            },
+            "ConditionSlot": {
+                "type": "object",
+                "description": "One slot's three channel-condition blocks. Identity first, then the blocks; each block carries its own `source` or `basis` and its own `caveats`, because the three are measured differently.",
+                "properties": {
+                    "slot": {"type": "string"},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "freq_hz": {"type": "integer"},
+                    "noise": {"$ref": "#/components/schemas/NoiseBlock"},
+                    "cadence": {"$ref": "#/components/schemas/CadenceBlock"},
+                    "usage": {"$ref": "#/components/schemas/UsageBlock"}
+                }
+            },
+            "NoiseBlock": {
+                "type": "object",
+                "description": "The background floor. `source` is the field that makes the rest readable: `rssi_inst` measures the idle air, `heard_frames` only bounds it, `unavailable` is neither. An unmeasured level is **absent**, never 0 dBm.",
+                "properties": {
+                    "source": {"type": "string", "enum": ["rssi_inst", "heard_frames", "unavailable"]},
+                    "now_dbm": {"type": ["integer", "null"], "description": "`rssi_inst` only: the most recent read. A distribution has no \"now\"."},
+                    "floor_dbm": {"type": ["integer", "null"], "description": "Median of the reads, or the 10th percentile of heard-frame RSSI under `heard_frames`"},
+                    "min_dbm": {"type": ["integer", "null"]},
+                    "max_dbm": {"type": ["integer", "null"]},
+                    "samples": {"type": "integer", "description": "How many readings are behind the numbers above"},
+                    "last_sample_epoch": {"type": ["integer", "null"]},
+                    "hist": {"type": "array", "items": {"type": "object", "properties": {"dbm": {"type": "integer", "description": "Bucket's lower edge"}, "n": {"type": "integer"}}}, "description": "All 16 buckets on the same 4 dB / -124 dBm grid as `signal.rssi_hist`, zeros included, so a page can put the floor and the packet levels on one axis"},
+                    "thermal_floor_dbm": {"type": "number", "description": "Arithmetic, not a measurement: `-174 dBm/Hz + 10*log10(bw_hz)`. Excludes the receiver's noise figure, and no noise figure is published anywhere in this API because none is measured."},
+                    "margin_db": {"type": ["number", "null"], "description": "`floor_dbm - thermal_floor_dbm`: an upper bound on how much of the floor is this radio and its environment"},
+                    "caveats": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["source", "samples", "hist", "thermal_floor_dbm", "caveats"]
+            },
+            "CadenceBlock": {
+                "type": "object",
+                "description": "The interval between frames this slot heard — not between frames that were on the air. Under a `dwell` plan the distribution is partly our own scan cycle, which the caveats say with the watched percentage in the window.",
+                "properties": {
+                    "frames": {"type": "integer", "description": "Frames heard in the window, CRC failures included (the same count `MetricBucket::frames` splits)"},
+                    "last_gap_ms": {"type": ["integer", "null"]},
+                    "median_gap_ms": {"type": ["integer", "null"], "description": "Over the bounded recent window, not since-start"},
+                    "mean_gap_ms": {"type": ["integer", "null"]},
+                    "max_gap_ms": {"type": ["integer", "null"]},
+                    "gap_hist": {"type": "array", "items": {"type": "object", "properties": {"bucket": {"type": "string"}, "n": {"type": "integer"}}}, "description": "Named buckets in order, zeros included"},
+                    "caveats": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["frames", "gap_hist", "caveats"]
+            },
+            "UsageBlock": {
+                "type": "object",
+                "description": "How much of the time we were watching the air was busy. `basis` decides what the denominator is, and under a dwell scan the answer is a **lower bound**.",
+                "properties": {
+                    "basis": {"type": "string", "enum": ["heard_frames", "cad"]},
+                    "busy_pct": {"type": ["number", "null"], "description": "Absent when nothing was watched in the window — 0 % and \"unmeasured\" are different answers"},
+                    "occupied_ms": {"type": "integer", "description": "Sum of heard-frame airtimes (the same airtime the duty budget charges)"},
+                    "listened_ms": {"type": "integer", "description": "Time this slot was being watched: RX-armed under a dwell scan, CAD-probing under a CAD one"},
+                    "cad_probes": {"type": ["integer", "null"], "description": "`cad` basis only"},
+                    "cad_busy": {"type": ["integer", "null"], "description": "`cad` basis only: probes that found a preamble"},
+                    "caveats": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["basis", "occupied_ms", "listened_ms", "caveats"]
             },
             "Identity": {
                 "type": "object",
@@ -701,7 +845,66 @@ pub fn doc(token_required: bool) -> Value {
                     "rssi": {"type": ["integer", "null"], "description": "The last frame's level — for a relayed row that is the repeater's signal"},
                     "snr4": {"type": ["integer", "null"], "description": "Quarter-dB"},
                     "lat": {"type": ["number", "null"]},
-                    "lon": {"type": ["number", "null"]}
+                    "lon": {"type": ["number", "null"]},
+                    "node": {"type": "string", "description": "Hex node id, without the `mt:`/`mc:` key prefix"},
+                    "direct": {"type": "boolean", "description": "`hops == 0`: this antenna heard its last frame with no relay in front of it"},
+                    "short_name": {"type": ["string", "null"], "description": "Meshtastic `User.short_name`; MeshCore publishes none"},
+                    "first_seen": {"type": ["integer", "null"], "description": "0 means the row came from a state file written before the field existed, not 1970"},
+                    "name_source": {"type": ["string", "null"], "enum": ["mt-nodeinfo", "mc-advert", null], "description": "Which packet said the name; absent for a row we have only ever heard a header from"},
+                    "name_packet": {"type": ["object", "null"], "description": "A `PacketRef`: the packet the name arrived in, or null when this run no longer holds it (the snoop ring is 5000 frames and is not persisted)"},
+                    "last_packet": {"type": ["object", "null"], "description": "A `PacketRef`: the last frame heard from this node, when the ring still holds it"},
+                    "direct_heard": {"type": "integer", "description": "`heard == direct_heard + relayed_heard + hops_unknown_heard` for hearings this build counted; the third term is why `relayed` is counted and not subtracted"},
+                    "relayed_heard": {"type": "integer"},
+                    "hops_unknown_heard": {"type": "integer", "description": "Frames whose hop pair made no sense (a header that cannot be read is neither direct nor relayed)"},
+                    "infrastructure": {"type": "boolean", "description": "The node describes itself as a repeater/router — a claim, and the first tie-break a candidate ranking applies"},
+                    "hw_model": {"type": ["integer", "null"], "description": "`User.hw_model`, as published"},
+                    "mt_role": {"type": ["integer", "null"], "description": "`DeviceConfig.Role`, as published"},
+                    "via": {"type": "array", "items": {"type": "integer"}, "description": "Relay/path bytes seen in front of this node, in the order first seen"},
+                    "advert_ts": {"type": ["integer", "null"], "description": "Newest MeshCore advert timestamp seen from this node (peers drop a re-advert that is not strictly newer)"}
+                }
+            },
+            "PacketRef": {
+                "type": "object",
+                "description": "A snoop row this run can still produce. Never a payload: the bytes come from `/api/snoop/packet/{seq}`.",
+                "properties": {
+                    "seq": {"type": "integer", "description": "The cursor `/api/snoop/packet/{seq}` takes"},
+                    "ts": {"type": "integer"},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "kind": {"type": "string", "description": "Frame type: `text`, `nodeinfo`, `advert`, `position`, `encrypted`, `frame`, ..."},
+                    "slot": {"type": "string"},
+                    "decoded": {"type": "boolean", "description": "Whether an armed channel opened it. The viewer refuses a frame that did not decode, so this is what lets a page grey the link instead of offering a dialog that will answer 409"}
+                }
+            },
+            "RelayView": {
+                "type": "object",
+                "description": "One relay byte this air has actually carried, and the nodes it could be.",
+                "properties": {
+                    "byte": {"type": "string", "description": "Two lowercase hex digits, as it reads on air"},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"], "description": "The same number means opposite things on the two airs, so they are never merged into one row"},
+                    "heard": {"type": "integer", "description": "Frames that carried it"},
+                    "first_seen": {"type": "integer"},
+                    "last_seen": {"type": "integer"},
+                    "hops_positions": {"type": "array", "items": {"type": "integer"}, "description": "Which position(s) in the flood path it appeared at, 0 = the relay nearest the origin. A Meshtastic header names only the last one, at `hops - 1`"},
+                    "rssi": {"type": ["integer", "null"], "description": "RSSI of the last frame that carried it — a measurement of *that relay's* signal at this antenna"},
+                    "snr4": {"type": ["integer", "null"]},
+                    "candidates": {"type": "array", "items": {"$ref": "#/components/schemas/Candidate"}, "description": "Named nodes this byte could be, best guess first. Empty means no node we have ever named matches it — an answer, not a gap"},
+                    "unnamed_matches": {"type": "integer", "description": "Rows that match the byte but have never announced a name, so \"2 other nodes match\" stays true when those two never announced"}
+                }
+            },
+            "Candidate": {
+                "type": "object",
+                "properties": {
+                    "node": {"type": "string"},
+                    "id": {"type": "string", "description": "Store key (`mt:`/`mc:`), for a link back to the neighbour row"},
+                    "protocol": {"type": "string"},
+                    "name": {"type": ["string", "null"]},
+                    "short_name": {"type": ["string", "null"]},
+                    "infrastructure": {"type": "boolean"},
+                    "hops": {"type": ["integer", "null"]},
+                    "rssi": {"type": ["integer", "null"]},
+                    "snr4": {"type": ["integer", "null"]},
+                    "last_seen": {"type": "integer"},
+                    "matched": {"type": "string", "enum": ["low-byte", "leading-byte"], "description": "Which end of the id the byte matched, so a view can say *how* it guessed"}
                 }
             },
     });
@@ -888,21 +1091,40 @@ pub fn doc(token_required: bool) -> Value {
             .expect("the plan schemas are an object")
             .clone(),
     );
+    // Only the schemes this listener can actually check are defined, and only the
+    // credentials it holds are required: a document that names a scheme the daemon
+    // cannot verify is worse than one that says nothing, because a client will
+    // believe it and waste its first attempt.
+    let mut schemes = serde_json::Map::new();
+    if claims.contains(&Credential::Bearer) {
+        schemes.insert(
+            "bearerAuth".into(),
+            json!({
+                "type": "http",
+                "scheme": "bearer",
+                "description": "The `[web] token` (or the variable named by `token_env`). A websocket handshake may pass it as `?token=`."
+            }),
+        );
+    }
+    if claims.contains(&Credential::Basic) {
+        schemes.insert(
+            "basicAuth".into(),
+            json!({
+                "type": "http",
+                "scheme": "basic",
+                "description": "The admin password (`[web] admin_password_hash`, hashed at rest), as HTTP Basic with user `admin` or empty. A websocket handshake may pass it as `?auth=<base64 of user:password>`. Either credential opens the API."
+            }),
+        );
+    }
     let components = json!({
         "schemas": schemas,
         "responses": {
             "Unauthorized": {
-                "description": "Missing or incorrect bearer token",
+                "description": "No credential, or the one presented is not the one this daemon has. Answers with `WWW-Authenticate: Basic`.",
                 "content": {"application/json": {"schema": error}}
             }
         },
-        "securitySchemes": {
-            "bearerAuth": {
-                "type": "http",
-                "scheme": "bearer",
-                "description": "The `[web] token` (or the variable named by `token_env`). Websocket clients may pass it as `?token=`."
-            }
-        }
+        "securitySchemes": schemes
     });
     let mut doc = json!({
         "openapi": "3.1.0",
@@ -914,8 +1136,18 @@ pub fn doc(token_required: bool) -> Value {
         "paths": paths,
         "components": components
     });
-    if token_required {
-        doc["security"] = json!([{"bearerAuth": []}]);
+    // Alternatives, not a conjunction: the middleware opens the API on either
+    // credential, and a document that asked for both would describe a door this
+    // daemon does not have.
+    let mut security = Vec::new();
+    if claims.contains(&Credential::Bearer) {
+        security.push(json!({"bearerAuth": []}));
+    }
+    if claims.contains(&Credential::Basic) {
+        security.push(json!({"basicAuth": []}));
+    }
+    if !security.is_empty() {
+        doc["security"] = Value::Array(security);
     }
     doc
 }
@@ -926,7 +1158,7 @@ mod tests {
 
     #[test]
     fn the_document_is_well_formed_json_and_names_every_schema_it_refs() {
-        let doc = doc(true);
+        let doc = doc(&[Credential::Bearer]);
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["security"][0]["bearerAuth"], json!([]));
         let text = doc.to_string();
@@ -961,7 +1193,7 @@ mod tests {
 
     #[test]
     fn security_is_only_claimed_when_a_token_is_configured() {
-        assert!(doc(false).get("security").is_none());
-        assert!(doc(true)["security"].is_array());
+        assert!(doc(&[]).get("security").is_none());
+        assert!(doc(&[Credential::Bearer])["security"].is_array());
     }
 }

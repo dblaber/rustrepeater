@@ -48,24 +48,42 @@ rx_timeout_s = 10
 port = 7790
 
 [web]
-# Absent `listen` = no API at all. A bind outside loopback without a token is
-# refused by `Config::validate`: this API serves the config file (redacted) and
-# can ask for a transmit, so it is not a status page you can expose. Put a TLS
-# reverse proxy in front and keep this on 127.0.0.1.
+# Absent `listen` = no API at all. A bind outside loopback with no credential is
+# allowed and warned about, not refused — a credential over cleartext authenticates
+# without encrypting, so it was never what made a LAN bind safe. The warning states
+# what is true (any host that can reach the port can read the config and ask for a
+# transmit) and what fixes it: keep this on 127.0.0.1, forward it over SSH, or put a
+# TLS reverse proxy in front.
 listen = "127.0.0.1:8080"
-# Either of these turns on `Authorization: Bearer <token>` for /api/* (and
-# ?token= for the websocket, which cannot set headers). Prefer the env var: the
-# config file is how secrets tend to end up in git.
-#   token = "long-random-string"
-#   token_env = "RR_WEB_TOKEN"
+# Two credentials, either one of which opens /api/*, neither required:
+#
+#   1. The admin password — the human one. Store the Argon2id HASH, not the
+#      password; this command computes it and writes it into this file:
+#        cargo run -p rr-daemon -- passwd crates/rr-daemon/examples/config.web.toml
+#      which sets `admin_password_hash = "argon2id$v=19$…"`. It is offered as HTTP
+#      Basic with the user `admin` (or empty). `admin_password_env` names a variable
+#      instead (for containers); plain `admin_password` also works, with a startup
+#      warning and the file's mode tightened to 0600. Precedence is hash, then env,
+#      then plaintext, and hash + plaintext together is a startup error.
+#   2. The bearer token — the machine one, for `curl -H 'Authorization: Bearer …'`
+#      and scripts. Prefer the env var: the config file is how secrets tend to end
+#      up in git.
+#        # token = "long-random-string"
+#          token_env = "RR_WEB_TOKEN"
+#
+# A websocket handshake cannot set a header, so `?token=` and `?auth=<base64
+# user:password>` are accepted — but only on a request that asks to upgrade.
+# A listener with no credential at all answers every request and ignores any
+# credential offered to it; it does not 401.
+#
 # How far a slow websocket may fall behind before it is told to resync by
 # cursor instead of silently missing events.
 live_capacity = 512
 # Who may write a channel key through POST /api/config/channels:
 #   "loopback" (default) — the request's peer must be loopback. Over a LAN that
-#             means an SSH forward: a token authenticates, it does not encrypt,
+#             means an SSH forward: a credential authenticates, it does not encrypt,
 #             and a key typed into a browser is readable on a cleartext path.
-#   "any"     — network peers may write a key too. Needs a token (validate
+#   "any"     — network peers may write a key too. Needs a credential (validate
 #             refuses it without one) and prints a warning at startup.
 # key_edits = "loopback"
 
