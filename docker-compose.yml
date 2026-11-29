@@ -3,7 +3,7 @@
 # Two profiles, one image:
 #
 #   docker compose --profile sim   up     # no radio, no RF: dashboard + API only
-#   docker compose --profile radio up     # the MeshToad on /dev/bus/usb
+#   docker compose --profile radio up     # the MeshToad on the host's USB bus
 #
 # The hardware profile needs a host config dir with a PSK-bearing config in it,
 # and RR_WEB_TOKEN in the environment (or in ./.env, which compose reads
@@ -18,9 +18,16 @@
 #     to work, and Config::validate then refuses to start without a token. So a
 #     containerised dashboard always has a bearer token, and it comes from the
 #     environment via `[web] token_env`, never from a file in the image.
-#   * The web port is published on the host's loopback by default. Publishing
-#     0.0.0.0:8080 is one variable away, and it is a real exposure decision:
-#     a token authenticates, it does not encrypt.
+#   * Both profiles publish the dashboard on the host's loopback at 127.0.0.1:8081
+#     by default. 8080 is what the daemon listens on *inside* the container, and
+#     it is a common port on a host that already runs other things — this repo's
+#     own bench has open-webui on 127.0.0.1:8080, so 8080 as a default meant
+#     `up` failed with "port is already allocated" on the machine the docs were
+#     written on. Publishing 0.0.0.0 is one variable away, and it is a real
+#     exposure decision: a token authenticates, it does not encrypt.
+#   * The radio profile grants ONE device node, resolved at create time — see the
+#     block above `devices:` for why that is the narrowest shape that works and
+#     why it is not a udev rule.
 
 name: rustrepeater
 
@@ -58,41 +65,106 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # USB access, and the trade-offs (docs/containerization.md has all three):
-    #   device_cgroup_rules + a /dev/bus/usb bind — what is here. The rule
-    #     grants the cgroup access to the USB character-device class (major
-    #     189); the bind is what makes the nodes *visible*, because libusb
-    #     enumerates by reading /dev/bus/usb. It covers every USB device on the
-    #     host, so the adapter is picked in the config by port path, not here.
-    #   devices: ["/dev/bus/usb/003/007"] — narrowest, but bus/address change
-    #     on every replug and reboot, so it breaks the next time the radio is
-    #     touched. Pin a device path only on a host where that is a feature.
-    #   privileged: true — works, and gives the container CAP_SYS_ADMIN and
-    #     every device node. Not the default here.
-    device_cgroup_rules:
-      - "c 189:* rmw"
+    # USB access: exactly one device node, and nothing else.
+    #
+    # A container's device allow-list is a *device cgroup* entry, and such an
+    # entry is (type, major, minor). For a USB device node the minor is
+    # arithmetic on the per-enumeration bus number and device address — measured
+    # on this bench, minor = (busnum - 1) * 128 + (devnum - 1), so 189:265 is
+    # bus 3 address 10 — and both numbers move on every replug and every reboot.
+    # So "this radio, forever" is not a thing a static file can say; what this
+    # file says instead is "the node the adapter answers on right now", resolved
+    # from the stable name the udev rule gives it:
+    #
+    #   sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
+    #   sudo udevadm control --reload-rules && sudo udevadm trigger
+    #   eval "$(container/radio-node.sh)"        # or put RR_RADIO_NODE in ./.env
+    #   docker compose --profile radio up -d
+    #
+    # The node is granted at its canonical path (/dev/bus/usb/BBB/DDD), not at
+    # /dev/rustrepeater-radio, because that is the path libusb opens: it builds it
+    # from the bus number and device address (os/linux_usbfs.c, get_usbfs_fd:
+    # "/dev/bus/usb/%03u/%03u"). A node present in the container only under its
+    # symlink name is a node libusb enumerates (enumeration comes from sysfs) and
+    # cannot open — verified on this host with the system libusb inside a mount
+    # namespace whose /dev/bus/usb held exactly one node. runc creates the parent
+    # directories for a granted node (libcontainer/rootfs_linux.go,
+    # createDeviceNode -> MkdirAllParentInRoot), so there is no /dev/bus/usb bind
+    # mount here any more.
+    #
+    # Unset RR_RADIO_NODE grants /dev/null, which is not a radio: the daemon
+    # prints "no CH341 adapter matched 0x1a86:0x5512" and exits. That is on
+    # purpose. The previous default here was `device_cgroup_rules: ["c 189:* rmw"]`
+    # plus a bind of /dev/bus/usb, which let this container reach every USB device
+    # on the host — keyboards, FTDI serial ports, storage — and the only thing
+    # narrower it used to offer was a literal /dev/bus/usb/003/007, which breaks
+    # the next time the radio is touched. `privileged: true` also works and is not
+    # the answer. docs/containerization.md#usb has the whole list.
+    #
+    # A replug means re-resolving and re-creating the container:
+    #   eval "$(container/radio-node.sh)" && docker compose --profile radio up -d
+    # A running container keeps the node it was created with; if the adapter is
+    # re-plugged underneath it, the daemon loses the device and the node it holds
+    # is stale. Nothing in this file can fix that from the inside.
+    devices:
+      - "${RR_RADIO_NODE:-/dev/null}"
     volumes:
       # The config dir, read-write: the API's config/slots/channels editors
       # write `<file>.bak` and `<file>.rr-new` *beside* the config, so a
       # read-only mount turns those endpoints into errors. Mount it `:ro` only
       # if you accept that (docs/containerization.md#mounts).
       - ./config:/etc/rustrepeater
-      - /dev/bus/usb:/dev/bus/usb
       - rustrepeater-state:/var/lib/rustrepeater
     ports:
       # host-loopback-only publish. LAN access: set RR_WEB_BIND=0.0.0.0 (and
-      # read the security notes first), or `ssh -L 8080:127.0.0.1:8080 host`.
-      - "${RR_WEB_BIND:-127.0.0.1}:${RR_WEB_PORT:-8080}:8080"
+      # read the security notes first), or `ssh -L 8081:127.0.0.1:8081 host`.
+      # The container side is 8080 because that is `[web] listen` in the seed;
+      # the host side is 8081 because 8080 is usually taken on a host that runs
+      # dashboards.
+      - "${RR_WEB_BIND:-127.0.0.1}:${RR_WEB_PORT:-8081}:8080"
     environment:
-      # Mandatory on purpose: `[web] token_env = "RR_WEB_TOKEN"` in the config
-      # means a missing token is a compose-time error, not a silent
-      # unauthenticated API. Put it in ./.env, not in this file.
-      RR_WEB_TOKEN: '${RR_WEB_TOKEN:?RR_WEB_TOKEN is required - the web API binds 0.0.0.0 inside the container and Config::validate refuses that without a token}'
+      # Sequence form, not the mapping form the sim service uses: this service
+      # has one variable that must be *passed through* rather than assigned, and
+      # compose does not allow the two spellings in one block.
+      #
+      # Required in substance, passed through in spelling. `[web] token_env =
+      # "RR_WEB_TOKEN"` in the seed means the daemon is the thing that refuses to
+      # run without a token, and it says so in both directions:
+      #
+      #   [web] token_env = "RR_WEB_TOKEN" is set but RR_WEB_TOKEN is not in the environment
+      #   [web] token_env = "RR_WEB_TOKEN" resolved to an empty token
+      #
+      # This used to be `${RR_WEB_TOKEN:?…}`, which failed fast — and also broke
+      # the OTHER profile. Compose interpolates every service in the file before
+      # it applies profiles, so a required variable in the radio service makes
+      # `docker compose --profile sim config` fail too (measured on this host with
+      # compose v5.6.0: "error while interpolating
+      # services.rustrepeater.environment.[]: required variable RR_WEB_TOKEN is
+      # missing a value"). A lab run on a laptop with no radio should not need a
+      # production token, so the check lives with the rule that needs it. Fail
+      # fast yourself if you want it earlier:
+      #
+      #   : "${RR_WEB_TOKEN:?RR_WEB_TOKEN is required for the radio profile}"
+      #
+      # Put it in ./.env, not in this file.
+      - RR_WEB_TOKEN
+      # The MQTT broker password, if `[mqtt] password_env` is to have one. Bare
+      # on purpose: the value stays in the host environment / ./.env and never in
+      # this file or the image. Unset is a supported state — the publisher
+      # disables itself and says so at startup (`mqtt publisher disabled`) rather
+      # than failing the run — but note the difference between *unset* and *set to
+      # empty*: the daemon reads the variable, so an empty string is an empty
+      # password and the broker refuses it. Check what actually arrived with
+      #   docker compose --profile radio exec rustrepeater \
+      #     sh -c 'test -n "${RR_MQTT_PASSWORD+set}" && echo set || echo unset'
+      # and if that prints `set` with an empty value, remove the variable rather
+      # than setting it to "".
+      - RR_MQTT_PASSWORD
       # Must match `[server] port` in the mounted config, and it is what
       # `rr-cli ctl --port 7790` below passes. It is exported for the operator's
       # convenience (`docker compose exec … rr-cli ctl --port "$RR_CTL_PORT" …`);
       # the healthcheck deliberately does NOT read it — see the note there.
-      RR_CTL_PORT: "7790"
+      - RR_CTL_PORT=7790
     healthcheck:
       # The daemon's own companion-socket client. It proves the process is up
       # and its status thread answers; it does NOT prove the radio is hearing
@@ -134,13 +206,21 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # No device_cgroup_rules, no /dev/bus/usb, no privileged: a sim run has no
-    # business touching the bus.
+    # No `devices:`, no device_cgroup_rules, no privileged: a sim run has no
+    # business touching the bus, and it needs none.
     volumes:
       # The sim config is baked into the image at /usr/share/rustrepeater, so
       # this profile needs no host config dir at all. Only the state volume.
       - rustrepeater-sim-state:/var/lib/rustrepeater
     ports:
+      # Same host default as the radio profile (8081), different container port
+      # (8081, which is `[web] listen` in config.sim.toml). Running BOTH profiles
+      # at once therefore wants the same host port twice: compose does not notice
+      # at model time (`docker compose --profile radio --profile sim config`
+      # resolves both to 127.0.0.1:8081 — checked), so the refusal comes from
+      # dockerd when the second container is created, and the message is the usual
+      # "port is already allocated" (that half needs a daemon, so it is not
+      # verified here). Move one of them: RR_SIM_PORT=8082.
       - "${RR_SIM_BIND:-127.0.0.1}:${RR_SIM_PORT:-8081}:8081"
     command: ["run", "/usr/share/rustrepeater/config.sim.toml"]
     environment:
@@ -148,6 +228,9 @@ services:
       # the box, and it is published on the host loopback only. Override it if
       # you point RR_SIM_BIND anywhere else: this value is public in this file.
       RR_WEB_TOKEN: ${RR_WEB_TOKEN:-sim-dev-token-not-a-secret}
+      # Deliberately NO RR_MQTT_PASSWORD here, and the sim seed ships `[mqtt]
+      # enabled = false`: a lab run on a laptop must not put frames on the shared
+      # broker under a placeholder node id. The seed explains how to turn it on.
       # Operator convenience for `rr-cli ctl`; the healthcheck below uses the
       # literal port instead, for the reason given on the radio service.
       RR_CTL_PORT: "7799"

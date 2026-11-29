@@ -1,0 +1,106 @@
+# rustrepeater — give the MeshToad's CH341 (VID:PID 1a86:5512) a stable name.
+#
+# Install (container/README.md is the runbook; docs/containerization.md is the
+# design, the measurements and the verification status):
+#
+#   sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+#   ls -l /dev/rustrepeater-radio
+#   container/radio-node.sh                  # prints what compose must be given
+#
+# Checked without installing it, on the bench (udevadm test -D reads rules from a
+# directory, so this file's effect is gradeable before it is copied to /etc):
+#
+#   $ udevadm verify container/99-rustrepeater-radio.rules
+#   Success: 1  Fail: 0
+#   $ udevadm test --action=add -D <dir-with-this-file> /sys/bus/usb/devices/3-2
+#   ...extrarules/99-rustrepeater-radio.rules:1 SYMLINK+="rustrepeater-radio":
+#      Added device node symlink "rustrepeater-radio".
+#
+# WHY A NAME IS THE MOST THIS RULE CAN DO
+#
+#   SYMLINK — a name that does not move. /dev/rustrepeater-radio always points at
+#     this adapter, whatever bus number and device address the kernel handed it
+#     this boot. Those two numbers move on every replug and every reboot, which is
+#     why docker-compose.yml must not name /dev/bus/usb/003/003 literally.
+#
+#   A container's device allow-list is a *device cgroup* entry, and such an entry
+#   is (type, major, minor) — OCI LinuxDeviceCgroup, built by moby's
+#   daemon/pkg/oci/devices_linux.go from the major:minor it stat()s off the host
+#   path. For a USB device node the minor is arithmetic on those per-enumeration
+#   numbers; measured on this bench with `udevadm info -q property`:
+#
+#       minor = (busnum - 1) * 128 + (devnum - 1)
+#       bus 1 devnum  1 -> 189:0      bus 3 devnum  1 -> 189:256
+#       bus 1 devnum  7 -> 189:6      bus 3 devnum 10 -> 189:265
+#
+#   So the number a container is granted is a number the kernel re-issues at every
+#   enumeration, and no udev rule, symlink or wildcard can pin "this radio,
+#   forever". The rule supplies the stable *name*; the grant is resolved from it
+#   when the container is created, and a replug means re-resolving it. A rule
+#   alone therefore cannot restrict a non-privileged container to one libusb
+#   device — docs/containerization.md#usb-giving-the-container-one-radio lists the
+#   alternatives that were considered and why each was rejected, including the
+#   broad `c 189:* rmw` this stack used to ship.
+#
+#   And the symlink is not what libusb opens. libusb builds the path it opens from
+#   the bus number and the device address (os/linux_usbfs.c, get_usbfs_fd:
+#   "/dev/bus/usb/%03u/%03u"), so a node that exists inside the container *only*
+#   under the symlink's own name is a node libusb can enumerate (that comes from
+#   sysfs) and cannot open. Verified on this host with the system libusb, in a
+#   mount namespace whose /dev/bus/usb held exactly one node at its canonical
+#   path: 18 devices enumerated, the one present opened, the others reported
+#   "No such device (it may have been disconnected)". That is why compose grants
+#   the node at its canonical path, not at /dev/rustrepeater-radio.
+#
+# WHY THIS RULE DOES NOT SET GROUP= OR MODE=
+#
+#   Because on a host that already grants access, setting them *removes* access.
+#   The same `udevadm test` run, before this file was added:
+#
+#     /usr/lib/udev/rules.d/40-gentoo.rules:3      GROUP="usb"   Set group ID: 85
+#     /usr/lib/udev/rules.d/50-udev-default.rules:74  MODE="0664" Set mode: 0664
+#
+#   which is why the node is `crw-rw-r-- root:usb` today and a user in the `usb`
+#   group can already run rr-cli. A rule numbered 99 wins over both, so adding
+#   GROUP="plugdev", MODE="0660" — the Debian idiom — silently moved the node to
+#   another group and dropped the world read bit; anyone who relied on `usb` and
+#   was not in `plugdev` lost the radio. So the shipped rule adds only the name.
+#   If your host leaves the node root-only (a minimal image with no distro USB
+#   rules), libusb opens it O_RDWR and complains "libusb requires write access to
+#   USB device nodes" — then add the group and mode you actually use, to a rule
+#   that matches the same device:
+#
+#     SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", GROUP="usb", MODE="0660", SYMLINK+="rustrepeater-radio"
+#
+#   Deliberately absent as well: TAG+="uaccess", which hands the node to whoever
+#   holds the local seat. A headless repeater has no seat.
+#
+# TWO CH341s ON ONE HOST
+#
+#   A symlink name is not unique: udev refuses it for the second match (it logs
+#   the refusal; the first node keeps the name). Give each adapter its own name.
+#   This adapter reports a USB serial number — `udevadm info -q property -n
+#   /dev/bus/usb/003/010` prints ID_SERIAL_SHORT=20003089 — so the per-unit rule
+#   is:
+#
+#     SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", ATTR{serial}=="20003089", SYMLINK+="rustrepeater-radio-a"
+#
+#   (verified the same way: the matching serial fires, a non-matching one does
+#   not). Whether two of these clones carry *different* serials is not something
+#   one adapter can prove — check with `rr-cli devices`, which prints the
+#   iSerialNumber rusb reads. The alternatives, both weaker:
+#
+#     * KERNEL=="3-2" — a USB device's kernel name *is* its topology path, the
+#       same string `rr-cli devices` prints and `[radio.usb] port` takes. Stable
+#       while the adapter stays in that socket; the bus number is part of the
+#       name, so a controller that enumerates differently needs the rule re-read.
+#     * ATTR{devnum} — moves on every replug. Not an identity.
+#
+#   Note the same split inside the daemon: `[radio.usb] serial` is documented in
+#   crates/rr-daemon/src/config.rs as absent on the MeshToad, and
+#   crates/rr-ch341/src/enumerate.rs documents it as present. This bench's adapter
+#   has one (ID_SERIAL_SHORT above), which is the second comment. `rr-cli devices`
+#   is the arbiter on your host.
+
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", SYMLINK+="rustrepeater-radio"

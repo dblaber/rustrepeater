@@ -1,0 +1,149 @@
+# `container/` — the files that make the container run on a real radio
+
+Four files, two kinds. Two of them are **host-side** and are never copied into the
+image (`Dockerfile` says so where it copies the seeds):
+
+| File | Runs where | What it is for |
+| --- | --- | --- |
+| `99-rustrepeater-radio.rules` | the host's udev | gives the MeshToad a name that does not move |
+| `radio-node.sh` | the host's shell, before `up` | prints the device node compose must be granted |
+| `config.example.toml` | the container | the radio seed, copied to `./config/config.toml` |
+| `config.sim.toml` | the container | the lab seed, baked into the image, no hardware needed |
+
+The design, the measurements and the honest verification status are in
+[`docs/containerization.md`](../docs/containerization.md). This file is only the
+sequence of commands.
+
+---
+
+## 1. Name the adapter (once per host)
+
+```sh
+sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+ls -l /dev/rustrepeater-radio
+```
+
+`ls` should print a symlink ending in something like `../bus/usb/003/010`. That
+target is what changes on a replug; the name does not.
+
+Two things worth checking while you are here:
+
+```sh
+# which node, and the (major:minor) a container is actually granted for it
+udevadm info -q name -n "$(readlink -f /dev/rustrepeater-radio)"   # bus/usb/003/010
+udevadm info -q property -n "$(readlink -f /dev/rustrepeater-radio)" | grep -E 'MAJOR|MINOR|ID_SERIAL_SHORT'
+```
+
+`minor = (busnum - 1) * 128 + (devnum - 1)` — that arithmetic is why the grant has
+to be re-resolved after a replug, and why nothing in this directory pretends
+otherwise.
+
+To check the rule *before* installing it, `udevadm test -D` reads rules from any
+directory:
+
+```sh
+udevadm verify container/99-rustrepeater-radio.rules
+udevadm test --action=add -D container /sys/bus/usb/devices/3-2 | grep rustrepeater-radio
+```
+
+## 2. Give the web API a token
+
+`RR_WEB_TOKEN` is what `[web] token_env` reads. Without it the daemon refuses to
+start (`[web] token_env = "RR_WEB_TOKEN" is not in the environment`), which is the
+point — the API binds `0.0.0.0` inside the container.
+
+```sh
+{ printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env
+chmod 0600 .env
+```
+
+`.env` is read by compose automatically and `.dockerignore` keeps it out of the
+image. Fail fast before you wait for a build:
+
+```sh
+: "${RR_WEB_TOKEN:?run: set -a; . ./.env; set +a first}"
+```
+
+## 3. Seed the config, then resolve the node
+
+```sh
+mkdir -p config
+cp container/config.example.toml config/config.toml
+$EDITOR config/config.toml          # channel PSK, slot plan, what to publish
+
+eval "$(container/radio-node.sh)"   # -> RR_RADIO_NODE=/dev/bus/usb/003/010
+docker compose --profile radio up -d --build
+```
+
+`radio-node.sh --show` prints the same thing for a human, and `RR_RADIO_SYMLINK`
+picks which named adapter to resolve when the host has two.
+
+If you would rather not `eval` on every `up`, put the resolved path in `.env` —
+and remember it goes stale on a replug:
+
+```sh
+echo "RR_RADIO_NODE=$(container/radio-node.sh --show | awk '/^node/{print $2}')" >> .env
+```
+
+## 4. The MQTT password, if this run should publish
+
+`[mqtt] password_env = "RR_MQTT_PASSWORD"` in the seed. Export it and the
+publisher connects; do not, and the run prints `mqtt publisher disabled: …`,
+keeps scanning, and `GET /api/status`'s `mqtt` block says `configured: true,
+connected: false` with the reason. Unset is a supported state — an empty string
+is not the same thing (it is an empty password, and the broker refuses it):
+
+```sh
+printf 'RR_MQTT_PASSWORD=%s\n' "$BROKER_PASSWORD" >> .env    # to publish
+docker compose --profile radio exec rustrepeater \
+  sh -c 'test -n "${RR_MQTT_PASSWORD+set}" && echo "set" || echo "unset"'
+```
+
+The `sim` profile deliberately does not pass this variable, so a lab run cannot
+put frames on the shared broker by accident.
+
+## 5. Check it
+
+```sh
+docker compose --profile radio logs | head -40      # banner, coverage table, mqtt line
+docker compose --profile radio exec rustrepeater rr-cli ctl --port 7790 status
+curl -s -H "Authorization: Bearer $RR_WEB_TOKEN" localhost:8081/api/status | jq '.data | {now, identity, mqtt}'
+```
+
+The banner is the part to read: it names the adapter it opened, the sync word per
+slot, the coverage table, and whether the bus is publishing. A run that opened
+nothing says `no CH341 adapter matched 0x1a86:0x5512` — that is the message you
+get when `RR_RADIO_NODE` was unset (compose granted `/dev/null`) or pointed at a
+node the radio is not answering on any more.
+
+## 6. After a replug
+
+The container keeps the node it was created with; the kernel hands out a new one.
+
+```sh
+eval "$(container/radio-node.sh)" && docker compose --profile radio up -d --force-recreate
+```
+
+## The lab profile, when there is no radio
+
+```sh
+docker compose --profile sim up -d --build
+# dashboard: http://127.0.0.1:8081/   token: sim-dev-token-not-a-secret (or your RR_WEB_TOKEN)
+```
+
+No udev rule, no device, no config dir, no RF (`rr-sim` emits none; the banner
+prints `SIMULATED`). Both profiles default to host port `127.0.0.1:8081`, so
+running both at once needs `RR_SIM_PORT=8082` on one of them.
+
+---
+
+## What has not been verified here
+
+The image has never been built or run on this host: the docker daemon is reachable
+only to root and the `docker` group, and `docker info` answers `permission denied
+while trying to connect to the docker API`. What *was* checked, and how, is listed
+in `docs/containerization.md#status-what-is-verified-and-what-is-not` — including
+the udev rule (`udevadm verify`, `udevadm test -D` against the live device), the
+one-node grant's behaviour in a mount namespace with the system libusb, and
+`docker compose config` for both profiles.

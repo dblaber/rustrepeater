@@ -7,7 +7,10 @@ attached.
 
 Files this document describes: `Dockerfile`, `docker-compose.yml`,
 `.dockerignore`, the two seed configs it ships (`container/config.example.toml`,
-`container/config.sim.toml`) and `.env.example`. There is deliberately **no
+`container/config.sim.toml`), the two host-side files that decide which radio the
+container may open (`container/99-rustrepeater-radio.rules`,
+`container/radio-node.sh` — `container/README.md` is their command-by-command
+runbook), and `.env.example`. There is deliberately **no
 `Dockerfile.dev`** — the builder stage *is* the dev image
 (`docker build --target builder -t rr-dev .`), and a second file would duplicate
 it and drift.
@@ -45,9 +48,12 @@ Commands actually run on 2026-11-28, and their real output:
 | `docker compose version` | `Docker Compose version v5.6.0` (a CLI plugin; client-side) |
 | `docker buildx version` | `docker: unknown command: docker buildx` — no buildx plugin |
 | `python3 -c "yaml.safe_load(open('docker-compose.yml'))"` | parses; both anchors resolve, both profiles and both healthchecks read back as expected. **This is a YAML check, not `docker compose config`** — no schema validation, no interpolation |
-| `RR_WEB_TOKEN=dummy docker compose --profile radio config` | **exit 0**, and the rendered document carries `image: rustrepeater:local`, `build.context`/`dockerfile`, `device_cgroup_rules: [c 189:* rmw]`, the three bind/named volumes, the literal-port healthcheck and `host_ip: 127.0.0.1` on the published port. Compose's own schema check + interpolation, client-side — it needs no daemon |
-| `RR_WEB_TOKEN=dummy docker compose --profile sim config` | **exit 0**, `command: [run, /usr/share/rustrepeater/config.sim.toml]`, no device rules, published `127.0.0.1:8081` |
-| `env -u RR_WEB_TOKEN docker compose --profile radio config` | **exit 1**: `error while interpolating services.rustrepeater.environment.RR_WEB_TOKEN: required variable RR_WEB_TOKEN is missing a value: RR_WEB_TOKEN is required - …` — so the mandatory-token claim is observed behaviour, not a reading of the spec |
+| `RR_WEB_TOKEN=dummy docker compose --profile radio config` | **exit 0**, and the rendered document carries `image: rustrepeater:local`, `build.context`/`dockerfile`, `devices: [{source: /dev/bus/usb/003/010, target: /dev/bus/usb/003/010, permissions: rwm}]`, the two bind/named volumes, the literal-port healthcheck and `host_ip: 127.0.0.1`, `published: "8081"`, `target: 8080` on the published port. Compose's own schema check + interpolation, client-side — it needs no daemon |
+| `RR_WEB_TOKEN=dummy docker compose --profile sim config` | **exit 0**, `command: [run, /usr/share/rustrepeater/config.sim.toml]`, no `devices:` at all, published `127.0.0.1:8081` |
+| `docker compose --profile sim config` (no `RR_WEB_TOKEN` at all) | **exit 0** — and this is a fix, not a baseline. It used to fail: see the defect below |
+| `RR_WEB_TOKEN=d RR_RADIO_NODE=/dev/bus/usb/003/010 docker compose --profile radio config` | `devices:` renders as source == target == that path, so the node is granted **at its canonical libusb path**, which is the whole point (see [USB](#usb-giving-the-container-exactly-one-radio)) |
+| `RR_WEB_TOKEN=d docker compose --profile radio config` (no `RR_RADIO_NODE`) | `devices: [{source: /dev/null, …}]` — the inert default. The container starts, the daemon prints `no CH341 adapter matched 0x1a86:0x5512` and exits |
+| `docker compose --profile radio --profile sim config` | **exit 0**, both services published on `127.0.0.1:8081`. Compose does *not* reject the duplicate at model time, so the collision is dockerd's to refuse at create time (unverified — needs a daemon) |
 
 Re-running `docker compose config` on 2026-11-29 (compose v5.6.0) **found a real
 defect**: an `image:` key inside the `x-build` anchor was rejected —
@@ -55,6 +61,35 @@ defect**: an `image:` key inside the `x-build` anchor was rejected —
 every `docker compose … up` in this document would have failed at that line.
 The tag now lives only on each service's own `image:`, which is the key that
 both names the build and names what the service runs.
+
+A second defect, found the same way on the same day and **caused by this
+document's own earlier claim about the mandatory token**. The radio service used
+to spell its token `${RR_WEB_TOKEN:?RR_WEB_TOKEN is required…}`, and the claim
+was that this made *radio* commands fail until it was set. It did that, and it
+also broke the other profile:
+
+```console
+$ docker compose --profile sim config
+error while interpolating services.rustrepeater.environment.[]: required variable
+RR_WEB_TOKEN is missing a value: RR_WEB_TOKEN is required - …
+```
+
+Compose interpolates **every service in the file before it applies profiles**, so
+a required variable in a service that is not selected still has to resolve. A lab
+run on a laptop with no radio should not need a production token, so the radio
+service now passes the variable through (`- RR_WEB_TOKEN`, sequence form — compose
+rejects a block that mixes the sequence and mapping spellings) and the refusal
+lives with the rule that needs it, in `Config::validate`:
+
+```text
+[web] token_env = "RR_WEB_TOKEN" is set but RR_WEB_TOKEN is not in the environment
+[web] token_env = "RR_WEB_TOKEN" resolved to an empty token
+```
+
+Both of those are the daemon's own text (`config.rs`), and they cover unset *and*
+set-but-empty, which is the case a `${VAR:-}` default would have turned into an
+empty bearer token. `container/README.md` shows the one-line shell pre-flight for
+anyone who wants the failure before the build.
 
 Two more things were measured on 2026-11-29, on the **host** rather than in a
 container, because they are the parts of the container story a container would only
@@ -78,10 +113,12 @@ Because `docker info` fails, `docker build` and every `up`/`run`/`exec` remain
   the base tags are reasoned, not executed.
 * `docker-compose.yml` **has** been rendered by compose (both profiles, exit 0),
   so its schema and its interpolation are observed, not inferred — but nothing
-  that happens *after* the render is: whether `device_cgroup_rules: c 189:* rmw`
+  that happens *after* the render is: whether granting one node under `devices:`
   really admits the CH341, whether the read-only rootfs plus `/tmp` is enough
   for a real run, and whether the healthcheck ever goes green are all still
-  claims about behaviour.
+  claims about behaviour. What is *not* inference any more is the two halves
+  those claims rest on, and both were measured rather than asserted — see
+  [USB: giving the container exactly one radio](#usb-giving-the-container-exactly-one-radio).
 * No container has ever touched a radio.
 
 What *was* verified, and how:
@@ -173,7 +210,79 @@ What *was* verified, and how:
   `[slot]`/`[[slots]] name/protocol/freq_hz/bw_khz/sf/cr/preamble/sync_word`,
   `[duty] window_s/budget_pct`, `[relay] role/backoff_ms/seen_ttl_s/rx_timeout_s`,
   `[server] port`, `[web] listen/token/token_env/live_capacity/key_edits`,
-  `[state] path`.
+  `[state] path`, and — added 2026-11-29 — `[mc_advertise]
+  enabled/name/interval_s/key/slot`, `[nodeinfo]
+  enabled/long_name/short_name/interval_s/slot/key`, `[mqtt]
+  enabled/url/topic_root/username/password_env/qos/format/encryption`
+  (`gateway_id`/`client_id` documented but commented out).
+  Because `cargo` was off-limits while other agents had the tree open, the check
+  was done without it: a script that parses the `pub struct X { … }` bodies out of
+  `config.rs` (honouring `#[serde(rename = "…")]`, which is why
+  `[mc_advertise] type` is a legal key for the `adv_type` field) and compares them
+  to the keys each TOML actually uses. Run over all 23 committed configs — both
+  seeds and every example — it reports nothing, which is the result that makes it
+  worth anything: the same script flags `[mc_advertise] adv_type` when the rename
+  is ignored, so it is not simply passing everything.
+* **The udev rule does what the file says**, checked without installing it.
+  `udevadm verify` (v261) is a syntax and name-resolution check; `udevadm test -D
+  <dir>` is the one that answers "does it match *this* device", because it loads
+  rules from any directory and runs them against a real syspath:
+
+  ```console
+  $ udevadm verify container/99-rustrepeater-radio.rules
+  1 udev rules files have been checked.
+    Success: 1
+    Fail:    0
+  $ mkdir -p /tmp/extrarules && cp container/99-rustrepeater-radio.rules /tmp/extrarules/
+  $ udevadm test --action=add -D /tmp/extrarules /sys/bus/usb/devices/3-2
+  3-2: /tmp/extrarules/99-rustrepeater-radio.rules:1 SYMLINK+="rustrepeater-radio":
+       Added device node symlink "rustrepeater-radio".
+  ```
+
+  The same run is what decided the rule's final shape. Before the file was added,
+  the live device already had `GROUP="usb"` from `/usr/lib/udev/rules.d/40-gentoo.rules`
+  and `MODE="0664"` from `50-udev-default.rules` — so the first draft of this rule,
+  which set `GROUP="plugdev", MODE="0660"` (the Debian idiom), *removed* access the
+  host was already granting. The shipped rule adds only the name. A
+  serial-matched variant (`ATTR{serial}=="20003089"`, the number this adapter
+  reports as `ID_SERIAL_SHORT`) was tested the same way: it fires, and the same
+  rule with a non-matching serial does not.
+* **One node, granted at its canonical path, is enough for libusb** — measured on
+  this host with the system `libusb-1.0` (`/usr/lib64/libusb-1.0.so.0.5.0`, the
+  same one the image links) inside `unshare -rm`, with `/dev/bus/usb` replaced by a
+  tmpfs holding exactly one node bind-mounted at its own path:
+
+  | `/dev/bus/usb` inside the namespace | `libusb_get_device_list` | `libusb_open` on the one present | on the others |
+  | --- | --- | --- | --- |
+  | the host's, unchanged (control) | 18 devices | OK | OK |
+  | one node, at `/dev/bus/usb/003/008` | 18 devices | **OK** | `No such device (it may have been disconnected)` |
+
+  Three things follow, and all three shaped the compose file. Enumeration comes
+  from **sysfs**, not from `/dev` and not from the udev database — hiding
+  `/run/udev` entirely (which is what a container does; docker does not mount it)
+  changed nothing, `udev_enumerate_scan_devices` still returned 0 while libusb
+  still listed 18 devices with their VID:PID. The node must exist at
+  `/dev/bus/usb/%03u/%03u`, because that is the path libusb builds in
+  `get_usbfs_fd` — a symlink name is not it. And a device whose node is absent is
+  *enumerated and unopenable*, which is the failure mode an operator sees when
+  `RR_RADIO_NODE` points at a stale node: `rr-cli devices` lists the adapter,
+  opening it fails.
+* **What the container runtime does with a `devices:` entry**, read from the two
+  sources that decide it rather than from a blog post. moby's
+  `daemon/pkg/oci/devices_linux.go` `DevicesFromPath` `Lstat`s the host path,
+  follows it with `filepath.EvalSymlinks` if it is a symlink, and builds one
+  `specs.LinuxDevice` plus one `LinuxDeviceCgroup{Allow, Type, Major, Minor,
+  Access}` from the major:minor it stat()s — so the allow-list is a
+  **(major, minor) pair**, and the node is created in the container at
+  `pathInContainer`. runc's `libcontainer/rootfs_linux.go` `createDeviceNode`
+  calls `pathrs.MkdirAllParentInRoot` before the mknod, so `/dev/bus/usb/003/` is
+  created for the node and no bind mount of the tree is needed.
+* **The minor arithmetic**, from `udevadm info -q property` on live devices:
+  `minor = (busnum - 1) * 128 + (devnum - 1)` — `usb3` (bus 3, devnum 1) is
+  `189:256`, the MeshToad (bus 3, devnum 10) is `189:265`, bus 1 devnum 7 is
+  `189:6`. `container/radio-node.sh` prints the same pair from `stat -c '%t/%T'`
+  and agrees with udev, which is the cross-check that the formula is not a
+  reading of a header file. This is why the grant cannot be a constant.
 * **Neither seed config declares `[[radios]]`**, so both run the single-radio
   dispatch and the `--usb`/`--spi` overrides are available (`main.rs` refuses
   those flags only for a fabric config). A fabric is still runnable — see the
@@ -254,10 +363,19 @@ message rather than quietly resolving something new.
 
 ### 1. Give the web API a token, before anything else
 
-`RR_WEB_TOKEN` is required by the compose file itself (`${RR_WEB_TOKEN:?…}`),
-so every `docker compose` command on the `radio` service fails until it
-exists. Put it in `./.env` next to `docker-compose.yml` (compose reads that
-file automatically; `.dockerignore` excludes `.env*` so it can never enter the
+`[web] token_env = "RR_WEB_TOKEN"` in the seed, so the daemon refuses to start
+without it — the API binds `0.0.0.0` inside the container, and `Config::validate`
+will not allow that unauthenticated. Compose passes the variable through; it does
+not enforce it, because a required variable in one service breaks the *other*
+profile too (measured, and explained in [Status](#status-what-is-verified-and-what-is-not)).
+So say it yourself, once, before you wait for a build:
+
+```sh
+: "${RR_WEB_TOKEN:?the radio profile will not start without it}"
+```
+
+Put it in `./.env` next to `docker-compose.yml` (compose reads that file
+automatically; `.dockerignore` excludes `.env*` so it can never enter the
 image). `COMPOSE_PROFILES` goes in the same file so you do not have to repeat
 `--profile radio` on every command:
 
@@ -271,7 +389,26 @@ Both services are behind a profile, so without `COMPOSE_PROFILES` every
 in front of it, or compose says the service does not exist. Every command below
 assumes `COMPOSE_PROFILES` is set in `./.env`; if it is not, add the flag.
 
-### 2. Seed the host config dir
+### 2. Name the adapter, once per host
+
+The grant in `docker-compose.yml` is resolved from a name, so give the adapter one:
+
+```sh
+sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+ls -l /dev/rustrepeater-radio          # -> ../bus/usb/003/010
+```
+
+Skip it and nothing is broken — `container/radio-node.sh` falls back to scanning
+sysfs by VID:PID, and refuses to guess if two adapters match. What you lose is the
+thing the whole design rests on: a name that survives a replug, so the resolution
+step below has something stable to resolve. `ls` printing a target under
+`/dev/bus/usb/` is the point — that path is what changes, and the rule is what
+stops you having to care about it. See
+[USB](#usb-giving-the-container-exactly-one-radio) for what the rule can and cannot
+do, and `container/README.md` for the two-adapter variant.
+
+### 3. Seed the host config dir
 
 The container reads its config from a bind mount, because that file carries
 PSKs and identity-key paths and has no business being in an image layer:
@@ -295,44 +432,126 @@ is the file that is tested — see [Status](#status-what-is-verified-and-what-is
 
 Edit it: add your `[channel]`/`[[mc_channels]]` rows, set `[device] node_id`,
 and if a second adapter is attached, name the port path (below). The seed has
-no secrets in it, so `0600` is for the file you turn it into.
+no secrets in it, so `0600` is for the file you turn it into. Two things in it are
+deliberately not what you might expect:
 
-### 3. Start it
+* **`[nodeinfo] enabled = false`.** Not a default left alone — a rule. A signed
+  nodeinfo is encrypted to the TX egress, so `Config::validate` refuses
+  `[nodeinfo]` without `[channel]`, `[channel]` requires `psk_b64`, and
+  `every_example_config_loads` refuses any line in `container/*.toml` that starts
+  with `psk`. A secret-free seed therefore cannot enable it, and no committed
+  config in this repo does. To run with an identity, add the `[channel]` row to
+  *your* `config/config.toml` (gitignored, not scanned) and flip the flag; the
+  seed's comment block is the exact snippet.
+* **`[mqtt] enabled = true` with no credential in it.** `password_env` names a
+  variable, and a variable that is not set disables the publisher and prints why.
+  So a plain `up` publishes nothing and says so — see
+  [Secrets](#secrets-honestly) and `docs/mqtt.md`.
+
+### 4. Resolve the node, and start
 
 ```sh
+eval "$(container/radio-node.sh)"          # RR_RADIO_NODE=/dev/bus/usb/003/010
 docker compose --profile radio up -d --build
 docker compose logs -f rustrepeater
 ```
+
+`radio-node.sh --show` prints the same resolution for a human, including the
+major:minor the cgroup will be granted. Without it, `RR_RADIO_NODE` is unset and
+the compose file grants `/dev/null`: the container starts, the daemon prints
+`no CH341 adapter matched 0x1a86:0x5512` and exits. That inert default is on
+purpose — the alternative was a grant covering every USB device on the host.
 
 The default command is `run` (relay), matching `docs/systemd/rustrepeater.service`.
 For a passive capture, set `command: ["monitor", "/etc/rustrepeater/config.toml"]`
 on the service — `monitor` really is RX-only (the header prints `[monitor]` and
 every slot's `tx` stays 0), which is how you prove it to yourself.
 
-### 4. Check it
+### 5. Check it
 
 ```sh
 docker compose exec rustrepeater rr-cli ctl --port 7790 status
 curl -s -H "Authorization: Bearer $(sed 's/RR_WEB_TOKEN=//' .env)" \
-     http://127.0.0.1:8080/api/status | head
+     http://127.0.0.1:8081/api/status | head
 ```
 
-Then open `http://127.0.0.1:8080/` (the SPA itself is not token-gated; every
+Then open `http://127.0.0.1:8081/` (the SPA itself is not token-gated; every
 `/api/*` call it makes asks for the token and the page shows the token gate
-until you paste it).
+until you paste it). `8081` is the host side; the container listens on `8080`, and
+both are variables — see [Ports](#ports-and-why-the-companion-socket-is-not-published).
 
-### USB: the three ways, and which to use
+### USB: giving the container exactly one radio
 
 The bench's adapter is **VID:PID `1a86:5512`** (MeshToad / bare CH341). libusb
-needs to *open and ioctl* the device node, which means both that the node is
-visible inside the container and that the container's cgroup is allowed to
-read/write it.
+needs to *open and ioctl* the device node, which means both that a node is
+reachable inside the container at the path libusb will ask for and that the
+container's cgroup is allowed to read/write it.
 
-| Approach | What it is | Trade-off |
+What ships is one `devices:` entry naming one node, resolved at create time:
+
+```yaml
+    devices:
+      - "${RR_RADIO_NODE:-/dev/null}"
+```
+
+and no `device_cgroup_rules`, no `/dev/bus/usb` bind, no `privileged`. The three
+facts that make that the only shape worth shipping:
+
+1. **The allow-list is a (major, minor) pair, and both numbers move.** moby builds
+   the cgroup entry from the major:minor it stat()s off the host path, and for a
+   USB node `minor = (busnum - 1) * 128 + (devnum - 1)` (measured above). Bus
+   number and device address are assigned at enumeration, so they change on every
+   replug and every reboot. "This radio, forever" is therefore not expressible as
+   a constant in a file — which is the sentence that kills both the wildcard rule
+   and the pinned path.
+2. **libusb opens `/dev/bus/usb/%03u/%03u`, built from those same two numbers**
+   (`os/linux_usbfs.c`, `get_usbfs_fd`). A node that exists inside the container
+   only under a udev `SYMLINK=` name is a node libusb enumerates and cannot open —
+   measured, see the table in [Status](#status-what-is-verified-and-what-is-not).
+   So the grant names the canonical path, and the symlink's job is to be a stable
+   *name to resolve*, not the thing that is mounted.
+3. **Enumeration needs neither `/dev/bus/usb` nor the udev database.** It comes
+   from sysfs. Hiding `/run/udev` — which is what a container does, docker does not
+   bind-mount it — changed nothing in the measurement. So there is no
+   `/dev/bus/usb` bind here any more, and its absence is not a missing piece.
+
+The alternatives, and why each one lost:
+
+| Approach | What it actually grants | Why it is not here |
 | --- | --- | --- |
-| **`device_cgroup_rules: ["c 189:* rmw"]` + a `/dev/bus/usb` bind** (the default here) | The rule grants the cgroup the USB character-device class (major 189); the bind mount is what makes the nodes *visible*, because libusb enumerates by reading `/dev/bus/usb`. Neither alone works. | Covers **every** USB device on the host, so "which radio" is decided by the config, not by the compose file. This is the right shape for this project, because of the replug rule below. Narrow the rule to one device (`c 189:<minor> rmw`, minor = `bus*256 + address`) only if you also accept that it changes on replug. |
-| `devices: ["/dev/bus/usb/003/007"]` | Bind one node and grant its cgroup access. | Narrowest, and **breaks on every replug and reboot**: bus number and device address are assigned at enumeration. Use it only where that pinning is the point. |
-| `privileged: true` | Turns off isolation: all devices, `CAP_SYS_ADMIN`, no seccomp/apparmor default. | It works, and it is the fastest way to find out whether your problem is USB at all. It is not how this stack ships. |
+| ~~`device_cgroup_rules: ["c 189:* rmw"]` + a `/dev/bus/usb` bind~~ (what this file shipped until 2026-11-29) | The cgroup entry `c 189:* rmw` — **every USB character device on the host** — plus a bind mount that makes all of their nodes visible. | It is not "the radio", it is the bus. Keyboards, FTDI serial ports, webcams, storage: any of them can be opened from inside a container whose only job is one LoRa radio, and the bind mount hands over the directory libusb enumerates, so nothing narrows the choice afterwards. The config's `[radio.usb] port` then decides *which one to talk to*, which is an application-level courtesy, not an isolation boundary. |
+| `devices: ["/dev/bus/usb/003/007"]` (a literal) | Exactly one node. Correct, and stale the next time the radio is touched. | Fact 1 above. It also fails in a way that looks like a hardware fault: the node exists (it is a bind of whatever the kernel allocated at create time), the adapter answers on a different one, and the daemon says `no CH341 adapter matched`. Pin a path only on a host where that pinning is the point. |
+| `device_cgroup_rules: ["c 189:265 rmw"]` (one minor, no bind) | One (major, minor), no node visible. | Neither half works alone: without the node at the canonical path libusb has nothing to open, and the minor is the number that moves. This is the row that makes the trade-off explicit — the narrow *rule* and the usable *grant* are different things. |
+| A udev rule alone (`SYMLINK=`, `GROUP=`, `MODE=`) | A stable name and sane host permissions. Nothing at all inside the container. | udev runs on the host; a rule cannot create a node in a container that is not privileged, and it cannot add a cgroup entry. The rule here is a *name service*, not the grant — and the docs used to imply the grant came from somewhere automatic. It does not. |
+| `privileged: true` | All devices, `CAP_SYS_ADMIN`, no seccomp/apparmor default. | It works, and it is the fastest way to find out whether your problem is USB at all. Not how this ships. |
+| `--device-cgroup-rule` + a `tmpfs` on `/dev/bus/usb` with one node bind-mounted into it | One node, and a `/dev/bus/usb` tree that contains only it. | This is what the namespace measurement above actually modelled, and it is the right experiment, but as a compose stack it means three lines of `tmpfs` + `volumes` gymnastics to arrive at what `devices:` states in one — and `devices:` also creates the parent directories for you (runc's `MkdirAllParentInRoot`). |
+
+So the grant is resolved, not hardcoded, and the resolution is one command:
+
+```sh
+eval "$(container/radio-node.sh)"     # RR_RADIO_NODE=/dev/bus/usb/003/010
+docker compose --profile radio up -d
+```
+
+`container/radio-node.sh` prefers the udev name (`/dev/rustrepeater-radio`,
+override with `RR_RADIO_SYMLINK`), falls back to `RR_RADIO_NODE` if you already
+know the path, and only then scans sysfs by VID:PID — and it refuses to guess when
+two adapters match. `--show` prints the same thing for a human, including the
+major:minor.
+
+**A replug means re-resolving and re-creating.** A running container keeps the node
+it was created with; pull the adapter and the daemon loses the device, and the node
+it holds is a stale (major:minor) that now belongs to nothing:
+
+```sh
+eval "$(container/radio-node.sh)" && docker compose --profile radio up -d --force-recreate
+```
+
+Nothing in this file can do that from the inside, and pretending otherwise is what
+the old wildcard rule was papering over. If you want the container to survive
+replugs without operator action, that is a different design — an autosetup-style
+label, or a privileged helper that re-creates the container on a udev event — and
+neither is in this stack.
 
 **The selector rule, from AGENTS.md and worth repeating here:** bus/address move
 on every replug and reboot, so the stable way to say *which* adapter is the
@@ -357,19 +576,28 @@ problem (AGENTS.md fact 26).
 ### Running as non-root
 
 The container runs as root, and that is a deliberate choice rather than an
-oversight: `/dev/bus/usb/<bus>/<addr>` is `root:root` on most hosts, so a
+oversight: `/dev/bus/usb/<bus>/<addr>` is `root:<usbgroup>` on most hosts, so a
 non-root container user cannot open it for the ioctls libusb needs. To run
 unprivileged you need all three of:
 
-1. a host udev rule making the node group-writable, e.g.
-   `SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", MODE="0660", GROUP="plugdev"`;
+1. a host udev rule making the node group-writable for a group the container will
+   also be in — on this bench that is already true without writing anything
+   (`40-gentoo.rules` gives every USB device `GROUP="usb"`, `50-udev-default.rules`
+   gives it `MODE="0664"`), which is exactly why the shipped rule does **not** set
+   `GROUP=`/`MODE=`: a rule numbered 99 wins over both and would move the node to
+   `plugdev` at `0660`, taking away access an operator already had. On a host that
+   leaves the node root-only, add them — `container/99-rustrepeater-radio.rules`
+   carries the line to copy;
 2. `user: "<uid>:<gid>"` matching that group, plus `group_add` for the GID;
 3. the state volume and the config dir pre-owned by that uid/gid (a fresh named
    volume is root-owned, so the state write fails on first run).
 
 `cap_drop: [ALL]` and `no-new-privileges` are kept in both profiles; root
 inside the container still opens the device node through ordinary owner
-permissions, so no capability is needed.
+permissions, so no capability is needed. Note that the node's mode is *preserved*
+by the grant — the container sees the same `crw-rw-r--` the host has — so step 1
+is a host-side decision that the compose file cannot override, in either
+direction.
 
 ---
 
@@ -496,7 +724,7 @@ still gated. The dashboard for this run is on `127.0.0.1:8082` (radio `up`) and
 | Mount | Where | Why it is there | Read-only? |
 | --- | --- | --- | --- |
 | `./config` | `/etc/rustrepeater` | The operator's config: PSKs, channel rows, node id. Never in the image. | **No, if you use the web editors.** `config_api::write_toml` writes `<file>.bak` beside the config and stages the new text in `<file>.rr-new` there before renaming it over the target (so `.rr-new` does not persist, but it does have to be creatable), which means `POST /api/config/apply`, `/api/config/slots` and `/api/config/channels` all fail on a `:ro` mount. Mount it `:ro` deliberately and those three endpoints become errors — everything else keeps working. |
-| `/dev/bus/usb` | `/dev/bus/usb` | Makes the USB device nodes visible to libusb. Paired with `device_cgroup_rules`. | rw (a device node's mode is about opening it, not the directory) |
+| *not a mount:* `devices: ["$RR_RADIO_NODE"]` | `/dev/bus/usb/003/010` (whatever the adapter answers on at create time) | One USB device node, created inside the container at its canonical path by runc, with one `(major, minor)` added to the device cgroup. This replaces the `/dev/bus/usb` bind + `device_cgroup_rules: ["c 189:* rmw"]` this stack used to ship, which together admitted every USB device on the host. Enumeration does not need the directory — it comes from sysfs — so nothing is lost by not mounting it. | n/a (a device grant, not a filesystem; the node keeps the mode the host's udev gave it) |
 | `rustrepeater-state` (named volume) | `/var/lib/rustrepeater` | `[state] path`: the seen-cache and the event-log tail, flushed atomically and restored at start — which is what lets the API's `?since=` cursor survive a restart. | must be writable |
 | `tmpfs` | `/tmp` | The rootfs is read-only; this is the one scratch path. Nothing in the daemon needs it today; it is cheap insurance. | writable |
 
@@ -506,7 +734,13 @@ the dashboard is compiled into the binary.
 
 **The state volume holds a private key if you enable identity features.**
 `[mc_advertise] key` and `[nodeinfo] key` default to *beside* `[state] path`
-(`mc-identity.key` / `mt-identity.key`), created `0600` and never overwritten.
+(`mc-identity.key` / `mt-identity.key`), created `0600` and never overwritten —
+and both container seeds name those paths explicitly
+(`/var/lib/rustrepeater/mc-identity.key`, `/var/lib/rustrepeater/mt-identity.key`),
+so the location does not depend on anyone remembering how the default is derived.
+The radio seed ships `[mc_advertise]` enabled, so `mc-identity.key` appears in the
+volume on first run; `mt-identity.key` appears only once you enable `[nodeinfo]`
+(and `[channel]`, which it requires — see step 3 above).
 So `rustrepeater-state` is not disposable cache: `docker compose down -v`
 destroys the node id that container created, and the next run advertises as a
 different node — which, on a real MeshCore net, means a new node appearing in
@@ -523,8 +757,26 @@ radio.)
 
 | Surface | Inside the container | In compose | Reachable from the host at |
 | --- | --- | --- | --- |
-| HTTP/WS API (`[web] listen`) | `0.0.0.0:8080` (radio) / `0.0.0.0:8081` (sim) | published on the **host loopback** by default | `127.0.0.1:8080` / `127.0.0.1:8081` |
+| HTTP/WS API (`[web] listen`) | `0.0.0.0:8080` (radio) / `0.0.0.0:8081` (sim) | published on the **host loopback** by default | `127.0.0.1:8081` for both, by default |
 | Companion socket (`[server] port`) | `127.0.0.1:7790` / `127.0.0.1:7799` | **not published** | nowhere outside the container |
+
+**The host side is a variable, and its default is `8081` for both profiles**
+(`RR_WEB_BIND`/`RR_WEB_PORT` for the radio, `RR_SIM_BIND`/`RR_SIM_PORT` for the
+lab). It used to be `8080`, which is the port the daemon listens on *inside* the
+container and also a port a lot of other dashboards want: this repo's own bench
+has open-webui on `127.0.0.1:8080`, so `docker compose up` as documented would
+have failed with "port is already allocated" on the machine the docs were written
+on. Two consequences worth knowing:
+
+* The container-side and host-side numbers are **different on purpose** for the
+  radio profile (`8080` inside, `8081` outside). `[web] listen` in the seed is the
+  container's address; `RR_WEB_PORT` is the host's. Changing one does not change
+  the other, and the healthcheck reads neither (it probes the companion socket).
+* Both profiles defaulting to `8081` means **both profiles at once collide**.
+  Compose does not catch it at model time (`docker compose --profile radio
+  --profile sim config` renders both on `127.0.0.1:8081` — checked), so the
+  refusal comes from dockerd when the second container is created. Move one:
+  `RR_SIM_PORT=8082`.
 
 The daemon binds the companion socket to `127.0.0.1` in code
 (`server.rs`: `TcpListener::bind(("127.0.0.1", port))`). In a bridge network

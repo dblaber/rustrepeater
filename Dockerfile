@@ -106,14 +106,23 @@ RUN ldd /usr/local/bin/rustrepeater \
 # committed example is one a test can load: `config::tests::every_example_config_loads`
 # walks `container/` as well as `crates/rr-daemon/examples/` and parses *and*
 # validates both seeds. That is not ceremony: the printf block these files
-# replaced said `sync_word = 0x24B4`, and TOML has no hex literals (`9396`). That
-# is a defect only a loader finds, and the sim profile is the one an operator runs
+# replaced put Meshtastic's sync word `0x24B4` on a MeshCore slot — a value that
+# parses perfectly (TOML does have hex integers, `0x24B4` == 9396) and hears
+# nothing at all, not even a preamble, which is AGENTS.md fact 30. Only a loader
+# finds that class of defect, and the sim profile is the one an operator runs
 # first, with no hardware and no reason to suspect the image. An invented key is
 # caught the same way — `Config` and its sub-tables are `deny_unknown_fields` —
 # so a bad seed fails `cargo test` instead of someone's host.
 #
 # They live in /usr/share so a bind mount over /etc/rustrepeater cannot hide them.
 # The real config — the one with PSKs in it — comes from the host at runtime.
+#
+# Two other files in `container/` are deliberately NOT copied in, because they are
+# host-side artifacts and there is nothing in this image for them to act on:
+# `99-rustrepeater-radio.rules` (a udev rule — udev runs on the host, and a rule
+# inside a container that is not privileged cannot create a host node) and
+# `radio-node.sh` (it resolves the host's device node, which is the thing compose
+# needs *before* the container exists). Do not "helpfully" COPY them.
 RUN mkdir -p /etc/rustrepeater /var/lib/rustrepeater
 COPY container/config.example.toml container/config.sim.toml /usr/share/rustrepeater/
 # The assertion is about the mode, not about writability: a docker build has no
@@ -123,8 +132,12 @@ RUN chmod 0644 /usr/share/rustrepeater/*.toml \
     && test "$(stat -c '%a' /usr/share/rustrepeater/config.example.toml)" = 644
 
 # The dashboard is the only port anything outside this container can reach:
-# the companion socket is bound to 127.0.0.1 by the daemon itself.
+# the companion socket is bound to 127.0.0.1 by the daemon itself. Both numbers
+# are listed because the two profiles listen on different ones — 8080 in
+# config.example.toml (the radio), 8081 in config.sim.toml (the lab) — and the
+# host side of each mapping defaults to 127.0.0.1:8081 either way.
 EXPOSE 8080
+EXPOSE 8081
 
 LABEL org.opencontainers.image.title="rustrepeater" \
       org.opencontainers.image.description="Linux LoRa repeater daemon (Meshtastic + MeshCore) for CH341/SX1262 radios" \
