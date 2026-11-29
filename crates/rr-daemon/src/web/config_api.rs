@@ -43,6 +43,16 @@ const SECRET_HINTS: &[&str] = &[
 
 fn is_secret(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
+    // A key that *names an environment variable* holds a name, not a value —
+    // `[mqtt] password_env = "RR_PW"` is how the broker password reaches the run
+    // without ever being in the file, and fact 42's whole point is that this name
+    // is safe to show (`/api/status` prints it). Redacting it would hide the one
+    // thing an operator needs to read when the publisher says "not in the
+    // environment", and would put it on the list `apply` treats as a droppable
+    // secret.
+    if k.ends_with("_env") {
+        return false;
+    }
     SECRET_HINTS.iter().any(|hint| k.contains(hint))
 }
 
@@ -570,6 +580,12 @@ fn hex_or_auto(raw: &str) -> String {
 /// half the channel editor uses: a key edit writes the file and answers
 /// `restart_required`, so the run's channels are the rows being replaced. Both
 /// carry only hash, decodability and length — no key appears in either.
+///
+/// `mqtt_file` is that same idea for the bus: the `[mqtt]` table as the file has
+/// it, because `POST /api/config/mqtt` writes and answers `restart_required` and
+/// never retunes a live publisher. `GET /api/status`'s `mqtt` is the running
+/// row; this is the pending one. A broker password appears as `{set, len}`, never
+/// as text.
 pub async fn effective(State(api): State<Arc<Api>>) -> Json<Value> {
     Json(json!({"ok": true, "data": effective_payload(&api)}))
 }
@@ -579,12 +595,18 @@ pub(crate) fn effective_payload(api: &Api) -> Value {
     // Parse-only on purpose: this only has to name and hash what the file says,
     // so a hand edit that would fail `validate` still shows its rows instead of
     // hiding them behind the run's older table.
-    let file =
-        super::slots_api::disk_text(api).and_then(|text| toml::from_str::<Config>(&text).ok());
+    let text = super::slots_api::disk_text(api);
+    let file = text
+        .as_ref()
+        .and_then(|text| toml::from_str::<Config>(text).ok());
     data["channels_file"] = file
         .as_ref()
         .map(|cfg| summary(cfg)["channels"].clone())
         .unwrap_or(Value::Null);
+    data["mqtt_file"] = match (text.as_deref(), file.as_ref()) {
+        (Some(text), Some(cfg)) => super::mqtt_api::mqtt_view(text, &cfg.mqtt),
+        _ => Value::Null,
+    };
     data
 }
 
@@ -897,6 +919,12 @@ secret_b64 = "AAAAAAAAAAAAAAAAAAAAAA=="
 enabled = true
 name = "bench"
 key = "/home/op/.config/rustrepeater/mc-identity.key"
+
+[mqtt]
+url = "mqtt://broker:1883"
+username = "meshdev"
+password = "hunter2"
+password_env = "RR_MQTT_PW"
 "#;
 
     #[test]
@@ -914,6 +942,20 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             !text.contains("AAAAAAAAAAAAAAAAAAAAAA"),
             "MC secret must not appear"
         );
+        assert!(
+            !text.contains("hunter2"),
+            "the broker password must not appear either: {text}"
+        );
+        // The broker's *user* stays visible: it identifies the account the run
+        // connects as, which is what `/api/status` prints as `client_id`, and it
+        // is not the credential. The env-var NAME is visible for the same reason
+        // fact 42 prints it — it is a name, not a value.
+        assert_eq!(json["mqtt"]["username"], "meshdev");
+        assert_eq!(json["mqtt"]["password_env"], "RR_MQTT_PW");
+        assert_eq!(json["mqtt"]["url"], "mqtt://broker:1883");
+        assert_eq!(json["mqtt"]["password"]["redacted"], true);
+        assert_eq!(json["mqtt"]["password"]["len"], 7);
+        assert!(redacted.contains(&"mqtt.password".to_string()));
         assert_eq!(json["channel"]["psk_b64"]["redacted"], true);
         assert_eq!(json["channel"]["psk_b64"]["len"], 44);
         assert_eq!(json["mc_channels"][0]["secret_b64"]["redacted"], true);
@@ -937,9 +979,14 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         // operator might paste `mqtt://user:pw@host`, because every other client
         // takes credentials that way. The host must survive: it is what the
         // operator is troubleshooting.
-        let text = format!(
-            "{WITH_SECRETS}\n[mqtt]\nenabled = true\nurl = \"mqtt://sue:hunter2@broker.example:1883\"\n"
+        // The fixture's own `[mqtt] url` is rewritten rather than a second table
+        // appended: TOML refuses a duplicate `[mqtt]` header, and a test that
+        // failed to parse would prove nothing about redaction.
+        let text = WITH_SECRETS.replace(
+            r#"url = "mqtt://broker:1883""#,
+            r#"url = "mqtt://sue:hunter2@broker.example:1883""#,
         );
+        assert_ne!(text, WITH_SECRETS, "the fixture lost its url");
         let mut doc = text.parse::<toml::Value>().unwrap();
         let mut redacted = Vec::new();
         redact(&mut doc, "", &mut redacted);
@@ -956,9 +1003,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
 
         // A password-less URL is not redacted at all: hiding nothing would make
         // `redacted` mean "this field was looked at", which is not a fact.
-        let plain = format!(
-            "{WITH_SECRETS}\n[mqtt]\nenabled = true\nurl = \"mqtt://broker.example:1883\"\n"
+        let plain = WITH_SECRETS.replace(
+            r#"url = "mqtt://broker:1883""#,
+            r#"url = "mqtt://broker.example:1883""#,
         );
+        assert_ne!(plain, WITH_SECRETS, "the fixture lost its url");
         let mut doc = plain.parse::<toml::Value>().unwrap();
         let mut redacted = Vec::new();
         redact(&mut doc, "", &mut redacted);
@@ -986,8 +1035,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
 
     #[test]
     fn secret_paths_are_what_apply_would_lose() {
+        // Three, not two: `[mqtt] password` is a secret by name too, and the
+        // point of counting them is that a candidate which drops one is a
+        // downgrade the operator would only discover at the broker.
         let before = secret_paths(WITH_SECRETS);
-        assert_eq!(before.len(), 2, "{before:?}");
+        assert_eq!(before.len(), 3, "{before:?}");
         let after =
             secret_paths(&WITH_SECRETS.replace("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", ""));
         let lost: Vec<&String> = before.difference(&after).collect();

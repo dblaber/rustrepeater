@@ -257,7 +257,7 @@ pub async fn post_channel(
     // The peer is asked before the request is interpreted: a network peer on a
     // `loopback` run is refused whether or not its body is any good, and it does
     // not get to learn what a valid one looks like.
-    if let Some(refused) = peer_gate(&api, peer.map(|Extension(ci)| ci)) {
+    if let Some(refused) = peer_gate(&api, peer.map(|Extension(ci)| ci), "channel key") {
         return refused;
     }
     let plan = match plan(&req) {
@@ -422,7 +422,11 @@ fn error(status: StatusCode, msg: impl Into<String>, code: Option<&'static str>)
     (status, Json(body)).into_response()
 }
 
-/// Who may write a key.
+/// Who may write a secret. `what` names the thing the request carries in
+/// cleartext, because the remedy sentence has to say what is crossing the wire:
+/// `POST /api/config/channels` passes "channel key", `POST /api/config/mqtt`
+/// passes "broker password". Both are one secret in a JSON body over a socket that
+/// may not be a loopback one, and both have the same two answers.
 ///
 /// `Some(Response)` is the refusal. With `[web] key_edits = "any"` (which
 /// `Config::validate` only allows alongside a token) anything reaches the write.
@@ -436,7 +440,11 @@ fn error(status: StatusCode, msg: impl Into<String>, code: Option<&'static str>)
 /// off this host, so the address would add nothing; a wider bind can be, and
 /// "I do not know who sent this" is read as the wider exposure — the same
 /// reading [`crate::config::Web::binds_loopback`] gives an unparseable hostname.
-fn peer_gate(api: &Api, peer: Option<ConnectInfo<SocketAddr>>) -> Option<Response> {
+pub(crate) fn peer_gate(
+    api: &Api,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    what: &str,
+) -> Option<Response> {
     if api.running.web.allows_network_key_edits() {
         return None;
     }
@@ -449,12 +457,15 @@ fn peer_gate(api: &Api, peer: Option<ConnectInfo<SocketAddr>>) -> Option<Respons
     }
     Some(error(
         StatusCode::FORBIDDEN,
-        concat!(
-            "this run only accepts channel key writes from a loopback peer ",
-            "([web] key_edits = \"loopback\", the default). Forward the port instead of ",
-            "widening the bind: `ssh -L 8090:127.0.0.1:8090 <host>` and post again — or, if a ",
-            "channel key crossing this network in cleartext is a trade you have accepted, set ",
-            "[web] key_edits = \"any\" (it requires a token and says so at startup)."
+        format!(
+            concat!(
+                "this run only accepts {} writes from a loopback peer ",
+                "([web] key_edits = \"loopback\", the default). Forward the port instead of ",
+                "widening the bind: `ssh -L 8090:127.0.0.1:8090 <host>` and post again — or, if a ",
+                "{} crossing this network in cleartext is a trade you have accepted, set ",
+                "[web] key_edits = \"any\" (it requires a token and says so at startup)."
+            ),
+            what, what
         ),
         Some("not_loopback"),
     ))
@@ -1142,6 +1153,15 @@ pub(crate) fn secrets_in(base: &str, new: &str) -> Vec<String> {
 
 fn is_secret(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
+    // The same exemption `config_api::is_secret` makes, and for the same reason:
+    // `[mqtt] password_env = "RR_MQTT_PW"` names a variable, and fact 42 prints
+    // that name on `/api/status` on purpose. Without this, `secrets_in` collected
+    // the *name* and `scrub` cut it out of every `new_toml` and diff this route
+    // served — so a writer that posted the candidate back would drop the line
+    // that tells an operator where their password should come from.
+    if k.ends_with("_env") {
+        return false;
+    }
     SECRET_HINTS.iter().any(|hint| k.contains(hint))
 }
 
@@ -1175,6 +1195,17 @@ fn collect_value(key: &str, value: &toml_edit::Value, out: &mut Vec<String>) {
             }
         }
         other => {
+            // One exception to the key-name rule, and it belongs here rather than
+            // in whichever route happens to serve the key: `[mqtt] url` is not a
+            // secret-named key, but `mqtt://sue:hunter2@broker:1883` carries the
+            // broker credential inside its value. `config_api::redact` strips the
+            // same authority for the same reason; without this, a `new_toml` or a
+            // diff whose context lines landed on that line would print a password.
+            if key.eq_ignore_ascii_case("url") {
+                if let Some(cred) = other.as_str().and_then(url_authority_secret) {
+                    out.push(cred.to_string());
+                }
+            }
             if is_secret(key) {
                 if let Some(s) = other.as_str() {
                     // An empty value is not a secret, and hiding it would make a
@@ -1186,6 +1217,22 @@ fn collect_value(key: &str, value: &toml_edit::Value, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// The `user:password` authority of a URL, when it has one — the part of an
+/// `[mqtt] url` value that is a secret even though the key is not called one.
+/// `None` for a URL that names no user info, and for anything that is not a URL.
+fn url_authority_secret(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, _) = rest.split_at(authority_end);
+    let (user_info, host) = authority.rsplit_once('@')?;
+    // A bare `mqtt://host` has no `@`; `mqtt://@host` has an empty authority, and
+    // hiding nothing would only mangle the text.
+    if user_info.is_empty() || host.is_empty() {
+        return None;
+    }
+    Some(user_info)
 }
 
 /// Replace every secret value in a text with [`REDACTED`]. The quotes around it

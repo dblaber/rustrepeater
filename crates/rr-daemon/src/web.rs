@@ -23,6 +23,7 @@ mod channels_api;
 mod config_api;
 mod live;
 mod metrics_api;
+mod mqtt_api;
 mod openapi;
 mod presets_api;
 mod slots_api;
@@ -84,6 +85,10 @@ pub const ROUTES: &[(&str, Method)] = &[
     // neither serves a key, because `key` in those tables is a path.
     ("/api/config/adverts", Method::POST),
     ("/api/config/nodeinfo", Method::POST),
+    // The bus: `[mqtt]`'s scalars, including the broker password, which is why
+    // this route is peer-gated like the channel writer. No endpoint here serves
+    // a credential — the file is the only place the password lands.
+    ("/api/config/mqtt", Method::POST),
 ];
 
 /// What a handler may reach: the engine's views, the config it is running, the
@@ -234,6 +239,7 @@ pub fn router(api: Arc<Api>) -> Router {
         // transmit path (see `web/advert_api.rs`).
         .route("/config/adverts", post(advert_api::post_adverts))
         .route("/config/nodeinfo", post(advert_api::post_nodeinfo))
+        .route("/config/mqtt", post(mqtt_api::post_mqtt))
         .route_layer(auth);
     Router::new()
         .route("/", get(index))

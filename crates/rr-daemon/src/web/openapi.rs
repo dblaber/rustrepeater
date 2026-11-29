@@ -467,6 +467,52 @@ pub fn doc(token_required: bool) -> Value {
                 "409": {"description": "This run has no config file to write, or the file on disk no longer parses, or `[nodeinfo]` is written in a shape this endpoint will not rewrite", "content": {"application/json": {"schema": error}}}
             }}}),
         ),
+        (
+            "/api/config/mqtt",
+            json!({"post": {
+            "summary": "Edit the MQTT bus: broker, topic root, payload shape, encryption, credentials",
+            "description": "`[mqtt]` is the one output that leaves this machine, and a broker that refuses a CONNACK leaves the dashboard exactly as quiet as a run that publishes nothing — so every rule `Config::validate` enforces at startup is mirrored here as a 400 that names the key. The table's scalars are all optional: **a field the body omits keeps the file's value**, which is what lets a page change the topic root without reading the password back. `password` is **write-only** like every secret in this API: omitted keeps it, `\"\"` removes it, and no endpoint serves it — `new_toml` and `diff` go through the same scrubber that keeps a PSK out of a channel edit's answer. `password_env` still wins over it, and a write that lands behind a set variable says so. `format` chooses what goes on the air: `firmware` is Meshtastic's own contract — a binary protobuf `ServiceEnvelope` on `<root>/2/e/<channel>/<gateway>`, `mp_encrypted` (as-heard ciphertext) while `encryption` is true and `mp_decoded` when it is false, skipped entirely for a frame this radio cannot read; `json` is this project's own rows. A bare `host` or `host:port` is written as `mqtt://host:1883`; a TLS scheme is **refused, not downgraded**, because this build has no TLS. Gated by `[web] key_edits` (the body may carry a broker credential): loopback by default, and a network peer needs `key_edits = \"any\"` plus a token. Writes the file and answers `restart_required`; the live publisher thread is untouched, which is what `bus_now` reports.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "Publish at all. Still needs a `url`, and a request that would leave the file enabled with no url is refused."},
+                    "url": {"type": "string", "description": "`mqtt://host:1883`, `tcp://host:1883`, or a bare `host[:port]`, which is normalised to the first form. `\"\"` removes it. A `mqtts://`/`ssl://`/`tls://` scheme, credentials in the URL, or a path are refused."},
+                    "topic_root": {"type": "string", "description": "First level(s) of every topic. `msh/rustrepeater/NY` is this project's staging root; anything outside `msh/` is legal and warned about, because a Meshtastic app subscribes under `msh/`. Wildcards, a leading `$` and whitespace are refused."},
+                    "client_id": {"type": "string", "description": "Defaults to `rustrepeater-<radio>`; a fabric appends `-<radio>` per member, because two connections under one identifier evict each other (MQTT-3.1.4-2)."},
+                    "username": {"type": "string", "description": "Broker user. `\"\"` removes it. Unlike the password this is answered back."},
+                    "password": {"type": "string", "writeOnly": true, "description": "Broker credential. Omitted keeps the file's value, `\"\"` removes it, non-empty writes it. Never in any answer; `password_env` wins over it."},
+                    "password_env": {"type": "string", "description": "Name of an environment variable holding the credential — a name, not a secret, and `/api/status` prints it. Naming an unset variable is refused here because it disables the publisher rather than falling back to an anonymous connect."},
+                    "qos": {"type": "integer", "enum": [0, 1], "description": "0 is fire and forget; 1 waits for the PubAck. 2 is refused rather than published at 1 while claiming 2."},
+                    "keepalive_s": {"type": "integer", "minimum": 0, "maximum": 65535},
+                    "status_interval_s": {"type": "integer", "minimum": 1, "description": "The retained `status` row's refresh; must be > 0, because the Last Will already says this node is offline once it stops."},
+                    "metrics_interval_s": {"type": "integer", "minimum": 0, "description": "0 turns the `metrics` topic off; `/api/metrics` on this host is unaffected."},
+                    "plaintext": {"type": "boolean", "description": "Include the decoded payload as text in this project's own JSON rows. Only consulted in `json` format, and warned about: any host that can reach the broker can subscribe to it."},
+                    "format": {"type": "string", "enum": ["firmware", "json"], "description": "`meshtastic` is accepted as a synonym for `firmware`, and the file is written with the canonical spelling. MeshCore hearings have no place in firmware's topic shape: they are counted as a skip and reported in the `metrics` row, in either format."},
+                    "encryption": {"type": "boolean", "description": "Firmware's `Send encrypted packets to MQTT`. True uplinks the as-heard ciphertext; false uplinks only frames this radio already decrypted. Both skip a frame it cannot read, because firmware's `Router` publishes only on a decode success."},
+                    "gateway_id": {"type": "string", "description": "The node that received these frames — the last topic level and every envelope's `gateway_id`. `!f00d1a2b`, `f00d1a2b` or `0xf00d1a2b`; `\"\"` or `\"auto\"` removes the override and falls back to `[device] node_id`, then to the node number an existing `[nodeinfo]` key implies. With none of the three, the firmware format publishes nothing on `2/e/` and says so."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "changed": {"type": "boolean"},
+                    "restart_required": {"type": "boolean", "examples": [true]},
+                    "matches_running": {"type": ["boolean", "null"]},
+                    "format": {"type": "string", "enum": ["firmware", "json"]},
+                    "mqtt_file": {"type": "object", "description": "The table as the file now holds it, for the editor to read back. `password` is `{set, len}` and `url` is the parsed `host:port` — never a credential."},
+                    "effective": {"type": "object", "description": "What the bus will do once this file is armed, derived through the publisher's own helpers: broker, client id, topic root, format, encryption, the resolved `gateway`, and `example_topic`."},
+                    "bus_now": {"$ref": "#/components/schemas/BusState"},
+                    "new_toml": {"type": "string", "description": "The candidate, with every secret in it (this write's password and any neighbouring PSK) removed."},
+                    "diff": {"type": "string"},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string", "description": "What has not happened yet, read from the publisher's own row: whether this run is publishing now, and whether the new shape still needs a gateway id."}
+                }})),
+                "400": {"description": "A body that is not this shape, a request that names no key, or any value rule: an unparseable broker URL or a TLS scheme, credentials in the URL, `qos` outside 0/1, an unknown `format`, a root that is empty or wildcarded, a `gateway_id` that is not a node number, `status_interval_s = 0`, a `password_env` naming an unset variable, enabling with no url, or a candidate `Config::validate` refuses. The answer carries `new_toml` and `diff` anyway — that is the text to fix — and the file is untouched.", "content": {"application/json": {"schema": error}}},
+                "403": {"description": "A network peer asked for this write under `[web] key_edits = \"loopback\"`. `ssh -L 8080:127.0.0.1:8080 host`, or set `key_edits = \"any\"` and a token.", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write, or the file on disk no longer parses — answered before any value rule, so a stale tab does not read as the reason the file is broken", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
     ] {
         for (verb, op) in ops.as_object().expect("operations") {
             let mut entry = paths
@@ -590,10 +636,14 @@ pub fn doc(token_required: bool) -> Value {
                     "topic_root": {"type": ["string", "null"], "description": "Includes the per-radio level a fabric inserts"},
                     "qos": {"type": "integer", "enum": [0, 1]},
                     "plaintext": {"type": "boolean", "description": "Whether decoded message text goes on the bus — the one field here that changes what leaves the building"},
+                    "format": {"type": ["string", "null"], "description": "Which payload shape this run armed with: `firmware` is Meshtastic's own contract — a binary protobuf `ServiceEnvelope` on `<root>/2/e/<channel>/<gateway>` — and `json` is this project's own rows. **Absent when no `[mqtt]` table asked for a bus at all**, so a run that publishes nothing cannot look like one that merely chose a format."},
+                    "encryption": {"type": ["string", "boolean", "null"], "description": "Firmware's `Send encrypted packets to MQTT`: true uplinks heard ciphertext as `mp_encrypted`, false uplinks only frames this radio already decrypted as `mp_decoded`. A frame neither key opens publishes nothing either way and is counted as a skip. Same absent rule as `format`."},
+                    "gateway": {"type": ["string", "null"], "description": "The node id every `ServiceEnvelope` carries and every `2/e/` topic ends with, resolved from `[mqtt] gateway_id`, then `[device] node_id`, then the number an existing `[nodeinfo]` key implies. `null` under the firmware shape means no gateway exists, so no heard frame goes up — said, not hidden. Absent for a run that armed nothing."},
                     "since_epoch": {"type": ["integer", "null"], "description": "Absolute Unix seconds of the current connection; subtract `now` for an uptime"},
                     "publishes": {"type": "integer"},
                     "note": {"type": ["string", "null"], "description": "Why nothing is publishing, in the run's own words, when nothing is"},
-                    "last_error": {"type": ["string", "null"], "description": "The last connect or CONNACK failure, kept **through** a reconnect so a broker that flapped overnight is still visible in the morning"}
+                    "last_error": {"type": ["string", "null"], "description": "The last connect or CONNACK failure, kept **through** a reconnect so a broker that flapped overnight is still visible in the morning"},
+                    "skipped": {"type": ["object", "null"], "description": "Frames this run's `format` could not uplink, by reason: `meshcore`, `no_gateway_id`, `no_channel_name`, `no_ciphertext`, `not_decrypted`, `ring_wrap`. Only the publisher decides that a frame has no place in the shape it armed with, so only it counts them — and a `2/e/` tree that stays empty is otherwise indistinguishable from a quiet band. Sparse on purpose: a reason that has not happened is absent, not a zero that would read as a claim about what was scanned. Absent for a run that never started a publisher thread.", "additionalProperties": {"type": "integer"}}
                 }
             },
             "SlotRow": {

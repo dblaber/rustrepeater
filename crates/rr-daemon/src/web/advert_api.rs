@@ -795,7 +795,7 @@ fn check_len(raw: &str, max: usize, field: &str) -> Result<String, Refusal> {
 /// Whether the file has this table at all. An unparseable document answers
 /// `true`, because "there is no block" is a claim about a file we could not read
 /// — `rewrite` is what says what is wrong with it.
-fn has_table(text: &str, table: &str) -> bool {
+pub(crate) fn has_table(text: &str, table: &str) -> bool {
     match text.parse::<DocumentMut>() {
         Ok(doc) => doc.as_table().contains_key(table),
         Err(_) => true,
@@ -866,7 +866,7 @@ fn rewrite(base: &str, target: Target, edits: &[Edit]) -> Result<String, Refusal
 /// ` = ` around it, the indentation, the comment the operator wrote beside it —
 /// so the diff moves exactly one line, and a request that repeats the file's own
 /// value produces no line at all.
-fn put(table: &mut Table, key: &str, value: &Tv) {
+pub(crate) fn put(table: &mut Table, key: &str, value: &Tv) {
     let mut new = value.clone();
     if let Some(Item::Value(old)) = table.get_mut(key) {
         // Whatever stood there (a bool, a number, a string), the new value wears
@@ -917,19 +917,19 @@ fn action_warnings(target: Target, base: &str, cfg: &Config, edits: &[Edit]) -> 
 
 /// The text a key currently has in the file, when it has one and it is a string.
 /// Used only to decide whether a value moved, never served.
-fn file_value(base: &str, table: &str, key: &str) -> Option<String> {
+pub(crate) fn file_value(base: &str, table: &str, key: &str) -> Option<String> {
     let doc = base.parse::<DocumentMut>().ok()?;
     doc.get(table)?.get(key)?.as_str().map(str::to_string)
 }
 
-fn matches_running(api: &Api, text: &str) -> Option<bool> {
+pub(crate) fn matches_running(api: &Api, text: &str) -> Option<bool> {
     api.running_text.as_deref().map(|t| t == text)
 }
 
 /// Whether a restart is needed to make `new` the armed config. `false` only when
 /// nothing moved **and** the run is armed from exactly this text; a file that was
 /// already ahead of the run has a restart pending whatever this request did.
-fn restart_required(api: &Api, new: &str, changed: bool) -> Value {
+pub(crate) fn restart_required(api: &Api, new: &str, changed: bool) -> Value {
     match api.running_text.as_deref() {
         Some(t) => json!(changed || t != new),
         None => json!(true),
@@ -937,12 +937,12 @@ fn restart_required(api: &Api, new: &str, changed: bool) -> Value {
 }
 
 /// The no-write path's `new_toml`: the file as it stands, with its secrets cut.
-fn scrub_base(base: &str) -> String {
+pub(crate) fn scrub_base(base: &str) -> String {
     let secrets = secrets_in(base, base);
     scrub(base, &secrets)
 }
 
-fn error(status: StatusCode, msg: impl AsRef<str>) -> Response {
+pub(crate) fn error(status: StatusCode, msg: impl AsRef<str>) -> Response {
     (status, Json(json!({"ok": false, "error": msg.as_ref()}))).into_response()
 }
 

@@ -235,6 +235,10 @@ config, because a reader cannot tell a refused CONNACK from a firewalled port.
 | `broker`, `client_id` | the `host:port` being written to and the identifier our CONNECT sends, so a reader can tell whether it is looking at the same broker, and can spot two runs sharing one identifier — which is what MQTT-3.1.4-2 makes evict each other, and the usual cause of a bus that shows nothing |
 | `topic_root` | includes the per-radio level a `[[radios]]` fabric inserts, because that level is decided at start and is not written in the file |
 | `qos`, `plaintext` | what rows are sent at, and whether decoded message text goes out. `plaintext` is the one field here that changes what leaves the building, so it is stated rather than implicit |
+| `format` | `"firmware"` or `"json"` — which shape the frames this radio hears take (`docs/mqtt.md`). Absent when the run never asked for a bus, so a run with no `[mqtt]` cannot look like it armed a format |
+| `encryption` | the firmware uplink's variant switch: ciphertext as heard, or the opened payload. Same absence rule as `format` |
+| `gateway` | the node id every heard frame is uplinked under — resolved from `[mqtt] gateway_id`, `[device] node_id` or an existing `[nodeinfo]` key. **Absent means this run uplinks no heard frames**, which is the thing `note` also says; a `null` here would be read as "no gateway configured" about a file that configured one |
+| `skipped` | frames this format could not uplink, by reason (`meshcore`, `no_gateway_id`, `no_channel_name`, `no_ciphertext`, `not_decrypted`, `ring_wrap`). **Sparse**: a reason that has not happened is absent, not `0`, and the whole block is absent for a run that never started a publisher — a row of zeros would claim a run that decided nothing. Only the publisher counts them, because only it decides |
 | `since_epoch` | the Unix second the **current** connection began; subtract `now` for an uptime. Reset by a reconnect, because an uptime spanning two sockets is not an uptime |
 | `publishes` | PUBLISHes this run has written, held in an atomic on `Shared` so it survives the row being replaced mid-reconnect. It is not a rate, and it says nothing about what the broker forwarded to anyone else |
 | `note` | why nothing is publishing, in the run's own words, when nothing is — including `disconnected — retrying in 4 s` while the reconnect backoff runs |
@@ -306,6 +310,12 @@ curl -s -X POST localhost:8080/api/config/adverts  -H 'content-type: application
      -d '{"action":"disable"}' | jq '.data | {changed, restart_required, note}'
 curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' \
      -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":14400}'
+
+# The broker this host publishes to (see *The message bus*). No `action`: a key
+# the body omits keeps the file's value, which is how a password stays alone.
+curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
+     -d '{"enabled":true,"url":"mqtt://10.0.1.9:1883","topic_root":"msh/US/NY"}' \
+     | jq '.data | {changed, restart_required, effective}'
 ```
 
 * **Body** is raw TOML (`--data-binary @file.toml`) or `{"text": "<toml>"}`. A
@@ -748,6 +758,67 @@ started mid-run would be a second owner of the transmit path, and both scheduler
 keep state that a mid-run start would silently reset — a MeshCore re-advert must
 carry a **strictly newer** timestamp or every peer drops it as a replay (fact 23),
 and a Meshtastic one must carry a fresh packet id or a peer's dupe cache eats it.
+
+### The message bus — `[mqtt]`
+
+```sh
+curl -s localhost:8080/api/config/effective | jq '.data.mqtt_file'
+curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
+     -d '{"format":"json"}' | jq '.data | {changed, restart_required, diff, note}'
+```
+
+Four keys move here — `enabled`, `url`, `topic_root`, `format` — plus the three
+that shape what leaves the host (`encryption`, `plaintext`, `qos`) and the timing
+(`keepalive_s`, `status_interval_s`, `metrics_interval_s`), the `client_id`, the
+`username`, an optional `gateway_id`, and a `password`.
+
+**There is no `action`, and a key the body omits is a key the file keeps.** That is
+the whole shape of the route: `password` absent means the file's own password stays
+as it is, `password: ""` removes the key, and a body that moves nothing is a `400`.
+A page that round-tripped a whole table would have to be handed the password to
+preserve it, and this route is the one place in this API that is allowed to receive
+a credential.
+
+**Everything the file does not state stays unstated.** The rewrite touches only
+keys the request carries, so posting back what `GET /api/config/effective` answered
+does not turn the build's defaults into operator-written keys. `format` and
+`encryption` are the exception in the *form*, not the file: a picker and a switch
+must display one thing, so they show `firmware` and `true` and the field is tagged
+`not in the file` — and the tag is what stops an untouched Save from claiming a key
+nobody wrote.
+
+**A refusal quotes the file's own address, never its credential.** Each rule exists
+because a mistake here costs an operator the bus with no explanation:
+
+| Refused | Because |
+| --- | --- |
+| `mqtts://`, `ssl://`, `tls://`, `mqtt+tls://` | this build has no TLS, and it will not silently downgrade to plaintext on the way to a broker that wanted TLS |
+| a URL with `user:pass@`, or a URL path | a password in a URL is echoed in the startup line and in any error naming it; a broker address has no path |
+| `qos` other than `0` or `1`, an unknown `format`, `status_interval_s = 0` | a broker that refuses the CONNECT says nothing useful about why; startup says it instead |
+| empty / `+` / `#` / `$`-prefixed `topic_root` | those are not topic levels — one of them is a wildcard, one is reserved for the broker |
+| a `gateway_id` that is not a node number | it is the last level of every uplink topic; a typo silently drops every frame into a topic nobody subscribes to |
+
+**`[web] key_edits` does gate this route**, unlike the two identity routes, because
+the body can carry a broker password. A non-loopback peer gets `403 not_loopback`
+and the remedy (`ssh -L`, or `key_edits = "any"` knowing what that means). A file
+that no longer parses is a `409` **before** any value rule, so a stale browser tab
+reads as a parse refusal instead of overwriting a hand edit.
+
+**`GET /api/config/effective` answers `mqtt_file`**, the file's table read from disk
+for the same reason `channels_file` exists: the route writes and answers
+`restart_required`, so the editable half is the file's and `GET /api/status`'s
+`mqtt` is the run's. It echoes **only the keys the file has** — a key the file omits
+is absent here, not filled in with a default — rewrites `url` to
+`mqtt://host:port`, drops a literal `password` key and always appends `password` as
+`{set, len}` or `null`, and answers `unparseable: true` for a URL it cannot read.
+`password_env` stays visible: it holds the *name* of a variable, which is the thing
+an operator needs in order to export it.
+
+The reply carries `effective` — the file's table re-read after the write, with the
+derivation the form cannot do: `broker` as `host:port`, the `example_topic` a heard
+frame would go to in this format, and a `publishes_note` saying what `publishes`
+means here (this subject has never opened a socket, so it is a sentence, never a
+count). `bus_now` is the **run's** row unchanged — proof the write did not touch it.
 
 ## `GET /api/events` — the live stream
 
