@@ -3,7 +3,8 @@
 Linux LoRa repeater daemon that drives USB radios directly — a MeshToad V3
 (CH341 USB→SPI/GPIO bridge + SX1262-class module), no intermediate MCU
 firmware. Speaks both **Meshtastic** and **MeshCore** airframes from one
-radio, time-sliced across slots, with a web dashboard (the `/slots` editor included).
+radio, time-sliced across slots, with a web dashboard (the `/slots` editor
+included), a companion socket, an MQTT publisher, and a container image.
 
 - Design, roadmap and the verified hardware findings: [PLAN.md](PLAN.md)
 - Low-level radio behaviour (read before touching the driver):
@@ -31,7 +32,7 @@ radio, time-sliced across slots, with a web dashboard (the `/slots` editor inclu
 | `rr-radio` | board layer shared by daemon and CLI: `open_radio` (verified bring-up), `enter_rx`, `tx_frame`, backend choice + adapter selectors |
 | `rr-spidev` | optional `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — **never run on hardware** |
 | `rr-sim` | lab-only `LoraBus` backend: simulated SX1262 chips on a shared in-process air medium, so multi-radio behaviour is testable with zero hardware |
-| `rr-daemon` | the `rustrepeater` binary: `run` (relay) / `monitor` / `tx-test` + companion socket |
+| `rr-daemon` | the `rustrepeater` binary: `run` (relay) / `monitor` / `tx-test` + companion socket, the embedded web API and dashboard, and the `[mqtt]` publisher (`mqtt_proto.rs` is its own 3.1.1 codec) |
 | `rr-cli` | one-shot test tools: `mt-send`, `mc-send`, `mc-advert`, `mt-listen`, `mc-listen`, `ctl` |
 | `rr-spike` | hardware lab notebook: full bring-up probe + `--cad`/`--modes`/`--tcxo`/`--scan`/`--hyb` |
 
@@ -642,6 +643,58 @@ companion socket; a monitor run answers `409` for sends, at the endpoint and in
 the scan loop. Full contract: [`docs/web-api.md`](docs/web-api.md).
 
 A systemd unit template lives in [`docs/systemd/rustrepeater.service`](docs/systemd/rustrepeater.service).
+
+### Two scheduled broadcasts, and who we are when they go out
+
+The daemon can be a named node on both airs instead of an anonymous relay, and
+both are off until the operator turns them on: `[mc_advertise]` sends a signed
+MeshCore advert (the one MeshCore TX a peer can attribute to us — its copy coming
+back is the witness that the net accepted our identity), `[nodeinfo]` sends a
+signed Meshtastic `NODEINFO_APP`, which since firmware 2.8 is the only way to
+appear in someone's node list at all. Both take a key **path**, never a key, and
+both persist their schedule in `[state]` so a restart cannot re-advertise inside
+the interval or repeat a packet id.
+
+`POST /api/config/adverts` and `POST /api/config/nodeinfo` are the dashboard's
+half of that, and one route is the other one's guard: with
+`[mc_relay] path_hash = "auto"` the relay's flood-path stamp *is* the advertising
+identity's key prefix, so switching the adverts off would silently destroy a
+working relay's stamp — `Config::validate` refuses the resulting file, and the
+route answers the ordinary 400 carrying `new_toml` and the diff. `/api/status`
+answers the identity the loop is actually using (`identity`, plus `now` to count
+the next fire against), and the overview's identity card switches the schedules
+and shows that identity.
+
+### Publishing to MQTT
+
+`[mqtt] url = "mqtt://host:1883"` publishes four topics — `<root>/status`
+(retained, and the client's Last Will), `<root>/rx`, `<root>/tx`,
+`<root>/metrics`:
+
+```sh
+mosquitto_sub -h 127.0.0.1 -v -t 'rustrepeater/#'
+```
+
+A `tx` row is a **receipt**, never a decision: only the three kinds the engine
+logs after a burst reach the bus, each with the chip readback (`mode 0x20`,
+`irq 0x0001`) that says the frame left. A clean `ctl shutdown` publishes
+`online:false reason:"clean"` before it disconnects, so an honest stop is not
+recorded as a crash — the retained document after a `kill -9` says
+`connection-lost` instead. No key, key path or token is ever published; the
+broker may be on any LAN host, so the bus carries air facts, not identity.
+Protocol: MQTT 3.1.1 over cleartext TCP, QoS 0 or 1 (`[mqtt] qos`), no new
+dependency (the codec is
+`mqtt_proto.rs`, std only). Reference: [`docs/mqtt.md`](docs/mqtt.md).
+
+### Container
+
+`docker compose --profile sim up --build` runs the lab profile with no device
+access; `--profile radio` is the same image with the CH341 granted by device
+*type* (`device_cgroup_rules`, not by host path) and the config bind-mounted.
+The dashboard is the only port anything outside the container can reach.
+**The image has never been built or run here** — this host's docker daemon was
+not reachable — so [`docs/containerization.md`](docs/containerization.md) says
+which claims are derived from reading the tree and which were observed.
 
 ## Development
 

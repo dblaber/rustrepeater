@@ -1429,9 +1429,10 @@ All in PLAN.md §1.3; highlights that bite hardest:
   which bind-mounts `./config` and grants the CH341 by device *type* —
   `device_cgroup_rules: ["c 189:* rmw"]` — not by host path, and `sim`, which needs
   no device access at all), `container/config.example.toml` +
-  `container/config.sim.toml` (**seeds, `COPY`'d into the image** and `sed`'d into
-  `./config/config.toml` by the documented first-run step; they are repo files rather
-  than Dockerfile heredocs so `every_example_config_loads` parses and validates them,
+  `container/config.sim.toml` (**seeds, `COPY`'d into the image** and copied out to
+  `./config/config.toml` by the documented first-run step — `docker run --entrypoint
+  cat`, not a `sed` rewrite; they are repo files rather than Dockerfile heredocs so
+  `every_example_config_loads` parses and validates them,
   and that test refuses any seed containing a `psk` or a `token`),
   `.env.example` (`RR_WEB_TOKEN` is mandatory in compose — `${RR_WEB_TOKEN:?…}`), and
   `docs/containerization.md`. **The image has never been built or run**: the
