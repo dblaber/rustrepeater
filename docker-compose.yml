@@ -1,0 +1,165 @@
+# rustrepeater — compose stack.
+#
+# Two profiles, one image:
+#
+#   docker compose --profile sim   up     # no radio, no RF: dashboard + API only
+#   docker compose --profile radio up     # the MeshToad on /dev/bus/usb
+#
+# The hardware profile needs a host config dir with a PSK-bearing config in it,
+# and RR_WEB_TOKEN in the environment (or in ./.env, which compose reads
+# automatically). docs/containerization.md walks through both, and says plainly
+# what has and has not been executed on a real host.
+#
+# Why the defaults are what they are:
+#   * The daemon binds the companion socket to 127.0.0.1 in code
+#     (server.rs), so publishing it from a bridge network reaches nothing. It is
+#     not published; reach it with `docker compose exec`.
+#   * `[web] listen` must be 0.0.0.0 *inside* the container for a published port
+#     to work, and Config::validate then refuses to start without a token. So a
+#     containerised dashboard always has a bearer token, and it comes from the
+#     environment via `[web] token_env`, never from a file in the image.
+#   * The web port is published on the host's loopback by default. Publishing
+#     0.0.0.0:8080 is one variable away, and it is a real exposure decision:
+#     a token authenticates, it does not encrypt.
+
+name: rustrepeater
+
+x-build: &build
+  context: .
+  dockerfile: Dockerfile
+  # Tag it once; both profiles use the same image.
+  image: rustrepeater:local
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # -------------------------------------------------------------------------
+  # The radio: a CH341/MeshToad (VID:PID 1a86:5512) on the host's USB bus.
+  # -------------------------------------------------------------------------
+  rustrepeater:
+    profiles: ["radio"]
+    build: *build
+    image: rustrepeater:local
+    restart: unless-stopped
+    # The scan loop owns the radio; nothing here needs to write to the rootfs.
+    # Everything the daemon persists — the state file, the seen-cache tail, and
+    # any `[mc_advertise]`/`[nodeinfo]` identity key (which default to *beside*
+    # the state file) — goes in the state volume.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # USB access, and the trade-offs (docs/containerization.md has all three):
+    #   device_cgroup_rules + a /dev/bus/usb bind — what is here. The rule
+    #     grants the cgroup access to the USB character-device class (major
+    #     189); the bind is what makes the nodes *visible*, because libusb
+    #     enumerates by reading /dev/bus/usb. It covers every USB device on the
+    #     host, so the adapter is picked in the config by port path, not here.
+    #   devices: ["/dev/bus/usb/003/007"] — narrowest, but bus/address change
+    #     on every replug and reboot, so it breaks the next time the radio is
+    #     touched. Pin a device path only on a host where that is a feature.
+    #   privileged: true — works, and gives the container CAP_SYS_ADMIN and
+    #     every device node. Not the default here.
+    device_cgroup_rules:
+      - "c 189:* rmw"
+    volumes:
+      # The config dir, read-write: the API's config/slots/channels editors
+      # write `<file>.bak` and `<file>.rr-new` *beside* the config, so a
+      # read-only mount turns those endpoints into errors. Mount it `:ro` only
+      # if you accept that (docs/containerization.md#mounts).
+      - ./config:/etc/rustrepeater
+      - /dev/bus/usb:/dev/bus/usb
+      - rustrepeater-state:/var/lib/rustrepeater
+    ports:
+      # host-loopback-only publish. LAN access: set RR_WEB_BIND=0.0.0.0 (and
+      # read the security notes first), or `ssh -L 8080:127.0.0.1:8080 host`.
+      - "${RR_WEB_BIND:-127.0.0.1}:${RR_WEB_PORT:-8080}:8080"
+    environment:
+      # Mandatory on purpose: `[web] token_env = "RR_WEB_TOKEN"` in the config
+      # means a missing token is a compose-time error, not a silent
+      # unauthenticated API. Put it in ./.env, not in this file.
+      RR_WEB_TOKEN: '${RR_WEB_TOKEN:?RR_WEB_TOKEN is required - the web API binds 0.0.0.0 inside the container and Config::validate refuses that without a token}'
+      # Must match `[server] port` in the mounted config, and it is what
+      # `rr-cli ctl --port 7790` below passes. It is exported for the operator's
+      # convenience (`docker compose exec … rr-cli ctl --port "$RR_CTL_PORT" …`);
+      # the healthcheck deliberately does NOT read it — see the note there.
+      RR_CTL_PORT: "7790"
+    healthcheck:
+      # The daemon's own companion-socket client. It proves the process is up
+      # and its status thread answers; it does NOT prove the radio is hearing
+      # anything (see docs/containerization.md#healthcheck).
+      #
+      # The port is a literal, not $RR_CTL_PORT, and that is load-bearing: the
+      # companion socket is what answers, and the API's /api/status replies 401
+      # to an unauthenticated probe (web.rs puts `status` inside the token-gated
+      # group), so there is no unauthenticated HTTP route to probe. A healthcheck
+      # that read the wrong port variable would therefore mark a healthy
+      # container unhealthy forever. Keep this number equal to the `[server]
+      # port` in the mounted config.
+      test: ["CMD-SHELL", "rr-cli ctl --port 7790 status > /dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+    # RX-only instead of relaying: replace `run` with `monitor` (the mode the
+    # bench uses for unattended captures).
+    # command: ["monitor", "/etc/rustrepeater/config.toml"]
+
+  # -------------------------------------------------------------------------
+  # No hardware: `backend = "sim"` (rr-sim). This profile opens no radio and
+  # puts nothing on air — rr-sim is an in-process simulated SX1262 and emits no
+  # RF at all; the run banner prints SIMULATED. It is the honest way to drive
+  # the dashboard, the websocket streams and the API on a machine with no
+  # MeshToad attached.
+  # -------------------------------------------------------------------------
+  rustrepeater-sim:
+    profiles: ["sim"]
+    build: *build
+    image: rustrepeater:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # No device_cgroup_rules, no /dev/bus/usb, no privileged: a sim run has no
+    # business touching the bus.
+    volumes:
+      # The sim config is baked into the image at /usr/share/rustrepeater, so
+      # this profile needs no host config dir at all. Only the state volume.
+      - rustrepeater-sim-state:/var/lib/rustrepeater
+    ports:
+      - "${RR_SIM_BIND:-127.0.0.1}:${RR_SIM_PORT:-8081}:8081"
+    command: ["run", "/usr/share/rustrepeater/config.sim.toml"]
+    environment:
+      # The sim profile has a fallback token so `--profile sim up` works out of
+      # the box, and it is published on the host loopback only. Override it if
+      # you point RR_SIM_BIND anywhere else: this value is public in this file.
+      RR_WEB_TOKEN: ${RR_WEB_TOKEN:-sim-dev-token-not-a-secret}
+      # Operator convenience for `rr-cli ctl`; the healthcheck below uses the
+      # literal port instead, for the reason given on the radio service.
+      RR_CTL_PORT: "7799"
+    healthcheck:
+      test: ["CMD-SHELL", "rr-cli ctl --port 7799 status > /dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+
+volumes:
+  # State file + seen-cache tail + event-log tail, and any identity key the
+  # config asks the daemon to create (0600). Losing it costs the dedup memory
+  # and the cursor the API's `?since=` reads survive a restart by.
+  rustrepeater-state:
+  rustrepeater-sim-state:

@@ -1,0 +1,112 @@
+# rustrepeater — container seed config: CH341/MeshToad + SX1262. NO SECRETS.
+#
+# Copy this to the host config dir the compose stack mounts at
+# /etc/rustrepeater, edit it, then `docker compose --profile radio up`:
+#
+#   mkdir -p config
+#   cp container/config.example.toml config/config.toml
+#   $EDITOR config/config.toml
+#
+# A daemon that cannot parse or validate this file exits at once and prints why,
+# so `docker compose logs` is where a mistake shows up. This file is also under
+# test — `config::tests::every_container_seed_loads` parses and validates it —
+# which is the only reason it is safe to present as the thing to copy first.
+#
+# No PSK, no identity key and no token is ever baked into the image: the secrets
+# in this file are *paths* and environment names, which is exactly the level of
+# detail the WebUI is allowed to display.
+
+[device]
+name = "rustrepeater"
+# node_id = "0xDEADBEEF"   # stamps relay_node on forwarded packets
+
+# One adapter on the host: leave [radio.usb] out and it auto-detects. Two
+# adapters: name the PHYSICAL PORT PATH, not bus/address — those move on every
+# replug and reboot. `rr-cli devices --all-usb` prints the path.
+[radio]
+backend = "ch341"
+sf_bias = 0
+# [radio.usb]
+# port = "3-2"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+# dwell_ms left unset: the loop derives it from the frame's airtime, and the
+# startup banner prints each slot's coverage.
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62                 # 62.5 kHz; the file keeps whole kHz like every config
+sf = 7
+cr = 5
+# Leave sync_word out and it follows the protocol (0x24B4 for Meshtastic, 0x1424
+# for MeshCore). A MeshCore slot on Meshtastic's sync word hears nothing at all —
+# not even a preamble — and its TX is equally inaudible.
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"             # router | client | router_late
+seen_ttl_s = 600
+rx_timeout_s = 10           # 0 = stay in RX until a frame arrives
+default_channel = true      # try the published DEFAULTPSK, for RX only
+
+# The two scheduled identity broadcasts. Both are off in a seed, because both
+# put this node's identity on the air on a timer; the WebUI's identity card and
+# POST /api/config/{adverts,nodeinfo} turn them on without editing this file.
+# Enabling `[mc_advertise]` needs a name (a peer rejects a nameless advert) and
+# creates the signing key beside the state file, at 0600.
+[mc_advertise]
+enabled = false
+interval_s = 7200
+name = "rustrepeater"
+# key = "/var/lib/rustrepeater/mc-identity.key"   # default: beside [state] path
+
+[nodeinfo]
+enabled = false
+interval_s = 7200
+long_name = "rustrepeater"
+short_name = "RR"
+# key = "/var/lib/rustrepeater/mt-identity.key"
+
+# Relaying someone else's MeshCore traffic off the air it arrived on. Off in a
+# seed: it needs a path hash, and the only value peers can attribute is this
+# node's own identity prefix — which is what `[mc_advertise]` creates. Turning
+# the advert off again while this says "auto" is refused for that reason.
+[mc_relay]
+enabled = false
+same_slot = false
+contention = true
+# path_hash = "auto"
+
+# The companion socket binds 127.0.0.1 inside the container, so it is reachable
+# with `docker compose exec rustrepeater rr-cli ctl --port 7790 status`, not
+# through a published port.
+[server]
+port = 7790
+
+[web]
+# 0.0.0.0 is required for a published port to reach the container at all, and
+# Config::validate then refuses to start without a token — so a containerised
+# dashboard always has a bearer token. It comes from the environment (compose:
+# RR_WEB_TOKEN), never from this file.
+listen = "0.0.0.0:8080"
+token_env = "RR_WEB_TOKEN"
+live_capacity = 512
+# key_edits stays "loopback": in bridge network mode a browser's peer address is
+# the docker gateway, not loopback, so channel-key writes are refused.
+# docs/containerization.md has the two honest remedies.
+
+# State, the seen-cache tail and any identity key live in the writable volume —
+# the rootfs is read-only.
+[state]
+path = "/var/lib/rustrepeater/state.json"

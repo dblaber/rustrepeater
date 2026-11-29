@@ -14,3 +14,11 @@ tools/usbreset
 ui/dist/
 ui/node_modules/
 ui/*.tsbuildinfo
+
+# Bench captures: `monitor cfg.toml --seconds 25200 > capture.log` writes these
+# into the repo root, and they are traffic, not source.
+*.log
+
+# Compose environment (RR_WEB_TOKEN). `.env.example` is the template; this file is
+# the one that holds the token, and compose reads it from the project directory.
+.env

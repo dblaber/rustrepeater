@@ -1,0 +1,65 @@
+# LAB PROFILE — backend = "sim" (rr-sim). This run opens NO radio and puts
+# NOTHING on air: rr-sim is an in-process simulated SX1262 on a named in-process
+# medium, selected only by naming it here, and the run banner says SIMULATED. It
+# exists so the dashboard, the websocket streams and the HTTP API can be driven
+# with no hardware attached, and it is what `docker compose --profile sim` runs.
+#
+# This file is under test — `config::tests::every_container_seed_loads` parses
+# and validates it — and it is baked into the image at
+# /usr/share/rustrepeater/config.sim.toml, which is why it needs no host config
+# dir: `docker compose --profile sim up` works with nothing but a state volume.
+
+[device]
+name = "rustrepeater-sim"
+node_id = "0xDEADBEEF"
+
+[radio]
+backend = "sim"
+name = "sim"
+
+[radio.sim]
+medium = "compose-lab"
+node = 0
+speed = 20          # compresses wall clock only; airtime is still computed and gated
+
+# Short airtime on purpose (SF7/500 kHz): the physics are the same as LongFast,
+# so a dwell costs milliseconds instead of four seconds.
+[slot]
+name = "sim-longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 500
+sf = 7
+cr = 5
+preamble = 16
+sync_word = 9396    # 0x24B4 — Meshtastic's sync word. TOML has no hex literals.
+
+[[slots]]
+name = "sim-meshcore"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+sync_word = 5156    # 0x1424 — MeshCore's. A MeshCore slot on 0x24B4 hears nothing.
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"
+backoff_ms = 100
+seen_ttl_s = 600
+rx_timeout_s = 10
+
+[server]
+port = 7799
+
+[web]
+listen = "0.0.0.0:8081"
+token_env = "RR_WEB_TOKEN"
+live_capacity = 512
+
+[state]
+path = "/var/lib/rustrepeater/sim.json"

@@ -1,0 +1,59 @@
+# Build-context hygiene for `docker build`.
+#
+# Three reasons to exclude something, and every rule below is one of them:
+#   1. a build artifact the image rebuilds itself (so a stale host copy cannot
+#      silently win — `ui/dist` especially, see below);
+#   2. a reference tree no Rust build ever reads (huge, and GPL);
+#   3. a secret that must never end up in an image layer.
+#
+# What the build DOES need: Cargo.toml, Cargo.lock, every crates/**/Cargo.toml,
+# crates/**/src, crates/rr-daemon/build.rs, and the `ui/dist` the `ui` stage
+# builds inside the image.
+
+# --- 1. build artifacts -------------------------------------------------------
+target/
+**/target/
+
+# The dashboard is built in the image's `ui` stage and copied to
+# <workspace>/ui/dist before cargo runs, because crates/rr-daemon/build.rs
+# embeds whatever is in that directory. A local `ui/dist` here would be a
+# stale bundle baked into a binary that claims to match this commit — and
+# build.rs embeds a *placeholder* page rather than failing, so the Dockerfile
+# asserts the copied-in dist exists instead. Exclude the host's copy.
+ui/dist/
+ui/node_modules/
+ui/*.tsbuildinfo
+
+# Built by tools/mc-advert-oracle/build.sh
+tools/mc-advert-oracle/verify
+
+# --- 2. reference trees: three GPL clones + a python venv (~300 MB) ----------
+# `scripts/get-references.sh` restores these on the host; nothing in the Rust
+# workspace reads them at build time, and GPL sources do not ride along in an
+# MIT/Apache-2.0 image.
+references/
+
+# --- 3. secrets ---------------------------------------------------------------
+# The gitignored `config.local*.toml` files carry real channel PSKs and the
+# `*.key` files are MeshCore/Meshtastic identity seeds. A container reads its
+# config from a bind mount at runtime; none of this belongs in the context.
+**/*.local*.toml
+**/*.key
+.env
+.env.*
+
+# --- context noise the build never reads -------------------------------------
+.git/
+.gitignore
+.dockerignore
+Dockerfile
+Dockerfile.*
+docker-compose*.yml
+docs/
+tools/
+assets/
+.tavily/
+AGENTS.md
+PLAN.md
+README.md
+**/*.log
