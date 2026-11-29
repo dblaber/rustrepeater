@@ -14,13 +14,17 @@ import type { LogEvent } from "../api";
 
 /**
  * Console event kinds, grouped the way the operator reads them: what came in,
- * what left, what we advertised, and raw PHY/status noise. Chips are per group,
- * so twelve kinds stay four controls.
+ * what left, what we put on air as ourselves, and raw PHY/status noise. Chips
+ * are per group, so fourteen kinds stay four controls.
+ *
+ * `id` is the identity group on purpose: a MeshCore advert and a signed
+ * Meshtastic nodeinfo are the two broadcasts that carry *this* node, and both
+ * have an `-err` kind that is an attempt, not a transmit.
  */
 const KIND_GROUPS: Array<{ label: string; kinds: string[] }> = [
   { label: "rx", kinds: ["rx-mt", "rx-mc", "dec-mt", "dec-mc"] },
   { label: "tx", kinds: ["tx", "tx-mt", "tx-mc", "tx-refused", "tx-err"] },
-  { label: "adv", kinds: ["mc-adv", "mc-adv-err"] },
+  { label: "id", kinds: ["mc-adv", "mc-adv-err", "nodeinfo", "nodeinfo-err"] },
   { label: "phy", kinds: ["phy"] },
 ];
 const KIND_GROUP = new Map(KIND_GROUPS.flatMap((g) => g.kinds.map((k) => [k, g.label])));

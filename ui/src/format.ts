@@ -38,6 +38,37 @@ export function uptime(started: number, now: number): string {
   return `${h} h ${Math.floor((s % 3600) / 60)} min`;
 }
 
+/**
+ * How long until an absolute Unix deadline, or null when there is no deadline.
+ * A deadline already past reads `due now` rather than a negative countdown: the
+ * schedule is due and the run has not put it on air yet, which is a different
+ * fact from "in −4 s" and the one an operator acts on.
+ */
+export function countdown(target: number | null | undefined, now: number): string | null {
+  if (target === null || target === undefined) return null;
+  const s = target - now;
+  if (s <= 0) return "due now";
+  if (s < 60) return `in ${s} s`;
+  if (s < 3600) return `in ${Math.floor(s / 60)} min`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return m ? `in ${h} h ${m} min` : `in ${h} h`;
+}
+
+/** A schedule's period, in the unit a human reads it in. Both identity schedules
+ * are hours long by the server's own floor, so minutes is already the fine unit. */
+export function period(seconds: number): string {
+  if (seconds < 120) return `${seconds} s`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
+  if (seconds < 172_800) return `${trim(seconds / 3600)} h`;
+  return `${trim(seconds / 86_400)} days`;
+}
+
+/** 1.5 h, not 1.5000000000000002 h — a period is a rounded thing. */
+function trim(n: number): string {
+  return String(Math.round(n * 10) / 10);
+}
+
 export function snrDba(snr4: number): string {
   return `${(snr4 / 4).toFixed(1)} dB`;
 }

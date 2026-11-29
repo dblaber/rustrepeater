@@ -280,9 +280,11 @@ label.field { display: flex; flex-direction: column; gap: 6px; color: var(--mute
 .kind-rx-mt .k { color: var(--blue); }
 .kind-tx .k, .kind-tx-mt .k, .kind-tx-mc .k, .event-row.tx { border-left-color: rgba(70,214,192,0.55); }
 .kind-tx .k, .kind-tx-mt .k, .kind-tx-mc .k { color: var(--teal); }
-.kind-tx-refused .k, .kind-tx-err .k, .kind-mc-adv-err .k, .event-row.err { border-left-color: rgba(255,107,107,0.55); }
-.kind-tx-refused .k, .kind-tx-err .k, .kind-mc-adv-err .k { color: var(--red); }
-.kind-mc-adv .k { color: var(--amber); }
+.kind-tx-refused .k, .kind-tx-err .k, .kind-mc-adv-err .k, .kind-nodeinfo-err .k, .event-row.err { border-left-color: rgba(255,107,107,0.55); }
+.kind-tx-refused .k, .kind-tx-err .k, .kind-mc-adv-err .k, .kind-nodeinfo-err .k { color: var(--red); }
+/* The two identity broadcasts share a colour: both are this node announcing
+ * itself, and neither is traffic from somewhere else. */
+.kind-mc-adv .k, .kind-nodeinfo .k { color: var(--amber); }
 .kind-dec-mt .k, .kind-dec-mc .k { color: var(--violet); }
 .kind-phy .k { color: var(--muted); }
 

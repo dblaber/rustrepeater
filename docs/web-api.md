@@ -19,6 +19,12 @@ plus a live stream, a config surface, and a machine-readable contract.
   `Content-Security-Policy` (`script-src 'self'`, no inline script,
   `frame-ancestors 'none'`), so the page that has the token cannot be turned into
   someone else's page.
+* **One set of views, three readers.** The companion socket, this API and the MQTT
+  publisher (`docs/mqtt.md`) all read the same `server::Shared`, and none of them
+  owns it or feeds it. So a counter `rr-cli ctl status` prints is the counter
+  `/api/status` prints is the counter `<root>/status` publishes — with one
+  deliberate exception, stated in that document: the identity key's *path* is
+  served here and kept off the bus.
 
 ## Enabling it
 
@@ -72,7 +78,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 | Route | What it answers |
 | --- | --- |
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
-| `GET /api/status` | version, radio, `monitor`, `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
+| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=` | neighbours heard (MeshCore adverts, Meshtastic headers), newest-first, each with the hops the last frame came in on |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
@@ -167,6 +173,50 @@ API never does is invent one: a MeshCore row answers `null`, and a Meshtastic sl
 that names none in a run with no config file behind it answers `null` too, because
 `[relay] role` is a file fact there is no file to read.
 
+### The identity this radio transmits as — `identity` and `now`
+
+`GET /api/status` answers two things no other endpoint does: **who** this run puts
+frames on air as, and **what time** the daemon thinks it is. Both exist because a
+scheduled identity broadcast is the one transmit an operator cannot see in the
+event ring until it has already happened.
+
+`identity` is `server::IdentityView`: two sides, `meshtastic` (`[nodeinfo]`, a
+signed `NODEINFO_APP` broadcast) and `meshcore` (`[mc_advertise]`, a signed
+advert). Each is a `server::IdentitySide`:
+
+| field | meaning |
+| --- | --- |
+| `enabled` | the table is enabled in the config **this run armed from** — not the file on disk |
+| `armed` | a scheduler exists for this run. `enabled` with `armed: false` is the honest answer for a monitor run (no TX) or a fabric radio whose slots belong to another board: enabled, and not transmitting |
+| `node_id` | what peers know us as. MeshCore's is the public-key prefix (fact 29), Meshtastic's is `!crc32(pubkey)` (`NodeDB::setIDs`) — both derived from the key file, so both are read at startup, not configured |
+| `name`, `short_name` | the names the broadcast carries; `short_name` is MeshCore-null, which has one name |
+| `interval_s` | the promise made to the net, in seconds |
+| `sent` | broadcasts this run has put on air — **across restarts**, restored from `[state]`, because "did it go out?" has to survive a restart to be worth reading |
+| `next_epoch` | the Unix **second** the next one is due — never a countdown, so it stays true while a page sits open |
+| `slot`, `slot_source` | the slot it leaves on, and whether that is the table's own `slot` or the plan's default egress (same shape as `role_source` above). `slot_source` is only answered by an **armed** side — a slot resolved from a table that never armed a scheduler is a plan fact, not a schedule |
+| `role` | the Meshtastic `DeviceConfig.Role` number the published `User` carries, derived from `[relay] role`, and answered armed or not. MeshCore adverts have no roles, so that side answers `null` rather than inventing one |
+| `channel`, `channel_hash` | Meshtastic only: the row the identity travels in and the hash its header carries. A MeshCore advert has no channel row, so both are `null`; an unarmed Meshtastic side knows the row's name and not its hash, because the hash comes from the key it did not open |
+| `key` | the identity key's **path**, never its contents — which file this node's name comes from. A path is not a secret, it is answered whether or not a scheduler was armed, and without it an operator cannot tell the default file from the one they set |
+| `public_key` | Meshtastic only, and only when a scheduler was armed: the hex Curve25519 key we sign with. It is inside every `User` we send, so serving it discloses nothing; it is what `node_id` is derived from, which is the check that matters when a node in someone's list has to be traced to a key file |
+
+Every field above `enabled`, `armed`, `interval_s` and `sent` is an `Option`, and
+that is the point: a table that is off, or a per-radio config with no slot on that
+air, has no node id and no timer. A blank cell that means *not configured* must not
+look like a cell that means *unknown*.
+
+`now` is the daemon's own clock (`unix_now()`), at the top level of the reply. A
+countdown is `next_epoch - now`, never `next_epoch - Date.now()/1000`: a browser on
+a host whose clock disagrees with the bench's would otherwise render a broadcast as
+overdue.
+
+The view is written by `engine::push_identity`, at startup and after every identity
+transmit — the two moments the two fields an operator actually watches (`sent`,
+`next_epoch`) change. It is deliberately **not** derived from the config file: a
+`[nodeinfo]` toggled over HTTP is a file fact with `restart_required` attached, so
+this block keeps answering the identity the loop is using until the restart that
+arms it. The MQTT `status` topic carries the same view with `key` replaced by
+`key_configured` (`docs/mqtt.md`).
+
 ## Write endpoints
 
 ```sh
@@ -190,6 +240,12 @@ curl -s localhost:8080/api/config | jq '.data | {source, matches_running, redact
 curl -s localhost:8080/api/config/effective | jq '.data.slots'
 curl -s -X POST localhost:8080/api/config/validate --data-binary @new.toml | jq
 curl -s -X POST localhost:8080/api/config/apply    --data-binary @new.toml | jq
+
+# The two scheduled identity broadcasts, one route each (see *Identity broadcasts*).
+curl -s -X POST localhost:8080/api/config/adverts  -H 'content-type: application/json' \
+     -d '{"action":"disable"}' | jq '.data | {changed, restart_required, note}'
+curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' \
+     -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":14400}'
 ```
 
 * **Body** is raw TOML (`--data-binary @file.toml`) or `{"text": "<toml>"}`. A
@@ -209,6 +265,29 @@ curl -s -X POST localhost:8080/api/config/apply    --data-binary @new.toml | jq
   group/other bits (`0644` → `0600`) with a `warnings` line saying so: keeping the
   file's own mode is right for a slot edit and wrong for a file whose key should
   not be readable by every local account. A config with no keys keeps its mode.
+
+**The `effective` object is the derivation, not the file.** The file says
+`sf = 7`; this says what the radio will be told — dwell, preamble, sync word,
+coverage, the CAD plan, the duty budget, the channel hashes — and it is
+`config_api::summary`, the same function the startup banner's numbers come from.
+Which config it describes depends on the route, and the difference is the whole
+point of `matches_running`:
+
+| route | `effective` describes |
+| --- | --- |
+| `GET /api/config` | `.data.effective` — the config **this run armed from**, beside the redacted file and `matches_running` |
+| `GET /api/config/effective` | the same running summary, plus `channels_file`: the channel table read from **the file on disk** (`config_api::effective_payload`), because a write there is pending until someone restarts into it. Parse-only on purpose, so a hand edit that would fail `validate` still shows its rows instead of hiding them behind the run's older table |
+| `POST /api/config/validate` | `.data.effective` — the **candidate you just posted** (`?plan=false` for a bare yes/no) |
+
+Two of its keys are the two identity tables the routes below write —
+`effective.mc_advertise` and `effective.nodeinfo` — and both answer the *running*
+config, because that is what is scheduled. `effective.nodeinfo` adds what the
+daemon derives so a page never shows a value the air will not see: `long_name` and
+`short_name` with `[device] name` standing in (`name_from_device` says when it is),
+`slot_resolved`, `interval_min_s`, the `role` number the published `User` carries,
+and the `channel` hash it travels in. The node id and the public key are **not**
+here — they come from the key file, and they are `GET /api/status`'s `identity`
+block to report.
 
 ### The slot editor
 
@@ -461,6 +540,152 @@ The same fact appears per frame: a snoop row that no armed key opened and that t
 published default did not open either carries `"tried_default": true`. That is the
 difference between "no key here" and "not the public channel", and it is only ever
 true when the key is armed.
+
+### Identity broadcasts — `[mc_advertise]` and `[nodeinfo]`
+
+Two routes, one body shape, one set of rules — because they are the same feature on
+two airs: an opt-in, timer-driven transmit of a **signed** frame that identifies
+*this radio*. `POST /api/config/adverts` writes `[mc_advertise]` (a MeshCore advert;
+fact 23 — the only MeshCore TX a peer can attribute to us). `POST
+/api/config/nodeinfo` writes `[nodeinfo]` (a Meshtastic `NODEINFO_APP` broadcast,
+which since firmware 2.8 is the only way to appear in someone's node list at all:
+`NodeDB::refusesUnsignedIdentity`). Neither exists unless the operator turns it on,
+and both take a key **path** rather than a key — which is why these routes may read
+and write the file and still never serve a secret.
+
+```sh
+# Off, and nothing else.
+curl -s -X POST localhost:8080/api/config/adverts -H 'content-type: application/json' \
+     -d '{"action":"disable"}' | jq '.data | {changed, restart_required, note}'
+
+# MeshCore refuses a nameless advert, so `enable` may carry that one field.
+curl -s -X POST localhost:8080/api/config/adverts -H 'content-type: application/json' \
+     -d '{"action":"enable","name":"rustrepeater bench"}'
+
+# Values. `action` is optional and defaults to "set".
+curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' \
+     -d '{"interval_s":21600,"slot":"longfast-us"}' | jq '.data | {changed, diff, planned}'
+```
+
+| field | `/api/config/adverts` | `/api/config/nodeinfo` |
+| --- | --- | --- |
+| `action` | `set` (default) \| `enable` \| `disable` | same |
+| `enabled` | `set` only | same |
+| `interval_s` | 60 s … 30 d (the table's own default is 7200) | 3600 s … 30 d (default 14 400) |
+| `name` | the MeshCore node name; needed to enable unless the file already has one | refused — that is this route's other half |
+| `long_name` / `short_name` | refused | ≤ 24 / ≤ 4 UTF-8 bytes |
+| `slot` | a MeshCore slot in the plan | a Meshtastic slot in the plan |
+| `key` | the seed file's path | the seed file's path |
+
+* **`enable` and `disable` write `enabled` and nothing else.** A body that also
+  retunes the interval or moves the identity key while switching the schedule off is
+  two intents in one request, and the second would be invisible in the note; the
+  refusal names the fields to drop, or to send with `"action": "set"`. `name` is the
+  one field `enable` accepts, because MeshCore cannot be enabled without it —
+  "advertise, as this name" is a single intent.
+* **A field the other table owns is refused, not ignored**, with a sentence naming
+  the route that takes it. Both routes accept both name shapes for exactly this
+  reason: the alternative is serde's list of one candidate.
+* **Names are refused, never trimmed into something else.** MeshCore's
+  `isValidName` forbids `[ ] \ : , ? *` and its advert data **strips** them, so
+  accepting one would mean the file says a name and the air carries another;
+  `advert_api::check_advert_name` refuses instead, at 31 bytes for the same reason
+  (MeshCore truncates there, so the tail would be invisible). Meshtastic's caps are
+  firmware's — 24 bytes for `long_name`, 4 for `short_name` — and a name we could
+  not broadcast whole is worse than a refused request. An empty value of any of them
+  is refused: omit the field to keep the file's own, or the default.
+* **`interval_s` has a floor per air** (`ADVERT_MIN_INTERVAL_S` 60,
+  `NODEINFO_MIN_INTERVAL_S` 3600) and one 30-day ceiling (`MAX_INTERVAL_S`): a signed
+  identity frame more often than the floor is channel filler, and 30 days is `off`
+  with extra steps. The route refuses first, in `plan()`, quoting the range and the
+  default the file would have used; `Config::validate` holds the same floor for a file
+  edited by hand, so startup refuses what the route refused.
+* **`slot` is judged by `Config::validate`, not by a lookup here** — which means it
+  is judged *when the table is enabled*, because that is when the air matters. An
+  advert aimed at a Meshtastic slot, or a nodeinfo aimed at a MeshCore one, is a 400
+  that names the slots which are the right air (fact 30's deafness, this time pointed
+  at TX), and so is either one naming a slot the plan has no row for. While the table
+  is still off the same value is **written**: an operator about to add the MeshCore
+  slot should not have to do it in two requests. A moved `slot` on a `[nodeinfo]` no
+  plan row matches earns one `warnings` line saying the schedule will not run until
+  the plan gains it; a value that did not move earns nothing.
+* **Enabling `[nodeinfo]` inherits `[channel]`'s requirements.** The published `User`
+  is encrypted like every other Meshtastic send, so a candidate with no `[channel]` is
+  refused — there would be no hash for its header and no key for its payload — and a
+  `psk_b64` that does not decode is refused at the same point. That is the one
+  key-shaped check `Config::validate` still makes, and it can only fire when this table
+  is enabled: key usability otherwise belongs to startup, which is where a placeholder
+  PSK in a committed example gets its warning.
+* **In a `[[radios]]` fabric both tables must name `slot`** while enabled: each radio
+  would otherwise default to *its own* first slot on that air and put one identity out
+  N times, which is a self-inflicted duplicate.
+* **`key` is a filesystem path.** It is served back on purpose — an operator needs to
+  see which file this node's name lives in — and moving it earns a warning, because
+  the node id is derived from the key itself (MeshCore's stamp is the public-key
+  prefix, Meshtastic's node number is `crc32(pubkey)`): peers that met this radio
+  will see a second node.
+* **`disable` on a file with no such table is not a change**: an absent block *is* the
+  default, which is disabled. That answers `200` with `changed: false` and a `note`
+  saying so, rather than reporting a change and asking for a restart over a value
+  that did not move. Nothing is written, so there is no `.bak`.
+* **Disabling adverts can be refused by the relay.** With `[mc_relay] enabled` and
+  `path_hash = "auto"`, our flood-path stamp *is* the advertising identity's key
+  prefix (fact 29), so switching adverts off would silently destroy the relay's
+  stamp. `Config::validate` refuses the resulting file, and the route answers the
+  `400` that carries — with `new_toml` and the diff, because that is the text to fix,
+  and the file is left byte-identical.
+
+The order of refusals is a decision. Body rules (`advert_api::plan`) are answered
+before the file is opened at all, so a request that cannot be honoured does not
+depend on what the file happens to say. After that, **a file that no longer parses
+is answered before any rule that reads values out of it** — that is true whatever
+this request asked for, and the alternative is a stale browser tab reading as "there
+is no `[mc_advertise]` block" while the real problem is unreadable bytes.
+
+| status | when |
+| --- | --- |
+| `400` | the body, a name, an interval, a slot, or `Config::validate` on the candidate. A validation refusal still carries `new_toml` and `diff` |
+| `409` | this run has no config file to write; the file on disk no longer parses; the table is an inline table, an array of tables, or not a table at all |
+| `500` | the write itself failed |
+
+A successful answer (`advert_api::finish`, one builder for the written path and the
+no-op path so the two cannot disagree about what their flags mean):
+
+| field | meaning |
+| --- | --- |
+| `table`, `action` | which table was written, which action was performed |
+| `written`, `backup` | the file and its `.bak`, or `null` when nothing was written |
+| `changed` | whether a value actually moved. `false` means no write and no `.bak` |
+| `restart_required` | `false` only when nothing moved **and** the run is armed from exactly this text; a file already ahead of the run has a restart pending whatever this request did |
+| `matches_running` | that same comparison, `null` when the run has no file behind it |
+| `new_toml`, `diff` | the candidate and its unified diff — **scrubbed** of every secret either text contains |
+| `warnings` | one list, in the order it is built: what `check` found in the candidate (a dwell that blinds a slot), then what the action does to the air in the operator's terms (`action_warnings` — a moved key path, a slot the plan has no row for), then the write's own note (a tightened file mode) |
+| `note` | `nothing is scheduled yet: this writes the file; restart to <what the action does>` on a write, and `the file already said this: nothing moved, and the run keeps the config it armed with` when nothing moved |
+| `planned` | the table as this file will arm it after a restart — `config_api::summary`'s own view, not a second spelling of the same four facts |
+
+`new_toml` and `diff` are scrubbed because an appended block lands at the **end** of
+the file, where a `[channel]` table written last has its `psk_b64` inside the diff's
+three context lines: without scrubbing, turning on an advert would print the PSK.
+The file gets the real bytes.
+
+**`[web] key_edits` does not gate these routes**, and that is deliberate. That gate
+exists because a PSK typed into a browser crosses the wire in cleartext; nothing here
+crosses the wire that is a secret — a name, an interval, a slot name, a path. The
+bearer token gates the write, which is the bar `POST /api/config/apply` already holds
+and that route can rewrite the whole document, keys included.
+
+**There is no `action = "remove"`.** These tables' schedules live in `[state]`'s file
+and their identity seeds beside it; deleting the block would leave both behind and
+lose the operator's name and interval with them. `disable` says what it means —
+`enabled = false`, everything else kept — and deleting a block from one's own file is
+what `/api/config/apply` is for.
+
+What the routes never do is start a schedule. They write the file and answer
+`restart_required`, like `/api/config/slots` and `/api/config/channels`: a schedule
+started mid-run would be a second owner of the transmit path, and both schedulers
+keep state that a mid-run start would silently reset — a MeshCore re-advert must
+carry a **strictly newer** timestamp or every peer drops it as a replay (fact 23),
+and a Meshtastic one must carry a fresh packet id or a peer's dupe cache eats it.
 
 ## `GET /api/events` — the live stream
 
@@ -715,6 +940,44 @@ the checkbox are held in `localStorage` (`rustrepeater.nodes.sort`,
 `rustrepeater.nodes.direct`) because "show me the nodes I can actually reach" is a
 preference, not per-run state.
 
+### The identity card (overview)
+
+The overview's **Scheduled identity** row (`ui/src/components/IdentityCard.tsx`) is
+one card with two halves — MeshCore adverts and Meshtastic nodeinfo — because the
+operator's question is one question: what name does this radio broadcast, and when
+does it say it next. An answer that omits the node, the timer or the slot cannot
+tell a silent radio from one that was never configured to speak.
+
+* **Two views, and the card says which one it is showing.** What is on air *now* is
+  `GET /api/status`'s `identity` block; the interval, slot spelling and channel the
+  run armed with come from `GET /api/config/effective`'s `mc_advertise` / `nodeinfo`.
+  Both are the **armed** config — these two tables have no `*_file` half the way
+  channels have `channels_file` — so the only view of the file is a write's own
+  `planned` answer, and the card quotes it after every write ("The file will
+  advertise every 2 h as "bench" from slot meshcore-us").
+* **`enabled: true` next to `armed: false` gets a reason**, not a tint: a monitor run
+  refuses every transmit, and a fabric radio only carries a schedule whose slot
+  belongs to that radio. Either way the card says the schedule shown will not fire.
+* **Enable collects a name when the file has none.** MeshCore drops a nameless advert
+  and `Config::validate` refuses the file, so the button becomes "Enable adverts…"
+  and opens a one-field form rather than letting the operator learn the rule from a
+  400. It prefills `[device] name` and says in the same breath that this is a
+  starting value, not a value the `[mc_advertise]` block holds — the two airs have
+  nothing to say to each other, and prefilling one from the other would put a value
+  on air the operator never connected to this table. MeshCore's name rule is checked
+  in the browser too, so a banned character is fixed before a round-trip.
+* **Every null is given a sentence.** A dash in a table of numbers reads as a zero,
+  and `role` on a MeshCore half is a real absence (adverts carry a type, not a role),
+  not a missing value. `public_key` is abbreviated in the middle with the whole value
+  one click away — it is inside every frame this node sends, so the only reason to
+  fold it is that 64 hex characters break a table cell.
+* **Nothing on this card is treated as a secret**, because nothing on it is one: `key`
+  is a filesystem path and `public_key` is on air. No value goes into a password
+  field or into `localStorage`.
+* Every write ends in one outcome notice that states `changed`, `restart_required`,
+  whether a restart was *already* pending, the `warnings`, and the paths of the file
+  and its `.bak` — a sentence per fact, so nothing is carried by the tint of the box.
+
 ### The slot editor (`/slots`)
 
 The `/slots` page is the one piece of the dashboard that *edits*: it holds the
@@ -820,4 +1083,12 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
 * No secret editor beyond a channel key. The MeshCore identity seed is minted by
   the daemon (`[mc_advertise]`), and the node id *is* the public-key prefix
   (facts 23/29) — a text field for it would be a way to silently orphan every
-  peer's view of who is talking.
+  peer's view of who is talking. The two identity routes therefore accept a
+  **path** to that seed, and `[web] key_edits` deliberately does not gate them:
+  the gate exists to stop a secret crossing a cleartext link, and no secret is in
+  those bodies. The bearer token still is.
+* No deleting an identity table over HTTP, and no editing one's schedule in place.
+  `disable` is the honest action (`enabled = false`, name and interval and key
+  path kept, `[state]`'s counters left alone); removing the block would orphan the
+  schedule state beside it, and replacing a whole file is what
+  `POST /api/config/apply` is for.

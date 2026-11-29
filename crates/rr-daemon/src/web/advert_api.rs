@@ -1,0 +1,1539 @@
+//! `POST /api/config/adverts` and `POST /api/config/nodeinfo` — the two
+//! scheduled broadcasts, switched from the dashboard.
+//!
+//! Both tables are the same shape of feature — an opt-in, timer-driven transmit
+//! of a signed frame that identifies *this* radio — so they share one module, one
+//! body shape and one set of rules. `[mc_advertise]` puts a signed MeshCore
+//! advert on air (fact 23: the only MeshCore TX a peer can attribute to us);
+//! `[nodeinfo]` puts a signed Meshtastic `NODEINFO_APP` broadcast on air, which
+//! is what makes this node appear in a Meshtastic app with a name instead of an
+//! anonymous `!hex`. Neither exists unless the operator turns it on, and both
+//! take a key *path* rather than a key — which is why this module may read and
+//! write the file and still never serve a secret.
+//!
+//! ## The rules these two routes obey
+//!
+//! * **The scan loop owns the radio.** Nothing here touches `Shared`, `engine`
+//!   or a `TxQueue`: this writes a file and answers `restart_required`, exactly
+//!   like `/api/config/slots` and `/api/config/channels`. A schedule started
+//!   mid-run would be a second owner of the transmit path, and the advert and
+//!   nodeinfo schedulers keep state (`last_ts` must be strictly increasing, fact
+//!   23) that a mid-run start would silently reset.
+//! * **The file on disk is the base**, not `api.running_text` — `apply` writes
+//!   and never reloads, so the two can disagree, and the file is the one about to
+//!   be overwritten (`slots_api::disk_text`; the same reasoning is in
+//!   `channels_api`).
+//! * **`Config::validate` is the referee.** The candidate goes through
+//!   `config_api::check`, so a MeshCore advert with no MeshCore slot, a nodeinfo
+//!   aimed at a MeshCore slot (fact 30 — that one leaves the frame on a sync word
+//!   no Meshtastic node can receive), an interval below its floor and a `slot`
+//!   that names nothing are refused here the way they are refused at startup. A
+//!   refusal is a 400 that still carries `new_toml` and the diff, because that is
+//!   the text the operator has to fix, and it leaves the file byte-identical.
+//! * **One write path.** `config_api::write_toml` owns the `.bak`, the file mode
+//!   and the single rename. Nothing in this module opens the config itself.
+//! * **No endpoint serves a key.** `key` here is a filesystem path — the reason
+//!   `[mc_advertise] key` is deliberately not in `channels_api::SECRET_HINTS` —
+//!   and it is served back so the operator can see where the identity lives. The
+//!   *values* of the document's real secrets are scrubbed out of `new_toml` and
+//!   `diff` by `channels_api::scrub`, because an appended block lands at the end
+//!   of the file, where a `[channel]` table written last has its `psk_b64` line
+//!   inside the diff's three context lines: without scrubbing, turning on an
+//!   advert would print the PSK.
+//!
+//! ## Why `[web] key_edits` does not gate these routes
+//!
+//! `channels_api` refuses a non-loopback peer because a PSK typed into a browser
+//! crosses the wire in cleartext. Nothing here crosses the wire that is a secret:
+//! a name, an interval, a slot name, a path. The bearer token gates the write,
+//! which is the same bar `POST /api/config/apply` already holds — and that route
+//! can rewrite the whole document, keys included. A stricter gate here would make
+//! the dashboard inconsistent, not the config safer.
+//!
+//! ## What is deliberately missing
+//!
+//! There is no `action = "remove"`. These tables' schedules live in `[state]`'s
+//! file and their identity seeds beside it; deleting the block would leave both
+//! behind and lose the operator's name and interval with them. `disable` says
+//! what it means — `enabled = false`, everything else kept — and deleting a block
+//! from one's own file is what `/api/config/apply` is for.
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use toml_edit::{DocumentMut, Item, Table, Value as Tv};
+
+use super::channels_api::{scrub, secrets_in};
+use super::config_api::{check, summary, write_toml};
+use super::slots_api::{disk_text, unified_diff};
+use super::Api;
+use crate::config::{Config, ADVERT_MIN_INTERVAL_S, NODEINFO_MIN_INTERVAL_S};
+
+/// The ceiling both routes accept. `interval_s` is a count of seconds the engine
+/// turns into an `Instant` offset and a wall-clock epoch for `[state]`; 30 days
+/// is already "off" with extra steps, and the toggle says off.
+const MAX_INTERVAL_S: u64 = 30 * 24 * 3600;
+
+/// Which of the two tables a request is about. Chosen by the route, never by the
+/// body: one route per table is what lets each one's messages name its own keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// `[mc_advertise]` — signed MeshCore adverts.
+    McAdvertise,
+    /// `[nodeinfo]` — signed Meshtastic `NODEINFO_APP` broadcasts.
+    NodeInfo,
+}
+
+impl Target {
+    /// The TOML table this target writes, and the key `config_api::summary`
+    /// answers the same table under.
+    fn table(self) -> &'static str {
+        match self {
+            Self::McAdvertise => "mc_advertise",
+            Self::NodeInfo => "nodeinfo",
+        }
+    }
+
+    /// The route a client must use instead for a field this table has no idea
+    /// what to do with (`name` vs `long_name`).
+    fn other_route(self) -> &'static str {
+        match self {
+            Self::McAdvertise => "/api/config/nodeinfo",
+            Self::NodeInfo => "/api/config/adverts",
+        }
+    }
+
+    fn min_interval(self) -> u64 {
+        match self {
+            Self::McAdvertise => ADVERT_MIN_INTERVAL_S,
+            Self::NodeInfo => NODEINFO_MIN_INTERVAL_S,
+        }
+    }
+
+    /// What the table's `Default` says, so the refusal of an out-of-range
+    /// interval can point at the value the file would have used.
+    fn default_interval(self) -> u64 {
+        match self {
+            Self::McAdvertise => 7200,
+            Self::NodeInfo => 14_400,
+        }
+    }
+
+    /// The table's own spelling, for messages.
+    fn label(self) -> &'static str {
+        match self {
+            Self::McAdvertise => "[mc_advertise]",
+            Self::NodeInfo => "[nodeinfo]",
+        }
+    }
+
+    /// The protocol the schedule's frames go out on, for the message that
+    /// refuses a slot of the other kind.
+    fn protocol(self) -> &'static str {
+        match self {
+            Self::McAdvertise => "meshcore",
+            Self::NodeInfo => "meshtastic",
+        }
+    }
+
+    /// The fields this route accepts, for the two messages that have to enumerate
+    /// them. One list per table, so the error and the code cannot drift.
+    fn fields(self) -> &'static str {
+        match self {
+            Self::McAdvertise => "`enabled`, `interval_s`, `name`, `slot`, `key`",
+            Self::NodeInfo => "`enabled`, `interval_s`, `long_name`, `short_name`, `slot`, `key`",
+        }
+    }
+}
+
+/// The actions `action` accepts. `set` is the default — the same convention
+/// `POST /api/config/channels` uses, and what keeps a body that only names values
+/// working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    /// `enabled = true`, nothing else.
+    Enable,
+    /// `enabled = false`, nothing else.
+    Disable,
+    /// Write whichever of the named fields the body carried.
+    Set,
+}
+
+const ACTIONS: [&str; 3] = ["enable", "disable", "set"];
+
+impl Action {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "enable" => Some(Self::Enable),
+            "disable" => Some(Self::Disable),
+            "set" => Some(Self::Set),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Enable => "enable",
+            Self::Disable => "disable",
+            Self::Set => "set",
+        }
+    }
+
+    /// The operator-facing consequence, for the note that follows a write.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Enable => "start the schedule",
+            Self::Disable => "stop the schedule",
+            Self::Set => "arm what changed",
+        }
+    }
+}
+
+/// One key this request will write into the table.
+struct Edit {
+    key: &'static str,
+    value: Tv,
+    /// The same value as the file will spell it, used to decide whether it
+    /// actually moved (see [`action_warnings`]).
+    shown: String,
+}
+
+/// One body shape for both routes, so a client that hands this route the other
+/// route's field gets a sentence naming the right route rather than serde's list
+/// of one candidate. The fields are then checked against the target by [`plan`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    interval_s: Option<u64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    long_name: Option<String>,
+    #[serde(default)]
+    short_name: Option<String>,
+    #[serde(default)]
+    slot: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// A refusal that has a status of its own.
+enum Refusal {
+    /// The body asked for something this route cannot honour: 400, untouched.
+    Bad(String),
+    /// The request is fine and the file is not: 409, untouched.
+    File(String),
+}
+
+/// `POST /api/config/adverts` — turn MeshCore adverts on or off, or set the
+/// table's values.
+pub async fn post_adverts(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
+    apply_toggle(&api, Target::McAdvertise, body)
+}
+
+/// `POST /api/config/nodeinfo` — the same three actions for the signed
+/// Meshtastic nodeinfo broadcast.
+pub async fn post_nodeinfo(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
+    apply_toggle(&api, Target::NodeInfo, body)
+}
+
+/// The whole route, for both tables.
+fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response {
+    let req: Body = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "body must be JSON with an optional \"action\" ({}) and {}'s own fields \
+                     ({}): {e}",
+                    ACTIONS.join(" | "),
+                    target.label(),
+                    target.fields(),
+                ),
+            )
+        }
+    };
+    let (action, edits) = match plan(target, &req) {
+        Ok(ok) => ok,
+        // The split is the enum's own contract, not today's reachability: `plan`
+        // reads only the body, so what it can refuse is the request (400). Were it
+        // ever to learn a rule about the file, that answer must not arrive as a
+        // complaint about the caller's JSON.
+        Err(Refusal::Bad(msg)) => return error(StatusCode::BAD_REQUEST, msg),
+        Err(Refusal::File(msg)) => return error(StatusCode::CONFLICT, msg),
+    };
+
+    let Some(path) = api.running.source.as_deref() else {
+        return error(
+            StatusCode::CONFLICT,
+            format!(
+                "this run has no config file to write: {} belongs in a file, so start the daemon \
+                 from one or edit it yourself and use POST /api/config/apply",
+                target.label()
+            ),
+        );
+    };
+    // The file on disk, not the text this run armed from: `apply` writes the file
+    // and never reloads the loop, and the file is the one about to be rewritten.
+    let base = match disk_text(api).or_else(|| api.running_text.clone()) {
+        Some(text) => text,
+        None => {
+            return error(
+                StatusCode::CONFLICT,
+                format!(
+                    "this run has no config file to write: {} belongs in a file",
+                    target.label()
+                ),
+            )
+        }
+    };
+
+    // Which refusal comes first is a decision. A file that no longer parses is the
+    // operator's config being broken, and that is true whatever this request asked
+    // for, so it is answered before any rule that reads values out of the text —
+    // including the "already off" shortcut below, which would otherwise report that
+    // a broken file has no `[mc_advertise]` block, and the name rule after it, which
+    // would answer a 400 about a field while the real problem is unreadable bytes.
+    if let Err(e) = base.parse::<DocumentMut>() {
+        return error(
+            StatusCode::CONFLICT,
+            format!(
+                "the config on disk no longer parses, so there is nothing to edit: {e}. Nothing \
+                 was written; fix the file or use POST /api/config/apply to replace it"
+            ),
+        );
+    }
+
+    // `disable` on a file with no table is not a change: an absent table *is* the
+    // default, which is disabled. Writing `enabled = false` into a file that
+    // already means it would report `changed` and ask for a restart over a value
+    // that did not move.
+    if action == Action::Disable && !has_table(&base, target.table()) {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "data": {
+                    "table": target.table(),
+                    "action": action.as_str(),
+                    "written": Value::Null,
+                    "backup": Value::Null,
+                    "changed": false,
+                    "restart_required": restart_required(api, &base, false),
+                    "matches_running": matches_running(api, &base),
+                    "new_toml": scrub_base(&base),
+                    "diff": "",
+                    "warnings": [],
+                    "note": format!(
+                        "{} is already off: the file has no [{}] block, and an absent block is \
+                         the default (disabled)",
+                        target.label(),
+                        target.table()
+                    ),
+                    "planned": summary(&api.running)
+                        .get(target.table())
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    // An enabled `[mc_advertise]` needs a name this radio can put on air: MeshCore
+    // drops a nameless advert (`onAdvertRecv`), and `Config::validate` refuses the
+    // file for the same reason. Say so **before** building a block, because the
+    // alternative is a 400 carrying a half-written `[mc_advertise]` whose only
+    // missing key is the one a peer reads first. The remedy is to send `name` with
+    // the enable; this route will not invent a name for the air to see.
+    let turning_on = action == Action::Enable || req.enabled == Some(true);
+    if turning_on && target == Target::McAdvertise {
+        let named = req.name.as_deref().is_some_and(|n| !n.trim().is_empty())
+            || file_value(&base, target.table(), "name").is_some_and(|n| !n.trim().is_empty());
+        if !named {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "MeshCore refuses a nameless advert (`onAdvertRecv`), so enabling needs a name: \
+                 send `name` in this request, or put `name` in the file's [mc_advertise] block \
+                 and enable again. Nothing was written.",
+            );
+        }
+    }
+
+    let new = match rewrite(&base, target, &edits) {
+        Ok(text) => text,
+        Err(Refusal::File(msg)) => return error(StatusCode::CONFLICT, msg),
+        Err(Refusal::Bad(msg)) => return error(StatusCode::BAD_REQUEST, msg),
+    };
+    let new = new.as_str();
+    // Everything secret in either text, longest first. The block being appended
+    // lands at the end of the document, where a `[channel]` table written last
+    // has its `psk_b64` inside the diff's context lines — so both texts are
+    // scrubbed with these values before they leave. The file gets the real bytes.
+    let secrets = secrets_in(&base, new);
+    let (changed, diff) = unified_diff(&base, new);
+
+    let (cfg, mut warnings) = match check(new) {
+        Ok(ok) => ok,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": scrub(&e, &secrets),
+                    "changed": changed,
+                    "new_toml": scrub(new, &secrets),
+                    "diff": scrub(&diff, &secrets),
+                })),
+            )
+                .into_response();
+        }
+    };
+    warnings.extend(action_warnings(target, &base, &cfg, &edits));
+
+    if !changed {
+        // Nothing moved: no `.bak`, no write, and nothing new to restart for.
+        return finish(
+            api,
+            target,
+            action,
+            Answer {
+                report: None,
+                changed,
+                diff: &diff,
+                new,
+                cfg: &cfg,
+                secrets: &secrets,
+                warnings,
+            },
+        );
+    }
+
+    // `write_toml` treats `Some(previous)` as "back this up"; an empty file has
+    // nothing to back up, and `check` above is what refuses the result.
+    let previous = (!base.is_empty()).then_some(base.as_str());
+    let report = match write_toml(std::path::Path::new(path), new, previous) {
+        Ok(report) => report,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if let Some(w) = report.warning {
+        warnings.push(w);
+    }
+    finish(
+        api,
+        target,
+        action,
+        Answer {
+            report: Some((&report.written, &report.backup)),
+            changed,
+            diff: &diff,
+            new,
+            cfg: &cfg,
+            secrets: &secrets,
+            warnings,
+        },
+    )
+}
+
+/// Everything [`finish`] needs that is not *which table* and *which action*.
+/// Bundled because the two call sites are the written path and the no-op path,
+/// and a parameter list this long is where one of them quietly starts meaning
+/// something different in the two.
+struct Answer<'a> {
+    /// `(written, backup)` once there is a write; `None` for a no-op.
+    report: Option<(&'a str, &'a str)>,
+    changed: bool,
+    diff: &'a str,
+    new: &'a str,
+    cfg: &'a Config,
+    secrets: &'a [String],
+    warnings: Vec<String>,
+}
+
+/// The answer, built once for both the written and the no-op path so the two can
+/// never disagree about what their flags mean.
+fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Response {
+    let Answer {
+        report,
+        changed,
+        diff,
+        new,
+        cfg,
+        secrets,
+        mut warnings,
+    } = got;
+    let restart = restart_required(api, new, changed);
+    let note = if changed {
+        format!(
+            "nothing is scheduled yet: this writes the file; restart to {}",
+            action.verb()
+        )
+    } else {
+        "the file already said this: nothing moved, and the run keeps the config it armed with"
+            .to_string()
+    };
+    let (written, backup) = match report {
+        Some((w, b)) => (json!(w), json!(b)),
+        None => (Value::Null, Value::Null),
+    };
+    if !changed {
+        // The coverage warnings `check` raises are about the plan, not this
+        // no-op; keeping them is honest either way, so nothing is dropped here.
+        warnings.shrink_to_fit();
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "data": {
+                "table": target.table(),
+                "action": action.as_str(),
+                "written": written,
+                "backup": backup,
+                "changed": changed,
+                "restart_required": restart,
+                "matches_running": matches_running(api, new),
+                // The candidate and the diff are what make this auditable from
+                // another machine, and they are the two texts a neighbouring
+                // `[channel]` table's value could ride in. Both scrubbed; the
+                // file is not.
+                "new_toml": scrub(new, secrets),
+                "diff": scrub(diff, secrets),
+                "warnings": warnings,
+                "note": note,
+                // The table as this file will arm it after a restart — `summary`'s
+                // own view, not a second spelling of the same four facts. What it
+                // cannot know (the node id, the public key) is `/api/status`'s
+                // `identity` block, which is the engine's to report because it
+                // reads the key file.
+                "planned": summary(cfg).get(target.table()).cloned().unwrap_or(Value::Null),
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Turn the body into the keys to write. Every refusal here happens **before the
+/// file is opened for editing**, so a body that cannot be honoured never depends
+/// on what the file happens to say.
+fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
+    let action = match req.action.as_deref() {
+        None => Action::Set,
+        Some(text) => Action::parse(text.trim()).ok_or_else(|| {
+            Refusal::Bad(format!(
+                "action must be one of {} (or omitted for `set`)",
+                ACTIONS.join(" | ")
+            ))
+        })?,
+    };
+
+    // A field the action has no business moving. The two toggle actions mean
+    // exactly one thing each; a body that also retunes the interval or moves the
+    // identity key while turning the schedule off is two intents in one request,
+    // and the second one would be invisible in the note. `name` is the one field
+    // `enable` may carry, because MeshCore cannot be enabled without it (see
+    // `advertised_name`): "advertise, as this name" is a single intent.
+    if action != Action::Set {
+        let mut extra = Vec::new();
+        for (name, present) in [
+            ("enabled", req.enabled.is_some()),
+            ("interval_s", req.interval_s.is_some()),
+            ("name", req.name.is_some() && action != Action::Enable),
+            ("long_name", req.long_name.is_some()),
+            ("short_name", req.short_name.is_some()),
+            ("slot", req.slot.is_some()),
+            ("key", req.key.is_some()),
+        ] {
+            if present {
+                extra.push(name);
+            }
+        }
+        if !extra.is_empty() {
+            return Err(Refusal::Bad(format!(
+                "action {:?} writes `enabled` and nothing else; drop {} or use \
+                 `\"action\": \"set\"` to change them",
+                action.as_str(),
+                extra.join(", ")
+            )));
+        }
+    }
+    // A field the other table owns. Both routes accept one body shape (so a client
+    // that posts the wrong name gets this sentence rather than serde's list of one
+    // candidate), and neither route may quietly ignore the other's.
+    let wrong = match target {
+        Target::McAdvertise if req.long_name.is_some() || req.short_name.is_some() => {
+            Some("`long_name`/`short_name`")
+        }
+        Target::NodeInfo if req.name.is_some() => Some("`name`"),
+        _ => None,
+    };
+    if let Some(field) = wrong {
+        return Err(Refusal::Bad(format!(
+            "{field} is not a {} key: MeshCore advert names are `name`, Meshtastic names are \
+             `long_name`/`short_name`. Use {}",
+            target.label(),
+            target.other_route()
+        )));
+    }
+
+    let mut edits = Vec::new();
+    let enabled = match action {
+        Action::Enable => Some(true),
+        Action::Disable => Some(false),
+        Action::Set => req.enabled,
+    };
+    if let Some(on) = enabled {
+        edits.push(Edit {
+            key: "enabled",
+            value: Tv::from(on),
+            shown: on.to_string(),
+        });
+    }
+    if let Some(secs) = req.interval_s {
+        if !(target.min_interval()..=MAX_INTERVAL_S).contains(&secs) {
+            return Err(Refusal::Bad(format!(
+                "{} interval_s must be between {} and {} s (got {secs}); {} s is the default. A \
+                 signed identity frame more often than once in {} s is channel filler, not \
+                 coverage",
+                target.label(),
+                target.min_interval(),
+                MAX_INTERVAL_S,
+                target.default_interval(),
+                target.min_interval(),
+            )));
+        }
+        edits.push(Edit {
+            key: "interval_s",
+            value: Tv::from(i64::try_from(secs).unwrap_or(i64::MAX)),
+            shown: secs.to_string(),
+        });
+    }
+    if let Some(name) = &req.name {
+        let name = check_advert_name(name)?;
+        edits.push(Edit {
+            key: "name",
+            value: Tv::from(name.as_str()),
+            shown: name.clone(),
+        });
+    }
+    if let Some(name) = &req.long_name {
+        let name = check_len(name, rr_meshtastic::identity::LONG_NAME_MAX, "long_name")?;
+        edits.push(Edit {
+            key: "long_name",
+            value: Tv::from(name.as_str()),
+            shown: name.clone(),
+        });
+    }
+    if let Some(name) = &req.short_name {
+        let name = check_len(name, rr_meshtastic::identity::SHORT_NAME_MAX, "short_name")?;
+        edits.push(Edit {
+            key: "short_name",
+            value: Tv::from(name.as_str()),
+            shown: name.clone(),
+        });
+    }
+    if let Some(slot) = &req.slot {
+        let slot = slot.trim();
+        if slot.is_empty() {
+            return Err(Refusal::Bad(format!(
+                "an empty \"slot\" is not a slot: omit the field to let {} use the plan's own \
+                 {:#} egress slot",
+                target.label(),
+                target.protocol()
+            )));
+        }
+        edits.push(Edit {
+            key: "slot",
+            value: Tv::from(slot),
+            shown: slot.to_string(),
+        });
+    }
+    if let Some(key) = &req.key {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(Refusal::Bad(
+                "an empty \"key\" is not a path: omit the field to keep the default beside \
+                 [state] path"
+                    .into(),
+            ));
+        }
+        // A TOML basic string cannot hold a raw newline or NUL, and a multi-line
+        // path is not a path: refuse rather than write text that will not
+        // re-parse.
+        if key.contains(['\n', '\r', '\0']) {
+            return Err(Refusal::Bad(
+                "`key` must be one filesystem path, on one line".into(),
+            ));
+        }
+        edits.push(Edit {
+            key: "key",
+            value: Tv::from(key),
+            shown: key.to_string(),
+        });
+    }
+    if action == Action::Set && edits.is_empty() {
+        return Err(Refusal::Bad(format!(
+            "`set` with nothing to set: name at least one of {}",
+            target.fields()
+        )));
+    }
+    Ok((action, edits))
+}
+
+/// MeshCore's name rule, enforced here rather than quietly applied:
+/// `Identity::isValidName` rejects `[ ] \ : , ? *` and `advert_data` **strips**
+/// them. Stripping would mean the file says one name and the air carries another
+/// — the kind of difference this project refuses to hide — and `MAX_NAME_LEN`
+/// bytes is MeshCore's own truncation point, so the rest of a longer name is not
+/// a name but an invisible tail.
+fn check_advert_name(raw: &str) -> Result<String, Refusal> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(Refusal::Bad(
+            "an empty advert name is refused by every peer (`onAdvertRecv` rejects a nameless \
+             advert): omit `name` to keep the file's own"
+                .into(),
+        ));
+    }
+    let banned: Vec<String> = name
+        .chars()
+        .filter(|c| matches!(c, '[' | ']' | '\\' | ':' | ',' | '?' | '*'))
+        .map(|c| c.to_string())
+        .collect();
+    if !banned.is_empty() {
+        return Err(Refusal::Bad(format!(
+            "MeshCore rejects these characters in a node name: {} (its `isValidName` forbids \
+             `[ ] \\\\ : , ? *`). The advert would go out with them stripped, so the name you \
+             typed would not be the name peers see",
+            banned.join(" ")
+        )));
+    }
+    if name.len() > rr_meshcore::identity::MAX_NAME_LEN {
+        return Err(Refusal::Bad(format!(
+            "a MeshCore advert name is at most {} bytes ({} here): MeshCore truncates the \
+             advertised name at that point, so the rest would be invisible",
+            rr_meshcore::identity::MAX_NAME_LEN,
+            name.len()
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// Firmware's own cap on a `User` name, refused rather than truncated: a name we
+/// could not broadcast whole is worse than a refused request.
+fn check_len(raw: &str, max: usize, field: &str) -> Result<String, Refusal> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(Refusal::Bad(format!(
+            "an empty {field} is not a name: omit the field to fall back to the default \
+             (`long_name` is `[device] name`, `short_name` is its first bytes)"
+        )));
+    }
+    if name.len() > max {
+        return Err(Refusal::Bad(format!(
+            "{field} is at most {max} UTF-8 bytes ({name:?} is {})",
+            name.len()
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// Whether the file has this table at all. An unparseable document answers
+/// `true`, because "there is no block" is a claim about a file we could not read
+/// — `rewrite` is what says what is wrong with it.
+fn has_table(text: &str, table: &str) -> bool {
+    match text.parse::<DocumentMut>() {
+        Ok(doc) => doc.as_table().contains_key(table),
+        Err(_) => true,
+    }
+}
+
+/// Move the named keys, keep every other byte.
+///
+/// A missing block is created with *all* the edits at once (`Table::new` with its
+/// own header), which is the only text this function adds; every other change is
+/// one value inside a table that already exists, rewritten in place with its own
+/// decor — so the operator's comments, the key order and the quoting style
+/// survive, and a value that did not move produces no diff line at all.
+fn rewrite(base: &str, target: Target, edits: &[Edit]) -> Result<String, Refusal> {
+    let mut doc: DocumentMut = base.parse().map_err(|e| {
+        Refusal::File(format!(
+            "the config on disk no longer parses, so there is nothing to edit: {e}"
+        ))
+    })?;
+    let table = target.table();
+    if !doc.as_table().contains_key(table) {
+        let mut t = Table::new();
+        t.set_implicit(false);
+        for Edit { key, value, .. } in edits {
+            t.insert(key, Item::Value(value.clone()));
+        }
+        doc[table] = Item::Table(t);
+        return Ok(doc.to_string());
+    }
+    if doc
+        .as_table()
+        .get(table)
+        .is_some_and(|item| item.is_inline_table())
+    {
+        return Err(Refusal::File(format!(
+            "[{table}] is written as an inline table on one line, which this endpoint will not \
+             rewrite: edit the file and use POST /api/config/apply"
+        )));
+    }
+    for Edit { key, value, .. } in edits {
+        let Some(item) = doc.as_table_mut().get_mut(table) else {
+            // `rewrite` created the block two lines up when it was missing, so the
+            // only way to get here is for the loop to have removed it — which it
+            // does not do.
+            unreachable!("[{table}] exists: created above or present in the file");
+        };
+        match item {
+            Item::Table(t) => put(t, key, value),
+            Item::ArrayOfTables(_) => {
+                return Err(Refusal::File(format!(
+                    "[[{table}]] is an array of tables, and {table} is one table: edit the file \
+                     and use POST /api/config/apply"
+                )))
+            }
+            _ => {
+                return Err(Refusal::File(format!(
+                    "[{table}] is not a table in this file, so its keys cannot be set: edit the \
+                     file and use POST /api/config/apply"
+                )))
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Move one value inside a table without disturbing the rest of the document. An
+/// existing value is rewritten where it stands and keeps its own decor — the
+/// ` = ` around it, the indentation, the comment the operator wrote beside it —
+/// so the diff moves exactly one line, and a request that repeats the file's own
+/// value produces no line at all.
+fn put(table: &mut Table, key: &str, value: &Tv) {
+    let mut new = value.clone();
+    if let Some(Item::Value(old)) = table.get_mut(key) {
+        // Whatever stood there (a bool, a number, a string), the new value wears
+        // its clothes: the line is the same line.
+        *new.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, Item::Value(new));
+}
+
+/// What the action does to the air, in the operator's terms, before the write's
+/// own notes (a tightened file mode).
+fn action_warnings(target: Target, base: &str, cfg: &Config, edits: &[Edit]) -> Vec<String> {
+    let mut out = Vec::new();
+    let moved = |key: &str| {
+        edits.iter().any(|e| {
+            e.key == key
+                && file_value(base, target.table(), key).as_deref() != Some(e.shown.as_str())
+        })
+    };
+    if moved("key") {
+        // Both airframes derive the node id *from the key*: MeshCore's path hash
+        // is the public-key prefix (fact 29) and Meshtastic's node num is the
+        // crc32 of the Curve25519 key (`NodeDB::setIDs`), so this is not a
+        // cosmetic edit.
+        out.push(format!(
+            "a new {} key file is a new identity: the node id is derived from the key itself, so \
+             peers that already met this radio will see a second node, and the old identity's \
+             schedule state no longer applies",
+            target.label()
+        ));
+    }
+    if target == Target::NodeInfo && moved("slot") {
+        // `Config::validate` refuses a nodeinfo on a MeshCore slot outright, so
+        // this only fires for a plan where the named slot *is* Meshtastic but the
+        // radio has no other reason to be on it — which is worth saying out loud.
+        if let Some(want) = cfg.nodeinfo.slot.as_deref() {
+            let plan = cfg.scan_plan();
+            if plan.iter().all(|s| s.name != want) {
+                out.push(format!(
+                    "slot {want:?} is not in this plan: the schedule will not run until the plan \
+                     has a slot by that name"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The text a key currently has in the file, when it has one and it is a string.
+/// Used only to decide whether a value moved, never served.
+fn file_value(base: &str, table: &str, key: &str) -> Option<String> {
+    let doc = base.parse::<DocumentMut>().ok()?;
+    doc.get(table)?.get(key)?.as_str().map(str::to_string)
+}
+
+fn matches_running(api: &Api, text: &str) -> Option<bool> {
+    api.running_text.as_deref().map(|t| t == text)
+}
+
+/// Whether a restart is needed to make `new` the armed config. `false` only when
+/// nothing moved **and** the run is armed from exactly this text; a file that was
+/// already ahead of the run has a restart pending whatever this request did.
+fn restart_required(api: &Api, new: &str, changed: bool) -> Value {
+    match api.running_text.as_deref() {
+        Some(t) => json!(changed || t != new),
+        None => json!(true),
+    }
+}
+
+/// The no-write path's `new_toml`: the file as it stands, with its secrets cut.
+fn scrub_base(base: &str) -> String {
+    let secrets = secrets_in(base, base);
+    scrub(base, &secrets)
+}
+
+fn error(status: StatusCode, msg: impl AsRef<str>) -> Response {
+    (status, Json(json!({"ok": false, "error": msg.as_ref()}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Shared;
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A two-slot plan (Meshtastic + MeshCore) with a real channel key, because
+    /// `[mc_advertise]` needs a MeshCore slot to advertise on, `[nodeinfo]` needs
+    /// the Meshtastic one, and both need a file to write. `[channel]` comes
+    /// **last** on purpose: an appended block lands right after it, so the diff's
+    /// context lines are the PSK's lines — the exact exposure the module's
+    /// scrubbing exists to close. `__DIR__` becomes a directory only this run
+    /// uses, so `[state] path` — and therefore the default identity key path
+    /// beside it — cannot collide with another test or with a real key in
+    /// `~/.config/rustrepeater`.
+    const BASE: &str = r#"[device]
+name = "rustrepeater bench"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "advert-api"
+
+[slot]
+name = "longfast-us"
+protocol = "meshtastic"
+freq_hz = 906875000
+sf = 11
+bw_khz = 250
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+
+[state]
+path = "__DIR__/state.json"
+
+[web]
+listen = "127.0.0.1:0"
+
+[channel]
+name = "dmb"
+psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
+"#;
+
+    /// The PSK above, as it appears in the file: what must never appear in an
+    /// answer.
+    const PSK_B64: &str = "ZQdD5UUFw3CuuVWp0E4QpQ==";
+
+    /// A run that really was started from a file: `Api::new` reads `running_text`
+    /// back from `Config::source`, and these routes write that file, so both
+    /// halves can only be tested by having one.
+    struct Run {
+        path: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl Run {
+        fn new(text: &str) -> Self {
+            let preferred = PathBuf::from("/tmp/opencode");
+            let root = if preferred.is_dir() {
+                preferred
+            } else {
+                std::env::temp_dir()
+            };
+            let dir = root.join(format!(
+                "rr-advertapi-{}-{}",
+                std::process::id(),
+                RUNS.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create the run's directory");
+            let path = dir.join("cfg.toml");
+            std::fs::write(&path, text.replace("__DIR__", &dir.display().to_string()))
+                .expect("write the config file");
+            Self { path, dir }
+        }
+
+        fn api(&self) -> Arc<Api> {
+            let cfg = crate::config::load(&self.path).expect("the file loads and validates");
+            let shared = Arc::new(Shared::new("web", vec![]));
+            shared.set_monitor(false);
+            Arc::new(Api::new(
+                shared,
+                &cfg,
+                cfg.web
+                    .resolve_token()
+                    .expect("a fixture with no token is a usable one"),
+            ))
+        }
+
+        /// A run with no file behind it, the way a `[[radios]]` fabric's derived
+        /// config has none.
+        fn api_without_file() -> Arc<Api> {
+            let mut cfg: Config =
+                toml::from_str(&BASE.replace("__DIR__", "/tmp/opencode")).unwrap();
+            cfg.validate().expect("the fixture validates");
+            cfg.source = None;
+            let shared = Arc::new(Shared::new("web", vec![]));
+            Arc::new(Api::new(shared, &cfg, None))
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.path).expect("read the file back")
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn post(api: &Arc<Api>, target: Target, body: &str) -> (StatusCode, Value) {
+        let resp = match target {
+            Target::McAdvertise => {
+                post_adverts(
+                    State(api.clone()),
+                    axum::body::Bytes::from(body.to_string()),
+                )
+                .await
+            }
+            Target::NodeInfo => {
+                post_nodeinfo(
+                    State(api.clone()),
+                    axum::body::Bytes::from(body.to_string()),
+                )
+                .await
+            }
+        };
+        let (parts, body) = resp.into_parts();
+        let bytes = body.collect().await.expect("the body collects").to_bytes();
+        (
+            parts.status,
+            serde_json::from_slice(&bytes).expect("a JSON answer"),
+        )
+    }
+
+    /// The lines a diff actually moved: `+`/`-` minus the unified-diff header.
+    fn moved_lines(diff: &str) -> Vec<&str> {
+        diff.lines()
+            .filter(|l| {
+                (l.starts_with('+') || l.starts_with('-'))
+                    && !l.starts_with("+++")
+                    && !l.starts_with("---")
+            })
+            .collect()
+    }
+
+    /// MeshCore's `onAdvertRecv` drops a nameless advert and `Config::validate`
+    /// refuses the file for the same reason, so an enable that would leave the
+    /// block nameless is refused **before** the file moves: a 200 whose config the
+    /// daemon then refuses to start with is worse than a refusal, and a 400 that
+    /// carries a half-written `[mc_advertise]` would advertise a name the operator
+    /// never chose. Meshtastic's `[nodeinfo]` has no such rule (`long_name`
+    /// defaults to `[device] name`), so the same enable there still writes.
+    #[tokio::test]
+    async fn enabling_a_nameless_advert_is_refused_and_writes_nothing() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"enable"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let err = v["error"].as_str().unwrap();
+        assert!(err.contains("name"), "{err}");
+        assert!(err.contains("onAdvertRecv"), "{err}");
+        assert_eq!(run.text(), before, "nothing was written");
+        assert!(
+            !run.text().contains("[mc_advertise]"),
+            "no half-built block: {}",
+            run.text()
+        );
+
+        // The same refusal for a `set` that turns it on with no name anywhere.
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"enabled":true}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(run.text(), before);
+
+        // And not for the route whose name has a default.
+        let (status, v) = post(&api, Target::NodeInfo, r#"{"action":"enable"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], json!(true));
+        let cfg: Config = toml::from_str(&run.text()).unwrap();
+        assert!(cfg.nodeinfo.enabled, "{:?}", run.text());
+    }
+
+    #[tokio::test]
+    async fn enable_creates_a_block_the_daemon_would_start_with() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"enable","name":"bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], json!(true));
+        assert_eq!(d["written"], json!(run.path.display().to_string()));
+        assert_eq!(d["restart_required"], json!(true));
+        assert_eq!(d["matches_running"], json!(false), "the file moved");
+        let on_disk = run.text();
+        let cfg: Config = toml::from_str(&on_disk).unwrap();
+        assert!(cfg.mc_advertise.enabled, "the block is enabled: {on_disk}");
+        assert_eq!(
+            cfg.mc_advertise.interval_s, 7200,
+            "an enabled block with no interval keeps the default"
+        );
+        assert_eq!(
+            cfg.mc_advertise.name.as_deref(),
+            Some("bench"),
+            "the name that came with the enable is on air: {on_disk}"
+        );
+        assert!(
+            on_disk.contains("[mc_advertise]"),
+            "a real header, not a dotted key at the top of the file: {on_disk}"
+        );
+        assert_eq!(d["planned"]["enabled"], json!(true), "{d}");
+        assert!(d["diff"].as_str().unwrap().contains("+enabled"), "{d}");
+        assert!(d["backup"].is_string(), "a `.bak` was kept: {d}");
+    }
+
+    #[tokio::test]
+    async fn disabling_a_missing_table_writes_nothing_and_asks_for_no_restart() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"disable"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], json!(false));
+        assert_eq!(d["written"], Value::Null);
+        assert_eq!(d["backup"], Value::Null);
+        assert_eq!(
+            d["restart_required"],
+            json!(false),
+            "a value that did not move cannot need a restart: {d}"
+        );
+        assert!(d["note"].as_str().unwrap().contains("already off"), "{d}");
+        assert_eq!(run.text(), before, "no block was appended");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_moves_no_value_writes_nothing() {
+        let armed =
+            format!("{BASE}\n[mc_advertise]\nenabled = true\ninterval_s = 900\nname = \"bench\"\n");
+        let run = Run::new(&armed);
+        let api = run.api();
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"set","enabled":true,"interval_s":900,"name":"bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], json!(false), "{v}");
+        assert_eq!(v["data"]["diff"].as_str(), Some(""));
+        assert_eq!(v["data"]["written"], Value::Null);
+        assert_eq!(
+            run.text(),
+            armed.replace("__DIR__", &run.dir.display().to_string()),
+            "the file is byte-identical, quoting and all"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_toggle_the_air_could_not_carry_is_a_400_that_carries_the_text() {
+        // No MeshCore slot in the plan: `validate` refuses an advert with nowhere
+        // to go, and the refusal must still show the text to fix.
+        let mt_only = BASE.replace(
+            r#"
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+"#,
+            "",
+        );
+        let run = Run::new(&mt_only);
+        let api = run.api();
+        let before = run.text();
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"set","enabled":true,"name":"bench","interval_s":900}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["changed"], json!(true), "the text really did change");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("no slot has protocol"),
+            "the refusal says why: {}",
+            v["error"]
+        );
+        let new = v["new_toml"].as_str().expect("the text to fix");
+        assert!(new.contains("[mc_advertise]"), "{new}");
+        assert!(
+            !new.contains(PSK_B64),
+            "the refusal is scrubbed too:\n{new}"
+        );
+        assert!(v["diff"].is_string());
+        assert_eq!(run.text(), before, "a refusal leaves the file alone");
+    }
+
+    #[tokio::test]
+    async fn the_toggle_never_serves_the_channel_key_that_sits_next_to_it() {
+        // `[channel]` is the last table in the fixture, so the appended block
+        // lands directly after the `psk_b64` line: the diff's context is the PSK.
+        let run = Run::new(BASE);
+        let api = run.api();
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"action":"set","enabled":true,"long_name":"bench","short_name":"RPT"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = v["data"].as_object().unwrap();
+        assert!(
+            !moved_lines(v["data"]["diff"].as_str().unwrap())
+                .iter()
+                .any(|l| l.contains("psk_b64")),
+            "the PSK line is context, and context is scrubbed:\n{}",
+            v["data"]["diff"]
+        );
+        for key in ["new_toml", "diff"] {
+            let text = d[key].as_str().unwrap();
+            assert!(!text.contains(PSK_B64), "{key} leaked the PSK:\n{text}");
+            assert!(
+                text.contains("[redacted]"),
+                "{key} should show that a value was there:\n{text}"
+            );
+        }
+        // The file itself keeps the real key: scrubbing is about the answer.
+        assert!(run.text().contains(PSK_B64));
+
+        // A key *path* is not a secret and stays visible: it is how the operator
+        // finds the identity file.
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"action":"set","key":"~/mynode.key"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(v["data"]["new_toml"]
+            .as_str()
+            .unwrap()
+            .contains("~/mynode.key"));
+        assert_eq!(v["data"]["planned"]["key"], json!("~/mynode.key"));
+    }
+
+    #[tokio::test]
+    async fn a_name_the_air_would_rewrite_is_refused_before_the_file_moves() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+        let long = "0123456789012345678901234567890123456789";
+        for body in [
+            r#"{"action":"set","name":"bad[name]"}"#.to_string(),
+            r#"{"action":"set","name":"a,b"}"#.to_string(),
+            r#"{"action":"set","name":"  "}"#.to_string(),
+            format!(r#"{{"action":"set","name":"{long}"}}"#),
+        ] {
+            let (status, v) = post(&api, Target::McAdvertise, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {v}");
+        }
+        assert_eq!(run.text(), before, "nothing was written for a refused name");
+    }
+
+    #[tokio::test]
+    async fn an_interval_outside_its_range_is_refused_and_says_the_floor() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+        let (status, v) = post(&api, Target::NodeInfo, r#"{"interval_s":60}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains(&NODEINFO_MIN_INTERVAL_S.to_string()),
+            "{}",
+            v["error"]
+        );
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"interval_s":59}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains(&ADVERT_MIN_INTERVAL_S.to_string()),
+            "{}",
+            v["error"]
+        );
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"interval_s":999999999999}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(run.text(), before, "a refused interval writes nothing");
+
+        // And a legal one on both tables does write.
+        let (status, v) = post(&api, Target::NodeInfo, r#"{"interval_s":3600}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(run.text().contains("interval_s = 3600"), "{}", run.text());
+    }
+
+    #[tokio::test]
+    async fn each_route_names_the_other_when_handed_its_field() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"short_name":"RP"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"]
+            .as_str()
+            .unwrap()
+            .contains("/api/config/nodeinfo"));
+        let (status, v) = post(&api, Target::NodeInfo, r#"{"name":"bench"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("/api/config/adverts"));
+    }
+
+    #[tokio::test]
+    async fn a_toggle_action_writes_enabled_and_nothing_else() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"action":"enable","long_name":"sneaky"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("long_name"));
+        assert!(!run.text().contains("sneaky"));
+
+        // And the plain enable works, leaving `[device] name` as the name.
+        let (status, v) = post(&api, Target::NodeInfo, r#"{"action":"enable"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let cfg: Config = toml::from_str(&run.text()).unwrap();
+        assert!(cfg.nodeinfo.enabled);
+        assert!(cfg.nodeinfo.long_name.is_none(), "the name stays derived");
+        assert_eq!(cfg.nodeinfo.long_name_for(&cfg), "rustrepeater bench");
+        assert_eq!(v["data"]["planned"]["name_from_device"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn moving_the_identity_key_is_a_warning_because_it_moves_the_node_id() {
+        let armed = format!(
+            "{BASE}\n[mc_advertise]\nenabled = true\nname = \"bench\"\nkey = \"~/one.key\"\n"
+        );
+        let run = Run::new(&armed);
+        let api = run.api();
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"key":"~/two.key"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let warnings = v["data"]["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("new identity")),
+            "{warnings:?}"
+        );
+
+        // The same value again: not a warning and not a change, because the file
+        // already holds it.
+        let run2 = Run::new(&run.text());
+        let api2 = run2.api();
+        let (status, v) = post(&api2, Target::McAdvertise, r#"{"key":"~/two.key"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], json!(false));
+        assert!(v["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| !w.as_str().unwrap().contains("new identity")));
+    }
+
+    #[tokio::test]
+    async fn a_run_with_no_file_of_its_own_is_refused_with_a_remedy() {
+        let api = Run::api_without_file();
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"enable"}"#).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("/api/config/apply"));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_no_longer_parses_is_a_conflict_not_a_rewrite() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        // The run is armed from a good config; the file has since been broken.
+        std::fs::write(&run.path, "[mc_advertise\nenabled = true\n").unwrap();
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"enable"}"#).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("no longer parses"));
+        assert!(run.text().contains("[mc_advertise\n"), "untouched");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_action_and_an_empty_set_are_both_refused() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        for body in [
+            r#"{"action":"toggle"}"#,
+            r#"{"action":"set"}"#,
+            r#"{"protocol":"meshtastic"}"#,
+            r#"not json at all"#,
+        ] {
+            let (status, v) = post(&api, Target::McAdvertise, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {v}");
+        }
+        assert!(!run.text().contains("mc_advertise"), "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn an_edit_keeps_the_operators_own_bytes_everywhere_else() {
+        // A comment on the block, a comment on a value, and a key order the
+        // operator chose: `toml_edit` must move one value and leave the rest.
+        let shaped = format!(
+            "{BASE}\n# the bench's own identity\n[mc_advertise]\nname = \"bench\" # ours\n\
+             interval_s = 900\nenabled = true\n"
+        );
+        let run = Run::new(&shaped);
+        let api = run.api();
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"interval_s":1800}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let on_disk = run.text();
+        assert!(on_disk.contains("# the bench's own identity"), "{on_disk}");
+        assert!(
+            on_disk.contains("# ours"),
+            "the untouched line's comment: {on_disk}"
+        );
+        assert!(on_disk.contains("name = \"bench\""), "{on_disk}");
+        assert!(on_disk.contains("interval_s = 1800"), "{on_disk}");
+        // And the diff is one line each way, because only one line moved.
+        let diff = v["data"]["diff"].as_str().unwrap();
+        assert_eq!(
+            moved_lines(diff),
+            vec!["-interval_s = 900", "+interval_s = 1800"],
+            "{diff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_set_that_names_several_keys_creates_a_block_with_all_of_them() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"enabled":true,"interval_s":7200,"long_name":"bench repeater","short_name":"RPT","slot":"longfast-us"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let on_disk = run.text();
+        let cfg: Config = toml::from_str(&on_disk).unwrap();
+        assert!(cfg.nodeinfo.enabled, "{on_disk}");
+        assert_eq!(cfg.nodeinfo.interval_s, 7200);
+        assert_eq!(cfg.nodeinfo.long_name_for(&cfg), "bench repeater");
+        assert_eq!(cfg.nodeinfo.short_name_for(&cfg), "RPT");
+        assert_eq!(
+            cfg.nodeinfo.slot_of(&cfg),
+            Some(0),
+            "the named Meshtastic slot"
+        );
+        // A name over firmware's cap is refused, not truncated into the file.
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"long_name":"0123456789012345678901234"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(!run.text().contains("0123456789012345678901234"));
+    }
+
+    #[tokio::test]
+    async fn a_slot_outside_the_plan_is_written_and_warned_about_once() {
+        // `Config::validate` refuses a `[nodeinfo]` on a *MeshCore* slot, but it
+        // cannot refuse a name the plan simply has no row for: the operator may be
+        // about to add it. So the route writes it and says what it means — and says
+        // it once, because a value that did not move is not a warning.
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v) = post(&api, Target::NodeInfo, r#"{"slot":"elsewhere"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], json!(true), "{v}");
+        let warned: Vec<&str> = v["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        assert!(
+            warned
+                .iter()
+                .any(|w| w.contains("elsewhere") && w.contains("not in this plan")),
+            "{warned:?}"
+        );
+        assert!(
+            run.text().contains(r#"slot = "elsewhere""#),
+            "{}",
+            run.text()
+        );
+
+        // The same request again: the file already says it, so nothing moves and
+        // the notice has nothing to warn about.
+        let api = run.api();
+        let (status, v) = post(&api, Target::NodeInfo, r#"{"slot":"elsewhere"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], json!(false), "{v}");
+        assert!(
+            !v["data"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("not in this plan")),
+            "{v}"
+        );
+    }
+}

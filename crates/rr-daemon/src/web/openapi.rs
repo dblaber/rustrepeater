@@ -393,6 +393,77 @@ pub fn doc(token_required: bool) -> Value {
                 "409": {"description": "No config file to write; `name_mismatch` (Meshtastic `set` under a different name); `ambiguous_channel` (the name appears twice); `no_such_channel` (rename/remove of a name the file does not have); `name_taken` (rename onto an existing name)", "content": {"application/json": {"schema": error}}}
             }}}),
         ),
+        (
+            "/api/config/adverts",
+            json!({"post": {
+            "summary": "Switch MeshCore adverts on or off — the identity this radio advertises",
+            "description": "`[mc_advertise]` puts a **signed** MeshCore advert on air on a timer: the only MeshCore transmission a peer can attribute to this node (an un-advertised relayer is invisible by name). `enable` and `disable` write `enabled` and nothing else; `set` (the default when `action` is omitted) writes whichever of `interval_s`, `name`, `slot` and `key` the body carried. The table's `key` is a **path** to the ed25519 seed, not a key — which is why this route may serve it back while no endpoint serves a PSK. Nothing is scheduled by this call: it writes the file and answers `restart_required`, because a schedule started mid-run would reset `last_ts`, and MeshCore drops an advert that is not strictly newer than the last one it heard from us.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["enable", "disable", "set"], "default": "set", "description": "Absent means `set`. `enable`/`disable` refuse any other field in the body rather than ignoring it. There is no `remove`: an absent block already means off, and deleting it would lose the name and interval with the schedule state still beside it."},
+                    "enabled": {"type": "boolean", "description": "`set` only: the same thing `enable`/`disable` write."},
+                    "interval_s": {"type": "integer", "minimum": 60, "description": "Seconds between adverts. At least 60 (an advert more often than that is channel filler) and at most 2592000. Default 7200."},
+                    "name": {"type": "string", "description": "The advertised node name. MeshCore's `isValidName` forbids `[ ] \\ : , ? *` and truncates at 31 bytes, so a name either of those would change is refused here rather than written and silently rewritten on air."},
+                    "slot": {"type": "string", "description": "Which slot the advert leaves from. Must be a MeshCore slot; a `[[radios]]` fabric must name one, because one identity must not be advertised N times."},
+                    "key": {"type": "string", "description": "Path to the ed25519 seed file (created 0600 if missing). Served back — it is a path. Changing it changes the **node id**, which is the public key's first byte, so peers will see a second node."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "table": {"type": "string", "examples": ["mc_advertise"]},
+                    "action": {"type": "string", "enum": ["enable", "disable", "set"], "description": "Echoed, so a client that sent no action can see what ran."},
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The config path, or null when nothing moved."},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The `.bak` `write_toml` kept; null with no write."},
+                    "changed": {"type": "boolean", "description": "False when the file already said this: no `.bak`, no write, no line of diff."},
+                    "restart_required": {"type": "boolean", "examples": [true]},
+                    "matches_running": {"type": ["boolean", "null"], "description": "Whether the file still says what the live run armed with. False is a pending restart."},
+                    "new_toml": {"type": "string", "description": "The candidate, with every secret the document holds redacted: an appended block lands next to `[channel] psk_b64`, and diff context would otherwise carry the PSK."},
+                    "diff": {"type": "string", "description": "Unified diff against the file on disk, redacted the same way."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "What the change does to the air: a new key file is a new identity, a slot outside the plan will not run the schedule, plus the write's own notes (a tightened file mode)."},
+                    "note": {"type": "string", "description": "What has to happen next, in one line: a write needs a restart, a no-op does not, and `disable` of a file with no block says it was already off."},
+                    "planned": {"anyOf": [{"$ref": "#/components/schemas/McAdvertise"}, {"type": "null"}], "description": "The table as the file will arm it after a restart — `GET /api/config`'s own view. The node id and public key are not here: they are `/api/status`'s `identity` block, because only the engine reads the key file."}
+                }})),
+                "400": {"description": "An unknown `action`, a field that belongs to `/api/config/nodeinfo`, a field beside `enable`/`disable`, an `interval_s` outside its range, a name MeshCore would strip or truncate, or a candidate `Config::validate` refuses — a MeshCore advert with no MeshCore slot in the plan. A refusal carries `new_toml` and `diff`, because that is the text to fix, and leaves the file untouched", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write (a derived `[[radios]]` config), or the file on disk no longer parses, or `[mc_advertise]` is written in a shape this endpoint will not rewrite (an inline table, an array of tables)", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
+            "/api/config/nodeinfo",
+            json!({"post": {
+            "summary": "Switch the signed Meshtastic nodeinfo broadcast on or off",
+            "description": "`[nodeinfo]` puts a signed `NODEINFO_APP` broadcast on air on a timer, which is what makes this node appear in a Meshtastic app as a named node instead of an anonymous `!hex`. The signature is XEdDSA over the Curve25519 key in `key`, and **that key decides the node id**: firmware's `NodeDB::setIDs` takes `!crc32(public_key)`, so enabling this transmits as that id and the daemon says so at startup. Same shape and same rules as `/api/config/adverts`: `enable`/`disable` write `enabled` alone, `set` writes what the body named, the file is written and `restart_required` is answered, and nothing is scheduled mid-run. The frame goes out on the slot named by `slot` (default: the plan's Meshtastic egress) with the key `POST /api/config/channels` manages — there is no per-send channel here.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["enable", "disable", "set"], "default": "set", "description": "Absent means `set`; `enable`/`disable` refuse any other field beside them."},
+                    "enabled": {"type": "boolean", "description": "`set` only."},
+                    "interval_s": {"type": "integer", "minimum": 3600, "description": "Seconds between broadcasts. At least 3600 — nodeinfo is routing data, not chat, and Meshtastic's own nodeinfo rate is hours — and at most 2592000. Default 14400."},
+                    "long_name": {"type": "string", "description": "The name shown in apps: at most 24 UTF-8 bytes (firmware's cap), refused rather than truncated. Defaults to `[device] name`."},
+                    "short_name": {"type": "string", "description": "The short name: at most 4 bytes. Defaults to the leading bytes of the long name."},
+                    "slot": {"type": "string", "description": "Which slot it leaves from. Must be a Meshtastic slot: a MeshCore slot's sync word cannot receive a Meshtastic frame in either direction. A `[[radios]]` fabric must name one."},
+                    "key": {"type": "string", "description": "Path to the Curve25519 private key (created 0600 if missing). Served back: a path, not a secret. Changing it changes the node id."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "table": {"type": "string", "examples": ["nodeinfo"]},
+                    "action": {"type": "string", "enum": ["enable", "disable", "set"]},
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "changed": {"type": "boolean"},
+                    "restart_required": {"type": "boolean", "examples": [true]},
+                    "matches_running": {"type": ["boolean", "null"]},
+                    "new_toml": {"type": "string", "description": "The candidate, secrets redacted (a `[channel] psk_b64` next to the appended block is diff context)."},
+                    "diff": {"type": "string"},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string"},
+                    "planned": {"anyOf": [{"$ref": "#/components/schemas/NodeInfo"}, {"type": "null"}], "description": "`GET /api/config`'s view of the table the file now holds: names, the resolved slot, the key path. Node id and public key are `/api/status`'s `identity` block."}
+                }})),
+                "400": {"description": "An unknown `action`, a field that belongs to `/api/config/adverts`, an `interval_s` outside its range, a name over firmware's cap, or a candidate `Config::validate` refuses — a nodeinfo aimed at a MeshCore slot, or a plan with no Meshtastic slot to send on", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write, or the file on disk no longer parses, or `[nodeinfo]` is written in a shape this endpoint will not rewrite", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
     ] {
         for (verb, op) in ops.as_object().expect("operations") {
             let mut entry = paths
@@ -588,6 +659,43 @@ pub fn doc(token_required: bool) -> Value {
                             "rx_window_ms": {"type": "integer", "description": "dwell - airtime: where a frame may start and still be heard."},
                             "coverage_pct": {"type": "number", "description": "rx_window / cycle: the share of the scan cycle this slot can hear."},
                             "blind": {"type": "boolean", "description": "True when the dwell cannot hold a modelled frame at all."}
+                        }
+                    }
+                }
+            },
+            "McAdvertise": {
+                "type": "object",
+                "description": "The `[mc_advertise]` schedule **as the file holds it** — what a write arms after a restart. The node id and public key are not here: only the engine reads the key file, and it reports them in `/api/status`'s `identity` block.",
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "name": {"type": "string", "description": "The advertised node name."},
+                    "type": {"type": "integer", "description": "MeshCore advert type: 2 is a repeater."},
+                    "interval_s": {"type": "integer", "description": "Seconds between signed adverts."},
+                    "slot": {"type": ["string", "null"], "description": "The slot the file names; null means the plan's MeshCore egress."},
+                    "key": {"type": "string", "description": "Path to the ed25519 seed file. It is a path, not a key, so this endpoint may serve it."}
+                }
+            },
+            "NodeInfo": {
+                "type": "object",
+                "description": "The `[nodeinfo]` schedule **as the file holds it**, with what the daemon derives beside it so a page never shows a value the air will not see.",
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "long_name": {"type": "string"},
+                    "short_name": {"type": "string"},
+                    "name_from_device": {"type": "boolean", "description": "The names came from `[device] name`, not from this table."},
+                    "interval_s": {"type": "integer"},
+                    "interval_min_s": {"type": "integer", "description": "The floor the schedule refuses to go below, so a form can say why a smaller value is refused."},
+                    "slot": {"type": ["string", "null"], "description": "The slot the file names; null means the plan's Meshtastic egress."},
+                    "slot_resolved": {"type": ["string", "null"], "description": "The slot the frame will actually leave from."},
+                    "key": {"type": "string", "description": "Path to the Curve25519 private key. A path, not a key."},
+                    "role": {"type": "string", "description": "The role the published `User` claims, which is `[relay] role`."},
+                    "role_number": {"type": "integer", "description": "That role as firmware's number: CLIENT 0, ROUTER 2, ROUTER_LATE 11."},
+                    "channel": {
+                        "type": ["object", "null"],
+                        "description": "Which channel the frame carries: the single `[channel]` row, and the hash its key answers when it decodes.",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "hash": {"type": ["string", "null"], "description": "Hex channel hash, null when the key does not decode."}
                         }
                     }
                 }

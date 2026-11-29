@@ -74,6 +74,21 @@ fn marker_for(v: &toml::Value) -> toml::Value {
     toml::Value::Table(marker)
 }
 
+/// The same URL with its `user:password@` authority removed, when it has one.
+///
+/// `[mqtt] url` is the one *non-secret-named* key whose value can be a secret:
+/// `mqtt://sue:hunter2@broker:1883` carries the broker credentials in the same
+/// string as the host, and the hint list matches key names, not values. Only the
+/// authority is rewritten — a scrubbed URL is still the useful fact, so the
+/// operator can see which broker is configured.
+fn credentials_in(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let (_, host) = authority.rsplit_once('@')?;
+    Some(format!("{scheme}://{host}{tail}"))
+}
+
 /// Replace secret-looking values in a parsed TOML document, collecting the paths
 /// it touched so the client can see what it is *not* being shown.
 fn redact(v: &mut toml::Value, path: &str, out: &mut Vec<String>) {
@@ -92,6 +107,21 @@ fn redact(v: &mut toml::Value, path: &str, out: &mut Vec<String>) {
                     out.push(here);
                     *child = marker_for(child);
                     continue;
+                }
+                if k.eq_ignore_ascii_case("url") && !empty {
+                    if let toml::Value::String(s) = child {
+                        if let Some(scrubbed) = credentials_in(s) {
+                            out.push(here);
+                            let mut marker = toml::map::Map::new();
+                            marker.insert(
+                                "redacted".into(),
+                                toml::Value::String("credentials".into()),
+                            );
+                            marker.insert("url".into(), toml::Value::String(scrubbed));
+                            *child = toml::Value::Table(marker);
+                            continue;
+                        }
+                    }
                 }
                 redact(child, &here, out);
             }
@@ -896,6 +926,46 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert!(
             redacted.contains(&"channel.psk_b64".to_string())
                 && redacted.contains(&"mc_channels[0].secret_b64".to_string()),
+            "{redacted:?}"
+        );
+    }
+
+    #[test]
+    fn a_url_with_credentials_loses_them_and_keeps_the_host() {
+        // `url` is not a secret-looking key name, so this is the one value the
+        // name-based rule would miss — and `[mqtt] url` is exactly where an
+        // operator might paste `mqtt://user:pw@host`, because every other client
+        // takes credentials that way. The host must survive: it is what the
+        // operator is troubleshooting.
+        let text = format!(
+            "{WITH_SECRETS}\n[mqtt]\nenabled = true\nurl = \"mqtt://sue:hunter2@broker.example:1883\"\n"
+        );
+        let mut doc = text.parse::<toml::Value>().unwrap();
+        let mut redacted = Vec::new();
+        redact(&mut doc, "", &mut redacted);
+        let json = serde_json::to_value(&doc).unwrap();
+        let shown = json.to_string();
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("sue:"), "{shown}");
+        assert_eq!(json["mqtt"]["url"]["redacted"], "credentials");
+        assert_eq!(
+            json["mqtt"]["url"]["url"], "mqtt://broker.example:1883",
+            "the host is the useful part"
+        );
+        assert!(redacted.contains(&"mqtt.url".to_string()), "{redacted:?}");
+
+        // A password-less URL is not redacted at all: hiding nothing would make
+        // `redacted` mean "this field was looked at", which is not a fact.
+        let plain = format!(
+            "{WITH_SECRETS}\n[mqtt]\nenabled = true\nurl = \"mqtt://broker.example:1883\"\n"
+        );
+        let mut doc = plain.parse::<toml::Value>().unwrap();
+        let mut redacted = Vec::new();
+        redact(&mut doc, "", &mut redacted);
+        let json = serde_json::to_value(&doc).unwrap();
+        assert_eq!(json["mqtt"]["url"], "mqtt://broker.example:1883");
+        assert!(
+            !redacted.iter().any(|p| p.ends_with(".url")),
             "{redacted:?}"
         );
     }

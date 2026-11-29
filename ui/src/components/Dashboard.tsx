@@ -2,6 +2,7 @@ import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch } fr
 import { StatCard } from "./StatCard";
 import { SlotCard } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
+import { IdentityCard } from "./IdentityCard";
 import { usePoll } from "../hooks/usePoll";
 import { get, type Effective, type Status } from "../api";
 import { useToken } from "../context/TokenContext";
@@ -16,10 +17,14 @@ function Row({ label, hint }: { label: string; hint?: string }) {
 
 export function Dashboard() {
   const { token } = useToken();
-  const { data, error } = usePoll<Status>(() => get<Status>("/api/status", token), 2000, [token]);
+  const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status", token), 2000, [token]);
   // Fabric-ness is a config fact, not a runtime one — ask the config once per
   // poll window rather than infer it from a slot count or a zero-valued counter.
-  const { data: effective } = usePoll<Effective>(() => get<Effective>("/api/config/effective", token), 5000, [token]);
+  const { data: effective, refresh: refreshConfig } = usePoll<Effective>(
+    () => get<Effective>("/api/config/effective", token),
+    5000,
+    [token],
+  );
   const now = useNow();
 
   if (error && !data) {
@@ -42,6 +47,12 @@ export function Dashboard() {
   const stats = data.stats;
   const dutyPctRadio = dutyPct(data.duty.used_ms, data.duty.budget_ms);
   const isFabric = effective?.fabric ?? false;
+  // `identity.next_epoch` is a deadline on the *daemon's* clock, so a countdown
+  // against the browser's can be wrong by whatever the two differ by — and a
+  // countdown that reads "in 3 h" when the frame leaves in 40 s is worse than no
+  // countdown, because it is checkable and wrong. `/api/status` answers `now`
+  // from the same stamp it computed the deadline with, so that is the clock.
+  const clock = data.now ?? now;
 
   return (
     <>
@@ -81,6 +92,18 @@ export function Dashboard() {
       <div className="slot-grid">
         {data.slots.map((slot) => <SlotCard key={slot.name} slot={slot} />)}
       </div>
+
+      <Row label="Scheduled identity" hint="the signed frames this radio broadcasts as itself" />
+      <IdentityCard
+        identity={data.identity}
+        effective={effective}
+        monitor={data.monitor}
+        now={clock}
+        reload={() => {
+          refresh();
+          refreshConfig();
+        }}
+      />
 
       <Policy effective={effective} />
     </>
@@ -174,8 +197,8 @@ function Policy({ effective }: { effective: Effective | null }) {
               note={
                 advert?.enabled
                   ? advert.slot
-                    ? `from slot ${advert.slot}`
-                    : "from the first MeshCore slot in the plan"
+                    ? `from slot ${advert.slot} · the card above is the switch`
+                    : "from the first MeshCore slot in the plan · the card above is the switch"
                   : "an un-advertised relay is counted by peers but never named"
               }
             />

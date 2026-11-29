@@ -160,14 +160,10 @@ export interface Effective {
     max_hops: number;
     path_hash: string | null;
   } | null;
-  mc_advertise: {
-    enabled: boolean;
-    name: string | null;
-    slot: string | null;
-    interval_s: number;
-    type: string;
-    key: string | null;
-  } | null;
+  mc_advertise: McAdvertiseView | null;
+  /** The Meshtastic twin of `mc_advertise`: `[nodeinfo]`, the signed `User`
+   * broadcast. Optional because a daemon older than that table omits it. */
+  nodeinfo?: NodeInfoView | null;
   bridge: {
     enabled: boolean;
     mt_shift: boolean;
@@ -316,7 +312,15 @@ export interface Status {
   events: number;
   stats: Stats;
   slots: SlotRow[];
+  /** The two scheduled identity frames this run puts on air. Optional because a
+   * daemon older than the block omits it; absent is not "both are off". */
+  identity?: IdentityView;
   duty: { used_ms: number; budget_ms: number };
+  /** Unix second the daemon stamped this answer. A countdown measured against a
+   * clock the daemon never saw drifts with the browser: `identity.next_epoch`
+   * and the RX-lamp comparison are both computed on the daemon's clock, so where
+   * this is present it wins over `Date.now()`. */
+  now?: number;
 }
 
 export interface LogEvent {
@@ -776,4 +780,199 @@ export async function postChannel(token: string | null, body: ChannelWrite): Pro
     token,
   );
   return unwrap(parsed) as ChannelWriteResult;
+}
+
+/* ── Scheduled identity (MeshCore adverts, Meshtastic nodeinfo) ───────────── */
+
+/**
+ * The two tables that put a **signed frame identifying this radio** on air on a
+ * timer. Both are file writes with the same three actions and the same answer,
+ * and both take a key **path** rather than a key — which is why these routes may
+ * serve their whole answer back while no endpoint serves a PSK.
+ */
+export type IdentityTable = "mc_advertise" | "nodeinfo";
+
+/** `enable`/`disable` write `enabled` and nothing else; `set` (the default when
+ * `action` is omitted) writes whichever fields the body named. */
+export type IdentityAction = "enable" | "disable" | "set";
+
+/** `effective.mc_advertise` — `[mc_advertise]` as the run armed it. */
+export interface McAdvertiseView {
+  enabled: boolean;
+  /** The advertised node name. MeshCore drops a nameless advert, so an enabled
+   * table without one is refused at startup, not silently renamed. */
+  name: string | null;
+  /** MeshCore's advert **type** (`repeater`, `chat`) — not a Meshtastic role. */
+  type: string;
+  interval_s: number;
+  slot: string | null;
+  /** Path to the ed25519 seed file. A path, never the seed. */
+  key: string | null;
+}
+
+/** `effective.nodeinfo` — `[nodeinfo]`, with the values the daemon derives from
+ * it so the page never shows a name the air will not see. */
+export interface NodeInfoView {
+  enabled: boolean;
+  long_name: string;
+  short_name: string;
+  /** True when `long_name` is `[device] name` standing in, not a name this block
+   * authored. It has to be said: presenting an inherited value as an authored one
+   * is a claim the config never made. */
+  name_from_device: boolean;
+  interval_s: number;
+  /** The floor the server refuses anything under (3600 s). */
+  interval_min_s: number;
+  slot: string | null;
+  /** The slot it actually leaves from, when `slot` names none. */
+  slot_resolved: string | null;
+  key: string | null;
+  role: string;
+  role_number: number;
+  /** The channel the frame carries, and the hash its header will hold. Null with
+   * no `[channel]` row; `hash` null when that row's key does not decode. */
+  channel: { name: string; hash: string | null } | null;
+}
+
+/**
+ * One airframe's identity as the engine reports it (`GET /api/status`'s
+ * `identity`). Every field is nullable because a table that is off, or a derived
+ * per-radio config with no slot on this air, has no node id and no timer — and a
+ * blank that means "not configured" must not look like one that means "unknown".
+ */
+export interface IdentitySide {
+  enabled: boolean;
+  /** `false` with `enabled` true means this run cannot transmit it: a monitor
+   * run, or a fabric radio whose slot belongs to another board. That distinction
+   * is the answer to "why is nothing going out", so it is never collapsed into
+   * `enabled`. */
+  armed: boolean;
+  node_id: string | null;
+  name: string | null;
+  /** MeshCore adverts have no short name; the field stays absent rather than
+   * holding a truncation the protocol never sends. */
+  short_name: string | null;
+  interval_s: number;
+  /** Broadcasts put on air, counted across restarts. */
+  sent: number;
+  /** Unix second the next is due; null when nothing is scheduled. */
+  next_epoch: number | null;
+  slot: string | null;
+  /** The `DeviceConfig.Role` number the published `User` carries. MeshCore
+   * adverts have no roles, so its side leaves this null. */
+  role: number | null;
+  /** `"slot"` when the table names `slot`, `"plan"` when it takes the plan's own
+   * egress for this airframe. Note the vocabulary: the slot views spell the same
+   * idea `relay` in `role_source`. */
+  slot_source: string | null;
+  channel: string | null;
+  /** A number, not hex text: `0x78` answers `120`. */
+  channel_hash: number | null;
+  /** Path to the identity key file. Never its contents. */
+  key: string | null;
+  /** Hex Curve25519 public key, Meshtastic only: it is inside every `User` we
+   * send, so serving it discloses nothing. */
+  public_key: string | null;
+}
+
+export interface IdentityView {
+  meshtastic: IdentitySide;
+  meshcore: IdentitySide;
+}
+
+/** The `set` fields of `POST /api/config/adverts`. */
+interface AdvertSet {
+  enabled?: boolean;
+  /** 60 s … 30 days; the server refuses outside that and says what the floor is. */
+  interval_s?: number;
+  name?: string;
+  slot?: string;
+  key?: string;
+}
+
+/** The `set` fields of `POST /api/config/nodeinfo`. */
+interface NodeInfoSet {
+  enabled?: boolean;
+  /** 3600 s … 30 days. */
+  interval_s?: number;
+  long_name?: string;
+  short_name?: string;
+  slot?: string;
+  key?: string;
+}
+
+/**
+ * `POST /api/config/adverts`, discriminated by `action` so a caller cannot build
+ * a body the daemon would refuse: `enable`/`disable` reject every other field
+ * with a 400, so only `enable` may carry `name` — and it must, when the file has
+ * none, because MeshCore drops a nameless advert and the server refuses the
+ * enable rather than inventing a name for the air to see.
+ */
+export type AdvertWrite =
+  | { action: "enable"; name?: string }
+  | { action: "disable" }
+  | (AdvertSet & { action?: "set" });
+
+/**
+ * `POST /api/config/nodeinfo`. `enable` carries nothing: a Meshtastic nodeinfo
+ * falls back to `[device] name`, so there is no name the enable cannot do without
+ * (the asymmetry with `AdvertWrite` is MeshCore's rule, not a UI choice).
+ */
+export type NodeInfoWrite =
+  | { action: "enable" }
+  | { action: "disable" }
+  | (NodeInfoSet & { action?: "set" });
+
+/** The facts both answers carry. Neither route retunes a live run. */
+interface IdentityWriteBase {
+  action: IdentityAction;
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  /** Always true on a write: the schedule arms at the next start. */
+  restart_required: boolean;
+  matches_running: boolean | null;
+  /** The candidate text and its diff, secret-scrubbed by the server. Not rendered
+   * by the dashboard — see `ChannelWriteResult` for why a page does not paint
+   * server-supplied document text it cannot verify is masked. */
+  new_toml: string;
+  diff: string;
+  warnings: string[];
+  note: string | null;
+}
+
+export interface AdvertWriteResult extends IdentityWriteBase {
+  table: "mc_advertise";
+  /** The table as the **file** will arm it after a restart — the only view that
+   * knows about a write this run has not loaded. */
+  planned: McAdvertiseView | null;
+}
+
+export interface NodeInfoWriteResult extends IdentityWriteBase {
+  table: "nodeinfo";
+  planned: NodeInfoView | null;
+}
+
+export type IdentityWriteResult = AdvertWriteResult | NodeInfoWriteResult;
+
+/** One adverts write. JSON only, like every other write route. */
+export async function postAdvertWrite(token: string | null, body: AdvertWrite): Promise<AdvertWriteResult> {
+  const parsed = await raw(
+    "/api/config/adverts",
+    { method: "POST", body: JSON.stringify(body) },
+    token,
+  );
+  return unwrap(parsed) as AdvertWriteResult;
+}
+
+export async function postNodeInfoWrite(
+  token: string | null,
+  body: NodeInfoWrite,
+): Promise<NodeInfoWriteResult> {
+  const parsed = await raw(
+    "/api/config/nodeinfo",
+    { method: "POST", body: JSON.stringify(body) },
+    token,
+  );
+  return unwrap(parsed) as NodeInfoWriteResult;
 }

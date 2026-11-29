@@ -1125,7 +1125,10 @@ fn quoted(s: &str) -> String {
 
 /// Every secret-looking string value in either text, longest first so a value
 /// that happens to contain another is scrubbed in one piece.
-fn secrets_in(base: &str, new: &str) -> Vec<String> {
+///
+/// `pub(crate)` because `advert_api` serves candidate text and diffs the same
+/// way and must not keep a second copy of this rule (or of [`SECRET_HINTS`]).
+pub(crate) fn secrets_in(base: &str, new: &str) -> Vec<String> {
     let mut out = Vec::new();
     for text in [base, new] {
         if let Ok(doc) = text.parse::<toml_edit::DocumentMut>() {
@@ -1188,7 +1191,7 @@ fn collect_value(key: &str, value: &toml_edit::Value, out: &mut Vec<String>) {
 /// Replace every secret value in a text with [`REDACTED`]. The quotes around it
 /// stay, because the value was inside them: `psk_b64 = "[redacted]"` still reads
 /// as TOML, which matters for a `new_toml` someone will read line by line.
-fn scrub(text: &str, secrets: &[String]) -> String {
+pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_string();
     for secret in secrets {
         out = out.replace(secret.as_str(), REDACTED);

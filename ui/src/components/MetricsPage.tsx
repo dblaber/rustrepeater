@@ -449,7 +449,7 @@ export function MetricsPage() {
       <div className="section-title">
         <h2>Slots</h2>
         <span className="hist-label">
-          the window above, and since the run started
+          armed plan and rebroadcast role · the window above, and since the run started
         </span>
         <span className="rule" />
       </div>
@@ -488,7 +488,11 @@ export function MetricsPage() {
                           role <b>{s.role.replace(/_/g, " ")}</b>
                           {s.role_source === "relay"
                             ? " — takes [relay] role; the window is drawn from it"
-                            : " — this slot’s own role key"}
+                            : s.role_source === "slot"
+                              ? " — this slot’s own role key"
+                              : // A role with no provenance is still the role in force, but
+                                // the page may not name a source the daemon did not answer.
+                                " — source not reported"}
                         </>
                       ) : (
                         // MeshCore answers no role, so the row says what that air is

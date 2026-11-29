@@ -17,6 +17,7 @@
 //! a token is refused by [`Config::validate`] — this API serves the config file
 //! (redacted) and can ask for a transmit.
 
+mod advert_api;
 mod assets;
 mod channels_api;
 mod config_api;
@@ -77,6 +78,12 @@ pub const ROUTES: &[(&str, Method)] = &[
     // text back for a separate apply — a key generated here must never travel
     // to the client at all.
     ("/api/config/channels", Method::POST),
+    // The two scheduled broadcasts, switched from the dashboard: `[mc_advertise]`
+    // (signed MeshCore adverts, fact 23) and `[nodeinfo]` (signed Meshtastic
+    // nodeinfo). Both write the one config file and answer `restart_required`;
+    // neither serves a key, because `key` in those tables is a path.
+    ("/api/config/adverts", Method::POST),
+    ("/api/config/nodeinfo", Method::POST),
 ];
 
 /// What a handler may reach: the engine's views, the config it is running, the
@@ -221,6 +228,12 @@ pub fn router(api: Arc<Api>) -> Router {
             get(slots_api::get_slots).post(slots_api::post_slots),
         )
         .route("/config/channels", post(channels_api::post_channel))
+        // The two scheduled broadcasts. Both write the config file and answer
+        // `restart_required`; neither touches `Shared`, because the scan loop owns
+        // the radio and a schedule started mid-run would be a second owner of the
+        // transmit path (see `web/advert_api.rs`).
+        .route("/config/adverts", post(advert_api::post_adverts))
+        .route("/config/nodeinfo", post(advert_api::post_nodeinfo))
         .route_layer(auth);
     Router::new()
         .route("/", get(index))

@@ -29,17 +29,20 @@ const isRx = (kind: string) => kind.startsWith("rx-") || kind.startsWith("dec-")
  *
  * - `tx` is the on-air receipt (`on air slot … mode=… irq=…`), the moment the
  *   queued frame left, and the only kind logged for a relay.
- * - `mc-adv` is logged only on the `Ok` arm of `emit_frame`, so it is on air too.
+ * - `mc-adv` and `nodeinfo` are the two identity broadcasts, logged only on the
+ *   `Ok` arm of `emit_frame`, so the frame is on air when they appear. A repeater
+ *   that announces itself has to be seen to do it: an advert the operator cannot
+ *   see a lamp light for is indistinguishable from one that never left.
  * - `tx-mt`/`tx-mc`/`bridge` are the *decision* to forward (`mc fwd`, `bridge ->
  *   slot`) and include the lines that decided NOT to send (`mc fwd skip`,
- *   `bridge drop`). `tx-err`, `tx-refused` and `mc-adv-err` are attempts that
- *   failed. Lighting a lamp for any of those would make it lie, so none of them
- *   count here — the caption says so instead.
+ *   `bridge drop`). `tx-err`, `tx-refused`, `mc-adv-err` and `nodeinfo-err` are
+ *   attempts that failed. Lighting a lamp for any of those would make it lie, so
+ *   none of them count here — the caption says so instead.
  *
  * A peer's copy of our frame arrives as `rx-mc` (we heard it), so it lights RX,
  * which is the truthful reading.
  */
-const isTx = (kind: string) => kind === "tx" || kind === "mc-adv";
+const isTx = (kind: string) => kind === "tx" || kind === "mc-adv" || kind === "nodeinfo";
 
 /**
  * Live air activity: one lamp for what the radio hears, one for what we put on
@@ -131,7 +134,7 @@ export function AirActivity() {
             className={`air-led tx${lit(totals.lastTx) ? " hot" : ""}`}
             title={
               streaming
-                ? `tx, mc-adv — the frame left this radio (a decision to repeat is not yet that). ${litNote}`
+                ? `tx, mc-adv, nodeinfo — the frame left this radio (a decision to repeat is not yet that). ${litNote}`
                 : `${link}: no transmits reaching the page`
             }
           >
