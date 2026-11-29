@@ -25,6 +25,19 @@ interface EventsApi {
   hello: Hello | null;
   /** Oldest-first, capped at EVENT_CAP. Deduplicated by seq. */
   events: LogEvent[];
+  /**
+   * Everything at or below this seq was already in the daemon's log when this
+   * page started listening (0 = nothing has been classed as history yet).
+   *
+   * The buffer is deliberately a *retained* log: it seeds from REST, the WS
+   * `hello` hands out a backlog, and `[state] file` puts the previous run's tail
+   * back into the ring — so a page opened half an hour later can be handed a
+   * thousand frames that landed half an hour ago. `events` should show them;
+   * anything that reads the buffer as **what is happening now** must filter on
+   * this. It only ever moves forward, including across a reconnect or resync,
+   * because lowering it would turn frames we missed while offline into pulses.
+   */
+  liveFrom: number;
   /** Highest seq delivered so far (0 = none). */
   cursor: number;
   /** How many times the fan-out overflowed and the client fell behind. */
@@ -56,6 +69,8 @@ export function EventsProvider({ children }: { children: ReactNode }) {
   const alive = useRef(true);
   const seeded = useRef(false);
   const unauthorized = useRef(false);
+  const liveFromRef = useRef(0);
+  const [liveFrom, setLiveFrom] = useState(0);
 
   const merge = useCallback((batch: LogEvent[]) => {
     const bySeq = new Map<number, LogEvent>();
@@ -69,15 +84,34 @@ export function EventsProvider({ children }: { children: ReactNode }) {
     cursorRef.current = list.length ? list[list.length - 1].seq : 0;
   }, []);
 
+  /**
+   * Class a merged batch as history rather than as a frame that just happened.
+   *
+   * Three sources are history by construction: the REST seed, the WS `backlog`
+   * frame, and a `resync` after the fan-out overflowed. All three are *reads of
+   * the ring*, not live fan-out, and the ring can be as old as the daemon's last
+   * restart. A live push is the other arm of `onmessage`, which never calls this.
+   */
+  const asHistory = useCallback((batch: LogEvent[]) => {
+    let top = liveFromRef.current;
+    for (const e of batch) if (e.seq > top) top = e.seq;
+    if (top === liveFromRef.current) return;
+    liveFromRef.current = top;
+    setLiveFrom(top);
+  }, []);
+
   const resync = useCallback(async () => {
     try {
       const page = await get<PacketsPage>(`/api/packets?since=${cursorRef.current}&n=200`, token);
-      if (alive.current && page.events?.length) merge(page.events);
+      if (alive.current && page.events?.length) {
+        merge(page.events);
+        asHistory(page.events);
+      }
       if (alive.current) setStatus("connecting");
     } catch {
       if (alive.current) setStatus("offline");
     }
-  }, [token, merge]);
+  }, [token, merge, asHistory]);
 
   const connect = useCallback(() => {
     if (!alive.current || unauthorized.current) return;
@@ -102,6 +136,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
       if (kind === "backlog") {
         const batch = Array.isArray(parsed.events) ? (parsed.events as LogEvent[]) : [];
         merge(batch);
+        asHistory(batch);
         return;
       }
       if (kind === "lag") {
@@ -137,7 +172,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
     ws.onerror = () => {
       setStatus("offline");
     };
-  }, [token, merge, resync]);
+  }, [token, merge, resync, asHistory]);
 
   // A 401 anywhere (seed, poll, WS) means the token is not accepted. Tear the
   // loop down — the shell renders the gate from the same event. The token
@@ -169,6 +204,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
           if (!cancelled && page.events?.length) {
             const oldestFirst = [...page.events].reverse();
             merge(oldestFirst);
+            asHistory(oldestFirst);
           }
         } catch {
           // A 401 surfaces through the status poll/token gate; the WS
@@ -183,7 +219,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [token, connect, merge]);
+  }, [token, connect, merge, asHistory]);
 
   const clear = useCallback(() => {
     bufferRef.current = [];
@@ -194,8 +230,8 @@ export function EventsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<EventsApi>(
-    () => ({ status, hello, events, cursor, lagged, truncated, resync, clear }),
-    [status, hello, events, cursor, lagged, truncated, resync, clear],
+    () => ({ status, hello, events, liveFrom, cursor, lagged, truncated, resync, clear }),
+    [status, hello, events, liveFrom, cursor, lagged, truncated, resync, clear],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

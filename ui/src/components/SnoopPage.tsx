@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { RefreshCw, Eraser, KeyRound, AlertTriangle } from "lucide-react";
+import { RefreshCw, Eraser, KeyRound, AlertTriangle, Radio, ArrowDownToLine } from "lucide-react";
 import { useSnoop, RETENTION_CHOICES, RETENTION_UNLIMITED } from "../hooks/useSnoop";
+import { useFollowScroll, countUnseen } from "../hooks/useFollowScroll";
 import { relative } from "../format";
 import { useNow } from "../hooks/useNow";
 import type { SnoopEntry } from "../api";
@@ -37,7 +38,16 @@ function hashHex(b: number): string {
  * is a different fact from hearing nothing (AGENTS fact 21) — so the view names
  * which of the reasons it is rather than dropping the row.
  */
+/** Why a row has no text. The two airframes answer this differently, and the
+ * sentence has to be the one this airframe can honestly say: a Meshtastic frame
+ * names its channel by a hash no key alone predicts, a MeshCore group text says
+ * which channel it is on in its own payload.
+ *
+ * `tried_default` is the difference between "no key here" and "not the public
+ * channel": the published default of this airframe was tried and did not open it
+ * either. It is only ever true when that key is armed. */
 function whyNotText(e: SnoopEntry): string {
+  const also = e.tried_default ? ", and the published default key does not open it either" : "";
   if (e.protocol === "meshcore" && e.kind === "advert") {
     return "advert — the identity is claimed by the sender, this daemon does not verify the signature";
   }
@@ -45,12 +55,12 @@ function whyNotText(e: SnoopEntry): string {
     if (e.channel) return `channel ${e.channel} matched but the MAC check failed`;
     return e.channel_hash === undefined
       ? "group text with no channel hash byte"
-      : `group text on channel ${hashHex(e.channel_hash)} — no armed MeshCore channel opens it`;
+      : `group text on channel ${hashHex(e.channel_hash)} — no armed MeshCore channel opens it${also}`;
   }
   if (e.channel_hash === undefined) {
     return "no header we could parse — a PHY frame, not a packet";
   }
-  return `encrypted on channel ${hashHex(e.channel_hash)} — no armed key opens it`;
+  return `encrypted on channel ${hashHex(e.channel_hash)} — no armed key opens it${also}`;
 }
 
 /**
@@ -144,6 +154,15 @@ export function SnoopPage() {
   const decoded = rows.filter((r) => r.decoded).length;
   const live = snoop.status === "live";
 
+  // Newest-first, so rows arrive at the top edge — which is also where a reader
+  // who wants them already is. The page scrolls, not a box, so the hook follows
+  // the document and compensates the offset while the view is parked: otherwise
+  // a parked reader's paragraph slides down the screen every time the air does
+  // something.
+  const newest = rows.length ? rows[0].seq : 0;
+  const follow = useFollowScroll({ edge: "top", newest });
+  const missed = follow.following ? 0 : countUnseen(visible, follow.seen, true);
+
   return (
     <>
       <div className="page-head">
@@ -151,7 +170,8 @@ export function SnoopPage() {
           <h1>Snoop</h1>
           <div className="sub">
             Every frame the receiver heard, on every slot, with the airframe, slot and channel it
-            arrived on. It updates as frames land — there is nothing to refresh.
+            arrived on. It updates as frames land and holds still while you are reading — there is
+            nothing to refresh.
           </div>
         </div>
         <span className={`snoop-state${live ? " live" : ""}`} role="status">
@@ -202,6 +222,23 @@ export function SnoopPage() {
         <div className="snoop-actions">
           <button
             type="button"
+            className={`btn sm${follow.following ? " on" : ""}`}
+            aria-pressed={follow.following}
+            onClick={follow.toggle}
+            title={
+              follow.following
+                ? "The list is at the newest row. Scroll away to read a row without the list moving under you, or click to park it here."
+                : missed > 0
+                  ? `${missed} new row${missed === 1 ? "" : "s"} above the view — go to the newest and keep following`
+                  : "Keep the list at the newest row"
+            }
+          >
+            {follow.following ? <Radio size={14} /> : <ArrowDownToLine size={14} />}
+            {follow.following ? "Following live" : "Follow live"}
+            {missed > 0 ? <span className="cnt">{missed} new</span> : null}
+          </button>
+          <button
+            type="button"
             className="btn sm ghost"
             onClick={() => void snoop.refresh()}
             title="re-read from the last row in view"
@@ -249,6 +286,11 @@ export function SnoopPage() {
         <h2>Heard traffic</h2>
         <span className="hist-label">
           newest first · {rows.length} in view · {decoded} decrypted
+          {follow.following
+            ? null
+            : missed
+              ? ` · ${missed} new above the view`
+              : " · view parked"}
         </span>
         <span className="rule" />
       </div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 import { useEvents } from "../hooks/useEvents";
 import { useNow } from "../hooks/useNow";
 import { formatNumber, relative } from "../format";
@@ -6,8 +6,19 @@ import "../styles/activity.css";
 
 /** How many marks the trail keeps. Fixed, so the strip cannot grow. */
 const TRAIL = 24;
-/** A lamp stays lit this long after the frame that lit it. */
-const LIT_S = 10;
+
+/** How long a lamp stays lit after the frame that lit it — and why two seconds.
+ *
+ * A lamp lit longer than the gap between frames can never be *seen* to go out,
+ * and "did it go out" is the only thing that tells an operator the radio is
+ * still answering. This bench's air delivers a frame every 8.5 s at the median
+ * and every 20 s at the 90th percentile (210 frames over 2 239 s), so a window
+ * of ten seconds — an earlier value here — left the RX lamp lit essentially all
+ * the time and made a healthy receiver look stuck. Two seconds is a LED's own
+ * linger: catchable in the corner of the eye, short enough that a quiet air
+ * looks quiet. It describes the page, not the chip: the radio's RX window ends
+ * with its dwell or its frame, whichever comes first. */
+const LIT_S = 2;
 
 /** A frame the radio heard: the PHY hit and the decrypt that came out of it. */
 const isRx = (kind: string) => kind.startsWith("rx-") || kind.startsWith("dec-");
@@ -32,45 +43,26 @@ const isTx = (kind: string) => kind === "tx" || kind === "mc-adv";
 
 /**
  * Live air activity: one lamp for what the radio hears, one for what we put on
- * the air, plus what the event stream this page holds has counted.
+ * the air, plus what the live event stream has delivered to this page.
  *
  * The stream is owned by <EventsProvider>; this is a second view over it, never
- * a second websocket. The pulse is keyed off `cursor`-adjacent state — the seq
- * numbers we have already accounted for — so a flash means "a frame arrived",
- * once per frame, and the counts come from the same buffer the /events console
- * renders. The lit/unlit state is clock-derived and the flash is seq-derived, so
- * a skewed client clock can dim a lamp but never invent a transmission.
+ * a second websocket. Everything here is graded by `liveFrom`, so it counts only
+ * frames that arrived *while this page was listening* — not the REST seed, not
+ * the websocket's backlog, and not the tail the daemon restored from
+ * `[state] file`. That distinction is the whole design: a page opened half an
+ * hour into a run can be handed a thousand old frames, and if those count as
+ * traffic the lamps are lit before a single thing has happened on the air.
+ *
+ * The flash is seq-derived (a new live event, once each) and the lit/unlit state
+ * is clock-derived from the event's own timestamp, so a skewed client clock can
+ * dim a lamp but never invent a frame.
  */
 export function AirActivity() {
-  const { status, events } = useEvents();
+  const { status, events, liveFrom } = useEvents();
   const now = useNow();
-  const [pulse, setPulse] = useState({ rx: 0, tx: 0 });
-  const lastSeq = useRef<number | null>(null);
 
-  useEffect(() => {
-    if (!events.length) return;
-    const baseline = lastSeq.current;
-    // The first non-empty batch is the backlog the daemon hands out when the
-    // stream opens (the REST seed, then the WS `backlog` frame): those frames
-    // landed before this page existed, so adopt them without flashing. The one
-    // exception is a single-event first batch — an idle stream whose first frame
-    // is arriving now, which is exactly what the lamp is for.
-    const fresh =
-      baseline === null
-        ? events.length === 1
-          ? events
-          : []
-        : events.filter((e) => e.seq > baseline);
-    lastSeq.current = Math.max(baseline ?? 0, events[events.length - 1].seq);
-
-    let rx = 0;
-    let tx = 0;
-    for (const e of fresh) {
-      if (isRx(e.kind)) rx += 1;
-      else if (isTx(e.kind)) tx += 1;
-    }
-    if (rx || tx) setPulse((p) => ({ rx: p.rx + rx, tx: p.tx + tx }));
-  }, [events]);
+  /** Frames that arrived while we were listening. History is not traffic. */
+  const live = useMemo(() => events.filter((e) => e.seq > liveFrom), [events, liveFrom]);
 
   const totals = useMemo(() => {
     let heard = 0;
@@ -78,7 +70,7 @@ export function AirActivity() {
     let sent = 0;
     let lastRx = 0;
     let lastTx = 0;
-    for (const e of events) {
+    for (const e of live) {
       if (isRx(e.kind)) {
         if (e.kind.startsWith("dec-")) decoded += 1;
         else heard += 1;
@@ -89,27 +81,32 @@ export function AirActivity() {
       }
     }
     return { heard, decoded, sent, lastRx, lastTx };
-  }, [events]);
+  }, [live]);
 
   // Oldest-last walking backwards, then reversed: newest at the right edge.
   const trail = useMemo(() => {
     const marks: Array<"rx" | "tx"> = [];
-    for (let i = events.length - 1; i >= 0 && marks.length < TRAIL; i -= 1) {
-      const kind = events[i].kind;
+    for (let i = live.length - 1; i >= 0 && marks.length < TRAIL; i -= 1) {
+      const kind = live[i].kind;
       if (isRx(kind)) marks.push("rx");
       else if (isTx(kind)) marks.push("tx");
     }
     return marks.reverse();
-  }, [events]);
+  }, [live]);
 
-  const live = status === "live";
-  const link = live ? "live" : status === "connecting" ? "connecting" : "reconnecting";
-  const linkTone = live ? "teal" : status === "connecting" ? "dim" : "amber";
-  const lit = (ts: number) => live && ts > 0 && now >= ts && now - ts <= LIT_S;
+  const streaming = status === "live";
+  const link = streaming ? "live" : status === "connecting" ? "connecting" : "reconnecting";
+  const linkTone = streaming ? "teal" : status === "connecting" ? "dim" : "amber";
+  // Absolute difference on purpose: a client clock a few seconds behind the
+  // daemon must not be able to keep a lamp permanently dark, which is
+  // indistinguishable from a lamp that is stuck lit. Only a live event can light
+  // one at all, and the counters do not depend on either clock.
+  const lit = (ts: number) => streaming && ts > 0 && Math.abs(now - ts) <= LIT_S;
   const pad = TRAIL - trail.length;
-  const staleNote = live
+  const staleNote = streaming
     ? ""
     : `stream ${link} — no new events reaching this page, so the lamps stay dark`;
+  const litNote = `lit for ${LIT_S} s after a frame; this bench's air delivers one every 8-20 s`;
 
   return (
     <section className="air-activity card" aria-label="Air activity">
@@ -118,13 +115,13 @@ export function AirActivity() {
           <span
             className={`air-led rx${lit(totals.lastRx) ? " hot" : ""}`}
             title={
-              live
-                ? "rx-mt, rx-mc, dec-mt, dec-mc — a frame this radio heard"
+              streaming
+                ? `rx-mt, rx-mc, dec-mt, dec-mc — a frame this radio heard. ${litNote}`
                 : `${link}: no frames reaching the page`
             }
           >
-            <span className={`air-dot${pulse.rx > 0 ? " flash" : ""}`} key={`rx-${pulse.rx}`} aria-hidden="true">
-              {pulse.rx > 0 ? <span className="air-ripple" /> : null}
+            <span className={`air-dot${totals.heard > 0 ? " flash" : ""}`} key={`rx-${totals.heard}`} aria-hidden="true">
+              {totals.heard > 0 ? <span className="air-ripple" /> : null}
             </span>
             <span className="tag">RX</span>
             <span className="cnt">{formatNumber(totals.heard)}</span>
@@ -133,13 +130,13 @@ export function AirActivity() {
           <span
             className={`air-led tx${lit(totals.lastTx) ? " hot" : ""}`}
             title={
-              live
-                ? "tx, mc-adv — the frame left this radio (a decision to repeat is not yet that)"
+              streaming
+                ? `tx, mc-adv — the frame left this radio (a decision to repeat is not yet that). ${litNote}`
                 : `${link}: no transmits reaching the page`
             }
           >
-            <span className={`air-dot${pulse.tx > 0 ? " flash" : ""}`} key={`tx-${pulse.tx}`} aria-hidden="true">
-              {pulse.tx > 0 ? <span className="air-ripple" /> : null}
+            <span className={`air-dot${totals.sent > 0 ? " flash" : ""}`} key={`tx-${totals.sent}`} aria-hidden="true">
+              {totals.sent > 0 ? <span className="air-ripple" /> : null}
             </span>
             <span className="tag">TX</span>
             <span className="cnt">{formatNumber(totals.sent)}</span>
@@ -149,7 +146,7 @@ export function AirActivity() {
         <span
           className="air-trail"
           role="img"
-          title={`the last ${TRAIL} frames, newest at the right: a tall solid mark was heard, a short outlined one is ours`}
+          title={`the last ${TRAIL} frames since this page opened, newest at the right: a tall solid mark was heard, a short outlined one is ours`}
           aria-label={`Air trace, newest at the right: ${
             trail.filter((m) => m === "rx").length
           } heard and ${trail.filter((m) => m === "tx").length} sent, of the last ${TRAIL} frames.`}
@@ -160,7 +157,7 @@ export function AirActivity() {
           })}
         </span>
 
-        <span className={`badge ${linkTone}`} title={live ? "event stream open" : staleNote}>
+        <span className={`badge ${linkTone}`} title={streaming ? "event stream open" : staleNote}>
           {link}
         </span>
       </div>
@@ -180,14 +177,16 @@ export function AirActivity() {
         <span className="sep">·</span>
         <span>last heard {relative(totals.lastRx, now)}</span>
         <span>last sent {relative(totals.lastTx, now)}</span>
-        {live ? null : <span className="air-stale">{staleNote}</span>}
+        {streaming ? null : <span className="air-stale">{staleNote}</span>}
       </div>
 
       <p className="n">
         RX flashes on a frame the radio heard, again when one decrypts. TX flashes only on the <code>on air</code>{" "}
         receipt and on an advert that left — the <code>mc fwd</code> and <code>bridge</code> lines that decide a repeat
-        are earlier and may never be followed by a transmit, so they do not light it. Counts are of the events this page
-        holds: the daemon&rsquo;s recent tail (max 1000), including frames that landed before it opened.
+        are earlier and may never be followed by a transmit, so they do not light it. A lamp goes dark {LIT_S} s after
+        the frame that lit it, so a quiet air reads as quiet. Everything on this row is what <em>this page</em> has
+        watched happen since it opened; the daemon&rsquo;s own totals for the run are the cards above and the per-minute
+        series on the metrics tab.
       </p>
     </section>
   );

@@ -109,6 +109,13 @@ export interface SlotRow {
   active: boolean;
   duty_used_ms: number;
   duty_budget_ms: number;
+  /** The Meshtastic rebroadcast role this air plays: the slot's own `role` key
+   * when it names one, else `[relay] role`. `null` for a MeshCore slot — MeshCore
+   * has no device roles, so the daemon prints none there rather than a Meshtastic
+   * default it would ignore. */
+  role: string | null;
+  /** Where `role` came from: this slot, or `[relay] role`. Null with `role`. */
+  role_source: "slot" | "relay" | null;
   signal: SignalView;
 }
 
@@ -132,8 +139,15 @@ export interface Effective {
   channels_file: ChannelRow[] | null;
   scan: string;
   cad: EffectiveCad | null;
+  /** The published default keys this run arms for RX, one half per airframe.
+   * Beside `channels`, never inside it. */
+  default_channel?: DefaultChannel;
   coverage: { cycle_ms: number; frame_bytes: number } | null;
   role: string;
+  /** The picker rows for a slot's `role`: what the daemon accepts, with the
+   * firmware behaviour each one buys. `role` above is the fallback a slot that
+   * names none takes. */
+  role_choices: Array<{ name: string; note: string }>;
   backoff_ms: number | null;
   rx_timeout_s: number;
   lbt: boolean;
@@ -181,6 +195,9 @@ export interface EffectiveSlot {
   sync_word: string;
   dwell_ms: number;
   duty_pct: number;
+  /** Per-slot Meshtastic role, as `/api/status` names it; null for MeshCore. */
+  role: string | null;
+  role_source: "slot" | "relay" | null;
   airtime_128b_ms: number;
   /** `dwell − airtime`: 0 means this slot cannot receive the modelled frame. */
   window_ms: number;
@@ -198,6 +215,51 @@ export interface ChannelKey {
   error: string | null;
   /** 16 or 32; null when the key does not decode. */
   bytes: number | null;
+  /** Meshtastic only: the file holds a **one-byte short PSK**, which is
+   * firmware's published key #n (`AQ==` is #1) rather than a secret this daemon
+   * holds — the bytes are public and the index is the whole configuration. */
+  psk_index?: number | null;
+  /** MeshCore only: `hashtag-sha256` when the row holds **no key** because a
+   * `#hashtag` channel's key is derived from its name. Anyone who can guess the
+   * name can read it, so the row says what a missing key here actually means. */
+  derived?: string | null;
+  /** What was done to the key to make it usable. The on-air hash is computed
+   * over the result, which is not the hash of the bytes that were typed, so this
+   * sentence has to be shown rather than summarised away. */
+  note?: string | null;
+}
+
+/** One half of `Effective.default_channel`: a channel key that ships in the
+ * firmware, so arming it for RX is a receiver's decision and not a break-in.
+ * `bytes` is a length and `hash` is what every frame header already carries —
+ * no endpoint serves either key. */
+export interface BuiltinChannel {
+  armed: boolean;
+  /** `false` when the file's own row *is* this key: the operator named it, so
+   * their row is the label and this object says it is not a second row. */
+  builtin: boolean;
+  name: string;
+  /** The hash this key produces where the channel is unnamed: `02` (Meshtastic)
+   * and `11` (MeshCore). A *named* Meshtastic channel that kept PSK #1 stamps a
+   * different hash — the public `LongFast` channel is `08`. */
+  hash: string;
+  /** Meshtastic only: the published short-PSK index, 1. */
+  psk_index?: number;
+  bytes: number;
+  source: string;
+  /** Always `false`: this daemon does not stamp air with a key nobody chose. */
+  is_tx_default: boolean;
+  note: string;
+}
+
+/** The published default key of each airframe, armed for RX and served
+ * **beside** `Effective.channels` rather than inside it: every row of that table
+ * is a row the editor can write, and these two are switched by
+ * `[relay] default_channel`, not by a channel write. */
+export interface DefaultChannel {
+  armed: boolean;
+  meshtastic?: BuiltinChannel;
+  meshcore?: BuiltinChannel;
 }
 
 /** One armed channel, as `GET /api/config/effective` answers it. `hash` is the
@@ -275,6 +337,18 @@ export interface Neighbour {
   snr4: number | null;
   lat: number | null;
   lon: number | null;
+  /**
+   * Relays that carried the *last* frame we heard from this node: 0 is our own
+   * antenna hearing the node itself (Meshtastic `hop_limit == hop_start`, a
+   * MeshCore advert with no flood path), anything above is somebody else's copy.
+   *
+   * `null` is a third state and not a zero: no frame from that node carried a hop
+   * count we could read. `undefined` is a fourth — a daemon older than these
+   * fields, which simply omits them.
+   */
+  hops: number | null | undefined;
+  /** Unix time of the last zero-relay hear; 0 = this node has never been direct. */
+  direct_seen: number | undefined;
 }
 
 export interface PacketsPage {
@@ -330,6 +404,9 @@ export interface SnoopEntry {
    * `snr` is already decibels (the driver's quarter-dB word is divided server-side). */
   rssi?: number;
   snr?: number;
+  /** The published default key of this airframe was tried and did not open it
+   * either — the difference between "no key here" and "not a public channel". */
+  tried_default?: boolean;
 }
 
 export interface SnoopPage {
@@ -458,6 +535,9 @@ export interface SlotDraft {
   dwell_ms?: number;
   radio?: string;
   duty_pct?: number;
+  /** This air's Meshtastic rebroadcast role. Absent means `[relay] role`; the
+   * daemon ignores it on a MeshCore slot, so the page does not offer it there. */
+  role?: string;
 }
 
 /** The derived values a file cannot state: what the slot would arm with. */
@@ -487,6 +567,11 @@ export interface SlotView {
   cr: number;
   radio: string | null;
   duty_pct: number | null;
+  /** The role the drafted plan arms for this air, and where it came from. Null
+   * for a MeshCore slot, and for a Meshtastic slot that names none when there is
+   * no file to read `[relay] role` from. */
+  role: string | null;
+  role_source: "slot" | "relay" | null;
   draft: SlotDraft;
   effective: SlotEffective;
 }
@@ -503,8 +588,9 @@ export interface SlotsData {
   frame_bytes: number;
   cycle_ms: number;
   slots: SlotView[];
-  /** Present on GET/POST; deliberately not re-typed — the /config page owns it. */
-  effective?: unknown;
+  /** The same summary `/api/config` answers, so the slot page can show the role
+   * choices and the plan-wide default without a second request. */
+  effective?: Effective;
 }
 
 export interface SlotsPreview {

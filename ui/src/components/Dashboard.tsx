@@ -101,6 +101,7 @@ function Policy({ effective }: { effective: Effective | null }) {
   if (!effective) return null;
   const relay = effective.mc_relay;
   const advert = effective.mc_advertise;
+  const roles = roleSummary(effective);
   return (
     <>
       <Row label="Runtime policy" hint="what this run armed — derived defaults included" />
@@ -131,15 +132,7 @@ function Policy({ effective }: { effective: Effective | null }) {
               v={`${effective.coverage?.cycle_ms ?? "—"} ms over ${effective.slots.length} slot(s)`}
               note={`modelled on a ${effective.coverage?.frame_bytes ?? 128} B frame — per-slot coverage is on /slots`}
             />
-            <Fact
-              k="Role"
-              v={effective.role.replace(/_/g, " ")}
-              note={
-                effective.backoff_ms != null
-                  ? `relay delay pinned to ${effective.backoff_ms} ms`
-                  : "rebroadcast delay drawn from the role's window and the SNR the frame arrived with"
-              }
-            />
+            <Fact k="Role" v={roles.v} note={roles.note} />
             <Fact
               k="LBT before TX"
               v={effective.lbt ? "on" : "off"}
@@ -227,6 +220,37 @@ function Policy({ effective }: { effective: Effective | null }) {
       </div>
     </>
   );
+}
+
+/**
+ * One line about who rebroadcasts what. `[relay] role` used to be the whole
+ * answer; a slot can now name its own, so the plan-wide value is only true when
+ * every Meshtastic air agrees with it. A MeshCore slot is left out of the list
+ * rather than shown with a Meshtastic role it would ignore — the daemon prints
+ * none there either, which is why its row answers `null`.
+ */
+function roleSummary(eff: Effective): { v: string; note: string } {
+  const plan = eff.role.replace(/_/g, " ");
+  const pinned =
+    eff.backoff_ms != null
+      ? `relay delay pinned to ${eff.backoff_ms} ms`
+      : "rebroadcast delay drawn from the role's window and the SNR the frame arrived with";
+  const mt = eff.slots.filter((s) => s.role);
+  if (mt.length === 0)
+    return {
+      v: `${plan} — no Meshtastic air in this plan`,
+      note: "MeshCore has no device roles; its forward delay is [mc_relay]",
+    };
+  const differ = mt.filter((s) => s.role !== eff.role);
+  if (differ.length === 0)
+    return {
+      v: `${plan} — all ${mt.length} Meshtastic air${mt.length > 1 ? "s" : ""}`,
+      note: pinned,
+    };
+  return {
+    v: `${plan} except ${differ.map((s) => `${s.name} ${s.role!.replace(/_/g, " ")}`).join(", ")}`,
+    note: `per-slot role is set on /slots · ${pinned}`,
+  };
 }
 
 function Fact({ k, v, note }: { k: string; v: string; note?: string }) {

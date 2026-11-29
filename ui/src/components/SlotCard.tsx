@@ -31,6 +31,23 @@ export function SlotCard({ slot }: { slot: SlotRow }) {
         <span className="chip">LDRO <b>{slot.ldro}</b></span>
         <span className="chip">sync <b>0x{slot.sync_word.toString(16).toUpperCase().padStart(4, "0")}</b></span>
         <span className="chip">preamble <b>{slot.preamble}</b></span>
+        {slot.role ? (
+          // Which role this air plays, and whether it was told to. MeshCore slots
+          // answer no role at all, so no chip appears there: MeshCore has no
+          // device roles, and printing the Meshtastic default it would ignore is
+          // a claim the daemon never made.
+          <span
+            className="chip"
+            title={
+              slot.role_source === "slot"
+                ? "this slot's own `role` key — the rebroadcast window is drawn from it"
+                : "no `role` on this slot, so it takes [relay] role"
+            }
+          >
+            role <b>{slot.role.replace(/_/g, " ")}</b>
+            {slot.role_source === "relay" ? " · plan" : ""}
+          </span>
+        ) : null}
       </div>
 
       <div className="slot-counters">

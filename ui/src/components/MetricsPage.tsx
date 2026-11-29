@@ -482,6 +482,20 @@ export function MetricsPage() {
                     <div className="hist-label">
                       dwell {ms(s.dwell_ms)} · duty {ms(s.duty_used_ms)} / {ms(s.duty_budget_ms)}
                     </div>
+                    <div className="hist-label">
+                      {s.role ? (
+                        <>
+                          role <b>{s.role.replace(/_/g, " ")}</b>
+                          {s.role_source === "relay"
+                            ? " — takes [relay] role; the window is drawn from it"
+                            : " — this slot’s own role key"}
+                        </>
+                      ) : (
+                        // MeshCore answers no role, so the row says what that air is
+                        // instead of printing the Meshtastic default it ignores.
+                        "no device role — MeshCore’s forward delay is [mc_relay]"
+                      )}
+                    </div>
                   </td>
                   <td className="num">{slotTotal(series, s.name, "rx").toLocaleString()}</td>
                   <td className="num">{slotTotal(series, s.name, "tx").toLocaleString()}</td>

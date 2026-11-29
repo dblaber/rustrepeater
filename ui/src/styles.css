@@ -218,6 +218,16 @@ input:focus-visible {
 .btn.ghost:hover { color: var(--text); }
 .btn.sm { padding: 6px 12px; min-height: 44px; font-size: 12px; border-radius: 8px; }
 .btn.icon-only { min-width: 44px; padding: 6px; }
+/* An engaged toggle — live follow today. The label and aria-pressed carry the
+   state; this only marks it at a glance, in the same tint `.snoop-state.live`
+   uses. */
+.btn.on { border-color: rgba(70, 214, 192, 0.35); color: var(--teal); }
+/* A count inside a button: the number is metadata about the action, so it stays
+   mono and quiet instead of competing with the label. */
+.btn .cnt {
+  font-family: var(--mono); font-size: 10.5px; color: var(--dim);
+  border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px;
+}
 
 .input, .textarea, select.input {
   width: 100%; font-family: var(--mono); font-size: 13px; color: var(--text);
@@ -303,6 +313,10 @@ table.data .mono { font-family: var(--mono); }
 .empty .n { color: var(--muted); margin: 4px 0; }
 .n { color: var(--muted); font-size: 13px; margin: 4px 0; max-width: 65ch; }
 .n b { color: var(--text); }
+/* Emphasis in this design system is weight, never italic, and `<em>` is the
+   element that means emphasis in prose the API cannot express — so it gets the
+   same treatment as `<b>` instead of the browser's serif holdover. */
+.n em { font-style: normal; font-weight: 650; color: var(--text); }
 
 /* ── Auth gate ─────────────────────────────────────────────────────────── */
 

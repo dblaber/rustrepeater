@@ -52,7 +52,7 @@ function uniqueName(drafts: SlotDraft[]): string {
 }
 
 function sameDraft(a: SlotDraft, b: SlotDraft): boolean {
-  const keys = ["name", "protocol", "freq_hz", "bw_khz", "sf", "cr", "preamble", "sync_word", "ldro", "dwell_ms", "radio", "duty_pct"] as const;
+  const keys = ["name", "protocol", "freq_hz", "bw_khz", "sf", "cr", "preamble", "sync_word", "ldro", "dwell_ms", "radio", "duty_pct", "role"] as const;
   return keys.every((k) => (a[k] ?? null) === (b[k] ?? null));
 }
 
@@ -242,6 +242,11 @@ export function SlotsPage() {
   const matchesRunning = data?.matches_running ?? null;
   const isFabric = data?.is_fabric === true;
   const radios = data?.radios ?? [];
+  // The role picker's rows and the fallback a slot that names none takes, both
+  // from the same summary /api/config answers: the page must not keep its own
+  // list of what a role means, or it could offer a role the daemon refuses.
+  const roleChoices = data?.effective?.role_choices ?? [];
+  const planRole = data?.effective?.role ?? null;
   const source = data?.source ?? null;
   const isPendingRestart = matchesRunning === false;
 
@@ -385,11 +390,13 @@ export function SlotsPage() {
             total={drafts.length}
             draft={draft}
             primary={i === 0}
-            fileView={fileSnapshotCurrent ? data?.slots[i]?.effective ?? null : null}
+            fileSlot={fileSnapshotCurrent ? data?.slots[i] ?? null : null}
             radios={radios}
             fabric={fabric}
             canRemove={drafts.length > 1}
             presets={presets}
+            roleChoices={roleChoices}
+            planRole={planRole}
             onChange={(patch) => updateSlot(i, patch)}
             onRemove={() => removeSlot(i)}
             onMove={(delta) => moveSlot(i, delta)}
@@ -494,17 +501,35 @@ export function SlotsPage() {
 /* ── per-slot card ──────────────────────────────────────────────────────── */
 
 function SlotCard({
-  index, total, draft, primary, fileView, radios, fabric, canRemove, presets, onChange, onRemove, onMove,
+  index,
+  total,
+  draft,
+  primary,
+  fileSlot,
+  radios,
+  fabric,
+  canRemove,
+  presets,
+  roleChoices,
+  planRole,
+  onChange,
+  onRemove,
+  onMove,
 }: {
   index: number;
   total: number;
   draft: SlotDraft;
   primary: boolean;
-  fileView: SlotView["effective"] | null;
+  /** The same slot read back from the config on disk — the "as written" strip.
+   * Null when that file is not what this run armed, because then it is not the
+   * plan being edited. */
+  fileSlot: SlotView | null;
   radios: { name: string; primary: boolean }[];
   fabric: boolean;
   canRemove: boolean;
   presets: PresetsData | null;
+  roleChoices: { name: string; note: string }[];
+  planRole: string | null;
   onChange: (patch: Partial<SlotDraft>) => void;
   onRemove: () => void;
   onMove: (delta: number) => void;
@@ -706,6 +731,64 @@ function SlotCard({
             Duty budget %
             <input className="input mono" type="number" min={1} max={100} step={1} value={draft.duty_pct ?? ""} onChange={(e) => setNum("duty_pct", e.target.value)} title="derived from the global budget when empty" />
           </label>
+          {draft.protocol === "meshcore" ? (
+            // MeshCore has no device roles: its forward delay is its own grid
+            // (`[mc_relay]`), so offering a Meshtastic role here would be a
+            // control that does nothing. A `role` the file carries on such a
+            // slot is named rather than hidden — the daemon warns about it too,
+            // and it stays in the file untouched.
+            <label className="field">Rebroadcast role
+              <span className="muted-note">
+                MeshCore has no device roles — its forward delay is `[mc_relay]`.
+                {draft.role ? ` This slot still carries role = ${draft.role}; the daemon ignores it and this page leaves it in the file.` : ""}
+              </span>
+            </label>
+          ) : (
+            (() => {
+              // A file may spell a role any way `Role::parse` accepts — `Router-Late`
+              // is a real config on disk. The select's values are the daemon's own
+              // canonical names, so the current value is matched through the same
+              // spelling rule `Role::parse` uses (trim, lowercase, ignore `-`/`_`)
+              // rather than against the raw text: a picker that fell back to "plan
+              // default" here would hide the operator's own key and the next apply
+              // would erase it. A POST writes the canonical spelling, so one
+              // normalising diff line is what an odd spelling actually buys.
+              const key = (s: string) => s.trim().toLowerCase().replace(/[-_]/g, "");
+              const raw = draft.role ?? "";
+              const current =
+                roleChoices.find((c) => key(c.name) === key(raw))?.name ?? raw;
+              return (
+                <label className="field">
+                  Rebroadcast role
+                  <select
+                    className="input"
+                    value={current}
+                    onChange={(e) => onChange({ role: e.target.value ? e.target.value : undefined })}
+                    title={
+                      roleChoices.find((c) => c.name === current)?.note ??
+                      "empty takes the plan-wide [relay] role"
+                    }
+                  >
+                    <option value="">
+                      {planRole ? `plan default — ${planRole.replace(/_/g, " ")}` : "plan default ([relay] role)"}
+                    </option>
+                    {roleChoices.map((c) => (
+                      <option key={c.name} value={c.name}>
+                        {c.name.replace(/_/g, " ")}
+                      </option>
+                    ))}
+                    {current && !roleChoices.some((c) => c.name === current) ? (
+                      // Either a spelling the daemon refuses (the POST answers 400 and
+                      // names it) or a GET that never returned the choice list. Either
+                      // way the file's own text stays visible: a control that dropped it
+                      // would edit the operator's config behind their back.
+                      <option value={current}>{current} — as written in the file</option>
+                    ) : null}
+                  </select>
+                </label>
+              );
+            })()
+          )}
           {fabric && radios.length > 1 ? (
             <label className="field">
               Radio
@@ -726,15 +809,24 @@ function SlotCard({
         </div>
       </details>
 
-      {fileView ? (
+      {fileSlot ? (
         <div className="slot-derived">
           <span className="hist-label">as written</span>
-          <span className="mono">preamble {fileView.preamble ?? `derived (${fileView.derived_preamble})`}</span>
-          <span className="mono">sync {fileView.sync_word ?? `auto (${fileView.derived_sync_word})`}</span>
-          <span className="mono">ldro {fileView.ldro ?? `auto (${fileView.derived_ldro})`}</span>
-          <span className="mono">dwell {fileView.dwell_ms} ms</span>
-          <span className="mono">{fileView.coverage_pct}% coverage</span>
-          {fileView.blind ? <span className="badge amber">blind — window 0</span> : null}
+          <span className="mono">preamble {fileSlot.effective.preamble ?? `derived (${fileSlot.effective.derived_preamble})`}</span>
+          <span className="mono">sync {fileSlot.effective.sync_word ?? `auto (${fileSlot.effective.derived_sync_word})`}</span>
+          <span className="mono">ldro {fileSlot.effective.ldro ?? `auto (${fileSlot.effective.derived_ldro})`}</span>
+          <span className="mono">dwell {fileSlot.effective.dwell_ms} ms</span>
+          {fileSlot.protocol !== "meshcore" ? (
+            // `· plan` is this row taking `[relay] role` because the slot names
+            // none; naming one here is what makes it differ from its siblings.
+            // A MeshCore row answers no role at all, so nothing is printed.
+            <span className="mono">
+              role {(fileSlot.role ?? "unknown").replace(/_/g, " ")}
+              {fileSlot.role_source === "relay" ? " · plan" : ""}
+            </span>
+          ) : null}
+          <span className="mono">{fileSlot.effective.coverage_pct}% coverage</span>
+          {fileSlot.effective.blind ? <span className="badge amber">blind — window 0</span> : null}
         </div>
       ) : null}
     </div>
@@ -758,7 +850,7 @@ function PerSlotDerived({ slots }: { slots: SlotView[] }) {
   return (
     <table className="data" style={{ marginTop: 12 }}>
       <thead>
-        <tr><th>Slot</th><th>Air</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th></tr>
+        <tr><th>Slot</th><th>Air</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Role</th></tr>
       </thead>
       <tbody>
         {slots.map((s) => (
@@ -771,6 +863,18 @@ function PerSlotDerived({ slots }: { slots: SlotView[] }) {
             <td className="mono">{s.effective.rx_window_ms} ms</td>
             <td className="mono">
               {s.effective.blind ? <span className="badge amber" style={{ fontSize: 9.5 }}>blind</span> : `${s.effective.coverage_pct}%`}
+            </td>
+            <td className="mono">
+              {s.role ? (
+                <>
+                  {s.role.replace(/_/g, " ")}
+                  {s.role_source === "relay" ? " · plan" : ""}
+                </>
+              ) : (
+                // MeshCore answers no role, so the row says which air that is
+                // rather than leaving a blank to be read as a missing value.
+                <span className="hist-label">none · MeshCore</span>
+              )}
             </td>
           </tr>
         ))}

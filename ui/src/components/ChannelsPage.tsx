@@ -8,11 +8,13 @@ import {
   getConfigState,
   getEffective,
   postChannel,
+  type BuiltinChannel,
   type ChannelProtocol,
   type ChannelRow,
   type ChannelWrite,
   type ChannelWriteResult,
   type ConfigFileState,
+  type DefaultChannel,
 } from "../api";
 import { useToken } from "../context/TokenContext";
 
@@ -197,6 +199,10 @@ export function ChannelsPage() {
   const { token } = useToken();
 
   const [rows, setRows] = useState<ChannelRow[] | null>(null);
+  /** The published default keys, read from the same `effective` answer as the
+   * rows. It is kept apart from them because it is not a table the editor
+   * writes: `[relay] default_channel` switches it, not a channel write. */
+  const [defaults, setDefaults] = useState<DefaultChannel | null>(null);
   const [file, setFile] = useState<ConfigFileState | null>(null);
   const [loadError, setLoadError] = useState<Error | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -221,6 +227,7 @@ export function ChannelsPage() {
       // replaced. Fall back to the armed view on a run with no file to read.
       fresh = eff.value?.channels_file ?? eff.value?.channels ?? [];
       setRows(fresh);
+      setDefaults(eff.value?.default_channel ?? null);
       setLoadError(null);
     } else {
       setLoadError(eff.reason instanceof Error ? eff.reason : new Error(String(eff.reason)));
@@ -459,6 +466,29 @@ export function ChannelsPage() {
                         <>
                           <span className="mono">{row.key?.bytes ?? "?"} B</span>
                           <div className="hist-label" style={{ marginTop: 2 }}>decodes</div>
+                          {/* Two kinds of "this key was not typed by you". A one-byte
+                              Meshtastic PSK is firmware's published key #n — public bytes,
+                              chosen by an index. A MeshCore `#hashtag` row holds no key at
+                              all: its secret is derived from the name. Both are said here,
+                              because a row that looks like a secret and is not one is worse
+                              than a row that admits it. */}
+                          {row.key?.psk_index != null ? (
+                            <div style={{ marginTop: 6 }}>
+                              <span className="badge dim" title="A one-byte psk_b64 is firmware’s published short PSK list: the byte is the index. The bytes are in every firmware binary.">
+                                published key #{row.key.psk_index}
+                              </span>
+                            </div>
+                          ) : null}
+                          {row.key?.derived ? (
+                            <div style={{ marginTop: 6 }}>
+                              <span className="badge amber" title="sha256(“#name”) is the key, so anyone who can guess the name can read this channel. The file holds no secret.">
+                                derived from name — not private
+                              </span>
+                            </div>
+                          ) : null}
+                          {row.key?.note ? (
+                            <div className="hist-label" style={{ marginTop: 6 }}>{row.key.note}</div>
+                          ) : null}
                         </>
                       ) : (
                         <span className="muted-note">{row.key?.error ?? "the key does not decode"}</span>
@@ -548,6 +578,8 @@ export function ChannelsPage() {
         </section>
       )}
 
+      <BuiltInChannels value={defaults} />
+
       {panel?.kind === "add" ? (
         <AddPanel
           rows={rows}
@@ -622,6 +654,107 @@ export function ChannelsPage() {
         </span>
       </footer>
     </>
+  );
+}
+
+/* ── published default keys ───────────────────────────────────────────────── */
+
+/**
+ * The two **published** default keys, as `effective.default_channel` reports
+ * them: firmware's default PSK (Meshtastic) and the `Public` group secret
+ * (MeshCore). They are shown *beside* the file's table, never inside it — these
+ * rows are not editable, are never a transmit egress, and are switched by
+ * `[relay] default_channel`, not by a channel write.
+ *
+ * Nothing here is secret material: the bytes ship in every firmware binary, and
+ * the hash is what every frame header already carries in the clear. The page
+ * still never receives them — `bytes` is a length and `source` is a citation —
+ * so the one rule this page lives by has no exception.
+ */
+function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
+  if (!value) return null;
+  const halves = [value.meshtastic, value.meshcore].filter((h): h is BuiltinChannel => !!h);
+  const armed = value.armed && halves.length > 0;
+
+  return (
+    <section className="card pad" aria-label="published default keys">
+      <div className="section-title">
+        <h2>Published default keys</h2>
+        <span className="hist-label">armed for receive only</span>
+        <span className="rule" />
+        <span className={armed ? "badge teal" : "badge dim"}>
+          {armed ? <ShieldCheck size={11} /> : <CircleSlash size={11} />}
+          {armed ? "armed" : "not armed"}
+        </span>
+      </div>
+      <p className="n" style={{ marginTop: 10 }}>
+        These keys ship inside the firmware itself. They are not rows of the file’s table:{" "}
+        <code>[relay] default_channel</code> switches them, and a transmit never signs with one.
+      </p>
+
+      {!armed ? (
+        <p className="n" style={{ marginTop: 10 }}>
+          <code>[relay] default_channel = false</code> — this run decrypts only what the file arms.
+          A frame on a public channel is counted and not read.
+        </p>
+      ) : (
+        <>
+          <table className="data" style={{ marginTop: 10 }}>
+            <thead>
+              <tr>
+                <th>Key</th>
+                <th>Hash</th>
+                <th>Length</th>
+                <th>What it can open</th>
+              </tr>
+            </thead>
+            <tbody>
+              {halves.map((row) => (
+                <tr key={row.name}>
+                  <td>
+                    <div className="mono">{row.name}</div>
+                    <div className="hist-label" style={{ marginTop: 2 }}>
+                      {row.builtin ? (
+                        <>built in · {row.source}</>
+                      ) : (
+                        <>this is a row of the file’s own table</>
+                      )}
+                    </div>
+                  </td>
+                  <td>
+                    <span className="mono">0x{row.hash}</span>
+                    <div className="hist-label" style={{ marginTop: 2 }}>frame header</div>
+                  </td>
+                  <td>
+                    <span className="mono">{row.bytes} B</span>
+                    {row.psk_index != null ? (
+                      <div className="hist-label" style={{ marginTop: 2 }}>short PSK #{row.psk_index}</div>
+                    ) : null}
+                  </td>
+                  <td>
+                    <span className="hist-label">{row.note}</span>
+                    <div style={{ marginTop: 6 }}>
+                      <span className="badge dim" title="engine::mc_send and mt_send sign with the file’s row, never with a published key">
+                        receive only
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="n" style={{ marginTop: 10 }}>
+            The two rows are not the same promise. A <b>Meshtastic</b> channel hash is derived from
+            the key <b>and</b> the channel name, and the name never travels, so this key is tried
+            against any hash nothing else covers. A <b>MeshCore</b> hash is the first byte of
+            <code> sha256(secret)</code>, so that row answers exactly one hash —{" "}
+            {value.meshcore ? <code>0x{value.meshcore.hash}</code> : "not armed"} — and nothing
+            else. A frame neither opens is a channel whose key this daemon does not hold, and the
+            snoop feed says so.
+          </p>
+        </>
+      )}
+    </section>
   );
 }
 

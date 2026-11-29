@@ -1,0 +1,69 @@
+/* Neighbours: the sort control and the one row state this table has.
+ *
+ * Colours are the tokens styles.css already defines — this file invents none.
+ * Nothing here uses a single-word class: styles.css is global, and `.empty`
+ * biting an unrelated element has already cost one layout bug (see AGENTS.md).
+ */
+
+.nodes-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 16px;
+}
+
+.nodes-bar .field {
+  min-width: 200px;
+  flex: 1 1 200px;
+  max-width: 280px;
+}
+
+.nodes-bar select {
+  min-height: 44px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 12px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.nodes-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.nodes-check input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--teal);
+  cursor: pointer;
+}
+
+/* The partition the checkbox draws is stated as numbers, so the split is a
+   count and not just a re-ordering someone has to notice. */
+.nodes-tally {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+/* The direct rows. The accent is a rule, not a tint — the word `direct` and the
+   hop count in the Last-seen cell are the state, and they survive a theme that
+   renders teal as grey. */
+table.data tbody tr.direct td:first-child {
+  box-shadow: inset 2px 0 0 var(--teal);
+}
