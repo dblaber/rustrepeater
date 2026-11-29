@@ -50,7 +50,7 @@ use serde_json::json;
 use crate::config::{Config, Mqtt, MqttAddr};
 use crate::engine::Stop;
 use crate::mqtt_proto::{self as proto, Packet, Publish};
-use crate::server::{Shared, SnoopFilter};
+use crate::server::{BusView, Shared, SnoopFilter};
 use crate::state::unix_now;
 
 /// How long a socket read may block before the loop returns to its own work. The
@@ -132,11 +132,38 @@ fn is_on_air(kind: &str) -> bool {
 /// operator sees rather than a publisher thread that silently never connects.
 pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Publisher>> {
     if !cfg.mqtt.on() {
+        // Still a row, because "the bus shows nothing" has three different causes
+        // and the page has to say which. `enabled = false` and `enabled = true`
+        // with no URL are different sentences an operator can act on.
+        shared.set_bus(bus_view_off(&cfg.mqtt));
         return Ok(None);
     }
-    let broker = cfg.mqtt.broker()?;
-    let password = cfg.mqtt.resolve_password()?;
-    let ses = Session::new(&cfg.mqtt, shared, &cfg.radio.name, cfg.fabric, stop)?;
+    let broker = match cfg.mqtt.broker() {
+        Ok(b) => b,
+        Err(e) => {
+            shared.set_bus(bus_view_off(&cfg.mqtt).with_error(&e.to_string()));
+            return Err(e);
+        }
+    };
+    let password = match cfg.mqtt.resolve_password() {
+        Ok(p) => p,
+        Err(e) => {
+            // The message names the variable, never its value, which is why it is
+            // safe to put on a status surface at all.
+            shared.set_bus(bus_view_off(&cfg.mqtt).with_error(&e.to_string()));
+            return Err(e);
+        }
+    };
+    let addr = format!("{}:{}", broker.host, broker.port);
+    let ses = Session::new(
+        &cfg.mqtt,
+        shared.clone(),
+        &cfg.radio.name,
+        cfg.fabric,
+        addr.clone(),
+        stop,
+    )?;
+    ses.shared.set_bus(ses.bus_view(false, None));
     // Every topic here is named from `ses.root`. An earlier version reached for
     // `{0}` and printed "127.0.0.1/rx": the positional index was the broker
     // host, and that is not a topic anyone can subscribe to.
@@ -176,6 +203,22 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
         radio: cfg.radio.name.clone(),
         done: done_rx,
     }))
+}
+
+/// The row a run answers when it is not publishing.
+///
+/// Three causes, three sentences, because an operator debugging "the bus shows
+/// nothing" needs the difference: `[mqtt] enabled = false`, `[mqtt] enabled` with
+/// no URL (which `Config::validate` refuses, so this is a hand-built config in a
+/// test), and a run that never had the table at all.
+fn bus_view_off(mqtt: &Mqtt) -> BusView {
+    if !mqtt.enabled {
+        return BusView::off("[mqtt] is absent or has enabled = false: this run publishes nothing");
+    }
+    if mqtt.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+        return BusView::off("[mqtt] is enabled but names no broker url");
+    }
+    BusView::off("this run is not publishing")
 }
 
 /// A running publisher, and the only way to make leaving the process and saying
@@ -219,6 +262,14 @@ struct Session {
     cfg: Mqtt,
     root: String,
     client_id: String,
+    /// `host:port`, for the bus state this session reports into `Shared`. Set by
+    /// [`start`] rather than parsed here: the URL is resolved once, on the thread
+    /// that refuses a bad one out loud.
+    broker: String,
+    /// The last connect or CONNACK failure, kept through a reconnect on purpose:
+    /// a broker that refused us at 03:00 is still the thing an operator wants to
+    /// see at 08:00, and `/api/status` is read long after the log scrolled.
+    last_error: Option<String>,
     /// This view's radio name, which is also the topic segment in a fabric.
     radio: String,
     shared: Arc<Shared>,
@@ -243,6 +294,7 @@ impl Session {
         shared: Arc<Shared>,
         radio: &str,
         shared_bus: bool,
+        broker: String,
         stop: Stop,
     ) -> Result<Self> {
         let radio = if radio.is_empty() {
@@ -258,6 +310,8 @@ impl Session {
             cfg: cfg.clone(),
             root: cfg.root_for(&radio, shared_bus),
             client_id: cfg.client_id_for(&radio, shared_bus),
+            broker,
+            last_error: None,
             radio,
             shared,
             stop,
@@ -271,7 +325,29 @@ impl Session {
         })
     }
 
-    /// Publish one message, capping the QoS 1 pipeline first if it is full.
+    /// This session's row in `Shared`, for `/api/status` and `ctl status`.
+    ///
+    /// Every field here is something this thread has *observed* \u2014 the CONNACK, the
+    /// connect failure, the DISCONNECT \u2014 and none of it is guessed by a reader that
+    /// cannot tell a refused CONNACK from a firewalled port. `publishes` is left
+    /// zero because `Shared::bus()` fills it from its own counter, so a row written
+    /// minutes ago still answers the true count.
+    fn bus_view(&self, connected: bool, note: Option<&str>) -> BusView {
+        BusView {
+            configured: true,
+            connected,
+            broker: Some(self.broker.clone()),
+            client_id: Some(self.client_id.clone()),
+            topic_root: Some(self.root.clone()),
+            qos: self.cfg.qos,
+            plaintext: self.cfg.plaintext,
+            since_epoch: connected.then(crate::state::unix_now),
+            publishes: 0, // `Shared::bus` overwrites this from the counter
+            note: note.map(str::to_string),
+            last_error: self.last_error.clone(),
+        }
+    }
+
     fn publish(
         &mut self,
         w: &mut TcpStream,
@@ -319,6 +395,10 @@ impl Session {
         w.write_all(&bytes)
             .with_context(|| format!("publishing to {topic}"))?;
         w.flush().ok();
+        // Counted only here, after the write succeeded: `/api/status`'s
+        // `mqtt.publishes` is a count of bytes the broker's socket accepted, not
+        // of decisions to publish.
+        self.shared.note_bus_publish();
         Ok(())
     }
 
@@ -771,6 +851,17 @@ fn run(mut ses: Session, broker: MqttAddr, password: Option<String>) {
                 // too. Once per episode on the console *and* in the event ring, so
                 // `ctl packets` shows the publisher is gone without a broker that
                 // has been dead since yesterday producing a line every second.
+                // Both fields, because they answer different questions: `note` is
+                // "what is it doing now" and `last_error` is "what did the broker
+                // actually say", and the second is the one that survives the log.
+                ses.last_error = Some(format!("{e:#}"));
+                ses.shared.set_bus(ses.bus_view(
+                    false,
+                    Some(&format!(
+                        "disconnected — retrying in {} s",
+                        backoff.as_secs()
+                    )),
+                ));
                 ses.shared.push(
                     "mqtt",
                     &format!(
@@ -877,6 +968,10 @@ fn session(ses: &mut Session, broker: &MqttAddr, password: Option<&str>) -> Resu
             ack.code.as_u8()
         );
     }
+    // The row before the first PUBLISH: a subscriber that reads `/api/status`
+    // while this run is still behind a broker that only just came back should
+    // see the connection it now has, and the error it survived.
+    ses.shared.set_bus(ses.bus_view(true, None));
     ses.shared.push(
         "mqtt",
         &format!("publisher: connected to {}:{}", broker.host, broker.port),
@@ -909,6 +1004,10 @@ fn session(ses: &mut Session, broker: &MqttAddr, password: Option<&str>) -> Resu
     let _ = ses.publish(&mut writer, &mut reader, &status_topic, &offline, true);
     let _ = writer.write_all(&proto::Disconnect.encode());
     let _ = writer.flush();
+    ses.shared.set_bus(ses.bus_view(
+        false,
+        Some("the run stopped, and the good-bye reached the broker"),
+    ));
     ses.shared.push("mqtt", "publisher: disconnected cleanly");
     Ok(())
 }
@@ -916,6 +1015,44 @@ fn session(ses: &mut Session, broker: &MqttAddr, password: Option<&str>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three ways a run ends up with no bus are not interchangeable, and a
+    /// subscriber reading `/api/status` cannot tell them apart from `false, false`.
+    #[test]
+    fn a_run_with_no_bus_says_which_kind_of_no_it_is() {
+        let disabled = Mqtt {
+            enabled: false,
+            ..mqtt("mqtt://127.0.0.1:1883")
+        };
+        let row = bus_view_off(&disabled);
+        assert!(!row.configured && !row.connected);
+        assert!(
+            row.note.as_deref().unwrap().contains("enabled = false"),
+            "the sentence names the key to change: {:?}",
+            row.note
+        );
+        assert!(row.last_error.is_none(), "a disabled bus is not an error");
+
+        let no_url = Mqtt {
+            url: None,
+            ..mqtt("")
+        };
+        let row = bus_view_off(&no_url);
+        assert!(
+            row.note.as_deref().unwrap().contains("url"),
+            "enabled with no broker is its own answer: {:?}",
+            row.note
+        );
+
+        // The refused start: the file *did* ask, so `configured` is true, and the
+        // reason is the whole value of the row.
+        let refused = bus_view_off(&disabled).with_error("[mqtt] url has an unsupported scheme");
+        assert!(refused.configured);
+        assert_eq!(
+            refused.last_error.as_deref(),
+            Some("[mqtt] url has an unsupported scheme")
+        );
+    }
 
     fn mqtt(url: &str) -> Mqtt {
         Mqtt {
@@ -1073,7 +1210,15 @@ mod tests {
             topic_root: "gbye".into(),
             ..mqtt(&format!("127.0.0.1:{port}"))
         };
-        let mut ses = Session::new(&cfg, shared, "primary", false, stop.clone()).expect("session");
+        let mut ses = Session::new(
+            &cfg,
+            shared,
+            "primary",
+            false,
+            format!("127.0.0.1:{port}"),
+            stop.clone(),
+        )
+        .expect("session");
         stop.request();
         session(
             &mut ses,

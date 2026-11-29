@@ -545,6 +545,103 @@ pub struct IdentitySide {
     pub public_key: Option<String>,
 }
 
+/// What this run's MQTT publisher has told it about **its own connection**, for
+/// `ctl status` and `GET /api/status`.
+///
+/// The reason this is a pushed view rather than something the API works out: the
+/// publisher lives on its own thread and knows things nobody else does — whether
+/// the CONNACK was accepted, what the broker's refusal code was, and how many
+/// PUBLISHes have actually been written. `Config::mqtt()` answers whether the
+/// file *asks* for a bus, which is a different question, and answering it as if
+/// it were the same one is how an operator ends up grepping a log at 5 a.m. for
+/// `mqtt publisher disabled` instead of reading it on the page.
+///
+/// Nothing here is secret: `broker` is a host and port the config file already
+/// carries, `client_id` is what every CONNECT on that bus already says, and
+/// `last_error` is built from connect/CONNACK failures whose messages name the
+/// return code and never a credential.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BusView {
+    /// Whether this run asked for a bus at all: `[mqtt] enabled` with a URL.
+    pub configured: bool,
+    /// A CONNACK was accepted and the socket is believed open.
+    pub connected: bool,
+    /// `host:port`, so a subscriber can tell whether it is looking at the same
+    /// broker this run writes to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// The topic root, including the per-radio level a fabric puts in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_root: Option<String>,
+    /// The QoS this run publishes at (0 or 1 — `Config::validate` refuses more).
+    pub qos: u8,
+    /// Whether decoded message text goes on the bus. The one field here that
+    /// changes what leaves the building, so it is stated rather than implicit.
+    pub plaintext: bool,
+    /// Unix seconds of the current connection; `now - sinceEpoch` is how long it
+    /// has been up. `None` while nothing is connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_epoch: Option<u64>,
+    /// PUBLISHes this run has written — not a rate, and not what the broker
+    /// forwarded to anyone else.
+    pub publishes: u64,
+    /// Why nothing is publishing, when nothing is. `None` while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The last connect or CONNACK failure, kept *through* a successful reconnect
+    /// so a broker that flapped overnight is still visible in the morning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl BusView {
+    /// A row for a run that publishes nothing, with the reason. The reason is the
+    /// whole point of a not-publishing row: `configured: false` does not say
+    /// whether the file has no `[mqtt]`, says `enabled = false`, or enabled and
+    /// given a URL this build will not open, and those need different fixes.
+    pub fn off(note: &str) -> Self {
+        Self {
+            note: Some(note.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// The same row when the run *did* ask to publish and was refused before a
+    /// socket opened — a URL that will not resolve, or a `password_env` naming a
+    /// variable that is not set. `configured` becomes true because that is the
+    /// difference an operator acts on: the file wants a bus and has none, so the
+    /// symptom is missing rows, not a missing table.
+    pub fn with_error(mut self, why: &str) -> Self {
+        self.configured = true;
+        self.last_error = Some(why.to_string());
+        self.note = Some("the publisher did not start".into());
+        self
+    }
+}
+
+impl Default for BusView {
+    fn default() -> Self {
+        Self {
+            configured: false,
+            connected: false,
+            broker: None,
+            client_id: None,
+            topic_root: None,
+            qos: 0,
+            plaintext: false,
+            since_epoch: None,
+            publishes: 0,
+            // Not "there is no [mqtt] table": the engine pushes the real answer a
+            // moment after startup, so this default is only ever the window
+            // before that, and it must not be readable as a configuration.
+            note: Some("this run has not reported its bus state yet".into()),
+            last_error: None,
+        }
+    }
+}
+
 impl Shared {
     /// A page of the snoop ring honouring [`SnoopFilter`]. Returns the rows
     /// (always oldest first), the cursor to keep for the next read (the highest
@@ -597,6 +694,9 @@ pub struct Shared {
     neighbours: Mutex<Vec<crate::neighbours::Neighbour>>,
     /// Which identities this run broadcasts (`[nodeinfo]`, `[mc_advertise]`).
     identity: Mutex<IdentityView>,
+    /// What the MQTT publisher last said about its own connection.
+    bus: Mutex<BusView>,
+    bus_publishes: AtomicU64,
     duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
     events: AtomicU64,
@@ -865,6 +965,30 @@ impl Shared {
             .clone()
     }
 
+    /// Record what the publisher thread just observed. Written by that thread at
+    /// each state change it actually sees — and once by the scan loop for the
+    /// cases where there is no thread at all (`[mqtt]` absent, or a
+    /// `password_env` that names an unset variable). A reader never infers it.
+    pub fn set_bus(&self, view: BusView) {
+        *self.bus.lock().unwrap_or_else(|p| p.into_inner()) = view;
+    }
+
+    /// The bus state, with `publishes` filled from the counter rather than the
+    /// stored row: the publisher writes a row when its *connection* changes and
+    /// bumps a counter on every PUBLISH, so a row read here is current about the
+    /// socket as of the last change and exact about the count.
+    pub fn bus(&self) -> BusView {
+        let mut view = self.bus.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        view.publishes = self.bus_publishes.load(Ordering::Relaxed);
+        view
+    }
+
+    /// One more PUBLISH written. Called on the publisher's own thread on the
+    /// success path only — a publish that failed is not a publish.
+    pub fn note_bus_publish(&self) {
+        self.bus_publishes.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_neighbours(&self, rows: Vec<crate::neighbours::Neighbour>) {
         *self.neighbours.lock().unwrap_or_else(|p| p.into_inner()) = rows;
     }
@@ -1023,6 +1147,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "stats": shared.stats(),
                     "slots": shared.slots(),
                     "identity": shared.identity(),
+                    "mqtt": shared.bus(),
                     "duty": {
                         "used_ms": duty_used_ms,
                         "budget_ms": duty_budget_ms,
@@ -1199,6 +1324,62 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["data"]["stopping"], true);
         assert!(s.stop_requested());
+    }
+
+    #[test]
+    fn status_answers_the_bus_the_publisher_reported() {
+        // `[mqtt]` in `/api/config` is the file; this block is the socket. The
+        // publisher lives on another thread and refuses quietly (a named-but-unset
+        // `password_env` disables it and the run keeps scanning), so without this
+        // row the only answer to "why is the bus empty" is a log grep.
+        let s = shared();
+        let v = dispatch(&s, json!({"cmd": "status"}));
+        assert_eq!(v["data"]["mqtt"]["configured"], false);
+        assert_eq!(v["data"]["mqtt"]["connected"], false);
+        assert_eq!(
+            v["data"]["mqtt"]["note"],
+            "this run has not reported its bus state yet"
+        );
+        assert!(
+            v["data"]["mqtt"].get("broker").is_none(),
+            "nothing to name before a connection: {}",
+            v["data"]["mqtt"]
+        );
+
+        // A row pushed by the publisher, and a publish count that comes from the
+        // counter rather than the stored row — the connection row is written on
+        // state changes, the count on every PUBLISH.
+        s.set_bus(BusView {
+            configured: true,
+            connected: true,
+            broker: Some("127.0.0.1:1883".into()),
+            client_id: Some("rustrepeater-primary".into()),
+            topic_root: Some("rustrepeater/primary".into()),
+            qos: 1,
+            plaintext: false,
+            since_epoch: Some(1_700_000_000),
+            publishes: 0,
+            note: None,
+            last_error: Some(
+                "broker refused the connection: bad user name or password (code 4)".into(),
+            ),
+        });
+        s.note_bus_publish();
+        s.note_bus_publish();
+        let v = dispatch(&s, json!({"cmd": "status"}));
+        assert_eq!(v["data"]["mqtt"]["connected"], true);
+        assert_eq!(v["data"]["mqtt"]["publishes"], 2);
+        assert_eq!(v["data"]["mqtt"]["topic_root"], "rustrepeater/primary");
+        assert_eq!(v["data"]["mqtt"]["qos"], 1);
+        assert_eq!(v["data"]["mqtt"]["plaintext"], false);
+        assert!(
+            v["data"]["mqtt"]["last_error"]
+                .as_str()
+                .unwrap()
+                .contains("code 4"),
+            "a refusal kept through the reconnect is the point: {}",
+            v["data"]["mqtt"]["last_error"]
+        );
     }
 
     #[test]

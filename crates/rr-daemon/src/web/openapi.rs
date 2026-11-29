@@ -59,7 +59,10 @@ pub fn doc(token_required: bool) -> Value {
                     "stats": {"type": "object"},
                     "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotRow"}},
                     "duty": {"type": "object", "properties": {
-                        "used_ms": {"type": "integer"}, "budget_ms": {"type": "integer"}}}
+                        "used_ms": {"type": "integer"}, "budget_ms": {"type": "integer"}}},
+                    "now": {"type": "integer", "description": "This run's Unix clock. Every `next_epoch` on this payload counts down against **it**, not the reader's clock."},
+                    "identity": {"$ref": "#/components/schemas/Identity"},
+                    "mqtt": {"$ref": "#/components/schemas/BusState"}
                 }
             }))}}),
         ),
@@ -549,6 +552,49 @@ pub fn doc(token_required: bool) -> Value {
                         "description": "Per-slot RX/TX in plan order"}
                 },
                 "required": ["minute"]
+            },
+            "Identity": {
+                "type": "object",
+                "description": "Which identities this run broadcasts, and what it has sent. `armed` is the running answer — false in a monitor run and on a fabric member whose slots belong to another board — so it is not the same statement as the `[nodeinfo]`/`[mc_advertise]` table in `/api/config`, which is what the **file** holds for after a restart. The node id and public key are read from the key file by the engine, which is why they appear here and nowhere on the config routes.",
+                "properties": {
+                    "meshtastic": {"$ref": "#/components/schemas/IdentitySide"},
+                    "meshcore": {"$ref": "#/components/schemas/IdentitySide"}
+                }
+            },
+            "IdentitySide": {
+                "type": "object",
+                "properties": {
+                    "armed": {"type": "boolean"},
+                    "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                    "long_name": {"type": ["string", "null"]},
+                    "short_name": {"type": ["string", "null"], "description": "Meshtastic only"},
+                    "slot": {"type": ["string", "null"], "description": "Null on a fabric member whose slots belong to another radio"},
+                    "interval_s": {"type": ["integer", "null"]},
+                    "key_path": {"type": ["string", "null"], "description": "A filesystem path, never key material"},
+                    "sent": {"type": "integer", "description": "Broadcasts this run has put on air"},
+                    "last_ts": {"type": ["integer", "null"], "description": "MeshCore advert timestamp of the last one: peers drop a re-advert that is not strictly newer"},
+                    "next_epoch": {"type": ["integer", "null"], "description": "Absolute Unix seconds — subtract `now` for a countdown"},
+                    "node_id": {"type": ["string", "null"], "description": "hex, from the public key"},
+                    "public_key": {"type": ["string", "null"], "description": "hex: public, and the node id is its leading bytes"},
+                    "error": {"type": ["string", "null"], "description": "A key file that would not load: the schedule stays armed and silent"}
+                }
+            },
+            "BusState": {
+                "type": "object",
+                "description": "What this run's MQTT publisher has said about **its own connection**, pushed by the publisher thread at each change it actually observes. `[mqtt]` in `/api/config` is the file; this is the socket. `publishes` is a count of PUBLISHes the broker's socket accepted, not of decisions to publish, and not of what the broker forwarded to anyone else. No password and no `password_env` value can appear here: `broker` is the host and port the config already carries, `client_id` is what every CONNECT on this bus already says, and `last_error` is built from connect and CONNACK refusals that name the return code rather than the credentials.",
+                "properties": {
+                    "configured": {"type": "boolean", "description": "This run asked for a bus (`[mqtt] enabled` with a URL)"},
+                    "connected": {"type": "boolean", "description": "A CONNACK was accepted and the socket has not been reported closed"},
+                    "broker": {"type": ["string", "null"], "description": "`host:port` this publisher is writing to"},
+                    "client_id": {"type": ["string", "null"]},
+                    "topic_root": {"type": ["string", "null"], "description": "Includes the per-radio level a fabric inserts"},
+                    "qos": {"type": "integer", "enum": [0, 1]},
+                    "plaintext": {"type": "boolean", "description": "Whether decoded message text goes on the bus — the one field here that changes what leaves the building"},
+                    "since_epoch": {"type": ["integer", "null"], "description": "Absolute Unix seconds of the current connection; subtract `now` for an uptime"},
+                    "publishes": {"type": "integer"},
+                    "note": {"type": ["string", "null"], "description": "Why nothing is publishing, in the run's own words, when nothing is"},
+                    "last_error": {"type": ["string", "null"], "description": "The last connect or CONNACK failure, kept **through** a reconnect so a broker that flapped overnight is still visible in the morning"}
+                }
             },
             "SlotRow": {
                 "type": "object",

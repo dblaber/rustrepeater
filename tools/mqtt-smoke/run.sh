@@ -214,6 +214,14 @@ fi
 
 # Second read of the API *before* the stop, so the bus-vs-API comparison is
 # between two views of the same live run, not one live and one already flushed.
+#
+# The forwarded-row count is sampled here, just *before* the status read, so the
+# two numbers describe the same instant. Order matters: the publisher counts a row
+# when it writes it and the subscriber's log only grows later, so a log sampled
+# first can legitimately have fewer rows than the counter sampled after. Sampled
+# the other way round, the good-bye PUBLISH that the clean stop sends after this
+# read arrives in the log and the daemon looks like it under-counted.
+wc -l <"$tmp/bus.log" >"$tmp/bus_rows_at_status"
 curl -sS "http://127.0.0.1:$web_port/api/status" >"$tmp/status2.json"
 curl -sS "http://127.0.0.1:$web_port/api/metrics?minutes=10" >"$tmp/metrics.json"
 
@@ -308,8 +316,18 @@ kill "$sub" 2>/dev/null || true
 sub=''
 mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$stop_root/status" -W 2 >"$tmp/sig_retained.log" 2>&1 || true
 
-# And the loud version: two signals, and the run must not wait for the flush.
-"$bin" run "$tmp/sig.toml" >"$tmp/sig_force.log" 2>&1 &
+# And the loud version: two signals, and the run must leave now. Its own state path and
+# topic root keep it from being confused with the cooperative run above, and its own
+# client id is what MQTT-3.1.4-2 requires of a second session anyway. The 4 s dwell is
+# what makes it gradeable: the cooperative stop on this bench finishes in ~250 ms, so on
+# a default dwell the second signal would arrive after the stop was already over and any
+# verdict would be about the poll, not the hatch.
+sed -e 's|sigstate.json|sigforce-state.json|' \
+	-e 's|^\[slot\]|[slot]\ndwell_ms = 4000|' \
+	-e "s|topic_root = \"$stop_root\"|topic_root = \"$stop_root-force\"|" \
+	-e "s|client_id = \"rustrepeater-smoke-stop-$$\"|client_id = \"rustrepeater-smoke-force-$$\"|" \
+	"$tmp/sig.toml" >"$tmp/sig_force.toml"
+"$bin" run "$tmp/sig_force.toml" >"$tmp/sig_force.log" 2>&1 &
 daemon=$!
 i=0
 until curl -sf "http://127.0.0.1:$web_port/api/status" >/dev/null 2>&1; do
@@ -318,6 +336,16 @@ until curl -sf "http://127.0.0.1:$web_port/api/status" >/dev/null 2>&1; do
 	sleep 0.5
 done
 kill -TERM "$daemon"
+# Wait for the first handler's own line, then signal again: that is the state an
+# operator with a wedged run is actually in — a stop that was asked for and is not
+# finishing. The deadline is the cooperative stop's own worst case, so a run that
+# never printed is still reached by the escape hatch.
+i=0
+until grep -q 'stopping cooperatively' "$tmp/sig_force.log" 2>/dev/null; do
+	i=$((i + 1))
+	[ "$i" -gt 60 ] && break
+	sleep 0.1
+done
 kill -TERM "$daemon" 2>/dev/null || true
 i=0
 while kill -0 "$daemon" 2>/dev/null; do
@@ -326,7 +354,84 @@ while kill -0 "$daemon" 2>/dev/null; do
 	sleep 0.25
 done
 kill -0 "$daemon" 2>/dev/null && echo "a second SIGTERM did not leave" >"$tmp/sig_force_stuck"
-wait "$daemon" 2>/dev/null || true
+force_rc=0
+wait "$daemon" 2>/dev/null || force_rc=$?
+echo "$force_rc" >"$tmp/sig_force_status"
+
+# --------------------------------------------------------------------------
+# What the bus reports about itself. `/api/status`'s `mqtt` block is the
+# publisher describing its own connection, and the three ways it can be silent
+# are three different sentences — "the file never asked for a bus" is not
+# "the broker refused us". A run that only ever sees `connected: false` cannot
+# tell an operator which key to touch, so each state is read for what it says.
+# --------------------------------------------------------------------------
+echo "== the bus view: refused, and absent"
+dead_port=1
+if port_open 127.0.0.1 "$dead_port"; then
+	echo "   (127.0.0.1:$dead_port answered; using 127.0.0.1:18999 instead)"
+	dead_port=18999
+fi
+bus_toml() { # $1 = file, $2 = the [mqtt] block to append (empty for none)
+	cat >"$1" <<EOF
+[device]
+name = "rustrepeater smoke bus"
+
+[radio]
+backend = "sim"
+
+[radio.sim]
+medium = "smoke-bus-$$"
+node = 7
+
+[slot]
+name = "longfast-us"
+protocol = "meshtastic"
+freq_hz = 906875000
+sf = 11
+bw_khz = 250
+cr = 5
+
+[server]
+port = $ctl_port
+
+[web]
+listen = "127.0.0.1:$web_port"
+$2
+EOF
+}
+
+bus_view() { # $1 = toml, $2 = where to write /api/status
+	"$bin" run "$1" >"$tmp/$(basename "$2" .json).log" 2>&1 &
+	daemon=$!
+	i=0
+	until curl -sf "http://127.0.0.1:$web_port/api/status" >/dev/null 2>&1; do
+		i=$((i + 1))
+		[ "$i" -gt 40 ] && break
+		sleep 0.5
+	done
+	# Long enough for a connect attempt and the first retry, so the refused run has
+	# actually failed by the time we read it.
+	sleep 3
+	curl -sS "http://127.0.0.1:$web_port/api/status" >"$2"
+	"$cli" ctl --port "$ctl_port" shutdown >/dev/null 2>&1 || true
+	i=0
+	while kill -0 "$daemon" 2>/dev/null; do
+		i=$((i + 1))
+		[ "$i" -gt 40 ] && break
+		sleep 0.25
+	done
+	wait "$daemon" 2>/dev/null || true
+	daemon=''
+}
+
+bus_toml "$tmp/dead.toml" "[mqtt]
+enabled = true
+url = \"mqtt://127.0.0.1:$dead_port\"
+topic_root = \"$root-dead\"
+client_id = \"rustrepeater-smoke-dead-$$\""
+bus_toml "$tmp/nobus.toml" ""
+bus_view "$tmp/dead.toml" "$tmp/bus_dead.json"
+bus_view "$tmp/nobus.toml" "$tmp/bus_nobus.json"
 
 python3 - "$tmp" "$root" "$web_port" <<'PY'
 import json, os, re, sys
@@ -468,11 +573,55 @@ check("a stop by signal still writes the state file",
       os.path.exists(f"{tmp}/sigstate.json"), f"{tmp}/sigstate.json")
 check("a stop by signal still beats process exit to the good-bye",
       '"reason":"clean"' in sig_ret.replace(" ", ""), sig_ret.split(" ", 1)[0] if sig_ret else "")
-check("a second signal leaves now: the escape hatch is still there",
-      "again" in sig_force and not os.path.exists(f"{tmp}/sig_force_stuck"),
-      [l for l in sig_force.splitlines() if "signal" in l][-1][:80:] if "signal" in sig_force else "")
+# Two things, each true only of the escape hatch. A bare `"again" in sig_force` would
+# pass on the FIRST handler's hint ("Ctrl-C again to force"), which is how this check was
+# vacuously green; the forced leave's own line is the string. And a cooperative stop
+# returns 0 while a re-raised signal dies 128+15, with a 4 s dwell still unspent.
+# The state file is deliberately NOT asserted: the flush is the first thing the
+# cooperative path does, so on a run that stops in 250 ms a late second signal finds it
+# already written — grading that measures the poll, not the hatch.
+try:
+    force_rc = int(reads("sig_force_status").strip() or "-1")
+except ValueError:
+    force_rc = -1
+forced = [l for l in sig_force.splitlines() if "leaving now" in l]
+check("a second signal prints the forced leave, not just the first hint",
+      bool(forced) and not os.path.exists(f"{tmp}/sig_force_stuck"),
+      forced[0][:80] if forced else "no forced-leave line")
+check("the second signal leaves by dying of the signal, which a cooperative stop never does",
+      force_rc == 128 + 15, f"exit status {force_rc} (143 = killed by SIGTERM)")
 
-leaks = [w for w in ("AQIDBAUGBwgJCgsMDQ4PEA==", "psk", "token", f"{tmp}/keys") if w in bus]
+# The bus describing itself. `[mqtt]` in the config file answers what the file asks
+# for; this block answers whether rows are actually flowing, in the publisher's own
+# words — which is the only way a page can show "the file wants a bus and has none".
+bview = status2.get("mqtt") or {}
+check("/api/status answers the bus the publisher reported (not the config file)",
+      bview.get("configured") is True and bview.get("connected") is True, json.dumps(bview))
+check("the bus view names this run's root and never the credential fields",
+      bview.get("topic_root") == root
+      and not ({"password", "password_env", "token", "key"} & set(bview)),
+      f"topic_root={bview.get('topic_root')} keys={sorted(bview)}")
+# The counter is ours, so it is the thing most likely to be wrong: it must be at
+# least what the same subscriber had already been shown at the instant it was read.
+fwd = int(reads("bus_rows_at_status").strip() or 0)
+check("what we count as written is at least what the subscriber had been shown",
+      isinstance(bview.get("publishes"), int) and bview["publishes"] >= fwd > 0,
+      f"publishes={bview.get('publishes')}, forwarded by then={fwd}")
+
+# The two silent states, each read from a run of its own: `connected: false` alone
+# is not actionable, so the sentence is the thing under test.
+dead_view = json.loads(reads("bus_dead.json"))["data"].get("mqtt") or {}
+nobus_view = json.loads(reads("bus_nobus.json"))["data"].get("mqtt") or {}
+check("a broker that refuses us says so, and keeps retrying",
+      dead_view.get("configured") is True and dead_view.get("connected") is False
+      and bool(dead_view.get("last_error")) and "retrying" in (dead_view.get("note") or ""),
+      f"last_error={dead_view.get('last_error')!r} note={dead_view.get('note')!r}")
+check("a run with no [mqtt] says the file never asked, rather than a bare false",
+      nobus_view.get("configured") is False and "[mqtt]" in (nobus_view.get("note") or ""),
+      f"note={nobus_view.get('note')!r}")
+
+bus_all = bus + reads("bus_dead.json") + reads("bus_nobus.json")
+leaks = [w for w in ("AQIDBAUGBwgJCgsMDQ4PEA==", "psk", "token", f"{tmp}/keys") if w in bus_all]
 check("nothing secret reached the bus", leaks == [], f"found={leaks}")
 
 print()

@@ -44,6 +44,21 @@ every `docker compose … up` in this document would have failed at that line.
 The tag now lives only on each service's own `image:`, which is the key that
 both names the build and names what the service runs.
 
+Two more things were measured on 2026-11-29, on the **host** rather than in a
+container, because they are the parts of the container story a container would only
+obscure:
+
+| Check | Result |
+| --- | --- |
+| `BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh` | **32 checks, 0 failed.** A `backend = "sim"` run on this host: the bus rows graded against `GET /api/status`, the toggles' written file graded on disk, both stop paths graded from the broker's retained copy, the forced leave graded from the log and the exit status, and the bus view graded in the two states a run of its own needs (broker refused, table absent) |
+| `kill -TERM` a real `backend = "ch341"` monitor run | **252 ms** to exit: `signal 15 — stopping cooperatively…`, then `stopping on request`, `[state]` written. `rr-spike` immediately afterwards: **6× `[PASS]`**, so the stop left the chip usable |
+| The same against a simulated run, twice more | 503 ms with the retained `reason:"clean"`; and with a **second** `kill -TERM`, `again — leaving now` and death **by** the signal (`rc` 143) rather than exit 0 — the escape hatch. What is graded there is the forced leave and the exit status, not the state file: the cooperative stop flushes within a few hundred ms, so a file on disk says nothing about which signal won |
+
+So the *daemon's* behaviour under the signal `docker stop` sends is measured; what
+is not measured is that docker's stop reaches pid 1 in this image (no init process
+is installed, and the daemon is pid 1, so nothing stands between the signal and the
+handler — but that is a claim about a container nobody has started).
+
 Because `docker info` fails, `docker build` and every `up`/`run`/`exec` remain
 **unrun**. Consequences you should hold onto:
 

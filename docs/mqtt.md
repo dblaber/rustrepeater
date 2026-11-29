@@ -307,6 +307,21 @@ record → DISCONNECT.
   that is almost always MQTT-3.1.4-2 — another run already connected under this
   `client_id` — and "broker closed the connection" alone sends an operator to check
   the network instead of the config.
+* **The publisher also reports its own state into `Shared`**, which is what
+  `GET /api/status`'s `mqtt` block answers: `configured`, `connected`, the broker and
+  client id, the `topic_root` including the level a fabric inserts, `qos`,
+  `plaintext`, `publishes`, and a `note` or `last_error` explaining a bus that is
+  silent. It is **pushed by this thread** at the changes it actually observes — the
+  CONNACK, a failed connect, the clean DISCONNECT — because nothing else can tell a
+  refused CONNACK from a firewalled port, and `[mqtt]` in the config file answers a
+  different question (what the file asks for) than the one an operator with an empty
+  dashboard is asking (`docs/web-api.md`, *What the bus reports about itself*). Two
+  details worth keeping: `publishes` lives in a `Shared` atomic rather than the row,
+  so it is still true while the row is being replaced mid-reconnect, and `last_error`
+  is kept **through** a successful reconnect, so a broker that flapped overnight is
+  still visible in the morning. No credential is representable in this view:
+  `broker` is a host and port the file carries, `client_id` is on every CONNECT, and
+  the error strings name return codes.
 * **The loop is a poller, not an event consumer**: a 200 ms tick drains inbound
   packets (250 ms read timeout), sends PINGREQ every **half** keepalive while the
   session is up — half, so one lost PINGRESP does not end the session — then the new

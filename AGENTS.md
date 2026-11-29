@@ -228,7 +228,16 @@ makes the container story real rather than nominal: before it, `docker compose s
 was a crash by fact 40's own definition. `tools/mqtt-smoke/run.sh` is the live grader
 for the whole bus + identity + stop story — it needs a broker on `$BROKER`, prints
 `N checks / N failed`, and pkills the daemon between phases because the CLI has no
-`--pid-file`.
+`--pid-file`. **(7) The publisher now reports its own connection** —
+`GET /api/status` answers an `mqtt` block (`server::BusView`: `configured`,
+`connected`, `broker`, `client_id`, `publishes`, `since_epoch`, `last_error`, `note`)
+so `[mqtt]` silence is explainable from the API instead of only from a log that
+nobody is watching: the connection fields are pushed by the publisher thread at
+CONNACK / failed connect / clean DISCONNECT, `publishes` is a `Shared` atomic it
+bumps after each accepted row, a start that never spawned a thread answers the
+row from the table itself (`bus_view_off`), and `last_error` survives a reconnect
+because *why* is the operator's question. No field can carry a credential — the
+table's only secret is the **name** of an env var (fact 42).
 
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
@@ -671,8 +680,10 @@ hold. Default is `true` (same channel only).
 
 `shutdown` is how a bench run ends now (`server.rs` sets `engine::Stop`, the scan
 loop leaves at the top of its next iteration and does its final `flush_state`);
-Ctrl-C still works but skips the flush, so prefer the socket for a run you want
-state from. `backend = "sim"` is **lab-only**: nothing auto-detects it, a config
+since fact 41 SIGTERM and Ctrl-C park that same stop, so a signal flushes too —
+what skips the flush is a **second** signal (or `kill -9`), which is the escape
+hatch for a wedged run and exits `128+signum`. `backend = "sim"` is **lab-only**:
+nothing auto-detects it, a config
 has to name it, the banner prints `SIMULATED`, and `rr-sim` never emits radio —
 it exists so the multi-radio fabric is testable on a host with one CH341 (or
 none). `speed` compresses wall clock only; airtime is still computed and gated.
@@ -1340,6 +1351,39 @@ All in PLAN.md §1.3; highlights that bite hardest:
     flushes, which reverses the old AGENTS.md caveat ("Ctrl-C skips the flush"):
     what skips it now is a *second* signal or `kill -9`.
 
+ 42. **A bus publisher has to answer "is it publishing?" from the inside** (2026-11-29).
+    `GET /api/status` carries an `mqtt` block (`server::BusView`) whose whole purpose is
+    to separate *"no `[mqtt]` table"* from *"[mqtt] is configured and the broker is
+    refusing us"* — those two look identical in a log nobody is watching. The rule that
+    makes it honest is **who writes it**: the connection fields (`connected`, `broker`,
+    `client_id`, `since_epoch`, `last_error`) are pushed by the **publisher thread
+    only** — at CONNACK, at a failed connect, and at a clean DISCONNECT — because a
+    reader cannot know what the thread is between; `publishes` is the one exception, an
+    atomic on `Shared` that the publisher bumps once a PUBLISH has been written
+    (`Shared::note_bus_publish`). When `mqtt::start` never spawns a thread (disabled, no
+    `url`, `password_env` unset) it answers the row itself: `bus_view_off(&Mqtt)` takes
+    the table, not a bool, so a **refused** start is `configured: true` + `last_error`
+    naming the unset env var, and an absent table is `configured: false` with the
+    sentence `"[mqtt] is absent or has enabled = false: this run publishes nothing"` — a
+    TOML file with no `[mqtt]` deserialises to exactly the same `Mqtt::default()` as
+    `enabled = false`, so the view cannot tell those apart and must not pretend to. Two
+    details that are easy to get wrong: `last_error` is kept **through** a reconnect
+    (the operator's question is *why*, and a retry that clears it answers nothing —
+    `since_epoch` is what says how long the current state has held), and a live `note`
+    names the reconnect delay the thread is actually sleeping (`retry_delay`), so the
+    page cannot promise a reconnect later than the code will attempt. `publishes` is
+    **frames the broker's socket accepted**, not broker-acked: a QoS 1 PUBACK may still
+    be outstanding, and a PUBLISH whose write failed is not counted (default `[mqtt]
+    qos` is 0), which the docs and the field name say. Measured against mosquitto 2.0.22
+    in three states — connected (`publishes` climbing), broker down (`configured: true,
+    connected: false, last_error = "127.0.0.1:1 refused the connection — is the broker
+    running?"`), broker back up (connected **and** still carrying the old `last_error`)
+    — plus the no-table case; `tools/mqtt-smoke/run.sh` grades connected, refused and
+    absent. No field in this view can ever carry a password or a token: the table's own
+    credential is the name of an **env var**, and the web token is not in this struct at
+    all — the same rule that keeps a node's name and key path off the bus, because a
+    state anyone on the LAN can `curl` is not where a secret belongs.
+
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
@@ -1425,6 +1469,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `mqtt.rs` (the publisher thread: a *reader* of `Shared`, reconnecting with
   exponential backoff, `ON_AIR_KINDS`/`is_on_air` = the receipts the engine pushes,
   `chip_receipt` lifting `mode`/`irq` out of a line without inventing them,
+  `bus_view_off(&Mqtt)` (the self-report row for a run that never started a
+  publisher thread — fact 42),
   `Session::status_json` (the retained document — online and offline from one
   writer, every field cumulative or absolute because a subscriber may hold it for
   hours) and `offline_status(radio, client_id, ts, Why::{Will, Clean})` for the two
@@ -1456,7 +1502,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
   driven offline by `replay.rs`, always dry), `server.rs` (newline-JSON companion
   socket on
   127.0.0.1 — `[server] port`; status/packets/nodes/send/shutdown; `rr-cli ctl`
-  client; status names its `radio` and carries bridge_offer/tx/drop),
+  client; status names its `radio`, carries bridge_offer/tx/drop, and answers the
+  `identity` (`IdentityView`) and `mqtt` (`BusView`) blocks the engine and the
+  publisher push into `Shared`),
   `replay.rs` (offline inject→expect: one `Session` = one run's decode state, and
   a `[[radios]]` config offers every frame to `fabric::Replay` too, printing
   `bridge would shift …` and a tally; it silences `[mc_relay]` for a bridged

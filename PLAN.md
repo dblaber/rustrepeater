@@ -1058,6 +1058,18 @@ under it started 2026-11-24)*
   `kill -9`, the goodbye after `ctl shutdown`, and a client-id collision that the
   broker resolves by dropping one connection (MQTT-3.1.4-2), which a fabric now avoids
   by giving each member its own id.
+- **The publisher now answers "is it publishing?"** — `GET /api/status` carries an
+  `mqtt` block (`server::BusView`) because otherwise `[mqtt]` silence has two
+  identical-looking causes: no table, and a broker that will not answer. The
+  connection fields come only from the thread that owns the socket (CONNACK, a failed
+  connect, a clean DISCONNECT), because a reader cannot know what that thread is
+  between; `publishes` is the one shared counter it bumps after each accepted row; a
+  run that never spawned a thread answers the row from the table itself
+  (`bus_view_off`, so `password_env` naming an unset variable reads `configured: true`
+  with the error that says why, while no table at all says so in its own words);
+  `last_error` outlives a reconnect, because *why* is the question; and the live note
+  names the retry delay the code is actually sleeping. Nothing in it can carry a
+  credential — the table's only secret is the name of an environment variable.
 - **Docker**: 3-stage `Dockerfile` (node builds `ui/dist` → cargo → Debian-slim
   runtime with libusb and no toolchain) and `docker-compose.yml` with `radio` and
   `sim` profiles; the CH341 is granted by device *type* (`c 189:* rmw`), not by host
@@ -1086,6 +1098,14 @@ under it started 2026-11-24)*
   unbuilt rather than describing them as working. Building the image once, and
   confirming `docker compose --profile radio` actually gets the CH341 through
   `device_cgroup_rules`, is the operator's first job on a real deploy.
+- **`docker stop` and `systemctl stop` stop us cooperatively** (fact 41): SIGTERM and
+  SIGINT park the same `engine::Stop` that `rr-cli ctl shutdown` parks, so the state
+  file is written and the bus good-bye is published — measured 305 ms from signal to
+  exit, well inside docker's 10 s and systemd's 90 s defaults. A second signal restores
+  `SIG_DFL` and re-raises (`128+signum`), which is the operator's escape hatch and the
+  only thing that still skips the flush. That part *was* verified, on the real CH341
+  bench, because a container host only ever asks with a signal; what is still
+  unverified is the image build itself.
 - **MQTT is a publisher only.** No subscription means no inbound TX path — see the
   open questions in §5 before adding one: an HTTP body can be refused with a 400, a
   broker message has nowhere to refuse to.

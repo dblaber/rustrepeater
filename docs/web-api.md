@@ -78,7 +78,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 | Route | What it answers |
 | --- | --- |
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
-| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
+| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `mqtt` (what its publisher says about its own connection), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=` | neighbours heard (MeshCore adverts, Meshtastic headers), newest-first, each with the hops the last frame came in on |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
@@ -216,6 +216,52 @@ transmit — the two moments the two fields an operator actually watches (`sent`
 this block keeps answering the identity the loop is using until the restart that
 arms it. The MQTT `status` topic carries the same view with `key` replaced by
 `key_configured` (`docs/mqtt.md`).
+
+### What the bus reports about itself — `mqtt`
+
+`GET /api/status` also answers `server::BusView`: this run's MQTT publisher
+describing **its own** connection. It is here for one reason — `[mqtt]` in
+`GET /api/config` and rows arriving on the bus are two different statements, and
+neither one tells you the other. The publisher runs on its own thread and is the only
+thing that knows whether the CONNACK was accepted, what a refusal's return code was,
+and how many PUBLISHes have actually been written, so it pushes a row at each change
+it observes and this endpoint only reads it. Nothing derives bus state from the
+config, because a reader cannot tell a refused CONNACK from a firewalled port.
+
+| field | meaning |
+| --- | --- |
+| `configured` | this run **asked** for a bus: `[mqtt]` enabled with a URL. `configured: true` with `connected: false` is the row an operator acts on — the file wants a bus and has none |
+| `connected` | a CONNACK was accepted and the socket has not been reported closed. Not a promise about the next PUBLISH, and no evidence anything is subscribed |
+| `broker`, `client_id` | the `host:port` being written to and the identifier our CONNECT sends, so a reader can tell whether it is looking at the same broker, and can spot two runs sharing one identifier — which is what MQTT-3.1.4-2 makes evict each other, and the usual cause of a bus that shows nothing |
+| `topic_root` | includes the per-radio level a `[[radios]]` fabric inserts, because that level is decided at start and is not written in the file |
+| `qos`, `plaintext` | what rows are sent at, and whether decoded message text goes out. `plaintext` is the one field here that changes what leaves the building, so it is stated rather than implicit |
+| `since_epoch` | the Unix second the **current** connection began; subtract `now` for an uptime. Reset by a reconnect, because an uptime spanning two sockets is not an uptime |
+| `publishes` | PUBLISHes this run has written, held in an atomic on `Shared` so it survives the row being replaced mid-reconnect. It is not a rate, and it says nothing about what the broker forwarded to anyone else |
+| `note` | why nothing is publishing, in the run's own words, when nothing is — including `disconnected — retrying in 4 s` while the reconnect backoff runs |
+| `last_error` | the last connect or CONNACK failure, **kept through** a successful reconnect: a broker that refused us at 03:00 is still what someone wants to see at 08:00, and `/api/status` is read long after the log scrolled |
+
+A run that never started a publisher gets a sentence, not a blank: `mqtt::start`
+answers `configured: false` with the reason it is off, and `configured: true` with
+`last_error` when the file asked for a bus and was refused before a socket opened (a
+URL this build will not open, or a `password_env` naming a variable that is not set).
+`{connected: false}` with no `note` would be readable as "connected, zero rows",
+which is the opposite of the truth.
+
+No credential can appear in this block. `broker` is a host and port the config file
+already carries, `client_id` is in every CONNECT on that bus, and `last_error` is
+built from failures that name a return code (`connection refused`, `bad user name or
+password`) rather than a secret. `password_env` is a variable *name*, and it is
+redacted on `GET /api/config`; its value is read by exactly one place in this
+codebase — the CONNECT packet — and never stored in a view.
+
+All four answers were read off one `backend = "sim"` run against mosquitto 2.0.22:
+connected (`connected: true`, `publishes` climbing, no `note` — a bus that works has
+nothing to explain), broker down (`configured: true`, `connected: false`,
+`last_error` naming the refusal, `note: "disconnected — retrying in 8 s"` with the
+countdown moving), the broker up again (`connected: true` **and** the earlier
+`last_error` still there), and no `[mqtt]` table at all (`configured: false` with the
+sentence naming the key). `tools/mqtt-smoke/run.sh` grades the first, second and
+fourth.
 
 ## Write endpoints
 
