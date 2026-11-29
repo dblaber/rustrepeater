@@ -1,38 +1,32 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useSyncExternalStore, type ReactNode } from "react";
+import { auth, type AuthApi } from "../authStore";
 
-const KEY = "rustrepeater.token";
+/**
+ * React's view of the credential store (`ui/src/authStore.ts`). The store owns
+ * the values and the web storage that holds them; this only makes components
+ * re-render when one of them moves.
+ *
+ * `useToken()` keeps its name and its `token`/`setToken`/`clearToken` shape,
+ * because the pages that pass the bearer token to a request are many and were
+ * right the first time; the admin-password half is what the sign-in gate adds.
+ */
+const Ctx = createContext<AuthApi | null>(null);
 
-export interface TokenApi {
-  /** Trimmed token, or null when none is known/set. */
-  token: string | null;
-  setToken: (t: string) => void;
-  clearToken: () => void;
+/**
+ * What a render depends on: how long the token is, whether a password is held,
+ * and whether the daemon refused. Length and presence — not the values, which
+ * must not end up in a string a devtools profile or an error boundary prints.
+ */
+function snapshot(): string {
+  return `${auth.token?.length ?? 0}:${auth.hasPassword ? 1 : 0}:${auth.isDenied() ? 1 : 0}`;
 }
-
-const Ctx = createContext<TokenApi | null>(null);
 
 export function TokenProvider({ children }: { children: ReactNode }) {
-  const [token, setTokenState] = useState<string | null>(() => {
-    const raw = window.localStorage.getItem(KEY);
-    return raw ? raw.trim() || null : null;
-  });
-
-  useEffect(() => {
-    if (token) window.localStorage.setItem(KEY, token);
-    else window.localStorage.removeItem(KEY);
-  }, [token]);
-
-  const setToken = (t: string) => {
-    const trimmed = t.trim();
-    setTokenState(trimmed.length > 0 ? trimmed : null);
-  };
-
-  const clearToken = () => setTokenState(null);
-
-  return <Ctx.Provider value={{ token, setToken, clearToken }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={auth}>{children}</Ctx.Provider>;
 }
 
-export function useToken(): TokenApi {
+export function useToken(): AuthApi {
+  useSyncExternalStore(auth.subscribe, snapshot);
   const api = useContext(Ctx);
   if (!api) throw new Error("useToken must be used inside <TokenProvider>");
   return api;

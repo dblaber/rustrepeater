@@ -1,7 +1,16 @@
-import { useState } from "react";
-import { RefreshCw, Eraser, KeyRound, AlertTriangle, Radio, ArrowDownToLine } from "lucide-react";
+import { useCallback, useRef, useState } from "react";
+import {
+  RefreshCw,
+  Eraser,
+  KeyRound,
+  AlertTriangle,
+  Radio,
+  ArrowDownToLine,
+  ChevronRight,
+} from "lucide-react";
 import { useSnoop, RETENTION_CHOICES, RETENTION_UNLIMITED } from "../hooks/useSnoop";
 import { useFollowScroll, countUnseen } from "../hooks/useFollowScroll";
+import { PacketViewerDialog, type ViewerTarget } from "./PacketViewerDialog";
 import { relative } from "../format";
 import { useNow } from "../hooks/useNow";
 import type { SnoopEntry } from "../api";
@@ -82,6 +91,25 @@ function origin(e: SnoopEntry): string {
   return `group traffic · ${e.route ?? "flood"} · ${path} · hops ${e.hops ?? 0}`;
 }
 
+/**
+ * The one-line description the packet viewer shows for a row, built from this
+ * row's own fields and nothing else: what arrived, which slot heard it, how the
+ * frame names its channel, and who sent it when the airframe says so. A channel
+ * hash is public air and may be named; a node name or a peer the row does not
+ * carry may not be.
+ */
+function rowLabel(e: SnoopEntry): string {
+  const where = e.channel
+    ? `channel ${e.channel}`
+    : e.channel_hash === undefined
+      ? "no channel named by this frame"
+      : `channel ${hashHex(e.channel_hash)}`;
+  const who = e.from ? `from ${e.from}` : e.id ? `node ${e.id}` : null;
+  return [`${e.protocol} ${e.kind}`, `slot ${e.slot}`, where, who, `${e.len} B`]
+    .filter((part): part is string => part !== null)
+    .join(" · ");
+}
+
 function Source({ e }: { e: SnoopEntry }) {
   const mc = e.protocol === "meshcore";
   return (
@@ -108,9 +136,50 @@ function Source({ e }: { e: SnoopEntry }) {
   );
 }
 
-function SnoopRow({ e, age }: { e: SnoopEntry; age: number }) {
+/**
+ * One row of the feed, and the whole row is the control that opens the viewer.
+ *
+ * It is a `div role="button"` rather than a `<button>` on purpose: the row's own
+ * markup is flow content (two flex lines of chips and text), which a `<button>`'s
+ * content model forbids, and a `div` keeps the decrypted text selectable the way
+ * it was before the row was clickable. `useFollowScroll` is not involved either
+ * way — it watches the scroller, not the rows.
+ *
+ * Every row opens, decoded or not: the daemon answers the bytes it recorded for
+ * this cursor and, for a frame no armed channel opened, its own reason. The
+ * affordance is the verb "View packet" in text, never "decode" or "read", because
+ * for most rows on this air there is nothing to read.
+ */
+function SnoopRow({
+  e,
+  age,
+  onOpen,
+}: {
+  e: SnoopEntry;
+  age: number;
+  onOpen: (e: SnoopEntry, from: HTMLElement) => void;
+}) {
   return (
-    <div className={`srow${e.dup ? " dup" : ""}${e.decoded ? " open" : ""}`}>
+    <div
+      className={`srow snoop-open${e.dup ? " dup" : ""}${e.decoded ? " open" : ""}`}
+      role="button"
+      tabIndex={0}
+      title="Open this frame: what the daemon recorded at this cursor, and its own reading of it"
+      onClick={(ev) => {
+        // A reader finishing a text selection with the mouse is not asking for a
+        // dialog. The selection is what they came for; let it stand.
+        if (window.getSelection()?.toString()) return;
+        onOpen(e, ev.currentTarget);
+      }}
+      onKeyDown={(ev) => {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        // A `role="button"` gets no synthetic click, and Space would otherwise
+        // scroll the feed out from under the reader.
+        ev.preventDefault();
+        if (ev.repeat) return;
+        onOpen(e, ev.currentTarget);
+      }}
+    >
       <div className="srow-head">
         <Source e={e} />
         <span className="srow-signal mono">
@@ -139,6 +208,10 @@ function SnoopRow({ e, age }: { e: SnoopEntry; age: number }) {
         ) : (
           <span className="stext">{e.text}</span>
         )}
+        <span className="snoop-cta">
+          <ChevronRight size={14} />
+          View packet
+        </span>
       </div>
     </div>
   );
@@ -148,6 +221,9 @@ export function SnoopPage() {
   const snoop = useSnoop();
   const now = useNow();
   const [shown, setShown] = useState(RENDER_STEP);
+  const [target, setTarget] = useState<ViewerTarget | null>(null);
+  // The row the reader opened, so closing the dialog can hand focus back to it.
+  const fromRef = useRef<HTMLElement | null>(null);
 
   const rows = snoop.entries;
   const visible = rows.slice(0, shown);
@@ -155,13 +231,44 @@ export function SnoopPage() {
   const live = snoop.status === "live";
 
   // Newest-first, so rows arrive at the top edge — which is also where a reader
-  // who wants them already is. The page scrolls, not a box, so the hook follows
-  // the document and compensates the offset while the view is parked: otherwise
-  // a parked reader's paragraph slides down the screen every time the air does
-  // something.
+  // who wants them already is. A parked reader's paragraph must not slide down
+  // the screen every time the air does something, so the hook holds the offset as
+  // well as pinning the edge.
   const newest = rows.length ? rows[0].seq : 0;
-  const follow = useFollowScroll({ edge: "top", newest });
+  // The feed has no scroll box of its own, so the hook resolves the one that moves
+  // it (the app shell's `.main`) from this element. Tracking the document instead
+  // would read as a view permanently at the top edge: `.app` clips at 100vh, so
+  // the document never scrolls and `following` could never leave true.
+  const follow = useFollowScroll<HTMLDivElement>({ edge: "top", newest });
   const missed = follow.following ? 0 : countUnseen(visible, follow.seen, true);
+
+  /**
+   * Open one row. The row's `seq` *is* the address the packet endpoint takes, so
+   * it goes straight through: no filter is attached, because this is a cursor we
+   * already hold and not a request for "the newest row matching something" — a
+   * filter here could only change which frame the reader gets for the row they
+   * clicked. Nothing about the feed is touched on the way: no reload, no filter
+   * change, no scroll, and `useFollowScroll` is left following whatever it was.
+   */
+  const openRow = useCallback((e: SnoopEntry, from: HTMLElement) => {
+    fromRef.current = from;
+    setTarget({ seq: e.seq, label: rowLabel(e) });
+  }, []);
+
+  /**
+   * Stable so the dialog's own open/close effect does not re-run every time a
+   * live row re-renders this page — that effect re-focuses the close button, and
+   * a frame landing on air would keep stealing the keyboard out of a reader's
+   * hands mid-dialog.
+   */
+  const closeViewer = useCallback(() => {
+    setTarget(null);
+    // `preventScroll`: the plain call scrolls the row into view, and a scroll this
+    // hook did not mark reads as the reader leaving the edge. A row the keep limit
+    // has since dropped is gone from the document, and focus on it does nothing.
+    fromRef.current?.focus({ preventScroll: true });
+    fromRef.current = null;
+  }, []);
 
   return (
     <>
@@ -171,7 +278,8 @@ export function SnoopPage() {
           <div className="sub">
             Every frame the receiver heard, on every slot, with the airframe, slot and channel it
             arrived on. It updates as frames land and holds still while you are reading — there is
-            nothing to refresh.
+            nothing to refresh. Any row opens the frame behind it — what the daemon recorded at
+            that cursor and how it read it, including the rows it could not decrypt.
           </div>
         </div>
         <span className={`snoop-state${live ? " live" : ""}`} role="status">
@@ -324,9 +432,9 @@ export function SnoopPage() {
           </div>
         ) : (
           <>
-            <div className="snoop-list">
+            <div className="snoop-list" ref={follow.ref}>
               {visible.map((e) => (
-                <SnoopRow key={e.seq} e={e} age={now} />
+                <SnoopRow key={e.seq} e={e} age={now} onOpen={openRow} />
               ))}
             </div>
             {rows.length > visible.length ? (
@@ -342,6 +450,12 @@ export function SnoopPage() {
           </>
         )}
       </div>
+
+      {/* The dialog reads its own row by cursor, so opening it asks the daemon
+          rather than trusting what the feed is holding. It holds its own scroll,
+          and the page's `overflow: hidden` is on the body, not on the scrolling
+          column this list lives in, so the feed behind it does not move. */}
+      <PacketViewerDialog target={target} onClose={closeViewer} />
     </>
   );
 }

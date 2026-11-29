@@ -1,8 +1,15 @@
 import { useMemo } from "react";
 import { useEvents } from "../hooks/useEvents";
 import { useNow } from "../hooks/useNow";
+import { usePoll } from "../hooks/usePoll";
+import { useToken } from "../context/TokenContext";
+import { getNoise } from "../api";
+import { NoiseBrief } from "./NoisePanel";
 import { formatNumber, relative } from "../format";
 import "../styles/activity.css";
+// The brief's own classes live with the panel it is the compact half of; the
+// import is here as well so this component carries the styles it renders.
+import "../styles/noise.css";
 
 /** How many marks the trail keeps. Fixed, so the strip cannot grow. */
 const TRAIL = 24;
@@ -63,6 +70,14 @@ const isTx = (kind: string) => kind === "tx" || kind === "mc-adv" || kind === "n
 export function AirActivity() {
   const { status, events, liveFrom } = useEvents();
   const now = useNow();
+  const { token } = useToken();
+
+  // The compact floor/cadence lines are a second view of the same daemon, not a
+  // second feed: `GET /api/noise` is REST-polled here at the daemon's own default
+  // window because this card has no window control — the panel on /metrics is the
+  // one that changes what is asked. Slower than the 5 s counter poll on purpose:
+  // the rings hold one row a second, so asking more often cannot learn more.
+  const noise = usePoll(() => getNoise(token), 10000, [token]);
 
   /** Frames that arrived while we were listening. History is not traffic. */
   const live = useMemo(() => events.filter((e) => e.seq > liveFrom), [events, liveFrom]);
@@ -183,13 +198,20 @@ export function AirActivity() {
         {streaming ? null : <span className="air-stale">{staleNote}</span>}
       </div>
 
+      <NoiseBrief
+        data={noise.data}
+        loading={noise.loading}
+        error={noise.error?.message ?? null}
+      />
+
       <p className="n">
         RX flashes on a frame the radio heard, again when one decrypts. TX flashes only on the <code>on air</code>{" "}
         receipt and on an advert that left — the <code>mc fwd</code> and <code>bridge</code> lines that decide a repeat
         are earlier and may never be followed by a transmit, so they do not light it. A lamp goes dark {LIT_S} s after
         the frame that lit it, so a quiet air reads as quiet. Everything on this row is what <em>this page</em> has
-        watched happen since it opened; the daemon&rsquo;s own totals for the run are the cards above and the per-minute
-        series on the metrics tab.
+        watched happen since it opened; the daemon&rsquo;s own totals for the run are the cards above, the per-minute
+        series on the metrics tab, and the condition lines below — which are the daemon&rsquo;s window and need a
+        daemon new enough to answer <code>/api/noise</code>.
       </p>
     </section>
   );

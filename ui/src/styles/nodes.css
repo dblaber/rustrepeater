@@ -1,9 +1,38 @@
-/* Neighbours: the sort control and the one row state this table has.
- *
- * Colours are the tokens styles.css already defines — this file invents none.
- * Nothing here uses a single-word class: styles.css is global, and `.empty`
- * biting an unrelated element has already cost one layout bug (see AGENTS.md).
- */
+/* Nodes: the neighbours table, one node's notes, and the relay bytes on the air.
+
+   Every class here is `nd-`-prefixed except the four `.nodes-*` rules that were
+   already on this page — the shared stylesheet's single-word classes are global,
+   and a local element that borrows one inherits a layout it was never meant to
+   have (the RSSI histogram is the cautionary tale in AGENTS.md).
+
+   The page's job is to report what the daemon answered, so the styling rule that
+   follows from it is: a row never gets a colour that says something the words do
+   not also say. Colour marks the verdict, it never replaces it. */
+
+.nd-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+/* The cadence of the poll, not a claim that frames are arriving — that is what
+   the table itself says. So the dot is neutral and does not pulse. */
+.nd-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--dim);
+}
 
 .nodes-bar {
   display: flex;
@@ -12,20 +41,21 @@
   gap: 16px;
 }
 
-.nodes-bar .field {
-  min-width: 200px;
-  flex: 1 1 200px;
-  max-width: 280px;
-}
+/* The rule picker carries a sentence per option ("only nodes whose last frame
+   reached this antenna…"), so it is allowed to be wide; the sort picker is one
+   word each and does not need the room. Named classes rather than positional
+   selectors: the checkbox after them is a `label` too, so `:last-of-type` here
+   would simply never match. */
+.nodes-bar .field { flex: 1 1 220px; min-width: 200px; }
+.nd-field-rule { flex-basis: 320px; max-width: 460px; }
+.nd-field-sort { flex-basis: 180px; max-width: 240px; }
 
+/* `label.field` uppercases its own caption, and `text-transform` is inherited
+   down into the `select` — which for this page would shout at the operator. Same
+   reset the identity form makes for the same reason. */
 .nodes-bar select {
-  min-height: 44px;
-  background: var(--surface-2);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 0 12px;
-  font: inherit;
+  text-transform: none;
+  letter-spacing: 0;
   font-size: 13px;
 }
 
@@ -51,19 +81,324 @@
   cursor: pointer;
 }
 
-/* The partition the checkbox draws is stated as numbers, so the split is a
-   count and not just a re-ordering someone has to notice. */
 .nodes-tally {
   display: flex;
-  align-items: center;
-  gap: 8px;
   flex-wrap: wrap;
+  gap: 6px;
   margin-left: auto;
 }
 
-/* The direct rows. The accent is a rule, not a tint — the word `direct` and the
-   hop count in the Last-seen cell are the state, and they survive a theme that
-   renders teal as grey. */
-table.data tbody tr.direct td:first-child {
-  box-shadow: inset 2px 0 0 var(--teal);
+.nodes-tally .badge {
+  white-space: nowrap;
+  max-width: 65ch;
+}
+
+/* A caveat belongs under the control that produced it, and a notice is already a
+   flex row — it only needed the gap from the bar above. */
+.nd-note {
+  margin-top: 14px;
+}
+
+.notice.nd-note strong {
+  color: inherit;
+  font-size: 13.5px;
+}
+
+.notice.nd-note .n {
+  color: inherit;
+  margin: 4px 0 0;
+}
+
+/* ── the node table ──────────────────────────────────────────────────────── */
+
+/* A row opens the notes dialog, so it is a button: focus ring and an open marker
+   like the snoop row's, which is an inset bar rather than a border so it does not
+   pair with a shadow. Press feedback on a row is a background step, not
+   `scale(0.96)`: a table row that shrinks misaligns every cell in it. */
+.nd-row {
+  cursor: pointer;
+}
+
+.nd-row:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: -2px;
+}
+
+.nd-row:active td {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.nd-row-open td {
+  background: var(--surface-2);
+}
+
+.nd-row-open td:first-child {
+  box-shadow: inset 3px 0 0 var(--teal);
+}
+
+/* A row that is not clickable must not light up as if it were: the relay table
+   and the notes tables are read, never opened. */
+table.data.nd-ro tbody tr:hover {
+  background: none;
+}
+
+.nd-name-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nd-name {
+  font-size: 14px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.nd-short {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+/* An unnamed row shows the id twice on purpose: once as the row's identity and
+  once as the daemon's `node` value, because those are two different strings and
+  collapsing them is how an operator is sent to the wrong radio. */
+.nd-id {
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+.nd-sub {
+  display: block;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  margin-top: 3px;
+  max-width: 65ch;
+  overflow-wrap: anywhere;
+}
+
+/* The daemon's own kind word for the row, kept one step brighter than the muted
+   line it sits in: it is the answer, the rest of the line says what it is about. */
+.nd-kind {
+  color: var(--text);
+}
+
+/* The verdict is a word plus a mark, and only then a tint: `●` against `◇`
+   against `?` survives a colour-blind reader and a monochrome printout, which
+   is the reason the page does not just colour the cell. */
+.nd-direct {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.nd-mark {
+  font-family: var(--mono);
+  font-size: 11px;
+  width: 12px;
+  text-align: center;
+}
+
+.nd-direct-direct {
+  color: var(--teal);
+}
+
+.nd-direct-relayed {
+  color: var(--muted);
+}
+
+.nd-direct-unknown {
+  color: var(--dim);
+}
+
+.nd-when {
+  display: block;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ── the relay-byte table ────────────────────────────────────────────────── */
+
+.nd-relays {
+  margin-top: 4px;
+}
+
+.nd-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  font-size: 12px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--dim);
+}
+
+.nd-title svg {
+  color: var(--muted);
+}
+
+.nd-byte {
+  font-size: 14px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.nd-cand {
+  padding: 5px 0;
+}
+
+.nd-cand-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* No candidate, and the count of unnamed ones, are answers about the air — they
+   belong at the same size as the rows they qualify, not as a placeholder block. */
+.nd-cand-none {
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 4px 0;
+  max-width: 65ch;
+}
+
+/* ── the node-notes dialog ───────────────────────────────────────────────── */
+
+/* Below the packet viewer's 60 on purpose. A node's notes link straight to two
+   frames, so the two dialogs are stacked constantly, and the one on top has to be
+   the one Escape and the backdrop belong to. */
+.nd-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background: rgba(5, 8, 13, 0.78);
+  backdrop-filter: blur(6px);
+  padding: 24px 16px;
+  overflow: hidden;
+}
+
+.nd-card {
+  width: min(720px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 20px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.nd-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.nd-card-head h2 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.nd-card-head .n {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+/* Two columns of notes on a wide dialog, one on a narrow one. These are separate
+   subjects (who it says it is, how often we hear it, how loudly, which frames),
+   and reading them in columns is what keeps the dialog one screen instead of a
+   scroll of single sentences. */
+.nd-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.nd-fact-wide {
+  grid-column: 1 / -1;
+}
+
+.nd-fact-lines {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.nd-fact-lines li {
+  font-size: 13.5px;
+  line-height: 1.45;
+  max-width: 65ch;
+  overflow-wrap: anywhere;
+  padding-left: 12px;
+  position: relative;
+}
+
+.nd-fact-lines li::before {
+  content: "·";
+  position: absolute;
+  left: 0;
+  color: var(--dim);
+}
+
+.nd-fact .n {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+/* ── the two frame links ─────────────────────────────────────────────────── */
+
+.nd-packet {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 12px 14px;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nd-packet-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.nd-packet-what {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.nd-packet-meta {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.nd-packet-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
 }

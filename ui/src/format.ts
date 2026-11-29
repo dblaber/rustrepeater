@@ -77,9 +77,17 @@ export function rssiDba(rssi: number): string {
   return `${rssi} dBm`;
 }
 
-export function latLon(deg: number | null): string {
-  if (deg === null) return "—";
-  return (deg / 1e6).toFixed(5);
+/**
+ * Format one coordinate the daemon answered in **degrees**, to the resolution of
+ * the `lat_e6` pair the state file carries (1e-6° ≈ 0.11 m). `null` is "this node
+ * has never published a position", and it is shown as an em dash, never as 0.
+ *
+ * The daemon does the unit conversion — Meshtastic's `latitude_i` is deg×1e-7, a
+ * MeshCore advert's `lat` is deg×1e-6 — so no page divides anything here.
+ */
+export function latLon(deg: number | null | undefined): string {
+  if (deg === null || deg === undefined) return "—";
+  return deg.toFixed(5);
 }
 
 /** Parse the daemon's "t=000000.123s" log-line prefix into (ts, rest). */

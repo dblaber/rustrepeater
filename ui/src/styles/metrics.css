@@ -37,3 +37,7 @@
   .slot-signal { flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
   .slot-signal span { white-space: normal; }
 }
+
+/* A number column is a number column: right-aligned with tabular figures, so a
+   reader can compare the window totals without re-measuring the digits. */
+.num { text-align: right; font-variant-numeric: tabular-nums; }

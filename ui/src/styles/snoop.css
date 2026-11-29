@@ -180,3 +180,45 @@
 @media (prefers-reduced-motion: reduce) {
   .snoop-state .snoop-dot { transition: none; }
 }
+
+/* ── The row as a control ──────────────────────────────────────────────────
+   The whole row opens the packet viewer: `role="button"` on `.srow` (see the
+   comment on `SnoopRow`), so the row's own markup stays flow content and the
+   decrypted text stays selectable. A row is already ~70 px tall, so it clears
+   the 44 px target by itself and nothing inside it is a second control. The tint
+   is decoration only — the affordance is the words `View packet`, present
+   without hovering, without colour and on a touch screen. */
+
+.snoop-open { cursor: pointer; }
+
+.snoop-open:hover,
+.snoop-open:focus-visible { background: rgba(255, 255, 255, 0.035); }
+
+.snoop-cta {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition: transform 0.08s ease;
+}
+
+/* Press feedback lands on the affordance, not the row: `scale(0.96)` across a
+   full-width row slides every line of text sideways, which reads as a glitch
+   rather than a press. */
+.snoop-open:active .snoop-cta { transform: scale(0.96); }
+
+.snoop-open:hover .snoop-cta,
+.snoop-open:focus-visible .snoop-cta { color: var(--teal); }
+
+@media (max-width: 700px) {
+  /* The same treatment `.srow-signal` gets at this width: nothing pushed to the
+     right edge under a narrow row. */
+  .snoop-cta { margin-left: 0; }
+}

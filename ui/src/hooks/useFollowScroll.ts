@@ -26,8 +26,15 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
  *    grows below it and moves nothing by itself.
  *
  * The edge differs per feed — the console is oldest-first (bottom), the snoop feed
- * newest-first (top) — and the snoop feed has no scroll container of its own, so
- * without `ref` the tracked scroller is the document.
+ * newest-first (top).
+ *
+ * The scroller is resolved, not declared: the element in `ref` when it scrolls
+ * itself, otherwise the nearest ancestor that does. A page-length feed like
+ * `/snoop` has no scroll box of its own and is moved by the app shell's `.main`,
+ * and the document never scrolls at all under `.app { height: 100vh; overflow:
+ * hidden }` — tracking it reads as a view permanently at the top edge, which is a
+ * `following` that can never leave true. The document is only the last resort for
+ * a list with no scrollable ancestor.
  */
 export interface FollowScroll<T extends Element = HTMLElement> {
   /** Attach this to the scroll container (`ref={follow.ref}`). */
@@ -69,6 +76,27 @@ const isAtEdge = (el: Element, edge: "top" | "bottom") =>
     ? el.scrollTop <= AT_EDGE_PX
     : el.scrollHeight - el.scrollTop - el.clientHeight <= AT_EDGE_PX;
 
+/** Whether this element can be scrolled by the reader. `hidden` and `clip` are
+ * deliberately not candidates: they scroll only when written to, so pinning one
+ * would move a view the reader cannot reach. */
+const scrolls = (el: Element) => {
+  const y = getComputedStyle(el).overflowY;
+  return y === "auto" || y === "scroll" || y === "overlay";
+};
+
+const fallback = () => document.scrollingElement ?? document.documentElement;
+
+/** The element that actually moves this list: itself if it scrolls, else the
+ * nearest ancestor that does, else the document. The page does not get to name
+ * `.main` — that would be the layout knowledge this rule exists to avoid. */
+const resolveScroller = (node: Element): Element => {
+  if (scrolls(node)) return node;
+  for (let el = node.parentElement; el; el = el.parentElement) {
+    if (scrolls(el)) return el;
+  }
+  return fallback();
+};
+
 export function useFollowScroll<T extends Element = HTMLElement>({
   edge,
   newest,
@@ -84,10 +112,22 @@ export function useFollowScroll<T extends Element = HTMLElement>({
   // reader's, and both moves would be misclassified.
   const ours = useRef<null | "edge" | "hold">(null);
   const layoutH = useRef<number | null>(null);
+  // The resolved scroller, re-resolved only when it leaves the document: asking
+  // `getComputedStyle` on every scroll event to catch a layout change nobody makes
+  // is not worth it, but losing the element to a re-render is worth handling.
+  const scroller = useRef<Element | null>(null);
 
   const target = useCallback((): Element | null => {
-    if (listRef.current) return listRef.current;
-    return document.scrollingElement ?? document.documentElement;
+    const node = listRef.current;
+    const held = scroller.current;
+    if (node) {
+      if (held && held.isConnected) return held;
+      scroller.current = resolveScroller(node);
+      return scroller.current;
+    }
+    // No list rendered yet: a resolution made here is not worth caching, because
+    // the element it would have resolved from has not been mounted.
+    return held && held.isConnected ? held : fallback();
   }, [listRef]);
 
   const move = useCallback(
@@ -140,10 +180,13 @@ export function useFollowScroll<T extends Element = HTMLElement>({
   }, [newest, following, edge, move, target]);
 
   useEffect(() => {
-    const el = target();
-    if (!el) return;
+    if (!target()) return;
     let raf = 0;
     const onScroll = (e: Event) => {
+      // Re-resolved per event: the listener is a global capture, so a scroll can
+      // reach it before this effect's first resolution had a list to resolve from.
+      const el = target();
+      if (!el) return;
       if (ours.current && e.isTrusted !== false) {
         const kind = ours.current;
         ours.current = null;

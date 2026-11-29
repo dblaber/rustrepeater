@@ -1,5 +1,7 @@
 /** Typed client for the daemon's HTTP API. */
 
+import { auth, noteUnauthorized } from "./authStore";
+
 export class ApiError extends Error {
   status: number;
   code: string | undefined;
@@ -25,10 +27,24 @@ export interface Envelope {
   warnings?: string[];
 }
 
+/**
+ * Attach the credential. `token` is the bearer token the caller read from the
+ * auth context, which is what every page has always passed; the store is asked
+ * first because it is the one that also knows the **admin password**, and a
+ * held password outranks a held token (the daemon accepts either, and the
+ * password is the credential a human is standing behind).
+ */
+function credential(token: string | null): string | null {
+  const held = auth.header();
+  if (held) return held;
+  return token ? `Bearer ${token}` : null;
+}
+
 async function raw(path: string, init: RequestInit, token: string | null): Promise<unknown> {
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");
-  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const offered = credential(token);
+  if (offered) headers.set("Authorization", offered);
   if (init.body != null && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -38,8 +54,10 @@ async function raw(path: string, init: RequestInit, token: string | null): Promi
   try { json = JSON.parse(text); } catch { /* HTML body or plain text */ }
   if (res.status === 401) {
     // Any page can be the one that finds out. The shell listens and offers the
-    // gate instead of a silent empty screen.
-    window.dispatchEvent(new CustomEvent("rr:unauthorized"));
+    // gate instead of a silent empty screen. `noteUnauthorized` also records it
+    // in the store, so the gate appears even when the 401 came from a request a
+    // background poll made after the credential stopped working.
+    noteUnauthorized();
     throw new ApiError(401, "unauthorized");
   }
   const env = (json as Envelope | null) ?? null;
@@ -538,8 +556,15 @@ export interface Neighbour {
   last_seen: number;
   rssi: number | null;
   snr4: number | null;
-  lat: number | null;
-  lon: number | null;
+  /**
+   * Where this node said it is, **degrees × 1e-6** — the unit the daemon's state
+   * file stores, both airframes converted into it on the way in. Nothing in the UI
+   * plots these: the same row carries `lat`/`lon` in degrees (`NodeInfo`), and a
+   * consumer that divided by 1e6 itself would be one unit away from a marker
+   * 100 000× off the coast. They are here because the row is the daemon's row.
+   */
+  lat_e6?: number | null;
+  lon_e6?: number | null;
   /**
    * Relays that carried the *last* frame we heard from this node: 0 is our own
    * antenna hearing the node itself (Meshtastic `hop_limit == hop_start`, a
@@ -565,8 +590,20 @@ export function wsUrl(token: string | null, since: number, n: number): string {
   const params = new URLSearchParams();
   if (since > 0) params.set("since", String(since));
   params.set("n", String(n));
-  if (token) params.set("token", token);
-  return `${proto}//${window.location.host}/api/events?${params.toString()}`;
+  return `${proto}//${window.location.host}/api/events${withCredential(params.toString(), token)}`;
+}
+
+/**
+ * A WebSocket handshake cannot set a header, so the credential rides in the
+ * query — the one form the daemon accepts, and only on a request that asks to
+ * upgrade. The store's own choice comes first (`auth=` is the admin password as
+ * Basic, `token=` the bearer token); the caller's `token` is the fallback for a
+ * caller that holds one the store does not.
+ */
+function withCredential(query: string, token: string | null): string {
+  const held = auth.query() || (token ? `token=${encodeURIComponent(token)}` : "");
+  if (!held) return query ? `?${query}` : "";
+  return query ? `?${query}&${held}` : `?${held}`;
 }
 
 
@@ -647,10 +684,8 @@ export function snoopQuery(f: SnoopFilters, extra: Record<string, string | numbe
 
 export function snoopWsUrl(token: string | null, f: SnoopFilters, since: number, n: number): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const q = snoopQuery(f, { since: since > 0 ? since : undefined, n });
-  const sep = q ? "&" : "?";
-  const auth = token ? `${sep}token=${encodeURIComponent(token)}` : "";
-  return `${proto}//${window.location.host}/api/snoop/events${q}${auth}`;
+  const q = snoopQuery(f, { since: since > 0 ? since : undefined, n }).replace(/^\?/, "");
+  return `${proto}//${window.location.host}/api/snoop/events${withCredential(q, token)}`;
 }
 
 /** `GET /api/snoop` — a filtered page of the ring, oldest first. */
@@ -1195,4 +1230,334 @@ export async function postMqtt(token: string | null, body: MqttWrite): Promise<M
     token,
   );
   return unwrap(parsed) as MqttWriteResult;
+}
+
+/* ------------------------------------------------------------------ noise --- */
+
+/**
+ * The answer to `GET /api/noise` — how loud the **air** is per slot, beside how
+ * often anything arrives and how much of the window the slot was occupied.
+ *
+ * This is a different question from `Status.slots[].signal`, which answers how
+ * loud the **frames** were. `/api/noise` prefers a `GetRssiInst` reading of the
+ * idle air and says in `source` when it has to fall back to a heard-frame
+ * distribution instead. The daemon puts both on one dBm axis (16 buckets from
+ * −124 dBm in 4 dB steps — the same grid as `SignalView::rssi_hist`), so they
+ * may be compared on one scale; they are never merged and never labelled alike.
+ *
+ * Optional fields are **absent**, not null, exactly as the daemon sends them: a
+ * floor that was never read has no `floor_dbm`, and a 0 there would be a lie.
+ */
+export interface ConditionView {
+  /** Unix second the daemon stamped this answer — the clock its own `now` counts against. */
+  now: number;
+  /** The window the daemon actually used, which need not be the one asked for. */
+  window_s: number;
+  /** `"cad"` when the plan scans with CAD probes, `"dwell"` when it time-slices a dwell. */
+  scan_mode: string;
+  slots: ConditionSlot[];
+}
+
+/** One slot's three answers. `slot` is the slot's **name** (`ConditionSlot::slot`
+ * is the string the banner and the snoop rows print, not an index). */
+export interface ConditionSlot {
+  slot: string;
+  protocol: string;
+  freq_hz: number;
+  noise: NoiseRow;
+  cadence: CadenceRow;
+  usage: UsageRow;
+}
+
+/** One dBm bucket of a 16-bucket histogram (`server::dbm_hist`: −124 dBm, 4 dB wide). */
+export interface HistBucket {
+  dbm: number;
+  n: number;
+}
+
+/**
+ * The noise floor for one slot. `source` is the whole honesty of the block: a
+ * `rssi_inst` row measures the idle air, a `heard_frames` row only bounds it
+ * from below, and `unavailable` measured nothing at all. `thermal_floor_dbm` is
+ * arithmetic and is never a floor to display as one.
+ */
+export interface NoiseRow {
+  source: string;
+  now_dbm?: number;
+  floor_dbm?: number;
+  min_dbm?: number;
+  max_dbm?: number;
+  samples: number;
+  last_sample_epoch?: number;
+  hist: HistBucket[];
+  thermal_floor_dbm: number;
+  margin_db?: number;
+  caveats: string[];
+}
+
+/** One gap-between-frames bucket. `bucket` is the daemon's own label. */
+export interface GapBucket {
+  bucket: string;
+  n: number;
+}
+
+/**
+ * How often frames arrive on a slot. Every gap is an **upper bound** — a slot
+ * only hears during its own dwell — so `caveats` is part of this data, not a
+ * footnote to it.
+ */
+export interface CadenceRow {
+  frames: number;
+  last_gap_ms?: number;
+  median_gap_ms?: number;
+  mean_gap_ms?: number;
+  max_gap_ms?: number;
+  gap_hist: GapBucket[];
+  caveats: string[];
+}
+
+/**
+ * How much of the window the slot was busy. In `"dwell"` mode `busy_pct` is a
+ * lower bound and the CAD fields are absent; `cad_probes`/`cad_busy` exist only
+ * when `basis` is `"cad"`.
+ */
+export interface UsageRow {
+  basis: string;
+  busy_pct?: number;
+  occupied_ms: number;
+  listened_ms: number;
+  cad_probes?: number;
+  cad_busy?: number;
+  caveats: string[];
+}
+
+/**
+ * `GET /api/noise?window_s=`. An omitted `windowS` lets the daemon use its own
+ * default window, and it clamps what it is given — the answer's `window_s` is
+ * the one it used, so that is the number the page prints.
+ */
+export async function getNoise(token: string | null, windowS?: number): Promise<ConditionView> {
+  const q = windowS ? `?window_s=${windowS}` : "";
+  return get<ConditionView>(`/api/noise${q}`, token);
+}
+
+/* --------------------------------------------------------------- transmit --- */
+
+/**
+ * What `POST /api/send` answers once a frame is queued. `channel` and
+ * `channel_hash` are the scan loop's own receipt for **which row it will sign
+ * with**: the daemon resolves the name against the rows the loop armed and
+ * refuses one it does not have. Both are JSON `null` when the loop has not
+ * reported its table yet, which is not the same thing as "the default was used".
+ * A refusal arrives as an `ApiError` whose `code` is `monitor`, `no_key` or
+ * `no_channel`.
+ */
+export interface SendResult {
+  queued: boolean;
+  protocol: string;
+  channel?: string | null;
+  channel_hash?: string | null;
+}
+
+/** Queue one text on one armed channel. */
+export async function postSend(
+  token: string | null,
+  body: { text: string; protocol: string; channel?: string },
+): Promise<SendResult> {
+  return post<SendResult>("/api/send", body, token);
+}
+
+/* ------------------------------------------------- nodes and relay bytes --- */
+
+/**
+ * A frame the neighbour table can point at. Every field is one the snoop ring
+ * still holds: a cursor the ring has evicted answers `null` in the row, so a
+ * link here is always a link to a dialog that will open.
+ */
+export interface PacketRef {
+  seq: number;
+  ts: number;
+  protocol: string;
+  kind: string;
+  slot: string;
+  /** Whether an armed channel opened this frame. Every row opens in the viewer
+   * either way — for an unreadable one the daemon answers the bytes it recorded
+   * and its own reason — so this only says whether plaintext is in the payload. */
+  decoded: boolean;
+}
+
+/**
+ * One named node a relay byte could be. The match is a **claim, not a proof**:
+ * `matched` says which end of the id the byte matched (`Prefix` is MeshCore's
+ * public-key prefix — its node id; `Suffix` is Meshtastic's `relay_node`, the
+ * low byte of the forwarding id), and the daemon ranks the list by the cost the
+ * relay added. Nothing here is a routing table.
+ */
+export interface Candidate {
+  node: string;
+  id: string;
+  protocol: string;
+  name?: string | null;
+  short_name?: string | null;
+  infrastructure: boolean;
+  /** Relays on that node's last frame; `null` is "never measured", not zero. */
+  hops?: number | null;
+  rssi?: number | null;
+  /** Best SNR heard from that node, dB × 4. */
+  snr4?: number | null;
+  last_seen: number;
+  /** Which end of the id the byte matched, as the daemon spells it (lowercase). */
+  matched: "prefix" | "suffix" | string;
+}
+
+/**
+ * One relay byte seen in front of our frames, with the metrics of the hearings
+ * that carried it. `candidates` empty is an answer, not a gap: no node we have
+ * ever named matches this byte. `unnamed_matches` counts the rows that do match
+ * but never announced a name, which is how a repeater that has not advertised
+ * (our own bench's neighbour `0x35`, for one) is shown rather than guessed at.
+ */
+export interface RelayView {
+  /** Two lowercase hex digits, as it reads on air. */
+  byte: string;
+  protocol: string;
+  heard: number;
+  first_seen: number;
+  last_seen: number;
+  /** Which flood-path positions this byte has appeared in (0 = nearest the origin). */
+  hops_positions: number[];
+  rssi?: number | null;
+  snr4?: number | null;
+  candidates: Candidate[];
+  unnamed_matches: number;
+}
+
+/**
+ * One node: the hearing row, flattened, plus what that node has announced.
+ *
+ * The name fields are claims from the sender (`name_source` names the frame the
+ * claim arrived in), never a proof of identity. `hops`/`direct_seen` on the
+ * flattened half describe the **last** frame and the count of zero-relay hears;
+ * `direct` is the daemon's own derived verdict, so a page never re-derives it.
+ */
+export interface NodeInfo extends Neighbour {
+  node: string;
+  direct: boolean;
+  infrastructure: boolean;
+  short_name?: string | null;
+  first_seen: number;
+  name_source?: string | null;
+  /** Snoop cursor of the frame the name arrived in — resolved against the ring
+   * now, so `null` can also mean "that frame has aged out". */
+  name_packet?: PacketRef | null;
+  /** The last frame heard from this node, same resolution rule. */
+  last_packet?: PacketRef | null;
+  direct_heard: number;
+  relayed_heard: number;
+  hops_unknown_heard: number;
+  hw_model?: number | null;
+  mt_role?: number | null;
+  /** Relay bytes this node's frames have carried, in the order first seen. */
+  via: number[];
+  /** SNR of the last frame, dB × 4 — `snr4` on the base row is the best ever. */
+  snr_last4?: number | null;
+  advert_ts?: number | null;
+  /* --- position: what this node published, and how we learnt it --------------
+   *
+   * A coordinate is a **claim**, exactly like `name`: Meshtastic signs nothing on
+   * a `POSITION_APP` packet and this daemon does not verify a MeshCore advert's
+   * signature, so `pos_via` naming the message is part of the location.
+   *
+   * `null` means the node has never told us where it is. It is not the origin:
+   * `/map` lists such nodes rather than drawing them, because firmware's
+   * all-zero `Position` means "no fix" and a marker at 0°,0° sits in the Gulf of
+   * Guinea. Nodes whose coordinates arrived but are out of range are refused by
+   * the daemon and never reach this row at all. */
+  /** Latitude in **degrees**, or null. */
+  lat?: number | null;
+  /** Longitude in **degrees**, or null. Both halves are set together or neither. */
+  lon?: number | null;
+  /** Metres above mean sea level. MeshCore adverts carry no altitude: absent. */
+  alt_m?: number | null;
+  /** `"meshtastic POSITION_APP"` or `"meshcore advert"`. */
+  pos_via?: string | null;
+  /** When **we** heard this position, unix. A silent node keeps an old one. */
+  pos_ts?: number | null;
+  /** The sender's own fix time when it published one; MeshCore adverts have none. */
+  pos_fix_ts?: number | null;
+  /** How many leading bits the sender kept: a coarse position it chose. */
+  pos_precision_bits?: number | null;
+  /** The frame the position arrived in, resolved like the two links above. */
+  pos_packet?: PacketRef | null;
+}
+
+/** `direct_only=`: which half of the table the daemon answers. */
+export type DirectRule = "all" | "direct" | "ever";
+
+export interface NodesData {
+  count: number;
+  /** Rows the rule matched, before `n`. */
+  total: number;
+  /** The whole table, unfiltered. */
+  known: number;
+  /** The daemon's own sentence for the rule it applied. */
+  direct_rule: string;
+  truncated: boolean;
+  nodes: NodeInfo[];
+  relays: RelayView[];
+  /** Present when `relays` is empty: why, in the daemon's words. */
+  relays_note?: string;
+}
+
+export async function getNodes(
+  token: string | null,
+  rule: DirectRule = "all",
+  n = 500,
+): Promise<NodesData> {
+  return get<NodesData>(`/api/nodes?n=${n}&direct_only=${rule}`, token);
+}
+
+/* ------------------------------------------------------------ packet viewer --- */
+
+/**
+ * `GET /api/snoop/packet/<seq>`: the snoop row, its bytes, and the daemon's
+ * interpretation of them.
+ *
+ * `view` is deliberately typed loosely: it is the daemon's reading of one
+ * airframe (Meshtastic header and `PortNum`, MeshCore packet type and flood
+ * path), and its shape belongs to the wire format, not to the page. The page
+ * renders `summary` and `caveats` by name and prints whatever else the daemon
+ * answered, so a new field appears without a UI change and a field the daemon
+ * did not answer is absent rather than invented.
+ */
+export interface PacketDetail extends SnoopEntry {
+  raw_hex?: string;
+  plain_hex?: string;
+  view: {
+    protocol: string;
+    summary: string;
+    caveats?: string[];
+    [key: string]: unknown;
+  };
+}
+
+/**
+ * One heard frame. `seq` is a snoop cursor or `"latest"`; with `latest` the same
+ * filters the feed uses may be passed (`slot`, `protocol`, `kind`, `ch`, `node`,
+ * `decoded`, `since`) so the newest row is one the caller's feed could have
+ * shown. A cursor the ring has evicted rejects with code `aged_out`.
+ */
+export async function getPacket(
+  token: string | null,
+  seq: number | "latest",
+  filters?: Record<string, string | number | boolean>,
+): Promise<PacketDetail> {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(filters ?? {})) q.set(k, String(v));
+  const qs = q.toString();
+  const which = String(seq);
+  return get<PacketDetail>(
+    `/api/snoop/packet/${encodeURIComponent(which)}${qs ? `?${qs}` : ""}`,
+    token,
+  );
 }

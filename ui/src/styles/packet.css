@@ -1,0 +1,173 @@
+/* The packet viewer dialog (`components/PacketViewerDialog.tsx`).
+   Every class here is `pv-`-prefixed: the shared stylesheet's single-word
+   classes are global, and a local element that borrows one inherits a layout it
+   was never meant to have. */
+
+.pv-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  /* A modal over a long list: the reader should still see that the feed is
+     behind this, and the dialog scrolls inside itself so a wide hex dump never
+     pushes the close button out of reach. */
+  background: rgba(5, 8, 13, 0.78);
+  backdrop-filter: blur(6px);
+  padding: 24px 16px;
+  overflow: hidden;
+}
+
+.pv-card {
+  width: min(760px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 22px 22px;
+}
+
+.pv-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pv-head h2 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: -0.01em;
+}
+
+.pv-head .n {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  /* Body copy stays inside 65 ch everywhere else on this page; a dialog title
+     is one line, and one line of this width never reaches 65 ch anyway. */
+  max-width: 65ch;
+}
+
+.pv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pv-block .section-title {
+  margin: 0;
+}
+
+/* Facts are a definition list in two columns, and the label column is fixed so
+   a long value never pushes the next row's label out of alignment. */
+.pv-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+}
+
+.pv-f {
+  display: grid;
+  grid-template-columns: minmax(120px, 34%) 1fr;
+  gap: 12px;
+  align-items: baseline;
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+
+.pv-f:nth-child(odd) {
+  background: var(--surface-2);
+}
+
+.pv-f-block {
+  align-items: start;
+  padding: 7px 8px;
+}
+
+.pv-k {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.pv-v {
+  margin: 0;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+/* A nested list inside a value keeps its own spacing instead of inheriting the
+   row padding of the outer grid. */
+.pv-item {
+  padding: 2px 0;
+}
+
+.pv-item .pv-facts {
+  margin-top: 4px;
+}
+
+.pv-summary {
+  margin: 0;
+  font-size: 14.5px;
+  max-width: 65ch;
+}
+
+.pv-caveats {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--amber-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.pv-caveats li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.pv-caveats svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--amber);
+}
+
+.pv-bytes-label {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.pv-bytes {
+  margin: 0;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.7;
+  /* The dump is the part that can be long: it scrolls inside the card, so a
+     255-byte frame does not make the whole dialog unscrollable. */
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre;
+}
+
+@media (max-width: 640px) {
+  .pv-f {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}

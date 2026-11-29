@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { LayoutDashboard, ScrollText, Users, Send, Layers, KeyRound, Settings, LogOut, MessagesSquare, ChartNoAxesGantt } from "lucide-react";
+import { LayoutDashboard, ScrollText, Users, Send, Layers, KeyRound, Settings, LogOut, MessagesSquare, ChartNoAxesGantt, MapPin } from "lucide-react";
 import { useEvents } from "./hooks/useEvents";
 import { useRoute } from "./router";
 import { useToken } from "./context/TokenContext";
+import type { AuthApi } from "./authStore";
 import { Dashboard } from "./components/Dashboard";
 import { EventsConsole } from "./components/EventsConsole";
 import { SnoopPage } from "./components/SnoopPage";
 import { MetricsPage } from "./components/MetricsPage";
 import { NodesPage } from "./components/NodesPage";
+import { MapPage } from "./components/MapPage";
 import { TxPage } from "./components/TxPage";
 import { SlotsPage } from "./components/SlotsPage";
 import { ChannelsPage } from "./components/ChannelsPage";
@@ -19,6 +21,7 @@ type NavTarget =
   | "/snoop"
   | "/metrics"
   | "/nodes"
+  | "/map"
   | "/tx"
   | "/slots"
   | "/channels"
@@ -29,6 +32,7 @@ const NAV: Array<{ to: NavTarget; label: string; icon: typeof LayoutDashboard }>
   { to: "/snoop", label: "Snoop", icon: MessagesSquare },
   { to: "/metrics", label: "Metrics", icon: ChartNoAxesGantt },
   { to: "/nodes", label: "Neighbours", icon: Users },
+  { to: "/map", label: "Map", icon: MapPin },
   { to: "/tx", label: "Transmit", icon: Send },
   { to: "/slots", label: "Slots", icon: Layers },
   { to: "/channels", label: "Channels", icon: KeyRound },
@@ -36,22 +40,31 @@ const NAV: Array<{ to: NavTarget; label: string; icon: typeof LayoutDashboard }>
 ];
 
 function AuthGate({ onSave }: { onSave: () => void }) {
-  const { token, setToken, clearToken } = useToken();
-  const [value, setValue] = useState(token ?? "");
+  const auth = useToken();
+  const [password, setPassword] = useState("");
+  const [token, setTokenValue] = useState(auth.token ?? "");
+  const [showToken, setShowToken] = useState(!auth.hasPassword && !auth.token);
+
+  // One field has to be the obvious one, and it is the password: the daemon's
+  // human credential. The token stays reachable because a deployment that has
+  // never set `[web] admin_password_hash` has nothing else to offer.
   return (
     <div className="auth-gate" role="dialog" aria-modal="true" aria-label="Connect to the daemon">
       <div className="auth-card card">
         <img src="/favicon.svg" alt="" className="auth-logo" />
         <h1>Connect to rustrepeater</h1>
         <p className="n">
-          The daemon serves this API with a bearer token. Paste the token from <code>[web] token</code> (or{" "}
-          <code>RUSTREPEATER_TOKEN</code>) — it is kept in this browser only, never sent anywhere but the loopback daemon.
+          This daemon's credential is its <b>admin password</b>, sent as HTTP Basic with user{" "}
+          <code>admin</code>. It is kept in this browser tab only — closing the tab forgets it — and
+          goes nowhere but this daemon. A <b>bearer token</b> (<code>[web] token</code>) works here
+          too, and is kept between visits.
         </p>
         <form
           className="auth-form"
           onSubmit={(e) => {
             e.preventDefault();
-            setToken(value);
+            if (password.trim()) auth.setPassword(password);
+            if (token.trim()) auth.setToken(token);
             onSave();
           }}
         >
@@ -60,25 +73,55 @@ function AuthGate({ onSave }: { onSave: () => void }) {
             type="password"
             autoFocus
             autoComplete="current-password"
-            placeholder="Bearer token"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
+            placeholder="Admin password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
           />
-          <button type="submit" className="btn primary" disabled={!value.trim()}>
+          {showToken ? (
+            <input
+              className="input"
+              type="password"
+              autoComplete="off"
+              placeholder="Bearer token (optional)"
+              value={token}
+              onChange={(e) => setTokenValue(e.target.value)}
+            />
+          ) : (
+            <button
+              type="button"
+              className="btn ghost sm"
+              style={{ justifyContent: "flex-start" }}
+              onClick={() => setShowToken(true)}
+            >
+              Use a bearer token instead
+            </button>
+          )}
+          <button
+            type="submit"
+            className="btn primary"
+            disabled={!password.trim() && !token.trim()}
+          >
             Connect
           </button>
         </form>
-        {token ? (
-          <button
-            type="button"
-            className="btn ghost sm"
-            onClick={() => {
-              clearToken();
-              setValue("");
-            }}
-          >
-            Forget the stored token
-          </button>
+        {auth.hasCredential() ? (
+          <div className="auth-held">
+            <span className="auth-held-badge">
+              held: {auth.hasPassword ? "admin password (this tab)" : "bearer token"}
+              {auth.token ? " + bearer token" : ""}
+            </span>
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => {
+                auth.forget();
+                setPassword("");
+                setTokenValue("");
+              }}
+            >
+              Forget what this browser holds
+            </button>
+          </div>
         ) : null}
       </div>
     </div>
@@ -88,8 +131,8 @@ function AuthGate({ onSave }: { onSave: () => void }) {
 function Shell() {
   const { route, navigate } = useRoute();
   const { status } = useEvents();
-  const { token, clearToken } = useToken();
-  const [denied, setDenied] = useState(false);
+  const auth = useToken();
+  const [denied, setDenied] = useState(auth.isDenied());
 
   useEffect(() => {
     const fire = () => setDenied(true);
@@ -106,6 +149,7 @@ function Shell() {
       case "/snoop": return <SnoopPage />;
       case "/metrics": return <MetricsPage />;
       case "/nodes": return <NodesPage />;
+      case "/map": return <MapPage />;
       case "/tx": return <TxPage />;
       case "/slots": return <SlotsPage />;
       case "/channels": return <ChannelsPage />;
@@ -145,17 +189,20 @@ function Shell() {
             <span className={`live-dot ${dotClass}`}><span className="pulse" /></span>
             <span>{dotLabel}</span>
           </div>
-          <div className="version">{token ? "token in browser" : "no token"}</div>
-          {token ? (
+          <div className="version">{credentialLabel(auth)}</div>
+          {auth.hasCredential() ? (
             <button
               type="button"
               className="btn sm ghost"
               style={{ justifyContent: "flex-start" }}
-              title="Forget the token stored in this browser"
-              onClick={() => { clearToken(); setDenied(true); }}
+              title="Forget the credential this browser holds"
+              onClick={() => {
+                auth.forget();
+                setDenied(true);
+              }}
             >
               <LogOut size={13} />
-              Forget token
+              Forget credential
             </button>
           ) : null}
         </div>
@@ -165,9 +212,23 @@ function Shell() {
         <div className="main-inner">{page}</div>
       </main>
 
-      {denied || !token ? <AuthGate onSave={() => setDenied(false)} /> : null}
+      {denied || auth.isDenied() || !auth.hasCredential() ? (
+        <AuthGate onSave={() => setDenied(false)} />
+      ) : null}
     </div>
   );
+}
+
+/**
+ * What this browser holds, in the line an operator reads before debugging a 401.
+ * Kind and count only — never a value. It separates "wrong credential" from
+ * "nothing typed yet", which are different problems with different fixes.
+ */
+function credentialLabel(api: AuthApi): string {
+  if (api.hasPassword && api.token) return "password + token in browser";
+  if (api.hasPassword) return "admin password in this tab";
+  if (api.token) return "token in browser";
+  return "no credential";
 }
 
 export default function App() {

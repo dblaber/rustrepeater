@@ -1,11 +1,14 @@
 /**
  * Metrics: the engine's own counters, bucketed per minute.
  *
- * The page reads one endpoint (`GET /api/metrics?minutes=`) and invents
- * nothing: every bucket is a delta of a counter `ctl status` also reports, so
- * a chart and a total cannot disagree about a sum. The two things that are not
- * deltas — `decoded` (counted where the decrypt happens) and `neighbours` (a
- * gauge) — are labelled as such where they are drawn.
+ * The page reads two endpoints and invents nothing from either. Every minute
+ * bucket is a delta of a counter `ctl status` also reports (`GET
+ * /api/metrics?minutes=`), so a chart and a total cannot disagree about a sum.
+ * The channel-condition panel below reads `GET /api/noise?window_s=`, which is a
+ * separate set of rings with a separate window in seconds — its own control, and
+ * its own printed `window_s`. The two things in the series that are not deltas —
+ * `decoded` (counted where the decrypt happens) and `neighbours` (a gauge) — are
+ * labelled as such where they are drawn.
  */
 import { useState, type ReactNode } from "react";
 import {
@@ -18,11 +21,18 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react";
-import { getMetrics, type MetricBucket, type MetricsData, type SlotRow } from "../api";
+import {
+  getMetrics,
+  getNoise,
+  type MetricBucket,
+  type MetricsData,
+  type SlotRow,
+} from "../api";
 import { usePoll } from "../hooks/usePoll";
 import { useToken } from "../context/TokenContext";
 import { StatCard } from "./StatCard";
 import { SignalHistogram } from "./SignalHistogram";
+import { NoisePanel } from "./NoisePanel";
 import {
   ColumnChart,
   StepChart,
@@ -41,6 +51,16 @@ const WINDOWS: Array<[number, string]> = [
   [180, "3 hours"],
   [360, "6 hours"],
   [720, "12 hours"],
+];
+
+/** The condition window the panel offers. `COND_WINDOW_S` is the daemon's
+ * default and `COND_MAX_WINDOW_S` the widest its rings answer, so 60/300/900 s
+ * are the short answer, the default, and the longest honest one — and the panel
+ * still prints the `window_s` it was given, because a clamped answer says so. */
+const NOISE_WINDOWS: Array<[number, string]> = [
+  [60, "1 min"],
+  [300, "5 min"],
+  [900, "15 min"],
 ];
 
 /** Existing tokens only, and every legend key carries its own total: a series
@@ -120,6 +140,13 @@ export function MetricsPage() {
     5000,
     [token, windowMin],
   );
+
+  // The condition rings are their own window, in seconds, and deliberately not
+  // tied to `windowMin`: `COND_SEC_CAP` is 900 rows, so a condition question
+  // longer than fifteen minutes has no answer to give, and a control that offered
+  // one would be a lie. Changing it re-keys the poll.
+  const [noiseWin, setNoiseWin] = useState(300);
+  const noise = usePoll(() => getNoise(token, noiseWin), 10000, [token, noiseWin]);
 
   if (error && !data) {
     return (
@@ -541,13 +568,39 @@ export function MetricsPage() {
         )}
       </div>
 
+      <div className="section-title">
+        <h2>Channel condition</h2>
+        <span className="hist-label">how loud the air is · GET /api/noise</span>
+        <span className="rule" />
+        <div className="window-pick" role="group" aria-label="condition window">
+          {NOISE_WINDOWS.map(([s, label]) => (
+            <button
+              key={s}
+              type="button"
+              className={`btn sm ghost${noiseWin === s ? " on" : ""}`}
+              aria-pressed={noiseWin === s}
+              onClick={() => setNoiseWin(s)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <NoisePanel
+        data={noise.data}
+        loading={noise.loading}
+        error={noise.error?.message ?? null}
+        askedS={noiseWin}
+      />
+
       <div className="page-foot">
         {data ? (
           <>
             Since the run started: {data.totals.rx.toLocaleString()} RX,{" "}
             {data.totals.relayed.toLocaleString()} relayed, {data.totals.mc_dup.toLocaleString()}{" "}
-            MeshCore duplicates, {data.totals.neighbours.toLocaleString()} neighbours · polled every
-            5 s
+            MeshCore duplicates, {data.totals.neighbours.toLocaleString()} neighbours · counters
+            polled every 5 s, channel condition every 10 s
           </>
         ) : (
           "loading…"
