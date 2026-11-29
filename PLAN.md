@@ -277,6 +277,32 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     transmitter, and `lbt_decide` is a pure function with the yayrf
     retry/force semantics pinned by tests.
 
+ 37. **"Am I still in RX?" is a question for the chip, not for the clock**
+     (2026-11-29). `[relay] rx_timeout_s` arms RX with a *chip-side* timer
+     (`SetRxTimeout`), so the chip returns to standby by itself and stops
+     hearing, and nothing about the host's clock says so. The loop's own window
+     test (`rx_armed_at.elapsed() >= rx_timeout_ms`) is a second, independent
+     clock, and the two need not agree: under `[radio.sim] speed` the
+     compression applies to the chip's timers and not to `Instant`, so a board
+     armed for 10 s was deaf 19 seconds of every 20 — which is how a second
+     simulated board came to report `rx = 0` in a fabric test that `rr-sim`'s own
+     two-board test passed. On hardware the same gap is every *unrequested* exit
+     from RX: an expired timer, a mode that never took, a standby after a failed
+     read. Fact 32's rule generalises — a mode is something you read, not
+     something you remember. The loop now asks `radio.is_rx_mode()` (GetStatus,
+     mode bits `status & 0x70 == 0x50`, fact 3), gated four ways so it cannot
+     damage the proven RX path: only on a poll with no frame event pending (it
+     must never delay a buffer read), at most once per 200 ms against a loop that
+     otherwise reads GetIRQ every 20 ms (a GetStatus costs a busy-wait, so an
+     eager probe lengthens the dwell it is measuring), **two** agreeing non-RX
+     reads before acting (one odd readback is not evidence, §1.3-11), and a
+     *failed* read falls back to the clock rather than counting as evidence.
+     Re-arming goes `standby_rc()` first, the fact-32 mode rule. The
+     elapsed-window test stays: it is also the periodic refresh of the RX gain
+     boost every standby drops (§1.3-8). `rr-sim` expires an armed window for
+     real and answers `is_rx_mode` false afterwards, which is what makes the rule
+     testable offline (`a_radio_that_left_rx_is_armed_again`).
+
 ---
 
 ## 2. What "multiple frequencies" means here — operating models
@@ -989,6 +1015,56 @@ under it started 2026-11-24)*
   0.26 s, 24 trail marks, rows carrying `channel 0x08` unreadable because only
   `dmb` is armed) and on two `rr-sim` boards (TX LED hot, decoded snoop rows,
   charts with positioned nonzero columns).
+- **Identity broadcasts became operable, and the daemon speaks MQTT**
+  (2026-11-29). The two scheduled transmits — the signed MeshCore advert and the
+  signed Meshtastic nodeinfo — had config tables but no control surface, so the only
+  way to stop one was to edit TOML on the box. `POST /api/config/adverts` and
+  `POST /api/config/nodeinfo` (one module `web/advert_api.rs`, one body shape) now
+  write `enabled`/interval/name/slot/key-path and answer `restart_required`, with the
+  rules the file already enforced moved up into the route: interval floors,
+  MeshCore's name alphabet, and **a file that no longer parses is refused before any
+  value rule**, so a browser tab holding a stale draft reads as a parse refusal
+  rather than overwriting an operator who edited the file by hand. One route is the
+  other one's guard: `path_hash = "auto"` takes the advertising identity's own key
+  prefix (fact 29), so disabling `[mc_advertise]` would silently destroy a relay's
+  stamp — that write is refused, by `[mc_relay]`'s writer, the only route that can
+  answer the question. `key` is a filesystem **path**, so these routes are
+  deliberately not gated by `[web] key_edits`: that gate exists to stop a secret
+  crossing a cleartext link, and no secret is in the body.
+- The identity the API answers is the identity the loop is **using**
+  (`server::IdentityView`, pushed by `engine::push_identity` at startup and after
+  every identity transmit — the `[mc_advertise]` branch had been left out, so a bench
+  that advertised every 15 minutes kept answering `sent = 0` until something else
+  pushed): `/api/status` gained `identity` plus `now`, the clock `next_epoch` counts
+  down against, so a countdown is never browser time, and both `/api/config` and
+  `/api/config/effective` carry the same `nodeinfo` view so the two cannot disagree
+  about which `[nodeinfo]` is armed.
+- `[mqtt]` publishes `<root>/status` (retained, and the Last Will carried in
+  CONNECT), `<root>/rx`, `<root>/tx` and `<root>/metrics` over a **hand-rolled
+  MQTT 3.1.1 codec** (`mqtt_proto.rs`, std only — no dependency for a protocol this
+  small), from a thread that is a *reader* of the same `Shared` the web API reads, and
+  it needs no `[web] listen`. A `<root>/tx` row is a **receipt** — only the kinds the
+  engine logs after a burst (`tx`, `mc-adv`, `nodeinfo`), the same list the
+  dashboard's air pulse calls a transmit, pinned both ways by a test that scrapes
+  `engine.rs`; the fact-32 `mode`/`irq` ride along as `chip`, absent rather than
+  `0x0000` when no register was read. The bus's `identity` block carries
+  `sent`/`next_epoch` and nothing else: a topic any LAN host can subscribe to is not
+  where a node's name or key path belongs, and a test asserts no key, key path or
+  token string ever reaches the encoder. A clean stop is **ordered, not hoped for** —
+  the loop waits `Publisher::finish` (2800 ms) for the retained `reason:"clean"`
+  PUBLISH before the session sends DISCONNECT, or the broker's Will overwrites our own
+  statement of what just happened. Verified against a real mosquitto 2.0.22: retained
+  status, per-minute metrics, rx rows (solo and per-radio on a fabric), the Will after
+  `kill -9`, the goodbye after `ctl shutdown`, and a client-id collision that the
+  broker resolves by dropping one connection (MQTT-3.1.4-2), which a fabric now avoids
+  by giving each member its own id.
+- **Docker**: 3-stage `Dockerfile` (node builds `ui/dist` → cargo → Debian-slim
+  runtime with libusb and no toolchain) and `docker-compose.yml` with `radio` and
+  `sim` profiles; the CH341 is granted by device *type* (`c 189:* rmw`), not by host
+  path, and the seeds are repo files so `every_example_config_loads` — which now walks
+  `container/` too — refuses a seed that carries a secret. **The image has never been
+  built or run here**: the docker socket is not reachable from this host, and
+  `docs/containerization.md` states that instead of implying otherwise.
 - **Still open**: `rr-spidev` on real hardware (3d). The per-slot views landed
   with the slot editor (`/slots`), and browser-side validation is no longer
   open — the dashboard has been driven in a real browser over the LAN and in a
@@ -999,8 +1075,20 @@ under it started 2026-11-24)*
 
 **Phase 5 — stretch**
 - KISS serial modem backend (ESP32 modems, RNode), meshtasticd-TCP companion
-  injection (read-only monitor/mqtt bridge), GPS/sensors, Docker, MT↔MC
-  app-bridge plugin, OTA/packaging.
+  injection (read-only monitor/mqtt bridge), GPS/sensors, MT↔MC app-bridge plugin,
+  OTA/packaging.
+- **Docker is done, unverified.** `Dockerfile` (node → cargo → debian-slim, three
+  stages, no shell form, no `--service`, no `USER 0`) + `docker-compose.yml`
+  (`radio` and `sim` profiles, `restart: unless-stopped`, device access by USB device
+  *type* rather than host path) + `container/*.toml` seeds held to the same parse and
+  validate as every example. The verification host's docker socket was not reachable
+  in the session that wrote them, so `docs/containerization.md` records them as
+  unbuilt rather than describing them as working. Building the image once, and
+  confirming `docker compose --profile radio` actually gets the CH341 through
+  `device_cgroup_rules`, is the operator's first job on a real deploy.
+- **MQTT is a publisher only.** No subscription means no inbound TX path — see the
+  open questions in §5 before adding one: an HTTP body can be refused with a 400, a
+  broker message has nowhere to refuse to.
 
 ## 5. Open questions (blocking further work)
 
