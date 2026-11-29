@@ -642,6 +642,65 @@ mod tests {
         );
     }
 
+    /// The same exchange with the parameters a **config file** produces — SF7 with
+    /// `ldro` left auto and the preamble a Meshtastic slot derives (16, not the 8
+    /// the plumbing tests use). A live `[[radios]]` run of `examples/config.sim-fabric.toml`
+    /// reported `rx=0` on the second board, which this shape either reproduces or
+    /// rules out.
+    #[test]
+    fn a_derived_slot_pair_exchanges_a_frame() {
+        let spec = |node: usize| RadioSpec {
+            backend: Backend::Sim(rr_sim::SimConfig {
+                medium: "derived".into(),
+                node,
+                speed: 20.0,
+                ..Default::default()
+            }),
+            slot: SlotSpec {
+                freq_hz: 906_875_000,
+                bw_khz: 500,
+                sf: 7,
+                cr: 5,
+                preamble: 16,
+                sync_word: 0x24B4,
+                ldro: None,
+            },
+            ..Default::default()
+        };
+        let mut a = open_radio(&spec(0)).expect("radio a");
+        let mut b = open_radio(&spec(1)).expect("radio b");
+        let pins = Pins::default();
+        enter_rx(&mut b, pins.rxen, u32::MAX).expect("b dwells");
+        let air = rr_sim::medium("derived");
+        assert!(air.is_rx(1));
+        assert_eq!(
+            air.airframe(0),
+            air.airframe(1),
+            "two boards on one config's slot must sit on one air"
+        );
+
+        let frame: Vec<u8> = (0..31u8).collect();
+        tx_frame(
+            &mut a,
+            pins.irq,
+            pins.rxen,
+            &frame,
+            airtime_of(&spec(0), frame.len()),
+        )
+        .expect("tx on a");
+        let heard = (0..200).any(|_| {
+            let irq = b.irq_status().expect("irq");
+            irq & IRQ_RX_DONE != 0
+        });
+        assert!(
+            heard,
+            "b heard nothing: aired={:?} received={:?} b_in_rx={}",
+            air.aired(0).len(),
+            air.received(1).len(),
+            air.is_rx(1)
+        );
+    }
+
     #[test]
     fn a_sim_backend_says_so_and_probes_alive() {
         let spec = sim_spec("label", 0);

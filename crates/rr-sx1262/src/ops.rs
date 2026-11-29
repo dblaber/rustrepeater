@@ -41,6 +41,18 @@ pub fn chip_mode(status: u8) -> &'static str {
         _ => "??",
     }
 }
+
+/// Whether a GetStatus byte says the chip is sitting in RX right now.
+///
+/// This is the question the scan loop has to ask rather than infer: an RX
+/// window is a *chip* timer, so any host that assumes "I armed it `timeout`
+/// ago, so it is still armed" is wrong the moment the chip leaves RX on its
+/// own — which is what a timeout does, and what `[radio.sim] speed` makes
+/// happen early because the compression applies to the chip's timers and not
+/// to `Instant`. Mode, not assumption (fact 32's rule).
+pub fn is_rx_mode(status: u8) -> bool {
+    status & 0x70 == 0x50
+}
 pub const OP_SET_BUFFER_BASE_ADDR: u8 = 0x8F;
 pub const OP_SET_TX_PARAMS: u8 = 0x8E;
 pub const OP_SET_CALIB_IMAGE: u8 = 0x98;
