@@ -156,7 +156,7 @@ export function AirActivity() {
         >
           {Array.from({ length: TRAIL }, (_, i) => {
             const mark = i < pad ? null : trail[i - pad];
-            return <span key={i} className={`air-mark${mark ? ` ${mark}` : " empty"}`} />;
+            return <span key={i} className={`air-mark${mark ? ` ${mark}` : " none"}`} />;
           })}
         </span>
 

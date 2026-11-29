@@ -121,7 +121,11 @@
    the same filled-vs-hollow story the lamps tell. */
 .air-mark.rx { height: 20px; background: var(--teal); }
 .air-mark.tx { height: 12px; background: transparent; border: 1px solid var(--teal); }
-.air-mark.empty { height: 2px; background: var(--surface-3); }
+/* A quiet frame is a `.none`, never an `.empty`: the app-wide `.empty` is the
+   padded "nothing here" block, and a mark that inherits it becomes a 44 px
+   padded slab in a 20 px strip — which then paints over the section head above
+   the card. The same rule the signal histogram learned. */
+.air-mark.none { height: 2px; background: var(--surface-3); }
 
 .air-counts {
   display: flex;
