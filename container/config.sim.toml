@@ -4,8 +4,9 @@
 # exists so the dashboard, the websocket streams and the HTTP API can be driven
 # with no hardware attached, and it is what `docker compose --profile sim` runs.
 #
-# This file is under test — `config::tests::every_container_seed_loads` parses
-# and validates it — and it is baked into the image at
+# This file is under test — `config::tests::every_example_config_loads` parses
+# and validates it, as one of the seeds the image bakes — and it is baked into
+# the image at
 # /usr/share/rustrepeater/config.sim.toml, which is why it needs no host config
 # dir: `docker compose --profile sim up` works with nothing but a state volume.
 
@@ -32,7 +33,8 @@ bw_khz = 500
 sf = 7
 cr = 5
 preamble = 16
-sync_word = 9396    # 0x24B4 — Meshtastic's sync word. TOML has no hex literals.
+sync_word = 9396    # 0x24B4 — Meshtastic's sync word (written in decimal, like
+                    # most of the examples; `0x24B4` parses too)
 
 [[slots]]
 name = "sim-meshcore"

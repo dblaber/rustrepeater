@@ -27,8 +27,10 @@ name: rustrepeater
 x-build: &build
   context: .
   dockerfile: Dockerfile
-  # Tag it once; both profiles use the same image.
-  image: rustrepeater:local
+  # No `image:` here: this compose version (v5.6.0) rejects it —
+  # `services.<name>.build additional properties 'image' not allowed` — and the
+  # service-level `image:` below is what both tags the build and names what the
+  # service runs, which is the same thing with one spelling.
 
 x-logging: &logging
   driver: json-file

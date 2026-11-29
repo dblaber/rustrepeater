@@ -9,8 +9,9 @@
 #
 # A daemon that cannot parse or validate this file exits at once and prints why,
 # so `docker compose logs` is where a mistake shows up. This file is also under
-# test — `config::tests::every_container_seed_loads` parses and validates it —
-# which is the only reason it is safe to present as the thing to copy first.
+# test — `config::tests::every_example_config_loads` parses and validates it, as
+# one of the seeds the image bakes — which is the only reason it is safe to
+# present as the thing to copy first.
 #
 # No PSK, no identity key and no token is ever baked into the image: the secrets
 # in this file are *paths* and environment names, which is exactly the level of

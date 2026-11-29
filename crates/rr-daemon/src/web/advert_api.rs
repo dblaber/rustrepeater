@@ -460,6 +460,53 @@ struct Answer<'a> {
     warnings: Vec<String>,
 }
 
+/// The consequence of a write, phrased against **this run's** schedule.
+///
+/// The first version of this sentence said "nothing is scheduled yet" for every
+/// write, which is false the moment the table being switched off is already
+/// armed: the combined smoke run had `sent = 1` and a next frame 52 s out while
+/// the route that had just disabled it claimed nothing was scheduled. That is
+/// the same class of error as fact 38 — a surface asserting what the daemon
+/// never told it — so the note reads [`Shared::identity`], the very view
+/// `/api/status` answers, and says what that run is doing.
+fn note_after_write(api: &Api, target: Target, action: Action) -> String {
+    let side = match target {
+        Target::McAdvertise => api.shared.identity().meshcore,
+        Target::NodeInfo => api.shared.identity().meshtastic,
+    };
+    if !side.armed {
+        return format!(
+            "nothing is scheduled in this run: this writes the file; restart to {}",
+            action.verb()
+        );
+    }
+    let mut note = format!(
+        "this writes the file; the schedule this run armed with keeps running until \
+         restart, so restart to {}",
+        action.verb()
+    );
+    // Only a switch-off has a frame to name, and the countdown is the run's own
+    // (`next_epoch` against the same clock `/api/status` prints `now` from, so
+    // the two surfaces cannot disagree about what "due in 52 s" means).
+    if action == Action::Disable {
+        match side.next_epoch {
+            Some(next) => {
+                let now = crate::state::unix_now();
+                if next > now {
+                    note.push_str(&format!(
+                        "; this run still has its own frame due in {} s",
+                        next - now
+                    ));
+                } else {
+                    note.push_str("; this run's next frame is already due");
+                }
+            }
+            None => note.push_str("; no frame has gone out in this run yet"),
+        }
+    }
+    note
+}
+
 /// The answer, built once for both the written and the no-op path so the two can
 /// never disagree about what their flags mean.
 fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Response {
@@ -474,10 +521,7 @@ fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Respons
     } = got;
     let restart = restart_required(api, new, changed);
     let note = if changed {
-        format!(
-            "nothing is scheduled yet: this writes the file; restart to {}",
-            action.verb()
-        )
+        note_after_write(api, target, action)
     } else {
         "the file already said this: nothing moved, and the run keeps the config it armed with"
             .to_string()
@@ -905,7 +949,7 @@ fn error(status: StatusCode, msg: impl AsRef<str>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::Shared;
+    use crate::server::{IdentitySide, IdentityView, Shared};
     use http_body_util::BodyExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1535,5 +1579,80 @@ cr = 5
                 .any(|w| w.as_str().unwrap().contains("not in this plan")),
             "{v}"
         );
+    }
+
+    /// The note on a run whose advert schedule is **already firing**: the write
+    /// does not retune it, so the answer must say the schedule keeps running
+    /// rather than claiming there is no schedule. A live combined run produced
+    /// exactly this contradiction — `sent = 1`, next frame 52 s out, and a note
+    /// that said nothing was scheduled (the fact 38 class of error).
+    #[tokio::test]
+    async fn a_disable_on_a_run_that_is_advertising_names_the_schedule_it_leaves() {
+        let armed =
+            format!("{BASE}\n[mc_advertise]\nenabled = true\nname = \"bench\"\ninterval_s = 900\n");
+        let run = Run::new(&armed);
+        let api = run.api();
+        api.shared.set_identity(IdentityView {
+            meshcore: IdentitySide {
+                enabled: true,
+                armed: true,
+                sent: 3,
+                next_epoch: Some(crate::state::unix_now() + 47),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"disable"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], json!(true), "{v}");
+        let note = v["data"]["note"].as_str().unwrap();
+        assert!(note.contains("keeps running until restart"), "{note}");
+        assert!(
+            !note.contains("nothing is scheduled"),
+            "a run that has advertised three times is scheduled: {note}"
+        );
+        // The countdown is the run's own timer, and only the switch-off has a
+        // frame to name — an `enable` cannot promise a next epoch it did not set.
+        assert!(note.contains("due in 4"), "countdown missing: {note}");
+    }
+
+    /// The same route on a run with no scheduler behind it (a monitor run, or a
+    /// fabric radio whose slots belong to another board): *that* is when "nothing
+    /// is scheduled" is the truth, and it is still what gets said.
+    #[tokio::test]
+    async fn a_disable_on_a_run_with_no_scheduler_says_so() {
+        let armed =
+            format!("{BASE}\n[mc_advertise]\nenabled = true\nname = \"bench\"\ninterval_s = 900\n");
+        let run = Run::new(&armed);
+        let api = run.api(); // no `set_identity`: `armed` is false
+
+        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"disable"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let note = v["data"]["note"].as_str().unwrap();
+        assert!(note.contains("nothing is scheduled in this run"), "{note}");
+        assert!(note.contains("stop the schedule"), "{note}");
+
+        // And an armed `enable` gets the schedule sentence without a countdown.
+        let run = Run::new(BASE);
+        let api = run.api();
+        api.shared.set_identity(IdentityView {
+            meshcore: IdentitySide {
+                enabled: false,
+                armed: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"enable","name":"bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let note = v["data"]["note"].as_str().unwrap();
+        assert!(note.contains("keeps running until restart"), "{note}");
+        assert!(!note.contains("due in"), "no frame to count down: {note}");
     }
 }

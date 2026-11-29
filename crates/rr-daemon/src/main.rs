@@ -17,6 +17,7 @@ mod neighbours;
 mod nodeinfo;
 mod replay;
 mod server;
+mod signals;
 mod state;
 mod txtest;
 mod web;
@@ -165,6 +166,10 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| "rustrepeater.toml".into());
             let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
             let stop = engine::Stop::default();
+            // A supervisor's stop is a signal, and this is the run's only chance to
+            // turn it into the cooperative one that flushes state and says goodbye
+            // on the bus (`docker stop`/`systemctl stop` send SIGTERM).
+            signals::install(&stop);
             if let Some(secs) = run_for {
                 println!(
                     "stop: after {secs}s (cooperative — the run flushes its state on the way out)"

@@ -816,6 +816,7 @@ dependencies = [
  "base64",
  "futures-util",
  "http-body-util",
+ "libc",
  "rand_core 0.6.4",
  "rr-ch341",
  "rr-core",

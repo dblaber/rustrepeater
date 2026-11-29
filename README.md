@@ -415,9 +415,15 @@ cargo run -p rr-daemon -- monitor my.toml --seconds 3600                  # and 
 
 `--seconds` bounds a `run`/`monitor` session **cooperatively**: the loop notices
 at the top of an iteration and still writes its state, so the seen-cache and
-event tail a night's capture learned survive it. `timeout(1)` and Ctrl-C do not —
-they kill the process between the read and the write. The socket verb
-(`rr-cli ctl shutdown`) is the same stop, just triggered by hand.
+event tail a night's capture learned survive it. The socket verb
+(`rr-cli ctl shutdown`) is the same stop, just triggered by hand, and so is
+**SIGTERM or Ctrl-C** — `docker stop` and `systemctl stop` send the former. A
+second signal is taken as "now, not politely" and exits without the flush, which
+is the escape hatch for a wedged run; `kill -9` is the same but unlistenable.
+
+```sh
+tools/mqtt-smoke/run.sh          # live proof: bus rows vs /api/status, and a stop by SIGTERM
+```
 
 Minimal config (`examples/config.toml`): `[device]`, `[radio]`, `[slot]`,
 `[duty]`, `[relay]`. Extras:

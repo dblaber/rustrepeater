@@ -224,7 +224,8 @@ arms it. The MQTT `status` topic carries the same view with `key` replaced by
 curl -s -X POST localhost:8080/api/send -H 'content-type: application/json' \
      -d '{"text":"hello from the API","protocol":"meshtastic"}'
 
-# The cooperative stop: the run still flushes its state (Ctrl-C does not).
+# The cooperative stop: the run still flushes its state. So do SIGTERM and
+# Ctrl-C; a second signal is the one that skips it.
 curl -s -X POST localhost:8080/api/shutdown
 ```
 
@@ -283,11 +284,13 @@ Two of its keys are the two identity tables the routes below write —
 `effective.mc_advertise` and `effective.nodeinfo` — and both answer the *running*
 config, because that is what is scheduled. `effective.nodeinfo` adds what the
 daemon derives so a page never shows a value the air will not see: `long_name` and
-`short_name` with `[device] name` standing in (`name_from_device` says when it is),
-`slot_resolved`, `interval_min_s`, the `role` number the published `User` carries,
-and the `channel` hash it travels in. The node id and the public key are **not**
-here — they come from the key file, and they are `GET /api/status`'s `identity`
-block to report.
+`short_name` with `[device] name` standing in (`name_from_device` says when it
+is), `slot_resolved`, `interval_min_s`, `key`, the `role` the claim is following
+(`[relay] role`, a string like `client`) and `role_number`, the number that same
+role becomes in the published `User`, and `channel` — the operator's row's `name`
+with its `hash` when its key decodes, `null` when there is no Meshtastic row or
+its key does not. The node id and the public key are **not** here — they come
+from the key file, and they are `GET /api/status`'s `identity` block to report.
 
 ### The slot editor
 
@@ -660,7 +663,7 @@ no-op path so the two cannot disagree about what their flags mean):
 | `matches_running` | that same comparison, `null` when the run has no file behind it |
 | `new_toml`, `diff` | the candidate and its unified diff — **scrubbed** of every secret either text contains |
 | `warnings` | one list, in the order it is built: what `check` found in the candidate (a dwell that blinds a slot), then what the action does to the air in the operator's terms (`action_warnings` — a moved key path, a slot the plan has no row for), then the write's own note (a tightened file mode) |
-| `note` | `nothing is scheduled yet: this writes the file; restart to <what the action does>` on a write, and `the file already said this: nothing moved, and the run keeps the config it armed with` when nothing moved |
+| `note` | on a write, what **this run** is doing, read from the same `identity` view `/api/status` answers: `this writes the file; the schedule this run armed with keeps running until restart, so restart to <what the action does>` when the engine has a scheduler for that airframe — and a `disable` then adds that run's own countdown, `; this run still has its own frame due in 52 s`, because the write cannot stop the frame already timed. `nothing is scheduled in this run: this writes the file; restart to …` is for the other case, a monitor run or a fabric radio whose slots belong to another board. When nothing moved: `the file already said this: nothing moved, and the run keeps the config it armed with` |
 | `planned` | the table as this file will arm it after a restart — `config_api::summary`'s own view, not a second spelling of the same four facts |
 
 `new_toml` and `diff` are scrubbed because an appended block lands at the **end** of

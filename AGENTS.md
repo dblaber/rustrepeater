@@ -218,6 +218,18 @@ publisher per member, each with its own topic level and — because MQTT-3.1.4-2
 duplicate identifier — its own client id; `[mqtt] client_id` is honoured only by a
 single-radio run, and the fabric case warns instead of silently colliding.
 
+**(6) A supervisor's stop is now the cooperative stop (fact 41)**: SIGTERM and
+SIGINT park `engine::Stop` (`crates/rr-daemon/src/signals.rs`), so `docker stop`,
+`systemctl stop` and Ctrl-C all write `[state]` and let the publisher say its
+good-bye before DISCONNECT — measured **305 ms** signal→exit, inside docker's 10 s
+default. A **second** signal restores `SIG_DFL` and re-raises (exit `128+signum`),
+which is the escape hatch and the one thing that still skips the flush. That is what
+makes the container story real rather than nominal: before it, `docker compose stop`
+was a crash by fact 40's own definition. `tools/mqtt-smoke/run.sh` is the live grader
+for the whole bus + identity + stop story — it needs a broker on `$BROKER`, prints
+`N checks / N failed`, and pkills the daemon between phases because the CLI has no
+`--pid-file`.
+
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD appeared absent (fact 13; **retracted
@@ -505,6 +517,7 @@ docker compose --profile radio up --build    # the real radio: needs ./config/co
 mosquitto_sub -h 127.0.0.1 -p 1883 -v -t 'rustrepeater/#'   # what the daemon is publishing
                        # (1883 is the MQTT default; this bench has no broker there —
                        #  the captures were taken against `mosquitto -p 18841 -v`)
+BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh   # live bus/API/stop checks (needs a broker)
 ```
 
 `[mqtt]` does **not** need `[web] listen` (an earlier note here said it did, which is
@@ -1279,6 +1292,7 @@ All in PLAN.md §1.3; highlights that bite hardest:
     fact-32 receipt (`mode`/`irq`) copied out of the line verbatim, and it is
     **absent, never `0x0000`**, when the line carries neither — every on-air path
     writes one today, so an absent one means a path that read no register.
+
  40. **A retained Last Will is the only evidence of a killed publisher, and a clean
     stop has to beat process exit to say anything else** (2026-11-29, mosquitto
     2.0.22). `kill -9` the daemon and the broker still answers `GET <root>/status`
@@ -1302,6 +1316,29 @@ All in PLAN.md §1.3; highlights that bite hardest:
     mechanism is unconfirmed. The rule to keep: read with `-W`/`-C`, and prefer
     `shutdown` for any run you want an honest trail from (the same reason it is how
     to get the `[state]` flush — see the `shutdown` note in Commands).
+
+ 41. **A supervisor's stop was a crash: SIGTERM now parks `engine::Stop`**
+    (2026-11-29). Nothing in the tree handled a signal (`libc::signal`,
+    `tokio::signal`, `ctrlc`, `signal_hook` — all absent), so SIGTERM took the
+    default action and the process died **102 ms** after `docker stop` began:
+    no `flush_state`, no `Publisher::finish`, so the broker answered
+    `reason:"connection-lost"` for a run that was stopped on purpose. Fact 40
+    described the ordering but assumed someone would ask politely; a container
+    host only ever asks with a signal, so that whole mechanism was unreachable in
+    the deployment it was written for. `signals::install(&stop)` (rr-daemon) puts
+    a `SIG_ACK` handler on SIGTERM and SIGINT that only stores the signum in an
+    atomic, plus one watcher thread that parks the same `engine::Stop` the socket
+    verb parks — signal-safe because nothing is allocated or locked inside the
+    handler. Measured after the fix: **305 ms** to exit, log lines `signal 15 —
+    stopping cooperatively…` then `stopping on request`, the `[state]` file
+    written, retained status `reason:"clean"`. Inside docker's default 10 s and
+    systemd's 90 s `TimeoutStopSec`, so neither needs tuning (the unit sets 15 s
+    only to make a wedged run quicker to kill). **A second signal restores
+    `SIG_DFL` and re-raises**, so Ctrl-C twice leaves immediately, exits 130, and
+    skips the flush — the escape hatch an operator with a wedged run needs, and
+    the reason the handler does not simply block the signal forever. Ctrl-C now
+    flushes, which reverses the old AGENTS.md caveat ("Ctrl-C skips the flush"):
+    what skips it now is a *second* signal or `kill -9`.
 
 ## Code map
 
@@ -1360,7 +1397,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
   and `tx_frame` against `rr-sim`.
 - `crates/rr-daemon/src/` — `main.rs` (CLI; refuses `--usb`/`--spi` when
   `[[radios]]` is set, and sends `monitor`/`run` to the fabric when
-  `cfg.is_fabric()`), `build.rs` (`ui/dist` → `OUT_DIR/dist`, placeholder when
+  `cfg.is_fabric()`), `signals.rs` (`install(&Stop)`: SIGTERM/SIGINT park the
+  cooperative stop, a second signal restores `SIG_DFL` and re-raises — fact 41),
+  `build.rs` (`ui/dist` → `OUT_DIR/dist`, placeholder when
   absent), `web/assets.rs` (embedded SPA serving: `GET /` Accept branch,
   `/api/*` JSON 404, extension fallback), `web/snoop_api.rs` (`/api/snoop` + the
   `/api/snoop/events` stream: the same `SnoopFilter` walk as REST, `hello` carries

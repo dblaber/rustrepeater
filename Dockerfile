@@ -116,8 +116,11 @@ RUN ldd /usr/local/bin/rustrepeater \
 # The real config — the one with PSKs in it — comes from the host at runtime.
 RUN mkdir -p /etc/rustrepeater /var/lib/rustrepeater
 COPY container/config.example.toml container/config.sim.toml /usr/share/rustrepeater/
+# The assertion is about the mode, not about writability: a docker build has no
+# `USER` in these stages, so this RUN is uid 0, and root can write a 0644 file —
+# a `test ! -w` here would fail on a file whose mode it had just set.
 RUN chmod 0644 /usr/share/rustrepeater/*.toml \
-    && test ! -w /usr/share/rustrepeater/config.example.toml
+    && test "$(stat -c '%a' /usr/share/rustrepeater/config.example.toml)" = 644
 
 # The dashboard is the only port anything outside this container can reach:
 # the companion socket is bound to 127.0.0.1 by the daemon itself.

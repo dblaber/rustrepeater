@@ -6,9 +6,11 @@ lab-only `backend = "sim"` board so the dashboard can be driven with no radio
 attached.
 
 Files this document describes: `Dockerfile`, `docker-compose.yml`,
-`.dockerignore`. There is deliberately **no `Dockerfile.dev`** — the builder
-stage *is* the dev image (`docker build --target builder -t rr-dev .`), and a
-second file would duplicate it and drift.
+`.dockerignore`, the two seed configs it ships (`container/config.example.toml`,
+`container/config.sim.toml`) and `.env.example`. There is deliberately **no
+`Dockerfile.dev`** — the builder stage *is* the dev image
+(`docker build --target builder -t rr-dev .`), and a second file would duplicate
+it and drift.
 
 ---
 
@@ -31,16 +33,28 @@ Commands actually run on 2026-11-28, and their real output:
 | `docker compose version` | `Docker Compose version v5.6.0` (a CLI plugin; client-side) |
 | `docker buildx version` | `docker: unknown command: docker buildx` — no buildx plugin |
 | `python3 -c "yaml.safe_load(open('docker-compose.yml'))"` | parses; both anchors resolve, both profiles and both healthchecks read back as expected. **This is a YAML check, not `docker compose config`** — no schema validation, no interpolation |
+| `RR_WEB_TOKEN=dummy docker compose --profile radio config` | **exit 0**, and the rendered document carries `image: rustrepeater:local`, `build.context`/`dockerfile`, `device_cgroup_rules: [c 189:* rmw]`, the three bind/named volumes, the literal-port healthcheck and `host_ip: 127.0.0.1` on the published port. Compose's own schema check + interpolation, client-side — it needs no daemon |
+| `RR_WEB_TOKEN=dummy docker compose --profile sim config` | **exit 0**, `command: [run, /usr/share/rustrepeater/config.sim.toml]`, no device rules, published `127.0.0.1:8081` |
+| `env -u RR_WEB_TOKEN docker compose --profile radio config` | **exit 1**: `error while interpolating services.rustrepeater.environment.RR_WEB_TOKEN: required variable RR_WEB_TOKEN is missing a value: RR_WEB_TOKEN is required - …` — so the mandatory-token claim is observed behaviour, not a reading of the spec |
 
-Because `docker info` fails, `docker build` and `docker compose config` were
-**not** run. Consequences you should hold onto:
+Re-running `docker compose config` on 2026-11-29 (compose v5.6.0) **found a real
+defect**: an `image:` key inside the `x-build` anchor was rejected —
+`services.rustrepeater.build additional properties 'image' not allowed` — so
+every `docker compose … up` in this document would have failed at that line.
+The tag now lives only on each service's own `image:`, which is the key that
+both names the build and names what the service runs.
+
+Because `docker info` fails, `docker build` and every `up`/`run`/`exec` remain
+**unrun**. Consequences you should hold onto:
 
 * The image has never been built. The stage layout, the apt package list and
   the base tags are reasoned, not executed.
-* `docker-compose.yml` was never rendered by compose. It was parsed as YAML
-  (PyYAML 6.0.3) and the anchors/aliases resolve; that is a syntax check, not
-  a schema validation. `${VAR:?…}` behaviour and `device_cgroup_rules` semantics
-  are documented from the Compose spec, not observed.
+* `docker-compose.yml` **has** been rendered by compose (both profiles, exit 0),
+  so its schema and its interpolation are observed, not inferred — but nothing
+  that happens *after* the render is: whether `device_cgroup_rules: c 189:* rmw`
+  really admits the CH341, whether the read-only rootfs plus `/tmp` is enough
+  for a real run, and whether the healthcheck ever goes green are all still
+  claims about behaviour.
 * No container has ever touched a radio.
 
 What *was* verified, and how:
@@ -74,9 +88,38 @@ What *was* verified, and how:
   `rust:1.99.1-slim-bookworm`, `node:26-bookworm-slim`,
   `debian:bookworm-slim`. The versions match the toolchain that builds this
   tree today: `rustc --version` → `1.99.1`, `node --version` → `v26.13.1`.
-* **The Debian package names exist in bookworm** (checked against
-  packages.debian.org): `libusb-1.0-0`, `libusb-1.0-0-dev`, `libgcc-s1`,
-  `ca-certificates`, `libudev1`, `pkg-config`.
+  Re-checked on 2026-11-29 against the registry's own tag endpoint — all three
+  answer `200` with a manifest list (amd64 among them). That check discriminates:
+  a tag invented for the control answers `404`.
+
+  ```console
+  $ curl -s -o /dev/null -w '%{http_code}\n' \
+      https://hub.docker.com/v2/repositories/library/rust/tags/1.99.1-slim-bookworm
+  200
+  $ curl -s -o /dev/null -w '%{http_code}\n' \
+      https://hub.docker.com/v2/repositories/library/rust/tags/1.0.0-slim-bogus-xyz
+  404
+  ```
+
+  What that does *not* say: that the image builds. A tag existing and a stage
+  that compiles against it are different claims, and only `docker build` grades
+  the second one.
+* **The Debian package names exist in bookworm** — checked against
+  packages.debian.org, re-checked there on 2026-11-29. The HTTP status is **not**
+  the evidence: that site answers `200` even for a name that is not there (a
+  probe for `libusb-9.9.9-nonexistent-xyz` returned `200` with
+  `<title>Debian -- Error</title>`). The page title is. A real row names itself
+  back, a made-up one does not:
+
+  ```console
+  $ curl -s https://packages.debian.org/bookworm/libusb-1.0-0 | grep -o '<title>[^<]*</title>'
+  <title>Debian -- Details of package libusb-1.0-0 in bookworm</title>
+  $ curl -s https://packages.debian.org/bookworm/libusb-9.9.9-nonexistent-xyz | grep -o '<title>[^<]*</title>'
+  <title>Debian -- Error</title>
+  ```
+
+  All six in the runtime stage answer their own name that way: `libusb-1.0-0`,
+  `libusb-1.0-0-dev`, `libgcc-s1`, `ca-certificates`, `libudev1`, `pkg-config`.
 * **Both seed configs parse *and* validate.** `config::tests::every_example_config_loads`
   walks `crates/rr-daemon/examples/` **and** `container/`, so the two files the
   image ships (`container/config.example.toml` →
@@ -84,11 +127,15 @@ What *was* verified, and how:
   through `toml::from_str` and `Config::validate` on every `cargo test`, and the
   test also refuses a seed that carries a `psk` or a literal `token`. This is why
   they are repo files that the Dockerfile `COPY`s instead of a `printf` block
-  inside it: the draft that block replaced had `sync_word = 0x24B4`, and TOML has
-  no hex literals — the value is `9396`. That is a defect only a loader finds, and
-  it would have made the lab profile's very first run exit with a config error in
-  the file the operator was told to copy. Keys are checked the same way:
-  `ServerConf` has exactly one key (`port`) and `NeighboursConf` two
+  inside it: a seed written in a shell string is text nobody loads until the
+  operator copies it out. (An earlier draft of this document claimed the `printf`
+  version had been broken by `sync_word = 0x24B4` because "TOML has no hex
+  literals". That was wrong, and the tree disproves it: TOML *does* have
+  `0x`-prefixed integers — `examples/config.sim-fabric.toml` is committed with
+  `sync_word = 0x24B4` and passes the same loader. The seeds here are written
+  `9396` to match the decimal style of most of the examples, not because hex
+  fails.) Keys are checked the same way:
+  `ServerConf` has exactly one key (`port`) and `Neighbours` two
   (`capacity`, `ttl_s`), both `deny_unknown_fields`, so an invented key in a seed
   is a test failure here instead of a startup failure there.
 * **Every config key used by the seed files exists in `Config`** (which is
@@ -112,8 +159,9 @@ What *was* verified, and how:
   `[[bin]] name = "rr-cli"`), so the healthcheck's `rr-cli` and the
   `--entrypoint /usr/local/bin/rr-cli` in the build test both resolve.
 * **`--entrypoint` is a `docker run`/`docker create` flag, not part of the
-  image** (`docker --help` lists it under both), so the `docker create` smoke
-  test below exercises the flag, not an image assumption.
+  image** (`docker --help` lists it under both), so the `docker run --rm
+  --entrypoint /usr/local/bin/rr-cli … --help` test below exercises the flag, not
+  an image assumption.
 
 If you have a working docker daemon, the first honest test is:
 
@@ -418,7 +466,7 @@ still gated. The dashboard for this run is on `127.0.0.1:8082` (radio `up`) and
 
 | Mount | Where | Why it is there | Read-only? |
 | --- | --- | --- | --- |
-| `./config` | `/etc/rustrepeater` | The operator's config: PSKs, channel rows, node id. Never in the image. | **No, if you use the web editors.** `config_api::write_toml` writes `<file>.bak` and `<file>.rr-new` *beside* the config, so `POST /api/config/apply`, `/api/config/slots` and `/api/config/channels` all fail on a `:ro` mount. Mount it `:ro` deliberately and those three endpoints become errors — everything else keeps working. |
+| `./config` | `/etc/rustrepeater` | The operator's config: PSKs, channel rows, node id. Never in the image. | **No, if you use the web editors.** `config_api::write_toml` writes `<file>.bak` beside the config and stages the new text in `<file>.rr-new` there before renaming it over the target (so `.rr-new` does not persist, but it does have to be creatable), which means `POST /api/config/apply`, `/api/config/slots` and `/api/config/channels` all fail on a `:ro` mount. Mount it `:ro` deliberately and those three endpoints become errors — everything else keeps working. |
 | `/dev/bus/usb` | `/dev/bus/usb` | Makes the USB device nodes visible to libusb. Paired with `device_cgroup_rules`. | rw (a device node's mode is about opening it, not the directory) |
 | `rustrepeater-state` (named volume) | `/var/lib/rustrepeater` | `[state] path`: the seen-cache and the event-log tail, flushed atomically and restored at start — which is what lets the API's `?since=` cursor survive a restart. | must be writable |
 | `tmpfs` | `/tmp` | The rootfs is read-only; this is the one scratch path. Nothing in the daemon needs it today; it is cheap insurance. | writable |
@@ -584,21 +632,30 @@ because operators need `rr-cli` anyway.
 
 `restart: unless-stopped` is what a repeater wants. Two things follow.
 
-**`docker compose stop` skips the final state flush.** The daemon installs no
-SIGTERM/SIGINT handler — a grep for `tokio::signal`, `SIGTERM`, `SIGINT`,
-`ctrl_c()`, `ctrlc` and `signal_hook` across `crates/rr-daemon/src` and
-`crates/rr-core/src` returns nothing — so SIGTERM takes the default action and the
-scan loop never reaches its `flush_state`. This is exactly the Ctrl-C caveat
-already in AGENTS.md, arriving by a different route. To stop with the flush:
+**`docker compose stop` is a cooperative stop.** `docker stop` sends SIGTERM and
+waits `stop_grace_period` (default **10 s**) before SIGKILL. The daemon installs a
+SIGTERM/SIGINT handler that parks the same `engine::Stop` that `rr-cli ctl shutdown`
+parks, so the loop leaves at the top of its next iteration, writes the state file,
+and lets the MQTT publisher finish its good-bye. Measured on this host: **305 ms**
+from `kill -TERM` to the process being gone, against docker's 10 s — the flush and
+the good-bye both happen well inside the grace.
 
 ```sh
-docker compose exec rustrepeater rr-cli ctl --port 7790 shutdown   # cooperative: the loop leaves at the top of its next iteration and flushes
-docker compose stop rustrepeater                                   # then take it down for good
+docker compose stop rustrepeater        # SIGTERM: flush + good-bye, then gone
+docker compose exec rustrepeater rr-cli ctl --port 7790 shutdown
+                                        # same stop, but the API/socket path
 ```
 
-The order matters: after a graceful `shutdown` the process exits 0, and
-`unless-stopped` would otherwise bring it straight back up (and re-open the
-radio). `docker compose down` does both.
+Both are honest; the socket verb exists because it can be asked for *remotely* and
+because it answers what the run reported before it left. The one order to respect:
+after a socket `shutdown` the process exits 0, and `unless-stopped` brings it back
+up (and re-opens the radio). Use `docker compose stop` or `down` to take it down for
+good. A **second** signal is taken as "now, not politely" and exits immediately
+without the flush — Ctrl-C twice if a run is wedged — and `kill -9` is the same with
+no chance to object. What that costs is documented in
+[mqtt.md](./mqtt.md): the broker's retained Last Will replaces our own statement of
+why we left, so a killed run is recorded as `reason: "connection-lost"` rather than
+`"clean"`.
 
 **A bounded unattended capture** uses the daemon's own deadline, not
 `timeout(1)`, so the flush still happens:
@@ -612,10 +669,15 @@ docker compose run --rm --service-ports rustrepeater \
 service's `ports:` unless you ask (or set `compose.interpose_run`), so without it
 the dashboard is unreachable for the whole capture.
 
-One gotcha with `docker compose run`: it injects `COMPOSE_PROFILES=radio` into
-the container's environment. Harmless here, but if you ever put a variable in
-`./.env` whose name collides with a profile, a one-shot `run` sees a value the
-long-running service does not.
+One thing to know about profiles and `./.env`: `COMPOSE_PROFILES` is read
+**host-side** to choose which services are active (the Compose reference lists it
+as a pre-defined *CLI* variable, alongside `COMPOSE_PROJECT_NAME` and
+`COMPOSE_FILE`). Whether `docker compose run` also injects it into the
+container's own environment is a docker-runtime claim this host cannot check with
+no daemon, so it is not asserted here — and nothing in this stack reads it inside
+the container anyway. The practical point is the collision, not the injection: a
+variable named `radio` or `sim` in `./.env` and a profile named `radio` or `sim`
+are the same namespace to Compose, so keep profile names out of your env file.
 
 ---
 

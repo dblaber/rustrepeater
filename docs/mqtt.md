@@ -252,12 +252,13 @@ Every `metrics_interval_s` (default 60; `0` turns the topic off):
   appear in `mc_raw`.
 * `gauge` is the value at the instant of the sample. `neighbours` in particular is
   never a delta.
-* `gauge.events_retained` **does not hold what its name says**: it is
-  `Shared::snoop_count()`, the monotonic *snoop* cursor (rows the snoop ring has ever
-  issued), not the event ring and not a retained count. The retained depths are
-  `gauge.snoop_retained` (rows held) and, on `status`, `snoop_retained` again. Read
-  this field as "how far the snoop feed has counted", and expect it to be renamed —
-  documented here rather than quietly interpreted as something it is not.
+* `gauge.snoop_retained` and `gauge.events_retained` are the **depths of the two
+  rings** at that instant (`Shared::snoop_retained()` and
+  `Shared::events_retained()`): rows held, capped at `SNOOP_CAP` and `LOG_CAP`,
+  not cursors. The snoop ring's monotonic cursor is what `GET /api/snoop?since=`
+  and the snoop websocket use, and it is deliberately not on the bus — a counter
+  that only ever increases tells a subscriber nothing it can difference against a
+  value it held across a daemon restart.
 * `identity` here is only `sent` and `next_epoch`, for **both** sides always — unlike
   `status`, this document does not null a side that is off, because a counter series
   that changes shape between samples is worse to chart than two zeros. A topic any
@@ -361,14 +362,15 @@ record → DISCONNECT.
   what decides which of the two a subscriber finds. The order itself is also pinned
   offline, against a stub broker, by
   `mqtt::tests::a_clean_stop_publishes_the_goodbye_before_it_disconnects`.
-* **`shutdown` and a signal are different documents.** Only the cooperative stop —
-  `rr-cli ctl shutdown`, or a `--seconds <n>` run reaching its deadline — sets
-  `engine::Stop`, and only that path writes `online:false, reason:"clean"` and
-  DISCONNECT. Ctrl-C or `kill` ends the process without it, so the broker's Will is
-  what appears, with `reason:"connection-lost"`. That difference is the whole value
-  of the retained topic, and it is one more reason `shutdown` is how to end a run you
-  want an honest trail from (the same reason it is how to end a run you want the
-  `[state]` flush from).
+* **A signal is a cooperative stop too, and a second one is not.** SIGTERM and
+  SIGINT (`docker stop`, `systemctl stop`, Ctrl-C) set the same `engine::Stop` the
+  socket verb does, so they also write `online:false, reason:"clean"` and DISCONNECT
+  — measured 305 ms from the signal to the process being gone, which is what makes
+  `docker stop` and `systemctl stop` leave an honest trail. A *second* signal, or
+  `kill -9`, ends the process where it stands and the broker's Will appears instead,
+  with `reason:"connection-lost"`. That difference is the whole value of the retained
+  topic: it says how the run ended, and it is wrong only when the run was killed
+  rather than asked.
 
 ## Verifying it
 
