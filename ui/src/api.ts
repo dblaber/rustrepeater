@@ -304,6 +304,52 @@ export interface Stats {
   bridge_drop?: number;
 }
 
+/**
+ * What this run's MQTT publisher has told the daemon about **its own
+ * connection** — the mirror of `server::BusView`.
+ *
+ * `configured` and `connected` are two fields and not one badge, because
+ * "the file has no `[mqtt]`" and "the broker is refusing us" both publish
+ * nothing and only the first is finished. They are pushed by the publisher
+ * thread itself (CONNACK, failed connect, clean disconnect), so this is what
+ * the thread knew, not what the config asked for.
+ *
+ * `publishes` counts PUBLISH frames whose write to the broker's socket
+ * succeeded since this run started — **not** frames the broker acknowledged
+ * (the default `[mqtt] qos` is 0, which acknowledges nothing). `last_error`
+ * survives a reconnect on purpose: the question after a green badge is still
+ * *what was wrong*. Nothing here can carry a credential — `[mqtt]`'s only
+ * secret is the name of an environment variable, and the web token is not in
+ * this shape at all.
+ */
+export interface BusView {
+  configured: boolean;
+  connected: boolean;
+  /** `host:port`, absent when no connection has reported one. */
+  broker?: string;
+  client_id?: string;
+  /** Includes the per-radio level a `[[radios]]` fabric inserts, so this is the
+   * root the rows actually went to — not the one in the file. */
+  topic_root?: string;
+  qos: number;
+  /** Whether decoded message text is on the bus. The one field here that
+   * changes what leaves the host, so the page says it rather than leaving it
+   * implicit. */
+  plaintext: boolean;
+  /** Unix second the **current** connection began; absent while nothing is
+   * connected, and reset by a reconnect, because an uptime over two sockets is
+   * not an uptime. */
+  since_epoch?: number;
+  publishes: number;
+  /** Why nothing is publishing, in the daemon's own words, including the
+   * reconnect delay it is actually sleeping. Absent while it is publishing. */
+  note?: string;
+  /** The last connect or CONNACK failure. Kept **through** a successful
+   * reconnect on purpose: after a green badge the question is still what was
+   * wrong. */
+  last_error?: string;
+}
+
 export interface Status {
   version: string;
   radio: string;
@@ -315,6 +361,10 @@ export interface Status {
   /** The two scheduled identity frames this run puts on air. Optional because a
    * daemon older than the block omits it; absent is not "both are off". */
   identity?: IdentityView;
+  /** The bus publisher's self-report. Optional for the same reason: a daemon
+   * older than it answers nothing, and "no `[mqtt]`" is not something the page
+   * may infer from a field that was never sent. */
+  mqtt?: BusView;
   duty: { used_ms: number; budget_ms: number };
   /** Unix second the daemon stamped this answer. A countdown measured against a
    * clock the daemon never saw drifts with the browser: `identity.next_epoch`

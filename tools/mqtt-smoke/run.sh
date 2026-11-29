@@ -430,13 +430,26 @@ url = \"mqtt://127.0.0.1:$dead_port\"
 topic_root = \"$root-dead\"
 client_id = \"rustrepeater-smoke-dead-$$\""
 bus_toml "$tmp/nobus.toml" ""
+# A start that is refused before a socket opens: the file wants a bus, names a
+# broker, and names a `password_env` that is not in the environment, so no
+# publisher thread ever runs. Nothing can push a row, so `mqtt::start` answers it
+# from the table — and it has to answer it with the table's own identity, or a page
+# reads "no broker" about a file that names one.
+bus_toml "$tmp/nostart.toml" "[mqtt]
+enabled = true
+url = \"mqtt://$BROKER\"
+topic_root = \"$root-nostart\"
+client_id = \"rustrepeater-smoke-nostart-$$\"
+password_env = \"RR_SMOKE_PW_UNSET\""
 bus_view "$tmp/dead.toml" "$tmp/bus_dead.json"
 bus_view "$tmp/nobus.toml" "$tmp/bus_nobus.json"
+bus_view "$tmp/nostart.toml" "$tmp/bus_nostart.json"
 
-python3 - "$tmp" "$root" "$web_port" <<'PY'
+python3 - "$tmp" "$root" "$web_port" "$BROKER" "rustrepeater-smoke-nostart-$$" <<'PY'
 import json, os, re, sys
 
 tmp, root, web = sys.argv[1], sys.argv[2], sys.argv[3]
+broker, nostart_id = sys.argv[4], sys.argv[5]
 reads = lambda n: open(f"{tmp}/{n}", encoding="utf-8", errors="replace").read()
 
 fails = 0
@@ -619,8 +632,29 @@ check("a broker that refuses us says so, and keeps retrying",
 check("a run with no [mqtt] says the file never asked, rather than a bare false",
       nobus_view.get("configured") is False and "[mqtt]" in (nobus_view.get("note") or ""),
       f"note={nobus_view.get('note')!r}")
+# The third silence: a file that asks for a bus and is refused before a socket
+# opens. `connected: false` would be read as "the broker is down" — which is a
+# different diagnosis, and the wrong one: no thread ran, so no connect was ever
+# attempted. The identity the file named has to be in the row for the same reason:
+# a page that prints "no broker is configured" about a file that names
+# mqtt://10.0.1.9:1883 sends the operator to the wrong key.
+nostart_view = json.loads(reads("bus_nostart.json"))["data"].get("mqtt") or {}
+check("a start refused before a socket opened names why, and claims no connect",
+      nostart_view.get("configured") is True and nostart_view.get("connected") is False
+      and nostart_view.get("publishes") == 0 and "since_epoch" not in nostart_view
+      and "password_env" in (nostart_view.get("last_error") or "")
+      and "did not start" in (nostart_view.get("note") or ""),
+      f"last_error={nostart_view.get('last_error')!r} note={nostart_view.get('note')!r}")
+check("a refused start still names the broker, identifier and root the file asked for",
+      nostart_view.get("broker") == broker
+      and nostart_view.get("client_id") == nostart_id
+      and nostart_view.get("topic_root") == f"{root}-nostart",
+      f"broker={nostart_view.get('broker')} client_id={nostart_view.get('client_id')} "
+      f"topic_root={nostart_view.get('topic_root')}")
+check("a run whose publisher never started put nothing on the bus",
+      f"{root}-nostart" not in bus, f"root={root}-nostart")
 
-bus_all = bus + reads("bus_dead.json") + reads("bus_nobus.json")
+bus_all = bus + reads("bus_dead.json") + reads("bus_nobus.json") + reads("bus_nostart.json")
 leaks = [w for w in ("AQIDBAUGBwgJCgsMDQ4PEA==", "psk", "token", f"{tmp}/keys") if w in bus_all]
 check("nothing secret reached the bus", leaks == [], f"found={leaks}")
 

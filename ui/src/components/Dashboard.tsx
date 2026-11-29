@@ -4,7 +4,7 @@ import { SlotCard } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
 import { IdentityCard } from "./IdentityCard";
 import { usePoll } from "../hooks/usePoll";
-import { get, type Effective, type Status } from "../api";
+import { get, type BusView, type Effective, type Status } from "../api";
 import { useToken } from "../context/TokenContext";
 import { dutyPct, formatNumber, ms, uptime } from "../format";
 import { useNow } from "../hooks/useNow";
@@ -105,7 +105,7 @@ export function Dashboard() {
         }}
       />
 
-      <Policy effective={effective} />
+      <Policy effective={effective} bus={data.mqtt} now={clock} />
     </>
   );
 }
@@ -120,7 +120,7 @@ export function Dashboard() {
  * because an operator asking "why did it not repeat" needs to read the answer,
  * not infer it from a counter that stayed at zero.
  */
-function Policy({ effective }: { effective: Effective | null }) {
+function Policy({ effective, bus, now }: { effective: Effective | null; bus: BusView | undefined; now: number }) {
   if (!effective) return null;
   const relay = effective.mc_relay;
   const advert = effective.mc_advertise;
@@ -231,6 +231,19 @@ function Policy({ effective }: { effective: Effective | null }) {
                 note={`radios ${effective.radios.join(", ")}`}
               />
             ) : null}
+            {bus ? (
+              <Fact
+                k="Message bus"
+                v={
+                  !bus.configured
+                    ? "publishes nothing"
+                    : bus.connected
+                      ? `publishing — ${formatNumber(bus.publishes)} frames`
+                      : "configured, not connected"
+                }
+                note={busNote(bus, now)}
+              />
+            ) : null}
             <Fact
               k="Reachable at"
               v={`${effective.web_listen ?? "no web listener"} · companion 127.0.0.1:${effective.server_port}`}
@@ -243,6 +256,56 @@ function Policy({ effective }: { effective: Effective | null }) {
       </div>
     </>
   );
+}
+
+/**
+ * The bus row's second line: the sentence that names *which* of the three states
+ * this is, in the daemon's words where it has any.
+ *
+ * Three things this deliberately does not smooth over. `publishes` is described
+ * the way the server describes it — frames whose write to the broker's socket
+ * succeeded, not frames the broker acknowledged — because a bare number beside
+ * "publishing" is read as delivered. `last_error` is printed **while connected**
+ * for the same reason the daemon keeps it: the connected state says the retry
+ * worked, and only the error says what it worked around. And `plaintext` is
+ * named wherever it is set, because it is the one field here that changes what
+ * leaves the host.
+ */
+function busNote(bus: BusView, now: number): string {
+  if (!bus.configured) return bus.note ?? "the run has not reported its bus state yet";
+  // Assembled from whatever the run answered, because the three states do not
+  // carry the same fields: a publisher that never started names the broker the file
+  // resolved but no client id or topic root (a fabric decides those when it starts a
+  // thread), and a URL that named no host names nothing at all. Interpolating
+  // placeholders for those would invent an identity for a run that has none.
+  const where = bus.broker
+    ? [
+        bus.broker,
+        bus.client_id ? `as ${bus.client_id}` : null,
+        bus.topic_root ? `→ ${bus.topic_root}/` : null,
+        `QoS ${bus.qos}`,
+      ]
+        .filter(Boolean)
+        .join(" ")
+    : "no broker address was resolved";
+  const text = bus.plaintext ? " · decoded text goes on the bus" : "";
+  if (bus.connected) {
+    const up = bus.since_epoch
+      ? `this socket up ${uptime(bus.since_epoch, now)}`
+      : "no connect has been recorded";
+    const frames = `${formatNumber(bus.publishes)} frames written to the broker since this run started — written, not acknowledged`;
+    const err = bus.last_error
+      ? ` · last failure this run recovered from: ${bus.last_error}`
+      : "";
+    return `${where} · ${up} · ${frames}${text}${err}`;
+  }
+  return [
+    `${where}${text}`,
+    bus.last_error ?? "no connect has reported a reason",
+    bus.note,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /**

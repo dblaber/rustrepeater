@@ -135,26 +135,30 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
         // Still a row, because "the bus shows nothing" has three different causes
         // and the page has to say which. `enabled = false` and `enabled = true`
         // with no URL are different sentences an operator can act on.
-        shared.set_bus(bus_view_off(&cfg.mqtt));
+        shared.set_bus(bus_view_off(&cfg.mqtt, &cfg.radio.name, cfg.fabric));
         return Ok(None);
     }
     let broker = match cfg.mqtt.broker() {
         Ok(b) => b,
         Err(e) => {
-            shared.set_bus(bus_view_off(&cfg.mqtt).with_error(&e.to_string()));
+            shared.set_bus(
+                bus_view_off(&cfg.mqtt, &cfg.radio.name, cfg.fabric).with_error(&e.to_string()),
+            );
             return Err(e);
         }
     };
+    let addr = format!("{}:{}", broker.host, broker.port);
     let password = match cfg.mqtt.resolve_password() {
         Ok(p) => p,
         Err(e) => {
             // The message names the variable, never its value, which is why it is
             // safe to put on a status surface at all.
-            shared.set_bus(bus_view_off(&cfg.mqtt).with_error(&e.to_string()));
+            shared.set_bus(
+                bus_view_off(&cfg.mqtt, &cfg.radio.name, cfg.fabric).with_error(&e.to_string()),
+            );
             return Err(e);
         }
     };
-    let addr = format!("{}:{}", broker.host, broker.port);
     let ses = Session::new(
         &cfg.mqtt,
         shared.clone(),
@@ -211,14 +215,33 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
 /// nothing" needs the difference: `[mqtt] enabled = false`, `[mqtt] enabled` with
 /// no URL (which `Config::validate` refuses, so this is a hand-built config in a
 /// test), and a run that never had the table at all.
-fn bus_view_off(mqtt: &Mqtt) -> BusView {
+///
+/// An enabled table also states what it states — broker, identity, topic root,
+/// QoS, the plaintext rule — through the same `broker()`/`client_id_for()`/
+/// `root_for()` calls [`Session::new`] makes, so the row a refused start leaves
+/// behind cannot disagree with the row that run would have published. A run
+/// refused at `password_env` answers `configured: true`, and a page reading that
+/// next to an empty broker prints "no broker was resolved" about a file that
+/// names one: the contradiction is in the row, not in the page. A URL that names
+/// no host we can use still answers no broker, because there is none.
+///
+/// `connected` and `since_epoch` stay `false`/absent for one reason — no
+/// publisher thread was ever here to observe a CONNACK.
+fn bus_view_off(mqtt: &Mqtt, radio: &str, fabric: bool) -> BusView {
     if !mqtt.enabled {
         return BusView::off("[mqtt] is absent or has enabled = false: this run publishes nothing");
     }
     if mqtt.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
         return BusView::off("[mqtt] is enabled but names no broker url");
     }
-    BusView::off("this run is not publishing")
+    BusView {
+        broker: mqtt.broker().ok().map(|b| format!("{}:{}", b.host, b.port)),
+        client_id: Some(mqtt.client_id_for(radio, fabric)),
+        topic_root: Some(mqtt.root_for(radio, fabric)),
+        qos: mqtt.qos,
+        plaintext: mqtt.plaintext,
+        ..BusView::off("this run is not publishing")
+    }
 }
 
 /// A running publisher, and the only way to make leaving the process and saying
@@ -1024,8 +1047,12 @@ mod tests {
             enabled: false,
             ..mqtt("mqtt://127.0.0.1:1883")
         };
-        let row = bus_view_off(&disabled);
+        let row = bus_view_off(&disabled, "primary", false);
         assert!(!row.configured && !row.connected);
+        assert!(
+            row.broker.is_none() && row.client_id.is_none() && row.topic_root.is_none(),
+            "a bus the file switched off does not advertise the one it named: {row:?}"
+        );
         assert!(
             row.note.as_deref().unwrap().contains("enabled = false"),
             "the sentence names the key to change: {:?}",
@@ -1037,21 +1064,46 @@ mod tests {
             url: None,
             ..mqtt("")
         };
-        let row = bus_view_off(&no_url);
+        let row = bus_view_off(&no_url, "primary", false);
         assert!(
             row.note.as_deref().unwrap().contains("url"),
             "enabled with no broker is its own answer: {:?}",
             row.note
         );
 
-        // The refused start: the file *did* ask, so `configured` is true, and the
-        // reason is the whole value of the row.
-        let refused = bus_view_off(&disabled).with_error("[mqtt] url has an unsupported scheme");
-        assert!(refused.configured);
+        // The refused start: the file *did* ask, so `configured` is true, the
+        // reason is the whole value of the row — and the row still carries the
+        // identity that run would have used. A page reading `configured: true` next
+        // to an empty broker has to print something that contradicts the file.
+        let mut wants = mqtt("mqtt://broker:1883");
+        wants.qos = 1;
+        wants.plaintext = true;
+        let refused = bus_view_off(&wants, "up", true)
+            .with_error("[mqtt] password_env = \"RR_MQTT_PASS\" is not in the environment");
+        assert!(refused.configured && !refused.connected);
+        assert_eq!(refused.broker.as_deref(), Some("broker:1883"));
+        assert_eq!(refused.client_id.as_deref(), Some("rustrepeater-up"));
+        assert_eq!(refused.topic_root.as_deref(), Some("rustrepeater/up"));
+        assert_eq!(refused.qos, 1);
+        assert!(
+            refused.plaintext,
+            "the plaintext rule is the one people check twice"
+        );
+        assert!(
+            refused.since_epoch.is_none(),
+            "nothing connected, so nothing has been up since: {refused:?}"
+        );
         assert_eq!(
             refused.last_error.as_deref(),
-            Some("[mqtt] url has an unsupported scheme")
+            Some("[mqtt] password_env = \"RR_MQTT_PASS\" is not in the environment")
         );
+
+        // A url that names no host we can use answers no broker, because there is
+        // none to name; the refusal is the whole value of that row.
+        let junk = bus_view_off(&mqtt("nope://broker:1883"), "primary", false)
+            .with_error("[mqtt] url has an unsupported scheme");
+        assert_eq!(junk.broker, None, "{junk:?}");
+        assert!(junk.configured && !junk.connected);
     }
 
     fn mqtt(url: &str) -> Mqtt {

@@ -51,8 +51,12 @@ then says so once per episode, see *Connecting*):
 mqtt: publishing to 127.0.0.1:1883 as "rustrepeater-primary" — rustrepeater/status (retained), rustrepeater/rx, rustrepeater/tx, rustrepeater/metrics · qos 0 · plaintext off (decoded text stays in the daemon)
 ```
 
-and a config that cannot publish is refused rather than half-tried. A malformed
-`url` stops the run at config load, in `Config::validate`; an unset `password_env` is
+and a config that cannot publish is refused rather than half-tried — and a refusal
+still leaves `/api/status`'s `mqtt` row naming the broker, client id and topic root
+the file asked for, because a row that says "this run wants a bus" next to an empty
+broker reads as "no broker was configured" to anyone looking for the key to fix
+(`docs/web-api.md`). A malformed `url` stops the run at config load, in
+`Config::validate`; an unset `password_env` is
 answered by `mqtt::start`, on the calling thread and before the thread exists, as
 `mqtt publisher disabled: …`. Either way it is a message the operator sees, not a
 publisher that silently never connects. A run with `[mqtt] enabled = false` prints

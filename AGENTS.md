@@ -1361,9 +1361,15 @@ All in PLAN.md §1.3; highlights that bite hardest:
     reader cannot know what the thread is between; `publishes` is the one exception, an
     atomic on `Shared` that the publisher bumps once a PUBLISH has been written
     (`Shared::note_bus_publish`). When `mqtt::start` never spawns a thread (disabled, no
-    `url`, `password_env` unset) it answers the row itself: `bus_view_off(&Mqtt)` takes
-    the table, not a bool, so a **refused** start is `configured: true` + `last_error`
-    naming the unset env var, and an absent table is `configured: false` with the
+    `url`, `password_env` unset) it answers the row itself:
+    `bus_view_off(&Mqtt, radio, fabric)` takes the table, not a bool, so a **refused**
+    start is `configured: true` + `last_error` naming the unset env var — and it names
+    the broker, client id and topic root the file asked for, derived through the same
+    `broker()`/`client_id_for()`/`root_for()` calls `Session::new` makes, because a row
+    that says "this run wants a bus" beside an empty broker reads as "no broker was
+    configured" about a file that names `mqtt://10.0.1.9:1883`. `connected` and
+    `since_epoch` stay `false`/absent: no thread saw a CONNACK. An absent table is
+    `configured: false` with the
     sentence `"[mqtt] is absent or has enabled = false: this run publishes nothing"` — a
     TOML file with no `[mqtt]` deserialises to exactly the same `Mqtt::default()` as
     `enabled = false`, so the view cannot tell those apart and must not pretend to. Two
@@ -1383,7 +1389,23 @@ All in PLAN.md §1.3; highlights that bite hardest:
     credential is the name of an **env var**, and the web token is not in this struct at
     all — the same rule that keeps a node's name and key path off the bus, because a
     state anyone on the LAN can `curl` is not where a secret belongs.
-
+    **The dashboard row this feeds is a `Fact` in the overview's existing Runtime-policy
+    table** (`Dashboard.tsx::busNote`) — no new card, no new CSS — and it assembles only
+    the parts the daemon answered: broker · client id · root · QoS, uptime only with
+    `since_epoch`, the frame count spelled *"frames written to the broker … written, not
+    acknowledged"*, `decoded text goes on the bus` only when `plaintext`, the retained
+    `last_error` labelled `last failure this run recovered from` while connected, and
+    `no broker address was resolved` when `broker` is absent. With no `mqtt` block the row
+    is not rendered at all. Grading it needed three harness rules learned the hard way:
+    **one web port per phase** (a shared port let a phase read the *previous* phase's
+    daemon, whose cooperative stop takes up to a dwell), **events not sleeps** at phase
+    boundaries (poll `connected`, poll the broker's port — the reconnect backoff is
+    1/2/4/8 s, so a fixed sleep is either flaky or slow), and **a unique `[mqtt]
+    client_id` per invocation** — a straggler publisher from an earlier phase under the
+    same id evicts the new one (MQTT-3.1.4-2) and puts a `recovered from` note under the
+    `connected and publishing` heading, which reads as a daemon that both is and is not
+    connected. One daemon with one broker makes exactly **one** CONNECT, verified against
+    the broker log.
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
@@ -1469,8 +1491,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `mqtt.rs` (the publisher thread: a *reader* of `Shared`, reconnecting with
   exponential backoff, `ON_AIR_KINDS`/`is_on_air` = the receipts the engine pushes,
   `chip_receipt` lifting `mode`/`irq` out of a line without inventing them,
-  `bus_view_off(&Mqtt)` (the self-report row for a run that never started a
-  publisher thread — fact 42),
+  `bus_view_off(&Mqtt, radio, fabric)` (the self-report row for a run that never
+  started a publisher thread — fact 42),
   `Session::status_json` (the retained document — online and offline from one
   writer, every field cumulative or absolute because a subscriber may hold it for
   hours) and `offline_status(radio, client_id, ts, Why::{Will, Clean})` for the two

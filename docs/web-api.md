@@ -245,7 +245,18 @@ answers `configured: false` with the reason it is off, and `configured: true` wi
 `last_error` when the file asked for a bus and was refused before a socket opened (a
 URL this build will not open, or a `password_env` naming a variable that is not set).
 `{connected: false}` with no `note` would be readable as "connected, zero rows",
-which is the opposite of the truth.
+which is the opposite of the truth. A refused start still names the **broker, client
+id and topic root the file asked for**, derived through the same three calls
+`Session::new` makes: `configured: true` beside an empty broker invites a page to
+print "no broker is configured" about a file that names `mqtt://10.0.1.9:1883`, which
+sends the operator to the wrong key. `connected` and `since_epoch` stay `false` and
+absent in that row, because no thread was ever here to see a CONNACK.
+
+The dashboard reads this block on the overview's **Runtime policy** row
+(`ui/src/components/Dashboard.tsx`), which is where the other "what is this run
+actually doing" facts live — no separate card, and no claim the row has not been
+given: with no `mqtt` block at all the row is not rendered at all, and it never
+names a broker, an uptime or a frame count it was not told.
 
 No credential can appear in this block. `broker` is a host and port the config file
 already carries, `client_id` is in every CONNECT on that bus, and `last_error` is
@@ -259,9 +270,11 @@ connected (`connected: true`, `publishes` climbing, no `note` — a bus that wor
 nothing to explain), broker down (`configured: true`, `connected: false`,
 `last_error` naming the refusal, `note: "disconnected — retrying in 8 s"` with the
 countdown moving), the broker up again (`connected: true` **and** the earlier
-`last_error` still there), and no `[mqtt]` table at all (`configured: false` with the
-sentence naming the key). `tools/mqtt-smoke/run.sh` grades the first, second and
-fourth.
+`last_error` still there), no `[mqtt]` table at all (`configured: false` with the
+sentence naming the key), and a start refused before a socket opened (`configured:
+true`, the unset variable named, the file's broker named, no uptime). All five were
+read off a `backend = "sim"` run against mosquitto 2.0.22, and
+`tools/mqtt-smoke/run.sh` grades every one of them.
 
 ## Write endpoints
 
