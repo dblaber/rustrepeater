@@ -7,6 +7,8 @@ pub use meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAS
 
 pub mod envelope;
 pub mod identity;
+pub mod nodeinfo;
+pub mod ports;
 pub mod presets;
 pub mod role;
 
