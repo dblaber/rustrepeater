@@ -18,6 +18,19 @@ pub struct Config {
     /// Cross-radio shift policy (`[bridge]`), inert while one radio is fitted.
     #[serde(default)]
     pub bridge: BridgeConf,
+    /// True when this `Config` is one member of a `[[radios]]` fabric, which
+    /// only [`Config::per_radio`] can know: it is the function that clears
+    /// `radios` so a per-radio scan loop cannot spawn a fabric inside the
+    /// fabric, and after that the derived config looks exactly like a
+    /// single-radio one.
+    ///
+    /// It is `serde(skip)`, never parseable from TOML. The MQTT publisher reads
+    /// it to put the radio's name into its client id and topics: N publishers on
+    /// one broker with one client id is not N publishers, it is one connection
+    /// the broker keeps dropping (MQTT-3.1.4-2). A wrong answer here is silent
+    /// until it is total, which is why it is not a parameter a caller passes.
+    #[serde(skip)]
+    pub fabric: bool,
     /// Primary slot (Phase-1 shape; also the first slot when `[[slots]]`
     /// is empty).
     pub slot: Slot,
@@ -62,6 +75,9 @@ pub struct Config {
     /// HTTP/WS API (Phase 4). Disabled while `[web] listen` is unset.
     #[serde(default)]
     pub web: Web,
+    /// Telemetry to an MQTT broker. Off unless `[mqtt] enabled` **and** `url`.
+    #[serde(default)]
+    pub mqtt: Mqtt,
     /// The file this config was read from, when it came from one
     /// (`load` sets it; it is never written). The API's `/api/config` reads it
     /// back so the operator sees the file they own — comments and all — rather
@@ -230,6 +246,236 @@ impl Web {
         } else {
             format!("{host}:{port}")
         })
+    }
+}
+
+/// Telemetry to an MQTT broker (`[mqtt]`). Off unless `enabled` **and** `url`.
+///
+/// The publisher is a **reader**, exactly like the HTTP API: it walks the same
+/// `server::Shared` views `rr-cli ctl` reads and never touches the radio. That
+/// is why it polls those rings by cursor instead of being handed frames by the
+/// scan loop — the loop owns the chip, and a broker that is down or slow must
+/// not be able to slow it down or make it drop a frame. Everything it publishes
+/// is something the daemon already counted or logged.
+///
+/// Mute by default on two separate axes: `enabled` is false, and `plaintext` is
+/// false. An operator who turns the first on still has to decide, explicitly,
+/// that decrypted payloads may go onto a bus that anything subscribed to `#`
+/// can read — the snoop ring holds plaintext because it is a loopback view of a
+/// radio whose whole job is listening to other people's traffic, and a broker is
+/// a different trust domain than this machine's RAM.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mqtt {
+    /// Publish at all. Still needs `url`.
+    pub enabled: bool,
+    /// `mqtt://host:port`, `tcp://host:port`, or a bare `host:port`. A TLS
+    /// scheme is refused by [`Mqtt::broker`] rather than downgraded: this build
+    /// has no TLS, and a quiet fallback to cleartext on a remote host is worse
+    /// than the refusal.
+    pub url: Option<String>,
+    /// First topic level(s): `rustrepeater` → `rustrepeater/<radio>/rx`.
+    pub topic_root: String,
+    /// MQTT client identifier. Defaults to `rustrepeater-<radio>`, because two
+    /// runs that connect under one identifier disconnect each other in a loop
+    /// (MQTT-3.1.4-2), which on a fabric would be a self-inflicted outage.
+    pub client_id: Option<String>,
+    pub username: Option<String>,
+    /// Broker password. A **secret**: redacted by `GET /api/config`, and a file
+    /// carrying one is written `0600`.
+    pub password: Option<String>,
+    /// Read the password from this environment variable instead of the file.
+    /// A named variable that is not set does **not** downgrade to an anonymous
+    /// connect: it disables the publisher, and the run prints why
+    /// (`mqtt publisher disabled: …`) and keeps scanning. A missing credential is
+    /// not evidence that none was wanted, and a bus that connects anonymously
+    /// because the environment was not exported is a silent behaviour change.
+    pub password_env: Option<String>,
+    /// QoS for every publish: `0` (fire and forget) or `1` (PUBACK). `2` is
+    /// refused — the codec decodes it, nothing here implements the four-way
+    /// handshake, and publishing at 1 while reporting 2 would put a weaker
+    /// guarantee on the bus than the operator configured.
+    pub qos: u8,
+    /// CONNECT keepalive in seconds; `0` asks the broker not to expect a PINGREQ,
+    /// and this client then sends none — the timer it would ride on is gated on the
+    /// same non-zero value.
+    pub keepalive_s: u16,
+    /// How often the retained `status` document is re-published.
+    pub status_interval_s: u64,
+    /// How often the counter snapshot is published. `0` turns that topic off.
+    pub metrics_interval_s: u64,
+    /// Include decrypted payload text in `rx` messages. See the struct docs.
+    pub plaintext: bool,
+}
+
+impl Default for Mqtt {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            topic_root: "rustrepeater".into(),
+            client_id: None,
+            username: None,
+            password: None,
+            password_env: None,
+            qos: 0,
+            keepalive_s: 30,
+            status_interval_s: 30,
+            metrics_interval_s: 60,
+            plaintext: false,
+        }
+    }
+}
+
+/// Where [`Mqtt::url`] points, parsed once at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MqttAddr {
+    pub host: String,
+    pub port: u16,
+}
+
+/// The default cleartext MQTT port (IANA `mqtt`).
+const MQTT_PORT: u16 = 1883;
+
+/// A URL with its userinfo replaced by `***`, for error lines.
+///
+/// Every refusal in [`Mqtt::broker`] quotes this and never the raw value. The
+/// one URL shape this publisher refuses outright is the one that carries a
+/// password, and the operator reads a refusal in a terminal, in the run log and
+/// sometimes in a bug report — the same reason `GET /api/config` redacts by
+/// key name rather than by asking whether a value matters.
+fn url_for_log(raw: &str) -> String {
+    let (head, sep, tail) = match raw.split_once("://") {
+        Some((scheme, rest)) => (scheme, "://", rest),
+        None => ("", "", raw),
+    };
+    match tail.split_once('@') {
+        Some((_, host)) => format!("{head}{sep}***@{host}"),
+        None => raw.to_string(),
+    }
+}
+
+impl Mqtt {
+    /// Whether anything will be published.
+    pub fn on(&self) -> bool {
+        self.enabled && self.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+    }
+
+    /// The broker address. Errors rather than defaulting a host: `[mqtt]
+    /// enabled` with a URL that does not name one is a typo, and a publisher
+    /// that quietly connected somewhere else would put this run's traffic on a
+    /// stranger's broker.
+    pub fn broker(&self) -> anyhow::Result<MqttAddr> {
+        let raw = self
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("[mqtt] url is required when [mqtt] enabled = true"))?;
+        let (scheme, rest) = match raw.find("://") {
+            Some(i) => (raw[..i].to_ascii_lowercase(), &raw[i + 3..]),
+            None => ("mqtt".to_string(), raw),
+        };
+        // What an error line may quote. A URL that carries credentials has to be
+        // reported with them gone: these refusals go to stderr and into bug
+        // reports, and `[mqtt] url` with a password in it is exactly the case
+        // where the operator still needs to read the message.
+        let shown = url_for_log(raw);
+        if matches!(scheme.as_str(), "mqtts" | "ssl" | "tls" | "mqtt+tls") {
+            anyhow::bail!(
+                "[mqtt] url {shown:?} asks for TLS and this build has none. Point it at a local \
+                 plaintext listener (mosquitto on loopback, or stunnel in front of the broker) — \
+                 it will not silently downgrade a remote host to cleartext."
+            );
+        }
+        if !matches!(scheme.as_str(), "mqtt" | "tcp" | "mqtt+tcp") {
+            anyhow::bail!(
+                "[mqtt] url {shown:?} has scheme {scheme:?} — this publisher speaks MQTT 3.1.1 \
+                 over TCP and understands `mqtt://`, `tcp://` or a bare host:port"
+            );
+        }
+        // Credentials in the URL are refused rather than stripped: a stripped
+        // password would still have been written into the config file, where any
+        // reader of it (and the redaction that serves `/api/config`) has to know
+        // that this one key is secret even though its name is not.
+        let (user_info, host_port) = match rest.rsplit_once('@') {
+            Some((ui, hp)) => (Some(ui), hp),
+            None => (None, rest),
+        };
+        if user_info.is_some() {
+            anyhow::bail!(
+                "[mqtt] url {shown:?} carries credentials; use [mqtt] username and [mqtt] password \
+                 / password_env instead — a URL password ends up in the run log"
+            );
+        }
+        let host_port = host_port.trim_end_matches('/');
+        if host_port.contains('/') {
+            anyhow::bail!(
+                "[mqtt] url {shown:?} has a path; the topic prefix belongs in [mqtt] topic_root \
+                 ({:?})",
+                self.topic_root
+            );
+        }
+        // `::1:1883` is ambiguous, so the port is only taken from the last colon
+        // when what precedes it is a name or a bracketed literal.
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() || host_port.starts_with('[') => {
+                let port: u16 = p.trim_matches(']').parse().map_err(|_| {
+                    anyhow::anyhow!("[mqtt] url {shown:?} has a port that is not a number")
+                })?;
+                (h.trim_matches(['[', ']']).to_string(), port)
+            }
+            _ => (host_port.to_string(), MQTT_PORT),
+        };
+        if host.is_empty() {
+            anyhow::bail!("[mqtt] url {shown:?} names no host");
+        }
+        Ok(MqttAddr { host, port })
+    }
+
+    /// The password to connect with, or `None` for an anonymous connect.
+    pub fn resolve_password(&self) -> anyhow::Result<Option<String>> {
+        if let Some(name) = &self.password_env {
+            let v = std::env::var(name).map_err(|_| {
+                anyhow::anyhow!(
+                    "[mqtt] password_env = {name:?} is set but {name} is not in the environment"
+                )
+            })?;
+            if v.is_empty() {
+                anyhow::bail!("[mqtt] password_env = {name:?} resolved to an empty password");
+            }
+            return Ok(Some(v));
+        }
+        Ok(self.password.clone().filter(|p| !p.is_empty()))
+    }
+
+    /// The client identifier for one run. `shared_bus` is the fabric case: N
+    /// engines, one broker, and an identifier each.
+    pub fn client_id_for(&self, radio: &str, shared_bus: bool) -> String {
+        let base = self
+            .client_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("rustrepeater-{radio}"));
+        if shared_bus && !base.ends_with(&format!("-{radio}")) {
+            format!("{base}-{radio}")
+        } else {
+            base
+        }
+    }
+
+    /// `<root>/<radio>` for a fabric, `<root>` for the single-radio run that is
+    /// the normal deployment. Two radios under one root would fight over the
+    /// **same retained `status` topic** — each one's `offline` erasing the
+    /// other's `online` — and a topic that lies about the fleet is worse than
+    /// one more level in the name.
+    pub fn root_for(&self, radio: &str, shared_bus: bool) -> String {
+        let root = self.topic_root.trim_matches('/');
+        if shared_bus {
+            format!("{root}/{radio}")
+        } else {
+            root.to_string()
+        }
     }
 }
 
@@ -561,6 +807,12 @@ impl Default for McAdvertise {
         }
     }
 }
+
+/// The floor for `[mc_advertise] interval_s`. One advert is ~120 B — ~0.76 s of
+/// MeshCore SF7/62.5k air — so a minute is already the aggressive end, and
+/// anything below it reads as a misconfigured value rather than an intent. The
+/// web toggle quotes this number instead of carrying its own copy.
+pub const ADVERT_MIN_INTERVAL_S: u64 = 60;
 
 impl McAdvertise {
     pub fn is_repeater(&self) -> bool {
@@ -1549,6 +1801,9 @@ impl Config {
                 c.radio = r.as_radio();
                 // `[[radios]]` must not survive: a per-radio config is one
                 // radio, and would otherwise spawn a fabric inside the fabric.
+                // The fact that it *came from* a fabric is kept, because the
+                // MQTT publisher needs it to name its client and topics.
+                c.fabric = true;
                 c.radios.clear();
                 c.slot = (*plan[0]).clone();
                 c.slots = plan[1..].iter().map(|s| (*s).clone()).collect();
@@ -1865,12 +2120,9 @@ impl Config {
                     self.mc_advertise.adv_type
                 );
             }
-            // One advert is ~120 B; at SF7/62.5k that is ~0.76 s of airtime, so a
-            // minute is already the aggressive end and anything below it reads as
-            // a misconfigured key rather than an intent.
-            if self.mc_advertise.interval_s < 60 {
+            if self.mc_advertise.interval_s < ADVERT_MIN_INTERVAL_S {
                 anyhow::bail!(
-                    "[mc_advertise] interval_s must be >= 60 (got {})",
+                    "[mc_advertise] interval_s must be >= {ADVERT_MIN_INTERVAL_S} (got {})",
                     self.mc_advertise.interval_s
                 );
             }
@@ -1979,6 +2231,66 @@ impl Config {
                 Some(ch) => {
                     ch.key()?;
                 }
+            }
+        }
+        // `[mqtt]` is checked the way `[web]` is: a table that is on has to be
+        // coherent *before* the run starts, because the alternative is a
+        // publisher thread that fails once a minute against a broker it was
+        // never told how to reach. The password is not resolved here — validate
+        // runs on every API candidate too, and a candidate is not this process's
+        // environment. `mqtt::start` resolves it at startup.
+        if self.mqtt.enabled && self.mqtt.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+            anyhow::bail!(
+                "[mqtt] enabled but url is empty: name the broker (`url = \
+                 \"mqtt://127.0.0.1:1883\"`) or set enabled = false"
+            );
+        }
+        if self.mqtt.on() {
+            // Parses now so a typo is a startup refusal rather than a reconnect
+            // loop, including the TLS refusal: this build has no TLS and will
+            // not downgrade one silently.
+            self.mqtt.broker()?;
+            if !matches!(self.mqtt.qos, 0 | 1) {
+                anyhow::bail!(
+                    "[mqtt] qos {} is not supported — this publisher sends at 0 (fire and \
+                     forget) or 1 (PUBACK); QoS 2 needs the four-way handshake, and quietly \
+                     publishing at 1 while claiming 2 would be a weaker guarantee than the \
+                     one configured",
+                    self.mqtt.qos
+                );
+            }
+            // Topic names with a wildcard or a `$` prefix are not this run's
+            // name to take: a `+` in a root would make every published topic an
+            // illegal one (a broker drops those, so the operator sees nothing),
+            // and `$SYS/...` is the broker's own namespace.
+            let root = self.mqtt.topic_root.trim_matches('/');
+            if root.is_empty() {
+                anyhow::bail!(
+                    "[mqtt] topic_root is empty: it is the first level of every topic this run \
+                     publishes (\"rustrepeater\" is the default)"
+                );
+            }
+            if root.contains('+') || root.contains('#') {
+                anyhow::bail!(
+                    "[mqtt] topic_root {root:?} contains a wildcard: a *published* topic may \
+                     not contain `+` or `#` (those are subscription filters), and the broker \
+                     rejects the message rather than the config"
+                );
+            }
+            if root.starts_with('$') {
+                anyhow::bail!(
+                    "[mqtt] topic_root {root:?} starts with `$`, which brokers reserve for \
+                     their own status topics and generally refuse to accept from a client"
+                );
+            }
+            if root.contains(char::is_whitespace) || root.contains('\0') {
+                anyhow::bail!("[mqtt] topic_root {root:?} contains whitespace or a NUL");
+            }
+            if self.mqtt.status_interval_s == 0 {
+                anyhow::bail!(
+                    "[mqtt] status_interval_s must be > 0 (that topic is retained, so it has \
+                     to be refreshed on a timer; 30 s is the default)"
+                );
             }
         }
         let radios = self.radios();
@@ -2513,38 +2825,204 @@ mc_shift = false
             .expect("one shift on is a real bridge");
     }
 
-    /// Every committed example must parse *and* validate. They are the docs
-    /// people copy, and a duplicated key inside one of them is invisible until
-    /// someone tries to use it — which is exactly how `config.scan.toml` shipped
-    /// with a duplicate `dwell_ms` for a while.
+    /// A config for the `[mqtt]` naming and fabric rules: one MeshCore slot on a
+    /// simulated radio, because these tests are about why a run is refused, not
+    /// about a radio. The primary radio is named, as in
+    /// `examples/config.fabric.toml`: an unnamed one is the default `"a"`, and a
+    /// test that read that back would prove nothing about naming.
+    const TEST_TOML: &str = r#"
+[radio]
+name = "up"
+backend = "sim"
+
+[radio.sim]
+medium = "cfg-test"
+node = 0
+
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+"#;
+
+    /// `TEST_TOML` with `extra` appended. It parses and asserts nothing else:
+    /// these bodies exist to report what `Config::validate` says about a shape,
+    /// so a blanket "the base validates" here would fail the very tests that are
+    /// asking whether it does. Callers assert the verdict they are about.
+    fn test_config(extra: &str) -> Config {
+        toml::from_str(&format!("{TEST_TOML}{extra}")).expect("the test config parses")
+    }
+
+    /// The second half of the fabric body, in the shape the committed example
+    /// uses: a named `[[radios]]` entry with its own `[radios.*]` table, and one
+    /// slot that names it.
+    const DOWN: &str = r#"
+[[radios]]
+name = "down"
+backend = "sim"
+
+[radios.sim]
+medium = "cfg-test"
+node = 1
+
+[[slots]]
+name = "mc-down"
+radio = "down"
+protocol = "meshcore"
+freq_hz = 915_000_000
+bw_khz = 62
+sf = 7
+cr = 5
+"#;
+
+    /// The rules `docs/mqtt.md` states about a second repeater on a bus, kept
+    /// honest in code: each member gets its own topic level and its own client id,
+    /// so "both publishers are up and neither is heard" cannot be the outcome of a
+    /// working deploy (MQTT-3.1.4-2).
+    #[test]
+    fn a_fabric_member_publishes_under_its_own_name() {
+        let solo = test_config("[mqtt]\nenabled = true\nurl = \"mqtt://127.0.0.1:1883\"\n");
+        assert!(
+            solo.validate().is_ok(),
+            "a `[[radios]]`-less config with `[mqtt]` is valid and not a fabric: {:?}",
+            solo.validate().err()
+        );
+        assert_eq!(solo.mqtt.topic_root, "rustrepeater");
+        assert_eq!(solo.mqtt.root_for("up", false), "rustrepeater");
+        assert_eq!(solo.mqtt.client_id_for("up", false), "rustrepeater-up");
+
+        let mut doc = DOWN.to_string();
+        doc.push_str(
+            r#"
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+"#,
+        );
+        let fabric = test_config(&doc);
+        assert!(
+            fabric.validate().is_ok(),
+            "two named radios, each with its own `[radios.sim]` node, on one medium: {:?}",
+            fabric.validate().err()
+        );
+        assert!(fabric.is_fabric());
+        let members = fabric.per_radio();
+        assert_eq!(members.len(), 2, "one member per radio that has slots");
+        let (up, down) = (&members[0], &members[1]);
+        assert!(up.fabric && down.fabric, "per_radio is what sets this");
+        assert!(
+            up.radios.is_empty() && down.radios.is_empty(),
+            "and it clears the fabric body, so a member cannot spawn a fabric"
+        );
+        assert_eq!(up.radio.name, "up");
+        assert_eq!(down.radio.name, "down");
+        // What `mqtt::start` asks for: a fabric member is a shared bus.
+        assert_eq!(up.mqtt.root_for("up", up.fabric), "rustrepeater/up");
+        assert_eq!(down.mqtt.root_for("down", down.fabric), "rustrepeater/down");
+        assert_eq!(
+            down.mqtt.client_id_for("down", down.fabric),
+            "rustrepeater-down"
+        );
+        assert_ne!(
+            up.mqtt.client_id_for("up", up.fabric),
+            down.mqtt.client_id_for("down", down.fabric),
+            "two connections on one broker sharing an identifier is the broker \
+             dropping one of them in a loop, not two publishers"
+        );
+    }
+
+    /// What the fabric warning in `mqtt::start` is guarding: a `[[radios]]` entry
+    /// with no name cannot be told apart on the bus, which is the silent collision
+    /// that warning tells the operator to fix.
+    #[test]
+    fn an_unnamed_radio_is_refused() {
+        let mut doc = DOWN.to_string();
+        doc = doc.replace("name = \"down\"\nbackend = \"sim\"", "backend = \"sim\"");
+        let cfg: Config = toml::from_str(&format!("{TEST_TOML}{doc}")).expect("parses");
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("no name"), "{err}");
+    }
+
+    /// Fact 23's scheduling rule: an identity every radio would advertise is not
+    /// an identity. `[mc_advertise]` has to name the one slot whose air and timer
+    /// it uses, so a fabric cannot put the same node on the air twice.
+    #[test]
+    fn an_advert_on_a_fabric_has_to_name_its_slot() {
+        let mut doc = DOWN.to_string();
+        doc.push_str(
+            r#"
+[mc_advertise]
+enabled = true
+name = "bench"
+key = "/tmp/rr-config-test.key"
+"#,
+        );
+        let cfg = test_config(&doc);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("slot"), "{err}");
+    }
+
+    /// Every committed config a person is told to copy must parse *and* validate.
+    /// These are the docs that get pasted, and a duplicated key inside one of them
+    /// is invisible until someone tries to use it — which is exactly how
+    /// `config.scan.toml` shipped with a duplicate `dwell_ms` for a while.
+    ///
+    /// It walks two directories, because the second one is the newer hazard:
+    ///   * `crates/rr-daemon/examples/` — the templates and per-shape configs;
+    ///   * the repository's `container/` — the two seeds the Dockerfile bakes into
+    ///     `/usr/share/rustrepeater`, which `docker compose` runs before the
+    ///     operator has seen any of this. A seed that does not parse is worse than
+    ///     no seed: the container exits at once. TOML has no hex literals, and the
+    ///     first draft of `config.sim.toml` said `sync_word = 0x24B4`.
     #[test]
     fn every_example_config_loads() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo = manifest
+            .parent()
+            .and_then(|crates| crates.parent())
+            .expect("crates/rr-daemon has a repository root");
+        let dirs = [manifest.join("examples"), repo.join("container")];
         let mut checked = 0;
-        let mut entries: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
-            .map(|e| e.expect("entry").path())
-            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-            // The operator's own local configs are gitignored and not ours to
-            // hold to our defaults.
-            .filter(|p| {
-                p.file_name()
-                    .is_some_and(|n| !n.to_string_lossy().contains(".local"))
-            })
-            .collect();
-        entries.sort();
-        for path in entries {
-            let text = std::fs::read_to_string(&path).expect("readable");
-            let cfg: Config =
-                toml::from_str(&text).unwrap_or_else(|e| panic!("{}: parse: {e}", path.display()));
-            cfg.validate()
-                .unwrap_or_else(|e| panic!("{}: validate: {e}", path.display()));
-            checked += 1;
+        for dir in dirs.iter() {
+            let mut entries: Vec<_> = std::fs::read_dir(dir.as_path())
+                .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+                .map(|e| e.expect("entry").path())
+                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+                // The operator's own local configs are gitignored and not ours to
+                // hold to our defaults.
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| !n.to_string_lossy().contains(".local"))
+                })
+                .collect();
+            entries.sort();
+            for path in entries {
+                let text = std::fs::read_to_string(&path).expect("readable");
+                let cfg: Config = toml::from_str(&text)
+                    .unwrap_or_else(|e| panic!("{}: parse: {e}", path.display()));
+                cfg.validate()
+                    .unwrap_or_else(|e| panic!("{}: validate: {e}", path.display()));
+                if path.starts_with(&dirs[1]) {
+                    assert!(
+                        !text
+                            .lines()
+                            .map(str::trim)
+                            .any(|l| l.starts_with("psk") || l.starts_with("token =")),
+                        "{}: a container seed must not carry a secret — the image is \
+                         redistributable, so the web token comes from the environment and \
+                         channel keys from the mounted config",
+                        path.display()
+                    );
+                }
+                checked += 1;
+            }
         }
         assert!(
-            checked >= 4,
-            "expected the committed examples, found {checked} in {}",
-            dir.display()
+            checked >= 6,
+            "expected the committed examples and the two container seeds, found {checked}"
         );
     }
 

@@ -11,6 +11,8 @@ mod config;
 mod coverage;
 mod engine;
 mod fabric;
+mod mqtt;
+mod mqtt_proto;
 mod neighbours;
 mod nodeinfo;
 mod replay;

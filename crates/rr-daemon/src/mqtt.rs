@@ -1,0 +1,1426 @@
+//! The MQTT publisher: a second reader of [`Shared`], beside the HTTP API.
+//!
+//! Three rules, all of them ones this project already lives by.
+//!
+//! **The scan loop owns the radio.** This thread never touches it, and it is not
+//! handed frames by the loop either: it *polls* the same rings `rr-cli ctl` and
+//! the dashboard read — the snoop ring for RX, the event ring for TX, the
+//! counters, the identity view. That is what makes a broker that is down, slow or
+//! firewalled harmless to the air: the worst it can do is fall behind, and falling
+//! behind means the bounded ring wraps, which this publisher reports on the bus as
+//! a `gap` row rather than passing off as an idle minute.
+//!
+//! It polls instead of taking a broadcast receiver for a second, blunter reason:
+//! [`Shared::attach_live`] and [`Shared::attach_snoop_live`] are one-owner cells
+//! already claimed by `web::start`, and a daemon with no `[web] listen` has no
+//! fan-out to attach to at all. Polling means the publisher works with or without
+//! the API, which is the shape the compose file uses.
+//!
+//! **Secrets never go on the bus.** `[mqtt]` holds one secret (`password`, or the
+//! variable named by `password_env`) and it goes into the CONNECT packet and
+//! nowhere else — never a topic, a payload, a log line or an error string. A URL
+//! that carries credentials is refused at parse time for the same reason
+//! ([`crate::config::Mqtt::broker`]). Decoded message text is published only when
+//! `[mqtt] plaintext = true`: the snoop ring keeps plaintext because it is a
+//! loopback view of a radio whose whole job is hearing other people's traffic, and
+//! a broker that anything can subscribe to `#` on is a different trust domain.
+//!
+//! **A retained status is a promise about this process.** The online record goes
+//! out retained after CONNACK and is refreshed on a timer, the offline record goes
+//! out before a clean DISCONNECT, and the broker's Last Will covers everything
+//! else — so a subscriber that connects *after* we are gone still learns the truth
+//! instead of holding a stale `online`. That is the only reason the retained flag
+//! is worth having.
+//!
+//! In a `[[radios]]` fabric every radio runs its own publisher, with the radio name
+//! in its topics and a distinct client id ([`Mqtt::root_for`],
+//! [`Mqtt::client_id_for`]): MQTT-3.1.4-2 makes two connections that share an
+//! identifier disconnect each other in a loop, and one retained `status` topic for
+//! two radios would have each one's `offline` erase the other's `online`.
+
+use std::collections::BTreeSet;
+use std::io::{BufReader, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde_json::json;
+
+use crate::config::{Config, Mqtt, MqttAddr};
+use crate::engine::Stop;
+use crate::mqtt_proto::{self as proto, Packet, Publish};
+use crate::server::{Shared, SnoopFilter};
+use crate::state::unix_now;
+
+/// How long a socket read may block before the loop returns to its own work. The
+/// publisher only ever *drains* inbound packets, so a short timeout costs nothing.
+const READ_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How long to wait for a CONNACK: longer than a drain, because a broker on a slow
+/// link is normal and a *refusal* is answered immediately.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reconnect backoff. Follow a broker restart closely; stop hammering one that has
+/// been gone for an hour.
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(120);
+
+/// Unacknowledged QoS 1 publishes before the loop stops queueing and drains. A
+/// broker that accepts bytes and never answers PUBACK is not a licence to grow RAM.
+const MAX_INFLIGHT: usize = 100;
+
+/// The loop's cadence, and the granularity of a backoff sleep — so a
+/// `ctl shutdown` that lands mid-backoff is served in a fifth of a second.
+const TICK: Duration = Duration::from_millis(200);
+
+/// How long the exit path waits for a publisher to say goodbye (see
+/// [`Publisher::finish`]).
+///
+/// Bounded by what the thread can take while it is still making progress: it
+/// notices the stop within one [`TICK`], and the goodbye is a publish against a
+/// socket whose reads time out at [`READ_TIMEOUT`]. A broker that stalls *two*
+/// publishes (the outstanding `status` refresh, then the offline record) will
+/// outlast this and the wait reports it — which is the honest answer, because at
+/// that point the broker, not the daemon, is what a subscriber is going to hear
+/// about. The normal case, a broker on loopback, costs one round trip.
+pub const GOODBYE_GRACE: Duration = Duration::from_millis(2800);
+
+/// Most rows taken off each ring per poll. The rings are bounded (`SNOOP_CAP`,
+/// `LOG_CAP`), so this is a fairness bound on one write burst, not a memory guard.
+const PAGE: usize = 256;
+
+/// The event kinds that mean "this radio put something on the air", and so the
+/// only ones the `tx` topic carries.
+///
+/// The three here are exactly the kinds the engine hands to [`Shared::push_tx`]
+/// after a burst: `tx` for any frame that went out (a relay, a companion
+/// `ctl send`), `mc-adv` and `nodeinfo` for the two scheduled identity
+/// broadcasts. Failures are excluded (`tx-err`, `tx-refused`, `mc-adv-err`,
+/// `nodeinfo-err`): a feed that counted them as transmits would claim traffic
+/// that never left the chip, which is the reason fact 32's `TxReport` exists.
+///
+/// The two easiest to get wrong are `tx-mt` and `tx-mc`, and the first version of
+/// this list had both in it — with a test asserting it, which is the failure mode
+/// this repository has been bitten by before (fact 27: a test written against the
+/// bug). They are not receipts. They are the engine's *decision* lines, `emit()`ed
+/// into the same ring: `relay queued slot=…`, `mc fwd ADVERT -> slot …`, and —
+/// which settles it — `mc fwd skip: …` and `bridge drop -> slot … (duty budget
+/// …)`. Subscribing to `{root}/tx` and counting messages would have counted a
+/// transmit for every frame we chose **not** to send. The dashboard's air row
+/// applies the same rule (`isTx` in `ui/src/components/AirActivity.tsx`), so the
+/// page and the bus answer "what left this radio" with one list.
+const ON_AIR_KINDS: &[&str] = &["tx", "mc-adv", "nodeinfo"];
+
+/// Whether an event kind is an on-air receipt. A function, so the feed's filter
+/// and the test that pins it share one definition.
+fn is_on_air(kind: &str) -> bool {
+    ON_AIR_KINDS.contains(&kind)
+}
+
+/// Start the publisher when `[mqtt] enabled` names a broker.
+///
+/// Whether this run is one of N publishers on that broker comes from
+/// [`Config::fabric`], not from a parameter. The first version asked the scan
+/// loop (`run.link.is_some()`, the bridge handle), and a fabric with
+/// `[bridge] enabled = false` answered *no*: both radios then connected with the
+/// same client id and the broker closed both connections the instant the second
+/// one arrived (MQTT-3.1.4-2), which looks like a broken publisher and is not.
+///
+/// The broker address and the password are resolved **here**, on the calling
+/// thread, so a typo or a named-but-unset `password_env` is a startup refusal the
+/// operator sees rather than a publisher thread that silently never connects.
+pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Publisher>> {
+    if !cfg.mqtt.on() {
+        return Ok(None);
+    }
+    let broker = cfg.mqtt.broker()?;
+    let password = cfg.mqtt.resolve_password()?;
+    let ses = Session::new(&cfg.mqtt, shared, &cfg.radio.name, cfg.fabric, stop)?;
+    // Every topic here is named from `ses.root`. An earlier version reached for
+    // `{0}` and printed "127.0.0.1/rx": the positional index was the broker
+    // host, and that is not a topic anyone can subscribe to.
+    let metrics = if cfg.mqtt.metrics_interval_s > 0 {
+        format!(", {}/metrics", ses.root)
+    } else {
+        String::new()
+    };
+    let clear = if cfg.mqtt.plaintext {
+        "plaintext ON — decoded message text goes on the bus"
+    } else {
+        "plaintext off (decoded text stays in the daemon)"
+    };
+    println!(
+        "mqtt: publishing to {host}:{port} as {client:?} — {root}/status (retained), \
+         {root}/rx, {root}/tx{metrics} · qos {qos} · {clear}",
+        host = broker.host,
+        port = broker.port,
+        client = ses.client_id,
+        root = ses.root,
+        qos = cfg.mqtt.qos,
+        metrics = metrics,
+        clear = clear,
+    );
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("rr-mqtt".into())
+        .spawn(move || {
+            run(ses, broker, password);
+            // The exit path is waiting on this. Sending is the last thing the
+            // thread does, so "the goodbye is written" and "the thread is gone"
+            // are the same event for whoever is trying to leave.
+            let _ = done_tx.send(());
+        })
+        .context("spawning the MQTT publisher thread")?;
+    Ok(Some(Publisher {
+        radio: cfg.radio.name.clone(),
+        done: done_rx,
+    }))
+}
+
+/// A running publisher, and the only way to make leaving the process and saying
+/// goodbye on the bus happen in the right order.
+///
+/// The scan loop is the one that stops: `rr-cli ctl shutdown` parks the request,
+/// the loop leaves at the top of its next iteration, flushes state and returns,
+/// and the process is gone. The publisher needs a tick or two to notice the same
+/// flag — and a goodbye it never got to write means the broker publishes the Last
+/// Will over the run, so a *clean* stop is retained as `connection-lost`. That is
+/// not a cosmetic problem: fact 40 is precisely that the retained record is the
+/// only offline evidence a subscriber has. So the exit path holds this and waits.
+pub struct Publisher {
+    radio: String,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Publisher {
+    /// Wait up to `grace` for the publisher to leave the connection. Returns
+    /// whether it made it: `false` means the broker's Will is what subscribers
+    /// will read about this run, which is said out loud rather than left to be
+    /// discovered later.
+    pub fn finish(self, grace: Duration) -> bool {
+        match self.done.recv_timeout(grace) {
+            Ok(()) => true,
+            Err(_) => {
+                eprintln!(
+                    "mqtt: publisher for radio `{}` did not finish within {} ms — the broker's \
+                     Last Will is what subscribers will hold for this run",
+                    self.radio,
+                    grace.as_millis()
+                );
+                false
+            }
+        }
+    }
+}
+
+/// One publisher's state: what it publishes, where, and where it is in the rings.
+struct Session {
+    cfg: Mqtt,
+    root: String,
+    client_id: String,
+    /// This view's radio name, which is also the topic segment in a fabric.
+    radio: String,
+    shared: Arc<Shared>,
+    stop: Stop,
+    /// Cursor into the snoop ring. Every consumer of a bounded ring keeps its own
+    /// place in it; this one is not the web API's and not the state file's.
+    snoop: u64,
+    /// Cursor into the event ring, for the TX feed.
+    events: u64,
+    next_status: Instant,
+    next_metrics: Instant,
+    next_ping: Instant,
+    qos: proto::Qos,
+    /// QoS 1 bookkeeping: identifiers we have sent and not been acknowledged for.
+    pid: u16,
+    inflight: BTreeSet<u16>,
+}
+
+impl Session {
+    fn new(
+        cfg: &Mqtt,
+        shared: Arc<Shared>,
+        radio: &str,
+        shared_bus: bool,
+        stop: Stop,
+    ) -> Result<Self> {
+        let radio = if radio.is_empty() {
+            shared.radio.clone()
+        } else {
+            radio.to_string()
+        };
+        Ok(Self {
+            // `Config::validate` refuses anything but 0 and 1; going through
+            // `TryFrom` keeps a hand-built `Mqtt` in a test honest instead of
+            // panicking on a QoS 2 that the broker would reject anyway.
+            qos: proto::Qos::try_from(cfg.qos).context("[mqtt] qos")?,
+            cfg: cfg.clone(),
+            root: cfg.root_for(&radio, shared_bus),
+            client_id: cfg.client_id_for(&radio, shared_bus),
+            radio,
+            shared,
+            stop,
+            snoop: 0,
+            events: 0,
+            next_status: Instant::now(),
+            next_metrics: Instant::now(),
+            next_ping: Instant::now(),
+            pid: 0,
+            inflight: BTreeSet::new(),
+        })
+    }
+
+    /// Publish one message, capping the QoS 1 pipeline first if it is full.
+    fn publish(
+        &mut self,
+        w: &mut TcpStream,
+        r: &mut BufReader<TcpStream>,
+        topic: &str,
+        payload: &str,
+        retain: bool,
+    ) -> Result<()> {
+        if self.qos == proto::Qos::AtLeastOnce && self.inflight.len() >= MAX_INFLIGHT {
+            self.drain(w, r, Duration::from_secs(2))?;
+            if self.inflight.len() >= MAX_INFLIGHT {
+                // Still nothing acked. The broker is taking bytes and not
+                // answering; failing the session is the honest answer, and the
+                // reconnect resets the queue.
+                anyhow::bail!(
+                    "broker has not acknowledged {} QoS 1 publishes — reconnecting",
+                    self.inflight.len()
+                );
+            }
+        }
+        let pid = if self.qos == proto::Qos::AtLeastOnce {
+            // §2.3.1 only requires a non-zero identifier that is unique among the
+            // outstanding ones, so a plain counter that wraps at u16::MAX is
+            // correct, and the cap above bounds any collision a wrap could cause.
+            self.pid = if self.pid == u16::MAX {
+                1
+            } else {
+                self.pid + 1
+            };
+            self.inflight.insert(self.pid);
+            self.pid
+        } else {
+            0
+        };
+        let bytes = Publish {
+            topic,
+            payload: payload.as_bytes(),
+            qos: self.qos,
+            retain,
+            dup: false,
+            pid,
+        }
+        .encode()
+        .with_context(|| format!("encoding {topic}"))?;
+        w.write_all(&bytes)
+            .with_context(|| format!("publishing to {topic}"))?;
+        w.flush().ok();
+        Ok(())
+    }
+
+    /// Read whatever the broker has sent. This client subscribes to nothing, so
+    /// that is CONNACK, PINGRESP and PUBACK; anything else is reported, because a
+    /// broker that pushes us frames means someone configured a subscription, and
+    /// "we did not forward it" should be discoverable.
+    ///
+    /// A pushed QoS 1 PUBLISH is answered. We never asked for it, but an unanswered
+    /// PUBACK is not a silent no-op: the broker keeps retransmitting it with DUP
+    /// set, so acknowledging is the cheaper rude answer than ignoring.
+    fn drain(
+        &mut self,
+        w: &mut TcpStream,
+        r: &mut BufReader<TcpStream>,
+        wait: Duration,
+    ) -> Result<()> {
+        r.get_mut().set_read_timeout(Some(wait)).ok();
+        loop {
+            match proto::decode(r) {
+                Ok(packet) => match packet {
+                    Packet::PubAck(pid) => {
+                        self.inflight.remove(&pid);
+                    }
+                    Packet::PingResp | Packet::ConnAck(_) => {}
+                    Packet::Publish(p) => {
+                        // §2.4.2: a QoS 1 PUBLISH is not complete until the
+                        // receiver has answered with PUBACK. We subscribe to
+                        // nothing, so this only happens if the broker was told to
+                        // push at us — but an unacked PUBLISH is retransmitted
+                        // forever, so answer it and then say we do not consume it.
+                        if let Some(pid) = p.pid {
+                            w.write_all(&proto::PubAck(pid).encode())
+                                .context("acking a broker-pushed PUBLISH")?;
+                            w.flush().ok();
+                        }
+                        eprintln!(
+                            "mqtt: broker pushed {} bytes on {:?}; this daemon only publishes",
+                            p.payload.len(),
+                            p.topic
+                        );
+                    }
+                    // §3.14: a server MUST NOT send DISCONNECT, so `decode` has no
+                    // variant for it and it arrives as `Other { kind: 14 }`. It
+                    // still means this session is over, which is why it is not
+                    // merely logged like the other unexpected types.
+                    Packet::Other { kind: 14 } => anyhow::bail!("broker sent DISCONNECT"),
+                    // A QoS 2 leg we never started, or a type the spec has not
+                    // assigned. One line, and the stream stays framed because
+                    // `decode` consumed the body either way.
+                    other => {
+                        eprintln!("mqtt: unexpected inbound packet type {}", other.kind());
+                    }
+                },
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    anyhow::bail!("broker closed the connection")
+                }
+                Err(e) => return Err(e).context("reading from the MQTT broker"),
+            }
+        }
+    }
+
+    /// One tick: drain, then send what is new and what is due. `Ok(false)` means
+    /// the operator asked for a clean stop mid-tick.
+    fn tick(&mut self, w: &mut TcpStream, r: &mut BufReader<TcpStream>) -> Result<bool> {
+        self.drain(w, r, READ_TIMEOUT)?;
+        if self.stop.requested() {
+            return Ok(false);
+        }
+        let now = Instant::now();
+
+        // Keepalive on its own timer, whatever the traffic: §3.1.2.1 lets a broker
+        // close a connection it has not heard from within the keepalive period, and
+        // our publishes are not guaranteed to land inside it. Half the interval, so
+        // one lost PINGRESP does not end the session; `keepalive_s = 0` means no
+        // heartbeat at all, which is what the CONNECT then asks for too.
+        if self.cfg.keepalive_s > 0 && now >= self.next_ping {
+            w.write_all(&proto::PingReq.encode())
+                .context("sending PINGREQ")?;
+            w.flush().ok();
+            self.next_ping =
+                now + Duration::from_secs(u64::from(self.cfg.keepalive_s) / 2).max(TICK);
+        }
+
+        self.publish_rx(w, r)?;
+        self.publish_tx(w, r)?;
+
+        if now >= self.next_status {
+            let body = self.status_json(true);
+            let topic = format!("{}/status", self.root);
+            self.publish(w, r, &topic, &body, true)?;
+            self.next_status = now + Duration::from_secs(self.cfg.status_interval_s.max(1));
+        }
+        if self.cfg.metrics_interval_s > 0 && now >= self.next_metrics {
+            let body = self.metrics_json();
+            let topic = format!("{}/metrics", self.root);
+            self.publish(w, r, &topic, &body, false)?;
+            self.next_metrics = now + Duration::from_secs(self.cfg.metrics_interval_s);
+        }
+        Ok(true)
+    }
+
+    /// The RX feed: one message per frame the PHY reported, decoded or not — the
+    /// snoop ring, because "which slot heard it" and "was it readable" are fields
+    /// there and prose in the event log.
+    fn publish_rx(&mut self, w: &mut TcpStream, r: &mut BufReader<TcpStream>) -> Result<()> {
+        if self.snoop >= self.shared.snoop_count() {
+            return Ok(());
+        }
+        let (rows, cursor, truncated) = self.shared.snoop_rows(&SnoopFilter {
+            since: Some(self.snoop),
+            n: PAGE,
+            ..Default::default()
+        });
+        // The cursor is the highest seq the ring *saw*, filtered or not, which is
+        // what keeps a filtered walk from stalling on rows it did not return.
+        self.snoop = cursor;
+        let topic = format!("{}/rx", self.root);
+        for row in rows {
+            let body = rx_payload(&row, self.cfg.plaintext);
+            self.publish(w, r, &topic, &body.to_string(), false)?;
+        }
+        if truncated {
+            // A wrapped ring is a hole in a per-frame feed, and a subscriber
+            // counting frames cannot tell one from a quiet minute by itself. Same
+            // topic, its own `kind`, so a row-driven consumer sees a row.
+            let body = json!({
+                "seq": self.snoop,
+                "ts": unix_now(),
+                "protocol": "daemon",
+                "slot": self.radio,
+                "kind": "gap",
+                "decoded": false,
+                "dup": false,
+                "tried_default": false,
+                "len": 0,
+                "text": Option::<String>::None,
+                "note": "the daemon's snoop ring wrapped before this publisher read it: \
+                         frames before this point were not published",
+            })
+            .to_string();
+            self.publish(w, r, &topic, &body, false)?;
+        }
+        Ok(())
+    }
+
+    /// The TX feed: this radio's own transmits, read out of the event ring.
+    fn publish_tx(&mut self, w: &mut TcpStream, r: &mut BufReader<TcpStream>) -> Result<()> {
+        if self.events >= self.shared.event_count() {
+            return Ok(());
+        }
+        let (rows, truncated) = self.shared.events_after(self.events, PAGE, None);
+        let topic = format!("{}/tx", self.root);
+        for ev in rows {
+            // The cursor moves over every row, not only the published ones: the
+            // feed is filtered, the walk is not.
+            self.events = self.events.max(ev.seq);
+            if !is_on_air(&ev.kind) {
+                continue;
+            }
+            let body = tx_payload(&self.radio, &ev).to_string();
+            self.publish(w, r, &topic, &body, false)?;
+        }
+        if truncated {
+            let body = json!({
+                "seq": self.events,
+                "ts": unix_now(),
+                "kind": "gap",
+                "radio": self.radio,
+                "line": "the daemon's event ring wrapped before this publisher read it",
+            })
+            .to_string();
+            self.publish(w, r, &topic, &body, false)?;
+        }
+        Ok(())
+    }
+    /// The retained `status` document. A subscriber may sit on this value for
+    /// hours, so every number in it is cumulative or absolute — `next_epoch` is a
+    /// Unix second, never a countdown, exactly as `/api/status` does it, so what
+    /// was true when we wrote it stays true while it is held.
+    fn status_json(&self, online: bool) -> String {
+        let shared = &*self.shared;
+        let stats = shared.stats();
+        let id = shared.identity();
+        let (used, budget) = shared.duty_total();
+        json!({
+            "online": online,
+            "ts": unix_now(),
+            "radio": self.radio,
+            "client_id": self.client_id,
+            "monitor": shared.is_monitor(),
+            "uptime_s": unix_now().saturating_sub(shared.started),
+            "rx": stats.rx,
+            "mc_raw": stats.mc_raw,
+            "mc_dup": stats.mc_dup,
+            "mc_fwd": stats.mc_fwd,
+            "dup": stats.dup,
+            "skip": stats.skip,
+            "relayed": stats.relayed,
+            "tx_err": stats.tx_err,
+            "crc_err": stats.crc_err,
+            "budget_drops": stats.budget_drops,
+            "slot_switches": stats.slot_switches,
+            // A gauge: the count at the instant this was written. Not a rate —
+            // the reason `/api/metrics` says the same thing about `neighbours`.
+            "neighbours": shared.neighbours().len(),
+            "snoop_retained": shared.snoop_retained(),
+            "duty": { "used_ms": used, "budget_ms": budget },
+            "slots": shared.slots().iter().map(|s| json!({
+                "name": s.name,
+                "protocol": s.protocol,
+                "freq_hz": s.freq_hz,
+                "sf": s.sf,
+                "bw_khz": s.bw_khz,
+                "sync_word": s.sync_word,
+                "rx": s.rx,
+                "tx": s.tx,
+                "tx_ms": s.tx_ms,
+                "role": s.role,
+                "role_source": s.role_source,
+            })).collect::<Vec<_>>(),
+            "identity": {
+                "meshcore": side(&id.meshcore),
+                "meshtastic": side(&id.meshtastic),
+            },
+        })
+        .to_string()
+    }
+
+    /// The periodic counter snapshot: the engine's since-start counters, plus the
+    /// gauges, per slot and in total. The identity `/api/metrics` publishes holds
+    /// here too — `rx` counts every hearing the PHY reported, so a CRC failure is
+    /// a term of its own and MeshCore frames also appear in `mc_raw`.
+    fn metrics_json(&self) -> String {
+        let shared = &*self.shared;
+        let stats = shared.stats();
+        let id = shared.identity();
+        let (used, budget) = shared.duty_total();
+        json!({
+            "ts": unix_now(),
+            "radio": self.radio,
+            "uptime_s": unix_now().saturating_sub(shared.started),
+            "counters": {
+                "rx": stats.rx,
+                "mc_raw": stats.mc_raw,
+                "mc_dup": stats.mc_dup,
+                "mc_fwd": stats.mc_fwd,
+                "dup": stats.dup,
+                "skip": stats.skip,
+                "relayed": stats.relayed,
+                "tx_err": stats.tx_err,
+                "crc_err": stats.crc_err,
+                "budget_drops": stats.budget_drops,
+                "slot_switches": stats.slot_switches,
+                "bridge_offer": stats.bridge_offer,
+                "bridge_tx": stats.bridge_tx,
+                "bridge_drop": stats.bridge_drop,
+            },
+            "gauge": {
+                "neighbours": shared.neighbours().len(),
+                "snoop_retained": shared.snoop_retained(),
+                "events_retained": shared.events_retained(),
+                "duty_used_ms": used,
+                "duty_budget_ms": budget,
+            },
+            "slots": shared.slots().iter().map(|s| json!({
+                "name": s.name,
+                "rx": s.rx,
+                "tx": s.tx,
+                "tx_ms": s.tx_ms,
+                "duty_used_ms": s.duty_used_ms,
+                "duty_budget_ms": s.duty_budget_ms,
+            })).collect::<Vec<_>>(),
+            "identity": {
+                "meshcore": { "sent": id.meshcore.sent, "next_epoch": id.meshcore.next_epoch },
+                "meshtastic": { "sent": id.meshtastic.sent, "next_epoch": id.meshtastic.next_epoch },
+            },
+        })
+        .to_string()
+    }
+}
+
+/// One heard frame as it goes on the bus.
+///
+/// The plaintext is the private part, and it is the only thing here that is not
+/// already on the air in the clear: slot, channel hash, length and levels are all
+/// in a frame anyone with an antenna can record. `plaintext = true` puts the text
+/// on the bus anyway, which is the operator's call, not ours.
+fn rx_payload(row: &crate::server::SnoopEntry, plaintext: bool) -> serde_json::Value {
+    let mut body = serde_json::to_value(row).unwrap_or_else(|_| json!({}));
+    if !plaintext {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("text");
+        }
+    }
+    body
+}
+
+/// This radio's own transmit, as it goes on the bus.
+///
+/// Only the `on air` receipts reach here (`ON_AIR_KINDS`); a failure is reported
+/// by `tx_err` in the status and metrics documents and by the `tx-err` event the
+/// console already shows, never as a transmit.
+fn tx_payload(radio: &str, ev: &crate::server::LogEvent) -> serde_json::Value {
+    let mut body = json!({
+        "seq": ev.seq,
+        "ts": ev.ts,
+        "kind": ev.kind,
+        "radio": radio,
+        // Verbatim from the daemon's event ring — the same text `ctl packets` and
+        // the console show, so a bus subscriber and a person reading the page see
+        // one account of the transmit. Every path that puts one of these three on
+        // the air ends in `emit_frame`, which appends the chip's own receipt
+        // (`mode=0x20 irq=0x0001`, fact 32) after what the path sent, so this is
+        // the whole account: `tx mt ch="lab" hash=6F id=… "hi" len=33
+        // airtime=277ms mode=0x20 irq=0x0001`.
+        "line": ev.line,
+    });
+    if let Some(chip) = chip_receipt(&ev.line) {
+        body.as_object_mut().unwrap().insert("chip".into(), chip);
+    }
+    body
+}
+
+/// The chip's receipt, out of the line, as `{mode, irq}` hex strings exactly as
+/// the daemon printed them.
+///
+/// Deliberately a *text* copy of what the line says rather than parsed numbers:
+/// `0x0000` means "no IRQ latched in the window" and `0x0001` means TxDone, and
+/// those are the driver's words, not ours to reinterpret on a bus where nobody
+/// can see the register. Returns `None` when the line carries neither field — no
+/// on-air path writes one today (`emit_frame` appends it for all three kinds), so
+/// an absent `chip` means a line from a path that read no register, and printing
+/// `"0x0000"` there would be a fabricated fact about a register nobody read.
+fn chip_receipt(line: &str) -> Option<serde_json::Value> {
+    let field = |key: &str| {
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(&format!("{key}=")))
+            .map(|v| v.to_string())
+    };
+    let mode = field("mode")?;
+    let irq = field("irq")?;
+    Some(json!({ "mode": mode, "irq": irq }))
+}
+
+/// The `status` topic's two offline records: the Last Will the broker publishes on
+/// our behalf, and the goodbye we write ourselves before DISCONNECT.
+///
+/// A subscriber must not have to work out which of the two wrote the retained
+/// value it is holding, so both are this. They are deliberately **minimal**: the
+/// retained document may be read hours later, and a counter frozen at an arbitrary
+/// point of the run would be read as current. `online: true` is never written here
+/// — that is [`Session::status_json`], the full document, whose own `online` is the
+/// live one.
+fn offline_status(radio: &str, client_id: &str, ts: u64, why: Why) -> String {
+    let (reason, note) = match why {
+        Why::Will => (
+            "connection-lost",
+            "the broker published this: the daemon's connection ended without DISCONNECT",
+        ),
+        Why::Clean => (
+            "clean",
+            "the daemon published this before it stopped, and cleared its own will",
+        ),
+    };
+    json!({
+        "online": false,
+        "ts": ts,
+        "radio": radio,
+        "client_id": client_id,
+        "reason": reason,
+        "note": note,
+    })
+    .to_string()
+}
+
+#[derive(Clone, Copy)]
+enum Why {
+    Will,
+    Clean,
+}
+
+/// One identity side, or `null` when that airframe has nothing configured — so a
+/// blank means "not configured" and never looks like a value we failed to read.
+///
+/// The `[mc_advertise] key` / `[nodeinfo] key` **path** is deliberately absent:
+/// `/api/status` answers it because a token-gated loopback reader is the one
+/// fixing a permissions problem on it, and a broker on another host is not.
+fn side(s: &crate::server::IdentitySide) -> serde_json::Value {
+    if !s.enabled {
+        return serde_json::Value::Null;
+    }
+    json!({
+        "armed": s.armed,
+        "node_id": s.node_id,
+        "name": s.name,
+        "short_name": s.short_name,
+        "interval_s": s.interval_s,
+        "sent": s.sent,
+        "next_epoch": s.next_epoch,
+        "slot": s.slot,
+        // Which air it goes out on, and where that came from. A path is not a key,
+        // and no `key` field is ever published: the same rule `/api/status`'s
+        // `identity` block holds, tightened because a broker may be another host.
+        "slot_source": s.slot_source,
+        "channel": s.channel,
+        "channel_hash": s.channel_hash,
+        "role": s.role,
+        "key_configured": s.key.is_some(),
+        "public_key": s.public_key,
+    })
+}
+
+/// Connect, serve, and reconnect with backoff until the run stops.
+fn run(mut ses: Session, broker: MqttAddr, password: Option<String>) {
+    let mut backoff = BACKOFF_START;
+    loop {
+        if ses.stop.requested() {
+            return;
+        }
+        let began = Instant::now();
+        match session(&mut ses, &broker, password.as_deref()) {
+            // `Ok` comes only from the clean-stop path: DISCONNECT was written.
+            Ok(()) => return,
+            Err(e) => {
+                if ses.stop.requested() {
+                    return;
+                }
+                // A broker that drops the connection within its first seconds has
+                // almost always answered the CONNECT rather than lost the socket.
+                // The one we hit for real is MQTT-3.1.4-2 — a second client with
+                // the same identifier — and "broker closed the connection" alone
+                // sends an operator to check the network instead of the config.
+                let hint = match began.elapsed() < Duration::from_secs(5) {
+                    true => {
+                        " (a drop this soon after CONNECT is usually the identifier: another \
+                             run is already connected under this [mqtt] client_id)"
+                    }
+                    false => "",
+                };
+                // The rings keep rolling while the bus is down, and the relay does
+                // too. Once per episode on the console *and* in the event ring, so
+                // `ctl packets` shows the publisher is gone without a broker that
+                // has been dead since yesterday producing a line every second.
+                ses.shared.push(
+                    "mqtt",
+                    &format!(
+                        "publisher: {e:#}{hint} — reconnecting in {} s",
+                        backoff.as_secs()
+                    ),
+                );
+                eprintln!(
+                    "mqtt: {e:#}{hint} — reconnecting in {} s",
+                    backoff.as_secs()
+                );
+                if sleep_until_stop(&ses.stop, backoff) {
+                    return;
+                }
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
+        }
+    }
+}
+
+/// Sleep through `wait`, waking early when the operator asks for a stop. Sliced
+/// rather than one long sleep, so a shutdown during a 120 s backoff is prompt.
+fn sleep_until_stop(stop: &Stop, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        if stop.requested() {
+            return true;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(TICK));
+    }
+}
+
+/// One connection: CONNECT, the retained online record, the tick loop, the
+/// retained offline record and DISCONNECT.
+fn session(ses: &mut Session, broker: &MqttAddr, password: Option<&str>) -> Result<()> {
+    let stream = TcpStream::connect((broker.host.as_str(), broker.port))
+        .with_context(|| {
+            format!(
+                "connecting to the MQTT broker at {}:{}",
+                broker.host, broker.port
+            )
+        })
+        .map_err(|e| match e.downcast_ref::<std::io::Error>() {
+            // The two failures an operator can act on without reading the source.
+            Some(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+                anyhow::anyhow!(
+                    "{}:{} refused the connection — is the broker running?",
+                    broker.host,
+                    broker.port
+                )
+            }
+            _ => e,
+        })?;
+    stream.set_nodelay(true).ok();
+    // Two handles to one socket: reads get a timeout, writes must not inherit one
+    // that would turn a slow broker into a spurious framing error.
+    let mut writer = stream.try_clone().context("cloning the MQTT socket")?;
+    let mut reader = BufReader::new(stream);
+
+    let status_topic = format!("{}/status", ses.root);
+    // The Last Will has to ride in the CONNECT packet: it is what the *broker*
+    // publishes when this socket dies without DISCONNECT. Same topic and same
+    // shape as the clean-stop record, because a subscriber must not have to work
+    // out which of the two wrote the value it is reading.
+    let will_body = offline_status(&ses.radio, &ses.client_id, unix_now(), Why::Will);
+    let connect = proto::Connect {
+        client_id: &ses.client_id,
+        keep_alive_s: ses.cfg.keepalive_s,
+        // A clean session, always: our QoS 1 publishes are point-in-time
+        // telemetry, and a broker that redelivered yesterday's RX rows after a
+        // restart would put a stale account of the air on the bus.
+        clean_session: true,
+        username: ses.cfg.username.as_deref(),
+        password,
+        will: Some(proto::Will {
+            topic: &status_topic,
+            payload: will_body.as_bytes(),
+            qos: ses.qos,
+            retain: true,
+        }),
+    };
+    reader
+        .get_mut()
+        .set_read_timeout(Some(CONNECT_TIMEOUT))
+        .ok();
+    writer
+        .write_all(&connect.encode()?)
+        .context("sending CONNECT")?;
+    writer.flush().ok();
+    let ack = match proto::decode(&mut reader).context("waiting for CONNACK")? {
+        Packet::ConnAck(ack) => ack,
+        other => anyhow::bail!("broker answered CONNECT with packet type {}", other.kind()),
+    };
+    if ack.code != proto::ConnCode::Accepted {
+        // `explain` is the broker's return code in words, and it names no
+        // credentials: a refused connect must never echo the password back.
+        anyhow::bail!(
+            "broker refused the connection: {} (code {})",
+            ack.code.explain(),
+            ack.code.as_u8()
+        );
+    }
+    ses.shared.push(
+        "mqtt",
+        &format!("publisher: connected to {}:{}", broker.host, broker.port),
+    );
+
+    // Both cursors start at the rings' newest row. Republishing the last few
+    // thousand hearings as though they had just happened would be a second, wrong
+    // account of the air: history is `/api/snoop`'s job, on request.
+    ses.snoop = ses.shared.snoop_count();
+    ses.events = ses.shared.event_count();
+    ses.inflight.clear();
+    ses.pid = 0;
+    ses.next_status = Instant::now();
+    ses.next_metrics = Instant::now();
+    ses.next_ping =
+        Instant::now() + Duration::from_secs(u64::from(ses.cfg.keepalive_s) / 2).max(TICK);
+
+    // The retained online record, before any rows: a subscriber learning we are
+    // back should not have to wait for the first frame to arrive.
+    let body = ses.status_json(true);
+    ses.publish(&mut writer, &mut reader, &status_topic, &body, true)?;
+
+    while ses.tick(&mut writer, &mut reader)? {
+        std::thread::sleep(TICK);
+    }
+
+    // Goodbye, said *before* DISCONNECT so the broker does not publish the Will on
+    // top of our own statement of what just happened.
+    let offline = offline_status(&ses.radio, &ses.client_id, unix_now(), Why::Clean);
+    let _ = ses.publish(&mut writer, &mut reader, &status_topic, &offline, true);
+    let _ = writer.write_all(&proto::Disconnect.encode());
+    let _ = writer.flush();
+    ses.shared.push("mqtt", "publisher: disconnected cleanly");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mqtt(url: &str) -> Mqtt {
+        Mqtt {
+            enabled: true,
+            url: Some(url.into()),
+            ..Mqtt::default()
+        }
+    }
+
+    fn snoop_row(text: Option<&str>) -> crate::server::SnoopEntry {
+        crate::server::SnoopEntry {
+            seq: 7,
+            ts: 1_750_000_007,
+            protocol: "meshtastic".into(),
+            slot: "longfast-us".into(),
+            kind: "text".into(),
+            decoded: text.is_some(),
+            dup: false,
+            tried_default: text.is_none(),
+            len: 38,
+            channel: text.map(|_| "dmb".into()),
+            channel_hash: Some(0x78),
+            from: Some("40893fb6".into()),
+            to: Some("ffffffff".into()),
+            portnum: text.map(|_| 1),
+            text: text.map(String::from),
+            rssi: Some(-55),
+            snr: Some(12.5),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_private_part_of_a_heard_frame_stays_off_the_bus() {
+        // Everything else in the row is already on the air in the clear; the
+        // decrypted text is the one field that is not, and `[mqtt] plaintext` is
+        // the operator's permission to put it there — never a default.
+        let quiet = rx_payload(&snoop_row(Some("the ping")), false);
+        assert_eq!(quiet["text"], serde_json::Value::Null);
+        assert!(quiet.get("text").is_none(), "the key must be gone");
+        assert_eq!(quiet["channel_hash"], json!(120));
+        assert_eq!(quiet["snr"], json!(12.5));
+        assert_eq!(quiet["kind"], json!("text"));
+
+        let loud = rx_payload(&snoop_row(Some("the ping")), true);
+        assert_eq!(loud["text"], json!("the ping"));
+
+        // A frame no key opened carries no text either way, and says so.
+        let none = rx_payload(&snoop_row(None), true);
+        assert_eq!(none["decoded"], json!(false));
+        assert_eq!(none["tried_default"], json!(true));
+        assert_eq!(none["text"], serde_json::Value::Null);
+    }
+
+    /// What a stub broker saw, in the order it arrived on the wire.
+    struct Told {
+        /// `(topic, retain, payload)` for every PUBLISH, oldest first.
+        published: Vec<(String, bool, String)>,
+        /// The CONNECT's own bytes, because our codec is a client's and does not
+        /// parse one (§2.2.1 has `decode` report it as `Other { kind: 1 }`).
+        connect: Vec<u8>,
+        saw_disconnect: bool,
+    }
+
+    /// A broker that does nothing but listen: answer the CONNECT, record every
+    /// PUBLISH, acknowledge QoS 1, and stop at the DISCONNECT.
+    ///
+    /// It reads the CONNECT's bytes by hand (header, length varint, body) for the
+    /// reason in [`Told::connect`]: the one thing worth asserting about that packet
+    /// is what it *carries*, and the Will is in its payload. Everything after it is
+    /// decoded with our own codec, which is the same framing the real brokers speak.
+    fn stub_broker(listener: std::net::TcpListener) -> std::thread::JoinHandle<Told> {
+        std::thread::spawn(move || {
+            use std::io::{BufReader, Read, Write};
+            let (stream, _) = listener.accept().expect("a connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("a read timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("a second handle"));
+            let mut writer = stream;
+            let mut told = Told {
+                published: Vec::new(),
+                connect: Vec::new(),
+                saw_disconnect: false,
+            };
+
+            reader.read_exact(&mut [0u8; 1]).expect("a fixed header");
+            let mut len = 0usize;
+            for shift in 0..4 {
+                let mut byte = [0u8; 1];
+                reader.read_exact(&mut byte).expect("a length byte");
+                len |= ((byte[0] & 0x7f) as usize) << (7 * shift);
+                if byte[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).expect("a CONNECT");
+            told.connect = body;
+            // `20 02 00 00`: CONNACK, no session resumed, accepted (§3.2.2).
+            writer
+                .write_all(&[0x20, 0x02, 0x00, 0x00])
+                .expect("CONNACK");
+            writer.flush().ok();
+
+            loop {
+                match proto::decode(&mut reader) {
+                    Ok(Packet::Publish(p)) => {
+                        if let Some(pid) = p.pid {
+                            writer
+                                .write_all(&proto::PubAck(pid).encode())
+                                .expect("PUBACK");
+                            writer.flush().ok();
+                        }
+                        told.published.push((
+                            p.topic,
+                            p.retain,
+                            String::from_utf8_lossy(&p.payload).into_owned(),
+                        ));
+                    }
+                    // §3.14: only a client sends DISCONNECT, so an unnamed type 14
+                    // is the session ending on purpose rather than on the floor.
+                    Ok(other) if other.kind() == 14 => {
+                        told.saw_disconnect = true;
+                        return told;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("the publisher stopped mid-session: {e}"),
+                }
+            }
+        })
+    }
+
+    /// The ordering the clean-stop mechanism exists for (fact 40).
+    ///
+    /// The retained `online:false` has to reach the broker **before** the
+    /// DISCONNECT: a broker told the session is over does not accept a later write
+    /// for that topic, so a daemon that stopped politely would be *remembered* as
+    /// one that died, with its Last Will (`connection-lost`) as the only offline
+    /// evidence anyone has. A real broker is the only instrument for that, so the
+    /// test is the broker. The stop is parked before the session runs, which makes
+    /// the whole question about order rather than about a clock.
+    #[test]
+    fn a_clean_stop_publishes_the_goodbye_before_it_disconnects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        let broker = stub_broker(listener);
+
+        let stop = Stop::default();
+        let shared = std::sync::Arc::new(Shared::new("primary", Vec::new()));
+        let cfg = Mqtt {
+            // QoS 1, so "published" means the broker took the bytes and answered
+            // with a PUBACK, not merely that our socket accepted them.
+            qos: 1,
+            topic_root: "gbye".into(),
+            ..mqtt(&format!("127.0.0.1:{port}"))
+        };
+        let mut ses = Session::new(&cfg, shared, "primary", false, stop.clone()).expect("session");
+        stop.request();
+        session(
+            &mut ses,
+            &crate::config::MqttAddr {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            None,
+        )
+        .expect("a session that ends in a clean stop");
+
+        let told = broker.join().expect("the stub broker");
+        assert!(told.saw_disconnect, "the DISCONNECT ended the session");
+        let connect = String::from_utf8_lossy(&told.connect).into_owned();
+        assert!(
+            connect.contains("gbye/status") && connect.contains("connection-lost"),
+            "the CONNECT pinned its Last Will on the status topic: {connect}"
+        );
+
+        let status: Vec<&(String, bool, String)> = told
+            .published
+            .iter()
+            .filter(|(topic, ..)| topic == "gbye/status")
+            .collect();
+        assert_eq!(
+            status.len(),
+            2,
+            "an online record and a goodbye: {status:?}"
+        );
+        // Both retained: this topic *is* the answer to "is it up", asked at any
+        // moment, including after the run is over (fact 40).
+        assert!(status[0].1 && status[1].1, "both status rows are retained");
+        assert!(
+            status[0].2.contains("\"online\":true"),
+            "the first says online: {}",
+            status[0].2
+        );
+        assert!(
+            status[1].2.contains("\"online\":false")
+                && status[1].2.contains("\"reason\":\"clean\""),
+            "the goodbye is the clean record, not the Will's wording: {}",
+            status[1].2
+        );
+        // And it is the last thing said: nothing may follow the goodbye, because
+        // anything that does has raced past the DISCONNECT into a closed session.
+        assert_eq!(
+            told.published.last().map(|(topic, ..)| topic.as_str()),
+            Some("gbye/status"),
+            "the goodbye was the final publish: {:?}",
+            told.published
+        );
+    }
+
+    /// The chip's receipt is carried when the line has one and *absent* when it
+    /// does not, in both cases exactly as the daemon wrote it (fact 32).
+    #[test]
+    fn the_tx_row_carries_the_chip_receipt_when_its_line_has_one() {
+        let row = |line: &str| crate::server::LogEvent {
+            seq: 7,
+            ts: 1_750_000_007,
+            kind: "tx".into(),
+            line: line.into(),
+        };
+        let relay = tx_payload(
+            "primary",
+            &row("  on air slot meshcore-us MC len=38 prio=Relay airtime=760ms mode=0x20 irq=0x0001 f=15017d")
+        );
+        assert_eq!(relay["chip"]["mode"], "0x20");
+        assert_eq!(relay["chip"]["irq"], "0x0001");
+        assert_eq!(
+            relay["line"],
+            "  on air slot meshcore-us MC len=38 prio=Relay airtime=760ms mode=0x20 irq=0x0001 f=15017d"
+        );
+
+        // A refused transmit keeps its own fingerprint rather than being dropped:
+        // `irq=0x0000` against a cleared register is the whole point of fact 32.
+        let refused = tx_payload(
+            "primary",
+            &row("  on air slot a len=1 mode=0x50 irq=0x0000 f=00"),
+        );
+        assert_eq!(refused["chip"]["mode"], "0x50");
+        assert_eq!(refused["chip"]["irq"], "0x0000");
+
+        // A line that carries no receipt gets no field: absent, not zero, not
+        // "0x0000". No on-air path writes such a line today — `emit_frame` appends
+        // the receipt for all three kinds — so this is the shape a future
+        // receipt-less line must keep, and it is why the field is `Option`.
+        let send = tx_payload(
+            "primary",
+            &row("  tx mt ch=\"lab\" hash=6F id=14F3429D \"hi\""),
+        );
+        assert_eq!(send["kind"], json!("tx"));
+        assert!(send.get("chip").is_none(), "{send}");
+    }
+
+    #[test]
+    fn the_tx_feed_is_on_air_receipts_and_nothing_else() {
+        let ev = |kind: &str| crate::server::LogEvent {
+            seq: 12,
+            ts: 1_750_000_012,
+            kind: kind.into(),
+            line: "on air slot meshcore-us len=38 mode=0x20 irq=0x0001".into(),
+        };
+        let body = tx_payload("primary", &ev("tx"));
+        assert_eq!(body["kind"], json!("tx"));
+        assert_eq!(body["radio"], json!("primary"));
+        assert_eq!(body["seq"], json!(12));
+
+        // Receipts: the three kinds `push_tx` emits after a burst.
+        assert_eq!(ON_AIR_KINDS, ["tx", "mc-adv", "nodeinfo"]);
+        for on in ON_AIR_KINDS {
+            assert!(is_on_air(on), "{on} is a receipt");
+        }
+
+        // And everything else stays off the topic. The failures first: a transmit
+        // means bits left the chip (fact 32). Then the decisions — `tx-mt` and
+        // `tx-mc` were in this list once, and both kinds include lines that are
+        // explicitly a *refusal*: "mc fwd skip: path full" and
+        // "bridge drop -> slot … (duty budget …)".
+        for not in [
+            "tx-err",
+            "tx-refused",
+            "mc-adv-err",
+            "nodeinfo-err",
+            "tx-mt",
+            "tx-mc",
+            "bridge",
+            "mt-err",
+            "mc-err",
+            "rx",
+            "state",
+            "warn",
+        ] {
+            assert!(!is_on_air(not), "{not} is not an on-air receipt");
+        }
+    }
+
+    #[test]
+    fn the_offline_status_says_only_what_is_true_about_a_dead_process() {
+        let will: serde_json::Value = serde_json::from_str(&offline_status(
+            "up",
+            "rustrepeater-up",
+            1_750_000_000,
+            Why::Will,
+        ))
+        .unwrap();
+        let clean: serde_json::Value = serde_json::from_str(&offline_status(
+            "up",
+            "rustrepeater-up",
+            1_750_000_010,
+            Why::Clean,
+        ))
+        .unwrap();
+        assert_eq!(will["online"], json!(false));
+        assert_eq!(clean["online"], json!(false));
+        assert_eq!(will["reason"], json!("connection-lost"));
+        assert_eq!(clean["reason"], json!("clean"));
+        assert_eq!(will["ts"], json!(1_750_000_000));
+        assert_eq!(will["radio"], json!("up"));
+        assert_eq!(will["client_id"], json!("rustrepeater-up"));
+
+        // Both are retained and may be read hours later. A counter in them would
+        // be frozen at an arbitrary instant of the run and read as current.
+        for key in [
+            "rx",
+            "tx",
+            "relayed",
+            "neighbours",
+            "duty",
+            "slots",
+            "stats",
+        ] {
+            assert!(will.get(key).is_none(), "the will carries {key}");
+            assert!(clean.get(key).is_none(), "the clean record carries {key}");
+        }
+    }
+
+    #[test]
+    fn an_identity_side_on_the_bus_never_names_a_file() {
+        let id = crate::server::IdentitySide {
+            enabled: true,
+            armed: true,
+            node_id: Some("f00d1a2b".into()),
+            name: Some("bench".into()),
+            short_name: Some("BEN".into()),
+            interval_s: 10_800,
+            sent: 2,
+            next_epoch: Some(1_750_000_000),
+            slot: Some("longfast-us".into()),
+            slot_source: Some("plan".into()),
+            channel: Some("dmb".into()),
+            channel_hash: Some(0x78),
+            role: Some(3),
+            key: Some("/home/dmb/.config/rustrepeater/mt-identity.key".into()),
+            public_key: Some("aa55…".into()),
+        };
+        let body = side(&id);
+        assert_eq!(body["node_id"], json!("f00d1a2b"));
+        assert_eq!(body["role"], json!(3));
+        assert_eq!(body["slot_source"], json!("plan"));
+        assert_eq!(body["next_epoch"], json!(1_750_000_000));
+        // `/api/status` answers the path because the reader there is the operator
+        // fixing its permissions. A broker on another host is not.
+        assert!(body.get("key").is_none(), "a path is not for the bus");
+
+        assert_eq!(side(&crate::server::IdentitySide::default()), json!(null));
+    }
+
+    #[test]
+    fn a_shared_bus_names_everything_per_radio() {
+        // MQTT-3.1.4-2: one identifier on two connections is a disconnect loop,
+        // and one retained `status` topic on two radios is a document that lies.
+        let m = mqtt("mqtt://127.0.0.1:1883");
+        assert_eq!(m.root_for("up", true), "rustrepeater/up");
+        assert_eq!(m.root_for("down", true), "rustrepeater/down");
+        assert_eq!(m.client_id_for("up", true), "rustrepeater-up");
+        assert_eq!(m.client_id_for("down", true), "rustrepeater-down");
+        // The normal deployment — one radio — gets no extra topic level.
+        assert_eq!(m.root_for("primary", false), "rustrepeater");
+    }
+
+    #[test]
+    fn tls_is_refused_rather_than_downgraded() {
+        // The failure this prevents is a remote broker silently becoming cleartext
+        // because this build has no TLS.
+        for scheme in ["mqtts", "ssl", "tls"] {
+            let err = mqtt(&format!("{scheme}://broker.example:8883"))
+                .broker()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("TLS"), "{scheme}: {err}");
+        }
+        let ok = mqtt("mqtt://broker.example:1883").broker().unwrap();
+        assert_eq!((ok.host.as_str(), ok.port), ("broker.example", 1883));
+    }
+
+    #[test]
+    fn the_url_forms_the_publisher_accepts() {
+        let cases = [
+            ("mqtt://127.0.0.1:1883", ("127.0.0.1".to_string(), 1883)),
+            ("tcp://localhost", ("localhost".to_string(), 1883)),
+            ("  127.0.0.1:1884 ", ("127.0.0.1".to_string(), 1884)),
+            ("mqtt://[::1]:1883/", ("::1".to_string(), 1883)),
+        ];
+        for (url, want) in cases {
+            let got = mqtt(url).broker().unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!((got.host, got.port), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn credentials_in_the_url_are_refused_not_stripped() {
+        // Stripping them would still put them in the run log and in every error
+        // line that quotes the URL, which is why `[mqtt] username`/`password`
+        // and `password_env` exist instead.
+        let err = mqtt("mqtt://sue:hunter2@broker:1883")
+            .broker()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("password_env"), "{err}");
+        assert!(
+            !err.contains("hunter2"),
+            "the refusal must not repeat the secret: {err}"
+        );
+    }
+
+    #[test]
+    fn a_named_password_env_that_is_unset_is_an_error() {
+        let mut m = mqtt("mqtt://127.0.0.1:1883");
+        m.password_env = Some("RR_MQTT_PASSWORD_DEFINITELY_UNSET".into());
+        let err = m.resolve_password().unwrap_err().to_string();
+        assert!(err.contains("RR_MQTT_PASSWORD_DEFINITELY_UNSET"), "{err}");
+    }
+
+    #[test]
+    fn an_off_publisher_has_no_business_connecting() {
+        assert!(!Mqtt::default().on());
+        // Enabled with no URL is not "on": `validate` refuses it, and `on()` is
+        // what the engine asks, so a half-written table cannot start a thread.
+        // Enabled with no URL is not "on": `validate` refuses it, and `on()` is
+        // what the engine asks, so a half-written table cannot start a thread.
+        let mut m = Mqtt {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(!m.on());
+        m.url = Some("   ".into());
+        assert!(!m.on());
+    }
+
+    #[test]
+    fn the_on_air_kinds_are_the_receipts_the_engine_pushes() {
+        // Read from the engine rather than restating a list: the first version of
+        // this test asserted `tx-mt` and `tx-mc` belonged on the topic, which is
+        // exactly how a wrong filter survives — the expectation is copied from the
+        // constant instead of from the thing that produces the rows.
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine.rs"))
+            .expect("engine.rs is a sibling module");
+        let mut pushed = std::collections::BTreeSet::new();
+        let mut at = 0;
+        while let Some(i) = src[at..].find("push_tx(\"") {
+            let start = at + i + "push_tx(\"".len();
+            let rest = &src[start..];
+            let end = rest.find('"').expect("a closed literal");
+            pushed.insert(rest[..end].to_string());
+            at = start + end;
+        }
+        assert!(
+            pushed.len() >= 6,
+            "expected the receipts and failures: {pushed:?}"
+        );
+        // Every published kind is one the engine really pushes after a burst.
+        for k in ON_AIR_KINDS {
+            assert!(pushed.contains(*k), "{k} is published but never pushed");
+        }
+        // And every kind it pushes that is not a failure is published: a receipt
+        // the bus does not carry would be a silent hole in the feed.
+        for k in &pushed {
+            let failure = k.ends_with("-err") || k == "tx-refused";
+            if !failure {
+                assert!(is_on_air(k), "the engine pushed `{k}` and the bus drops it");
+            }
+        }
+        // A feed that counted the failures as transmits would claim traffic that
+        // never left the chip (fact 32).
+        for k in ["tx-err", "tx-refused", "mc-adv-err", "nodeinfo-err"] {
+            assert!(!is_on_air(k), "{k} is a failure, not a TX");
+        }
+    }
+
+    #[test]
+    fn a_disabled_side_is_null_not_a_blank_row() {
+        // `[nodeinfo]` off must not render as a node with an empty name.
+        let v = side(&crate::server::IdentitySide::default());
+        assert!(v.is_null());
+        let v = side(&crate::server::IdentitySide {
+            enabled: true,
+            armed: true,
+            node_id: Some("7d1b09".into()),
+            name: Some("rustrepeater bench".into()),
+            interval_s: 900,
+            ..Default::default()
+        });
+        assert_eq!(v["node_id"], "7d1b09");
+        assert_eq!(v["interval_s"], 900);
+        // MeshCore adverts have no roles, and that stays absent rather than 0.
+        assert!(v.get("role").is_some());
+        assert_eq!(v["role"], serde_json::Value::Null);
+    }
+}

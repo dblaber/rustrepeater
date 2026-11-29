@@ -1,0 +1,85 @@
+# Telemetry to an MQTT broker, on top of a passive capture.
+#
+#   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.mqtt.toml
+#   mosquitto_sub -h 127.0.0.1 -t 'rustrepeater/#' -v
+#
+# The publisher is a READER of the same in-memory views the Web API and the
+# companion socket read (`crates/rr-daemon/src/mqtt.rs`); it never touches the
+# radio, so the scan loop owns the air and a slow or absent broker cannot make
+# the relay late. `enabled` needs a `url` as well — a table with one and not the
+# other is refused by `Config::validate` rather than silently doing nothing.
+#
+# Nothing goes out unless you point this at a broker. It is a template: the host
+# below is loopback, and `[mqtt] plaintext` stays off.
+
+[device]
+name = "rustrepeater-mqtt"
+
+[radio]
+backend = "ch341"
+
+# One air to watch. The publisher names whatever slots the plan has, so a second
+# one changes only the per-slot numbers, not the topic tree. The primary slot is
+# `[slot]`; `[[slots]]` adds more after it.
+[slot]
+name = "longfast-us"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+sf = 11
+bw_khz = 250
+cr = 5
+
+[relay]
+# There is no `mode` key here on purpose: monitor-vs-relay is the *subcommand*
+# (`monitor` is provably TX-free), not a config field. A monitor run leaves the
+# publisher's `tx` topic empty, which is the honest reading, not a bug — run
+# `run` to see TX rows.
+role = "client"
+
+[capture]
+path = "mqtt-capture.hexl"
+
+# --- the broker ---------------------------------------------------------------
+#
+# Topics, all under `[mqtt] topic_root` (default `rustrepeater`):
+#
+#   rustrepeater/status    retained; `online` true/false, and the Last Will the
+#                          broker publishes if this process dies without
+#                          DISCONNECT
+#   rustrepeater/rx        one message per frame the PHY reported, decoded or not
+#   rustrepeater/tx        one per transmit this radio put on the air
+#   rustrepeater/metrics   counters and gauges, every `metrics_interval_s`
+#
+# In a `[[radios]]` fabric each radio's publisher adds its own name:
+# `rustrepeater/<radio>/rx`, and a distinct client id, because MQTT-3.1.4-2 makes
+# two connections with one identifier a disconnect loop.
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+
+# `mqtts://` is REFUSED, not downgraded: a publisher that quietly dropped TLS
+# would put cleartext on a path the operator believed was encrypted. Put stunnel
+# or a broker-side loopback listener in front and point this at that. Credentials
+# in the URL are refused for the same kind of reason — a URL gets quoted in error
+# lines, so use `username` and `password_env`.
+topic_root = "rustrepeater"
+# client_id = "rustrepeater-bench"
+
+# A broker that needs a password: name the variable, never write the secret here.
+# A named variable that is unset is a startup error, not an anonymous connect —
+# the failure looks like a wrong password, which is the last thing to suspect.
+# username = "rustrepeater"
+# password_env = "RR_MQTT_PASSWORD"
+
+# QoS 2 is refused by `validate`: four packets per message to deliver telemetry
+# that is superseded by the next frame seconds later.
+qos = 0
+keepalive_s = 30
+status_interval_s = 30
+metrics_interval_s = 60
+
+# Decrypted payloads stay OFF the bus by default. Everything else in an `rx`
+# message — slot, channel hash, length, RSSI, SNR, sender — is already on the air
+# in the clear; the text is the part an armed key bought. Setting this true puts
+# readable channel contents on another network, so it is a decision, not a default.
+plaintext = false

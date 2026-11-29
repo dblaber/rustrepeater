@@ -18,7 +18,7 @@ use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_meshcore::relay::{flood_would_loop, SeenRing};
 use rr_meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 use rr_sx1262::{
-    CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
+    is_rx_mode, CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
     IRQ_HEADER_VALID, IRQ_RX_DONE, IRQ_TIMEOUT,
 };
 
@@ -154,6 +154,17 @@ fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Re
     }
     Ok(irq & IRQ_CAD_DETECTED != 0)
 }
+
+/// How often the scan loop reads GetStatus to ask whether the radio is still in
+/// RX, and how many consecutive "no" answers it takes to re-arm.
+///
+/// The rate limit exists because this loop otherwise reads GetIRQ every 20 ms on
+/// a USB bridge, and the hysteresis because a single reading that disagrees with
+/// the window we just armed must not cost a frame: re-arming means standby, and
+/// standby drops a reception in progress. Two readings 200 ms apart still catch
+/// a real dropout long before a 10 s window would have.
+const RX_MODE_PROBE: Duration = Duration::from_millis(200);
+const RX_AWAY_READS: u32 = 2;
 
 /// yayrf `getCADFailRetryDelay`: `rand(1, 4) * 120 ms`. A counter makes the
 /// same spread deterministic (and testable) instead of drawing random numbers.
@@ -434,6 +445,23 @@ fn capture_entry(plan: &[&Slot], slot: usize, frame: &[u8]) -> String {
 /// this radio hears is offered to the other radios and its inbox is drained
 /// between dwells; `None` is the standalone path.
 pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Stop) -> Result<()> {
+    relay_run_view(cfg, monitor, link, stop, None)
+}
+
+/// The same scan loop with the status view supplied by the caller rather than
+/// built at startup. `None` is every normal run: the loop is the only place that
+/// knows the scan plan the view is seeded with. `Some` exists for one reason: a
+/// test can then read what the socket and the API would answer **while the loop
+/// is still running**, which is the only way to catch a scheduled transmit that
+/// moved the persisted book but not the published view — a bug no log-line
+/// assertion would see.
+pub fn relay_run_view(
+    cfg: &Config,
+    monitor: bool,
+    link: Option<Link>,
+    stop: Stop,
+    view: Option<std::sync::Arc<server::Shared>>,
+) -> Result<()> {
     let spec = cfg.radio_spec();
     let mut radio = open_radio(&spec)?;
     let irq_pin = cfg.radio.pins.irq;
@@ -593,11 +621,13 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         run.my_id = Some(ni.node_num());
     }
 
-    let shared = Arc::new(server::Shared::with_stop(
-        &cfg.radio.name,
-        plan.iter().map(|s| slot_row(s, run.mt_role)).collect(),
-        stop.clone(),
-    ));
+    let shared = view.unwrap_or_else(|| {
+        Arc::new(server::Shared::with_stop(
+            &cfg.radio.name,
+            plan.iter().map(|s| slot_row(s, run.mt_role)).collect(),
+            stop.clone(),
+        ))
+    });
     // Say which mode this is: a monitor that transmits anyway is a bug this
     // project has already had, so the mode belongs on every status surface.
     shared.set_monitor(monitor);
@@ -617,6 +647,19 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     if let Err(e) = crate::web::start(cfg, shared.clone()) {
         eprintln!("web API disabled: {e}");
     }
+    // The MQTT publisher is the same kind of reader: it polls those rings on its
+    // own thread, so a broker that is down or slow costs this loop nothing — not
+    // a frame, and not a dwell. Per-radio topics and client ids come from
+    // `cfg.fabric`, not from `run.link`: a fabric with `[bridge] enabled = false`
+    // still runs N publishers on one broker, and they cannot share an id. The
+    // handle is kept, not dropped: the goodbye has to beat the process exit.
+    let publisher = match crate::mqtt::start(cfg, shared.clone(), stop.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mqtt publisher disabled: {e}");
+            None
+        }
+    };
     let shared: Option<&server::Shared> = Some(&shared);
     let started = Instant::now();
     let mut last_report = started;
@@ -762,11 +805,16 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     // Dwell mode keeps RX armed continuously; CAD mode is at standby between
     // probes and only arms RX for a detected preamble.
     let mut rx_armed = !cad_mode;
+    // RX-arm bookkeeping for the mode check below: when the current window was
+    // armed, when the chip's mode was last read, and how many consecutive reads
+    // have said it is not in RX.
+    let mut rx_armed_at = Instant::now();
+    let mut rx_mode_at = Instant::now();
+    let mut rx_away: u32 = 0;
     // A CAD detection that produced a header keeps the slot past its short
     // header window; set once per visit so the extension cannot loop.
     let mut cad_ext = false;
     let mut rx_deadline = Instant::now();
-    let mut rx_armed_at = Instant::now();
     if cad_mode {
         radio.standby_rc().ok();
     } else if multi {
@@ -803,7 +851,12 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         // `ctl shutdown` (or a fabric teardown), read through the companion
         // view so there is exactly one copy of the flag. Leaving through the
         // normal exit path is what keeps the final state flush.
-        if shared.is_some_and(|s| s.stop_requested()) {
+        // Either handle asks for the same thing, and the loop honours both: its
+        // own (`--seconds` / `Stop::request_after`) and the one the status view
+        // carries (`ctl shutdown`, the API's `shutdown`). A normal run builds the
+        // view from its own handle so the two are the same `Arc`; a caller that
+        // hands in a view of its own must not end up with a run it cannot stop.
+        if stop.requested() || shared.is_some_and(|s| s.stop_requested()) {
             println!("stopping on request");
             break;
         }
@@ -917,6 +970,13 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
             }
+            // The other half of the same honesty rule as the nodeinfo branch
+            // below: a broadcast that left the radio must move the identity the
+            // API answers, or the WebUI reports `sent = 0` and a next broadcast
+            // in the past while the log shows a real one (`emit_frame` proved
+            // TxDone). It is the same view the boot line pushed, rebuilt from
+            // the live schedule.
+            push_identity(cfg, shared, nodeinfo.as_ref(), advert.as_ref());
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -1267,23 +1327,56 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 continue;
             }
         }
-        // Finite RX window expired and the chip dropped out of RX on its own,
-        // or the window simply elapsed: re-arm. This is also the only place
-        // the RX gain boost (dropped by every standby on this clone) is
-        // refreshed for a slot that has been silently armed for a long while.
+        // Is the radio still in RX? **Ask it.** The RX window is a chip timer,
+        // so when it expires the chip goes to standby and stops hearing, and
+        // nothing about the host's clock says so. Trusting `rx_armed_at` alone
+        // left the radio mute for the rest of a window we still believed was
+        // open, which is wrong twice over: under `[radio.sim] speed` the
+        // compression applies to the chip's timers and not to `Instant`, so a
+        // board armed for 10 s is deaf 19 seconds out of every 20 (that is why
+        // a simulated second board reported `rx=0` while `rr-sim`'s own
+        // two-board test passed), and on hardware it is what any unrequested
+        // exit from RX does — a timeout, a mode that never took, a standby from
+        // a failed read — the fact-32 rule being that a mode is something you
+        // read, not something you remember.
         //
-        // Standby first: SetRx is only valid from standby, the same mode rule
-        // that made a SetTx issued from RX vanish in fact 32. The chip usually
-        // got here by timing out into standby itself; the standby makes the
-        // recovery explicit when the host clock ran ahead of the chip's timer.
-        if !cad_mode
-            && rx_timeout_ms != u32::MAX
-            && rx_armed_at.elapsed() >= Duration::from_millis(rx_timeout_ms as u64)
-        {
-            if radio.standby_rc().is_ok() {
-                enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+        // Four things keep this off the proven RX path: it runs only on a poll
+        // with no frame event pending (so it can never delay a buffer read), it
+        // is rate-limited against a loop that otherwise reads GetIRQ every 20 ms
+        // (`RX_MODE_PROBE`), it needs two readings in agreement
+        // (`RX_AWAY_READS`), and a read that fails is not evidence, so that case
+        // falls back to the clock instead of re-arming every iteration. The
+        // elapsed-window test stays regardless: it is also the periodic refresh
+        // of the RX gain boost, which every standby drops (§1.3-8).
+        if !cad_mode && rx_armed && irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0 {
+            let window_over = rx_armed_at.elapsed() >= Duration::from_millis(rx_timeout_ms as u64);
+            let mut fell_out = false;
+            if !window_over && rx_mode_at.elapsed() >= RX_MODE_PROBE {
+                rx_mode_at = Instant::now();
+                match radio.get_status() {
+                    Ok(st) if is_rx_mode(st) => rx_away = 0,
+                    // One non-RX reading is not evidence: acting on a single one
+                    // would cut a frame the next iteration was about to read,
+                    // and this clone has answered a readback oddly before
+                    // (§1.3-11). Two in a row means it is not coming back.
+                    Ok(_) => {
+                        rx_away += 1;
+                        fell_out = rx_away >= RX_AWAY_READS;
+                    }
+                    // A status read that fails proves nothing about the mode;
+                    // the clock is all there is, which is the old rule.
+                    Err(_) => fell_out = window_over,
+                }
             }
-            rx_armed_at = Instant::now();
+            if window_over || fell_out {
+                rx_away = 0;
+                // Standby first: SetRx is only valid from standby, the same mode
+                // rule that made a SetTx issued from RX vanish in fact 32.
+                if radio.standby_rc().is_ok() {
+                    enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+                }
+                rx_armed_at = Instant::now();
+            }
         }
         if irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0 {
             if last_report.elapsed() >= Duration::from_secs(30) {
@@ -1503,6 +1596,17 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     // and a clean stop is exactly when the seen-cache and event-log tail are
     // worth having on disk for the next start.
     flush_state(cfg, &mut run, shared);
+    // Then let the bus say the same thing. The publisher writes its own retained
+    // `online: false` before DISCONNECT so the broker does not fire the Last Will
+    // over it, and that needs a tick or two of the process still being alive:
+    // `rr-cli ctl shutdown` is usually the caller's last act, and a process that
+    // exits first leaves a *clean* run recorded as `connection-lost` (fact 40 —
+    // the retained record is a subscriber's only offline evidence). Bounded, and
+    // said out loud when it times out, because a broker that has stopped reading
+    // must not be able to hold the exit open.
+    if let Some(publisher) = publisher {
+        publisher.finish(crate::mqtt::GOODBYE_GRACE);
+    }
     Ok(())
 }
 
@@ -3106,6 +3210,139 @@ path = "{state_s}"
         let _ = std::fs::remove_file(&state);
     }
 
+    /// A scheduled broadcast has to move the identity the API answers, not just
+    /// the book that gets flushed at shutdown.
+    ///
+    /// Found on a live run: the log said `mc advert node=45897d ts=… len=121 …
+    /// mode=0x20 irq=0x0001` — a real transmit with TxDone latched — while
+    /// `GET /api/status` answered `sent = 0` and a next broadcast 9 minutes in
+    /// the **past**. The MeshCore advert branch refreshed the persisted state
+    /// and never re-pushed the view (only the `[nodeinfo]` branch did), so the
+    /// page reported that a schedule which had just fired had never fired. That
+    /// is the same rule this project applies to the radio: a surface may only
+    /// claim what the daemon actually knows.
+    #[test]
+    fn a_scheduled_advert_moves_the_identity_the_api_answers() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-identity-view";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        std::fs::write(
+            &key,
+            rr_meshcore::identity::format_seed_file(&[7u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        let key_s = key.to_string_lossy().into_owned();
+        let state_s = state.to_string_lossy().into_owned();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-identity"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 4000
+
+[mc_advertise]
+enabled = true
+name = "identity view"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        // The view a normal run would build for itself, handed in so this test
+        // can read it while the loop is still running — the socket and the API
+        // read exactly this. Wired to the same stop handle, the way `relay_run_stop`
+        // wires its own.
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "sim-identity",
+            Vec::new(),
+            stop.clone(),
+        ));
+        assert!(
+            !view.identity().meshcore.enabled,
+            "nothing has been published before the run arms it"
+        );
+
+        let air = rr_sim::medium(tag);
+        let run = {
+            let stop = stop.clone();
+            let view = view.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || relay_run_view(&cfg, false, None, stop, Some(view)))
+        };
+
+        let aired = until(|| {
+            air.aired(0).iter().any(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+            })
+        });
+        let refreshed = until_ms(|| view.identity().meshcore.sent >= 1, 2_000);
+        let id = view.identity();
+        let next_before_stop = id.meshcore.next_epoch;
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+
+        assert!(aired, "the run put no advert on the simulated air");
+        assert!(
+            refreshed,
+            "an advert left the radio and the identity the API answers still says \
+             `sent = 0` — the view is a startup snapshot"
+        );
+        assert!(id.meshcore.enabled, "the table is enabled in the config");
+        assert!(id.meshcore.armed, "a run that transmitted is armed");
+        assert_eq!(id.meshcore.interval_s, 7200, "the interval it will keep");
+        assert_eq!(id.meshcore.name.as_deref(), Some("identity view"));
+        assert!(
+            id.meshcore.node_id.is_some(),
+            "the node id a peer resolves our path byte to"
+        );
+        assert!(
+            id.meshcore.key.is_some(),
+            "the key *path* is what the page names, never the key"
+        );
+        let next = next_before_stop.expect("a schedule that just fired has a next time");
+        assert!(
+            next > crate::state::unix_now(),
+            "the next advert it names ({next}) is in the past: the view was read \
+             before the transmit moved it"
+        );
+        assert_eq!(
+            id.meshcore.slot.as_deref(),
+            Some("meshcore-us"),
+            "and it names the air it will leave on"
+        );
+    }
+
     /// Frames a simulated node transmitted that parse as MeshCore group texts,
     /// so an advert (which the same run also sends) cannot be mistaken for a
     /// forward.
@@ -3429,6 +3666,97 @@ rx_timeout_s = 10
         run.join()
             .expect("scan loop exits on Stop")
             .expect("scan loop returns Ok");
+    }
+
+    /// The scan loop asks the chip whether it is still in RX, instead of
+    /// assuming it is because the window it armed has not expired at home.
+    ///
+    /// This is not a lab-only nicety: the window is a **chip** timer and the
+    /// expiry test is a **host** clock, so any unrequested exit from RX — the
+    /// timer lapping early, a mode that never took, a standby after a failed
+    /// read — left the radio mute for the rest of a window the loop still
+    /// believed was open, with nothing in the log to say so. `[radio.sim]
+    /// speed` is what made it visible: the sim scales the chip's timers and
+    /// cannot scale `Instant`, so a board armed for 10 s at `speed = 20` stops
+    /// hearing 500 ms in. The two knobs are pushed far apart here (a 60 s host
+    /// window, a chip window of 30 ms) so the failure is deterministic rather
+    /// than a race: without the mode check the board is deaf for the rest of
+    /// those 60 seconds.
+    #[test]
+    fn a_radio_that_left_rx_is_armed_again() {
+        let tag = "rx-rearm-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 2000
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[relay]
+rx_timeout_s = 60
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, true, None, stop))
+        };
+
+        assert!(
+            until_ms(|| air.is_rx(0), 3_000),
+            "the simulated board never armed RX"
+        );
+        // The chip's own window is ~30 ms of wall clock, so it lapses almost at
+        // once; catching it out of RX is what makes the rest of the test mean
+        // something rather than passing on the first arming.
+        assert!(
+            until_ms(|| !air.is_rx(0), 2_000),
+            "the simulated chip never timed out of RX — the setup proves nothing"
+        );
+        // The loop has to put it back. Without the mode read this waits on the
+        // 60 s host window and never happens inside the budget.
+        assert!(
+            until_ms(|| air.is_rx(0), 3_000),
+            "the loop left the radio out of RX because its own window was \
+             still open at home"
+        );
+
+        // And being back in RX has to mean hearing: keep offering frames (the
+        // sim only delivers one that arrives while the board is armed) and
+        // require at least one.
+        let frame = vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut heard = false;
+        assert!(
+            until_ms(
+                || {
+                    air.inject(0, &frame);
+                    heard = air.received(0).iter().any(|f| f == &frame);
+                    heard
+                },
+                5_000
+            ),
+            "an armed board received nothing"
+        );
+
+        stop.request();
+        run.join()
+            .expect("scan loop exits on Stop")
+            .expect("scan loop returns Ok");
+        let _ = std::fs::remove_file(format!("{tag}.json"));
     }
 
     /// LBT matches yayrf's scheduler: a busy channel defers a queued relay

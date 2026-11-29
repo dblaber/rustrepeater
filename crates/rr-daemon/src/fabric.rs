@@ -662,6 +662,60 @@ radio = "down"
     }
 
     #[test]
+    fn a_derived_config_knows_it_is_one_of_n() {
+        // The MQTT publisher asks exactly this question, and it cannot ask the
+        // scan loop: `[bridge] enabled = false` is a fabric with no bridge
+        // handle, and the first version keyed the naming off that — both radios
+        // then connected with the same client id, and the broker closed both
+        // connections the moment the second arrived (MQTT-3.1.4-2). A fabric is
+        // N publishers whether or not they talk to each other.
+        let mut cfg = cfg();
+        cfg.bridge.enabled = false;
+        let subs = cfg.per_radio();
+        assert_eq!(subs.len(), 2);
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        for s in &subs {
+            assert!(s.fabric, "a derived config must know it is one of N");
+            ids.push(s.mqtt.client_id_for(&s.radio.name, s.fabric));
+            roots.push(s.mqtt.root_for(&s.radio.name, s.fabric));
+        }
+        assert_eq!(ids, ["rustrepeater-up", "rustrepeater-down"]);
+        assert_eq!(roots, ["rustrepeater/up", "rustrepeater/down"]);
+        // The single-radio deployment — every config written before Phase 3 —
+        // keeps one flat root and no suffix on an id that already names itself.
+        let mut solo = subs[0].clone();
+        solo.fabric = false;
+        assert_eq!(solo.mqtt.root_for(&solo.radio.name, false), "rustrepeater");
+        assert_eq!(
+            solo.mqtt.client_id_for(&solo.radio.name, false),
+            "rustrepeater-up"
+        );
+    }
+
+    #[test]
+    fn a_derived_radio_still_knows_it_is_one_of_n() {
+        // `is_fabric()` goes false on a derived config on purpose (a per-radio
+        // scan loop must not spawn a fabric), which leaves the *other* half of
+        // the truth — that this radio shares a broker with another — nowhere to
+        // read it from. That gap cost a live run: `[bridge] enabled = false`
+        // looked like "not a fabric" to the MQTT publisher, both radios
+        // connected under one client id, and the broker dropped both every
+        // second (MQTT-3.1.4-2).
+        let subs = cfg().per_radio();
+        assert!(subs[0].fabric && subs[1].fabric);
+        let mut bridge_off = cfg();
+        bridge_off.bridge.enabled = false;
+        let subs = bridge_off.per_radio();
+        let id = |c: &Config| c.mqtt.client_id_for(&c.radio.name, c.fabric);
+        let root = |c: &Config| c.mqtt.root_for(&c.radio.name, c.fabric);
+        assert_ne!(id(&subs[0]), id(&subs[1]), "one id = a disconnect loop");
+        assert_ne!(root(&subs[0]), root(&subs[1]), "one topic = one shared lie");
+        assert_eq!(root(&subs[1]), "rustrepeater/down");
+        assert_eq!(id(&subs[0]), "rustrepeater-up");
+    }
+
+    #[test]
     fn a_frame_is_offered_only_to_the_other_radios() {
         let plan = Plan::build(&cfg());
         assert_eq!(plan.cands[0].len(), 2, "up may shift to down's two slots");

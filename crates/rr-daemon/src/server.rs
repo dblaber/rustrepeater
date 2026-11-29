@@ -891,6 +891,14 @@ impl Shared {
         self.events.load(Ordering::Relaxed)
     }
 
+    /// Rows the event ring is holding right now (at most [`LOG_CAP`]). This is
+    /// **not** [`Self::event_count`]: a run that has logged 40 000 lines still
+    /// retains 200, and a gauge that reported the cursor would tell a reader it
+    /// could still ask for history the daemon evicted hours ago.
+    pub fn events_retained(&self) -> usize {
+        self.log.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
     /// Last `n` events, oldest first.
     pub fn log_tail(&self, n: usize) -> Vec<LogEvent> {
         let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
@@ -1002,6 +1010,12 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 "ok": true,
                 "data": {
                     "version": env!("CARGO_PKG_VERSION"),
+                    // The clock every countdown on a page is measured against. The
+                    // daemon's `next_epoch` values are Unix seconds and a browser's
+                    // clock is not guaranteed to agree with this host's, so a
+                    // countdown has to be `next_epoch - now`, never
+                    // `next_epoch - Date.now()/1000`.
+                    "now": crate::state::unix_now(),
                     "radio": shared.radio,
                     "monitor": shared.is_monitor(),
                     "started": shared.started,
