@@ -12,6 +12,7 @@ mod coverage;
 mod engine;
 mod fabric;
 mod neighbours;
+mod nodeinfo;
 mod replay;
 mod server;
 mod state;

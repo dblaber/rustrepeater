@@ -18,6 +18,9 @@ pub struct StateFile {
     /// `[mc_advertise]` schedule, present only when advertising is on.
     #[serde(default)]
     pub advert: Option<AdvertState>,
+    /// `[nodeinfo]` schedule, present only when announcing is on.
+    #[serde(default)]
+    pub nodeinfo: Option<NodeInfoState>,
 }
 
 /// What `[mc_advertise]` has to remember between runs.
@@ -32,6 +35,24 @@ pub struct AdvertState {
     pub last_ts: u32,
     pub next_epoch: u64,
     pub sent: u64,
+}
+
+/// What `[nodeinfo]` has to remember between runs.
+///
+/// The Meshtastic analogue of [`AdvertState`], and the fields differ for a
+/// reason: a Meshtastic advert carries no timestamp a peer compares, so what
+/// must survive a restart is the **packet id**. Firmware keeps a small cache of
+/// recently received packet ids and a repeat reads as a replay — the broadcast
+/// is dropped as a dupe and the operator sees an identity that stopped updating.
+/// `next_epoch` keeps the interval we already promised the net (a restart must
+/// not re-broadcast inside it, which is how a 4 h announcement becomes a 30 s
+/// flood after a crash-loop), and `sent` is the operator's counter across
+/// restarts.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct NodeInfoState {
+    pub sent: u64,
+    pub last_id: u32,
+    pub next_epoch: u64,
 }
 
 pub fn unix_now() -> u64 {
@@ -104,6 +125,11 @@ mod tests {
                 next_epoch: 1_795_607_200,
                 sent: 4,
             }),
+            nodeinfo: Some(NodeInfoState {
+                sent: 2,
+                last_id: 0x1234_5678,
+                next_epoch: 1_795_603_600,
+            }),
         };
         save(&path, &st).unwrap();
         let back = load(&path);
@@ -121,6 +147,13 @@ mod tests {
         assert_eq!(adv.last_ts, 1_795_600_000);
         assert_eq!(adv.next_epoch, 1_795_607_200);
         assert_eq!(adv.sent, 4);
+        // And so does the Meshtastic one. `last_id` is the field that matters
+        // most: a reused packet id is dropped as a replay, and `next_epoch` is
+        // what stops a crash-loop from re-broadcasting on every restart.
+        let ni = back.nodeinfo.expect("nodeinfo state round-trips");
+        assert_eq!(ni.sent, 2);
+        assert_eq!(ni.last_id, 0x1234_5678);
+        assert_eq!(ni.next_epoch, 1_795_603_600);
         // corrupt file → fresh state, no panic
         std::fs::write(&path, "{not json").unwrap();
         assert!(load(&path).seen.is_empty());
@@ -128,9 +161,10 @@ mod tests {
     }
 
     #[test]
-    fn an_older_state_file_has_no_advert_and_still_loads() {
+    fn an_older_state_file_has_no_advert_or_nodeinfo_and_still_loads() {
         // Every config written before [mc_advertise] produces a state file
-        // without the field; loading one must not fail or reset the seen cache.
+        // without that field, and every file written before [nodeinfo] lacks
+        // this one; loading either must not fail or reset the seen cache.
         let path = format!(
             "{}/rr-state-adv-{}.json",
             std::env::temp_dir().display(),
@@ -140,6 +174,7 @@ mod tests {
         let st = load(&path);
         assert_eq!(st.seen.len(), 1);
         assert!(st.advert.is_none());
+        assert!(st.nodeinfo.is_none());
         std::fs::remove_file(&path).ok();
     }
 

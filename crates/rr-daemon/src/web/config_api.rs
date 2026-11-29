@@ -369,6 +369,38 @@ pub fn summary(cfg: &Config) -> Value {
             "slot": cfg.mc_advertise.slot,
             "key": cfg.mc_advertise.key,
         },
+        // The Meshtastic twin: the file's text, plus what the daemon derives from
+        // it so the page never shows a value the air will not see. The node id and
+        // the public key are NOT here — they come from the key file and are the
+        // engine's to report, in `GET /api/status`'s `identity` block.
+        "nodeinfo": {
+            "enabled": cfg.nodeinfo.enabled,
+            "long_name": cfg.nodeinfo.long_name_for(cfg),
+            "short_name": cfg.nodeinfo.short_name_for(cfg),
+            // Whether the name is the table's own or `[device] name` standing in.
+            "name_from_device": cfg.nodeinfo.long_name.is_none(),
+            "interval_s": cfg.nodeinfo.interval_s,
+            "interval_min_s": crate::config::NODEINFO_MIN_INTERVAL_S,
+            "slot": cfg.nodeinfo.slot,
+            "slot_resolved": cfg
+                .nodeinfo
+                .slot_of(cfg)
+                .map(|i| cfg.scan_plan()[i].name.clone()),
+            "key": cfg.nodeinfo.key,
+            // The claim in the published `User` follows `[relay] role`, so one
+            // knob decides when we repeat and what peers are told we are.
+            "role": cfg.relay.role,
+            "role_number": rr_meshtastic::identity::role_number(cfg.mt_role()),
+            // Which hash the frame will carry, when the row's key decodes: the
+            // page says "on dmb (0x78)" instead of implying a choice.
+            "channel": cfg.channel.as_ref().map(|c| {
+                json!({
+                    "name": c.name,
+                    "hash": c.key().ok()
+                        .map(|p| format!("{:02X}", rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &p.key))),
+                })
+            }),
+        },
         // The bridge is inert without a second radio; claiming it is on for a
         // one-radio config would tell the operator something that is not true.
         "bridge": {

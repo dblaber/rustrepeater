@@ -479,6 +479,72 @@ pub struct SnoopFilter {
     pub decoded_only: bool,
 }
 
+/// What this run puts on air as an identity, on each airframe.
+///
+/// Both halves are scheduled TX: `[nodeinfo]` broadcasts a signed Meshtastic
+/// `User`, `[mc_advertise]` a signed MeshCore advert. They share a view because
+/// the operator's question is one question — *who does this radio claim to be,
+/// and when does it say so next* — and the answer has to name the node, the
+/// timer and the slot, or a silent radio cannot be told from one that is not
+/// configured to speak.
+///
+/// The timers are absolute Unix seconds (`next_epoch`), never a countdown: the
+/// page computes "in 2 h 13 m" from its own clock and the envelope's `now`, which
+/// is the only way a value that was true when the daemon answered stays true
+/// while the page sits there.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct IdentityView {
+    /// `[nodeinfo]`: the signed Meshtastic identity.
+    pub meshtastic: IdentitySide,
+    /// `[mc_advertise]`: the signed MeshCore advert.
+    pub meshcore: IdentitySide,
+}
+
+/// One airframe's identity. Fields are `Option` because a table that is off, or
+/// a derived per-radio config with no slot on this air, has no node id, no name
+/// and no timer — and a blank cell that means "not configured" must not look
+/// like a cell that means "unknown".
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct IdentitySide {
+    /// Whether the table is enabled in the config this run armed from.
+    pub enabled: bool,
+    /// Armed for this run: `false` with `enabled` true means a monitor run (no
+    /// TX), or a fabric radio whose slot belongs to another radio.
+    pub armed: bool,
+    pub node_id: Option<String>,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    /// Seconds between broadcasts.
+    pub interval_s: u64,
+    /// Broadcasts this run has put on air (across restarts: restored).
+    pub sent: u64,
+    /// Unix second the next one is due.
+    pub next_epoch: Option<u64>,
+    /// Name of the slot it leaves on.
+    pub slot: Option<String>,
+    /// The Meshtastic `DeviceConfig.Role` number the published `User` carries
+    /// (derived from `[relay] role`). MeshCore adverts have no roles, so the
+    /// MeshCore side leaves this `None` rather than inventing one.
+    pub role: Option<u32>,
+    /// Which config the slot came from: the table's own `slot`, or the plan's
+    /// default egress. Same meaning as `role_source` on the slot views.
+    pub slot_source: Option<String>,
+    /// Meshtastic only: the channel the identity travels in, and the hash its
+    /// header carries. A MeshCore advert has no channel row, so both are null.
+    pub channel: Option<String>,
+    pub channel_hash: Option<u8>,
+    /// The identity key's **path** (never its contents): which file this node's
+    /// name comes from. A path is not a secret — `[mc_advertise] key` has always
+    /// been served — and without it an operator cannot tell the default file
+    /// from the one they set.
+    pub key: Option<String>,
+    /// Meshtastic only: the hex Curve25519 public key this node signs with. It
+    /// is on air inside every `User` we send, so serving it discloses nothing;
+    /// it is what `node_id` is derived from, which is the check that matters
+    /// when a node id in a peer's list has to be traced to a key file.
+    pub public_key: Option<String>,
+}
+
 impl Shared {
     /// A page of the snoop ring honouring [`SnoopFilter`]. Returns the rows
     /// (always oldest first), the cursor to keep for the next read (the highest
@@ -529,6 +595,8 @@ pub struct Shared {
     log: Mutex<VecDeque<LogEvent>>,
     stats: Mutex<StatsView>,
     neighbours: Mutex<Vec<crate::neighbours::Neighbour>>,
+    /// Which identities this run broadcasts (`[nodeinfo]`, `[mc_advertise]`).
+    identity: Mutex<IdentityView>,
     duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
     events: AtomicU64,
@@ -783,6 +851,20 @@ impl Shared {
         self.slots.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// The two scheduled identity frames this run puts on air. The engine sets
+    /// this at startup and again after every send, because the countdown the
+    /// operator reads is the timer, not a guess.
+    pub fn set_identity(&self, view: IdentityView) {
+        *self.identity.lock().unwrap_or_else(|p| p.into_inner()) = view;
+    }
+
+    pub fn identity(&self) -> IdentityView {
+        self.identity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     pub fn set_neighbours(&self, rows: Vec<crate::neighbours::Neighbour>) {
         *self.neighbours.lock().unwrap_or_else(|p| p.into_inner()) = rows;
     }
@@ -926,6 +1008,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "events": shared.event_count(),
                     "stats": shared.stats(),
                     "slots": shared.slots(),
+                    "identity": shared.identity(),
                     "duty": {
                         "used_ms": duty_used_ms,
                         "budget_ms": duty_budget_ms,

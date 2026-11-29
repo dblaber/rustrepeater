@@ -4,6 +4,7 @@
 
 pub use meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 
+pub mod identity;
 pub mod presets;
 pub mod role;
 

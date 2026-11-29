@@ -32,6 +32,11 @@ pub struct Config {
     /// when it carries a PSK).
     #[serde(default)]
     pub channel: Option<Channel>,
+    /// Originate signed Meshtastic nodeinfo, so this radio is a node with a name
+    /// and a public key on the air rather than an anonymous relay (opt-IN; off
+    /// by default — see [`NodeInfo`]).
+    #[serde(default)]
+    pub nodeinfo: NodeInfo,
     /// MeshCore group channels to decrypt in monitor output (RX only).
     #[serde(default)]
     pub mc_channels: Vec<McChannel>,
@@ -225,6 +230,130 @@ impl Web {
         } else {
             format!("{host}:{port}")
         })
+    }
+}
+
+/// Originate **signed Meshtastic nodeinfo** so this radio is a named node and
+/// not an anonymous relay (default off; see [`crate::nodeinfo`]).
+///
+/// A Meshtastic peer can attribute a *forwarded* frame to whoever stamped it,
+/// but a digipeat says nothing about who parsed it (fact 22), and since 2.8 a
+/// node that has never seen us **drops an unsigned nodeinfo** under the default
+/// STRICT policy (`NodeDB::refusesUnsignedIdentity`, and `Router`'s
+/// `verifyFirstContactNodeInfo`). So the only way this host-side radio appears
+/// in anyone's app is a `NODEINFO_APP` packet carrying a `User` with our
+/// Curve25519 key inside, XEdDSA-signed over the header values it travels in —
+/// and the node number is `crc32` of that key (`NodeDB::generateAndSaveKeys`),
+/// not a label we pick.
+///
+/// The key file is a 32-byte seed at `key` (beside `[state] path` when there is
+/// one, else `~/.config/rustrepeater/mt-identity.key`), created `0600` on
+/// `create_new` and never overwritten — the same rule `[mc_advertise]` follows.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeInfo {
+    /// Send signed nodeinfo on a timer. Off by default: this advertises *us*,
+    /// and only the operator can decide that this radio should be a node.
+    pub enabled: bool,
+    /// `User.long_name` (firmware's cap is 24 UTF-8 bytes). Defaults to
+    /// `[device] name`.
+    pub long_name: Option<String>,
+    /// `User.short_name`, 1–4 UTF-8 bytes. Defaults to the first four bytes of
+    /// the long name; firmware rejects a nodeinfo with no name, so neither may
+    /// be empty.
+    pub short_name: Option<String>,
+    /// Seconds between broadcasts. Minimum 3600: `NodeInfoModule`'s own default
+    /// is four hours and this is the payload that makes us visible, so a chatty
+    /// value here is self-inflicted congestion, not coverage.
+    pub interval_s: u64,
+    /// Slot to send on. Defaults to the first Meshtastic slot in the plan.
+    pub slot: Option<String>,
+    /// Seed file. `~` is expanded. Like [`McAdvertise::key`]: a path, never a key.
+    pub key: Option<String>,
+}
+
+impl Default for NodeInfo {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            long_name: None,
+            short_name: None,
+            // NodeInfoModule's interval, in seconds.
+            interval_s: 14_400,
+            slot: None,
+            key: None,
+        }
+    }
+}
+
+/// The floor for `[nodeinfo] interval_s`. Below an hour the frame is not an
+/// identity announcement, it is channel filler: a signed nodeinfo is ~130 bytes,
+/// about a second of SF11/250 air each time, and a node that re-announces its
+/// name every minute is a denial of service on the net it claims to serve. The
+/// GUI can set anything down here; it cannot set anything below it.
+pub const NODEINFO_MIN_INTERVAL_S: u64 = 3600;
+
+impl NodeInfo {
+    /// Where the identity seed lives. Beside the state file when there is one —
+    /// same rule and same reason as [`McAdvertise::key_path`]: a private key
+    /// must not land in whatever directory the daemon happened to be started
+    /// from, and it belongs with the rest of that radio's state. With no state
+    /// file either, it is the per-user config dir
+    /// ([`crate::nodeinfo`]'s default, mirroring
+    /// `rr_meshtastic::identity::default_key_path`).
+    pub fn key_path(&self, state_path: Option<&str>) -> std::path::PathBuf {
+        if let Some(k) = self.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return expand_home(k);
+        }
+        match state_path {
+            Some(p) => {
+                let mut path = std::path::PathBuf::from(p);
+                path.set_file_name("mt-identity.key");
+                path
+            }
+            None => rr_meshtastic::identity::default_key_path()
+                .unwrap_or_else(|| std::path::PathBuf::from("mt-identity.key")),
+        }
+    }
+
+    /// The slot this fires on: the named one, else the first Meshtastic slot.
+    pub fn slot_of(&self, cfg: &Config) -> Option<usize> {
+        match self.slot.as_deref() {
+            Some(want) => cfg.slot_index_named(want),
+            None => cfg.mt_egress_slot(),
+        }
+    }
+
+    /// `User.long_name` after the `[device] name` default and firmware's cap.
+    pub fn long_name_for(&self, cfg: &Config) -> String {
+        let name = self
+            .long_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.device.name);
+        rr_meshtastic::identity::truncate_utf8(name, rr_meshtastic::identity::LONG_NAME_MAX)
+            .to_string()
+    }
+
+    /// `User.short_name` after the `long_name[..4]` default and the 4-byte cap.
+    pub fn short_name_for(&self, cfg: &Config) -> String {
+        match self
+            .short_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => {
+                rr_meshtastic::identity::truncate_utf8(s, rr_meshtastic::identity::SHORT_NAME_MAX)
+                    .to_string()
+            }
+            None => rr_meshtastic::identity::truncate_utf8(
+                &self.long_name_for(cfg),
+                rr_meshtastic::identity::SHORT_NAME_MAX,
+            )
+            .to_string(),
+        }
     }
 }
 
@@ -1291,10 +1420,13 @@ impl Config {
         self.slot_radio_spec(&self.slot)
     }
 
-    /// `[relay] role` as the parsed role the engine holds. A name that does not
-    /// parse is refused by [`Config::validate`]; the fallback here is for a
-    /// caller on a path that has not validated (a half-assembled draft), and it
-    /// is firmware's own default.
+    /// `[relay] role` as the parsed role. A name that does not parse is refused
+    /// by [`Config::validate`]; the fallback here is for a caller on a path that
+    /// has not validated (a half-assembled draft), and it is firmware's own
+    /// default. Two things read this on purpose: the scan loop, for the
+    /// rebroadcast window, and `[nodeinfo]`, for the `User.role` number we
+    /// publish — one value decides when we repeat and what we tell peers we are,
+    /// so the dashboard cannot show one role while the air sees another.
     pub fn mt_role(&self) -> rr_meshtastic::role::Role {
         rr_meshtastic::role::Role::parse(&self.relay.role)
             .unwrap_or(rr_meshtastic::role::Role::Client)
@@ -1321,6 +1453,26 @@ impl Config {
     /// overrides it with its own `duty_pct`).
     pub fn duty_pct_for(&self, s: &Slot) -> u8 {
         s.duty_pct.unwrap_or(self.duty.budget_pct)
+    }
+
+    /// The slot a Meshtastic frame leaves from: the first Meshtastic slot in the
+    /// plan. `tx_from_socket` hardcoded index 0, which is right for every config
+    /// in the tree — they all lead with their Meshtastic air — and silently wrong
+    /// for a plan that leads with MeshCore, where `emit_frame` would tune the
+    /// slot's sync word and a Meshtastic node could not receive the frame at all
+    /// (fact 30's deafness, pointed at TX). Both the companion socket and
+    /// `[nodeinfo]` use this, so they cannot disagree about which air this radio
+    /// speaks Meshtastic on.
+    pub fn mt_egress_slot(&self) -> Option<usize> {
+        self.scan_plan()
+            .iter()
+            .position(|s| s.protocol == "meshtastic")
+    }
+
+    /// Index of a slot by name, in scan-plan order (so `[nodeinfo] slot` and
+    /// `[mc_advertise] slot` name the same thing the banner prints).
+    pub fn slot_index_named(&self, want: &str) -> Option<usize> {
+        self.scan_plan().iter().position(|s| s.name == want.trim())
     }
 
     /// Every radio in the fabric, primary `[radio] first. A single-radio
@@ -1749,6 +1901,84 @@ impl Config {
                      radio defaulting to its own first MeshCore slot, one identity would \
                      be advertised once per radio, which is a self-inflicted duplicate"
                 );
+            }
+        }
+        if self.nodeinfo.enabled {
+            // A signed nodeinfo is ~130 B (about a second of SF11/250 air), and
+            // the reason it is expensive is that it is the payload that makes us
+            // visible. Below an hour that is filler, not identity.
+            if self.nodeinfo.interval_s < NODEINFO_MIN_INTERVAL_S {
+                anyhow::bail!(
+                    "[nodeinfo] interval_s must be >= {NODEINFO_MIN_INTERVAL_S} (got {}): a \
+                     signed nodeinfo is a 130-byte frame, and re-announcing this radio's name \
+                     more often than once an hour is congestion, not coverage",
+                    self.nodeinfo.interval_s
+                );
+            }
+            // The name and short name default from `[device] name`, and firmware
+            // rejects a nodeinfo with neither, so this only fires on a name that
+            // is all whitespace everywhere.
+            if self.nodeinfo.long_name_for(self).is_empty() {
+                anyhow::bail!(
+                    "[nodeinfo] enabled but no name: set long_name or [device] name (a \
+                     peer's onNodeInfoRecv drops a nodeinfo with an empty long_name)"
+                );
+            }
+            if self.nodeinfo.short_name_for(self).is_empty() {
+                anyhow::bail!(
+                    "[nodeinfo] enabled but short_name is empty after defaults: a peer's \
+                     `initials()` has nothing to show for us"
+                );
+            }
+            // Same shape as `[mc_advertise]`: the air has to exist, and a named
+            // slot has to be that air. A Meshtastic frame put out on a MeshCore
+            // slot goes with that slot's sync word, which no Meshtastic node can
+            // receive (fact 30's deafness pointed at TX).
+            let mt_slots: Vec<&str> = self
+                .scan_plan()
+                .iter()
+                .filter(|s| s.protocol == "meshtastic")
+                .map(|s| s.name.as_str())
+                .collect();
+            if mt_slots.is_empty() {
+                anyhow::bail!(
+                    "[nodeinfo] enabled but no slot has protocol = \"meshtastic\": nodeinfo \
+                     is Meshtastic air and there would be nothing to send it on"
+                );
+            }
+            if let Some(want) = &self.nodeinfo.slot {
+                if !mt_slots.contains(&want.as_str()) {
+                    anyhow::bail!(
+                        "[nodeinfo] slot {want:?} is not a Meshtastic slot in the plan \
+                         (known: {})",
+                        mt_slots.join(", ")
+                    );
+                }
+            }
+            if !self.radios.is_empty() && self.nodeinfo.slot.is_none() {
+                anyhow::bail!(
+                    "[nodeinfo] in a [[radios]] fabric must name `slot`: with every radio \
+                     defaulting to its own first Meshtastic slot, one identity would be \
+                     advertised once per radio, which is a self-inflicted duplicate"
+                );
+            }
+            // The frame has to be encrypted with *something*, and the TX egress is
+            // `[channel]` for every other Meshtastic send. Without it we would
+            // either invent a key or emit plaintext that no armed channel reads.
+            // This is the only check here that does not look at the key file:
+            // `validate` runs on every parse (and on the API's candidate check),
+            // so it stays a rule about the file's text. Key usability — a seed that
+            // will not decode, a node_id that disagrees with crc32(pubkey) — is a
+            // startup matter, like `mt_keyring`'s, and the engine warns about it.
+            match &self.channel {
+                None => anyhow::bail!(
+                    "[nodeinfo] enabled but no [channel] is configured: nodeinfo is \
+                     encrypted like every other Meshtastic frame, and there would be no \
+                     channel hash for its header or key for its payload"
+                ),
+                Some(ch) => {
+                    ch.key()?;
+                }
             }
         }
         let radios = self.radios();

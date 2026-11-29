@@ -254,6 +254,20 @@ pub(crate) struct Run {
     /// `[mc_advertise]` bookkeeping, mirrored out through `flush_state` so a
     /// restart cannot re-issue a timestamp peers reject as a replay.
     pub(crate) adv: Option<AdvBook>,
+    /// `[nodeinfo]` bookkeeping, same reason: a Meshtastic peer dedups on the
+    /// packet id, so a restart that forgot the last one re-broadcasts a frame
+    /// every node already has.
+    pub(crate) ni: Option<NiBook>,
+}
+
+/// The `[nodeinfo]` counters that outlive a run, beside [`AdvBook`] and for the
+/// same reason: `flush_state` owns `Run`, and the state file is written on the
+/// same tick as the seen cache.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NiBook {
+    pub(crate) last_id: u32,
+    pub(crate) next_epoch: u64,
+    pub(crate) sent: u64,
 }
 
 /// The `[mc_advertise]` counters that outlive a run. Kept on [`Run`] rather
@@ -291,6 +305,7 @@ impl Run {
                 .expect("config::validate parses the role"),
             link: None,
             adv: None,
+            ni: None,
         }
     }
 
@@ -474,6 +489,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     let (_window, pct) = cfg.duty.budget();
     let pcts: Vec<u8> = plan.iter().map(|s| cfg.duty_pct_for(s)).collect();
     let mut restored_advert: Option<crate::advertise::Restored> = None;
+    let mut restored_nodeinfo: Option<crate::nodeinfo::Restored> = None;
     // The event tail goes back into `Shared`, which does not exist yet, so it
     // waits here.
     let mut restored_log: Vec<server::LogEvent> = Vec::new();
@@ -495,6 +511,13 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         );
         restored_log = st.log;
         restored_advert = st.advert.map(crate::advertise::Restored::from_state);
+        restored_nodeinfo = st.nodeinfo.map(crate::nodeinfo::Restored::from_state);
+        if let Some(n) = &st.nodeinfo {
+            println!(
+                "  nodeinfo: {} broadcast(s), last id 0x{:08x}",
+                n.sent, n.last_id
+            );
+        }
     }
 
     // `[mc_advertise]` is TX, so a monitor run never arms it — and says so,
@@ -543,6 +566,33 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         }
     }
 
+    // `[nodeinfo]`: the scheduled **signed** Meshtastic identity. Monitor mode
+    // refuses it exactly like `[mc_advertise]`, for the same reason and with the
+    // same loud no — an operator who asked to be visible must not have to
+    // discover that a monitor run never transmits.
+    let mut nodeinfo = if monitor {
+        if cfg.nodeinfo.enabled {
+            println!("[nodeinfo] is enabled in the config, but this is a monitor run: no TX");
+        }
+        None
+    } else {
+        crate::nodeinfo::NodeInfo::from_config(cfg, restored_nodeinfo)?
+    };
+    if let Some(ni) = &nodeinfo {
+        println!("{}", ni.banner(cfg));
+        run.ni = Some(NiBook {
+            last_id: ni.last_id(),
+            next_epoch: ni.next_epoch(),
+            sent: ni.sent(),
+        });
+        // The identity *is* the address: a node number is `crc32(pubkey)`
+        // (`NodeDB::setIDs`), so from here the run originates as the key's node,
+        // and a `[device] node_id` that disagrees is reported by `from_config`
+        // rather than silently kept. Texts the operator sends through the socket
+        // go out under this id too, which is the point: one node per radio.
+        run.my_id = Some(ni.node_num());
+    }
+
     let shared = Arc::new(server::Shared::with_stop(
         &cfg.radio.name,
         plan.iter().map(|s| slot_row(s, run.mt_role)).collect(),
@@ -551,6 +601,10 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     // Say which mode this is: a monitor that transmits anyway is a bug this
     // project has already had, so the mode belongs on every status surface.
     shared.set_monitor(monitor);
+    // And who we are, before the first broadcast is due: a page that shows an
+    // enabled `[nodeinfo]` with no next time is indistinguishable from one that
+    // is not armed, which is exactly the confusion fact 30 was about.
+    push_identity(cfg, Some(&shared), nodeinfo.as_ref(), advert.as_ref());
     // History first, then the listeners: a client that connects to the socket or
     // the API should see what the last run heard, not an empty ring.
     shared.restore_log(std::mem::take(&mut restored_log));
@@ -863,6 +917,81 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     }
                 }
             }
+            rx_armed = arm_after_tx(&mut radio);
+            if rx_armed {
+                rx_armed_at = Instant::now();
+                slot_deadline += Duration::from_millis(500);
+            }
+            push_views(shared, &plan, &mut run, idx);
+            continue;
+        }
+
+        // `[nodeinfo]`: our signed Meshtastic identity, on the same TX path as
+        // the advert above and for the same reason — `emit_frame` leaves standby,
+        // sets the frequency and the LoRA parameters first, which is the only way
+        // a frame issued between dwells reaches the air (fact 32). The schedule
+        // advances whether or not the transmit worked: a radio that refuses to
+        // talk must not turn an identity into a TX retry loop.
+        if nodeinfo.as_ref().is_some_and(|ni| ni.due(now)) {
+            lbt_busy_since = None;
+            let ni = nodeinfo.as_mut().expect("checked by due()");
+            let (slot, node) = (ni.slot, ni.node_id());
+            match ni.plan_frame(now) {
+                Ok(plan) => {
+                    let line = format!(
+                        "  nodeinfo node={node} id=0x{:08x} ch={:02X} plain={}",
+                        plan.id,
+                        ni.channel_hash(),
+                        plan.plain_len
+                    );
+                    match emit_frame(
+                        cfg,
+                        &mut radio,
+                        rxen_pin,
+                        &mut run,
+                        slot,
+                        &plan.frame,
+                        &line,
+                    ) {
+                        Ok((l, s)) => {
+                            idx = s;
+                            ni.note_sent();
+                            if let Some(book) = run.ni.as_mut() {
+                                book.last_id = ni.last_id();
+                                book.next_epoch = ni.next_epoch();
+                                book.sent = ni.sent();
+                            }
+                            if let Some(sh) = shared {
+                                sh.push_tx("nodeinfo", &l);
+                            }
+                            println!("{l}");
+                        }
+                        Err(e) => {
+                            run.stats.tx_err += 1;
+                            if let Some(book) = run.ni.as_mut() {
+                                book.next_epoch = ni.next_epoch();
+                            }
+                            let line = format!("  nodeinfo-err {node}: {e}");
+                            eprintln!("{line}");
+                            if let Some(sh) = shared {
+                                sh.push_tx("nodeinfo-err", &line);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    run.stats.tx_err += 1;
+                    if let Some(book) = run.ni.as_mut() {
+                        book.next_epoch = ni.next_epoch();
+                    }
+                    let line = format!("  nodeinfo-err {node}: {e}");
+                    eprintln!("{line}");
+                    if let Some(sh) = shared {
+                        sh.push_tx("nodeinfo-err", &line);
+                    }
+                }
+            }
+            push_identity(cfg, shared, nodeinfo.as_ref(), advert.as_ref());
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -1436,6 +1565,158 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
     }
 }
 
+/// Publish the two identity schedules into [`server::Shared`].
+///
+/// Called at startup and after every identity transmit, because the two fields
+/// an operator actually watches — how many have gone out, and when the next one
+/// is due — change exactly there. The interval and the slot's origin come from
+/// the config rather than from the schedulers: a table that is enabled but not
+/// armed (a monitor run, a fabric radio whose slots belong to another board) has
+/// no scheduler object at all, and `GET /api/status` must still be able to say
+/// "enabled, and not transmitting" instead of answering an empty object.
+fn push_identity(
+    cfg: &Config,
+    shared: Option<&server::Shared>,
+    nodeinfo: Option<&crate::nodeinfo::NodeInfo>,
+    advert: Option<&crate::advertise::Advertiser>,
+) {
+    let Some(s) = shared else { return };
+    let plan = cfg.scan_plan();
+    let slot_name = |i: usize| plan.get(i).map(|s| s.name.clone());
+
+    let mt = match nodeinfo {
+        Some(ni) => {
+            let (long, short) = ni.names();
+            server::IdentitySide {
+                enabled: cfg.nodeinfo.enabled,
+                armed: true,
+                node_id: Some(ni.node_id()),
+                name: Some(long.to_string()),
+                short_name: Some(short.to_string()),
+                interval_s: cfg.nodeinfo.interval_s,
+                sent: ni.sent(),
+                next_epoch: Some(ni.next_epoch()),
+                slot: slot_name(ni.slot),
+                role: Some(ni.role()),
+                slot_source: Some(
+                    if cfg.nodeinfo.slot.is_some() {
+                        "slot"
+                    } else {
+                        "plan"
+                    }
+                    .into(),
+                ),
+                key: Some(ni.key_path().display().to_string()),
+                channel: Some(ni.channel_name().to_string()),
+                channel_hash: Some(ni.channel_hash()),
+                public_key: Some(hex(&ni.public_key())),
+            }
+        }
+        // Not armed: still described, because "enabled but silent" is the state
+        // an operator needs to see to know the run is a monitor (or a radio with
+        // no Meshtastic slot) rather than a broken schedule.
+        None => server::IdentitySide {
+            enabled: cfg.nodeinfo.enabled,
+            armed: false,
+            node_id: None,
+            name: Some(cfg.nodeinfo.long_name_for(cfg)),
+            short_name: Some(cfg.nodeinfo.short_name_for(cfg)),
+            interval_s: cfg.nodeinfo.interval_s,
+            sent: 0,
+            next_epoch: None,
+            slot: cfg.nodeinfo.slot_of(cfg).and_then(slot_name),
+            role: Some(rr_meshtastic::identity::role_number(cfg.mt_role())),
+            slot_source: None,
+            // The path is what the config resolves to even when nothing is
+            // armed; the hash and the key bytes belong to a key this run never
+            // opened, so they stay absent rather than being recomputed here.
+            key: Some(
+                cfg.nodeinfo
+                    .key_path(cfg.state.path.as_deref())
+                    .display()
+                    .to_string(),
+            ),
+            channel: cfg.channel.as_ref().map(|c| c.name.clone()),
+            channel_hash: None,
+            public_key: None,
+        },
+    };
+
+    let mc = match advert {
+        Some(adv) => server::IdentitySide {
+            enabled: cfg.mc_advertise.enabled,
+            armed: true,
+            node_id: Some(adv.node_id()),
+            name: cfg.mc_advertise.name.clone(),
+            // MeshCore adverts have no short name: the field stays absent
+            // rather than holding a truncation the protocol never sends.
+            short_name: None,
+            interval_s: cfg.mc_advertise.interval_s,
+            sent: adv.sent(),
+            next_epoch: Some(adv.next_epoch()),
+            slot: slot_name(adv.slot),
+            // MeshCore adverts carry a device *type*, not a Meshtastic role.
+            role: None,
+            slot_source: Some(
+                if cfg.mc_advertise.slot.is_some() {
+                    "slot"
+                } else {
+                    "plan"
+                }
+                .into(),
+            ),
+            key: Some(
+                cfg.mc_advertise
+                    .key_path(cfg.state.path.as_deref())
+                    .display()
+                    .to_string(),
+            ),
+            // An advert is not channel-encrypted and MeshCore has no on-air
+            // public-key field in the header the way Meshtastic's `User` does,
+            // so both stay absent: the node id already is the key prefix.
+            channel: None,
+            channel_hash: None,
+            public_key: None,
+        },
+        None => server::IdentitySide {
+            enabled: cfg.mc_advertise.enabled,
+            armed: false,
+            node_id: None,
+            name: cfg.mc_advertise.name.clone(),
+            short_name: None,
+            interval_s: cfg.mc_advertise.interval_s,
+            sent: 0,
+            next_epoch: None,
+            slot: cfg
+                .mc_advertise
+                .slot
+                .as_ref()
+                .and_then(|n| cfg.slot_index_named(n).and_then(slot_name)),
+            role: None,
+            slot_source: None,
+            channel: None,
+            channel_hash: None,
+            key: Some(
+                cfg.mc_advertise
+                    .key_path(cfg.state.path.as_deref())
+                    .display()
+                    .to_string(),
+            ),
+            public_key: None,
+        },
+    };
+
+    s.set_identity(server::IdentityView {
+        meshtastic: mt,
+        meshcore: mc,
+    });
+}
+
+/// Lowercase hex, for a public key the page has to be able to compare by eye.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
     let Some(path) = &cfg.state.path else {
         return;
@@ -1448,6 +1729,11 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
             last_ts: a.last_ts,
             next_epoch: a.next_epoch,
             sent: a.sent,
+        }),
+        nodeinfo: run.ni.as_ref().map(|n| crate::state::NodeInfoState {
+            sent: n.sent,
+            last_id: n.last_id,
+            next_epoch: n.next_epoch,
         }),
     };
     if let Err(e) = crate::state::save(path, &st) {
