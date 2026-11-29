@@ -31,6 +31,20 @@ const BUF_LEN: usize = 512;
 const RX_RSSI_DBM: i8 = -30;
 const RX_SNR_DB: f64 = 10.0;
 
+/// The idle-air level a simulated board reports from `GetRssiInst` when nothing
+/// is arriving. Chosen to sit where a real sub-GHz receiver's floor sits (well
+/// above the thermal floor, well below anything a frame arrives at), so a
+/// dashboard drawing the measured floor next to the thermal reference shows a
+/// plausible margin instead of a suspicious one. A harness can move it with
+/// [`crate::Medium::set_noise_floor`].
+pub const NOISE_FLOOR_DBM: i8 = -95;
+
+/// The wobble applied to each successive idle-air reading, so a simulated floor
+/// is a *distribution* rather than one number repeated 400 times. A histogram
+/// built from a constant is a straight line, and a chart that always looks
+/// perfect teaches an operator to stop reading it.
+const NOISE_WOBBLE_DB: [i8; 6] = [0, -1, 1, 0, 2, -2];
+
 /// Chip operating mode, reported in `GetStatus` bits 6:4 (fact: the field is
 /// `status & 0x70`, not `status >> 5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +161,18 @@ pub(crate) struct Node {
     /// demodulate) is keeping the channel busy. CAD sees it, RX does not; it
     /// is the only way to test a listen-before-talk deferral deterministically.
     pub(crate) channel_busy: bool,
+    /// Idle-air level this board's `GetRssiInst` answers with (see
+    /// [`NOISE_FLOOR_DBM`]). Moved by [`crate::Medium::set_noise_floor`].
+    pub(crate) noise_floor_dbm: i8,
+    /// Harness hook: this clone does not implement `GetRssiInst` at all, so the
+    /// read answers zero bytes whatever the mode. The bench has caught us
+    /// assuming an opcode before (fact 7: GetVersion is absent), and the whole
+    /// point of modelling the *absent* case is that the stack above it has a
+    /// failing test for degrading to "no samples" instead of reporting a floor of
+    /// 0 dBm. A harness lie, like [`Self::channel_busy`].
+    pub(crate) rssi_inst_absent: bool,
+    /// Counts idle-air reads, to pick the next [`NOISE_WOBBLE_DB`] entry.
+    noise_step: u32,
 
     // --- time-based events, resolved on the next bus touch ---
     tx_done: Option<Instant>,
@@ -198,6 +224,9 @@ impl Node {
             cad_until: None,
             cad_rx_broken: false,
             channel_busy: false,
+            noise_floor_dbm: NOISE_FLOOR_DBM,
+            rssi_inst_absent: false,
+            noise_step: 0,
             tx_done: None,
             rx_timeout: None,
             fs_until: None,
@@ -690,6 +719,36 @@ pub(crate) fn command(
             }
         },
         OP_GET_ERROR_STATUS => vec![0, 0, 0, 0],
+        // `GetRssiInst`: the level at the front end *right now*. Three cases, and
+        // the difference between them is the whole reason the caller has to
+        // range-check this read:
+        //   * not in RX — the register is meaningless. Answer 0, i.e. 0 dBm,
+        //     which is not a level any receiver sees and which
+        //     `rr_sx1262::rssi_inst_plausible` rejects. A scanner that sampled
+        //     between dwells therefore gets "no sample", not a floor of 0 dBm.
+        //   * in RX with a frame in the air — that frame *is* what the front end
+        //     is seeing, so it is what the read reports. This is why the scan
+        //     loop must not sample on a poll that has a frame event pending
+        //     (fact 37's rule, for the same reason).
+        //   * in RX and idle — the floor, with a small wobble.
+        OP_GET_RSSI_INST => nodes.get_mut(node).map_or(vec![0], |n| {
+            if n.rssi_inst_absent {
+                return vec![0];
+            }
+            if n.mode != Mode::Rx {
+                return vec![0];
+            }
+            let dbm = match n.inbound.front().map(|f| f.rssi_dbm) {
+                Some(r) => r,
+                None => {
+                    let w = NOISE_WOBBLE_DB[(n.noise_step as usize) % NOISE_WOBBLE_DB.len()];
+                    n.noise_step = n.noise_step.wrapping_add(1);
+                    n.noise_floor_dbm.saturating_add(w)
+                }
+            };
+            // Same encoding as `RssiPkt`: the chip reports -dBm * 2.
+            vec![(dbm as i16 * -2) as u8]
+        }),
         // GetVersion is unimplemented on this clone (fact 7).
         OP_GET_VERSION => vec![0; 4],
         OP_READ_REGISTER => {

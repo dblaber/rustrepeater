@@ -512,6 +512,15 @@ fn main() {
         .and_then(|i| args.get(i + 1).and_then(|s| s.parse::<u64>().ok()))
         .unwrap_or(0);
     let cad_cost = args.iter().any(|a| a == "--cad-cost");
+    let noise_n = args
+        .iter()
+        .position(|a| a == "--noise")
+        .and_then(|i| {
+            args.get(i + 1)
+                .and_then(|s| s.parse::<u32>().ok())
+                .or(Some(20))
+        })
+        .unwrap_or(0);
     let cad_secs = args
         .iter()
         .position(|a| a == "--cad")
@@ -999,6 +1008,10 @@ fn main() {
     }
     if cad_secs > 0 {
         probe_cad(&mut radio, cad_secs);
+        return;
+    }
+    if noise_n > 0 {
+        probe_noise(&mut radio, noise_n);
         return;
     }
     radio.write_buffer(0, &probe).ok();
@@ -1591,6 +1604,169 @@ fn probe_cad<B: LoraBus>(radio: &mut Sx1262<B>, secs: u64) {
 /// (`(n + 1.75) * T_sym + 1 ms` on an nRF52) will not transfer to a CH341
 /// bridge, and the "~36 ms fixed cost" in fact 35 has to be attributed: is
 /// it an RC→XOSC/TCXO restart per visit, or the chip's own CAD window?
+/// `GetRssiInst` (`0x15`): does this clone answer it, and what does the idle air
+/// actually read at the front end?
+///
+/// This is the probe that decides a question the daemon can only *report*, not
+/// answer: `GET /api/noise` says either "here is a floor" or "every read was
+/// implausible, this clone may not implement 0x15", and the second sentence is an
+/// inference from a zero byte — the same byte an unimplemented opcode answers
+/// (fact 7: `GetVersion` is absent on this chip) and the same byte a chip outside
+/// RX answers. Only a probe with the mode read beside the level can tell those
+/// apart, so that is exactly what this prints.
+///
+/// The differential it grades:
+///
+/// * **in RX, plausible** (`-125..=-20` dBm) — the opcode works and the floor is
+///   real. The median is the number the daemon will publish.
+/// * **in RX, all zero** — indistinguishable from an absent opcode. Confirmed by
+///   the standby samples also being zero: a working register changes with the
+///   mode, a missing one answers `0x00` everywhere.
+/// * **in RX, implausible but nonzero** (e.g. `-128`, `+3`) — the opcode answers
+///   *something* that is not a level. The gate still rejects it; the daemon shows
+///   no floor, and this line says why instead of leaving it a mystery.
+///
+/// What "plausible" means here is arithmetic, not taste: thermal noise in this
+/// bandwidth is `-174 dBm/Hz + 10·log10(bw)`, printed below, and a real front end
+/// sits some decibels above it (its noise figure, which nothing here measures).
+/// So a floor near `-120 dBm` at 250 kHz is expected; `-174` would mean the
+/// register is echoing a formula, and `0` means it is not a level at all.
+fn probe_noise<B: LoraBus>(radio: &mut Sx1262<B>, n: u32) {
+    use rr_sx1262::rssi_inst_plausible;
+
+    let bw_khz: u32 = std::env::var("RR_NOISE_BW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
+    let thermal = -174.0 + 10.0 * (f64::from(bw_khz) * 1000.0).log10();
+    println!("== GetRssiInst 0x15: {n} samples in RX, then standby ==");
+    println!(
+        "  slot {} Hz / {} kHz — thermal floor {thermal:.1} dBm/Hz·Hz \
+         (a real front end sits above this by its noise figure, which is not measured here)",
+        lab_freq(),
+        bw_khz
+    );
+
+    radio.set_payload_len(0xFF).ok();
+    if let Err(e) = radio.set_rx(u32::MAX) {
+        println!("[FAIL] set_rx: {e}");
+        return;
+    }
+    // Let the RX chain settle: the gain boost and the RC64 trim are written on
+    // entry (§1.3-8) and the AGC needs a moment to stop chasing its own tail.
+    std::thread::sleep(Duration::from_millis(120));
+
+    let mut in_rx: Vec<i16> = Vec::new();
+    let mut modes = Vec::new();
+    for i in 0..n {
+        // The mode first, and from the chip: a level read in a mode that is not
+        // RX is not a floor, and fact 32's rule is that a mode is something you
+        // read, not something you remember.
+        let st = radio.get_status().unwrap_or(0);
+        let raw = radio.get_rssi_inst_raw();
+        match raw {
+            Ok(b) => {
+                let dbm = -(i16::from(b)) / 2;
+                println!(
+                    "  [{i:>3}] mode={st:#04x}{:<9} raw={b:#04x} rssi_inst={dbm:>4} dBm  {}",
+                    mode_name(st),
+                    if rssi_inst_plausible(dbm) {
+                        "plausible"
+                    } else {
+                        "REJECTED"
+                    }
+                );
+                in_rx.push(dbm);
+                modes.push(st & 0x70);
+            }
+            Err(e) => println!("  [{i:>3}] GetRssiInst failed: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The same read outside RX. A register that tracks the front end changes
+    // when the front end is off; an unimplemented opcode keeps answering zero.
+    radio.standby_rc().ok();
+    std::thread::sleep(Duration::from_millis(20));
+    let mut away: Vec<i16> = Vec::new();
+    for i in 0..3 {
+        let st = radio.get_status().unwrap_or(0);
+        match radio.get_rssi_inst_raw() {
+            Ok(b) => {
+                let dbm = -(i16::from(b)) / 2;
+                println!(
+                    "  away[{i}] mode={st:#04x}{:<9} raw={b:#04x} rssi_inst={dbm:>4} dBm  {}",
+                    mode_name(st),
+                    if rssi_inst_plausible(dbm) {
+                        "plausible"
+                    } else {
+                        "REJECTED"
+                    }
+                );
+                away.push(dbm);
+            }
+            Err(e) => println!("  away[{i}] failed: {e}"),
+        }
+    }
+
+    let good: Vec<i16> = in_rx
+        .iter()
+        .copied()
+        .filter(|v| rssi_inst_plausible(*v))
+        .collect();
+    let all_zero =
+        !in_rx.is_empty() && in_rx.iter().all(|v| *v == 0) && away.iter().all(|v| *v == 0);
+    let ever_rx = modes.contains(&0x50);
+    let mut sorted = good.clone();
+    sorted.sort_unstable();
+    let med = sorted.get(sorted.len() / 2).copied();
+
+    println!(
+        "in RX: {}/{} plausible (median {} dBm, min {}, max {}) · outside RX: {:?}",
+        good.len(),
+        in_rx.len(),
+        med.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+        sorted.first().copied().unwrap_or(0),
+        sorted.last().copied().unwrap_or(0),
+        away
+    );
+    if !ever_rx {
+        println!(
+            "[FAIL] the chip was never in RX (modes {:?}) — the probe is measuring \
+             nothing; check TCXO and the RXEN line",
+            modes
+        );
+    } else if !good.is_empty() {
+        println!(
+            "[PASS] GetRssiInst answers a plausible floor. The daemon will publish it as \
+             `noise.source = \"rssi_inst\"`; margin over thermal is {} dB, which is this \
+             receiver's noise figure plus the environment, and nothing here separates them",
+            med.map(|v| format!("{:.1}", f64::from(v) - thermal))
+                .unwrap_or_default()
+        );
+    } else if all_zero {
+        println!(
+            "[FAIL] every read answered 0x00 in RX **and** in standby. That is the \
+             signature of an unimplemented opcode (fact 7's shape), not of a quiet band: \
+             a real register moves with the mode. `GET /api/noise` will answer \
+             `noise.source = \"unavailable\"` with the rejected-read count, and the floor \
+             column falls back to the 10th percentile of heard-frame RSSI — which is an \
+             upper bound on the floor, not the floor."
+        );
+    } else {
+        println!(
+            "[FAIL] the opcode answered, but never a level (in-RX values {:?}). The \
+             plausibility gate rejects all of them, so the daemon shows no floor; this \
+             line is the record of what it answered instead.",
+            in_rx
+        );
+    }
+    println!(
+        "  note: 0 dBm is not \"no data\", and -128 is not a floor — both are gate \
+              rejects, and the API publishes neither as a number."
+    );
+}
+
 fn probe_cad_cost<B: LoraBus>(radio: &mut Sx1262<B>) {
     use rr_sx1262::{CadStart, IRQ_CAD_DONE};
 

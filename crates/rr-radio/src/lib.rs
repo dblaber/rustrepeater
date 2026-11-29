@@ -515,7 +515,7 @@ pub fn tx_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rr_sx1262::{IRQ_ALL, IRQ_RX_DONE};
+    use rr_sx1262::{rssi_inst_plausible, IRQ_ALL, IRQ_RX_DONE};
     use std::time::{Duration, Instant};
 
     /// A simulated board on medium `m`, on a short-airtime LoRa slot so the
@@ -589,6 +589,84 @@ mod tests {
             vec![frame],
             "a transmit issued from the RX dwell put nothing on the air"
         );
+    }
+
+    /// The `GetRssiInst` round trip: the driver's decode against the model's
+    /// encoding, and the three cases the scan loop has to tell apart.
+    ///
+    /// This is the only place the *opcode* is exercised end to end without the
+    /// bench: `rr-spike --noise` measures whether the real clone answers `0x15`,
+    /// and until someone runs it the answer is an inference. What this test does
+    /// pin down is that the inference is *handled* — that a plausible floor
+    /// survives framing, that a chip outside RX yields no sample rather than a
+    /// floor of 0 dBm, and that an absent opcode degrades to "no floor" instead
+    /// of to a number a chart would draw.
+    #[test]
+    fn the_noise_floor_read_measures_the_idle_air_and_never_invents_one() {
+        let spec = sim_spec("floor", 0);
+        let mut radio = open_radio(&spec).expect("sim board");
+        let pins = Pins::default();
+        let air = rr_sim::medium("floor");
+
+        // 1. In RX, idle: the floor, and the driver's `-raw/2` decode of it.
+        enter_rx(&mut radio, pins.rxen, u32::MAX).expect("enter rx");
+        let first = radio.get_rssi_inst().expect("GetRssiInst in RX");
+        assert!(
+            rssi_inst_plausible(first),
+            "the idle air must read plausibly: {first} dBm"
+        );
+        assert!(
+            (first - i16::from(rr_sim::NOISE_FLOOR_DBM)).abs() <= 2,
+            "the model wobbles ±2 dB around its floor: {first} vs {}",
+            rr_sim::NOISE_FLOOR_DBM
+        );
+
+        // 2. Outside RX: the register is meaningless, and the sim says so by
+        // answering 0 dBm. The gate, not the caller's mood, is what keeps that
+        // out of a floor column.
+        radio.standby_rc().expect("standby");
+        let away = radio.get_rssi_inst().expect("GetRssiInst in standby");
+        assert!(
+            !rssi_inst_plausible(away),
+            "a read outside RX must be rejected, not averaged in: {away} dBm"
+        );
+
+        // 3. The floor moves with the air, so a per-slot number is possible.
+        enter_rx(&mut radio, pins.rxen, u32::MAX).expect("enter rx again");
+        assert!(air.set_noise_floor(0, -112), "node 0 exists");
+        let moved = radio.get_rssi_inst().expect("GetRssiInst after the move");
+        assert!(
+            (moved - -112i16).abs() <= 2,
+            "the read tracks the air it is sitting on: {moved} dBm"
+        );
+
+        // 4. The opcode absent (fact 7's shape): every read answers zero bytes,
+        // and the caller's only correct action is to report no floor.
+        assert!(air.set_rssi_inst_absent(0, true), "node 0 exists");
+        let absent = radio.get_rssi_inst().expect("framing still succeeds");
+        assert!(
+            !rssi_inst_plausible(absent),
+            "an unimplemented opcode answers 0 dBm, which is not a level: {absent}"
+        );
+    }
+
+    /// The gate itself, at its edges. A band with no stated edges is how a floor
+    /// of 0 dBm or a stuck-high MISO (−127) ends up on a chart.
+    #[test]
+    fn the_noise_floor_plausibility_band_rejects_the_two_obvious_artifacts() {
+        assert!(rssi_inst_plausible(-125));
+        assert!(rssi_inst_plausible(-20));
+        assert!(rssi_inst_plausible(-95));
+        // 0 dBm: an unimplemented opcode, or a chip that was not in RX.
+        assert!(!rssi_inst_plausible(0));
+        assert!(!rssi_inst_plausible(3));
+        // −127: MISO stuck high reads as the most negative value the encoding has.
+        assert!(!rssi_inst_plausible(-127));
+        assert!(!rssi_inst_plausible(-128));
+        assert!(!rssi_inst_plausible(-126));
+        // Anything above the receiver's own ceiling is not a floor.
+        assert!(!rssi_inst_plausible(-19));
+        assert!(!rssi_inst_plausible(-1000));
     }
 
     #[test]

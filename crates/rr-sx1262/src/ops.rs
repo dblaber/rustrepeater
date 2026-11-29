@@ -64,6 +64,17 @@ pub const OP_GET_IRQ_STATUS: u8 = 0x12;
 pub const OP_CLEAR_IRQ_STATUS: u8 = 0x02;
 pub const OP_GET_RX_BUFFER_STATUS: u8 = 0x13;
 pub const OP_GET_PACKET_STATUS: u8 = 0x14;
+/// `GetRssiInst` — the instantaneous signal level at the front end *right now*,
+/// not the level of the last packet (`0x14`). This is the only read on this chip
+/// that can answer "how loud is the idle air".
+///
+/// **Unproven on this clone.** It is in the datasheet and in RadioLib
+/// (`GetRssiInst`), and the neighbouring unaddressed Get* reads (0x13/0x14) are
+/// implemented once meshtasticd framing is used (§1.3-16), but this bench has
+/// caught us assuming an opcode before — GetVersion `0x01` is absent (fact 7).
+/// `rr-spike --noise` is the probe that settles it; until someone runs it, every
+/// caller must treat a zero or out-of-range answer as "no sample".
+pub const OP_GET_RSSI_INST: u8 = 0x15;
 pub const OP_GET_ERROR_STATUS: u8 = 0x17;
 pub const OP_GET_STATUS: u8 = 0xC0;
 pub const OP_GET_VERSION: u8 = 0x01;

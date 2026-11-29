@@ -303,6 +303,18 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
      real and answers `is_rx_mode` false afterwards, which is what makes the rule
      testable offline (`a_radio_that_left_rx_is_armed_again`).
 
+ 38. **`GetRssiInst` (`0x15`) works, and its answer is only a level in RX**
+     (2026-11-29; = AGENTS.md fact 43). `rr-spike --noise 30`: 30/30 in-RX reads
+     plausible (raw `0xac`–`0xb0` = −86…−88 dBm on idle 906.875 MHz air), and the
+     three reads taken after the chip had left RX answered raw `0xff` (−127 dBm),
+     which the gate rejects. So the opcode exists on this clone, and the failure
+     mode is not "unimplemented" but "read in the wrong mode" — the fact-37
+     pattern again. The driver returns the raw byte; `rssi_inst_plausible`
+     (−125…=−20 dBm) is what decides, so a zero byte (an absent opcode) and a
+     −127 (outside RX) both become *no sample* rather than a floor. Long-form,
+     with the measured floors (−84 / −98 dBm) and their margin over thermal:
+     `docs/low-level-radio.md` §13.
+
 ---
 
 ## 2. What "multiple frequencies" means here — operating models
@@ -383,7 +395,9 @@ web (axum: REST + WS + static SPA)      cli (local)      mqtt (later)
 ```toml
 [device]
 name = "rustrepeater"
-role = "router"            # meshtastic role; meshcore advert type repeater
+role = "client"            # meshtastic role (default; router | router_late are the
+                           # early-window / late-window-with-keep options); meshcore
+                           # advert type repeater
 
 [[radio]]
 id = "local"
@@ -953,10 +967,20 @@ under it started 2026-11-24)*
   - **The scan loop owns the radio**: no handler touches the chip. `send` and
     `shutdown` park requests; `apply` writes the file (backup + atomic rename)
     and answers `restart_required` instead of pretending to retune a live run.
-  - **Auth is a bearer token, not JWT** (documented deviation — a single-tenant
-    local daemon has no session to issue). `Config::validate` refuses a non-loopback
-    `listen` with no token; `?token=` is accepted for the WS handshake; the
-    comparison is constant-time; `/` and `/openapi.json` stay public.
+  - **Auth is two shared credentials, not JWT** (documented deviation — a
+    single-tenant local daemon has no session to issue): the **admin password**
+    (`[web] admin_password_hash` — an Argon2id PHC string that
+    `rustrepeater passwd <config.toml>` computes and writes — or
+    `admin_password_env`/`admin_password`), offered as HTTP Basic with the user
+    `admin` or empty, and the **bearer token** (`[web] token`/`token_env`). Either
+    one opens `/api/*`, neither is required, and a listener that holds neither
+    answers every request and ignores any credential offered to it. `?token=` and
+    `?auth=` are accepted only on a request that asks to upgrade the websocket;
+    a secret is compared in constant time (`ct_eq`) or verified as an Argon2id hash,
+    and `/` and `/openapi.json` stay public. A
+    `listen` outside loopback with no credential is a startup **warning**, not a
+    refusal — a credential over cleartext authenticates without encrypting, so it
+    was never what made a LAN bind safe.
   - **Secrets never leave**: redaction is by key-name substring (`psk`, `secret`,
     `token`, `password`, `private`, …) over the *file*, so it over-redacts rather
     than leak; `[mc_advertise] key` is a path and stays. `apply` refuses
@@ -974,8 +998,12 @@ under it started 2026-11-24)*
     router (no 404) while a wrong verb is 405.
   - Smoke-tested against a `backend = "sim"` run: status/packets/nodes/send,
     redaction, `secret_loss` refusal + override, a raw-handshake websocket (hello,
-    live event, `since=` backlog, kind filter), token 401/200, and the
-    non-loopback refusal at startup. Reference: `docs/web-api.md`.
+    live event, `since=` backlog, kind filter). The gate itself is graded by router
+    tests — `a_token_gates_the_api_and_not_the_docs`,
+    `the_admin_password_is_a_credential_on_its_own`,
+    `basic_accepts_the_admin_user_and_nothing_else`,
+    `a_query_credential_is_honoured_on_a_websocket_upgrade_only`. Reference:
+    `docs/web-api.md`.
 - **SPA landed 2026-11-27** (`ui/`): Vite + React + TypeScript, hand-rolled CSS
   design system, no component kit, no router library. `build.rs` copies
   `ui/dist` into `OUT_DIR` and `web/assets.rs` embeds it with `rust-embed` —
@@ -989,8 +1017,11 @@ under it started 2026-11-24)*
   `lag`/`truncated`), `/nodes` (neighbours), `/tx` (send, monitor→409, honest
   shutdown), `/config` (effective plan read-only; a paste-a-candidate TOML editor
   with validate + apply + restart_required — never a round-trip of the redacted
-  file). The token lives in `localStorage`, sent as a bearer header on REST and
-  as `?token=` on the WS handshake, to the same origin only.
+  file). Credentials live where their lifetime belongs — the admin password in
+  `sessionStorage` (`rustrepeater.auth`, so a closed tab forgets it), the bearer
+  token in `localStorage` (`rustrepeater.token`) — sent as an `Authorization`
+  header on REST and as `?auth=`/`?token=` on the WS handshake only, to the same
+  origin only.
 - **Snoop + metrics + the air pulse landed 2026-11-28.** `/api/snoop` and
   `/api/snoop/events` are a second, larger ring (`SNOOP_CAP = 5000`) of
   **structured** decode records — airframe, slot, channel hash and (once a key

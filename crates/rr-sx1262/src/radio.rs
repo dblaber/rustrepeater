@@ -100,6 +100,24 @@ fn bw_byte(bw_khz: u32) -> Result<u8> {
     })
 }
 
+/// The range a `GetRssiInst` reading has to fall in to be believed.
+///
+/// The chip's own range is 0..=−127 dBm, so anything ≥ 0 dBm is not a level —
+/// it is a zero byte, which is what an unimplemented opcode answers with after
+/// the `[11 00 00]` spacer, and what a chip sitting outside RX answers with too.
+/// The top of the accepted band is −20 dBm rather than −1 dBm because a real
+/// idle-air floor at a sub-GHz receiver is tens of dB below that; a reading at
+/// −2 dBm is a stuck or absent register, not a loud channel. The bottom is
+/// −125 because the datasheet's own sensitivity floor for the widest settings is
+/// above it, so a lower number is a read artifact.
+///
+/// This is a *plausibility* gate, not a validity proof: it exists so that an
+/// absent opcode shows up as "no samples" (which the API says out loud) instead
+/// of a floor of 0 dBm on a dashboard.
+pub fn rssi_inst_plausible(dbm: i16) -> bool {
+    (-125..=-20).contains(&dbm)
+}
+
 #[derive(Debug)]
 pub struct Sx1262<B: LoraBus> {
     bus: B,
@@ -515,6 +533,32 @@ impl<B: LoraBus> Sx1262<B> {
     pub fn error_status(&mut self) -> Result<u16> {
         let d = self.cmd_read(OP_GET_ERROR_STATUS, &[], 4)?;
         Ok(u16::from_be_bytes([d[2], d[3]]))
+    }
+
+    /// Instantaneous RSSI at the front end **right now** (`GetRssiInst` `0x15`,
+    /// read 1), meshtasticd-framed like every other unaddressed Get*: `[11 00
+    /// 00]` spacer, then exactly `out+read+1` IN bytes (§1.3-16). `RssiInst` is
+    /// `-dBm * 2`, the same encoding as `RssiPkt`.
+    ///
+    /// Unlike [`Self::packet_status`] this is a measurement of *the channel*, not
+    /// of a packet: called while the chip sits in RX with nothing arriving it is
+    /// the closest thing this part has to a noise-floor read. It is only
+    /// meaningful **in RX** — outside RX the register holds whatever the last
+    /// reception left there, or zero — and the opcode itself is unproven on this
+    /// clone (see [`OP_GET_RSSI_INST`]), so callers must range-check the answer
+    /// and treat anything else as no sample. Use [`rssi_inst_plausible`].
+    pub fn get_rssi_inst(&mut self) -> Result<i16> {
+        Ok(-(i16::from(self.get_rssi_inst_raw()?)) / 2)
+    }
+
+    /// The same read, undecoded. A lab probe needs the raw byte: `0x00` is what
+    /// an unimplemented opcode answers after the spacer, and it is also what a
+    /// genuinely 0 dBm front end would answer, and the only way to tell those
+    /// from a real floor is to see the byte beside the mode it was read in.
+    pub fn get_rssi_inst_raw(&mut self) -> Result<u8> {
+        self.md_spacer()?;
+        let d = self.cmd_read(OP_GET_RSSI_INST, &[], 1)?;
+        Ok(d[0])
     }
 
     pub fn write_register(&mut self, addr: u16, val: &[u8]) -> Result<()> {

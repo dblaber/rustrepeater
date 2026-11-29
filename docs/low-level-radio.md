@@ -620,6 +620,45 @@ Rules for this bench:
 
 ---
 
+### `GetRssiInst` (opcode `0x15`) — the idle-air floor, and when its answer is not a level (2026-11-29)
+
+This is the only thing on the chip that answers *"how loud is the air with
+nothing addressed to me"* — `GetPacketStatus` (0x14) answers only about a frame
+that completed, and the register mirrors in the list above are stale. Measured on
+the bench with `rr-spike --noise 30`, after the noise slice had already landed
+(the API refuses to publish a number nobody has measured on this chip):
+
+| chip state | raw byte | `−raw/2` | verdict |
+| --- | --- | --- | --- |
+| RX (`status 0x52`, mode `0x50`), idle air at 906.875 MHz SF11/250 | `0xac`–`0xb0` | −86 … −88 dBm | the floor: 30/30 reads, ±1 dB |
+| STBY_RC (`status 0x22`) | `0xff` | −127 dBm | **rejected** — no receiver floor is there |
+| a clone that did not implement the opcode | `0x00` | 0 dBm | **rejected** — a zero byte is what the `[11 00 00]`-framed read answers with when nothing drives MISO |
+
+Framing is the same as every other unaddressed read (§1.3-16): the `[11 00 00]`
+spacer and exactly `out + read + 1` IN bytes, data at `miso[2]`. It is a real
+opcode on this clone — the 2026-11-22 lesson that we have "assumed an opcode
+before" is why the driver returns the *raw byte* (`get_rssi_inst_raw`) and the
+plausibility gate is a separate function (`rr_sx1262::rssi_inst_plausible`,
+accepting −125 …= −20 dBm) rather than an `unwrap` on a hope.
+
+What the daemon does with it (`[relay]` scan, both modes): at most one read per
+second, **only on a poll with no frame event pending** (fact 37 — it must never
+delay a buffer read) and only while `is_rx_mode()` says the chip is in RX. A read
+that fails or lands outside the band is **no sample**; it is counted separately
+and `/api/noise` prints the rejected count, so an absent opcode shows up as
+`source: "unavailable"` with a number of rejected reads instead of a floor of
+0 dBm on a dashboard. A read taken in the instant a preamble arrives is a *signal*
+sample and stays plausible, which is why the reported floor is the **median**, not
+the mean, of the window.
+
+Measured through the running daemon (`GET /api/noise`, this antenna, no frame
+pending): `longfast` −84 dBm (min −85, one −55 that is a frame arriving),
+`meshcore-us` −98 dBm. Against the arithmetic thermal floor
+(`−174 dBm/Hz + 10·log10(bw)`: −120.0 dBm at 250 kHz, −126.1 dBm at 62.5 kHz) that
+is ~36 dB and ~28 dB up, which is this front end's noise figure plus whatever the
+environment is contributing — nothing here separates the two, and the API says so
+instead of naming a cause.
+
 ## 14. Protocol-level parameter sets (this bench)
 
 ### Meshtastic LongFast (working)

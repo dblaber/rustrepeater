@@ -39,7 +39,7 @@ use rr_sx1262::{BusError, LoraBus, Pin};
 
 mod chip;
 
-pub use chip::{Airframe, Mode};
+pub use chip::{Airframe, Mode, NOISE_FLOOR_DBM};
 
 /// How one simulated board is wired into a medium.
 #[derive(Debug, Clone)]
@@ -230,6 +230,34 @@ impl Medium {
         match self.lock().get_mut(node) {
             Some(n) => {
                 n.channel_busy = busy;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Harness hook: move one board's idle-air level, i.e. what its
+    /// `GetRssiInst` answers while it sits in RX with nothing arriving. Default
+    /// [`chip::NOISE_FLOOR_DBM`].
+    pub fn set_noise_floor(&self, node: usize, dbm: i8) -> bool {
+        match self.lock().get_mut(node) {
+            Some(n) => {
+                n.noise_floor_dbm = dbm;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Harness hook: pretend this clone does not implement `GetRssiInst`, so the
+    /// read answers zero bytes in every mode. Fact 7 (GetVersion is absent here)
+    /// is the reason this hook exists: the honest failure of an assumed opcode is
+    /// "the daemon has no floor to show", and that has to be tested, not hoped
+    /// for. Another harness lie, like [`Self::set_channel_busy`].
+    pub fn set_rssi_inst_absent(&self, node: usize, absent: bool) -> bool {
+        match self.lock().get_mut(node) {
+            Some(n) => {
+                n.rssi_inst_absent = absent;
                 true
             }
             None => false,
