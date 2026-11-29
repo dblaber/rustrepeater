@@ -1,0 +1,253 @@
+/* The `[mqtt]` card (`components/MqttPanel.tsx`).
+ *
+ * Every class here is `mqtt-`-prefixed: styles.css is global and a local element
+ * that borrows a single-word class inherits a layout it was never meant to have
+ * (the histogram's `.empty` is the cautionary tale in AGENTS.md). Colours are the
+ * tokens styles.css already defines; this file invents none.
+ *
+ * The card has two subjects and the layout keeps them visibly apart: the live
+ * strip at the top is the **run** (what the publisher thread reported), the form
+ * below is the **file** (what a restart will arm). A single surface for both is
+ * how a page ends up implying that saving a field moved the socket.
+ */
+
+.mqtt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ── the run ─────────────────────────────────────────────────────────────── */
+
+.mqtt-live {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.mqtt-live-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* The topic root is the value an operator actually subscribes to, so it is set in
+   mono at reading size rather than shrunk into a badge. */
+.mqtt-topic {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.mqtt-live .n,
+.mqtt-outcome .n {
+  margin: 0;
+  max-width: 65ch;
+}
+
+.mqtt-skips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+/* ── the file ────────────────────────────────────────────────────────────── */
+
+.mqtt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+/* The two switches are the fields with consequences, so they are boxes with the
+   behaviour spelled out underneath, not a tick in a margin. */
+.mqtt-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: filter 160ms ease-out;
+}
+
+.mqtt-check:hover {
+  filter: brightness(1.12);
+}
+
+.mqtt-check:active {
+  transform: scale(0.96);
+}
+
+.mqtt-check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--teal);
+  flex: none;
+}
+
+.mqtt-check > span:first-of-type {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.mqtt-check > .mqtt-sub {
+  display: block;
+  flex-basis: 100%;
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  max-width: 65ch;
+}
+
+/* A label that wraps a control uppercases everything inside it (`label.field`),
+   so the value you type is reset to normal casing here rather than in the field. */
+.mqtt-grid .field input,
+.mqtt-grid .field select,
+.mqtt-pw .field input {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 14px;
+  font-weight: 400;
+  min-height: 44px;
+}
+
+.mqtt-grid .field > span:first-child,
+.mqtt-pw .field > span:first-child {
+  text-transform: uppercase;
+}
+
+.mqtt-key-note {
+  color: var(--dim);
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-width: 65ch;
+}
+
+.mqtt-key-note.warn {
+  color: var(--amber);
+}
+
+/* "The file does not state this key." The tag is the difference between a value
+   the operator chose and one the build supplied, and a form that cannot say which
+   is a form that quietly rewrites the file on the next Save. */
+.mqtt-unstated {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-style: normal;
+  letter-spacing: 0.06em;
+  text-transform: none;
+}
+
+.mqtt-key-note code,
+.mqtt-outcome code,
+.mqtt-live code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+/* The password row is its own strip: the one value this page writes and never
+   reads should not sit in the same grid as the fields it can be read back in. */
+.mqtt-pw {
+  display: grid;
+  grid-template-columns: minmax(0, 320px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  padding: 14px 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.mqtt-pw-side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+  padding-top: 22px;
+}
+
+.mqtt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mqtt-foot-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mqtt-foot .mqtt-sub,
+.mqtt-skips .mqtt-sub {
+  color: var(--dim);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.mqtt-outcome {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mqtt-chips {
+  margin-top: 8px;
+}
+
+.mqtt-foot-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dim);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  max-width: 65ch;
+}
+
+@media (max-width: 720px) {
+  .mqtt-grid,
+  .mqtt-pw {
+    grid-template-columns: 1fr;
+  }
+
+  .mqtt-pw-side {
+    padding-top: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mqtt-check:hover {
+    filter: none;
+  }
+
+  .mqtt-check:active {
+    transform: none;
+  }
+}

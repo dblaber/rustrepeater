@@ -125,6 +125,138 @@ export interface SlotRow {
  * `fabric` from it, which wasted the only endpoint that answers "what is this
  * run actually doing" (dwell, role, LBT, relay policy, channel hashes).
  */
+/** `mqtt.format` — `"firmware"` puts Meshtastic-shaped binary protobuf on
+ * `<root>/2/e/…` (the official-client shape); `"json"` is this daemon's own
+ * one-document-per-line JSON rows. */
+export type BusFormat = "firmware" | "json";
+
+/** Frames the shape in use could not put on the bus, by reason — `meshcore`,
+ * `no_gateway_id`, `no_channel_name`, `no_ciphertext`, `not_decrypted`,
+ * `ring_wrap`. **Sparse**: a reason that has not happened is absent, not zero,
+ * because `meshcore: 0` would read as a claim that no MeshCore air was scanned. */
+export type BusSkips = Record<string, number>;
+
+/** Every key the **file** writes, verbatim. `null`/absent means the file does
+ * not state the key and the build's default is what the run gets, so the page
+ * shows the derived value from [`BusNow`] beside whether the file says it.
+ *
+ * A read side with no secret: `url` is the parsed `mqtt://host:port` (or
+ * `{unparseable: true}`, which is a refusal waiting at startup), never the
+ * file's text, and `password` is only ever a presence and a length. */
+export interface MqttFile {
+  enabled?: boolean;
+  url?: string | { unparseable: boolean };
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: { set: boolean; len: number } | null;
+  password_env?: string;
+  client_id?: string;
+  topic_root?: string;
+  format?: string;
+  encryption?: boolean;
+  gateway_id?: string;
+  qos?: number;
+  keepalive_s?: number;
+  status_interval_s?: number;
+  metrics_interval_s?: number;
+  plaintext?: boolean;
+}
+
+/** A row about the bus. `/api/status`'s `mqtt` describes the **run**; the two
+ * previews from `POST /api/config/mqtt` describe **the file**, where
+ * `configured` means "the file asks for a bus" and `connected` is false because
+ * a file has no socket — and whose `note` says exactly that.
+ *
+ * `configured` and `connected` are two fields and not one badge, because a file
+ * with no `[mqtt]` and a broker that refuses a CONNACK both publish nothing and
+ * only the first is finished. */
+export interface BusNow {
+  configured: boolean;
+  connected: boolean;
+  note?: string;
+  /** `host:port`. */
+  broker?: string;
+  client_id?: string;
+  /** Includes the per-radio level a `[[radios]]` fabric inserts, so this is the
+   * root rows actually go to, not the one in the file. */
+  topic_root?: string;
+  qos?: number;
+  keepalive_s?: number;
+  status_interval_s?: number;
+  metrics_interval_s?: number;
+  /** Whether decoded message text goes on the bus — the one field that changes
+   * what leaves the building, so it is stated rather than implied. */
+  plaintext?: boolean;
+  /** The bus shape: `"firmware"` is a binary `ServiceEnvelope` per heard
+   * Meshtastic frame on `<root>/2/e/…`, `"json"` is this daemon's own rows. */
+  format?: BusFormat;
+  /** Firmware's `encryption_enabled`: on puts frames up as the ciphertext they
+   * arrived with, off publishes only a frame this daemon could open. */
+  encryption?: boolean;
+  /** The node id the uplink topics end with. Absent is a real answer with a
+   * consequence: a firmware-shaped run with no gateway publishes no frames. */
+  gateway?: string | null;
+  /** Unix seconds of the current connection; absent while nothing is up. */
+  since_epoch?: number;
+  /** PUBLISHes written to the broker's socket — not a rate, not what the broker
+   * forwarded, and not acknowledged unless `[mqtt] qos = 1`. */
+  publishes?: number;
+  /** Why nothing is publishing, including the reconnect delay being slept. */
+  last_error?: string;
+  /** Frames this run holds that the shape in use cannot carry, by reason.
+   * **Sparse**: a reason that has not happened is absent, not zero. */
+  skipped?: BusSkips;
+  /** A preview only: one topic this shape would publish. */
+  example_topic?: string | null;
+  /** A preview only, and a sentence rather than a count, because `publishes` is
+   * a number on `/api/status` and one name with two types is how a dashboard
+   * starts printing `NaN`. */
+  publishes_note?: string;
+  /** Where the credential comes from: `[mqtt] password`, an env var's **name**,
+   * or nowhere. Never the value. */
+  password_source?: string;
+}
+
+/** The `[mqtt]` values the page sends. Every key is optional: a field that is
+ * absent keeps the file's value, which is how a password already in the file
+ * stays alone. `password: ""` removes it. */
+export interface MqttWrite {
+  enabled?: boolean;
+  url?: string;
+  client_id?: string;
+  topic_root?: string;
+  gateway_id?: string | null;
+  format?: BusFormat;
+  encryption?: boolean;
+  qos?: number;
+  keepalive_s?: number;
+  status_interval_s?: number;
+  metrics_interval_s?: number;
+  plaintext?: boolean;
+  password?: string;
+}
+
+/** What `POST /api/config/mqtt` did. */
+export interface MqttWriteResult {
+  written: boolean;
+  backup?: string;
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean;
+  diff?: string;
+  new_toml?: string;
+  warnings?: string[];
+  /** The route's one-line caveat when it has one — a gateway id it could not
+   * resolve, a file that differs from the run. Absent when there is nothing to
+   * add to what the other fields already say. */
+  note?: string;
+  /** The run's row — unchanged, because the write does not touch it. */
+  bus_now?: BusNow;
+  mqtt_file: MqttFile;
+  effective: BusNow;
+}
+
 export interface Effective {
   device: { name: string; node_id: string | null };
   radios: string[];
@@ -137,6 +269,9 @@ export interface Effective {
   /** The same facts read from the file on disk — what the editor must show,
    * because the key edit already wrote the file. Null with no file to read. */
   channels_file: ChannelRow[] | null;
+  /** The file's `[mqtt]` table for the same reason: the bus edit writes the
+   * file, so the form is the file's, not the run's. Null with no file. */
+  mqtt_file?: MqttFile | null;
   scan: string;
   cad: EffectiveCad | null;
   /** The published default keys this run arms for RX, one half per airframe.
@@ -348,6 +483,20 @@ export interface BusView {
    * reconnect on purpose: after a green badge the question is still what was
    * wrong. */
   last_error?: string;
+  /** The payload shape on the wire: `"firmware"` is a Meshtastic client's
+   * binary `ServiceEnvelope` under `<root>/2/e/…`, `"json"` is this daemon's
+   * own documents. Optional because a daemon older than it answers nothing. */
+  format?: BusFormat;
+  /** Whether an encrypted Meshtastic frame goes up as the ciphertext it was
+   * heard with — firmware's `encryption_enabled` switch. */
+  encryption?: boolean;
+  /** The gateway id the envelope rows carry, which is also the node id in
+   * their topic. Absent means a run that cannot name itself and therefore
+   * publishes nothing on `2/e/`. */
+  gateway?: string;
+  /** Frames this daemon holds that the shape in use cannot carry, by reason.
+   * **Sparse**: a reason that has not happened is absent, not zero. */
+  skipped?: BusSkips;
 }
 
 export interface Status {
@@ -1025,4 +1174,25 @@ export async function postNodeInfoWrite(
     token,
   );
   return unwrap(parsed) as NodeInfoWriteResult;
+}
+
+/**
+ * One `[mqtt]` write. JSON only, and there is deliberately **no `action`**: an
+ * omitted field keeps the file's value, so the only way a key moves is that the
+ * operator moved it — which is also how a password the file already holds stays
+ * alone. `password: ""` removes the key; `password` absent keeps it.
+ *
+ * Gated by `[web] key_edits` because the body can carry a broker credential: a
+ * peer that is not loopback gets `403 not_loopback`. The answer is a file write —
+ * `restart_required`, never a live reload — and `new_toml`/`diff` are present for
+ * curl and deliberately not rendered by the dashboard, which must not paint server
+ * text that contains the key line.
+ */
+export async function postMqtt(token: string | null, body: MqttWrite): Promise<MqttWriteResult> {
+  const parsed = await raw(
+    "/api/config/mqtt",
+    { method: "POST", body: JSON.stringify(body) },
+    token,
+  );
+  return unwrap(parsed) as MqttWriteResult;
 }

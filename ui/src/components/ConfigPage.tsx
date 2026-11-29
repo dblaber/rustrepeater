@@ -3,6 +3,7 @@ import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, CheckCircle2
 import { get, post, ApiError, type ChannelRow } from "../api";
 import { useToken } from "../context/TokenContext";
 import { usePoll } from "../hooks/usePoll";
+import { MqttPanel } from "./MqttPanel";
 import { freqMHz } from "../format";
 
 interface EffectivePlan {
@@ -76,7 +77,7 @@ export function ConfigPage() {
   const [editor, setEditor] = useState("");
   const [result, setResult] = useState<{ kind: "idle" | "ok" | "err"; title: string; msg?: string; warnings?: string[] }>({ kind: "idle", title: "" });
   const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
-  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, slots: true, editor: true });
+  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, slots: true, bus: true, editor: true });
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
 
   const runValidate = async () => {
@@ -196,6 +197,16 @@ export function ConfigPage() {
             ))}
           </tbody>
         </table>
+      </Section>
+
+      <Section title="Message bus" open={open.bus} onToggle={() => toggle("bus")}>
+        <p className="n" style={{ marginTop: 0 }}>
+          The broker this host publishes to, as the <b>file</b> has it, beside what the <b>run</b>
+          reports. Writing it rewrites <code>[mqtt]</code> on disk and answers{" "}
+          <code>restart_required</code>: the scan loop owns the socket, and no HTTP request retunes
+          a live publisher.
+        </p>
+        <MqttPanel matchesRunning={data.matches_running} onWritten={refresh} />
       </Section>
 
       <Section title="Candidate editor" open={open.editor} onToggle={() => toggle("editor")}>
