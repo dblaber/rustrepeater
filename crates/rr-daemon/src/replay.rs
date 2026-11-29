@@ -37,7 +37,7 @@ use crate::server::Shared;
 /// the radio.
 pub struct Session {
     cfg: Config,
-    chan: Option<(String, u8, Vec<u8>)>,
+    keys: Vec<crate::config::MtKey>,
     mc_chans: Vec<engine::McChan>,
     run: engine::Run,
     sink: Shared,
@@ -84,14 +84,10 @@ impl Session {
                 }
             ));
         }
-        let chan = match &cfg.channel {
-            Some(c) => {
-                let psk = c.psk()?;
-                let h = rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk);
-                Some((c.name.clone(), h, psk))
-            }
-            None => None,
-        };
+        // The same RX keyring the scan loop builds, so a capture is graded the
+        // way the air would be: `[channel]`, plus firmware's published default
+        // key unless `[relay] default_channel = false`.
+        let keys = cfg.mt_keyring()?;
         let mc_chans = engine::mc_channels(&cfg)?;
         let mut run = engine::Run::new(&cfg);
         // `[mc_relay] path_hash = "auto"` resolves to our identity's public-key
@@ -108,7 +104,7 @@ impl Session {
         // The harness prints the captured lines itself (to `out`).
         sink.set_quiet(true);
         Ok(Self {
-            chan,
+            keys,
             mc_chans,
             sink,
             run,
@@ -147,7 +143,7 @@ impl Session {
             engine::RxEv {
                 cfg: &self.cfg,
                 monitor: self.monitor,
-                chan: self.chan.as_ref(),
+                keys: &self.keys,
                 mc_chans: &self.mc_chans,
                 sink: Some(&self.sink),
                 slot,
@@ -207,6 +203,23 @@ impl Session {
 
     pub fn stats(&self) -> &engine::Stats {
         &self.run.stats
+    }
+
+    /// The snoop rows this session has produced, newest last. The decode path
+    /// decides what a row says about a channel, and the printed line is not
+    /// enough to assert it: `channel`, `decoded` and `tried_default` are the
+    /// fields the WebUI renders, and a frame that decrypted with firmware's
+    /// published key must be labelled as that rather than as the operator's own
+    /// channel. Test-only: nothing outside this module reads the replay's ring.
+    #[cfg(test)]
+    pub fn snoop(&self, n: usize) -> Vec<crate::server::SnoopEntry> {
+        let f = crate::server::SnoopFilter {
+            since: None,
+            n,
+            ..Default::default()
+        };
+        let (rows, _, _) = self.sink.snoop_rows(&f);
+        rows
     }
 }
 
@@ -732,6 +745,294 @@ mc_shift = {mc_shift}
             !lines.iter().any(|l| l.contains("shift")),
             "mc_shift = false must grant nothing: {lines:#?}"
         );
+    }
+
+    /// One Meshtastic slot, nothing armed but what the test adds — the shape
+    /// these decode tests need, because every question here is about *which key*
+    /// opened a frame, not about relaying. `extra` is appended after the
+    /// `[relay]` table, so it may be more `[relay]` keys or a new table.
+    fn cfg_mt(extra: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+[device]
+name = "test"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[relay]
+seen_ttl_s = 600
+{extra}
+"#
+        ))
+        .expect("parses")
+    }
+
+    /// A broadcast frame as a peer sends it: header stamped with the hash of
+    /// (`name`, `psk`), payload encrypted with `psk`.
+    fn mt_frame(psk: &[u8], name: &[u8], msg: &str) -> Vec<u8> {
+        use rr_meshtastic::crypto::{channel_hash, data_packet, encrypt_channel};
+        use rr_meshtastic::{RadioHeader, BROADCAST};
+        let payload = encrypt_channel(psk, 0xC7E9_E1AF, 0x51, &data_packet(1, msg.as_bytes()));
+        let h = RadioHeader {
+            to: BROADCAST,
+            from: 0xC7E9_E1AF,
+            id: 0x51,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: channel_hash(name, psk),
+            next_hop: 0,
+            relay_node: 0x44,
+        };
+        let mut f = h.encode().to_vec();
+        f.extend_from_slice(&payload);
+        f
+    }
+
+    /// The feature the operator asked for: **the public channel decodes with no
+    /// configuration**. `ch=08` is firmware's published PSK #1 under the name
+    /// `LongFast`, and the name never travels on air, so the hash alone would
+    /// otherwise be unreadable to us. Verified against live air (every frame this
+    /// bench hears is `ch=08`, and all of them open with #1), then pinned here.
+    #[test]
+    fn the_published_default_key_reads_a_channel_we_could_not_predict() {
+        use rr_meshtastic::crypto::DEFAULTPSK;
+        let mut s = Session::new(cfg_mt("")).unwrap();
+        let frame = mt_frame(&DEFAULTPSK, b"LongFast", "public air");
+        let lines = s.inject(0, "mt", &frame);
+        assert!(
+            lines.iter().any(|l| l.contains("dec portnum=1")),
+            "{lines:#?}"
+        );
+        let rows = s.snoop(10);
+        let row = rows.last().expect("the frame is in the snoop ring");
+        assert!(row.decoded);
+        assert_eq!(row.channel.as_deref(), Some("default #1"));
+        assert_eq!(
+            row.channel_hash,
+            Some(0x08),
+            "the hash this bench actually hears"
+        );
+        assert!(
+            !row.tried_default,
+            "it opened, so there is nothing to say about it"
+        );
+    }
+
+    /// The other half of that decision, and the one that keeps a secret a secret:
+    /// a key the **operator typed** is never tried against a hash it does not
+    /// produce. A channel name is not on air, so trying every key against every
+    /// frame would turn the operator's PSK into an oracle for strangers' traffic
+    /// — and cost CPU on every frame — for no information they can act on.
+    #[test]
+    fn an_operators_own_key_is_never_tried_against_a_strangers_hash() {
+        let psk = [0x2Au8; 16];
+        // The frame *is* encrypted with that key, on a hash the key does not
+        // produce for its configured name — exactly what a fast-path-miss looks
+        // like for a private key.
+        let mut s = Session::new(cfg_mt(
+            "[channel]\nname = \"dmb\"\npsk_b64 = \"KioqKioqKioqKioqKioqKg==\"\n",
+        ))
+        .unwrap();
+        let frame = {
+            use rr_meshtastic::crypto::{data_packet, encrypt_channel};
+            use rr_meshtastic::{RadioHeader, BROADCAST};
+            let payload = encrypt_channel(&psk, 0xC7E9_E1AF, 0x52, &data_packet(1, b"private"));
+            let h = RadioHeader {
+                to: BROADCAST,
+                from: 0xC7E9_E1AF,
+                id: 0x52,
+                hop_limit: 3,
+                hop_start: 3,
+                // Not `channel_hash(b"dmb", psk)`: a different channel, same key.
+                channel_hash: 0x99,
+                next_hop: 0,
+                relay_node: 0x44,
+            };
+            let mut f = h.encode().to_vec();
+            f.extend_from_slice(&payload);
+            f
+        };
+        let lines = s.inject(0, "mt", &frame);
+        assert!(
+            !lines.iter().any(|l| l.contains("dec ")),
+            "a private key must not be spent guessing: {lines:#?}"
+        );
+        let row = s.snoop(10).last().cloned().expect("a snoop row");
+        assert!(!row.decoded);
+        assert!(
+            row.tried_default,
+            "the published key WAS tried, and the row has to say so: {row:?}"
+        );
+    }
+
+    /// `[relay] default_channel = false` is the whole opt-out: the same frame
+    /// that decoded a moment ago is now opaque, and the row does **not** claim
+    /// the default key was tried, because it was not. (`extra` lands inside the
+    /// still-open `[relay]` table, which is why this reads as a bare key.)
+    #[test]
+    fn default_channel_off_stops_the_published_key_being_tried() {
+        use rr_meshtastic::crypto::DEFAULTPSK;
+        let mut s = Session::new(cfg_mt("default_channel = false\n")).unwrap();
+        let lines = s.inject(0, "mt", &mt_frame(&DEFAULTPSK, b"LongFast", "public air"));
+        assert!(
+            !lines.iter().any(|l| l.contains("dec ")),
+            "the switch must actually close it: {lines:#?}"
+        );
+        let row = s.snoop(10).last().cloned().expect("a snoop row");
+        assert!(!row.decoded);
+        assert!(!row.tried_default, "nothing was tried: {row:?}");
+    }
+
+    /// When the operator's `[channel]` *is* PSK #1, the frame is labelled with
+    /// **their** name. The built-in row is suppressed rather than shadowing it,
+    /// because `default #1` would be a vaguer answer about a frame we can name.
+    #[test]
+    fn a_configured_default_key_names_the_frames_it_opens() {
+        use rr_meshtastic::crypto::DEFAULTPSK;
+        let mut s =
+            Session::new(cfg_mt("[channel]\nname = \"public\"\npsk_b64 = \"AQ==\"\n")).unwrap();
+        let lines = s.inject(
+            0,
+            "mt",
+            &mt_frame(&DEFAULTPSK, b"public", "named by the file"),
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("dec portnum=1")),
+            "{lines:#?}"
+        );
+        let row = s.snoop(10).last().cloned().expect("a snoop row");
+        assert_eq!(row.channel.as_deref(), Some("public"));
+        assert!(row.decoded);
+    }
+
+    /// One MeshCore slot, nothing armed but what the test adds. The pair with
+    /// [`cfg_mt`] exists because the two airframes answer "which key opened this"
+    /// differently: a MeshCore group payload carries its channel hash as its own
+    /// first byte, so a key answers exactly one byte.
+    fn cfg_mc(extra: &str) -> Config {
+        toml::from_str(&format!(
+            r#"
+[device]
+name = "test"
+[radio]
+backend = "ch341"
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[relay]
+seen_ttl_s = 600
+{extra}
+"#
+        ))
+        .expect("parses")
+    }
+
+    /// A group text as a peer puts it on air: payload prefixed with the hash the
+    /// secret derives to, then the MAC, then the ciphertext — and the flood
+    /// header on the front, because that is what the scan loop parses.
+    fn mc_frame(secret: &[u8], sender: &str, text: &str) -> Vec<u8> {
+        use rr_meshcore::{build_flood_frame, channel::build_group_txt, PT_GRP_TXT};
+        build_flood_frame(
+            PT_GRP_TXT,
+            &build_group_txt(secret, sender, text, 1_700_000_000),
+        )
+    }
+
+    /// The MeshCore half of the feature: **the built-in group channel decodes
+    /// with no configuration**. Its secret is printed by MeshCore's own docs, and
+    /// unlike Meshtastic's default it needs no fallback in the decode path — the
+    /// payload names its own hash byte and the armed-channel loop already selects
+    /// on it, so this row is purely additive.
+    #[test]
+    fn the_meshcore_public_group_channel_decodes_with_no_config() {
+        use rr_meshcore::channel::{PUBLIC_CHANNEL_NAME, PUBLIC_SECRET};
+        let mut s = Session::new(cfg_mc("")).unwrap();
+        let lines = s.inject(0, "mc", &mc_frame(&PUBLIC_SECRET, "alice", "public mesh"));
+        assert!(
+            lines.iter().any(|l| l.contains("dec [Public]")),
+            "the built-in channel did not open: {lines:#?}"
+        );
+        let row = s.snoop(10).last().cloned().expect("a snoop row");
+        assert!(row.decoded, "{row:?}");
+        assert_eq!(row.channel.as_deref(), Some(PUBLIC_CHANNEL_NAME));
+        assert!(
+            row.tried_default,
+            "the row that opened it is the built-in one: {row:?}"
+        );
+    }
+
+    /// An operator who has written this key into `[[mc_channels]]` themselves has
+    /// named it, and their name beats `Public` — the same suppression the
+    /// Meshtastic half does, and the same reason: one key, one label.
+    #[test]
+    fn a_configured_meshcore_public_row_names_the_frames_it_opens() {
+        use rr_meshcore::channel::PUBLIC_SECRET;
+        let mut s = Session::new(cfg_mc(
+            "[[mc_channels]]\nname = \"public\"\nsecret_b64 = \"izOH6cXN6mrJ5e26oRXNcg==\"\n",
+        ))
+        .unwrap();
+        let lines = s.inject(0, "mc", &mc_frame(&PUBLIC_SECRET, "bob", "mine"));
+        assert!(
+            lines.iter().any(|l| l.contains("dec [public]")),
+            "the operator's row did not win: {lines:#?}"
+        );
+        let row = s.snoop(10).last().cloned().expect("a snoop row");
+        assert_eq!(row.channel.as_deref(), Some("public"));
+        assert!(
+            !row.tried_default,
+            "a row from the file opened it, not the built-in one: {row:?}"
+        );
+    }
+
+    /// A `#hashtag` row needs no key in the file, because MeshCore derives the
+    /// key from the name and publishes the derivation. This is the case where
+    /// `secret_b64` being optional earns its keep: the operator types a name.
+    #[test]
+    fn a_hashtag_channel_decodes_from_its_name_alone() {
+        use rr_meshcore::channel::hashtag_secret;
+        let mut s = Session::new(cfg_mc("[[mc_channels]]\nname = \"#lab\"\n")).unwrap();
+        let lines = s.inject(
+            0,
+            "mc",
+            &mc_frame(&hashtag_secret("#lab"), "carol", "derived not secret"),
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("dec [#lab]")),
+            "the derived key did not open: {lines:#?}"
+        );
+        let row = s.snoop(10).last().cloned().expect("a snoop row");
+        assert!(row.decoded);
+        assert_eq!(row.channel.as_deref(), Some("#lab"));
+        assert!(
+            !row.tried_default,
+            "a derived key is not the published default: {row:?}"
+        );
+    }
+
+    /// One flag, both airframes: `default_channel = false` closes MeshCore's
+    /// built-in group channel too, and the row stops claiming a key was tried.
+    #[test]
+    fn default_channel_off_stops_the_meshcore_public_key_too() {
+        use rr_meshcore::channel::PUBLIC_SECRET;
+        let mut s = Session::new(cfg_mc("default_channel = false\n")).unwrap();
+        let lines = s.inject(0, "mc", &mc_frame(&PUBLIC_SECRET, "dave", "opaque"));
+        assert!(
+            !lines.iter().any(|l| l.contains("dec ")),
+            "the switch must close this airframe as well: {lines:#?}"
+        );
+        let row = s.snoop(10).last().cloned().expect("a snoop row");
+        assert!(!row.decoded);
+        assert!(!row.tried_default, "nothing was armed: {row:?}");
     }
 
     #[test]

@@ -231,9 +231,18 @@ impl Web {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McChannel {
+    /// Group channel name. A `#hashtag` name is special in MeshCore: its key is
+    /// derived from the name itself, so a hashtag row may leave `secret_b64` out.
     pub name: String,
     /// Group secret as base64 (16 or 32 bytes).
-    pub secret_b64: String,
+    ///
+    /// May be omitted (or empty) for a `#hashtag` channel: firmware derives that
+    /// key as `sha256("#name")[..16]` and *publishes the derivation*
+    /// (`docs/companion_protocol.md`, "Channel Types"), so writing it into a
+    /// config file would be pretending a public fact is a secret. It is also
+    /// what a client puts on air when it shares the channel: the name.
+    #[serde(default)]
+    pub secret_b64: Option<String>,
 }
 
 /// MeshCore flood forwarding — **opt-in**, default off.
@@ -475,10 +484,30 @@ fn expand_home(p: &str) -> std::path::PathBuf {
 }
 
 impl McChannel {
+    /// True when the file holds no key for this row, so the key comes from the
+    /// channel *name* — a `#hashtag` channel. Nothing here is a secret, which is
+    /// exactly why the API may say so out loud.
+    pub fn is_derived(&self) -> bool {
+        self.secret_b64
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    }
+
     pub fn secret(&self) -> anyhow::Result<Vec<u8>> {
+        if self.is_derived() {
+            if !self.name.starts_with('#') {
+                anyhow::bail!(
+                    "mc_channels[{}].secret_b64 is missing: only a `#hashtag` channel may omit \
+                     it, because MeshCore derives that key from the name alone",
+                    self.name
+                );
+            }
+            return Ok(rr_meshcore::channel::hashtag_secret(&self.name).to_vec());
+        }
         use base64::Engine as _;
         let k = base64::engine::general_purpose::STANDARD
-            .decode(self.secret_b64.trim())
+            .decode(self.secret_b64.as_deref().unwrap_or("").trim())
             .map_err(|e| anyhow::anyhow!("mc_channels[{}].secret_b64: {e}", self.name))?;
         if k.len() != 16 && k.len() != 32 {
             anyhow::bail!("mc_channels secret must decode to 16 or 32 bytes");
@@ -492,20 +521,86 @@ impl McChannel {
 pub struct Channel {
     /// Channel name; XOR-hashed with the PSK to stamp the radio header.
     pub name: String,
-    /// PSK as base64 (16 or 32 bytes).
+    /// PSK as base64: a full 16- or 32-byte key, or the **one-byte short PSK
+    /// index** a client shows as "PSK #n" (`AQ==` is #1, the firmware default;
+    /// `Cw==` is #11). A short index is expanded exactly like firmware does —
+    /// that key ships in every firmware binary, so it is not a secret.
     pub psk_b64: String,
+}
+
+/// What `[channel] psk_b64` actually means, after firmware's own rules.
+#[derive(Debug, Clone)]
+pub struct Psk {
+    /// The AES key the air is encrypted with.
+    pub key: Vec<u8>,
+    /// `Some(n)` when the configured PSK was a one-byte short index — the key
+    /// is then one of firmware's *published* expansions, not a secret.
+    pub index: Option<u8>,
+    /// A sentence about the bytes we were handed (expanded from an index, or
+    /// zero-padded), for the startup line and the API: a peer that was given
+    /// half a key pads it the same way, so padding is what keeps the link
+    /// working — silently *not* padding is what would make us deaf.
+    pub note: Option<&'static str>,
 }
 
 impl Channel {
     pub fn psk(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(self.key()?.key)
+    }
+
+    /// Decode and expand the configured PSK the way `Channels::getKey` does
+    /// (references/firmware/src/mesh/Channels.cpp:270-300).
+    pub fn key(&self) -> anyhow::Result<Psk> {
         use base64::Engine as _;
-        let k = base64::engine::general_purpose::STANDARD
+        let raw = base64::engine::general_purpose::STANDARD
             .decode(self.psk_b64.trim())
             .map_err(|e| anyhow::anyhow!("channel.psk_b64: {e}"))?;
-        if k.len() != 16 && k.len() != 32 {
-            anyhow::bail!("channel.psk_b64 must decode to 16 or 32 bytes");
-        }
-        Ok(k)
+        let (key, note) = rr_meshtastic::crypto::expand_psk(&raw)
+            .map_err(|e| anyhow::anyhow!("channel.psk_b64: {e}"))?;
+        Ok(Psk {
+            index: (raw.len() == 1).then(|| raw[0]),
+            key,
+            note,
+        })
+    }
+}
+
+/// One Meshtastic key the daemon may decrypt a received frame with.
+///
+/// Built by [`Config::mt_keyring`]: the configured `[channel]`, plus firmware's
+/// published default key. This is RX-only data — the transmit egress stays
+/// `[channel]`, because stamping a frame with a key nobody chose is not a
+/// decision the daemon gets to make.
+#[derive(Debug, Clone)]
+pub struct MtKey {
+    /// What a frame decoded with this key is labelled as. The built-in row's
+    /// name says what the row *is* (`default #1`) rather than inventing the
+    /// name the channel was given.
+    pub name: String,
+    /// The header hash this key produces for this row's own name: the fast path
+    /// for a configured channel, and what it stamps on transmit.
+    pub hash: u8,
+    pub psk: Vec<u8>,
+    /// `Some(n)` when this is one of firmware's short-PSK indexes, whose keys
+    /// ship in every firmware binary — so trying it against a frame whose hash
+    /// nothing else covers tests a *published* key, not somebody's secret.
+    pub index: Option<u8>,
+    /// The built-in default row: never the transmit egress, and its absence
+    /// never makes a send refuse (that stays `[channel]`'s job).
+    pub builtin: bool,
+    /// What we did to the bytes we were given (expanded from an index, or
+    /// zero-padded), so the banner can say it instead of implying it.
+    pub note: Option<&'static str>,
+}
+
+impl MtKey {
+    /// Whether this key may be tried against a frame whose header hash it does
+    /// not produce. A channel *name* is an input to that hash and never travels
+    /// on air, so a named channel that kept firmware's default key is only
+    /// readable this way; a key the operator supplied is never spent on
+    /// strangers' frames.
+    pub fn published(&self) -> bool {
+        self.index.is_some()
     }
 }
 
@@ -837,9 +932,61 @@ pub struct Slot {
     /// top of it (see `rr_core::airtime::SlotBudgets`).
     #[serde(default)]
     pub duty_pct: Option<u8>,
+    /// Meshtastic rebroadcast role **for this slot's air**, overriding
+    /// `[relay] role` for frames heard here. Each air plays its own part: a
+    /// slot on a busy public channel that only pushes traffic onward wants
+    /// `router` (early window); one that stands in for a local node wants
+    /// `client` (late window, and it cancels a pending relay once another node
+    /// has said it). **A MeshCore slot ignores it** — MeshCore has no roles,
+    /// its forward timing is `[mc_relay] contention`. Unset means `[relay]
+    /// role`, so single-air configs are unchanged.
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
+/// The role names `[relay] role` and a slot's `role` accept. One list so the
+/// config error, the startup banner and the API's slot views cannot drift from
+/// what [`rr_meshtastic::role::Role::parse`] accepts.
+pub const ROLE_CHOICES: &[&str] = &["client", "router", "router_late"];
+
+/// The same roles as a picker's rows: name plus the one line that says when to
+/// pick it (firmware's three `DeviceConfig` roles, AGENTS fact 33).
+pub const ROLE_CHOICES_SHOWN: &[(&str, &str)] = &[
+    (
+        "client",
+        "late window; cancels a relay another node already sent",
+    ),
+    ("router", "early window; always keeps its own pending relay"),
+    (
+        "router_late",
+        "late window; keeps a relay but moves it to the end",
+    ),
+];
+
 impl Slot {
+    /// The role this slot's air plays: its own `role` when set and recognised,
+    /// else `fallback` (`[relay] role`). An unrecognised name is not silently
+    /// rewritten here — `Config::validate` refuses it — but a caller that has
+    /// no validation in its path (a draft being assembled) must not panic, so
+    /// the fallback wins and the operator sees the config error elsewhere.
+    pub fn role(&self, fallback: rr_meshtastic::role::Role) -> rr_meshtastic::role::Role {
+        match self.role.as_deref() {
+            Some(name) => rr_meshtastic::role::Role::parse(name).unwrap_or(fallback),
+            None => fallback,
+        }
+    }
+
+    /// The role name a view should print for this slot, and whether it came
+    /// from the slot or from `[relay] role`. MeshCore slots answer `None`:
+    /// printing a Meshtastic role against MeshCore air would be a claim the
+    /// daemon cannot support.
+    pub fn role_view(&self, fallback: rr_meshtastic::role::Role) -> Option<(String, bool)> {
+        if self.protocol == "meshcore" {
+            return None;
+        }
+        let name = self.role(fallback).name().to_string();
+        Some((name, self.role.is_some()))
+    }
     /// Effective preamble: as configured, else the airframe's own rule.
     pub fn preamble(&self) -> u16 {
         self.preamble
@@ -1004,6 +1151,17 @@ pub struct Relay {
     pub seen_capacity: usize,
     /// RX re-arm timeout; USB IRQ polling makes long continuous RX risky.
     pub rx_timeout_s: u64,
+    /// Arm firmware's **published default key** (PSK #1, base64 `AQ==`) for RX
+    /// decryption even when no `[channel]` names it. On by default: the key
+    /// ships in every firmware binary, so a channel that still uses it is not
+    /// secret traffic, and the default channel is the air an operator most
+    /// often wants to read. Because a channel *name* is an input to the header
+    /// hash and never travels on air, this key is also tried against frames
+    /// whose hash nothing else covers — that is the only way to read a named
+    /// channel that kept the default key. It is never the transmit egress and
+    /// never replaces a configured channel. Set false to decode only what
+    /// `[channel]` arms.
+    pub default_channel: bool,
     /// Multi-slot receive mechanism: `"dwell"` (default) time-slices
     /// continuous RX across the plan; `"cad"` makes one CAD probe per visit
     /// and only arms RX on a detection — yayrf's scanner shape. The CAD
@@ -1032,6 +1190,7 @@ impl Default for Relay {
             seen_ttl_s: 600,
             seen_capacity: 160,
             rx_timeout_s: 10,
+            default_channel: true,
             scan: "dwell".into(),
             lbt: false,
             lbt_force_ms: 4000,
@@ -1130,6 +1289,15 @@ impl Config {
     /// Primary slot's RadioSpec (same as `slot_radio_spec(scan_plan()[0])`).
     pub fn radio_spec(&self) -> rr_radio::RadioSpec {
         self.slot_radio_spec(&self.slot)
+    }
+
+    /// `[relay] role` as the parsed role the engine holds. A name that does not
+    /// parse is refused by [`Config::validate`]; the fallback here is for a
+    /// caller on a path that has not validated (a half-assembled draft), and it
+    /// is firmware's own default.
+    pub fn mt_role(&self) -> rr_meshtastic::role::Role {
+        rr_meshtastic::role::Role::parse(&self.relay.role)
+            .unwrap_or(rr_meshtastic::role::Role::Client)
     }
 
     pub fn node_id(&self) -> Option<u32> {
@@ -1331,6 +1499,45 @@ pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
 }
 
 impl Config {
+    /// The Meshtastic RX keyring: `[channel]` first, then firmware's published
+    /// default key (PSK #1) unless `[relay] default_channel = false`. Pure — it
+    /// prints nothing, so the scan loop, `replay` and the HTTP API can all read
+    /// the same answer; the banner is the engine's job.
+    ///
+    /// A configured row that *is* PSK #1 suppresses the built-in row: the
+    /// operator has said what that key is called here, and a second, vaguer row
+    /// beside it would only invent a label for a frame we already named.
+    pub fn mt_keyring(&self) -> anyhow::Result<Vec<MtKey>> {
+        use rr_meshtastic::crypto;
+        let mut keys = Vec::new();
+        if let Some(c) = &self.channel {
+            let psk = c.key()?;
+            keys.push(MtKey {
+                hash: crypto::channel_hash(c.name.as_bytes(), &psk.key),
+                name: c.name.clone(),
+                psk: psk.key,
+                index: psk.index,
+                builtin: false,
+                note: psk.note,
+            });
+        }
+        if self.relay.default_channel {
+            let psk = crypto::default_psk(crypto::DEFAULT_PSK_INDEX)
+                .expect("index #1 is a key, not \"no encryption\"");
+            if !keys.iter().any(|k| k.psk == psk) {
+                keys.push(MtKey {
+                    hash: crypto::channel_hash(crypto::DEFAULT_CHANNEL_NAME.as_bytes(), &psk),
+                    name: format!("default #{}", crypto::DEFAULT_PSK_INDEX),
+                    psk: psk.to_vec(),
+                    index: Some(crypto::DEFAULT_PSK_INDEX),
+                    builtin: true,
+                    note: Some("firmware's published default key"),
+                });
+            }
+        }
+        Ok(keys)
+    }
+
     /// Cross-field checks a plain deserialise cannot express.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self.radio.backend.as_str() {
@@ -1430,10 +1637,32 @@ impl Config {
                 self.relay.role
             );
         }
+        // A `[channel]` whose key will not decode is *not* refused here, and that
+        // is a decision, not an oversight. `POST /api/config/channels` renames and
+        // removes rows without ever carrying a key, and an operator fixing a
+        // mistyped PSK does it through that endpoint — refusing the candidate here
+        // would lock them out of the only editor that can write one. The key is
+        // decoded where it is used: `mt_keyring` at startup (so a run cannot start
+        // deaf in silence, fact 30) and `Channel::key` in the API's per-row
+        // `key.ok` / `key.error`.
         for s in self.scan_plan() {
             match s.protocol.as_str() {
                 "meshtastic" | "meshcore" => {}
                 other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
+            }
+            // A per-slot role is checked against the same list as `[relay] role`,
+            // with the slot named: a typo in one slot would otherwise change that
+            // air's rebroadcast window silently, which is invisible in a log.
+            if let Some(r) = s.role.as_deref() {
+                if rr_meshtastic::role::Role::parse(r).is_none() {
+                    anyhow::bail!(
+                        "slot {:?} role {r:?} unrecognised — want {} (omit the key to take \
+                         [relay] role {:?})",
+                        s.name,
+                        ROLE_CHOICES.join(" | "),
+                        self.relay.role
+                    );
+                }
             }
             // The one mistake that makes a slot deaf without any symptom but
             // silence: the SX1262 filters RX on the sync word, so a MeshCore slot
@@ -2427,6 +2656,7 @@ cr = 5
             dwell_ms: None,
             radio: None,
             duty_pct: None,
+            role: None,
         };
         let auto = s.frame_airtime_ms(DWELL_FRAME_BYTES);
         let mut off = s.clone();
@@ -2457,6 +2687,7 @@ cr = 5
             dwell_ms: None,
             radio: None,
             duty_pct: None,
+            role: None,
         };
         let airtime = s.frame_airtime_ms(DWELL_FRAME_BYTES);
         assert!(airtime < 1000, "airtime {airtime}");
@@ -2528,5 +2759,145 @@ cr = 5
             cfg.web.binds_loopback(),
             "an IPv6 literal loopback is loopback"
         );
+    }
+
+    /// The Meshtastic RX keyring: `[channel]`, plus firmware's published default
+    /// key, and the rule that decides whether a stranger's frame may be tried
+    /// against a key at all.
+    ///
+    /// This is what makes the public air readable with no configuration: every
+    /// frame this bench hears is `ch=08`, which is PSK #1 under the name
+    /// `LongFast`, and #1 ships in every firmware binary. What must *not* follow
+    /// from that is using an operator's own key as a guess-the-hash oracle, so
+    /// the two are separated by `published()`.
+    #[test]
+    fn the_keyring_arms_the_published_default_key_and_the_configured_one() {
+        // No `[channel]` at all: the default key is still armed, marked as what
+        // it is (built-in, published, never the egress).
+        let bare: Config = toml::from_str(BASE).expect("parses");
+        let keys = bare.mt_keyring().expect("nothing to decode");
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert!(keys[0].builtin && keys[0].published());
+        assert_eq!(keys[0].index, Some(1));
+        assert_eq!(
+            keys[0].hash, 0x02,
+            "unnamed + #1, from firmware's own bytes"
+        );
+
+        // A private `[channel]` first, the built-in after it — and the operator's
+        // key is not published, so it is never spent on a hash it does not
+        // produce.
+        let cfg = parse("[channel]\nname = \"dmb\"\npsk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n");
+        let keys = cfg.mt_keyring().expect("a keyring");
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        assert_eq!(keys[0].name, "dmb");
+        assert!(!keys[0].published() && !keys[0].builtin);
+        assert!(keys[1].builtin && keys[1].published());
+
+        // Opt out and only the configured row is left: `[relay] default_channel`
+        // is the whole switch.
+        let off: Config = toml::from_str(&format!(
+            "{BASE}[relay]\ndefault_channel = false\n\n[channel]\nname = \"dmb\"\npsk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n"
+        ))
+        .expect("parses");
+        off.validate().expect("validates");
+        let keys = off.mt_keyring().expect("a keyring");
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert_eq!(keys[0].name, "dmb");
+    }
+
+    /// A `[channel]` that *is* PSK #1 must not get a second, vaguer row beside
+    /// it: the operator has said what that key is called here, and labelling a
+    /// decoded frame `default #1` when their own name is on the file would be
+    /// strictly worse than the truth.
+    #[test]
+    fn a_configured_default_key_suppresses_the_builtin_row() {
+        let cfg = parse("[channel]\nname = \"public\"\npsk_b64 = \"AQ==\"\n");
+        let keys = cfg.mt_keyring().expect("a keyring");
+        assert_eq!(keys.len(), 1, "{keys:?}");
+        assert_eq!(keys[0].name, "public");
+        assert_eq!(keys[0].index, Some(1), "a one-byte psk is an index");
+        assert!(keys[0].published(), "and a published one at that");
+        assert!(
+            !keys[0].builtin,
+            "this row is the operator's, and the egress"
+        );
+        // `AQ==` is #1: DEFAULTPSK with the last byte bumped by `index - 1`, so
+        // #1 leaves it unchanged and the hash is over *their* name.
+        assert_eq!(
+            keys[0].psk,
+            rr_meshtastic::crypto::DEFAULTPSK.to_vec(),
+            "the expanded key is firmware's, unchanged"
+        );
+        assert_eq!(
+            keys[0].hash,
+            rr_meshtastic::crypto::channel_hash(b"public", &keys[0].psk)
+        );
+    }
+
+    /// The two key shapes firmware itself cannot use — index #0 (plaintext) and
+    /// a key longer than 32 bytes — are refused where the key is *used*, so a run
+    /// cannot start deaf in silence (fact 30 is that bug class: a run that prints
+    /// a happy banner and hears nothing while a peer repeats in plain view).
+    ///
+    /// `validate` deliberately does not check this: the channel editor renames and
+    /// removes rows without carrying a key, and refusing a file whose key is broken
+    /// would lock out the only tool that can fix it.
+    #[test]
+    fn an_unusable_channel_key_refuses_the_run_not_the_file() {
+        // #0 = "no encryption": firmware sends plaintext, we do not decode that.
+        let zero = parse_err("open", "AA==");
+        assert!(
+            zero.contains("psk") && zero.contains("encryption"),
+            "{zero}"
+        );
+        // 40 bytes is longer than any key firmware will hold.
+        let long = parse_err(
+            "bad",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJw==",
+        );
+        assert!(long.contains("16 or 32"), "{long}");
+
+        // The file itself is still valid — that is what lets the editor write a
+        // good key over a bad one.
+        for psk in [
+            "AA==",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJw==",
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                "{BASE}[channel]\nname = \"x\"\npsk_b64 = \"{psk}\"\n"
+            ))
+            .expect("parses");
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("a bad key must not invalidate the file: {e}"));
+        }
+    }
+
+    fn parse_err(name: &str, psk: &str) -> String {
+        let cfg: Config = toml::from_str(&format!(
+            "{BASE}[channel]\nname = \"{name}\"\npsk_b64 = \"{psk}\"\n"
+        ))
+        .expect("parses");
+        cfg.mt_keyring()
+            .expect_err("this key cannot be armed")
+            .to_string()
+    }
+
+    /// A truncated key is *not* refused: firmware pads it, so every peer decrypts
+    /// with the padded form and refusing it would make us deaf to a working
+    /// channel. What we owe the operator is the sentence, in `note` and in the
+    /// banner, because the resulting hash is not the hash of the bytes they typed.
+    #[test]
+    fn a_truncated_channel_key_is_armed_with_the_padding_said() {
+        let cfg = parse("[channel]\nname = \"trunc\"\npsk_b64 = \"AQIDBAU=\"\n");
+        let keys = cfg.mt_keyring().expect("a keyring");
+        assert_eq!(keys[0].psk.len(), 16, "padded to AES-128, as firmware does");
+        assert_eq!(&keys[0].psk[..5], &[1, 2, 3, 4, 5]);
+        assert_eq!(keys[0].index, None, "5 bytes is not an index");
+        assert!(
+            !keys[0].published(),
+            "and not a key we may try against strangers' frames"
+        );
+        assert!(keys[0].note.unwrap().contains("padded"));
     }
 }

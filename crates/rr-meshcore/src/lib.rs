@@ -187,6 +187,47 @@ pub mod channel {
     /// `[hash(1)][mac(2)]` prefix of a group payload.
     pub const PREFIX_LEN: usize = 1 + MAC_LEN;
 
+    /// Name of the group channel the firmware pre-populates at index 0
+    /// (`docs/companion_protocol.md`: "Index 0: pre-populated by the firmware
+    /// with the built-in \"Public\" channel").
+    pub const PUBLIC_CHANNEL_NAME: &str = "Public";
+
+    /// The **published** secret of that built-in `Public` group channel:
+    /// `8b3387e9c5cdea6ac9e5edbaa115cd72`, printed verbatim by MeshCore's own
+    /// docs — `docs/faq.md` §4.6 and §5.6 ("What is the public key for the
+    /// default public channel?", hex there and `izOH6cXN6mrJ5e26oRXNcg==` in
+    /// base64 for the T-Deck's keyboard) and `docs/companion_protocol.md`
+    /// ("Public Channel — uses a publicly known 16-byte key").
+    ///
+    /// This is not a secret this project recovered: it is in the firmware
+    /// binary and in the documentation, which is what makes arming it by
+    /// default a receiver-only decision rather than a break-in.
+    pub const PUBLIC_SECRET: [u8; AES_KEY_LEN] = [
+        0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd,
+        0x72,
+    ];
+
+    /// The key of a `#hashtag` channel: **the first 16 bytes of
+    /// `sha256("#name")`** — `docs/companion_protocol.md` "Channel Types",
+    /// which states the derivation and the vector (`#test` →
+    /// `9cd8fcf22a47333b591d96a2b848b73f`), and warns that "anyone who knows or
+    /// guesses the channel name can derive the key", so a hashtag channel is
+    /// encrypted on air and public in fact.
+    ///
+    /// The `#` is part of the hashed string. A name passed without it gets one,
+    /// because clients store the topic either way and the two must not be
+    /// different channels.
+    pub fn hashtag_secret(name: &str) -> [u8; AES_KEY_LEN] {
+        let mut hashed = String::with_capacity(name.len() + 1);
+        if !name.starts_with('#') {
+            hashed.push('#');
+        }
+        hashed.push_str(name);
+        let mut out = [0u8; AES_KEY_LEN];
+        out.copy_from_slice(&Sha256::digest(hashed.as_bytes())[..AES_KEY_LEN]);
+        out
+    }
+
     /// 1-byte on-air channel hash: `sha256(secret)[0]` over the AES key
     /// bytes (16-byte secrets) — newer 32-byte secrets hash all 32 bytes;
     /// use [`channel_hash_variants`] when matching a heard byte.
@@ -328,6 +369,48 @@ pub mod channel {
             let (a16, b16) = channel_hash_variants(&secret);
             assert_eq!(b16, None);
             assert_eq!(a16, a16);
+        }
+
+        /// The literal bytes above must stay the bytes the docs print, because
+        /// that document is the citation and the only thing that makes arming
+        /// this key a receiver-only decision rather than a break-in.
+        #[test]
+        fn the_public_channel_key_is_the_documented_bytes() {
+            use base64::Engine as _;
+            assert_eq!(
+                hex(&PUBLIC_SECRET),
+                "8b3387e9c5cdea6ac9e5edbaa115cd72" // docs/faq.md §5.6
+            );
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD.encode(PUBLIC_SECRET),
+                "izOH6cXN6mrJ5e26oRXNcg==" // the same key, T-Deck form
+            );
+            assert_eq!(PUBLIC_CHANNEL_NAME, "Public");
+        }
+
+        /// A published key is only worth arming if we can name the hash it
+        /// answers with: the MeshCore hash is `sha256(secret)[0]`, so unlike
+        /// Meshtastic's it is one byte and not "any hash".
+        #[test]
+        fn the_public_channel_answers_one_hash_byte() {
+            let (a, full) = channel_hash_variants(&PUBLIC_SECRET);
+            assert_eq!(a, 0x11);
+            assert_eq!(full, None);
+            assert_eq!(channel_hash(&PUBLIC_SECRET), a);
+        }
+
+        /// `docs/companion_protocol.md` gives the derivation *and* the vector.
+        #[test]
+        fn a_hashtag_key_is_sha256_of_the_name() {
+            assert_eq!(
+                hex(&hashtag_secret("#test")),
+                "9cd8fcf22a47333b591d96a2b848b73f"
+            );
+            // Clients store the topic with or without the `#`; one channel.
+            assert_eq!(hashtag_secret("test"), hashtag_secret("#test"));
+            // The on-air hash byte is sha256(**key**)[0], not the key's own
+            // first byte (0x9c): a reader who mixes those up arms the wrong row.
+            assert_eq!(channel_hash(&hashtag_secret("#test")), 0xd9);
         }
 
         #[test]

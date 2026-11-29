@@ -166,6 +166,7 @@ mod tests {
             dwell_ms: None,
             radio: None,
             duty_pct: None,
+            role: None,
         }
     }
 

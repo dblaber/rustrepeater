@@ -132,6 +132,16 @@ pub struct SlotRow {
     pub active: bool,
     pub duty_used_ms: u64,
     pub duty_budget_ms: u64,
+    /// The Meshtastic rebroadcast role this slot's air plays — its own `role`
+    /// when it names one, else `[relay] role`. `None` for a MeshCore slot:
+    /// MeshCore has no roles, so printing one there would be a claim the daemon
+    /// cannot support. Together with [`SlotRow::role_source`] this is what
+    /// `/api/status`, `/api/metrics` and the overview card state as the slot's
+    /// part, because two airs on one radio can genuinely play different ones.
+    pub role: Option<String>,
+    /// Where that role came from: `"slot"` (this slot's `role` key) or `"relay"`
+    /// (`[relay] role`). `None` exactly when `role` is.
+    pub role_source: Option<String>,
     /// RSSI/SNR of what this slot has heard (chart data; see [`SignalView`]).
     pub signal: SignalView,
 }
@@ -179,6 +189,11 @@ pub struct SnoopEntry {
     pub decoded: bool,
     /// A repeat hearing of something already seen (the engine's dedup gate).
     pub dup: bool,
+    /// The frame is encrypted and no armed channel's key covered its hash, but
+    /// firmware's **published default key** was tried against it too (only
+    /// meaningful next to `decoded: false`). Says "not the default key either",
+    /// which is the one thing an operator can act on from a snoop row.
+    pub tried_default: bool,
     pub len: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -1007,6 +1022,8 @@ mod tests {
             active: false,
             duty_used_ms: 0,
             duty_budget_ms: 0,
+            role: (protocol != "meshcore").then(|| "client".to_string()),
+            role_source: (protocol != "meshcore").then(|| "relay".to_string()),
             signal: Default::default(),
         }
     }
@@ -1112,12 +1129,20 @@ mod tests {
             snr4: Some(20),
             lat: None,
             lon: None,
+            // Heard through one relay: not direct, and never direct before.
+            hops: Some(1),
+            direct_seen: 0,
         };
         s.set_neighbours(vec![node("mc:b", 200), node("mc:a", 100)]);
         let v = dispatch(&s, json!({"cmd": "nodes", "n": 5}));
         assert_eq!(v["data"]["count"], 2);
         assert_eq!(v["data"]["nodes"][0]["id"], "mc:b");
         assert_eq!(v["data"]["nodes"][0]["name"], "rep");
+        // The neighbour page's "direct" column reads these two, so they have to
+        // actually be on the wire — `hops: null` would render as a third state
+        // the page has no wording for.
+        assert_eq!(v["data"]["nodes"][0]["hops"], 1);
+        assert_eq!(v["data"]["nodes"][0]["direct_seen"], 0);
     }
 
     #[test]

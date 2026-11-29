@@ -438,6 +438,7 @@ pub fn doc(token_required: bool) -> Value {
                     "kind": {"type": "string", "enum": ["text", "advert", "frame"], "description": "What it carried: a group text or portnum payload, a MeshCore advert, or a frame that carried neither"},
                     "decoded": {"type": "boolean", "description": "An armed channel opened it (MeshCore group text only when its MAC verified)"},
                     "dup": {"type": "boolean", "description": "A repeat hearing of something already seen"},
+                    "tried_default": {"type": "boolean", "description": "The frame is still sealed, and firmware's **published** default key was tried against it too and did not open it either — the one conclusion about an unreadable frame an operator can act on. Only meaningful beside `decoded: false`. It is never true for a key the config supplied: a private PSK is not tried against hashes it does not produce."},
                     "len": {"type": "integer", "description": "Air-frame length"},
                     "channel": {"type": "string", "description": "Channel name when it is one of ours"},
                     "channel_hash": {"type": "integer", "description": "Channel hash: public on air, and the only channel identity ever served for a foreign frame"},
@@ -453,7 +454,7 @@ pub fn doc(token_required: bool) -> Value {
                     "rssi": {"type": "integer", "description": "dBm"},
                     "snr": {"type": "number", "description": "dB"}
                 },
-                "required": ["seq", "ts", "protocol", "slot", "kind", "decoded", "dup", "len"]
+                "required": ["seq", "ts", "protocol", "slot", "kind", "decoded", "dup", "tried_default", "len"]
             },
             "MetricBucket": {
                 "type": "object",
@@ -527,8 +528,10 @@ pub fn doc(token_required: bool) -> Value {
                     "name": {"type": ["string", "null"], "description": "From an advert: a claim, not a verified identity"},
                     "kind": {"type": ["string", "null"]},
                     "heard": {"type": "integer"},
-                    "last_seen": {"type": "integer"},
-                    "rssi": {"type": ["integer", "null"]},
+                    "last_seen": {"type": "integer", "description": "Rows are answered newest-last_seen first"},
+                    "hops": {"type": ["integer", "null"], "description": "Relays that carried the LAST frame from this node; 0 = heard direct, null = no frame from it carried a readable hop count"},
+                    "direct_seen": {"type": "integer", "description": "Unix time of the last zero-relay hear; 0 = never heard direct"},
+                    "rssi": {"type": ["integer", "null"], "description": "The last frame's level — for a relayed row that is the repeater's signal"},
                     "snr4": {"type": ["integer", "null"], "description": "Quarter-dB"},
                     "lat": {"type": ["number", "null"]},
                     "lon": {"type": ["number", "null"]}
@@ -616,8 +619,38 @@ pub fn doc(token_required: bool) -> Value {
                     "coverage": {"type": "object"},
                     "cad": {"type": "object"},
                     "channels": {"type": "array", "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "What the run armed. A channel write answers `restart_required` and changes the file, so this list is the table being replaced."},
-                    "channels_file": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "The same three public facts read from the file on disk — the editor's view, because a key edit is a file write. Null when this run has no config file (or it no longer parses)."}
+                    "channels_file": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "The same three public facts read from the file on disk — the editor's view, because a key edit is a file write. Null when this run has no config file (or it no longer parses)."},
+                    "default_channel": {
+                        "$ref": "#/components/schemas/DefaultChannel",
+                        "description": "The published default channel key of each airframe, armed for RX and served **beside** `channels` rather than inside it: every row of `channels` is a row an editor can write, and these two are switched by `[relay] default_channel`, not by a channel write."
+                    }
                 }
+            },
+            "DefaultChannel": {
+                "type": "object",
+                "description": "The channel keys that ship in the firmware — one per airframe, each in its own half. Neither is a secret this deployment holds: Meshtastic's PSK #1 (`AQ==`) and MeshCore's built-in `Public` group secret are both printed by their own project's documentation and present in every binary. They are armed for RX because a receiver of the public air needs no permission: on Meshtastic a **channel name is an input to the channel hash and never travels on air**, so a channel that kept the published key stamps a hash no keyring can predict, and only a *published* key may be tried against a hash it does not produce (a PSK the operator typed never is). MeshCore's hash derives from the secret alone, so its row answers exactly one hash byte and is purely additive. Neither is ever the TX egress, and no endpoint ever serves either key.",
+                "properties": {
+                    "armed": {"type": "boolean", "description": "`false` only under `[relay] default_channel = false` (one flag, both airframes), and then this object carries nothing else but the two halves saying the same."},
+                    "meshtastic": {"$ref": "#/components/schemas/BuiltinChannel"},
+                    "meshcore": {"$ref": "#/components/schemas/BuiltinChannel"}
+                },
+                "required": ["armed"]
+            },
+            "BuiltinChannel": {
+                "type": "object",
+                "description": "One published key. The two halves differ in one sentence that matters to a reader of the snoop feed: Meshtastic's key is tried for **any** channel hash the keyring does not already answer, MeshCore's for the **one** hash its secret derives to.",
+                "properties": {
+                    "armed": {"type": "boolean", "description": "`false` only when the whole switch is off, and then nothing else is here."},
+                    "builtin": {"type": "boolean", "description": "`false` when the file's own row *is* this key: the operator has named it, so their row is the label and this object says it is not a second row."},
+                    "name": {"type": "string", "description": "`default #1` / `Public`, or the configured row's name when `builtin` is `false`."},
+                    "hash": {"type": "string", "description": "The hash this key produces on the air it names nothing: `02` for Meshtastic's unnamed PSK #1, `11` for MeshCore's `sha256(secret)[0]`. A **named** Meshtastic channel that kept this key stamps a different hash (the public `LongFast` channel is `08`), which is precisely why that key is tried for hashes the keyring does not produce; MeshCore has no such case."},
+                    "psk_index": {"type": "integer", "description": "Meshtastic only: the published short-PSK index, 1."},
+                    "bytes": {"type": "integer", "description": "16 — AES-128. Length, never the value."},
+                    "source": {"type": "string", "description": "`meshtastic-firmware` or `meshcore-firmware`: where the key comes from, so the page can say it is not one this deployment chose."},
+                    "is_tx_default": {"type": "boolean", "description": "Always `false`: this daemon does not stamp air with a key nobody chose."},
+                    "note": {"type": "string"}
+                },
+                "required": ["armed"]
             },
             "ChannelRow": {
                 "type": "object",
@@ -632,7 +665,10 @@ pub fn doc(token_required: bool) -> Value {
                         "properties": {
                             "ok": {"type": "boolean"},
                             "error": {"type": ["string", "null"], "description": "The decoder's own words when `ok` is false"},
-                            "bytes": {"type": ["integer", "null"], "description": "16 or 32; null when unreadable"}
+                            "bytes": {"type": ["integer", "null"], "description": "16 or 32; null when unreadable"},
+                            "psk_index": {"type": ["integer", "null"], "description": "Meshtastic only: `Some(n)` when the file holds a **one-byte short PSK**, which is firmware's published key #n (base64 `AQ==` is #1) rather than a secret this daemon holds — so the bytes are public and the index is the whole configuration."},
+                            "derived": {"type": ["string", "null"], "description": "MeshCore only: `hashtag-sha256` when the row holds **no key** because a `#hashtag` channel's key is derived from its name (`sha256(\"#name\")[..16]`, a derivation MeshCore's own docs publish). Anyone who can guess the name can read it, so the row says out loud what the missing key means."},
+                            "note": {"type": ["string", "null"], "description": "What was done to the key to make it usable — a short PSK expanded to firmware's default, or a truncated key padded the way `Channels::getKey` pads it. The hash is computed over the result, which is not the hash of the bytes that were typed, so the sentence has to be shown."}
                         }
                     },
                     "is_tx_default": {"type": "boolean", "description": "The entry a send signs with: Meshtastic's single `[channel]`, or `mc_channels[0]` — a fact about file order, not a setting."}

@@ -719,11 +719,17 @@ token = "s3cret-token"
             snr4: Some(40),
             lat: None,
             lon: None,
+            // The dashboard's "direct" column is built from these two, so the
+            // REST shape has to carry them: `hops: 0` is "this antenna heard it".
+            hops: Some(0),
+            direct_seen: 7,
         }]);
         let (status, v) = get(a, "/api/nodes?n=5").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["data"]["count"], 1);
         assert_eq!(v["data"]["nodes"][0]["id"], "mt:aabbccdd");
+        assert_eq!(v["data"]["nodes"][0]["hops"], 0);
+        assert_eq!(v["data"]["nodes"][0]["direct_seen"], 7);
     }
 
     #[test]

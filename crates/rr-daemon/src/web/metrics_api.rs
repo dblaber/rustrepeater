@@ -231,6 +231,8 @@ mod tests {
             active: false,
             duty_used_ms: 0,
             duty_budget_ms: 0,
+            role: Some("client".into()),
+            role_source: Some("relay".into()),
             signal: Default::default(),
         }
     }

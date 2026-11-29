@@ -218,6 +218,7 @@ fn an_added_a_removed_and_an_edited_slot_all_show_up_in_the_diff() {
         dwell_ms: None,
         radio: None,
         duty_pct: Some(2),
+        role: None,
     };
     drafts.push(added);
 
@@ -480,6 +481,102 @@ fn the_view_names_the_radio_a_slot_belongs_to_and_says_what_it_derived() {
     assert!(
         bare[0]["effective"]["coverage_pct"].is_number(),
         "coverage of the drafted plan is still computable"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The role key: what the picker can set, what the file gets, what the view says.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_slot_that_names_its_role_keeps_it_and_the_view_says_where_it_came_from() {
+    // Untouched BASE: the Meshtastic air plays `[relay] role` and says so.
+    let cfg = parse(BASE);
+    let plan = cfg.scan_plan();
+    let view = slot_view(&plan, Some(&cfg));
+    assert_eq!(view[0]["role"], "client", "[relay] role = \"client\"");
+    assert_eq!(view[0]["role_source"], "relay");
+    assert_eq!(view[0]["draft"]["role"], Value::Null, "the slot names none");
+    assert_eq!(
+        view[1]["role"],
+        Value::Null,
+        "a MeshCore slot's role is null: MeshCore has no device roles, so \
+         printing the Meshtastic default there would be a claim of ours"
+    );
+    assert_eq!(view[1]["role_source"], Value::Null);
+
+    let mut drafts = base_drafts();
+    drafts[0].role = Some("router".into());
+    let new = rewrite_slots(BASE, &drafts).expect("rewrite");
+    assert!(
+        new.contains("role = \"router\""),
+        "the key is written into the slot block:\n{new}"
+    );
+
+    let cfg = parse(&new);
+    let plan = cfg.scan_plan();
+    assert_eq!(plan[0].role, Some("router".into()));
+    assert_eq!(
+        plan[0].role(cfg.mt_role()),
+        rr_meshtastic::role::Role::Router,
+        "this air plays router even though [relay] role is client"
+    );
+
+    let view = slot_view(&plan, Some(&cfg));
+    assert_eq!(view[0]["role"], "router");
+    assert_eq!(view[0]["role_source"], "slot", "and the view says which");
+    assert_eq!(view[0]["draft"]["role"], "router");
+
+    // A `role` on a MeshCore slot is preserved (the engine warns about it at
+    // startup), so the editor cannot silently erase a key it does not use.
+    let mut mc = base_drafts();
+    mc[1].role = Some("router_late".into());
+    let new = rewrite_slots(BASE, &mc).expect("rewrite");
+    let cfg = parse(&new);
+    let plan = cfg.scan_plan();
+    assert_eq!(plan[1].role, Some("router_late".into()));
+    let view = slot_view(&plan, Some(&cfg));
+    assert_eq!(view[1]["role"], Value::Null);
+    assert_eq!(view[1]["draft"]["role"], "router_late");
+}
+
+#[test]
+fn an_unknown_role_is_refused_by_name_and_the_canonical_spelling_is_written() {
+    let mut drafts = base_drafts();
+    drafts[0].role = Some("repeater".into());
+    let err = first_draft_error(&drafts).expect("refused");
+    assert!(
+        err.contains("role") && err.contains("router_late"),
+        "the refusal names the key and the choices: {err}"
+    );
+
+    // A valid role in any spelling `[relay] role` accepts is written as the name
+    // the config layer and the banner print, so the file has one spelling.
+    let mut drafts = base_drafts();
+    drafts[0].role = Some("Router-Late".into());
+    let new = rewrite_slots(BASE, &drafts).expect("rewrite");
+    assert!(
+        new.contains("role = \"router_late\""),
+        "normalised on the way in:\n{new}"
+    );
+    let cfg = parse(&new);
+    assert_eq!(
+        cfg.scan_plan()[0].role(cfg.mt_role()),
+        rr_meshtastic::role::Role::RouterLate
+    );
+}
+
+#[test]
+fn a_role_key_that_did_not_move_keeps_the_files_own_text() {
+    let mut drafts = base_drafts();
+    drafts[0].role = Some("router".into());
+    let once = rewrite_slots(BASE, &drafts).expect("first");
+    let cfg = parse(&once);
+    let plan: Vec<SlotDraft> = cfg.scan_plan().into_iter().map(SlotDraft::from).collect();
+    let (changed, diff) = unified_diff(&once, &rewrite_slots(&once, &plan).expect("second"));
+    assert!(
+        !changed,
+        "posting the plan back untouched changes nothing:\n{diff}"
     );
 }
 
@@ -946,6 +1043,7 @@ sf = 12
         dwell_ms: None,
         radio: None,
         duty_pct: Some(7),
+        role: None,
     }];
 
     let new = rewrite_slots(text, &drafts).expect("rewrite");

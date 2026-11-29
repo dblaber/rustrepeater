@@ -96,6 +96,8 @@ mod tests {
                 snr4: Some(20),
                 lat: None,
                 lon: None,
+                hops: Some(0),
+                direct_seen: 12_345,
             }],
             advert: Some(AdvertState {
                 last_ts: 1_795_600_000,
@@ -138,6 +140,35 @@ mod tests {
         let st = load(&path);
         assert_eq!(st.seen.len(), 1);
         assert!(st.advert.is_none());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The bench's own `state.json` was written before the neighbour rows grew
+    /// `hops`/`direct_seen`. Refusing to read it would not merely lose the
+    /// neighbour table: `load` treats an unparseable file as corrupt and starts
+    /// the whole state fresh, which resets the dedup seen-cache — the thing that
+    /// stops a restart from re-relaying everything it already relayed.
+    #[test]
+    fn a_state_file_whose_neighbours_predate_the_hop_fields_still_loads() {
+        let path = format!(
+            "{}/rr-state-hops-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(
+            &path,
+            r#"{"seen":[[7,8,9]],"log":[],"neighbours":[{"id":"mt:AABBCCDD","proto":"meshtastic",
+              "name":null,"kind":null,"heard":4,"last_seen":123,"rssi":-55,"snr4":20,
+              "lat":null,"lon":null}]}"#,
+        )
+        .unwrap();
+        let st = load(&path);
+        assert_eq!(st.seen.len(), 1, "the seen cache survived");
+        assert_eq!(st.neighbours.len(), 1);
+        let n = &st.neighbours[0];
+        assert_eq!(n.heard, 4);
+        assert_eq!(n.hops, None, "unknown, which is not the same as direct");
+        assert_eq!(n.direct_seen, 0, "we have never seen it at zero hops");
         std::fs::remove_file(&path).ok();
     }
 

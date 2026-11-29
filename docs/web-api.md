@@ -74,7 +74,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
 | `GET /api/status` | version, radio, `monitor`, `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
-| `GET /api/nodes?n=` | neighbours heard (MeshCore adverts, Meshtastic headers) |
+| `GET /api/nodes?n=` | neighbours heard (MeshCore adverts, Meshtastic headers), newest-first, each with the hops the last frame came in on |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
 | `GET /api/config/effective` | what the config *derives to*: dwell, preamble, sync word, coverage, CAD plan, duty, channel hashes |
 | `GET /api/config/slots` | the scan plan as editable slot drafts, each with what it derives to |
@@ -108,6 +108,64 @@ it saw everything.
 newest `seq` the daemon has issued, so a client's first page is also the point
 its websocket should start from (`/api/events?since=<cursor>`) with no gap and no
 repeat.
+
+### Neighbours — `hops` and `direct_seen`
+
+`GET /api/nodes?n=` answers newest-`last_seen` first, and each row carries the
+two fields the Neighbours page is built around:
+
+| field | meaning |
+| --- | --- |
+| `hops` | relays that carried the **last** frame heard from that node — `0` is our own antenna hearing the node itself, `null` is that no frame from it carried a hop count we could read |
+| `direct_seen` | unix time of the last zero-relay hear, `0` when that has never happened |
+
+They are separate columns because they answer different questions, and `hops` is
+deliberately *last, not best*: a node heard direct an hour ago and only through a
+repeater since reads `hops: 1` with `direct_seen` an hour old — reachable once,
+now out of range — while one we have never heard ourselves reads `direct_seen: 0`.
+A frame whose hop pair cannot be read (a `hop_limit` above its `hop_start`)
+reports unknown and leaves both fields alone rather than downgrading a known
+answer to "relayed".
+
+The count comes from the header and only the header: Meshtastic is
+`hop_start - hop_limit`, MeshCore is the advert's flood-path length. A MeshCore
+group text carries no identity at all (AGENTS fact 19), so it never makes a row.
+The number matters because every other column describes the *frame*: the RSSI of
+a relayed copy is the repeater's, not that node's, which is why the row has to
+say how the frame reached us. Both fields are serde-defaulted, so a `[state]`
+file written before they existed still loads — and an older daemon simply omits
+them, which a client must read as "unknown", never as "not direct".
+
+### Meshtastic role — plan-wide and per slot
+
+`[relay] role` has always been the whole plan's answer, and one radio scanning
+two airs does not always play the same part on both: the air with a repeater
+beside it wants the late window, the one that is the only path wants the early
+one. So a slot carries its own `role`, and the API answers the *resolved* value
+next to where it came from:
+
+| field | meaning |
+| --- | --- |
+| `role` | `client`, `router` or `router_late` for a Meshtastic air; **`null` for a MeshCore slot**, which has no roles at all |
+| `role_source` | `"slot"` when the slot block named it, `"relay"` when this air is taking `[relay] role` because it named none |
+
+| endpoint | where |
+| --- | --- |
+| `GET /api/config` | `slots[]` rows carry both; top-level `role` is the file's `[relay] role` and `role_choices` is the picker's list, so a page does not keep its own copy of three strings |
+| `GET /api/status` | `slots[]` rows carry both — the run's own answer, so a file edit that has not been restarted into shows as the difference between these two endpoints |
+| `GET /api/config/slots` | `draft.role` is the file's text verbatim (`"Router-Late"` stays `"Router-Late"`); the resolved pair sits at the **top level** of each view row, with `name` and `protocol` — not inside `effective`, which is the physical derivation |
+
+Precedence and spelling are the daemon's, in one place each: `Slot::role(plan)`
+resolves, `Role::parse` accepts what `router_late`, `Router-Late` and ` CLIENT `
+all mean, and `POST /api/config/slots` writes the canonical spelling (so an odd
+one shows up as exactly one normalising diff line, never as a silent rewrite of
+everything else). A `role` the daemon cannot parse is a `400` that names it. A
+`role` on a **MeshCore** slot is not an error — the value is an air fact the
+operator may be keeping for the next plan — so it stays in the file untouched and
+the run prints one `warning:` line at startup saying it does nothing. What the
+API never does is invent one: a MeshCore row answers `null`, and a Meshtastic slot
+that names none in a run with no config file behind it answers `null` too, because
+`[relay] role` is a file fact there is no file to read.
 
 ## Write endpoints
 
@@ -176,11 +234,15 @@ A draft carries only the keys the file actually set: an absent `sync_word` is wh
 keeps a slot tracking its protocol (MeshCore on Meshtastic's `0x24B4` hears nothing
 at all, fact 30) and an absent `dwell_ms` is what keeps a dwell following the
 slot's own airtime — so posting a plan back untouched changes nothing about the
-slots it did not mention. Next to each draft, `effective` splits the two answers:
+slots it did not mention. The thirteenth key is `role`, and it is absent more often
+than not: a slot that names none takes `[relay] role` (see *Meshtastic role* above).
+Next to each draft, `effective` splits the two answers:
 `preamble`/`sync_word`/`ldro` are what the file said (a string, null when it said
 nothing) and `derived_*` is what the radio is told; `dwell_ms`,
 `airtime_128b_ms`, `rx_window_ms` and `coverage_pct` are the coverage model
-`coverage.rs` computes, the same numbers the startup banner prints.
+`coverage.rs` computes, the same numbers the startup banner prints. The resolved
+`role`/`role_source` are **not** in `effective` — that object is the physical
+derivation, and a role is not one.
 
 `POST` takes the whole plan and answers what applying it would do. Only the
 `[slot]`/`[[slots]]` region is rewritten — every other table keeps its bytes,
@@ -229,9 +291,11 @@ protocol value a slot takes (`meshtastic`, `meshcore`).
   preset is AGENTS fact 30 (a MeshCore slot left on Meshtastic's `0x24B4` is deaf
   in both directions and looks exactly like a quiet net). An editor that copies a
   preset into a draft must **clear** the derived keys so they re-derive — which is
-  what `/slots` does.
-* **`verified: true`** means this bench has received that air itself. Exactly two
-  entries say so (`longfast-us`, `us-ca`); the rest are cited from firmware or
+  what `/slots` does. Nor does a preset carry `role`: a preset is where an air is,
+  a role is what the repeater plays on it, and the two are not chosen together.
+* **`verified: true`** means this bench has received that air itself. Exactly three
+  entries say so (`longfast-us`, and the MeshCore net at both SFs it has run:
+  `us-ca`, `us-ca-legacy-sf11`); the rest are cited from firmware or
   upstream docs. A picker must not present the two identically, because the first
   silence is otherwise indistinguishable from a wrong number.
 * **`bw_khz` is integer kHz** — the unit the config field and the radio's
@@ -338,11 +402,65 @@ all, which is why this endpoint writes the file instead of handing text to
   serves the same length. `is_tx_default` marks the row a send signs with — the
   Meshtastic `[channel]`, or MeshCore `mc_channels[0]`. It is file order, not a
   setting.
+* `key.psk_index` is set on a Meshtastic row whose `psk_b64` is **one byte**:
+  firmware's `Channels::getKey` reads a 1-byte PSK as an index into its published
+  table, so the file holds *which published key*, not a secret, and the expansion
+  is what the hash is computed over. `key.note` then says so in one sentence,
+  because "the key you typed" and "the key that hashes the channel" are different
+  bytes.
+* `key.derived` is `hashtag-sha256` on a MeshCore row named `#hashtag` that
+  carries **no** `secret_b64`: its key is `sha256("#name")[..16]`, derived from a
+  name anyone may type. Such a row is armed, and it is not private — a page that
+  showed it as a normal key would be lying about the confidentiality.
 * `.data.channels` is the **armed** table; `.data.channels_file` is the same
   facts read from the **file on disk** (null when this run has no file, or it no
   longer parses). A key edit writes the file and answers `restart_required`, so
   the editor reads the file half — the armed half is exactly the table the edit
   replaced. Neither half is shaped differently, and neither carries a key.
+
+### The published default keys (`default_channel`)
+
+`effective.default_channel` is one object, **beside** `channels` and never inside
+it: every row of `channels` is a row the editor can add, rename and remove, and
+these two are switched by `[relay] default_channel` instead.
+
+```json
+{"armed":true,
+ "meshtastic":{"armed":true,"builtin":true,"name":"default #1","hash":"02",
+   "psk_index":1,"bytes":16,"source":"meshtastic-firmware",
+   "is_tx_default":false,"note":"tried for any channel hash, because …"},
+ "meshcore":{"armed":true,"builtin":true,"name":"Public","hash":"11",
+   "bytes":16,"source":"meshcore-firmware","is_tx_default":false,
+   "note":"tried for one channel hash only: …"}}
+```
+
+These are the keys that ship **in the firmware itself** — Meshtastic's short PSK
+#1 and MeshCore's `Public` group secret, both printed in their own project's
+docs. They are still not *served*: an endpoint that hands out one key by name is
+an endpoint an operator cannot lock down, and `bytes` here is a length.
+
+* The two `note`s are the difference between the two airframes and must not be
+  flattened into one sentence. A **Meshtastic** hash is `xor(reduce(sha256(name ‖
+  psk)))`, and the name never travels, so a frame's hash cannot be predicted from
+  the key alone — which is exactly why the default key is tried against **any**
+  hash no configured row covers. A **MeshCore** hash is `sha256(secret)[0]`, a
+  function of the key alone, so the `Public` row answers one hash byte
+  (`0x11`) and nothing else.
+* `is_tx_default` is `false` in both halves by construction. A transmit signs with
+  a row the operator chose: `engine::mt_send` uses `[channel]` and `engine::mc_send`
+  uses `mc_channels[0]`, and neither table gains a row from this flag.
+* `builtin` is `false` when a row of the file's own table **is** this key (a
+  Meshtastic row whose key expands to these bytes, or a MeshCore row whose hash is
+  `0x11`). Then that row is the label — its name, and `is_tx_default` if it is the
+  egress — and this half only reports the overlap, because two "default" rows
+  would make a page count two egresses where the file has one.
+* When `[relay] default_channel = false`, both halves answer `{"armed":false}` and
+  the page says so rather than showing two rows it knows are not armed.
+
+The same fact appears per frame: a snoop row that no armed key opened and that the
+published default did not open either carries `"tried_default": true`. That is the
+difference between "no key here" and "not the public channel", and it is only ever
+true when the key is armed.
 
 ## `GET /api/events` — the live stream
 
@@ -410,6 +528,7 @@ One row, as the receiver built it:
 | `path`, `hops`, `route` | MeshCore flood path as hex, its count, and the route flags |
 | `text` | plaintext, only where `decoded` is true |
 | `rssi`, `snr` | the chip's own measurement, **absent** when `GetPacketStatus` failed — a failed read is never stored as 0 dBm |
+| `tried_default` | `true` when no armed key opened the frame **and** the airframe's published default key did not either (see *The published default keys*). Absent/false otherwise, so a row that was simply never eligible does not read as a refusal |
 
 Filters are the same on the REST read and the stream, and the server applies
 them inside the ring walk, not in the browser:
@@ -533,9 +652,35 @@ because a repeater whose RX pulses and whose TX only increments a number is a
 box that hides the half of its job that can interfere with someone else. The
 marks are driven by the same `/api/events` stream as the event page — RX kinds
 fill the first, `tx`/`mc-adv` (the on-air receipts) fill the second, and
-`tx-err`/`tx-refused` count as failures beside it, never as a transmit. A trail
-of recent beats sits under each mark, and `prefers-reduced-motion` turns the
-pulse into a static dot with the same counts next to it.
+`tx-err`/`tx-refused` count as failures beside it, never as a transmit. One
+shared trail of the last 24 frames sits to the right (a tall solid mark was
+heard, a short outlined one is ours), and `prefers-reduced-motion` turns the
+flash into a static dot with the same counts next to it.
+
+Both marks are graded by what *this page has watched happen*. The event provider
+publishes `liveFrom` — the highest `seq` it read out of the daemon's ring, whether
+from the REST seed, the websocket's `backlog` frame or a resync after `lag` — and
+a pulse, a count or a trail mark only includes events above it. That distinction
+is the whole design: a page opened half an hour into a run is handed the backlog,
+the tail `[state]` restored included, and if that counted as traffic the lamps are
+lit before anything has happened on the air. A mark goes dark two seconds after the
+frame that lit it, because this bench's air delivers a frame every ~8.5 s at the
+median — a lamp lit longer than the gap between frames can never be *seen* to go
+out, and that is the only thing on the row which says the radio is still
+answering. The counts are therefore "frames this page has seen"; the run's real
+totals are the cards above them and the series on `/metrics`.
+
+### Following the live lists
+
+`/events` and `/snoop` keep the newest row in view while the reader is at the
+edge rows arrive at — the bottom of the oldest-first console, the top of the
+newest-first feed — and stop the moment they scroll away from it. A parked view is
+also held still: rows added *above* it are compensated in the scroll offset, so
+reading one row while the air is busy does not make it drift. Scrolling back to the
+edge resumes on its own, and so does the **Follow live** button, which carries the
+number of rows that appeared meanwhile. Nothing in this hides an event: the console
+used to have a "freeze" control that kept its own snapshot of the buffer, which is
+a second truth about what the daemon logged, and this keeps only the daemon's.
 
 `/snoop` is the live message list: every frame the receiver heard, newest first,
 each row naming its **slot** and its channel (hash always, name once a key
@@ -554,6 +699,22 @@ what `/api/metrics` answers: no client-side extrapolation, no per-minute rate
 derived from a gauge, and both of the endpoint's honest limits printed on the
 page — because a chart with no caveat on it is a claim.
 
+### Neighbours (`/nodes`)
+
+The table is the answer to "what is reachable from here", and the ordering is the
+part the operator owns: a picker chooses the key (last heard, direct hear, RSSI,
+SNR, times heard, name) and a checkbox pulls nodes we heard **ourselves** —
+`hops: 0` on their last frame — to the top regardless of it. The page's subtitle
+prints the order in words, so a screenshot says how it was sorted; it used to
+claim "strongest link first" while the rows were newest-first, which is the kind
+of copy that makes an operator distrust the numbers. Each row still prints its own
+hop count and, when the direct hear is older than the last hear, how long ago we
+had it direct: a node that moved out of range reads `1 hop · direct 2 h ago`, and
+that is a different statement from one never heard without a repeater. Sorting and
+the checkbox are held in `localStorage` (`rustrepeater.nodes.sort`,
+`rustrepeater.nodes.direct`) because "show me the nodes I can actually reach" is a
+preference, not per-run state.
+
 ### The slot editor (`/slots`)
 
 The `/slots` page is the one piece of the dashboard that *edits*: it holds the
@@ -561,13 +722,23 @@ scan plan as drafts and applies them through two calls.
 
 * **Drafts.** Each slot is held as a structured draft (name, protocol,
   `freq_hz`, `bw_khz`, `sf`, `cr`, preamble, `sync_word`, `ldro`, `dwell_ms`,
-  `radio`, `duty_pct`) — exactly the keys a slot block carries. An absent
+  `radio`, `duty_pct`, `role`) — exactly the keys a slot block carries. An absent
   optional key stays absent, which is how a sync word that follows the
   protocol (a MeshCore slot never hears with Meshtastic's `0x24B4`) and a dwell
   that follows the slot's own airtime survive an edit. Drafts live in browser
   `localStorage` (`rustrepeater.slots`) between visits, so a page reload never
   throws away an in-progress plan. A draft from storage is badged and marked
   unapplied; a reload re-reads the file on disk.
+* **Role.** The advanced section holds a `Rebroadcast role` picker over
+  `role_choices` from `GET /api/config` — the daemon's own list, not a copy of
+  three strings kept here. Its empty option says what it means
+  (`plan default — client`), and a file spelling the daemon accepts but the picker
+  does not list canonically (`Router-Late`) is matched through the same rule
+  `Role::parse` uses, so the operator's value shows as selected rather than being
+  quietly dropped: a control that fell back to the plan default would delete the
+  key on the next apply. A MeshCore slot gets no picker at all and a line saying
+  why, because there is no role for MeshCore air — and if the file already carries
+  one, that line names it and says the page leaves it in the file.
 * **Presets.** The editor offers a curated preset menu from
   `GET /api/config/presets` — see *Radio presets* above. Choosing one writes the
   five physical keys and **clears** `preamble`, `sync_word`, `ldro` and
@@ -589,8 +760,14 @@ scan plan as drafts and applies them through two calls.
   on success, because the file on disk is now the draft.
 
 The page shows what the file says next to each slot while the draft matches it
-(preamble, sync word, LDRO, dwell, window, coverage) — and nothing at all once
-the drafts drift, because stale numbers on screen are worse than none.
+(preamble, sync word, LDRO, dwell, role, window, coverage) — and nothing at all once
+the drafts drift, because stale numbers on screen are worse than none. The resolved
+role is the one value that is shown even when it did not come from a draft: a slot
+that names none says `client · plan`, so "the plan's default" is visibly an
+inheritance and not a per-air choice the operator made. The same resolved value is
+on the overview's policy card (one row, naming the airs that differ), in each slot
+chip there, and under the air it belongs to in `/metrics`; a MeshCore slot says
+`none — MeshCore has no roles` in all four places rather than leaving a blank.
 
 ### The channel editor (`/channels`)
 

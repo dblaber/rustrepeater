@@ -114,6 +114,63 @@ Browser-verified on live air (RX LED hot, `air-flash` 0.26 s, 24 trail marks, ro
 carrying an unreadable public `0x08` because only `dmb` is armed) and on two `rr-sim`
 boards (TX LED hot, decoded snoop rows, charts with positioned nonzero columns).
 
+**The pulse now turns off, the neighbours table is sortable, and the live lists
+follow (2026-11-28).** Three fixes around the same rule — *the page may only claim
+what the daemon told it*. (1) The overview's RX lamp was lit ~100 % of the time
+because it counted the event buffer's **backlog** (including the tail `[state]`
+restored) as live traffic, and `LIT_S` was longer than this air's median frame gap
+(~8.5 s over 210 measured frames), so it could never be *seen* to go out. The event
+provider now publishes **`liveFrom`** — the highest `seq` read out of the ring (REST
+seed, WS `backlog`, post-`lag` resync, all through one `asHistory()`) that live
+pushes never advance — and every pulse, count and trail mark filters `seq >
+liveFrom`; `LIT_S` is 2 s. Anything that reads the buffer as "now" uses that cursor.
+(2) `Neighbour` gained `hops: Option<u8>` (relays on the **last** frame: MT
+`hop_start - hop_limit` via `checked_sub`, MC `Frame::path_hops()`) and
+`direct_seen: u64` (last zero-relay hear, `0` = never), both `#[serde(default)]` so
+old state files load — and `/nodes` gained a sort picker plus a **direct-first**
+checkbox, with the subtitle naming the order instead of claiming one. A hop pair
+that cannot be read stays unknown and leaves both fields alone; RSSI is the *last*
+frame's level (only SNR keeps best-ever), which is what the relayed-copy test asserts.
+(3) One shared `useFollowScroll({edge, newest})` drives both live lists: pinned to
+the edge rows arrive at (bottom for the oldest-first console, top for the
+newest-first feed — and `/snoop` scrolls the *document*, so it passes no ref),
+frozen while the reader is away **and** compensated for rows inserted above, resumed
+by scrolling back or by a `Follow live` button carrying the unseen count. It
+replaces the console's Pause/Resume **snapshot**, which hid arriving rows — a second
+truth about what the daemon logged. See *The UI* below.
+
+**Both airframes' published default keys are armed for RX, and a slot can now pick
+its own rebroadcast role (2026-11-28).** (1) A repeater that only decodes traffic
+whose PSK someone pasted in is deaf to the `DEFAULTPSK` traffic that fills this
+air: `rr-meshtastic::crypto::default_psk` expands a 1-byte PSK exactly like
+firmware `Channels::getKey` (unnamed + PSK #1 is hash `02`, `"LongFast"` + #1 is
+`08`, both pinned by tests) and `rr-meshcore::channel::PUBLIC_SECRET` is the group
+secret every client ships (on-air hash `0x11`), with `hashtag_secret()` deriving
+`sha256("#name")[..16]` for hashtag channels (`#test` → byte `0xd9`, recorded as
+`key.derived: "hashtag-sha256"`). These are armed **RX-only** behind
+`[relay] default_channel` (default true) under one rule: a *published* key may be
+tried against a hash no operator row covers, an operator-supplied key never may be,
+and none of these rows is ever a TX egress. They live outside `effective.channels`
+as `effective.default_channel` (the editor's half reads the file), are suppressed
+when the file's own row *is* that key, and `SnoopEntry.tried_default` is what lets
+the feed say "the default key didn't open it either" instead of a bare `encrypted`.
+Key *usability* errors stay **out** of `Config::validate` — putting them there
+broke `every_example_config_loads` through `config.fabric.toml`'s placeholder PSK —
+so they surface from `Config::mt_keyring()` at startup and as `key.ok`/`key.error`.
+(2) `[relay] role` is still the plan-wide default, but `Slot.role` (the
+**thirteenth** slot key) lets one radio play different parts on two airs.
+`Slot::role(plan)` is the one resolver, `slots_api::canonicalise()` the one place a
+spelling is normalised (both the preview and the rewrite call it), and
+`role_view()`/`role_row()` answer `role: null` for MeshCore rather than printing a
+role MeshCore does not have — and a `role` on a MeshCore slot stays **in the file**,
+`warning:`-ed at startup, never silently erased. `handle_rx` uses the slot's role
+for the dupe verdict and the rebroadcast delay, bridge shifts take `run.mt_role`,
+and the banner prints `role router_late (slot)` beside `role client`. The API
+answers the resolved value plus `role_source` (`"slot"`/`"relay"`) on `/api/config`,
+`/api/status` and `/api/config/slots` (top level of each view row, *not* inside
+`effective`, which is the physical derivation) — see *Meshtastic role* in
+`docs/web-api.md`.
+
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD appeared absent (fact 13; **retracted
@@ -436,12 +493,37 @@ against a `backend = "sim"` run, and now also by a real browser round-trip
 (Brave over the LAN, `[web] key_edits = "any"`) that added, renamed, rekeyed,
 regenerated and removed channels with an empty console.
 
+The two **live read surfaces share one scroll behaviour** (`ui/src/hooks/useFollowScroll.ts`):
+`/events` (`edge: "bottom"` — oldest-first, its `.event-list` is its own scrollbox)
+and `/snoop` (`edge: "top"` — newest-first, and `.snoop-list` has no height so the
+*document* scrolls, which is why it passes no ref). A view at the edge follows; a
+view the reader scrolled away is frozen *and* held still by compensating rows added
+above it; returning to the edge resumes. `seen` only advances while following, so
+the `Follow live` button's count is an honest "N new while you were reading".
+`/nodes` sorts on the server's rows (which are newest-`last_seen` first) with a
+picker over six keys and a direct-first checkbox that partitions on `hops === 0`;
+`rustrepeater.nodes.sort` / `.direct` hold it. Neither page has a control that hides
+rows: the console's old Pause kept its own frozen snapshot of the buffer, which is a
+second truth about what the daemon logged.
+
 The `/slots` page is one edit surface. It holds the scan plan as structured
-drafts (the twelve slot keys, optional keys absent not empty) in `localStorage`
+drafts (the thirteen slot keys, optional keys absent not empty) in `localStorage`
 (`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
 applies through `POST /api/config/apply` — the same contract as curl. Drafts
 never silently become the file: the draft is dropped on a successful apply,
 because the file on disk is then the draft, and reloading re-reads the file.
+**The thirteenth key, `role`, is a picker over `role_choices` from
+`GET /api/config`** (never a copy of three strings kept here): its empty option
+says what it means (`plan default — client`), a MeshCore slot gets no picker and a
+line saying why — plus the file's own value if it has one, which the page leaves in
+the file — and a spelling like `Router-Late` is matched through the same rule
+`Role::parse` uses (`trim().toLowerCase().replace(/[-_]/g, "")`) so the operator's
+value shows as selected instead of being quietly dropped, which a picker that fell
+back to the plan default would do *on the next apply*. The resolved role is one of
+the "as written" chips, a column of the derived table (`client · plan` marks an
+inherited one), a slot chip and an overview policy row, and a line under the air it
+belongs to in `/metrics`; a MeshCore row says MeshCore has no roles in all of them
+rather than leaving a blank to be read as a missing value.
 
 **The other edit surface is `/channels`**, and it is the only page that ever
 handles a secret. It reads `effective.channels_file` (the file's table: hash,
@@ -457,6 +539,15 @@ protocol's sends are refused until a row exists). Every action goes through one
 not rendered, because the page must not paint server text that contains the key
 line on the assumption the server masked it. A 403 `not_loopback` notice repeats
 the server's remedy (`ssh -L …`, or `key_edits = "any"`).
+**The published default keys are a separate read-only card**
+(`effective.default_channel`, from `config_api::default_channel_view`), because they
+are armed but not editable and are never TX egress: it names each built-in row, the
+hash it answers, which protocol's rule that hash follows (Meshtastic tries a key for
+*any* hash it is not claimed by, MeshCore answers *one* hash), whether the file's own
+row already is that key (then the row is suppressed rather than doubled), and how to
+drop the whole behaviour. `/snoop` uses the matching flag: a frame no key opened says
+`encrypted — the default key didn't open it either` when `tried_default` is set, which
+is a different fact from "nothing is armed for hash 0x…".
 
 **`GET /api/config/presets` is that page's menu data** (`web/presets_api.rs`):
 the curated tables from `rr_meshtastic::presets` and `rr_meshcore::presets`, every

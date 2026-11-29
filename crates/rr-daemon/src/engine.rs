@@ -426,21 +426,49 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     let plan = cfg.scan_plan();
     let mut capture = Capture::open(cfg)?;
 
-    let chan = match &cfg.channel {
-        Some(c) => {
-            let psk = c.psk()?;
-            let h = rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk);
-            println!("channel {:?} hash={h:02X} — RX decryption armed", c.name);
-            Some((c.name.clone(), h, psk))
+    let mt_keys = cfg.mt_keyring()?;
+    for k in &mt_keys {
+        if k.builtin {
+            println!(
+                "default channel armed: psk #{} hash={:02X} — the published key, tried for \
+                 any channel hash (RX only; `[relay] default_channel = false` to drop it)",
+                k.index.unwrap_or(0),
+                k.hash
+            );
+        } else {
+            let mut line = format!(
+                "channel {:?} hash={:02X} — RX decryption armed",
+                k.name, k.hash
+            );
+            if k.published() {
+                line.push_str(&format!(
+                    " (psk #{}: firmware's published key)",
+                    k.index.unwrap_or(0)
+                ));
+            }
+            if let Some(note) = k.note.filter(|_| !k.published()) {
+                line.push_str(&format!(" — {note}"));
+            }
+            println!("{line}");
         }
-        None => None,
-    };
+    }
     let mut run = Run::new(cfg);
     run.link = link;
     let mc_chans = load_mc_channels(cfg)?;
-    if !mc_chans.is_empty() {
-        let names: Vec<&str> = mc_chans.iter().map(|c| c.name.as_str()).collect();
-        println!("mc channels armed for RX decrypt: {}", names.join(", "));
+    for c in &mc_chans {
+        if c.builtin {
+            println!(
+                "mc channel {:?} hash=0x{:02X} — the built-in group channel every MeshCore \
+                 client ships, tried for that hash only (RX only; `[relay] default_channel = \
+                 false` to drop it)",
+                c.name, c.hashes[0]
+            );
+        } else {
+            println!(
+                "mc channel {:?} hash=0x{:02X} — RX decryption armed",
+                c.name, c.hashes[0]
+            );
+        }
     }
 
     let (_window, pct) = cfg.duty.budget();
@@ -517,7 +545,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
 
     let shared = Arc::new(server::Shared::with_stop(
         &cfg.radio.name,
-        plan.iter().map(|s| slot_row(s)).collect(),
+        plan.iter().map(|s| slot_row(s, run.mt_role)).collect(),
         stop.clone(),
     ));
     // Say which mode this is: a monitor that transmits anyway is a bug this
@@ -545,8 +573,13 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
     // setting whose wrong value produces *no* symptom but silence (AGENTS fact
     // 30), so a bench log has to state it for "we heard nothing" to mean
     // anything. `pre` comes along because a MeshCore preamble belongs to the SF.
+    // The role on this line is the one *this slot's air* plays, which is the
+    // slot's own `role` when it names one: a two-air bench can be a router on
+    // the public channel and a client on its own, and a banner that printed the
+    // plan-wide value for both would misreport the window each relay waits in.
+    let slot_role = cfg.slot.role(run.mt_role);
     println!(
-        "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — role {}{}, budget {}%/{} s{}",
+        "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — role {}{}{}, budget {}%/{} s{}",
         cfg.slot.name,
         mhz(cfg.slot.freq_hz),
         cfg.slot.sf,
@@ -554,7 +587,12 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
         cfg.slot.cr,
         cfg.slot.sync_word(),
         cfg.slot.preamble(),
-        run.mt_role,
+        slot_role,
+        if cfg.slot.role.is_some() {
+            " (slot)"
+        } else {
+            ""
+        },
         match cfg.relay.backoff_ms {
             Some(ms) => format!(" (pinned {} ms)", ms),
             None => " (role model)".to_string(),
@@ -569,7 +607,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
             .enumerate()
             .map(|(i, s)| {
                 format!(
-                    "{}@{} SF{}/{}k sw={:#05X} {}/{}ms duty{}%",
+                    "{}@{} SF{}/{}k sw={:#05X} {}/{}ms duty{}%{}",
                     s.name,
                     s.freq_hz,
                     s.sf,
@@ -577,7 +615,15 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                     s.sync_word(),
                     s.protocol,
                     s.dwell_ms(),
-                    pcts[i]
+                    pcts[i],
+                    // Only Meshtastic air has a role to name; a MeshCore slot in
+                    // the same scan has no such thing (fact 33 is firmware's
+                    // `DeviceConfig`, and MeshCore has no equivalent).
+                    match s.role_view(run.mt_role) {
+                        Some((r, true)) => format!(" role={r} (slot)"),
+                        Some((_, false)) => String::new(),
+                        None => String::new(),
+                    }
                 )
             })
             .collect();
@@ -599,6 +645,20 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                 slot.name, crate::config::DWELL_FRAME_BYTES, slot.airtime_ms, slot.dwell_ms
             );
         }
+    }
+    // A `role` on a MeshCore slot does nothing — MeshCore has no client/router
+    // roles, and its forward timing is `[mc_relay] contention`. Saying so beats a
+    // silent no-op, because the operator wrote it expecting an effect (and the API
+    // answers `role: null` for that slot, which would otherwise look like a bug).
+    if let Some(mc) = plan
+        .iter()
+        .find(|s| s.protocol == "meshcore" && s.role.is_some())
+    {
+        eprintln!(
+            "WARN: slot {} is MeshCore and carries role {:?}: MeshCore has no device roles \
+             (its forward timing is [mc_relay] contention), so the key does nothing here",
+            mc.name, mc.role
+        );
     }
     if cfg.mc_relay.enabled {
         let targets: usize = (0..plan.len()).map(|i| cfg.mc_egress_slots(i).len()).sum();
@@ -1270,7 +1330,7 @@ pub fn relay_run_stop(cfg: &Config, monitor: bool, link: Option<Link>, stop: Sto
                             RxEv {
                                 cfg,
                                 monitor,
-                                chan: chan.as_ref(),
+                                keys: &mt_keys,
                                 mc_chans: &mc_chans,
                                 sink: shared,
                                 slot: idx,
@@ -1334,7 +1394,7 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
         .iter()
         .enumerate()
         .map(|(i, slot)| {
-            let mut row = slot_row(slot);
+            let mut row = slot_row(slot, run.mt_role);
             let c = run.counts[i];
             row.rx = c.rx;
             row.tx = c.tx;
@@ -1402,9 +1462,20 @@ pub(crate) struct McChan {
     name: String,
     secret: Vec<u8>,
     hashes: [u8; 2],
+    /// Firmware's published group key, not a secret the operator supplied: RX
+    /// only, and never the egress (`engine::mc_send` signs with
+    /// `cfg.mc_channels.first()`, which this row is not).
+    builtin: bool,
 }
 
-fn slot_row(s: &Slot) -> server::SlotRow {
+fn slot_row(s: &Slot, plan_role: rr_meshtastic::role::Role) -> server::SlotRow {
+    let (role, role_source) = match s.role_view(plan_role) {
+        Some((name, from_slot)) => (
+            Some(name),
+            Some(if from_slot { "slot" } else { "relay" }.into()),
+        ),
+        None => (None, None),
+    };
     server::SlotRow {
         name: s.name.clone(),
         protocol: s.protocol.clone(),
@@ -1426,12 +1497,15 @@ fn slot_row(s: &Slot) -> server::SlotRow {
         active: false,
         duty_used_ms: 0,
         duty_budget_ms: 0,
+        role,
+        role_source,
         signal: Default::default(),
     }
 }
 
 fn load_mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
-    cfg.mc_channels
+    let mut chans: Vec<McChan> = cfg
+        .mc_channels
         .iter()
         .map(|c| {
             let secret = c.secret()?;
@@ -1441,19 +1515,46 @@ fn load_mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
                 name: c.name.clone(),
                 secret,
                 hashes: [a, b],
+                builtin: false,
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    // The group channel every MeshCore client ships (`Public`), armed RX-only
+    // under the same flag as Meshtastic's published default PSK. The decode path
+    // needs no special case for it: a MeshCore group payload carries its channel
+    // hash as its first byte and that loop already selects by it — which is also
+    // why this row answers exactly one hash byte, where Meshtastic's published
+    // default has to answer any (its hash mixes in a channel name that never
+    // travels on air).
+    if cfg.relay.default_channel {
+        let secret = rr_meshcore::channel::PUBLIC_SECRET;
+        let (a, full) = rr_meshcore::channel::channel_hash_variants(&secret);
+        let b = full.unwrap_or(a);
+        // A configured row that answers this same hash *is* this key: the
+        // operator has named it, and their name is the honest label rather than a
+        // second, vaguer row for the same byte.
+        if !chans.iter().any(|c| c.hashes.contains(&a)) {
+            chans.push(McChan {
+                name: rr_meshcore::channel::PUBLIC_CHANNEL_NAME.to_string(),
+                secret: secret.to_vec(),
+                hashes: [a, b],
+                builtin: true,
+            });
+        }
+    }
+    Ok(chans)
 }
 
 /// One received frame plus the context the decision path needs, bundled so
 /// the handler signatures stay short. All fields are copies of live engine
-/// state except `cfg`/`chan`/`mc_chans`/`sink`, which the handler only reads.
+/// state except `cfg`/`keys`/`mc_chans`/`sink`, which the handler only reads.
 #[derive(Clone, Copy)]
 pub(crate) struct RxEv<'a> {
     pub cfg: &'a Config,
     pub monitor: bool,
-    pub chan: Option<&'a (String, u8, Vec<u8>)>,
+    /// Meshtastic RX keyring (see [`Config::mt_keyring`]): `[channel]` first,
+    /// then the published default key. Empty means decode nothing.
+    pub keys: &'a [crate::config::MtKey],
     pub mc_chans: &'a [McChan],
     pub sink: Option<&'a server::Shared>,
     /// Plan index of the slot this frame was heard in (decides the airframe).
@@ -1474,6 +1575,19 @@ fn rssi_s(rssi: Option<i8>) -> String {
 
 fn snr_s(snr4: Option<i8>) -> String {
     snr4.map_or_else(|| "?".to_string(), |s| format!("{:.2}", f64::from(s) / 4.0))
+}
+
+/// How many relays carried a Meshtastic frame to us.
+///
+/// `hop_limit` counts down from `hop_start`, so the difference is how many nodes
+/// have already repeated it — and `0` is the only number that means the origin
+/// itself transmitted, which is what the neighbour table calls direct. The bench
+/// has seen the range on air (`hop=2/4` two hops away, `hop=0/7` a frame about to
+/// die, `hop=7/7` beside us). A pair where the limit is *above* the start is not
+/// a frame this table can read anything from, so it reports unknown rather than
+/// the `0` a `saturating_sub` would invent.
+fn mt_hops(hop_limit: u8, hop_start: u8) -> Option<u8> {
+    hop_start.checked_sub(hop_limit)
 }
 
 /// RSSI/SNR for the frame that just arrived, or `(None, None)` when the read
@@ -1504,7 +1618,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     let RxEv {
         cfg,
         monitor,
-        chan,
+        keys,
         mc_chans: _, // handle_mc reads it from `ev` directly
         sink,
         slot,
@@ -1517,6 +1631,12 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         handle_mc(ev, run);
         return;
     }
+    // The role **this air** plays: the slot's own `role` when it names one, else
+    // `[relay] role`. A Meshtastic relay leaves on the air it was heard on, so the
+    // slot that caught the frame is the slot whose role governs both the
+    // rebroadcast window and the dupe rule (fact 33) — which is why the key is
+    // per-slot and not just plan-wide.
+    let slot_role = slot_def.role(run.mt_role);
     let Some(h) = RadioHeader::decode(frame) else {
         emit(
             sink,
@@ -1531,7 +1651,13 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         }
         return;
     };
-    run.neighbours.note_mt(h.from, rssi, snr4, unix_now());
+    run.neighbours.note_mt(
+        h.from,
+        rssi,
+        snr4,
+        mt_hops(h.hop_limit, h.hop_start),
+        unix_now(),
+    );
     emit(
         sink,
         "rx-mt",
@@ -1550,19 +1676,54 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     );
     let mut decoded: Option<(u32, String)> = None;
     let mut channel_name: Option<String> = None;
-    if let Some((name, hash, psk)) = chan {
-        if h.channel_hash == *hash && frame.len() > HEADER_LEN {
-            use rr_meshtastic::crypto::{data_decode, encrypt_channel};
-            let plain = encrypt_channel(psk, h.from, h.id, &frame[HEADER_LEN..]);
-            if let Some((portnum, payload)) = data_decode(&plain) {
-                let text = String::from_utf8_lossy(&payload).trim_end().to_string();
+    let mut tried_default = false;
+    if frame.len() > HEADER_LEN {
+        use rr_meshtastic::crypto::{data_decode, encrypt_channel};
+        let ct = &frame[HEADER_LEN..];
+        let open = |k: &crate::config::MtKey| {
+            data_decode(&encrypt_channel(&k.psk, h.from, h.id, ct)).map(|(portnum, payload)| {
+                (
+                    portnum,
+                    String::from_utf8_lossy(&payload).trim_end().to_string(),
+                )
+            })
+        };
+        // Fast path: the header's hash byte *is* what this key produces for its
+        // own name, which is also how a peer's channel is identified when the
+        // key is a real secret.
+        for k in keys.iter().filter(|k| k.hash == h.channel_hash) {
+            if let Some((portnum, text)) = open(k) {
                 emit(
                     sink,
                     "dec-mt",
                     format!("    dec portnum={portnum} {text:?}"),
                 );
-                channel_name = Some(name.clone());
+                channel_name = Some(k.name.clone());
                 decoded = Some((portnum, text));
+                break;
+            }
+        }
+        // Fallback, published keys only: a channel *name* is an input to the
+        // hash and never appears on air, so a named channel that kept
+        // firmware's default key stamps a hash we cannot predict. A key that
+        // ships in every firmware binary costs nothing to try; one the operator
+        // typed is never spent testing strangers' frames.
+        if decoded.is_none() {
+            for k in keys
+                .iter()
+                .filter(|k| k.published() && k.hash != h.channel_hash)
+            {
+                tried_default = true;
+                if let Some((portnum, text)) = open(k) {
+                    emit(
+                        sink,
+                        "dec-mt",
+                        format!("    dec portnum={portnum} {text:?} (psk of {:?})", k.name),
+                    );
+                    channel_name = Some(k.name.clone());
+                    decoded = Some((portnum, text));
+                    break;
+                }
             }
         }
     }
@@ -1574,6 +1735,10 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     sn.id = Some(format!("{:08X}", h.id));
     sn.hops = Some(h.hop_limit);
     sn.kind = "frame".into();
+    // "Nobody's key covers this hash" and "we also tried firmware's published
+    // default key and it is not that either" are different things for whoever
+    // reads the feed, so the second is said rather than implied.
+    sn.tried_default = tried_default && decoded.is_none();
     if let Some((portnum, text)) = decoded {
         sn.channel = channel_name;
         sn.portnum = Some(portnum);
@@ -1610,7 +1775,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                         && i.mt_from == Some(h.from)
                         && i.mt_id == Some(h.id)
                 };
-                let action = match run.mt_role {
+                let action = match slot_role {
                     rr_meshtastic::role::Role::Router => None,
                     rr_meshtastic::role::Role::Client => {
                         let n = run.queue.cancel_relays(pred);
@@ -1674,7 +1839,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                     let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
                     let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
                     let ms = rr_meshtastic::tx_delay_ms(
-                        run.mt_role,
+                        slot_role,
                         snr4.map(rr_meshtastic::snr_db),
                         slot_ms,
                         &mut roll,
@@ -1700,7 +1865,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                     slot_def.name,
                     h.hop_limit,
                     h.hop_limit - 1,
-                    run.mt_role
+                    slot_role
                 ),
             );
         }
@@ -1879,34 +2044,43 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     );
     if pt == rr_meshcore::PT_GRP_TXT {
         if let Some(&hb) = f.payload.first() {
-            for mc in mc_chans {
-                if mc.hashes.contains(&hb) {
-                    if let Some(msg) =
-                        rr_meshcore::channel::decrypt_group_txt(&mc.secret, f.payload)
-                    {
-                        emit(
-                            sink,
-                            "dec-mc",
-                            format!(
-                                "    dec [{}] {:?} (mac={}, ts={})",
-                                mc.name,
-                                msg.text.trim_end(),
-                                if msg.mac_ok { "ok" } else { "bad" },
-                                msg.timestamp
-                            ),
-                        );
-                        // A bad MAC still means the channel hash matched, so the
-                        // row says which channel it was; `decoded` is only set
-                        // when we actually produced text the MAC vouches for.
-                        sn.channel = Some(mc.name.clone());
-                        if msg.mac_ok {
-                            sn.text = Some(msg.text.trim_end().to_string());
-                            sn.decoded = true;
-                        }
+            // Which armed row answers this frame's hash byte, if any. MeshCore
+            // selects on that byte alone (its hash is `sha256(secret)[0]`, so one
+            // key answers exactly one byte), which is what makes "nothing of ours
+            // matched" a fact we can state rather than a guess.
+            let hit = mc_chans.iter().position(|mc| mc.hashes.contains(&hb));
+            if let Some(i) = hit {
+                let mc = &mc_chans[i];
+                if let Some(msg) = rr_meshcore::channel::decrypt_group_txt(&mc.secret, f.payload) {
+                    emit(
+                        sink,
+                        "dec-mc",
+                        format!(
+                            "    dec [{}] {:?} (mac={}, ts={})",
+                            mc.name,
+                            msg.text.trim_end(),
+                            if msg.mac_ok { "ok" } else { "bad" },
+                            msg.timestamp
+                        ),
+                    );
+                    // A bad MAC still means the channel hash matched, so the
+                    // row says which channel it was; `decoded` is only set
+                    // when we actually produced text the MAC vouches for.
+                    sn.channel = Some(mc.name.clone());
+                    if msg.mac_ok {
+                        sn.text = Some(msg.text.trim_end().to_string());
+                        sn.decoded = true;
                     }
-                    break;
                 }
             }
+            // "The published defaults did not open this either" — true when the
+            // row that answered was the built-in one, and also when nothing
+            // answered while that row was armed. Either way the frame is not on a
+            // channel the operator configured.
+            sn.tried_default = match hit {
+                Some(i) => mc_chans[i].builtin,
+                None => mc_chans.iter().any(|c| c.builtin),
+            };
         }
     } else if pt == rr_meshcore::PT_ADVERT {
         if let Some(a) = rr_meshcore::relay::parse_advert(f.payload) {
@@ -1915,9 +2089,16 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             // relayed one carries the *relay's* hash. So the neighbour key is
             // the advertised node, always.
             let key = a.node_id();
-            let fresh_node = run
-                .neighbours
-                .note_mc_advert(&key, &a, rssi, snr4, unix_now());
+            let fresh_node = run.neighbours.note_mc_advert(
+                &key,
+                &a,
+                rssi,
+                snr4,
+                // Zero path entries = the advertiser's own transmission; one or
+                // more = somebody else's copy of it (fact 20's captured pair).
+                f.path_hops().try_into().ok(),
+                unix_now(),
+            );
             emit(
                 sink,
                 "dec-mc",
@@ -2172,7 +2353,7 @@ fn queue_shifts(
                 let slot_ms = rr_meshtastic::slot_time_ms(def.sf, def.bw_khz);
                 let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
                 Duration::from_millis(rr_meshtastic::tx_delay_ms(
-                    run.mt_role,
+                    def.role(run.mt_role),
                     None,
                     slot_ms,
                     &mut roll,

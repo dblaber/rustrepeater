@@ -691,6 +691,11 @@ fn key_material(req: &ChannelBody) -> Result<Key, (String, Option<&'static str>)
             ));
         }
         let pasted = req.secret_b64.clone().unwrap_or_default();
+        let protocol = req.protocol.as_str();
+        // Meshtastic alone accepts a one-byte PSK: firmware's short index, whose
+        // key is published. MeshCore's group secret has no such form, so a
+        // 1-byte MeshCore key stays the mistake it has always been.
+        let is_mt = protocol == "meshtastic";
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(pasted.trim())
             .map_err(|e| {
@@ -702,12 +707,18 @@ fn key_material(req: &ChannelBody) -> Result<Key, (String, Option<&'static str>)
                     Some("bad_key"),
                 )
             })?;
-        if !KEY_BYTES.contains(&bytes.len()) {
+        if !KEY_BYTES.contains(&bytes.len()) && !(is_mt && bytes.len() == 1) {
             return Err((
                 format!(
-                    "a channel key must decode to 16 or 32 bytes, not {} (16-byte keys are \
-                     AES-128, 32-byte keys are AES-256)",
-                    bytes.len()
+                    "a {protocol} channel key must decode to 16 or 32 bytes, not {} (16-byte \
+                     keys are AES-128, 32-byte keys are AES-256){}",
+                    bytes.len(),
+                    if is_mt {
+                        " — a 1-byte key is also accepted, and means firmware's short PSK \
+                         index: \"AQ==\" is #1, the published default"
+                    } else {
+                        ""
+                    }
                 ),
                 Some("bad_key"),
             ));
@@ -1678,8 +1689,12 @@ token = "fixture-token"
         let secret = added.secret().expect("a usable key");
         assert_eq!(secret.len(), 32, "read back from disk");
         assert_eq!(
-            added.secret_b64,
-            base64::engine::general_purpose::STANDARD.encode(&secret)
+            added.secret_b64.as_deref(),
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(&secret)
+                    .as_str()
+            )
         );
 
         // Appended after the last table, where a header means what it says, and
@@ -1693,7 +1708,11 @@ token = "fixture-token"
         assert!(tail.ends_with("\"\n"));
         assert_eq!(after.matches("[[mc_channels]]").count(), 3);
 
-        assert_no_key(&raw, &added.secret_b64, &secret);
+        assert_no_key(
+            &raw,
+            added.secret_b64.as_deref().expect("a written key"),
+            &secret,
+        );
         assert!(v["data"]["new_toml"]
             .as_str()
             .unwrap()
@@ -2419,7 +2438,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
                 .clone(),
         );
         assert_ne!(first, second, "the same key twice is not a generated key");
-        assert_ne!(first, MC_OLD);
+        assert_ne!(first.as_deref(), Some(MC_OLD));
     }
 
     // ---------------------------------------------------------------------

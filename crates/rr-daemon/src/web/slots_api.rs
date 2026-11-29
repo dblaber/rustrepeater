@@ -80,6 +80,8 @@ pub struct SlotDraft {
     pub radio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duty_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 impl From<&Slot> for SlotDraft {
@@ -97,6 +99,7 @@ impl From<&Slot> for SlotDraft {
             dwell_ms: s.dwell_ms,
             radio: s.radio.clone(),
             duty_pct: s.duty_pct,
+            role: s.role.clone(),
         }
     }
 }
@@ -120,6 +123,7 @@ impl From<&SlotDraft> for Slot {
             dwell_ms: d.dwell_ms,
             radio: d.radio.clone(),
             duty_pct: d.duty_pct,
+            role: d.role.clone(),
         }
     }
 }
@@ -301,17 +305,8 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
         )
             .into_response();
     }
-    // `Slot::ldro()` matches the lowercase names exactly — `"Auto"` prints a
-    // warning and behaves as auto — so the policy is lower-cased here once. A file
-    // that spelled it another way therefore gets its `ldro` line normalised in the
-    // candidate (and the diff says so) rather than a 400 for a value `GET` just
-    // handed back, and rather than a warning line in someone's run log forever.
     let mut drafts = req.slots;
-    for d in &mut drafts {
-        if let Some(l) = d.ldro.as_mut() {
-            *l = l.to_ascii_lowercase();
-        }
-    }
+    canonicalise(&mut drafts);
 
     // What would be overwritten, in order of trustworthiness: a buffer the client
     // is editing, else the **file on disk** — which may be ahead of this run,
@@ -449,6 +444,17 @@ fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
                 ));
             }
         }
+        if let Some(r) = d.role.as_deref() {
+            // Same list as `[relay] role` and `Config::validate`, so a picker's
+            // value cannot be a 400 here and a startup failure there.
+            if rr_meshtastic::role::Role::parse(r).is_none() {
+                return Some(format!(
+                    "slot {:?}: role must be one of {} (omit it for [relay] role)",
+                    d.name,
+                    crate::config::ROLE_CHOICES.join(" | ")
+                ));
+            }
+        }
         if d.freq_hz == 0 {
             return Some(format!("slot {:?}: freq_hz must not be 0", d.name));
         }
@@ -482,8 +488,33 @@ fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
 /// to is `[duty] budget_pct`, and the radio an unlabelled slot belongs to is
 /// `[radio] name`. `preamble` is a string so a derived `32` cannot be mistaken
 /// for an absent one.
+/// The role row for one slot: the effective Meshtastic role and whether the slot
+/// names it itself. `None` — and a `null` in the API — in the two cases where
+/// there is nothing true to say: a MeshCore slot (MeshCore has no roles), and a
+/// Meshtastic slot that names none while `[relay] role` is unknown because no
+/// file could be read.
+fn role_row(s: &Slot, plan_role: Option<rr_meshtastic::role::Role>) -> Option<(String, bool)> {
+    if s.protocol == "meshcore" {
+        return None;
+    }
+    match (s.role.as_deref(), plan_role) {
+        (Some(_), Some(fallback)) => s.role_view(fallback),
+        // The slot names its own: the plan's fallback cannot change it, so the
+        // file is not needed to state it.
+        (Some(name), None) => {
+            rr_meshtastic::role::Role::parse(name).map(|r| (r.name().to_string(), true))
+        }
+        (None, Some(fallback)) => Some((fallback.name().to_string(), false)),
+        (None, None) => None,
+    }
+}
+
 fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
     let cov = crate::coverage::coverage(slots, DWELL_FRAME_BYTES);
+    // `[relay] role` is a file fact, so with no file a slot that does not name
+    // its own role answers `role: null` rather than firmware's default: the
+    // effective plan is genuinely unknown here, and so is the fallback.
+    let plan_role = cfg.map(|c| c.mt_role());
     slots
         .iter()
         .enumerate()
@@ -506,6 +537,11 @@ fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
                     Some(c) => Value::from(c.duty_pct_for(s) as u64),
                     None => s.duty_pct.map(|p| Value::from(p as u64)).unwrap_or(Value::Null),
                 },
+                "role": role_row(s, plan_role).map(|(n, _)| n).map(Value::from).unwrap_or(Value::Null),
+                "role_source": role_row(s, plan_role)
+                    .map(|(_, from_slot)| if from_slot { "slot" } else { "relay" })
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
                 "draft": SlotDraft::from(*s),
                 "effective": {
                     "preamble": match s.preamble {
@@ -652,7 +688,33 @@ fn slot_region(text: &str) -> Result<Option<Range<usize>>, String> {
 /// before the region and after it is kept byte for byte; the region is rebuilt,
 /// because an editor that preserved per-block formatting could not reorder or
 /// delete slots.
+/// Spell the two enum-valued keys the way the config layer and the banner print
+/// them, so a plan that arrived from a picker (or a file that said `Router-Late`)
+/// is written once, canonically.
+///
+/// `Slot::ldro()` matches the lowercase names exactly — `"Auto"` prints a warning
+/// and behaves as auto — and `Role::parse` accepts several spellings of one role.
+/// Normalising here rather than answering a 400 for a value `GET` just handed
+/// back means a file that was written by hand shows one normalising diff line
+/// instead of two spellings living side by side forever, and instead of a warning
+/// in someone's run log on every start.
+fn canonicalise(drafts: &mut [SlotDraft]) {
+    for d in drafts {
+        if let Some(l) = d.ldro.as_mut() {
+            *l = l.to_ascii_lowercase();
+        }
+        if let Some(r) = d.role.as_deref() {
+            if let Some(parsed) = rr_meshtastic::role::Role::parse(r) {
+                d.role = Some(parsed.name().to_string());
+            }
+        }
+    }
+}
+
 pub(crate) fn rewrite_slots(text: &str, drafts: &[SlotDraft]) -> Result<String, String> {
+    let mut drafts = drafts.to_vec();
+    canonicalise(&mut drafts);
+    let drafts = &drafts[..];
     let region = slot_region(text)?;
     let Some(region) = region else {
         return Err(
@@ -833,6 +895,16 @@ fn render_slots(
                 "duty_pct",
                 prev.is_some_and(|s| s.duty_pct == Some(v)),
                 v.to_string(),
+            ));
+        }
+        if let Some(v) = &d.role {
+            // Lowercased on the way in with the rest of the plan (`post_slots`
+            // normalises `ldro`), so the file holds the spelling the config
+            // layer and the banner print.
+            out.push_str(&kept(
+                "role",
+                prev.and_then(|s| s.role.as_deref()) == Some(v.as_str()),
+                quoted(v),
             ));
         }
     }

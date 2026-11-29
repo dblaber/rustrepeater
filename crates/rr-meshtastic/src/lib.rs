@@ -168,6 +168,94 @@ pub mod meshtastic {
     pub mod crypto {
         use aes::cipher::{KeyIvInit, StreamCipher};
         use aes::{Aes128, Aes256};
+
+        /// The published default PSK: the base of firmware's short-PSK family
+        /// (`references/firmware/src/mesh/Channels.h:170`). A client that shows
+        /// "PSK #n" — base64 `AQ==` for #1, `Ag==` for #2 — means this key with
+        /// its last byte bumped by `n-1` (`Channels::getKey`, Channels.cpp:275-290).
+        ///
+        /// This is not a secret: it ships in every firmware binary. It is why a
+        /// repeater can read the public air without being told a key.
+        pub const DEFAULTPSK: [u8; 16] = [
+            0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59, 0xf0, 0xbc, 0xff, 0xab, 0xcf, 0x4e,
+            0x69, 0x01,
+        ];
+
+        /// The index whose expansion is `DEFAULTPSK` unchanged
+        /// (`Channels::initDefaultChannel`, Channels.cpp:174).
+        pub const DEFAULT_PSK_INDEX: u8 = 1;
+
+        /// The name firmware gives the default channel: empty
+        /// (`Channels.cpp:177`). The name is an *input to the hash*, so a node
+        /// that names its channel and leaves the default key in place stamps a
+        /// different hash byte — the key is known, the name is not on the wire.
+        pub const DEFAULT_CHANNEL_NAME: &str = "";
+
+        /// The AES-128 key a client means when it shows PSK index `n`.
+        /// `None` for #0, which firmware reads as "no encryption" (Channels.cpp:279).
+        pub fn default_psk(index: u8) -> Option<[u8; 16]> {
+            if index == 0 {
+                return None;
+            }
+            let mut key = DEFAULTPSK;
+            let last = key.len() - 1;
+            key[last] = key[last].wrapping_add(index - 1);
+            Some(key)
+        }
+
+        /// The hash a node stamps when its channel is *unnamed* and still on
+        /// the default key — `0x02`, not a guess: [`channel_hash`] over
+        /// [`DEFAULT_CHANNEL_NAME`] and PSK #1.
+        pub fn default_channel_hash() -> u8 {
+            channel_hash(DEFAULT_CHANNEL_NAME.as_bytes(), &DEFAULTPSK)
+        }
+
+        /// Turn whatever a client showed the operator into the key firmware
+        /// would actually use, following `Channels::getKey` (Channels.cpp:270-300):
+        ///
+        /// - 1 byte = a short PSK index, expanded from [`DEFAULTPSK`];
+        /// - 16 or 32 bytes = the key itself;
+        /// - 2..15 and 17..31 bytes = zero-padded to 16 or 32, the way firmware
+        ///   does, with the sentence the caller should print. A user who typed
+        ///   half a key is talking to peers who pad the same way, so padding is
+        ///   what makes the link work — silently *not* padding is what would
+        ///   make us deaf.
+        ///
+        /// Refuses #0/empty (firmware logs "User disabled encryption" and sends
+        /// plaintext; we do not decode those) and anything longer than 32 bytes.
+        pub fn expand_psk(raw: &[u8]) -> Result<(Vec<u8>, Option<&'static str>), String> {
+            match raw.len() {
+                0 => Err("psk is empty: index #0 disables encryption, and a plaintext channel \
+                         is not something this daemon decodes"
+                    .to_string()),
+                1 => match default_psk(raw[0]) {
+                    Some(k) => Ok((
+                        k.to_vec(),
+                        Some("short psk: expanded from firmware's published default key"),
+                    )),
+                    None => Err("psk #0 disables encryption; a plaintext channel is not supported"
+                        .to_string()),
+                },
+                16 | 32 => Ok((raw.to_vec(), None)),
+                n if n < 16 => Ok((
+                    {
+                        let mut k = vec![0u8; 16];
+                        k[..n].copy_from_slice(raw);
+                        k
+                    },
+                    Some("psk is shorter than 16 bytes: padded with zeros to AES-128, as firmware does"),
+                )),
+                n if n < 32 => Ok((
+                    {
+                        let mut k = vec![0u8; 32];
+                        k[..n].copy_from_slice(raw);
+                        k
+                    },
+                    Some("psk is shorter than 32 bytes: padded with zeros to AES-256, as firmware does"),
+                )),
+                n => Err(format!("psk must be 1, 16 or 32 bytes, not {n}")),
+            }
+        }
         use ctr::Ctr32BE;
 
         /// Channel hash: XOR of the channel name bytes ^ XOR of the PSK
@@ -298,6 +386,76 @@ pub mod meshtastic {
                     channel_hash(b"dmb", &[0x01, 0x02, 0x03]),
                     b'd' ^ b'm' ^ b'b' ^ 1 ^ 2 ^ 3
                 );
+            }
+
+            /// The published default key, pinned to the bytes in
+            /// `Channels.cpp:170` (`defaultpsk[]`) rather than to our own output,
+            /// and the short-index expansion pinned to `getKey`'s one line:
+            /// `*last = *last + pskIndex - 1`.
+            ///
+            /// These are the vectors that make "channel 0x08 is PSK #1" a fact
+            /// instead of a guess: they were checked against live air (five
+            /// frames on hash 0x08, all five decrypt with #1 and with nothing
+            /// else), and a regression here makes every default-key channel go
+            /// deaf in silence.
+            #[test]
+            fn the_published_default_key_and_its_short_indexes() {
+                assert_eq!(
+                    DEFAULTPSK,
+                    [
+                        0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59, 0xf0, 0xbc, 0xff, 0xab,
+                        0xcf, 0x4e, 0x69, 0x01
+                    ]
+                );
+                // #1 is the key unchanged; #11 bumps only the last byte by 10.
+                assert_eq!(default_psk(1), Some(DEFAULTPSK));
+                let eleven = default_psk(11).expect("#11 is a key");
+                assert_eq!(&eleven[..15], &DEFAULTPSK[..15]);
+                assert_eq!(eleven[15], DEFAULTPSK[15] + 10);
+                // #0 means "no encryption" (firmware: `k.length = 0`), which is
+                // not a key we can be handed.
+                assert_eq!(default_psk(0), None);
+                // Unnamed + #1 is firmware's own default; "LongFast" + #1 is the
+                // channel the local air actually runs, and the name's xor is
+                // what separates them (0x0A here).
+                assert_eq!(default_channel_hash(), 0x02);
+                assert_eq!(
+                    channel_hash(b"LongFast", &DEFAULTPSK),
+                    0x08,
+                    "the public channel this bench hears is psk #1"
+                );
+            }
+
+            /// A short psk is not a mistake to reject: firmware pads it and every
+            /// peer pads it too, so refusing one would make us deaf to a working
+            /// channel. Only the two forms no peer can use are refused.
+            #[test]
+            fn expand_psk_follows_firmware_on_length() {
+                // 1 byte: the published index, expanded.
+                let (key, note) = expand_psk(&[1]).unwrap();
+                assert_eq!(key, DEFAULTPSK.to_vec());
+                assert!(
+                    note.is_some(),
+                    "the key is shared, and that is worth saying"
+                );
+                let (eleven, _) = expand_psk(&[11]).unwrap();
+                assert_eq!(eleven, default_psk(11).unwrap().to_vec());
+                // 16 and 32 bytes: theirs.
+                assert_eq!(expand_psk(&[7u8; 16]).unwrap().0, vec![7u8; 16]);
+                assert_eq!(expand_psk(&[7u8; 32]).unwrap().0, vec![7u8; 32]);
+                // 2..15 and 17..31: padded, to 16 and 32, with the note the
+                // operator has to see (the hash is not the hash of what they typed).
+                let (short16, note) = expand_psk(&[1, 2, 3]).unwrap();
+                assert_eq!(short16.len(), 16);
+                assert_eq!(&short16[..3], &[1, 2, 3]);
+                assert!(note.unwrap().contains("padded"));
+                let (short32, note) = expand_psk(&[1u8; 20]).unwrap();
+                assert_eq!(short32.len(), 32);
+                assert!(note.unwrap().contains("padded"));
+                // Empty is #0: plaintext, which we do not decode. Over 32 has no
+                // firmware behaviour to copy.
+                assert!(expand_psk(&[]).is_err());
+                assert!(expand_psk(&[0u8; 33]).is_err());
             }
 
             #[test]

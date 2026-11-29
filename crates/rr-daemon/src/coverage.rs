@@ -124,6 +124,7 @@ mod tests {
             dwell_ms: dwell,
             radio: None,
             duty_pct: None,
+            role: None,
         }
     }
 

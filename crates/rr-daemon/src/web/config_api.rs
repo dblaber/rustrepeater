@@ -204,6 +204,18 @@ pub fn summary(cfg: &Config) -> Value {
                 "sf": s.sf,
                 "bw_khz": s.bw_khz,
                 "cr": s.cr,
+                // The role this air plays and where it came from. A slot can play a
+                // different part from `[relay] role`, so a plan-wide value alone
+                // would misreport a relay's window on one air; a MeshCore slot
+                // answers null because MeshCore has no roles at all.
+                "role": match s.role_view(cfg.mt_role()) {
+                    Some((name, _)) => Value::from(name),
+                    None => Value::Null,
+                },
+                "role_source": match s.role_view(cfg.mt_role()) {
+                    Some((_, from_slot)) => Value::from(if from_slot { "slot" } else { "relay" }),
+                    None => Value::Null,
+                },
                 "ldro": match s.ldro() { Some(true) => "on", Some(false) => "off", None => "auto" },
                 "sync_word": format!("{:#06X}", s.sync_word()),
                 "preamble": s.preamble(),
@@ -227,18 +239,35 @@ pub fn summary(cfg: &Config) -> Value {
     // key" the same field. `hash` is `null` now and `key.error` carries the
     // sentence, because only a decoded key has a hash to show.
     let mut channels: Vec<Value> = Vec::new();
+    // `channels` stays **the file's table**: every row in it is one an editor
+    // can address by name and index, and nothing in it is not in the file. The
+    // built-in default key is armed but not file content, so it is served
+    // beside this array as `default_channel`, where the UI cannot mistake it
+    // for a row a write could change. A hash is a public fact about the air (it
+    // is in every frame header); a key is not, and no part of this object
+    // carries one.
     if let Some(c) = &cfg.channel {
-        let (hash, key) = match c.psk() {
+        let (hash, key) = match c.key() {
             Ok(psk) => (
                 Some(format!(
                     "{:02X}",
-                    rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk)
+                    rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk.key)
                 )),
-                json!({"ok": true, "error": null, "bytes": psk.len()}),
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "bytes": psk.key.len(),
+                    // `Some(n)` means the file holds a one-byte short PSK, so
+                    // the key is firmware's published expansion of #n rather
+                    // than a secret this daemon holds.
+                    "psk_index": psk.index,
+                    "note": psk.note,
+                }),
             ),
             Err(e) => (
                 None,
-                json!({"ok": false, "error": format!("{e:#}"), "bytes": null}),
+                json!({"ok": false, "error": format!("{e:#}"), "bytes": null,
+                       "psk_index": null, "note": null}),
             ),
         };
         channels.push(json!({
@@ -259,11 +288,25 @@ pub fn summary(cfg: &Config) -> Value {
                     "{:02X}",
                     rr_meshcore::channel::channel_hash_variants(&s).0
                 )),
-                json!({"ok": true, "error": null, "bytes": s.len()}),
+                json!({
+                    "ok": true,
+                    "error": null,
+                    "bytes": s.len(),
+                    // A `#hashtag` row holds no key: firmware derives it from the
+                    // name (`sha256("#name")[..16]`) and the docs publish that
+                    // derivation, so saying so discloses nothing and tells the
+                    // operator the truth — a hashtag channel is encrypted on air
+                    // and public in fact, and anyone who can guess the name can
+                    // read it.
+                    "derived": match c.is_derived() {
+                        true => serde_json::Value::from("hashtag-sha256"),
+                        false => serde_json::Value::Null,
+                    },
+                }),
             ),
             Err(e) => (
                 None,
-                json!({"ok": false, "error": format!("{e:#}"), "bytes": null}),
+                json!({"ok": false, "error": format!("{e:#}"), "bytes": null, "derived": null}),
             ),
         };
         channels.push(json!({
@@ -279,6 +322,8 @@ pub fn summary(cfg: &Config) -> Value {
         }));
     }
 
+    let default_channel = default_channel_view(cfg);
+
     json!({
         "device": {"name": cfg.device.name, "node_id": cfg.node_id().map(|id| format!("{id:08X}"))},
         "radios": cfg.radios().iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
@@ -286,6 +331,13 @@ pub fn summary(cfg: &Config) -> Value {
         "monitor_only": false,
         "scan": cfg.relay.scan,
         "role": cfg.relay.role,
+        // The picker's rows for a slot's `role`, so the page lists what the daemon
+        // accepts instead of keeping its own copy of three strings. `cfg.relay.role`
+        // above is the fallback a slot without `role` takes.
+        "role_choices": crate::config::ROLE_CHOICES_SHOWN
+            .iter()
+            .map(|(name, why)| json!({"name": name, "note": why}))
+            .collect::<Vec<_>>(),
         "backoff_ms": cfg.relay.backoff_ms,
         "lbt": cfg.relay.lbt,
         "lbt_force_ms": cfg.relay.lbt_force_ms,
@@ -301,6 +353,7 @@ pub fn summary(cfg: &Config) -> Value {
         },
         "slots": slots,
         "channels": channels,
+        "default_channel": default_channel,
         "mc_relay": {
             "enabled": cfg.mc_relay.enabled,
             "same_slot": cfg.mc_relay.same_slot,
@@ -328,6 +381,109 @@ pub fn summary(cfg: &Config) -> Value {
         "server_port": cfg.server.port,
         "web_listen": cfg.web.listen,
         "authenticated": cfg.web.token.is_some() || cfg.web.token_env.is_some(),
+    })
+}
+
+/// The published default channels of both airframes, as this daemon arms them —
+/// what each can decode, never the bytes.
+///
+/// Both keys ship in every firmware binary and both are printed by their own
+/// project's documentation, so an index and the hash it produces leak nothing a
+/// frame header does not already say. They are still not served: an endpoint
+/// that hands out *one* key by name is an endpoint an operator cannot lock down,
+/// and the dashboard has no use for bytes it cannot send with.
+///
+/// Derived straight from [`rr_meshtastic::crypto`] and
+/// [`rr_meshcore::channel`], not from [`Config::mt_keyring`] or
+/// [`crate::engine::mc_channels`]: the built-in rows' own bytes do not depend on
+/// the configured channels, so a `[channel]` whose key will not decode cannot
+/// make this answer unknowable.
+fn default_channel_view(cfg: &Config) -> Value {
+    use rr_meshtastic::crypto;
+    if !cfg.relay.default_channel {
+        // One flag, both airframes — the same opt-out, stated in both halves so
+        // a reader never has to know that the other one exists to be sure.
+        return json!({
+            "armed": false,
+            "meshtastic": { "armed": false },
+            "meshcore": { "armed": false },
+        });
+    }
+    let psk = crypto::default_psk(crypto::DEFAULT_PSK_INDEX)
+        .expect("index #1 is a key, not \"no encryption\"");
+    // A `[channel]` whose *expanded* key is these bytes is this same key, whether
+    // the file wrote it as `AQ==` or as the full 16 bytes: then the operator has
+    // named it, and that row's name is the honest label rather than a second,
+    // vaguer row beside it (which is also what the keyring does).
+    let mt_configured = cfg
+        .channel
+        .as_ref()
+        .and_then(|c| c.key().ok())
+        .is_some_and(|p| p.key == psk);
+    // The MeshCore test is on the hash byte rather than the bytes, because that
+    // is what the engine compares and because a 32-byte secret whose first 16
+    // bytes are these keys the same channel.
+    let mc_hash = rr_meshcore::channel::channel_hash(&rr_meshcore::channel::PUBLIC_SECRET);
+    let mc_owner = cfg
+        .mc_channels
+        .iter()
+        .find(|c| {
+            c.secret().is_ok_and(|s| {
+                let (a, full) = rr_meshcore::channel::channel_hash_variants(&s);
+                a == mc_hash || full == Some(mc_hash)
+            })
+        })
+        .map(|c| c.name.clone());
+    let mc_configured = mc_owner.is_some();
+    json!({
+        "armed": true,
+        "meshtastic": {
+            "armed": true,
+            // Not a file row: no editor can add, rename or remove it, and the flag
+            // that turns it off is `[relay] default_channel`, not a channel write.
+            "builtin": !mt_configured,
+            "name": match &cfg.channel {
+                Some(c) if mt_configured => c.name.clone(),
+                _ => format!("default #{}", crypto::DEFAULT_PSK_INDEX),
+            },
+            // What this key produces for firmware's *default* channel name (which is
+            // empty). A named channel that kept this key stamps a different hash, and
+            // that is exactly why it is tried for any hash it does not produce.
+            "hash": format!("{:02X}", crypto::default_channel_hash()),
+            "psk_index": crypto::DEFAULT_PSK_INDEX,
+            "bytes": psk.len(),
+            "source": "meshtastic-firmware",
+            // Never the egress, and this object is never the egress *row* either:
+            // stamping air with a key nobody chose is not the daemon's decision, and
+            // when the operator's own `[channel]` is this key that row is already
+            // `is_tx_default` — two true rows would make a UI count two egresses.
+            "is_tx_default": false,
+            "note": if mt_configured {
+                "this is the configured `[channel]`'s key".to_string()
+            } else {
+                "tried for any channel hash, because a channel name is an input to the hash and \
+                 never travels on air"
+                    .to_string()
+            },
+        },
+        "meshcore": {
+            "armed": true,
+            "builtin": mc_owner.is_none(),
+            "name": mc_owner.unwrap_or_else(|| rr_meshcore::channel::PUBLIC_CHANNEL_NAME.into()),
+            "hash": format!("{mc_hash:02X}"),
+            "bytes": rr_meshcore::channel::AES_KEY_LEN,
+            "source": "meshcore-firmware",
+            // `engine::mc_send` signs with `mc_channels.first()`, and this row is
+            // not in that list: the built-in key is a receiver, never an egress.
+            "is_tx_default": false,
+            "note": if mc_configured {
+                "this is a configured `[[mc_channels]]` row".to_string()
+            } else {
+                "tried for one channel hash only: a MeshCore hash is sha256(secret)[0], so the \
+                 key answers exactly the byte it derives to"
+                    .to_string()
+            },
+        },
     })
 }
 
@@ -785,6 +941,191 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         );
     }
 
+    /// Firmware's published default keys, as the API serves them: **beside** the
+    /// file's table, never inside it, and never the egress. The reason is the
+    /// same rule the rest of this endpoint is built on — every row a client can
+    /// see must be a row a client can write, and these ones are not writable
+    /// (their switch is `[relay] default_channel`, not a channel write).
+    #[test]
+    fn the_default_key_is_a_row_beside_the_file_not_one_in_it() {
+        let cfg = check(WITH_SECRETS).unwrap().0;
+        let v = summary(&cfg);
+        let d = &v["default_channel"]["meshtastic"];
+        assert_eq!(d["armed"], true, "on by default, because the key is free");
+        assert_eq!(
+            d["builtin"], true,
+            "the file's own key is a different one here"
+        );
+        assert_eq!(d["psk_index"], 1);
+        assert_eq!(d["hash"], "02", "unnamed + #1: firmware's own default");
+        assert_eq!(d["bytes"], 16);
+        assert_eq!(
+            d["is_tx_default"], false,
+            "we never stamp air a key nobody chose"
+        );
+        assert_eq!(d["source"], "meshtastic-firmware");
+        // MeshCore's built-in group channel, same flag, same standing. Its hash
+        // is derived from the secret alone, so unlike Meshtastic's default it
+        // answers one byte and the note has to say so rather than "any hash".
+        let m = &v["default_channel"]["meshcore"];
+        assert_eq!(m["armed"], true);
+        assert_eq!(m["builtin"], true);
+        assert_eq!(m["name"], "Public");
+        assert_eq!(m["hash"], "11");
+        assert_eq!(m["bytes"], 16);
+        assert_eq!(
+            m["is_tx_default"], false,
+            "`mc_send` signs with the file's first row"
+        );
+        assert_eq!(m["source"], "meshcore-firmware");
+        assert!(
+            m["note"]
+                .as_str()
+                .unwrap()
+                .contains("one channel hash only"),
+            "the two airframes differ here, and the page must not blur it: {m}"
+        );
+        // The array a client enumerates to find something to edit stays exactly
+        // the file: `dmb` plus the MeshCore row, and no invented third row.
+        assert_eq!(v["channels"].as_array().unwrap().len(), 2);
+        assert!(
+            !v["channels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "default #1" || c["name"] == "Public"),
+            "the built-in rows must not look like file content: {}",
+            v["channels"]
+        );
+        // And no key is served, published or not. The bytes ship in every
+        // firmware binary, which is not the same thing as this endpoint being
+        // allowed to print key material: one exception is the hole every other
+        // rule here closes, and a UI that shows one key line shows the next.
+        let text = v.to_string();
+        for form in [
+            "1PG7OiApB1nwvP+rz05pAQ==",
+            "d4f1bb",
+            "1PG7OiAp",
+            "izOH6cXN6mrJ5e26oRXNcg==",
+            "8b3387e9c5cdea6ac9e5edbaa115cd72",
+        ] {
+            assert!(!text.contains(form), "no form of a key may appear: {form}");
+        }
+    }
+
+    /// Opting out is *said*, not implied by an absent field: the dashboard can
+    // then tell the operator the public air will not decode here.
+    #[test]
+    fn default_channel_off_is_said_as_off() {
+        let doc =
+            WITH_SECRETS.replace("[channel]", "[relay]\ndefault_channel = false\n\n[channel]");
+        let cfg = check(&doc).unwrap().0;
+        let v = summary(&cfg);
+        assert_eq!(v["default_channel"]["armed"], false);
+        // Both halves say it too, so a page that reads one airframe's half cannot
+        // render the other as armed by default.
+        assert_eq!(v["default_channel"]["meshtastic"]["armed"], false);
+        assert_eq!(v["default_channel"]["meshcore"]["armed"], false);
+        assert_eq!(
+            v["default_channel"].as_object().unwrap().len(),
+            3,
+            "an off switch has nothing else to report: {}",
+            v["default_channel"]
+        );
+    }
+
+    /// When the operator's `[channel]` *is* PSK #1, this object stops being a
+    /// second row and names theirs — otherwise a client would render one key
+    /// twice under two different names, and the vaguer label would win.
+    #[test]
+    fn a_configured_default_key_is_not_duplicated() {
+        let doc = WITH_SECRETS.replace(
+            "psk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"",
+            "psk_b64 = \"AQ==\"",
+        );
+        let cfg = check(&doc).unwrap().0;
+        let v = summary(&cfg);
+        assert_eq!(v["default_channel"]["meshtastic"]["builtin"], false);
+        assert_eq!(
+            v["default_channel"]["meshtastic"]["name"], "dmb",
+            "the operator's label wins"
+        );
+        assert_eq!(
+            v["channels"][0]["key"]["psk_index"], 1,
+            "a 1-byte psk is an index"
+        );
+        assert_eq!(
+            v["channels"][0]["is_tx_default"], true,
+            "and the file row is the egress"
+        );
+        assert_eq!(
+            v["default_channel"]["meshtastic"]["is_tx_default"], false,
+            "this one never is"
+        );
+    }
+
+    /// The MeshCore half has the same suppression, keyed on the hash byte the
+    /// engine compares rather than on the bytes: a row that answers `0x11` *is*
+    /// this channel, whatever length the operator stored its secret as.
+    #[test]
+    fn a_configured_meshcore_public_key_is_not_duplicated() {
+        let doc = WITH_SECRETS.replace(
+            "secret_b64 = \"AAAAAAAAAAAAAAAAAAAAAA==\"",
+            "secret_b64 = \"izOH6cXN6mrJ5e26oRXNcg==\"",
+        );
+        let cfg = check(&doc).unwrap().0;
+        let v = summary(&cfg);
+        let m = &v["default_channel"]["meshcore"];
+        assert_eq!(
+            m["builtin"], false,
+            "the operator named this key themselves"
+        );
+        assert_eq!(m["name"], "dmb", "and their label is the honest one");
+        assert_eq!(m["hash"], "11");
+        assert_eq!(v["channels"][1]["hash"], "11", "the file row says the same");
+    }
+
+    /// A `#hashtag` row carries no key at all: MeshCore derives it from the name
+    /// and publishes the derivation, so the row says where its key came from —
+    /// the one case where naming the source tells the operator something they
+    /// cannot infer from the table (`#lab` reads like a private name).
+    #[test]
+    fn a_hashtag_row_names_its_derivation_rather_than_a_secret() {
+        let doc = format!("{WITH_SECRETS}\n[[mc_channels]]\nname = \"#lab\"\n");
+        let cfg = check(&doc).unwrap().0;
+        let v = summary(&cfg);
+        let row = &v["channels"][2];
+        assert_eq!(row["name"], "#lab");
+        assert_eq!(
+            row["key"]["ok"], true,
+            "no secret in the file, and still armed"
+        );
+        assert_eq!(row["key"]["derived"], "hashtag-sha256");
+        assert_eq!(row["key"]["bytes"], 16);
+        assert_eq!(row["hash"], "80", "sha256(sha256(\"#lab\")[..16])[0]");
+        assert_eq!(row["is_tx_default"], false, "it is not the first row");
+        assert_eq!(
+            v["channels"][1]["key"]["derived"],
+            Value::Null,
+            "a row that holds a key does not claim a derivation"
+        );
+        // A name that is not a hashtag has no published derivation, and the
+        // refusal is the sentence that tells the operator why. Like every other
+        // unreadable key it is *said* in the row rather than refused by `check`:
+        // the config still parses, and the run's own startup is where it becomes
+        // a failure — a page that lost the whole table would hide the one line
+        // the operator has to fix.
+        let bad = format!("{WITH_SECRETS}\n[[mc_channels]]\nname = \"lab\"\n");
+        let cfg = check(&bad).unwrap().0;
+        let row = &summary(&cfg)["channels"][2];
+        assert_eq!(row["name"], "lab");
+        assert_eq!(row["hash"], Value::Null, "no key, so no hash to show");
+        assert_eq!(row["key"]["ok"], false);
+        let err = row["key"]["error"].as_str().unwrap();
+        assert!(err.contains("#hashtag"), "{err}");
+        assert_eq!(row["key"]["derived"], Value::Null);
+    }
+
     #[test]
     fn path_hash_is_shown_as_the_config_wrote_it() {
         assert_eq!(hex_or_auto("auto"), "auto");
@@ -844,11 +1185,15 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
     /// A key that will not decode has *no* hash to show: `hash` is null and the
     /// sentence lives in `key.error`. Keeping the sentence in `hash` (as a
     /// string) made "absent channel" and "broken key" the same field.
+    ///
+    /// The fixture is 40 bytes — not a *short* key, because firmware pads a short
+    /// one and so do we: a 4-byte psk is usable (it decrypts what every other
+    /// padded node decrypts), it just says so in `note`.
     #[test]
     fn an_unreadable_key_is_null_hash_plus_a_reason() {
         let broken = WITH_SECRETS.replace(
             r#"psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=""#,
-            r#"psk_b64 = "AAAA""#,
+            r#"psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJw==""#,
         );
         assert_ne!(broken, WITH_SECRETS);
         let cfg: Config = toml::from_str(&broken).expect("parses; only the key is wrong");
@@ -858,6 +1203,28 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert_eq!(v["channels"][0]["key"]["bytes"], Value::Null);
         let err = v["channels"][0]["key"]["error"].as_str().unwrap();
         assert!(err.contains("16 or 32"), "{err}");
+    }
+
+    /// A **short** psk is not an error: firmware pads it (or expands a 1-byte
+    /// index) and every peer does the same, so refusing it would make us deaf to
+    /// a channel that works. What the API owes the operator is the sentence —
+    /// in `note` — and the hash that results, which is *not* the hash of the
+    /// bytes they typed.
+    #[test]
+    fn a_short_psk_is_usable_and_says_what_was_done_to_it() {
+        let padded = WITH_SECRETS.replace(
+            r#"psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=""#,
+            r#"psk_b64 = "AQID""#, // 3 bytes: AES-128 with the tail zeroed
+        );
+        let cfg: Config = toml::from_str(&padded).expect("parses");
+        let v = summary(&cfg);
+        assert_eq!(v["channels"][0]["key"]["ok"], true);
+        assert_eq!(v["channels"][0]["key"]["bytes"], 16, "padded to AES-128");
+        assert!(v["channels"][0]["key"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("padded"));
+        assert_ne!(v["channels"][0]["hash"], Value::Null);
     }
 
     /// A key edit is a file write (`restart_required`), so the run's own table
