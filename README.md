@@ -411,6 +411,8 @@ cargo run -p rr-daemon -- tx-test  crates/rr-daemon/examples/config.toml   # TX 
 cargo run -p rr-daemon -- run      crates/rr-daemon/examples/config.toml   # relay (production mode)
 cargo run -p rr-daemon -- devices --probe                                # radios present + alive?
 cargo run -p rr-daemon -- monitor my.toml --seconds 3600                  # and stop after an hour
+cargo run -p rr-daemon -- passwd my.toml                                 # store an admin password
+                                                           # as [web] admin_password_hash
 ```
 
 `--seconds` bounds a `run`/`monitor` session **cooperatively**: the loop notices
@@ -644,6 +646,20 @@ cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml
 curl -s localhost:8080/api/status | jq        # the same payload `ctl status` prints
 ```
 
+Two credentials open `/api/*`, either one on its own, and **neither is required**:
+the **admin password** (`[web] admin_password_hash`, or `admin_password_env` /
+`admin_password`), offered as HTTP Basic with the user `admin` or empty, and the
+**bearer token** (`[web] token` / `token_env`). Write the hash, not the password —
+`cargo run -p rr-daemon -- passwd <config.toml>` computes it and writes it into the
+file. A listener that holds neither answers every request and ignores any credential
+offered to it, because refusing one there would claim an authentication the daemon
+never performed; a `listen` outside loopback with nothing configured is allowed and
+warned about at startup, since a credential over cleartext authenticates without
+encrypting. `/` and `/openapi.json` stay public so the dashboard can render
+its own gate; the page keeps the password in `sessionStorage` and the token in
+`localStorage`, and sends either as a header on REST and as a query parameter on the
+websocket handshake only.
+
 `--usb <bus:addr|port=<path>>` and `monitor`/`run` flags behave as for the
 companion socket; a monitor run answers `409` for sends, at the endpoint and in
 the scan loop. Full contract: [`docs/web-api.md`](docs/web-api.md).
@@ -686,8 +702,9 @@ logs after a burst reach the bus, each with the chip readback (`mode 0x20`,
 `irq 0x0001`) that says the frame left. A clean `ctl shutdown` publishes
 `online:false reason:"clean"` before it disconnects, so an honest stop is not
 recorded as a crash — the retained document after a `kill -9` says
-`connection-lost` instead. No key, key path or token is ever published; the
-broker may be on any LAN host, so the bus carries air facts, not identity.
+`connection-lost` instead. No key, key path or web credential — token or admin
+password — is ever published; the broker may be on any LAN host, so the bus carries
+air facts, not identity.
 Protocol: MQTT 3.1.1 over cleartext TCP, QoS 0 or 1 (`[mqtt] qos`), no new
 dependency (the codec is
 `mqtt_proto.rs`, std only). Reference: [`docs/mqtt.md`](docs/mqtt.md).

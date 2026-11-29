@@ -439,12 +439,14 @@ Every `metrics_interval_s` (default 60; `0` turns the topic off):
 * The broker **password**, in any form — not a topic, a payload, a log line, or an
   error string. A refused CONNECT is reported as the broker's return code in words
   (`ack.code.explain()`), which names no credentials.
-* The identity key's **path**. `/api/status` answers it, because a token-gated
+* The identity key's **path**. `/api/status` answers it, because a credential-gated
   loopback reader is the one fixing a permissions problem on that file; a broker on
   another host is not. `status` answers `key_configured` instead.
 * Decrypted message text, unless `[mqtt] plaintext = true`.
-* The `[web] token`. This module never reads it, and no payload, topic or error
-  string carries a credential of any kind. `username` travels in CONNECT and nowhere
+* The web credentials — the `[web] token` and the admin password, in any of its three
+  forms (`admin_password_hash`, `admin_password_env`, `admin_password`). This module
+  never reads either, and no payload, topic or error string carries a credential of any
+  kind. `username` here is the **broker's** user: it travels in CONNECT and nowhere
   else.
 * Any transmit that did not happen (see the `tx` table above).
 

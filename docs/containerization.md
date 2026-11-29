@@ -79,7 +79,8 @@ a required variable in a service that is not selected still has to resolve. A la
 run on a laptop with no radio should not need a production token, so the radio
 service now passes the variable through (`- RR_WEB_TOKEN`, sequence form — compose
 rejects a block that mixes the sequence and mapping spellings) and the refusal
-lives with the rule that needs it, in `Config::validate`:
+lives with the rule that needs it, in the daemon at startup (`Web::resolve_token`,
+`config.rs`):
 
 ```text
 [web] token_env = "RR_WEB_TOKEN" is set but RR_WEB_TOKEN is not in the environment
@@ -90,6 +91,16 @@ Both of those are the daemon's own text (`config.rs`), and they cover unset *and
 set-but-empty, which is the case a `${VAR:-}` default would have turned into an
 empty bearer token. `container/README.md` shows the one-line shell pre-flight for
 anyone who wants the failure before the build.
+
+What changed on 2026-11-29 is *why* a credential is wanted here. `Config::validate`
+no longer refuses a non-loopback bind with no credential — a bearer token over
+cleartext authenticates without encrypting, so it was never what made a LAN bind
+safe, and the daemon now prints a warning instead of refusing. The container is
+still authenticated, and it is authenticated by the **seed**, not by validate: the
+seed names `[web] token_env = "RR_WEB_TOKEN"`, and a named variable that is absent
+is a hard startup error. An operator who would rather use the admin password writes
+`[web] admin_password_hash` (or points `[web] admin_password_env` at a passed-through
+variable) and can drop the `token_env` line; see [Secrets, honestly](#secrets-honestly).
 
 Two more things were measured on 2026-11-29, on the **host** rather than in a
 container, because they are the parts of the container story a container would only
@@ -209,7 +220,9 @@ What *was* verified, and how:
   `[radio] backend/name/sf_bias/usb/sim`, `[radio.sim] medium/node/speed`,
   `[slot]`/`[[slots]] name/protocol/freq_hz/bw_khz/sf/cr/preamble/sync_word`,
   `[duty] window_s/budget_pct`, `[relay] role/backoff_ms/seen_ttl_s/rx_timeout_s`,
-  `[server] port`, `[web] listen/token/token_env/live_capacity/key_edits`,
+  `[server] port`, `[web] listen/token/token_env/live_capacity/key_edits`
+  (`Web` also has `admin_password_hash`/`admin_password_env`/`admin_password`; no
+  seed names them, so they are not in this list),
   `[state] path`, and — added 2026-11-29 — `[mc_advertise]
   enabled/name/interval_s/key/slot`, `[nodeinfo]
   enabled/long_name/short_name/interval_s/slot/key`, `[mqtt]
@@ -287,10 +300,11 @@ What *was* verified, and how:
   dispatch and the `--usb`/`--spi` overrides are available (`main.rs` refuses
   those flags only for a fabric config). A fabric is still runnable — see the
   two-board recipe above — it just cannot be combined with a device selector.
-* **`/api/status` is inside the token-gated route group** (`web.rs`:
+* **`/api/status` is inside the credential-gated route group** (`web.rs`:
   `.route("/status", get(status))` is registered on `api_routes`, which gets
-  `require_token`). That is why the healthcheck probes the companion socket
-  instead of HTTP — see [Healthcheck](#healthcheck).
+  `require_token` — the middleware that accepts either credential). That is why the
+  healthcheck probes the companion socket instead of HTTP — see
+  [Healthcheck](#healthcheck).
 * **`rr-cli` is the real binary name** (`crates/rr-cli/Cargo.toml`:
   `[[bin]] name = "rr-cli"`), so the healthcheck's `rr-cli` and the
   `--entrypoint /usr/local/bin/rr-cli` in the build test both resolve.
@@ -361,11 +375,13 @@ message rather than quietly resolving something new.
 
 ## Run it with a radio
 
-### 1. Give the web API a token, before anything else
+### 1. Give the web API a credential, before anything else
 
 `[web] token_env = "RR_WEB_TOKEN"` in the seed, so the daemon refuses to start
-without it — the API binds `0.0.0.0` inside the container, and `Config::validate`
-will not allow that unauthenticated. Compose passes the variable through; it does
+without it — not because a `0.0.0.0` bind is refused unauthenticated (it is allowed,
+with a startup warning), but because a `token_env` that names a variable which is not
+in the environment is a hard startup error, and that is the case the seed puts you in.
+Compose passes the variable through; it does
 not enforce it, because a required variable in one service breaks the *other*
 profile too (measured, and explained in [Status](#status-what-is-verified-and-what-is-not)).
 So say it yourself, once, before you wait for a build:
@@ -473,11 +489,17 @@ every slot's `tx` stays 0), which is how you prove it to yourself.
 docker compose exec rustrepeater rr-cli ctl --port 7790 status
 curl -s -H "Authorization: Bearer $(sed 's/RR_WEB_TOKEN=//' .env)" \
      http://127.0.0.1:8081/api/status | head
+# The other credential, for a run that has an admin password instead of a token.
+# Take it from the environment: `-u` and a literal both land in `ps` and history.
+curl -s -H "Authorization: Basic $(printf 'admin:%s' "$RR_ADMIN_PASSWORD" | base64 -w0)" \
+     http://127.0.0.1:8081/api/status | head
 ```
 
-Then open `http://127.0.0.1:8081/` (the SPA itself is not token-gated; every
-`/api/*` call it makes asks for the token and the page shows the token gate
-until you paste it). `8081` is the host side; the container listens on `8080`, and
+Then open `http://127.0.0.1:8081/`. The SPA itself is not credential-gated (`/` and
+`/openapi.json` are public so the page can render its own gate); every
+`/api/*` call it makes carries one — the admin password in `sessionStorage` for the
+tab, or the bearer token in `localStorage` — and the gate stays up until the daemon
+accepts what it is given. `8081` is the host side; the container listens on `8080`, and
 both are variables — see [Ports](#ports-and-why-the-companion-socket-is-not-published).
 
 ### USB: giving the container exactly one radio
@@ -802,8 +824,8 @@ services:
 ```
 
 That is a real change in shape, and two of its consequences are good ones:
-`[web] listen` can go back to `127.0.0.1:8080` (so `Config::validate` no longer
-demands a token — though keeping one costs nothing), and a browser reaching the
+`[web] listen` can go back to `127.0.0.1:8080` (a loopback bind needs no credential to
+be defensible — though keeping one costs nothing), and a browser reaching the
 API over an SSH forward presents as a genuine loopback peer, which makes
 `key_edits` work as designed. The cost is that the container is on the host's
 network stack: no port mapping, no network isolation, and whatever the config
@@ -821,9 +843,10 @@ the host's own loopback-published port**. Two honest remedies:
    really is loopback, the default stays, nothing widens. This is what the
    project's own docs recommend for a LAN.
 2. **`[web] key_edits = "any"`** — network peers may write keys. `validate`
-   refuses it without a token, and the daemon prints a startup warning, because
-   a token authenticates without encrypting: a key typed into a browser over a
-   cleartext path is readable by anything that can read that path.
+   refuses it without a credential (the bearer token or an admin password — either
+   counts, and neither is required for anything else), and the daemon prints a startup
+   warning, because a credential authenticates without encrypting: a key typed into a
+   browser over a cleartext path is readable by anything that can read that path.
 
 Option 2 with no TLS in front is a decision to accept that risk on a trusted
 network. The daemon has no TLS of its own.
@@ -842,8 +865,11 @@ because operators need `rr-cli` anyway.
 * **Why not `curl /api/status`?** Two reasons, both verified in this tree. The
   image has no curl (and installing one just for a probe is a bigger attack
   surface than the probe is worth), and — checked against `web.rs` — `status` is
-  registered **inside the token-gated `api_routes` group**, so with a token
-  configured `/api/status` answers **401** to an unauthenticated request. A naive
+  registered **inside the credential-gated `api_routes` group**, so with any
+  credential configured `/api/status` answers **401** to a request that carries
+  none. (A listener with no credential at all answers 200 and ignores what it is
+  offered — but a healthcheck cannot count on that, because the seed this stack
+  ships does configure a credential.) A naive
   `curl -f` healthcheck would mark a perfectly healthy container unhealthy
   forever. There is no unauthenticated HTTP route to probe: `/openapi.json` and
   the SPA are open, but they answer "the HTTP thread is up", not "the daemon is".
@@ -863,11 +889,16 @@ because operators need `rr-cli` anyway.
   `docker compose logs` is where you see why. A wedged scan loop with a live
   status thread would also still pass. For air liveness, look at
   `ctl status`'s per-slot `rx` counters or the dashboard's air-activity row.
-* **If you disable `[server]` in your config**, this healthcheck fails — there is
-  then no unauthenticated surface left to probe. Either keep the companion socket
+* **If you disable `[server]` in your config**, this healthcheck fails — with a
+  credential configured there is
+  then no unauthenticated surface left to probe. (A listener with no credential
+  answers `/api/status` to anyone, but that is a dashboard open to the LAN, not a
+  healthcheck design.) Either keep the companion socket
   on (it is loopback-only inside the container), or install curl in the runtime
-  stage and probe the API with the token the config names, which works only
-  because `token_env` puts it in the container's environment:
+  stage and probe the API with the credential the config names. The bearer form works
+  only because `token_env` puts it in the container's environment; the Basic form
+  needs the password in the container's environment the same way
+  (`[web] admin_password_env`):
 
   ```sh
   curl -fsS -H "Authorization: Bearer $RR_WEB_TOKEN" http://127.0.0.1:8080/api/status
@@ -888,6 +919,21 @@ because operators need `rr-cli` anyway.
   layer. `[web] token` (the literal key) still works if you would rather keep
   it in the mounted file — then that file must be `0600`, for the reason in the
   next bullet.
+* **The admin password has three forms, and two of them suit a container.**
+  `[web] admin_password_hash` holds an Argon2id PHC string — what
+  `rustrepeater passwd <config.toml>` prints, and what it writes into the file when
+  it is given one (removing a cleartext `admin_password` it replaces).
+  `[web] admin_password_env` names an environment variable, which is the container
+  shape: the config names the variable, compose passes it through from `./.env`, and
+  no value enters the image or the compose file. `[web] admin_password` (cleartext in
+  the file) is accepted so a bare-metal operator can start without a ceremony; the
+  run warns about it at startup and tightens the file to `0600`, and inside a
+  container that file is a host bind mount, so its mode is the host's business.
+  Precedence is hash, then env, then plaintext, and a file holding both a hash and a
+  cleartext password is a startup error rather than a coin toss. Either credential
+  opens the API on its own — token and no password, or password and no token, are
+  both supported — and a listener with neither answers every request and says once,
+  at startup, that the API is open.
 * **The config file is the secret.** It carries `[channel] psk_b64` and
   `[[mc_channels]] secret_b64`, and `/api/config` serves the file back over
   HTTP. Keep it `0600` on the host. The API redacts by key-name substring and
@@ -903,7 +949,8 @@ because operators need `rr-cli` anyway.
   python venv on the host, no part of which a Rust build reads; the
   MIT/Apache-2.0 image does not carry GPL sources.
 * **No TLS in the daemon.** Terminate TLS in a reverse proxy, or use
-  `ssh -L`. A bearer token over cleartext authenticates and does not encrypt.
+  `ssh -L`. A bearer token or a Basic password over cleartext authenticates and does
+  not encrypt.
 * **The dashboard's CSP** (`script-src 'self'`, no inline script) is set by the
   daemon, not by the container, so it survives containerization unchanged.
 

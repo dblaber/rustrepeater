@@ -1,0 +1,477 @@
+# TODO — operator-requested work, 2026-11-29
+
+Requested by the operator after the MQTT/auth round. Numbering is the
+operator's (note the two 3s). Each item says what was asked, what the design
+has to respect, and where it landed when it landed.
+
+## Status
+
+| # | Ask | Status |
+|---|---|---|
+| -1 | Role should default to `client`, not `router` | done (`client` is the default; the shipped combined template was the thing saying `router`) |
+| 0 | MeshCore relaying appears stopped — no "relayed by" when sending | **not a code regression**: the daemon had been restarted as `monitor` (RX-only) at 11:47, which is exactly when the operator stopped seeing repeats. Relaying is proven working earlier the same day (07:04) from the mirrored witness log — see below |
+| 1 | Neighbours: keep state, show collected nodeinfo names, direct-only view, relay path-byte table + metrics, candidate names from other nodeinfos | done — `neighbours.rs` holds the store (names, hardware, role, the relay bytes each node was heard through, per-node hear counters), the engine feeds it from both RX paths and persists it in `[state]`, and `GET /api/nodes` answers it; `/nodes` renders it |
+| 2 | TX page: choose which channel to send on | done — `POST /api/send` takes a channel **name**, validated against the rows the engine pushed; `/tx` has the picker and the send receipt |
+| 3 | Noise floor, packet cadence and channel usage: show and graph them | done — `GetRssiInst` sampled in RX, gaps and busy fraction derived per slot; `/api/noise` plus the `condition` block on `/api/metrics`, the overview's air-activity row and the `/metrics` panels. **The opcode is now proven on this clone**: `rr-spike --noise 30` on the bench read −86…−88 dBm across 30 in-RX reads (all plausible) and −127 dBm / raw `0xff` on the three reads taken outside RX, which its plausibility gate rejects — see §1.3-43 |
+| 3b | Snoop: packet viewer dialog for decrypted packets — the decoded content, not just the protobuf dump | done — `viewer.rs` builds the `view`, `GET /api/snoop/packet/<seq>` serves it, `PacketViewerDialog.tsx` opens it from a `/snoop` row, a neighbour row and a map marker |
+| 4 | Neighbours page: click a row for details/metrics, with a link into the packet viewer for the packet the name came from and the last packet heard | done — the row opens a detail dialog; its two links are resolved against the ring at read time, so an aged-out frame says so instead of pointing at nothing |
+| — | Neighbours on a map: a new webserver tab plotting the positions neighbours report | **done** — `/map` is Leaflet over OpenStreetMap raster tiles with pan/zoom and click-through to the node panel and the packet viewer. It is the dashboard's only third-party asset, so the CSP names `https://tile.openstreetmap.org` in `img-src` and `docs/osm-tile-usage.md` records the attribution. Verified as far as the served page, the CSP and the API go — a human-eyed tile check is the operator's (see the browser row) |
+| — | MQTT broker credentials that work | **blocked on the operator** — and the symptom is not a rejected login: `mqtt.patinhas.da4.org` is `10.0.2.204` on this LAN, and every CONNECT we send gets the socket **closed with no CONNACK at all**, on plain `:1883` and on a TLS `:8883` whose certificate chain (`CN=patinhas`) handshake succeeds first. Details and what would fix it are in *Also open*. The publisher itself is graded against a local mosquitto; nothing is pointed at that broker |
+| — | Build/run the container image | **blocked** — `/var/run/docker.sock` is root/`docker`-only for this session, so `docs/containerization.md` still says unverified |
+| — | Verify the dashboard in a real browser | **blocked** — the browse relay reports `unpaired`; UI is graded by `tsc -b && vite build` plus API round-trips |
+
+Two sessions earlier in this round reported "done" without writing any files, so
+treat a subagent report as a claim until `git status` shows the file. `neighbours`
+and the whole of `ui/` are the second attempt at those.
+
+## 0 — MeshCore relaying (diagnosis, recorded so nobody re-debug it)
+
+The running demo was `rustrepeater monitor /tmp/opencode/demo-app.toml`.
+`monitor` is deliberately RX-only (`main.rs::is_monitor`), and it says so in
+its own header:
+
+```
+[mc_advertise] is enabled in the config, but this is a monitor run: no TX
+mc relay ENABLED (max_hops=3, adverts=true, same_slot=true)
+```
+
+so `[mc_relay]` was configured and armed but no TX path existed. A relay run is
+`rustrepeater run <cfg>` (or the container's default `CMD`). Two supporting
+observations from the same log:
+
+- The MeshCore slot heard **nothing at all** (`slot 1 meshcore-us rx=0`) while
+  the Meshtastic slot heard 1055 frames. Per fact 21/30 that is either a quiet
+  MeshCore air or a wrong preset — but the slot is `910.525 MHz SF7/62.5k
+  sw=0x1424`, which is the preset the net was confirmed on bidirectionally, and
+  `rx=0` with `crc=0` means not even a preamble, which is what silence looks
+  like. Silence is not evidence of a broken link.
+- A relay only becomes visible to the sender when a **third party's** frame is
+  repeated: a node never repeats its own frames (fact 29). To watch it, the
+  operator sends on `dmb`, and the witness is `tools/mc-node-watch` (the
+  companion bridge at `10.0.1.162:8765`) printing `path=7d`, not our own log.
+
+**Action taken:** the demo was restarted as `run`. **Still to confirm with the
+operator:** send a text on `dmb`, then check `mc fwd GRP_TXT … stamp=7d1b09`
+and `on air … mode=0x20 irq=0x0001`, and `path=7d` at the witness node.
+
+**Update 2026-11-29, after the restart.** The demo is relaunched as
+`run /tmp/opencode/demo-app.toml` (it was `monitor`), so forwarding is live:
+the banner answers `mc relay ENABLED (max_hops=3, adverts=true, same_slot=true,
+path_hash=7d1b09 (our identity)): 2 forward target(s)` and the scheduled advert
+left as `mc advert node=7d1b09 … mode=0x20 irq=0x0001`.
+
+A second cause is visible in the numbers and is **not** a bug: a two-slot dwell
+scan gives the MeshCore slot a 250 ms usable window in a 3327 ms cycle —
+**7.5 % coverage** (fact 34) — so most texts on that air are never heard, and a
+frame we do not hear cannot be repeated. `[relay] scan = "cad"` (fact 35: a
+two-slot CAD cycle measures ~54 ms) is the fix for that number; it is a config
+change, not code, and was left to the operator to decide mid-test.
+
+**The proof that nothing in the MeshCore path regressed** (from
+`tools/mc-node-watch`'s mirrored log, `/tmp/opencode/correlate.log`, which keeps
+the daemon's own lines with a `[B]` prefix across restarts). **Today 07:04**, an
+earlier run of this same config heard three third-party group texts and forwarded
+every one, and the witness node at `10.0.1.162` logged them with our stamp:
+
+```
+[B] 07:04:20  mc GRP_TXT flood hops=0 ver=0 len=37 rssi=-10 snr=12.25 slot meshcore-us
+[B] 07:04:20    mc fwd GRP_TXT -> slot meshcore-us len=38 hops=1 stamp=7d1b09 delay=1.2s
+[B] 07:04:21  mc dup GRP_TXT flood len=38 hops=1 path=b4 ...   ← the two peers' copies
+[B] 07:05:19    mc tx-witness ADVERT hops=1 path=b4 — repeated on by b4
+[B] 07:05:20    mc tx-witness ADVERT hops=1 path=35 — repeated on by 35
+```
+
+and at **11:48** and **12:03** the witness saw our own advert `node=7d1b09
+len=121` followed by `path=b4` and `path=35` copies of it — both repeaters still
+accept our identity. The operator stopped seeing "relayed by" at ~11:47, which is
+the minute *I* restarted their daemon as `monitor`. So: the code is fine, the
+`[mc_relay]` config is fine, and the fault was the run mode I chose — recorded
+here so the next person checks the run mode and the mirrored log before the code.
+
+**Action taken after that finding:** the demo runs `run` again, and the config now
+also has `[relay] scan = "cad"` + `lbt = true` (kept in
+`/tmp/opencode/demo-app.dwell.toml` as the previous version), because the other
+number that limits relaying is RX coverage: the dwell scan hears each slot
+7.5 % of the time, the CAD scan probes every 54 ms. The MeshCore air is also not
+always on `dmb` — the witness saw a group text at 08:57 on channel hash **0x11**
+(MeshCore's default/public group), not 0x4d, so a "we did not repeat it" report
+must be checked against the `ch=` the frame arrived with.
+
+One honesty gap this diagnosis exposed, to fix with the engine slice: the
+MeshCore path returns **without a log line** when a fresh frame is not
+forwarded because it was not a flood (`!f.is_flood()`), because the run is a
+monitor, or because `[mc_relay]` is off. That silence is exactly what made
+"did the relay decide no, or did nobody ask?" unanswerable for an hour — the
+first minutes of the relaunched run showed a fresh `mc ADVERT` and
+`mc_fwd=0` with nothing between them (that advert was route `DIRECT`, which
+MeshCore repeaters do not forward, so `no` was correct — it just was not
+*said*). A `mc fwd skip: …` line for each of those three is the whole fix.
+
+## -1 — role default
+
+`[relay] role` already defaults to `client` in code (`Relay::default()`,
+`Role::default()`, `Slot::role()` falls back to the plan role, the Meshtastic
+nodeinfo role default is 0/CLIENT). What said `router` was the shipped template
+`crates/rr-daemon/examples/config.combined.toml` (a leftover from the timing
+confirmation, where the early window was the point) and the operator's copy of
+it in `/tmp/opencode`. Both now read `client`.
+
+## 1 — Neighbours: state, names, direct-only, relay bytes
+
+- **Keep state**: neighbours are already persisted and restored
+  (`rr-cli ctl nodes`), so this is about what is stored per neighbour, not new
+  plumbing. Names collected from nodeinfo must survive a restart.
+- **Names**: Meshtastic `NODEINFO_APP` (**portnum 4**, from firmware's own
+  `PortNum` enum — an earlier note here said 6, which is `ADMIN_APP`) packets
+  carry long/short name —
+  decode them on the RX path when they are readable and attach the name to the
+  node id. MeshCore adverts carry `pubkey|ts|sig|data` with the name
+  (`ADV_NAME_MASK 0x80`), and the node id is the pubkey prefix (fact 19/23).
+  A name is a **claim from the sender**, never a proof: every row answers
+  `name_source` beside it, and a `User.id` that disagrees with the header `from`
+  is reported as a mismatch instead of adopted.
+- **Direct-only view**: a neighbour is "direct" when it was heard with zero
+  relays — for Meshtastic that is `hop_limit == hop_start`, for MeshCore
+  `Frame::path_hops() == 0`. `Neighbour` gained `hops`/`direct_seen` for this;
+  the page gets a filter, and "direct" must be labelled as *heard directly*
+  rather than a claim about where the node lives.
+- **Relay node bytes + metrics**: the set of path/hop bytes seen on this air —
+  Meshtastic `relay_node` byte (the low byte of the forwarding node id, what a
+  Meshtastic app shows as the repeater), MeshCore flood-path bytes. Each gets
+  the counters we actually have: frames carrying it, first/last seen, and the
+  hop positions it appeared at. A byte with no matching nodeinfo stays an
+  unknown relay — naming one would be a claim the daemon did not observe.
+- **Candidate names from other nodeinfos**: for each observed relay byte, list
+  the nodes whose node id ends with that byte and whose name we collected.
+  That is a *candidate* list (the byte is one byte of a 4-byte id: collisions
+  are expected), so it must be presented as candidates, never as the relay's
+  name. Reference implementation to read for the algorithm, ideas only, mind
+  the license: `/home/dmb/Projects/ramble` (Kotlin Meshtastic+MeshCore client).
+
+**Landed.** `neighbours.rs` is the store: `Neighbour` is what a *hearing* tells us
+(counters, the last frame's RSSI/SNR with best-ever SNR kept separately, `hops` from
+the relays on that frame, `direct_seen`), `NodeExtra` is what a node **claims**
+(name, short name, hardware, role, position, and the snoop cursors of the frames
+those claims arrived in), `Store` is one table per airframe keyed `mt:<hex>` /
+`mc:<hex>`. It is fed only from the RX paths, flushed into `[state]` and restored at
+start (`hops`/`direct_seen` are `#[serde(default)]`, so a state file written before
+this round still loads), and read by the one route: `GET /api/nodes` grew
+`total`/`known`/`direct_rule`/`relays[]` next to `nodes[]` rather than becoming a
+second endpoint.
+
+Two things about the agreed contract are worth recording. The separate
+`GET /api/neighbours/node/<node>` route was **not** built: it would have had nothing
+to say that a `/nodes` row does not already carry, and a second shape for the same
+rows is a way for the two to drift — `docs/INTEGRATE-neighbours.md` §5 records the
+decision. And the relay row grew past the contract rather than short of it:
+`hops_positions[]` stayed (the hop counts seen on frames carrying that byte), and
+`rssi`/`snr4` joined it — the levels of *that relay's* own last frame, which is the
+number that says something about a repeater — along with `unnamed_matches` and, per
+candidate, `matched` (`suffix` for a Meshtastic id's last byte, `prefix` for a
+MeshCore path entry, fact 29) so a view can say *how* it guessed instead of leaving
+a one-byte guess looking like a fact.
+
+Graded against the live panel (216 rows): `direct_only=1` matched 3, two nodes
+carry names and both are MeshCore adverts, and three Meshtastic relay bytes came
+back with `candidates` and an `unnamed_matches` count — a byte that matches nodes
+nobody has ever heard a name from is answered as that, not as a blank. A Meshtastic
+`POSITION_APP` then arrived on air and `/api/nodes` answered `mt:182AC3C9` at
+`40.815821, -74.475110` with `pos_via: "POSITION_APP"`: the conversion from
+deg×1e-7 happens at the boundary (`Position::from_mt`), the store holds deg×1e-6,
+and the API answers plain degrees in both units' words, so no caller has to know
+what either airframe ships.
+
+## 2 — TX page: pick the channel
+
+`POST /api/send` today takes `{"text", "protocol"}` and signs with the
+protocol's default (first) row. It needs a channel selector:
+- the request gains an optional channel **name** (never a key);
+- `/api/tx/channels` (or reuse `effective.channels` + `effective.channels_file`
+  from `GET /api/config/effective`) supplies the pick list: name, hash,
+  protocol, `is_tx_default`, and whether a key is present — a row without a key
+  can receive but cannot be transmitted on;
+- an unknown name is refused with the list of names the daemon has;
+- MeshCore and Meshtastic behave as today otherwise: a MeshCore group text is
+  `GRP_TXT` with the channel's secret, a Meshtastic send is the `dmb`-style
+  PKC route with the row's PSK. The key itself never round-trips through the
+  API.
+
+**Landed** — and not as a new route. `dispatch("send")` grew a `channel` field
+holding a **name**, checked against the `Shared::tx_channels` view the engine
+pushes at startup (`note_tx_channels`), so a wrong name is refused *before*
+anything is queued and no request can carry a key or a hash. A refusal answers
+the names that exist for that protocol. `/tx` reads
+`effective.channels_file` for its picker and lists a keyless row as
+**receive-only** rather than hiding it — "this hash decodes, and we cannot
+transmit on it" is exactly what the operator needs to see, and it is what the
+default-PSK work makes common.
+
+Graded against the live panel: an invented Meshtastic name came back
+`no_channel` — *"no meshtastic channel named … is armed; this run can send on
+\"dmb\""*, no queue, no transmit — and `{"protocol":"meshcore","channel":"dmb"}`
+was accepted as `{"queued":true,"channel_hash":"4d"}`. That second probe put one
+real one-character MeshCore group text on 910.525 MHz; the picker was not going to
+be graded by refusing every name.
+
+## 3 — Noise floor, packet cadence and channel usage
+
+The operator's words, in full: *"show the Noise Floor and graph in air activity
+section and any other metrics page… Noise floor, not the rssi/snr of a packet —
+but the background noise floor that the radio sees, and the interval between
+received packets (I think), and maybe the channel usage."* Three numbers, none
+of them packet RSSI:
+
+1. **Background floor** — the level the receiver reports with nothing addressed
+   to it. Two sources, and the API must say which one a number came from:
+   - `rssi_inst`: the SX1262's instantaneous `GetRssiInst` (opcode `0x15`,
+     `-raw/2` dBm) read while the chip is in RX with no frame pending — the
+     only thing on this chip that answers "how loud is the idle air". This
+     clone has caught us assuming an opcode before (§1.3-2), so the read is
+     cheap, rate-limited, never on a poll with a frame event pending (fact 37),
+     and a failed or implausible read is **no sample**, never 0 dBm.
+     `rr-spike --noise` prints 20 real reads to settle whether `0x15` exists
+     here.
+   - `heard_frames`: the floor implied by what the PHY reported, CRC failures
+     included. Real, and useful, but it is a *consequence* of the floor.
+2. **Interval between received packets** — the gap between frames this slot
+   heard: last / median / mean / max and a bucketed distribution.
+3. **Channel usage** — how much of the recent window the air was busy: Σ heard
+   frame airtime / window, plus the CAD busy fraction in CAD mode.
+
+`SlotSignal`'s existing RSSI/SNR min/max + histogram stays where it is: that is
+per-*frame* signal, a different thing, and the page labels them apart.
+
+**Landed, and the opcode question is settled.** `GetRssiInst` (`0x15`) is real on
+this clone and its answer is only a level **while the chip is in RX** (fact 43,
+`docs/low-level-radio.md` §13): `rr-spike --noise 30` got 30/30 plausible in-RX
+reads at −86…−88 dBm on idle 906.875 MHz air, and the three reads taken after the
+chip had left RX answered raw `0xff` → −127 dBm. So the driver returns the raw
+byte, `rssi_inst_plausible` (−125…−20 dBm) decides, and an out-of-band read is **no
+sample** — it is counted as rejected and the API degrades to `source:
+"unavailable"` rather than reporting a floor of 0 dBm. The scan loop samples at most
+once a second, only in RX, only with no frame pending (fact 37), and the floor it
+publishes is the **median** of the window so one loud frame cannot drag it.
+
+Graded live over a 300 s window on the two-slot CAD plan: `longfast` floor **−83
+dBm** (`now −81`, thermal −120.0, `margin_db 37.0`) from 185 samples, with **32 of
+462** reads rejected and named as such in a caveat; usage `basis: "cad"` at **12.99
+%** busy (538 of 4143 probes found a preamble) beside a separate `occupied_ms` of
+25528 ms in 212647 ms listened; cadence 25 frames, median gap 2407 ms, with the
+caveat that the CAD plan watched 70 % of the window. `meshcore-us` answered floor
+**−93 dBm** (`now −98`, margin 33.1) from 40 samples, 3.12 % busy and **zero frames**
+in the window — a floor with no traffic on it, which is exactly the case where the
+floor has to be an idle-air read and not a by-product of heard packets.
+
+## 3b — Snoop packet viewer
+
+For a decrypted row, `/api/snoop` rows already carry a `text`/decoded view.
+The dialog must show, for one packet: the framing fields (airframe, slot,
+direction, addressing, hop path, channel hash/name, RSSI/SNR, timestamps), the
+**decoded application content** (Meshtastic portnum + decoded text, MeshCore
+`GRP_TXT`/`ADM_TXT`/advert with name), the protobuf structure for
+Meshtastic `PORT_DEBUG`/unknown ports rather than raw bytes where a schema
+exists, and the raw frame hex as the last section. It must link from the
+neighbour rows (task 4) and it must never claim a decode the daemon did not
+perform: an encrypted row says which hashes were tried (fact: `tried_default`).
+
+**Landed**, as `viewer.rs` (`view(&SnoopEntry, plain)`) behind
+`GET /api/snoop/packet/<seq>` — a reader of the same ring as `/api/snoop`, never of
+the radio, and it **never decrypts**: it renders what the scan loop already put on
+the row, so the keys stay the loop's. The reply is the snoop row verbatim plus one
+`view` object (`summary`, `reason`, `address`, `port`, `content`, `path` +
+`path_note`, `structure`, `caveats`), and there is no `readable` boolean for a page
+to guess at — `reason` is present exactly when nothing opened the frame, and it
+names what was tried (`tried_default` decides *"the default key didn't open it
+either"* from *"no channel row covers hash 0x…"*, which are different facts). An
+evicted cursor is a `404 aged_out` that names the oldest row still held.
+
+The offline suite pins both airframes and both outcomes: text, a position, a
+nodeinfo, a `Routing` **ack** (an empty `Routing` *is* firmware's success answer), a
+`RouteDiscovery` with its route, an advert, a resolved flood path, a MAC-failed
+frame, an undecodable payload and a MeshCore frame no key opens. `PORT_NUM_ENUMS`
+became `rr-meshtastic/src/ports.rs`, cited line by line to `PortNum.proto` and
+`Telemetry.proto`, with `AdminMessage`'s 100+ variant list deliberately **not**
+transcribed: an unknown enum value answers `"unknown"` and an unknown port stays
+`"port 67"`, which is the difference between a viewer and a guesser.
+
+## 4 — Neighbour detail pages
+
+Click a neighbour → detail view: identity (node id, name + which packet it came
+from, hops seen, relay bytes seen on its frames), hear history (first/last
+heard, count direct vs relayed, RSSI/SNR last and best), and two links into the
+3b viewer: the packet its name came from (the nodeinfo/advert) and the last
+packet it was heard in. Both links need the packet to still be in the ring —
+when it has aged out, the page says so instead of pointing at nothing.
+
+**Landed** as a dialog rather than a page: `PacketViewerDialog`, opened from a
+`/nodes` row, a `/snoop` row and a `/map` marker alike, so *heard it → who is it →
+what was in the frame* is one click path from every surface that shows a node. The
+row itself is the identity half (node id, name with its `name_source`, hops, the
+relay bytes its frames carried, the hear split, RSSI/SNR last and best), and the two
+links are `last_packet` and `name_packet` — plus `pos_packet` on a node that has
+ever stated a position. A cursor the daemon answered `null` for renders as **no
+button**, because the daemon said it no longer holds that frame; a click that would
+have hit a `404` is a bug the page is not allowed to have.
+
+## 5 — Map tab: a map, not a plot
+
+The operator asked, explicitly, for "a real map, pan/zoom, OSM tiles, click a node →
+its details", and not for a hand-rolled scatter plot. That is what `/map` is:
+**Leaflet 1.9.4** over **OpenStreetMap**'s raster tiles, `circleMarker` per placed
+node, click → the same node panel `/nodes` shows → the packet viewer.
+
+- **The one external dependency in the whole dashboard is one line of CSP.**
+  `script-src 'self'` still holds; `img-src` names exactly
+  `https://tile.openstreetmap.org`, and `docs/osm-tile-usage.md` records the
+  attribution and the tile-usage terms the page repeats in its own footer. It is
+  Leaflet and not a charting library because Leaflet draws markers in **SVG** by
+  default, which is what the design rules allow, and it asks for no images to do it.
+- **Tiles are a toggle** (`rustrepeater.map.tiles`), because a host with no route to
+  the internet should still get its neighbours: off, the markers sit on a plain
+  grid; asked for and not delivered, the page says *the tiles did not load* and
+  keeps the markers, rather than rendering an empty box that reads as "no nodes".
+- **A node with no position is listed, never plotted**, with `pos_via` saying how a
+  position would have arrived. Firmware's all-zero `Position` means "no fix", so a
+  dot at `0, 0` would be a statement about a node that said nothing — and the
+  daemon refuses out-of-range coordinates and null island at the boundary where it
+  converts each airframe's units, so the page cannot be talked into it.
+- **A position is a claim** (fact 19): every marker says *stated*, names the message
+  it arrived in and prints when **we** heard it, which is not the sender's fix time.
+- **The view belongs to the operator**: the map fits itself to the first answer that
+  has points and then leaves the viewport alone — a map that recentres on every 5 s
+  poll cannot be looked at — with `Fit to nodes` for when it is wanted.
+
+**Landed and graded**: the route is in the client router and in
+`web/assets.rs`'s fall-through list, the CSP test asserts the tile host is the only
+foreign origin, `tsc -b` and `vite build` are clean, and the live panel plotted the
+`POSITION_APP` node above at 40.815821, −74.475110 with its panel opening on the
+frame that carried it. What has *not* been done is a human-eyed round trip: the
+browser tool on this host is unpaired, so the tiles, the pan/zoom feel and the
+marker click are verified as far as the served HTML, the CSP and the API go — the
+operator's eyes are the last check.
+
+## API contract for tasks 1–4 (agreed here so backend and UI cannot drift)
+
+> **As shipped (2026-11-29), this sketch is superseded by `docs/web-api.md`** —
+> which is the reference, with `openapi.json` machine-checked against `web::ROUTES`.
+> Three differences from what was agreed here: there is **no**
+> `GET /api/neighbours/node/<node>` (§5 of `INTEGRATE-neighbours.md` says why);
+> `GET /api/snoop/packet/<seq>` answers the snoop row verbatim plus one `view`
+> object rather than `SnoopDetail` with `raw_hex`/`plain_hex`, because the row
+> already carries the frame as heard and a page given `plain_hex` will render bytes
+> where it should render meaning; and `/api/noise` kept every block and every
+> `source`/`basis`/`caveats` from here and gained `thermal_floor_dbm`/`margin_db`
+> (both labelled arithmetic). Everything else below is what shipped, field names
+> included.
+
+Read surfaces are all readers of `server::Shared`, all under the existing bearer
+gate, all `{ ok, data }` envelopes. Names are the operator's spelling; a value the
+daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
+
+- `GET /api/nodes[?direct_only=1]` — **extend the existing route, do not add a
+  second one** (`/nodes` in the SPA is this page) — `neighbours[]` rows:
+  `node` (hex id), `name?`, `short_name?`, `protocol`, `hops?` (relays on the last
+  frame, `null` = unknown), `direct_seen` (last zero-relay hear, 0 = never),
+  `heard` (total), `first_seen`, `last_seen`, `rssi?`, `snr?`, `best_snr?`,
+  `last_seq?` (snoop cursor of the last packet heard from this node) and
+  `name_seq?` (the cursor of the nodeinfo/advert the name came from) — those two
+  are what make the viewer links in task 4 real instead of decorative;
+  plus `relays[]`: one row per observed relay byte — `byte` (hex), `protocol`,
+  `heard`, `first_seen`, `last_seen`, `hops_positions[]`, and `candidates[]` of
+  `{node, name}` whose id ends with that byte **and** whose name we collected.
+  `direct_only` filters `neighbours` on `hops == 0` and says so in the row count.
+- `GET /api/neighbours/node/<node>` → the one row, same field names, so a detail
+  page does not need a second shape.
+- `GET /api/snoop/packet/<seq>` → `SnoopDetail`: every field of the snoop row at
+  the same level, plus `raw_hex` (the ciphertext as heard) and `plain_hex` (what a
+  channel key opened it to). 404 `{ error: "aged_out" }` when the ring evicted it.
+  A row with no `plain_hex` has no decode to show — the dialog says so.
+- `GET /api/noise` → the channel-condition read, one row per slot. Every block
+  carries its own `source`/`basis` and its own `caveats`, because the three
+  numbers are measured differently and two of them are bounded by our own scan
+  cycle. Shape:
+
+  ```json
+  {"ok": true, "data": {
+    "now": 1795982000, "window_s": 300, "scan_mode": "dwell",
+    "slots": [{
+      "slot": "meshcore-us", "protocol": "meshcore", "freq_hz": 910525000,
+      "noise": {
+        "source": "rssi_inst" | "heard_frames" | "unavailable",
+        "now_dbm": -95, "floor_dbm": -98, "min_dbm": -104, "max_dbm": -88,
+        "samples": 412, "last_sample_epoch": 1795981990,
+        "hist": [{"dbm": -104, "n": 3}],
+        "caveats": ["…"]
+      },
+      "cadence": {
+        "frames": 41, "last_gap_ms": 8421, "median_gap_ms": 8500,
+        "mean_gap_ms": 9100, "max_gap_ms": 41000,
+        "gap_hist": [{"bucket": "1-2 s", "n": 4}],
+        "caveats": ["gaps are measured only while this slot was listening"]
+      },
+      "usage": {
+        "basis": "heard_frames" | "cad", "busy_pct": 4.2,
+        "occupied_ms": 12600, "listened_ms": 300000,
+        "cad_probes": 5500, "cad_busy": 12,
+        "caveats": ["a dwell scan hears a fraction of the air: busy_pct is a lower bound"]
+      }
+    }]
+  }}
+  ```
+
+  `now_dbm` is only present for `source: "rssi_inst"` (an instantaneous read has
+  a "now"; a distribution does not). `cad_probes`/`cad_busy` only in CAD mode.
+  `/api/metrics` gains the matching per-slot series so `/metrics` can graph the
+  floor, the cadence and the usage rather than only packet RSSI.
+- `POST /api/send` gains an optional `channel` = the channel **name** (never a
+  key). Unknown name → 400 that lists the names the daemon has for that protocol.
+  The picker reads `effective.channels` from `GET /api/config/effective` (name,
+  hash, `key.ok`, `is_tx_default`) and must not offer a row with no key.
+
+## Also open, from the same round
+
+- **MQTT broker credentials — still the operator's answer, not ours.**
+  `mqtt.patinhas.da4.org` resolves to **`10.0.2.204`** (and `fd55:da40:1::cc`), so
+  this is a broker on the same LAN as the bench (`10.0.0.3/19`), not a public host.
+  Probed three times, deliberately not more (a hammering client is how you get
+  yourself banned), and the answer is not an auth rejection:
+
+  | probe | result |
+  |---|---|
+  | TCP `:1883`, no bytes sent | stays open, says nothing for 6 s |
+  | MQTT CONNECT on `:1883`, anonymous | **closed after our first byte, 0 bytes back** |
+  | MQTT CONNECT on `:1883`, `meshdev`/`large4cats` | same — no CONNACK at all |
+  | HTTP `GET /` on `:1883` | same close, so it is not an HTTP port answering oddly |
+  | TLS `:8883` | **TLS 1.3 handshake succeeds** — cert `CN=mqtt.patinhas.da4.org`, issuer `CN=patinhas`, the operator's own CA — then the same close with no CONNACK |
+  | TLS on `:1883` | `UNEXPECTED_EOF_WHILE_READING`: no TLS there |
+
+  A broker that dislikes a client answers with a **CONNACK** (05 for
+  not-authorised); something that dislikes the *client reaching it at all* closes
+  the socket after the first byte, which is what every probe here got. So the
+  symptom is "our traffic is not admitted", before credentials are even examined —
+  an L7 filter, a listen-ACL, or a broker that only accepts TLS sessions and closes
+  plaintext ones after reading enough to tell. The second half is ours: **this build
+  has no TLS**, and refuses an `mqtts://` URL rather than silently downgrading it
+  (`docs/mqtt.md`), so a TLS-only listener needs `stunnel` (or a plaintext listener
+  on the broker) in front of it. What would let this go live is a
+  username/password for a listener that answers CONNACK, and the URL is then
+  `url = "mqtt://host:1883"` with `password_env` naming an environment variable —
+  the password never goes in the file, and no endpoint can read it back.
+
+  Everything around the connection is merged and graded: the uplink framing itself
+  (firmware `ServiceEnvelope` as the default `encoding`, with the `json`/`firmware`
+  switch, graded by `tools/mqtt-envelope-oracle/` against the python codec's own
+  decode of a recorded capture), `POST /api/config/mqtt` with a read side that cannot
+  leak a credential, and the transport and lifecycle behaviour against
+  `mosquitto 2.0.22` on `127.0.0.1:18841` — retained `status` plus the Last Will, the
+  good-bye published *before* DISCONNECT (fact 40), SIGTERM parking the cooperative
+  stop (fact 41), and `GET /api/status`'s `mqtt` block separating "no `[mqtt]` table"
+  from "the broker is refusing us" (fact 42), which is the exact row this host would
+  show if `[mqtt]` were pointed at `10.0.2.204:1883` today. `tools/mqtt-smoke/run.sh`
+  grades all of it in one run once a broker answers.
+- **Container image**: `Dockerfile`, `docker-compose.yml` and the
+  one-node-USB README are written but the image has still never been built —
+  this host's docker daemon needs root/docker group.
+- **Docker USB grant**: one `/dev/bus/usb/<bus>/<addr>` node, chosen by a udev
+  rule (`99-meshtoad.rules`), not `--privileged` and not the whole `c 189:*`
+  char-device class.

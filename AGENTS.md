@@ -11,6 +11,10 @@ WebUI + embedded React dashboard.
 
 ## Current phase
 
+Operator-requested work in flight lives in [`docs/TODO.md`](docs/TODO.md): read it
+before picking anything up — it records what was asked, what the design has to
+respect, and what is blocked on the operator rather than on us.
+
 Phase 0 (hardware bring-up) **complete** — all `rr-spike` probes pass on
 the dev host. Phase 1 (single-radio Meshtastic relay daemon): **TX AND RX
 both verified on air 2026-11-22.** Monitor decodes live LongFast frames
@@ -28,11 +32,19 @@ project already lives by: **the scan loop owns the radio** — every read is
 `server::Shared` (the same views `rr-cli ctl` reads, via one `server::dispatch`
 shared by both transports), and the only writes are the two parked requests
 (`send`, `shutdown`) plus a config file write that answers `restart_required`
-instead of pretending to retune a live run. Auth is a **bearer token, not JWT**
-(documented deviation: a single-tenant local daemon has no session to issue);
-`Config::validate` refuses a non-loopback bind with no token, because
-`GET /api/config` serves the file (redacted by key-name substring, and `apply`
-refuses `409 secret_loss` because that redacted document cannot be round-tripped).
+instead of pretending to retune a live run. Auth is **two shared credentials, not
+JWT** (documented deviation: a single-tenant local daemon has no session to issue) —
+the **admin password** (`[web] admin_password_hash`, an Argon2id PHC string written
+by `rustrepeater passwd <config.toml>`, or `admin_password_env`/`admin_password`;
+HTTP Basic, user `admin` or empty) and the **bearer token** (`[web] token` /
+`token_env`). Either one opens `/api/*`, **neither is required**, and a listener
+that holds neither answers every request and ignores any credential offered to it —
+refusing one there would claim an authentication the daemon never performed. A
+credential is still *wanted* outside loopback, because `GET /api/config` serves the
+file (redacted by key-name substring, and `apply` refuses `409 secret_loss` because
+that redacted document cannot be round-tripped) — but `Config::validate` now only
+**warns** at startup instead of refusing, because a credential over cleartext
+authenticates without encrypting, so it was never what made a LAN bind safe.
 `LogEvent.seq` is a monotonic cursor that survives a restart (`Shared::restore_log`
 restores the tail *and* the counter), which is what `/api/packets?since=` and the
 WS `lag` frame depend on; the WS subscribes **before** reading the backlog so a
@@ -80,11 +92,12 @@ leaves the file untouched; values move with `toml_edit`, everything else keeps i
 bytes. `config_api::write_toml` is the single write path: `.bak` at `0600`, and a
 document holding a key loses group/other bits (`0644 → 0600`) with a `warnings`
 line — a slot edit keeps its mode, a key edit must not stay world-readable. The
-peer gate is `[web] key_edits` (`"loopback"` default; `"any"` needs a token and
-prints a startup warning), because a key typed into a browser over cleartext is
-readable on the path — which is also why the dashboard carries a strict
-`Content-Security-Policy` (`script-src 'self'`, no inline script). `rename` and
-`remove` carry no key at all, and every refusal leaves the file byte-identical.
+peer gate is `[web] key_edits` (`"loopback"` default; `"any"` needs a credential —
+token or admin password — and prints a startup warning), because a key typed into a
+browser over cleartext is readable on the path — which is also why the dashboard
+carries a strict `Content-Security-Policy` (`script-src 'self'`, no inline script).
+`rename` and `remove` carry no key at all, and every refusal leaves the file
+byte-identical.
 
 **The snoop feed, metrics and the air pulse landed 2026-11-28.** `/api/snoop` +
 `/api/snoop/events` (`web/snoop_api.rs`) are a second ring beside the event log —
@@ -488,6 +501,7 @@ cargo fmt --all && cargo clippy --workspace   # must be clean before commit
 cargo test --workspace                        # rr-core codec/dedup/queue tests
 cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
+cargo run -p rr-spike -- --noise 30      # GetRssiInst in RX: is the opcode live, and is the floor plausible? (fact 43)
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml  # RX only ([monitor] in header)
 cargo run -p rr-daemon -- monitor cfg.toml --seconds 3600   # bounded capture: self-stops and flushes (not `timeout`)
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
@@ -503,6 +517,8 @@ cargo run -p rr-cli -- devices              # radios present + how to pick one
 cargo run -p rr-cli -- devices --all-usb    # every USB device, CH34x ids annotated
 cargo run -p rr-cli -- probe                # + reset each radio: does it answer?
 cargo run -p rr-daemon -- devices cfg.toml --probe   # same, probe EVERY radio cfg names
+cargo run -p rr-daemon -- passwd cfg.toml  # hash an admin password into [web] admin_password_hash
+                       # (no config = print the hash only; reads a pipe, or --password)
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.cad-scan.toml  # CAD-probe scanner
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.fabric.toml  # [[radios]] → N tasks + bridge
 cargo run -p rr-cli -- ctl --port 7791 status       # per-radio socket (base port + radio index)
@@ -552,8 +568,14 @@ scan loop. `docs/web-api.md` is the endpoint reference.
 (`ui/src/styles.css` for the tokens and the shared primitives; each page's own rules
 live in `ui/src/styles/<page>.css`, imported by the component that owns them),
 lucide-react icons, no component kit, no router library
-(nine routes over the history API, in nav order: `/` `/events` `/snoop` `/metrics`
-`/nodes` `/tx` `/slots` `/channels` `/config`). It is **embedded into the daemon binary**
+(ten routes over the history API, in nav order: `/` `/events` `/snoop` `/metrics`
+`/nodes` `/map` `/tx` `/slots` `/channels` `/config`). The one non-local asset is
+the map's basemap: `/map` uses **Leaflet + OpenStreetMap raster tiles**, so the CSP
+in `web/assets.rs` names `https://tile.openstreetmap.org` in `img-src` and the page
+says out loud that the tiles come from there and are OSM's terms. It is Leaflet and
+not a charting library because Leaflet draws markers in **SVG by default**
+(`circleMarker`), which is what the design rules allow; it does not request images.
+It is **embedded into the daemon binary**
 (`crates/rr-daemon/build.rs` copies `ui/dist` into `OUT_DIR`; `web/assets.rs`
 serves it), so a daemon install is a single binary with no node toolchain:
 `cargo run -p rr-daemon -- monitor cfg.toml` with `[web] listen` serves the
@@ -567,12 +589,17 @@ cd ui && npm ci && npm run build   # tsc -b && vite build → ui/dist/
 cd ui && npm run dev               # Vite on 5173, /api proxied to the daemon
 ```
 
-Rules: the page reads only the API (`/api/*`, `/api/events` WS); the token lives
-in `localStorage` (`rustrepeater.token`) and travels as a bearer header or
-`?token=` on the WS handshake, same origin only; the config editor is a
-paste-a-candidate-TOML box (never a round-trip of the redacted file) and apply
-answers `restart_required`, never a live reload; the token gate renders whenever
-no token is stored, and every 401 maps to the same gate. The `/channels` editor
+Rules: the page reads only the API (`/api/*`, `/api/events` WS); the two credentials
+live where their lifetime belongs — the bearer token in `localStorage`
+(`rustrepeater.token`), the admin password in `sessionStorage` (`rustrepeater.auth`, so
+a closed tab forgets it) — and travel as an `Authorization` header (`Basic` when a
+password is held, else `Bearer`) or as `?auth=`/`?token=` on the WS handshake, same
+origin only; the config editor is a paste-a-candidate-TOML box (never a round-trip of
+the redacted file) and apply answers `restart_required`, never a live reload; the gate
+renders whenever nothing is stored *or* the daemon answered 401, and every 401 maps to
+the same gate — it records the refusal without erasing what the browser holds, because
+a mistyped password must not silently discard a token that used to work, and only
+*Forget credential* drops them. The `/channels` editor
 asks for a key once (`type="password"`, no autofill, no `localStorage`, cleared
 on submit and unmount) and never renders one back, because no endpoint serves
 one. Tests: none — the
@@ -1386,7 +1413,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
     running?"`), broker back up (connected **and** still carrying the old `last_error`)
     — plus the no-table case; `tools/mqtt-smoke/run.sh` grades connected, refused and
     absent. No field in this view can ever carry a password or a token: the table's own
-    credential is the name of an **env var**, and the web token is not in this struct at
+    credential is the name of an **env var**, and neither web credential — the bearer
+    token nor the admin password, in any of its three forms — is in this struct at
     all — the same rule that keeps a node's name and key path off the bus, because a
     state anyone on the LAN can `curl` is not where a secret belongs.
     **The dashboard row this feeds is a `Fact` in the overview's existing Runtime-policy
@@ -1406,6 +1434,80 @@ All in PLAN.md §1.3; highlights that bite hardest:
     `connected and publishing` heading, which reads as a daemon that both is and is not
     connected. One daemon with one broker makes exactly **one** CONNECT, verified against
     the broker log.
+
+ 43. **`GetRssiInst` (`0x15`) is real on this clone, and its answer is only a
+     level while the chip is in RX** (2026-11-29, `rr-spike --noise 30`). 30/30
+     reads on idle 906.875 MHz air were plausible and stable (raw `0xac`–`0xb0`
+     = −86…−88 dBm); the three reads taken once the chip had left RX answered raw
+     `0xff` → −127 dBm. So the failure mode is not "opcode absent" (the 2026-11-22
+     fear) but "read in the wrong mode" — fact 37's rule with a new value: the
+     *reading* is only valid in the mode you checked for. Consequences kept in
+     code: `get_rssi_inst_raw` returns the byte, `rssi_inst_plausible`
+     (−125…−20 dBm) decides, and an out-of-band read is **no sample** and is
+     counted, so `/api/noise` degrades to `source: "unavailable"` plus a rejected
+     count instead of a floor of 0 dBm. Measured floors through the daemon:
+     −84 dBm (MT SF11/250) and −98 dBm (MC SF7/62.5k), ~36 dB and ~28 dB above
+     the arithmetic thermal floor — noise figure plus environment, and nothing
+     here separates the two. Long-form: `docs/low-level-radio.md` §13.
+
+## The operator round of 2026-11-29 (five features)
+
+All five asks in `docs/TODO.md` are landed and graded on air. What each one is
+built around, in one line each:
+
+- **TX channel picker.** `POST /api/send` takes a channel **name**, never a hash
+  or a key, validated against the `Shared::tx_channels` view the engine pushes at
+  startup; a refused name says what is available and never echoes a secret.
+- **Neighbours with state.** `neighbours.rs` is the store (names and positions
+  from nodeinfos/adverts, the relay bytes each node was heard through, per-node
+  hear counters, `hops`/`direct_seen`), fed only by the RX paths, persisted in
+  `[state]`, read by `GET /api/nodes`. A name is a **claim**: `name_source` and
+  `name_packet` are part of the shape so a page cannot present it as proof
+  (fact 19). Direct means *this radio heard zero relays*, which for MeshCore is
+  only true of an advert — a copy is a flood, so `via` says which one.
+- **Relay-byte intelligence.** `GET /api/nodes` also answers `relays[]`: per
+  observed path byte, its hear/hops/RSSI/SNR stats and `candidates[]` — rows
+  whose id matches that byte, ranked by ramble's `hops*32 − snr/8·32` rule
+  (`docs/ramble-relay-labeling-algorithm.md`). The match is per airframe: a
+  Meshtastic `relay_node` is the **last** byte of the id, a MeshCore path entry
+  is the **first** byte (fact 29), and a suffix-only match names nodes whose
+  `from` never equalled that byte, so the answer carries `matched` and
+  `unnamed_matches` instead of a confident single name.
+- **Noise floor and air condition.** `GetRssiInst` (fact 43) sampled at most
+  1/s in RX with no frame pending, never inside a dwell's frame read; the
+  inter-packet gap and busy fraction come from `SlotCtx`'s existing counters.
+  `GET /api/noise` answers per slot (floor as a **median**, gaps as min/median/
+  max, channel usage, rejected reads) and `/api/metrics?minutes=` carries a
+  `condition` block per slot so noise, usage and decoded ride one per-minute
+  series. A rejected or missing read is no sample — see fact 43.
+- **Packet viewer.** `viewer.rs` re-reads a stored frame by its snoop cursor and
+  renders the protocol truth: MeshCore group text as fields + MAC status +
+  plaintext + the flood path with each relay byte resolved against the neighbour
+  store, Meshtastic as header + PKCS7 strip + `PortNum`-named decode + the
+  0xDE/0xC0 `RouteDiscovery` route. `GET /api/snoop/packet/<seq>` (and
+  `latest`) is the only new write-free surface; it **never decrypts** (the keys
+  are the scan loop's) and an evicted cursor is a `404` that says so. `/snoop`
+  rows and `/nodes` rows both open it, so *heard → which relay → this frame* is
+  one click path.
+- **`/map`.** Leaflet over OpenStreetMap raster tiles (`MapPage.tsx`) — the one
+  place the dashboard fetches a third-party asset. The CSP's `img-src` names
+  `https://tile.openstreetmap.org` explicitly, so it is a deliberate, documented
+  exception to "the daemon answers everything", and the page says so. A node is
+  plotted only with a position that is in range and not `0,0` (`Position::new`
+  refuses the rest at the boundary), unplaced nodes are **listed** with how their
+  position arrived (`pos_via`) rather than dropped, a sender-chosen name reaches
+  the map through `textContent` and never `innerHTML`, and the panel's packet
+  link is disabled when the frame has aged out of the ring.
+
+- **Positions, and their units.** One writer (`Store::note_position`), one unit
+  on disk (**degrees × 1e6**, field names `lat_e6`/`lon_e6`), one unit out of the
+  API (**f64 degrees**, `lat`/`lon`) — because Meshtastic advertises deg×1e-7 and
+  MeshCore deg×1e-6, and a caller must not have to know that to plot a point.
+  `Position::new` refuses out-of-range values and `0,0`, so the null island is
+  never a dot; `pos_via` says which airframe carried it and `pos_packet` is the
+  cursor of that frame. A position belongs to the node, not to a relay row: the
+  candidate table says so in words instead of leaving a blank that reads as a gap.
+
 ## Code map
 
 - `crates/rr-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
@@ -1471,7 +1573,36 @@ All in PLAN.md §1.3; highlights that bite hardest:
   `/api/snoop/events` stream: the same `SnoopFilter` walk as REST, `hello` carries
   `capacity`/`retained`/`heard`, a live row is a bare `SnoopEntry`), `web/metrics_api.rs`
   (`/api/metrics?minutes=`: per-minute deltas of the since-start counters, the
-  `frames == mt + mc + crc` identity, `decoded` event-driven and `neighbours` a gauge),
+  `frames == mt + mc + crc` identity, `decoded` event-driven and `neighbours` a gauge,
+  plus each slot's `condition` block — floor/usage/gaps for the `/metrics` charts),
+  `neighbours.rs` (the node store the operator asked for: `Neighbour` = what a
+  *hearing* tells us, `NodeExtra` = what a nodeinfo/advert *claims* (name, hardware,
+  role, position) plus the snoop cursors of the frames they came in on, `Store` =
+  one table per airframe keyed `mt:<hex>`/`mc:<hex>` with a `by_id` side map for the
+  MeshCore `!hex` form; `note_mt`/`note_mc` are fed only by the RX paths,
+  `note_position` is the one writer of coordinates — `Position::{from_mt, from_mc}`
+  convert deg×1e-7/1e-6 to the stored deg×1e-6 and `Position::new` refuses
+  out-of-range and `0,0`; `relay_views`/`relay_view` answer the path-byte table, with
+  `candidates` ranked by `relay_cost` = `hops − snr_db/8` (ramble's rule, unknown
+  hops = worst case, unknown SNR = 0 dB) and `unnamed_matches` counting the
+  nameless rows that also matched; `Direct` parses `direct_only`),
+  `viewer.rs` (the packet viewer's interpreter: `view(&SnoopEntry, plain)` → a JSON
+  document with the addressing the header carries, the `PortNum`/**type** name, the
+  decoded text, the protobuf wire tree with firmware names, and the resolved flood
+  path; **never decrypts** — it renders what the scan loop already put on the ring,
+  and an unreadable frame gets a `reason` naming which key was tried, never a blank;
+  `rr-meshtastic::ports` supplies the `PortNum`/field tables cited line by line, and
+  an unknown port stays "port 67", not a guess),
+  `web/noise_api.rs` (`GET /api/noise?window_s=`: per slot the median floor /
+  min-median-max gap / channel usage the scan loop measured, `source`
+  `rssi_inst|heard_frames|unavailable` and a note whenever the number is a proxy —
+  the API never infers a floor from packet RSSI without saying so),
+  `web/packet_api.rs` (`GET /api/snoop/packet/<seq>`, `latest` accepted: a reader of
+  the same ring, never of the radio; an evicted cursor is a 404 `aged_out` naming the
+  oldest still held). The TX channel picker is **not** a new route: `dispatch("send")`
+  grew a `channel` field that is a **name**, checked against the engine-pushed
+  `Shared::tx_channels` (`note_tx_channels` at startup) so a wrong name is refused
+  before anything is queued and no request can carry a key),
   `config.rs` (TOML + mapping to `rr_radio::RadioSpec`,
   `[[slots]]`/`[[mc_channels]]`/`ldro`, `[[radios]]` + `[bridge]`,
   `[radio.sim]`/`[[radios.sim]]` (`medium`/`node`/`speed` → `Backend::Sim` via
@@ -1526,7 +1657,12 @@ All in PLAN.md §1.3; highlights that bite hardest:
   127.0.0.1 — `[server] port`; status/packets/nodes/send/shutdown; `rr-cli ctl`
   client; status names its `radio`, carries bridge_offer/tx/drop, and answers the
   `identity` (`IdentityView`) and `mqtt` (`BusView`) blocks the engine and the
-  publisher push into `Shared`),
+  publisher push into `Shared`; `ChannelCondition` (per slot, in `Shared`) is where
+  the scan loop's `GetRssiInst` reads (fact 43) and heard-frame arrivals become the
+  `NoiseRow` that `/api/noise` and the metrics `condition` block serve — the floor is
+  a **median** over `NOISE_SAMPLE_CAP` samples so one frame's level cannot drag it,
+  and `reads`/`rejected`/`away` are kept apart because "the opcode answered the wrong
+  thing" and "the chip was not in RX so we did not ask" are different diagnoses),
   `replay.rs` (offline inject→expect: one `Session` = one run's decode state, and
   a `[[radios]]` config offers every frame to `fabric::Replay` too, printing
   `bridge would shift …` and a tally; it silences `[mc_relay]` for a bridged
@@ -1543,7 +1679,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
   cat`, not a `sed` rewrite; they are repo files rather than Dockerfile heredocs so
   `every_example_config_loads` parses and validates them,
   and that test refuses any seed containing a `psk` or a `token`),
-  `.env.example` (`RR_WEB_TOKEN` is mandatory in compose — `${RR_WEB_TOKEN:?…}`), and
+  `.env.example` (`RR_WEB_TOKEN` is **not** enforced by compose — `${RR_WEB_TOKEN:?…}`
+  broke the other profile, so the refusal lives in the daemon, which is the thing that
+  reads it), and
   `docs/containerization.md`. **The image has never been built or run**: the
   verification host's docker daemon is reachable only to root and the `docker`
   group, so all three files are labelled

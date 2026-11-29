@@ -15,10 +15,10 @@ plus a live stream, a config surface, and a machine-readable contract.
   `*psk*`/`*secret*`/`token`/`password`-shaped value replaced by
   `{"redacted": true, "len": n}` and lists the paths it hid. No endpoint serves a
   key value in any encoding, including the one that writes a new one: see
-  *Channel keys* below. The dashboard that holds the token carries a
+  *Channel keys* below. The dashboard that holds a credential carries a
   `Content-Security-Policy` (`script-src 'self'`, no inline script,
-  `frame-ancestors 'none'`), so the page that has the token cannot be turned into
-  someone else's page.
+  `frame-ancestors 'none'`), so the page that can reach the API cannot be turned
+  into someone else's page.
 * **One set of views, three readers.** The companion socket, this API and the MQTT
   publisher (`docs/mqtt.md`) all read the same `server::Shared`, and none of them
   owns it or feeds it. So a counter `rr-cli ctl status` prints is the counter
@@ -31,23 +31,30 @@ plus a live stream, a config surface, and a machine-readable contract.
 ```toml
 [web]
 listen = "127.0.0.1:8080"        # absent → no API
-# token = "long-random-string"   # or:
+admin_password_hash = "argon2id$v=19$m=19456,t=2,p=1$…"   # the human credential
+# admin_password = "…"           # cleartext: works, warned about, mode → 0600
+# admin_password_env = "RR_ADMIN_PASSWORD"                # for containers
+# token = "long-random-string"   # the machine credential, or:
 token_env = "RR_WEB_TOKEN"       # keep the secret out of the file
 live_capacity = 512              # how far a slow websocket may fall behind
 key_edits = "loopback"           # who may write a channel key: loopback | any
 ```
 
-`Config::validate` refuses a `listen` outside loopback with no token: this API
-reads the config and can ask for a transmit. Terminate TLS in a reverse proxy
-and keep the bind on `127.0.0.1`.
-
 `key_edits` is the one scope switch on the key endpoint. The default,
 `"loopback"`, accepts a key write only from a peer on loopback — over a LAN that
-means an SSH forward (`ssh -L 8080:127.0.0.1:8080 bench`), because a token
+means an SSH forward (`ssh -L 8080:127.0.0.1:8080 bench`), because a credential
 authenticates but does not encrypt, and a key typed into a browser is readable by
 anything on a cleartext path. `"any"` accepts network peers instead; it requires
-a token (validate refuses it without one, never falls back) and prints a warning
-line at startup.
+a credential (validate refuses it without one, never falls back) and prints a
+warning line at startup.
+
+A `listen` outside loopback with **no** credential at all is allowed and warned
+about. It used to be a `validate` refusal, and the reversal is deliberate: a
+bearer token over cleartext is not encryption, so a token on a LAN bind was
+never real protection — it was a ceremony that produced a log line saying the
+radio was protected. The warning says what is actually true (any host that can
+reach the port can read the config and ask for a transmit) and what fixes it
+(bind loopback, or forward over SSH).
 
 A `[[radios]]` fabric serves one API per radio at `listen` + i, exactly like
 `[server] port + i`, so `curl` can tell the radios apart instead of racing them.
@@ -59,18 +66,65 @@ curl -s localhost:8080/api/status | jq
 
 ## Authentication
 
-`Authorization: Bearer <token>` on every `/api/*` route when a token is set.
-A websocket handshake cannot set headers, so `?token=<token>` is accepted too —
-which is one more reason a non-loopback bind must be authenticated (query
-strings end up in proxy access logs). Comparison is constant-time.
+Two credentials, either one of which opens the API:
 
-`GET /` and `GET /openapi.json` are public: the contract contains no secrets and
-a client needs it to learn that auth is required.
+* the **admin password** (`[web] admin_password_hash`, `[web] admin_password`,
+  `[web] admin_password_env`), offered as **HTTP Basic** with the user `admin`
+  (or an empty user — a browser that prompts on its own gets `realm="rustrepeater"`);
+* the **bearer token** (`[web] token`, `[web] token_env`), offered as
+  `Authorization: Bearer <token>`. It stays the machine credential: it is what
+  `curl -H …` and any script already sends, and it is long and random, which a
+  password a human types is not.
+
+The password is the one meant for a person, so it is the one the dashboard puts
+first. Its Argon2id hash goes in the file, never the password;
+`rustrepeater passwd <config.toml>` computes the hash (it prompts twice with the
+input hidden, reads a pipe as-is, or takes `--password` — visible in `ps`, so prefer
+the prompt or a pipe on a shared machine) and writes it as `admin_password_hash`,
+replacing a cleartext `admin_password` if the file had one. The file keeps its own
+bytes everywhere else. Given no config at all the command prints the hash and the
+`[web]` stanza to paste instead of writing anything. A cleartext `[web]
+admin_password` is accepted so an operator can start with a password and no
+ceremony, and every run that starts with one says so and what to
+run instead — and loading such a file tightens its mode to `0600`, which a hash in
+the file does not need. Precedence is **hash, then env, then file**, and a file that holds
+both a hash and a cleartext password is refused at startup rather than guessing
+which the operator meant.
+
+Both comparisons are constant-time. Argon2 verification costs ~50 ms, so a
+verified credential is **cached for 15 minutes** (at most 16 of them): HTTP Basic
+rides every request, and a dashboard that polls every 2 s would otherwise burn a
+core on an SBC hashing the same password. A failure is never cached, and there is
+nothing to invalidate — changing a credential means editing the file and
+restarting, which is how every other config change works here.
+
+**Query credentials are for the websocket handshake only.** A handshake cannot
+set a header, so `?token=` and `?auth=<base64 user:password>` are accepted — but
+only on a request that asks to `Upgrade: websocket`. A URL ends up in proxy
+access logs and browser history; that is the reason the query form is limited to
+the one request type that has no alternative, not a convenience.
+
+A listener with **no** credential answers every request and ignores any offered.
+Refusing a wrong password there would claim an authentication the daemon never
+performed; it says once, at startup, that the API is open.
+
+`GET /` and `GET /openapi.json` are public: the contract contains no
+secrets and a client needs it to learn that auth is required. (An unknown
+extensionless path also falls through to `index.html`, which is how the dashboard can
+render its own gate at any URL — but there is no `/docs` route.) `/openapi.json`
+declares `basicAuth`, `bearerAuth`, or neither — **only what this listener can
+actually check**, so a document that advertises password auth cannot come from a
+run with no password.
 
 ```sh
+cargo run -p rr-daemon -- passwd crates/rr-daemon/examples/config.web.toml   # writes the hash
+curl -s -u admin:secret localhost:8080/api/status                    # HTTP Basic
 curl -s -H "authorization: Bearer $RR_WEB_TOKEN" localhost:8080/api/status
-curl -s "localhost:8080/api/status?token=$RR_WEB_TOKEN"     # ws-style
-curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
+curl -s "localhost:8080/api/events?auth=$(printf 'admin:secret' | base64)&since=0&n=1" \
+     -H 'connection: upgrade' -H 'upgrade: websocket'                # ws-style
+# A listener that holds no credential answers 200 and ignores what it is offered;
+# this is what a listener that holds one answers to a request with none:
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401 + WWW-Authenticate
 ```
 
 ## Read endpoints
@@ -80,13 +134,15 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
 | `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `mqtt` (what its publisher says about its own connection), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
-| `GET /api/nodes?n=` | neighbours heard (MeshCore adverts, Meshtastic headers), newest-first, each with the hops the last frame came in on |
+| `GET /api/nodes?n=&direct_only=` | every node this run knows, newest-first: the name and kind its own frames carried, whether we hear it direct or through a relay, its position where it published one, and the relay bytes heard on the air with what they resolve to |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
 | `GET /api/config/effective` | what the config *derives to*: dwell, preamble, sync word, coverage, CAD plan, duty, channel hashes |
 | `GET /api/config/slots` | the scan plan as editable slot drafts, each with what it derives to |
 | `GET /api/config/presets` | the curated radio presets a slot can start from, both airframes |
 | `GET /api/snoop?n=&since=&protocol=&kind=&decoded=` | every frame the receiver heard, as fields: source, channel, plaintext where a key opened it |
-| `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view |
+| `GET /api/snoop/packet/<seq>` (or `…/packet/latest`) | one heard frame unpacked as far as its bytes allow — the packet viewer's data; never decrypts, never touches the radio |
+| `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view and the `condition` block |
+| `GET /api/noise[?window_s=]` | the receiver's *own* background floor per slot (`GetRssiInst`), the gaps between frames it watched, and channel-occupancy estimates |
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
@@ -115,10 +171,68 @@ newest `seq` the daemon has issued, so a client's first page is also the point
 its websocket should start from (`/api/events?since=<cursor>`) with no gap and no
 repeat.
 
-### Neighbours — `hops` and `direct_seen`
+### Neighbours — `GET /api/nodes?n=&direct_only=`
 
-`GET /api/nodes?n=` answers newest-`last_seen` first, and each row carries the
-two fields the Neighbours page is built around:
+One route, one table: the rows are the scan loop's merged neighbour store
+(`neighbours.rs`), already newest-`last_seen` first and already resolved, so this
+handler only selects, sizes and links. Nothing here re-reads the radio, and nothing
+here invents a value — a field the daemon did not observe is **absent**, never `0`,
+never `""`.
+
+```sh
+curl -s "localhost:8080/api/nodes?n=50&direct_only=1" | jq '.data | {count, total, known, direct_rule, truncated}'
+curl -s "localhost:8080/api/nodes?n=1" | jq '.data.relays[0]'
+```
+
+| key | meaning |
+| --- | --- |
+| `count` | rows in this reply (after `n`) |
+| `total` | rows the `direct_only` rule matched, **before** `n` — so a filtered read can say "5 of 137" |
+| `known` | the whole table, filtered or not |
+| `direct_rule` | the rule in words, so a page never has to describe a filter it did not compute |
+| `truncated` | `total > count` |
+| `nodes[]` | the rows, below |
+| `relays[]` | the relay/path bytes heard on the air, with what they resolve to; `relays_note` replaces it when the table is empty, because "nothing has been repeated in front of this antenna" is an answer, not a gap |
+
+`direct_only` accepts `all`, `0`, `1`, `true`, `yes`, `direct`, `last`, `ever`.
+`direct`/`1` is **`hops == 0` on the last frame** — what the Neighbours page's
+direct-first checkbox partitions on; `last` is the same rule; `ever` is
+`direct_seen > 0`, "we have heard it ourselves at some point". An unrecognised
+value is `all`, and the reply says which rule answered.
+
+#### The row
+
+| field | meaning |
+| --- | --- |
+| `id`, `node`, `proto` | the store key (`mt:A20A12D0`, `mc:b40142`), the bare hex id, the airframe |
+| `name`, `short_name`, `hw_model`, `mt_role`, `kind` | what the node **published**: a Meshtastic `User` packet or a MeshCore advert. MeshCore has no short name; `mt_role` stays the published number and `rr_meshtastic::nodeinfo::role_name` spells it |
+| `name_source` | `"mt-nodeinfo"`, `"mc-advert"`, or absent — a row we have only ever heard a header from has no name *and no name source*, which is a different statement from a name that arrived and expired |
+| `infrastructure` | the node describes itself as a repeater/ROUTER. A claim, and the first tie-break the candidate ranking applies |
+| `advert_ts` | newest MeshCore advert timestamp from this node — peers drop a re-advert that is not strictly newer (fact 23), so this distinguishes "it re-advertised" from "we heard it twice" |
+| `heard`, `direct_heard`, `relayed_heard`, `hops_unknown_heard` | the hear split. `heard == direct + relayed + hops_unknown` for hearings this store counted; the third term is why "relayed" is counted rather than subtracted — a header whose hop pair made no sense is neither |
+| `first_seen`, `last_seen` | unix; `first_seen: 0` is a row restored from a file written before the field existed, not 1970 |
+| `rssi`, `snr4`, `snr_last4` | RSSI is the **last** frame's level, `snr4` the best SNR ever heard, `snr_last4` the last frame's (both dB × 4). A failed `GetPacketStatus` leaves the last-measurement fields alone: they are the last measurement, not the last attempt |
+| `via[]` | the relay/path bytes seen in front of this node's frames, in the order first seen, as raw byte values |
+| `lat`, `lon` | **degrees** — what a map plots. `null` means the node never told us where it is, and `/map` lists such nodes instead of drawing them |
+| `lat_e6`, `lon_e6` | the same coordinate as degrees × 1e6, which is what `[state]` stores. Both are answered so no caller has to guess a unit: the two airframes publish different ones (below) and one of them has to be wrong if a page picks |
+| `alt_m`, `pos_via`, `pos_ts`, `pos_fix_ts`, `pos_precision_bits` | the position's provenance: metres above MSL (MeshCore adverts carry no altitude at all, so a MeshCore row has none — not zero), who told us (`"meshtastic POSITION_APP"` or `"meshcore advert"`), when *we* heard it, the sender's own fix time when it published one, and `precision_bits` so a coarse position reads as the deliberate choice it is |
+| `name_packet`, `last_packet`, `pos_packet` | the packet-viewer links: each is the snoop row (`{seq, ts, protocol, kind, slot, decoded}`) or `null` |
+
+The three links are resolved against the ring **at read time**, not stored: a cursor
+the snoop ring has evicted, or that came from a previous process, answers `null`.
+That is what lets a page offer "open the packet this name arrived in" without ever
+offering a packet that no longer exists.
+
+Names and positions are **claims, not proofs** (fact 19): neither airframe signs a
+location, and this daemon does not verify a MeshCore advert's Ed25519 signature, so
+a coordinate is as true as the node that sent it — and `pos_via` plus
+`pos_fix_ts` are what let a reader judge that. A position's units are converted at
+the boundary and validated there: Meshtastic `latitude_i`/`longitude_i` are deg×1e-7,
+MeshCore advert `lat`/`lon` are deg×1e-6, and a pair that is out of range or exactly
+`0,0` is refused rather than stored — the null island is a place, and no node put
+itself there.
+
+#### `hops` and `direct_seen`
 
 | field | meaning |
 | --- | --- |
@@ -141,6 +255,41 @@ a relayed copy is the repeater's, not that node's, which is why the row has to
 say how the frame reached us. Both fields are serde-defaulted, so a `[state]`
 file written before they existed still loads — and an older daemon simply omits
 them, which a client must read as "unknown", never as "not direct".
+
+For MeshCore, `hops == 0` means an advert arrived with an empty flood path: that
+node's **own radio** was in range. A copy of anything else from it is a flood, so it
+can never read direct.
+
+#### The relay table — `relays[]`
+
+One row per path byte observed in front of something, per airframe — the same
+number means opposite things on the two airs, so they are never merged:
+
+| field | meaning |
+| --- | --- |
+| `byte` | two lowercase hex digits, the way it reads on air |
+| `protocol` | which air it was seen on, because the match below depends on it |
+| `heard`, `first_seen`, `last_seen` | frames that carried it, and when |
+| `hops_positions[]` | which position(s) in the path it appeared at, 0 = nearest the origin. MeshCore gives every entry; a Meshtastic header names only the last one |
+| `rssi`, `snr4` | the last frame that carried it — a measurement of **that relay's** signal at this antenna, which is a different thing from the origin's |
+| `candidates[]` | named nodes this byte could be, best guess first |
+| `unnamed_matches` | rows that match the byte and have never announced a name, so "2 more nodes match this byte" stays true when those two never announced |
+
+The match is per airframe, and that is the whole subtlety: a Meshtastic
+`relay_node` is the **low byte** of the forwarding node's id (`Match::Suffix`), a
+MeshCore flood-path entry is the **leading** byte of a public key, because
+`Identity::copyHashTo` is `memcpy(dest, pub_key, len)` (fact 29, `Match::Prefix`).
+A suffix-only match names nodes whose `from` never equalled that byte, so each
+candidate carries `matched` — `suffix`, `prefix` or `exact` — and a view says *how*
+it guessed rather than presenting a guess as an identity.
+
+The ranking is ramble's (`RelayLabeling.kt`): `hops − snr_db/8`, fewest first, with
+infrastructure winning the tie — ~8 dB of SNR buys one hop. Unknown hops are the
+**worst** case, not zero, so a node we cannot place never beats one we can; unknown
+SNR is 0 dB, neutral rather than an invented strong signal. Empty `candidates` with
+`unnamed_matches > 0` means "something matches and nothing it matches has a name";
+empty with `0` means no node we have ever named can be this byte. Neither is a gap
+to fill in.
 
 ### Meshtastic role — plan-wide and per slot
 
@@ -742,9 +891,10 @@ The file gets the real bytes.
 
 **`[web] key_edits` does not gate these routes**, and that is deliberate. That gate
 exists because a PSK typed into a browser crosses the wire in cleartext; nothing here
-crosses the wire that is a secret — a name, an interval, a slot name, a path. The
-bearer token gates the write, which is the bar `POST /api/config/apply` already holds
-and that route can rewrite the whole document, keys included.
+crosses the wire that is a secret — a name, an interval, a slot name, a path. A
+credential gates the write — the bearer token or the admin password, either one —
+which is the bar `POST /api/config/apply` already holds and that route can rewrite the
+whole document, keys included.
 
 **There is no `action = "remove"`.** These tables' schedules live in `[state]`'s file
 and their identity seeds beside it; deleting the block would leave both behind and
@@ -918,6 +1068,129 @@ retention control (including "all") is a *display* setting in `localStorage`;
 the ring is what bounds memory, and `retained` is what the daemon will admit to
 holding.
 
+### The packet viewer — `GET /api/snoop/packet/<seq>`
+
+The row says *what arrived*; this says *what it is*. `seq` is the snoop cursor,
+and `latest` is accepted in its place so an operator (or a curl) can open the
+frame that just landed without reading a number first.
+
+```sh
+curl -s localhost:8080/api/snoop/packet/latest | jq '.data.summary'
+curl -s localhost:8080/api/snoop/packet/412 | jq '.data.content'
+```
+
+It is a reader of the same ring `GET /api/snoop` reads, and of nothing else: not
+the radio, not the keyring. **It never decrypts.** A frame the scan loop opened
+comes back with its content; a frame it could not comes back with the reason the
+scan loop already knew — which key was tried and what hash the air carried — and
+no amount of asking this endpoint again changes that.
+
+The reply is the snoop row verbatim (`seq`, `ts`, `slot`, `protocol`, `kind`,
+`decoded`, `dup`, `rssi`, `snr`, `channel`, `channel_hash`, `from`/`to`/`id`,
+`portnum`, `text` where one opened, `len`, `raw_hex`, `plain_hex`, `tried_default`)
+plus one `view` object:
+
+| `view` field | meaning |
+| --- | --- |
+| `summary` | one line that reads as English: `Meshtastic position update from 433A9874 to the broadcast address on default #1 (hash 0x08), 6 relay(s) in`, `MeshCore advert (an identity announcement), 1 relay(s) in (0xb4) — a repeat hearing of a frame already seen` |
+| `reason` | **present only when nothing opened the frame**, and every branch names the key that was tried and the hash the air carried — "encrypted" alone sends an operator hunting for a setting they already changed. `tried_default` says whether the published default key was tried too |
+| `address` | the header: `from`, `to`, `broadcast`, `hop_start`/`hop_limit`, `relays_in` on Meshtastic; `hops`, `path[]`, `route` on MeshCore. The header is public air, so an unreadable frame still gets its full addressing |
+| `port` | Meshtastic only: `{number, name, known, carries}` — `3` becomes `POSITION_APP` with a cited note about what that port carries, from `rr_meshtastic::ports`; an unknown port stays `number: 67, known: false` with no invented name |
+| `content` | what it carries, as a tagged object: `kind: "text"` + the string, `"position"` + `{lat, lon, altitude_m, precision_bits, location_source, time}`, `"nodeinfo"` + the claimed `nodeinfo` (`long_name`, `short_name`, `hw_model` and `role` each as `{raw, name}`), `"routing"` (an `error_reason`, a route request/reply, or `{kind: "ack"}` — an empty `Routing` *is* firmware's success ack), `"route_discovery"` + `{route[], snr_towards[], route_back[], snr_back[]}` with node ids as `!aabbccdd`, `"waypoint"`, `"advert"` + the claimed `name`/`node_id`, or `"undecoded"` + a length when the port parsed but this build names no decoder for it. **Absent, not empty**, when nothing opened the frame |
+| `path[]`, `path_note` | MeshCore flood path, one hex byte per relay — `"0xb4"`. They are shown **as bytes**: a byte is a relaying node's public-key prefix (fact 29), so it resolves to a node only against an identity this daemon has seen, and that resolution is `/api/nodes`'s `relays[].candidates[]`, not this endpoint's guess. `path_note` says so in the reply |
+| `structure[]` | the field tree — Meshtastic's is the protobuf wire tree recursed and named where firmware names a field (`mesh.proto.Position`, `latitude_i`), MeshCore's is the frame's own layout (`structure_note` says it is not protobuf). Numbers stay numbers where nothing names them |
+| `caveats[]` | what this reply cannot claim: an advert's id and name are claims because the Ed25519 signature is not verified here (fact 19); plaintext is what *one* key produced |
+
+An evicted `seq` answers **404** with `code: "aged_out"` and the oldest cursor still
+held, because the honest answer to "show me frame 12" after the ring wrapped is that
+frame 12 is gone, not an empty dialog.
+
+The three things a caller must not do with this: present `content.name` as a verified
+identity, show `structure` *instead of* `content` (the operator asked for the
+interpretation, and the tree is the fallback), or read an absent `content` as an
+empty one — `reason` is the answer, and it is a sentence.
+
+## Noise floor and air condition — `GET /api/noise[?window_s=300]`
+
+Three questions the operator asked that are *not* packet RSSI: what does this
+radio see as the background, how far apart are the packets, and how busy is the
+channel. `/api/status`'s `signal` block answers "how loud were the frames that
+arrived"; this answers "how loud is the air". Both live on the same 4 dB /
+−124 dBm histogram grid so a page can plot them on one axis without inventing a
+second scale.
+
+```sh
+curl -s localhost:8080/api/noise | jq '.data.slots[] | {slot, source: .noise.source, floor: .noise.floor_dbm, margin: .noise.margin_db, busy: .usage.busy_pct}'
+curl -s 'localhost:8080/api/noise?window_s=900' | jq '.data | {window_s, scan_mode}'
+```
+
+`window_s` defaults to 300 and is clamped to `1..=900`; the reply's own `window_s`
+says what was used, so asking for an hour gets a quarter of one with the truth
+printed rather than an error or a fiction. One row per slot in plan order —
+`slot`, `protocol`, `freq_hz`, then three blocks, because the three are measured
+differently and a single `source` field for all of them would be a lie.
+
+**`noise` — the floor.** `source` is the field that makes the rest readable:
+`rssi_inst` is a `GetRssiInst` (`0x15`) read of the idle air, the only one of the
+three blocks that is a direct measurement; `heard_frames` is a distribution derived
+from frames that arrived, and is therefore an **upper bound** on the floor;
+`unavailable` is neither, and there is no number. The scan loop takes at most one
+read per second, only while that slot sits in RX with no frame pending — never
+inside a dwell's buffer read, because the loop owns the radio and an endpoint that
+went and measured on demand would be taking it. `floor_dbm` is the **median** of
+the window's samples, so one frame's level cannot drag the floor; `now_dbm` is the
+most recent (an instantaneous read has a "now", a distribution does not, so
+`heard_frames` answers no `now_dbm`). `min_dbm`/`max_dbm`/`samples`/`hist` are the
+distribution, all 16 buckets present with `n: 0` so a chart has an x-axis, and
+`last_sample_epoch` says when the block last spoke.
+
+`thermal_floor_dbm` is arithmetic (`−174 dBm/Hz + 10·log10(bw_hz)`) and
+`margin_db` is `floor − thermal` to a tenth, so both are labelled arithmetic in the
+caveats: the thermal floor **excludes the receiver's noise figure**, which makes
+`margin_db` an upper bound on how much of the floor is this radio and its
+environment — and no noise figure is published anywhere in this daemon because none
+is measured. Measured on the bench: −84 dBm on MT SF11/250 and −98 dBm on
+MC SF7/62.5 kHz, ~36 dB and ~28 dB above the arithmetic floor, noise figure plus
+environment, with nothing here separating the two (AGENTS fact 43).
+
+An implausible read is **no sample**. Fact 43 measured that opcode 0x15 answers raw
+`0xff` (−127 dBm) the moment the chip leaves RX, so `rr_sx1262::rssi_inst_plausible`
+(−125…−20 dBm) decides, and a rejected read is counted and named in the caveats
+("32 of 462 `GetRssiInst` reads this run were rejected") rather than averaged in.
+That is also the difference between "this clone does not implement 0x15" and "the
+floor is 0 dBm": the first is `source: "unavailable"` plus a rejected count, the
+second would be a number nobody should have to disprove. The CAD plan on the bench
+shows the case that matters — `meshcore-us` answered a floor of **−93 dBm** from 40
+idle reads in a 300 s window in which it heard **zero frames**: a number on that row
+can only have come from the background, which is precisely why the operator asked
+for `GetRssiInst` and not for packet RSSI.
+
+**`cadence` — the gaps.** `frames` counts every hearing the PHY reported in the
+window (CRC failures included, so it matches `MetricBucket::frames`);
+`last_gap_ms`/`median_gap_ms`/`mean_gap_ms`/`max_gap_ms` are the intervals between
+them; `gap_hist` is the distribution in fixed labels (`<1 s`, `1-2 s`, `2-5 s`, …),
+zeros included. Both caveats are mandatory, and they are why this block is not just
+a rate: gaps are measured only while *this slot was listening*, so they are the
+interval between frames **we heard**, not between frames that were on the air; and
+under a `dwell` plan that listening is time-sliced, so the distribution is partly
+our own scan cycle. Under `scan = "cad"` the caveat says what fraction of the window
+the slot was probed instead, which is what lets those gaps be read as close to the
+true inter-arrival time.
+
+**`usage` — how busy.** `basis` says which of two measurements answered.
+`heard_frames` is `occupied_ms / listened_ms` — the airtime of frames that actually
+completed in RX over the time this slot watched; `cad` is the fraction of CAD
+probes that found a preamble, with `cad_probes`/`cad_busy` as denominator and
+numerator, and both absent under a dwell plan because a dwell scan issues no
+probes. They are separate measurements printed as separate fields, never one
+number's numerator dressed up as the other's. `busy_pct` is a **lower bound** under
+`dwell` — a frame that starts while another slot is being dwelt on is never
+counted — and under `cad` it means "how often the air was carrying something when we
+looked", where a detection is a preamble, not a completed frame. Neither is a
+channel-occupancy measurement in the regulatory sense, and no field here claims to
+be one. `busy_pct` is **absent** when nothing was watched: "0 % busy" and "we did
+not look" are different answers, and only one of them is a fact about the air.
+
 ## Metrics — `GET /api/metrics?minutes=`
 
 The engine's counters, bucketed per minute, for as long as the ring is
@@ -930,6 +1203,7 @@ differently.
 ```sh
 curl -s 'localhost:8080/api/metrics?minutes=180' | jq '.data | {window, summary}'
 curl -s 'localhost:8080/api/metrics' | jq '.data.series[-1]'
+curl -s 'localhost:8080/api/metrics?minutes=60' | jq '.data.buckets[-1].slots'
 ```
 
 One identity holds across the whole document, and a stacked chart depends on
@@ -946,7 +1220,18 @@ appeared twice in the same column.
 | `summary` | the same fields summed over the window, plus `peak_frames_per_minute` and `active_minutes` |
 | `slots` | the per-slot rows `/api/status` serves, each with its passive RSSI/SNR histogram |
 | `totals` | the since-start counters, so an hour of chart sits next to the whole run |
+| `condition` | how far back the per-slot `noise_dbm` / `median_gap_ms` / `busy_pct` columns reach (`oldest_epoch`) and what each of the three can and cannot claim — see below |
 | `duty`, `slot_order` | TX airtime used/budget, and the plan order the per-slot series is stored in (a renamed or reordered plan cannot shuffle a stack between refreshes) |
+
+Each bucket's `slots[]` row carries three condition columns beside `rx`/`tx`,
+from the same rings `GET /api/noise` reads (below). They are the same numbers, not
+a second measurement, and they do **not** reach as far back as the buckets do: the
+condition rings hold ~15 minutes of per-second rows against this endpoint's 12
+hours of minutes, so a minute older than `condition.oldest_epoch` answers `null`.
+That is the daemon saying it does not know, which is why the columns are `null` and
+not `0` — a chart that drew 0 dBm or 0 % busy for the first eleven hours of a
+twelve-hour window would be inventing a quiet, clean channel out of a ring that had
+not started yet.
 
 `decoded` is the one event-driven counter (there is no engine counter for
 decrypts, so it is incremented where the decrypt happens) and `neighbours` is a
@@ -977,7 +1262,7 @@ Routing rules:
   (`Accept: text/html` — what a browser sends) and the machine-readable index
   otherwise, so `curl /` still tells you what this is.
 * Every other extensionless path falls through to `index.html` — the client
-  router owns `/events`, `/snoop`, `/metrics`, `/nodes`, `/tx`, `/slots`,
+  router owns `/events`, `/snoop`, `/metrics`, `/nodes`, `/map`, `/tx`, `/slots`,
   `/channels`, `/config`.
 * A path under `/api/` never returns HTML: unknown `/api/*` is a JSON 404.
 * Cache: hashed `/assets/*` files are `public, max-age=31536000, immutable`;
@@ -988,8 +1273,11 @@ Routing rules:
   websocket, `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY` on the shell.
   `style-src` is the one place with `'unsafe-inline'`, because React writes
-  `style=` attributes — and an attribute cannot execute.
-* `GET /` and `/openapi.json` stay public (no token): the contract contains no
+  `style=` attributes — and an attribute cannot execute. `img-src` is the one
+  directive with a **foreign** origin: `https://tile.openstreetmap.org`, for the
+  basemap on `/map` and nothing else, which makes the single external dependency of
+  the whole dashboard a line of CSP anyone can read (`docs/osm-tile-usage.md`).
+* `GET /` and `/openapi.json` stay public (no credential): the contract contains no
   secrets and the dashboard needs to render its own auth gate.
 
 The SPA reads only this API — `/api/*`, the `/api/events` websocket and the
@@ -998,9 +1286,18 @@ never touches the radio, never opens the companion socket, never reads the
 config file. Secrets stay behind the `/api/config` redaction; the editor is a
 paste-a-candidate-TOML box, never a round-trip of the redacted file. The one
 key path is write-only: `/channels` can set or generate a channel key and no
-page or endpoint can read one back. The token lives in browser `localStorage`
-and is sent as a bearer header on REST calls and as `?token=` on the websocket
-handshake, to the same origin only.
+page or endpoint can read one back. The two credentials live where their lifetime
+belongs: the admin password in `sessionStorage` (`rustrepeater.auth`, so a closed tab
+forgets it) and the bearer token in `localStorage` (`rustrepeater.token`). The password
+is offered first when both are held — it is the one a person typed as a human — and the
+token is used whenever it is the only thing stored. Both travel as an `Authorization`
+header on REST calls, and as `?auth=` / `?token=` on the websocket handshake only,
+because a handshake cannot set a header and the daemon honours a query credential only
+on a request that asks to upgrade. Same origin only. A `401` re-shows the gate and
+records that the daemon refused, but it does **not** erase what the browser holds — the
+gate says what is held (`held: admin password (this tab) + bearer token`) and only the
+explicit *Forget credential* action drops it, so a mistyped password cannot silently
+throw away a token that used to work.
 
 ### Air activity, snoop and metrics
 
@@ -1049,13 +1346,21 @@ frame, so a browser that fell behind says so instead of showing a gap as
 quiet. Retention, including an "all" option, is a display choice held in
 `localStorage` (`rustrepeater.snoop.limit`); the ring in the daemon is what
 bounds memory, and the page prints what the daemon says it holds rather than
-what the browser kept.
+what the browser kept. A row opens the **packet viewer** — the same dialog `/nodes`
+uses, from the same route — so *heard it → what is it* is one click, and the dialog
+says in words why a frame it could not open could not be opened.
 
 `/metrics` is the per-minute view of the counters, with the window picker
 (15 min – 12 h) and the charts described under *Metrics* above. It draws only
 what `/api/metrics` answers: no client-side extrapolation, no per-minute rate
 derived from a gauge, and both of the endpoint's honest limits printed on the
-page — because a chart with no caveat on it is a claim.
+page — because a chart with no caveat on it is a claim. Below the charts is the
+**channel-condition panel** (`NoisePanel`), which reads `GET /api/noise` and prints
+the floor, the cadence and the usage per slot; the overview carries the same payload
+as the compact `NoiseBrief` line beside the air-activity row. Each block renders its
+own `source`/`basis` in words (`idle-air read`, `bound from heard frames`, `no
+measurement`) and a value the daemon did not measure renders as *not measured* with
+the daemon's own sentence — never as 0 dBm, never as a zero-length bar.
 
 ### Neighbours (`/nodes`)
 
@@ -1072,6 +1377,49 @@ that is a different statement from one never heard without a repeater. Sorting a
 the checkbox are held in `localStorage` (`rustrepeater.nodes.sort`,
 `rustrepeater.nodes.direct`) because "show me the nodes I can actually reach" is a
 preference, not per-run state.
+
+Every row is also a door: it opens the **packet viewer** (`PacketViewerDialog`) for
+the last frame heard from that node, and the dialog's own footer offers the two
+other frames the row knows about — the one its **name** arrived in and the one its
+**position** arrived in — when those cursors are still in the ring. The link is the
+daemon's, not the page's: an evicted cursor answers `null` and the button is not
+rendered, so the page cannot offer a packet that no longer exists. Below the table
+is the **relay table**: one row per path byte seen in front of something, per
+airframe, with its hear count, the last frame's RSSI/SNR (that relay's, not the
+origin's) and the named nodes it can be, best guess first, each labelled with how
+the byte matched. The caption prints `unnamed_matches` as its own sentence, because
+"three more nodes match this byte and none of them has ever announced a name" is an
+answer and not a gap in the data.
+
+### The map (`/map`)
+
+Leaflet over OpenStreetMap's raster tiles — the one place in the dashboard that
+fetches an asset from anywhere but this daemon, and the CSP names exactly one
+foreign host for it (`img-src … https://tile.openstreetmap.org`), and the page says
+in its own footer that the tiles are OSM's and under their terms
+(`docs/osm-tile-usage.md`). It is Leaflet rather than a charting library because
+Leaflet draws markers in **SVG by default** (`circleMarker`), which is what this
+project's design rules allow, and it does not request images to do it.
+
+* **No position, no marker.** A node whose rows carry no coordinates is *listed*
+  under the map with how its position would have arrived (`pos_via`), never drawn at
+  `0, 0`: firmware's all-zero `Position` means "no fix", and a dot in the Gulf of
+  Guinea is a statement about a node that said nothing. The daemon refuses
+  out-of-range coordinates for the same reason, at the boundary where it converts
+  each airframe's units.
+* **A position is a claim**, so the panel labels every coordinate *stated*, names
+  the message it arrived in and prints when **we** heard it — the age is ours, not
+  the sender's fix time, and a node that moved does not move until it publishes
+  again.
+* **Tiles are a toggle** (`rustrepeater.map.tiles`). With them off the same markers
+  sit on a plain grid, so a host with no route to the internet gets the nodes and not
+  an empty box; when tiles were asked for and did not load, the page says the tiles
+  failed rather than implying there are no nodes.
+* **The view belongs to the operator.** The map fits itself to the first answer that
+  has points and then keeps its hands off the viewport — a map that re-centres on
+  every poll cannot be looked at — and `Fit to nodes` does it again on request.
+  Markers are click-through to the same node panel `/nodes` shows, and from there to
+  the packet viewer.
 
 ### The identity card (overview)
 
@@ -1206,8 +1554,12 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
   owns the chip; a config change is a restart.
 * No active noise floor / RSSI sweep. An "RF survey" is the histogram of what
   arriving frames measured — the honest version of that number.
-* No JWT. A single-tenant local daemon with one shared bearer token; the plan
-  said JWT and this is the documented deviation.
+* No JWT, and no accounts. A single-tenant local daemon has no session to issue, so
+  the plan's JWT is the documented deviation. What shipped instead is two shared
+  credentials: the admin password (HTTP Basic, user `admin` or empty) and the bearer
+  token. Either one opens the API, neither is required, and a listener that holds
+  neither answers every request and ignores any credential offered to it — refusing
+  one there would claim an authentication the daemon never performed.
 * No endpoint reads a key. One writes one (`POST /api/config/channels`) and it
   is never served back in any encoding; the read side is a hash, a length and
   whether the value decodes. The same route renames and removes a channel, and
@@ -1219,7 +1571,8 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
   peer's view of who is talking. The two identity routes therefore accept a
   **path** to that seed, and `[web] key_edits` deliberately does not gate them:
   the gate exists to stop a secret crossing a cleartext link, and no secret is in
-  those bodies. The bearer token still is.
+  those bodies. The credential gate on `/api/*` still covers them — token or
+  password, whichever this listener holds.
 * No deleting an identity table over HTTP, and no editing one's schedule in place.
   `disable` is the honest action (`enabled = false`, name and interval and key
   path kept, `[state]`'s counters left alone); removing the block would orphan the
