@@ -16,11 +16,23 @@ it and drift.
 
 ## Status: what is verified and what is not
 
-**Docker is installed on this host but its daemon is not reachable for this
-user, so no image was built and no container was ever run.** Everything below
-about behaviour is derived from reading this tree; everything about the build
-is unverified. The project's rule is that unverified things get labelled, so
-this section is explicit.
+**Docker is installed on this host but this user may not talk to its daemon, so
+no image was built and no container was ever run.** The reason is a permission,
+not a missing daemon, and it is one command away:
+
+```console
+$ docker info
+permission denied while trying to connect to the docker API at unix:///var/run/docker.sock
+$ ls -l /var/run/docker.sock
+srw-rw---- 1 root docker 0 Nov 25 09:01 /var/run/docker.sock
+$ id -nG | tr ' ' '\n' | grep -x docker || echo "not a member of the docker group"
+not a member of the docker group
+```
+
+`usermod -aG docker dmb` plus a new login, or root, is all that is missing.
+Everything below about behaviour is derived from reading this tree; everything
+about the build is unverified. The project's rule is that unverified things get
+labelled, so this section is explicit.
 
 Commands actually run on 2026-11-28, and their real output:
 
@@ -50,7 +62,7 @@ obscure:
 
 | Check | Result |
 | --- | --- |
-| `BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh` | **32 checks, 0 failed.** A `backend = "sim"` run on this host: the bus rows graded against `GET /api/status`, the toggles' written file graded on disk, both stop paths graded from the broker's retained copy, the forced leave graded from the log and the exit status, and the bus view graded in the two states a run of its own needs (broker refused, table absent) |
+| `BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh` | **36 checks, 0 failed.** A `backend = "sim"` run on this host: the bus rows graded against `GET /api/status`, the toggles' written file graded on disk, both stop paths graded from the broker's retained copy, the forced leave graded from the log and the exit status, and the bus view graded in the three states a run of its own needs (broker refusing, no `[mqtt]` table, and a start refused before a socket opened) |
 | `kill -TERM` a real `backend = "ch341"` monitor run | **252 ms** to exit: `signal 15 — stopping cooperatively…`, then `stopping on request`, `[state]` written. `rr-spike` immediately afterwards: **6× `[PASS]`**, so the stop left the chip usable |
 | The same against a simulated run, twice more | 503 ms with the retained `reason:"clean"`; and with a **second** `kill -TERM`, `again — leaving now` and death **by** the signal (`rc` 143) rather than exit 0 — the escape hatch. What is graded there is the forced leave and the exit status, not the state file: the cooperative stop flushes within a few hundred ms, so a file on disk says nothing about which signal won |
 
@@ -178,7 +190,9 @@ What *was* verified, and how:
   --entrypoint /usr/local/bin/rr-cli … --help` test below exercises the flag, not
   an image assumption.
 
-If you have a working docker daemon, the first honest test is:
+Once this user may reach the daemon (`usermod -aG docker` and a new login, as quoted
+above), the first honest test is, and the first command is the assertion this whole
+file rests on: a binary in a slim image that finds every library it needs:
 
 ```sh
 docker build -t rustrepeater:local .          # the ldd assertion is the check

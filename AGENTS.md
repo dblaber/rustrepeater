@@ -1545,7 +1545,8 @@ All in PLAN.md §1.3; highlights that bite hardest:
   and that test refuses any seed containing a `psk` or a `token`),
   `.env.example` (`RR_WEB_TOKEN` is mandatory in compose — `${RR_WEB_TOKEN:?…}`), and
   `docs/containerization.md`. **The image has never been built or run**: the
-  verification host's docker socket was not reachable, so all three files are labelled
+  verification host's docker daemon is reachable only to root and the `docker`
+  group, so all three files are labelled
   unverified there rather than described as working.
 - `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
   airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`

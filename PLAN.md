@@ -1075,7 +1075,8 @@ under it started 2026-11-24)*
   `sim` profiles; the CH341 is granted by device *type* (`c 189:* rmw`), not by host
   path, and the seeds are repo files so `every_example_config_loads` — which now walks
   `container/` too — refuses a seed that carries a secret. **The image has never been
-  built or run here**: the docker socket is not reachable from this host, and
+  built or run here**: `/var/run/docker.sock` is `root:docker` 0660 and this user is
+  not in that group, and
   `docs/containerization.md` states that instead of implying otherwise.
 - **Still open**: `rr-spidev` on real hardware (3d). The per-slot views landed
   with the slot editor (`/slots`), and browser-side validation is no longer
@@ -1093,7 +1094,7 @@ under it started 2026-11-24)*
   stages, no shell form, no `--service`, no `USER 0`) + `docker-compose.yml`
   (`radio` and `sim` profiles, `restart: unless-stopped`, device access by USB device
   *type* rather than host path) + `container/*.toml` seeds held to the same parse and
-  validate as every example. The verification host's docker socket was not reachable
+  validate as every example. The verification host's docker daemon was not reachable
   in the session that wrote them, so `docs/containerization.md` records them as
   unbuilt rather than describing them as working. Building the image once, and
   confirming `docker compose --profile radio` actually gets the CH341 through
