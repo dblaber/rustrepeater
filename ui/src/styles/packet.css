@@ -171,3 +171,74 @@
     gap: 2px;
   }
 }
+
+/* The reading state is a plain line, never a borrow of the shared `.empty`
+   block: that class is padded to a full-page placeholder and has no business
+   being rendered inside a dialog header. */
+.pv-reading {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 12px 0;
+}
+
+/* The bytes are the least-read part of the dialog: a disclosure held behind a
+   summary that carries the frame's byte counts, so the operator opens it on
+   purpose. The summary is a full-width row at least 44 px tall — the same
+   target size as every other interactive on this page. */
+.pv-bytes-details {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.pv-bytes-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 10px;
+  margin: 0 -10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13.5px;
+  list-style: none;
+  transition: filter 0.12s ease;
+}
+
+.pv-bytes-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pv-bytes-summary:hover {
+  filter: brightness(1.25);
+}
+
+.pv-bytes-summary .n {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.pv-bytes-details[open] .pv-bytes-summary {
+  margin-bottom: 6px;
+}
+
+.pv-bytes-summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pv-bytes-details[open] .pv-bytes-summary::before {
+  content: "▾";
+}
+
+.pv-bytes-summary:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+
+.pv-bytes-details .btn.sm {
+  align-self: flex-start;
+}

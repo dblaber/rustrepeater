@@ -18,9 +18,11 @@ import "../styles/packet.css";
  * panel that reads like a bug in the reader's config, and a cursor the ring has
  * evicted gets the daemon's `aged_out` note rather than an empty dialog.
  *
- * The bytes are rendered **last and in this order on purpose**: the API
- * serialises a flat object, so the key order in the JSON is arbitrary and only
- * this component decides what the operator reads first.
+ * The bytes are rendered **last, collapsibly and in this order on purpose**:
+ * the API serialises a flat object, so the key order in the JSON is arbitrary
+ * and only this component decides what the operator reads first — and the raw
+ * hex is the least-read part, held behind a disclosure the reader opens on
+ * purpose.
  */
 
 /** What to open: a snoop cursor, or `latest` with the filters the caller's own
@@ -44,6 +46,7 @@ export function PacketViewerDialog({ target, onClose }: Props) {
   const [problem, setProblem] = useState<{ title: string; note?: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
 
   // One fetch per opened target. A dialog that re-fetched on a timer would
   // replace the frame under a reader who is still reading it: this is a look at
@@ -77,13 +80,37 @@ export function PacketViewerDialog({ target, onClose }: Props) {
     };
   }, [token, target?.seq, JSON.stringify(target?.filters ?? {})]);
 
-  // Escape closes, and the document behind a modal stops scrolling: `/snoop`
-  // scrolls the document itself, so a wheel over this dialog would otherwise
-  // move the feed the reader is no longer looking at.
+  // Escape closes, Tab is trapped inside the dialog, and the document behind
+  // a modal stops scrolling: `/snoop` scrolls the document itself, so a wheel
+  // over this dialog would otherwise move the feed the reader is no longer
+  // looking at. Focus first lands on the close button, which is the one
+  // control a reader of a dialog modal can reach without having seen it.
   useEffect(() => {
     if (!target) return;
+    const FOCUSABLE =
+      'button:not([disabled]), summary, a[href], [tabindex]:not([tabindex="-1"])';
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const card = cardRef.current;
+      if (!card) return;
+      const focusable = card.querySelectorAll<HTMLElement>(FOCUSABLE);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !card.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !card.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -107,7 +134,7 @@ export function PacketViewerDialog({ target, onClose }: Props) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="pv-card card">
+      <div className="pv-card card" ref={cardRef}>
         <header className="pv-head">
           <div>
             <h2>Packet {typeof target.seq === "number" ? `#${target.seq}` : "— newest"}</h2>
@@ -128,7 +155,7 @@ export function PacketViewerDialog({ target, onClose }: Props) {
           </div>
         )}
 
-        {!problem && !row && <div className="empty">Reading that frame…</div>}
+        {!problem && !row && <div className="pv-reading">Reading that frame…</div>}
 
         {row && (
           <>
@@ -174,6 +201,19 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
         : row.protocol === "meshcore"
           ? "MeshCore group frame — no sender identity in this frame type"
           : (row.from ?? row.id ?? "no sender address");
+  // Position as the wire counts it. A Meshtastic header counts `hop_limit`
+  // down from `hop_start`, so the row's `hops` is the *remaining* ttl budget
+  // and the pair says "remaining of start" — the same `hop=<limit>/<start>`
+  // the log prints. A MeshCore flood path carries no start or limit at all:
+  // its `hops` is the path's entry count (relays that carried the frame), and
+  // the label says so rather than inventing a budget.
+  const hopLabel = row.protocol === "meshtastic" ? "Hop position" : "Relays";
+  const hopValue =
+    row.hops === undefined
+      ? undefined
+      : row.hop_start !== undefined
+        ? `${row.hops} of ${row.hop_start}`
+        : `${row.hops}`;
 
   return (
     <section className="pv-block">
@@ -183,7 +223,8 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
         <Fact k="Slot" v={row.slot} />
         <Fact k="Channel" v={row.channel ?? (hash ? `hash ${hash}` : "not named by this frame")} />
         <Fact k="From" v={who} />
-        {row.hops !== undefined && <Fact k="Relays" v={`${row.hops}`} />}
+        {row.id !== undefined && <Fact k="Message id" v={row.id} mono />}
+        {hopValue !== undefined && <Fact k={hopLabel} v={hopValue} />}
         {row.path && <Fact k="Flood path" v={row.path} mono />}
         <Fact
           k="Level"
@@ -197,8 +238,24 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
         <Fact k="Read at" v={`${clock(row.ts)} (${relative(row.ts, now)})`} />
         <Fact
           k="Opened by a key"
-          v={row.decoded ? "yes — an armed channel decrypted it" : "no — the payload is ciphertext here"}
+          v={
+            row.decoded
+              ? "yes — an armed channel decrypted it"
+              : hash
+                ? "no — the payload is ciphertext here"
+                : "no — the frame could not be read far enough to say"
+          }
         />
+        {!row.decoded && (
+          <Fact
+            k="Tried"
+            v={
+              row.tried_default
+                ? "the published default key was tried and did not open it either"
+                : "no armed channel opened this frame"
+            }
+          />
+        )}
         {row.dup && <Fact k="Duplicate" v="already seen this frame this run" />}
       </dl>
     </section>
@@ -341,11 +398,11 @@ function looksHexish(values: unknown[]): boolean {
 /* ------------------------------------------------------------------ bytes --- */
 
 /**
- * The frame as it was heard, then the bytes a key opened it to — last, because
- * the ciphertext is the larger of the two and the plaintext is what a reader
- * came for. An opened frame with no plaintext would be a contradiction, so the
- * section says which of the two the daemon holds rather than printing an empty
- * box.
+ * The frame as it was heard, then the bytes a key opened it to — last, and
+ * behind a disclosure, because the ciphertext is the larger of the two and the
+ * plaintext is what a reader came for. An opened frame with no plaintext would
+ * be a contradiction, so the section says which of the two the daemon holds
+ * rather than printing an empty box.
  */
 function Bytes({
   row,
@@ -356,20 +413,21 @@ function Bytes({
   copied: boolean;
   onCopy: () => void;
 }) {
-  if (!row.raw_hex && !row.plain_hex) {
-    return (
-      <section className="pv-block">
-        <h3 className="section-title">Bytes</h3>
+  return (
+    <details className="pv-bytes-details">
+      <summary className="pv-bytes-summary">
+        Bytes
+        <span className="n">
+          {row.raw_hex ? `${row.raw_hex.length / 2} heard` : "nothing heard"}
+          {row.plain_hex ? ` · ${row.plain_hex.length / 2} opened` : ""}
+        </span>
+      </summary>
+      {!row.raw_hex && !row.plain_hex && (
         <p className="n">
           This run recorded no bytes for this frame. A row pushed by an older daemon, or a PHY
           hearing with nothing behind the header, is what an absent buffer looks like here.
         </p>
-      </section>
-    );
-  }
-  return (
-    <section className="pv-block">
-      <h3 className="section-title">Bytes</h3>
+      )}
       {row.raw_hex && (
         <>
           <p className="pv-bytes-label">
@@ -389,15 +447,19 @@ function Bytes({
           <pre className="pv-bytes">{hexLines(row.plain_hex)}</pre>
         </>
       ) : (
-        <p className="n">
-          No plaintext: this frame was not decrypted, so there is nothing to show under it.
-        </p>
+        row.raw_hex && (
+          <p className="n">
+            No plaintext: this frame was not decrypted, so there is nothing to show under it.
+          </p>
+        )
       )}
-      <button className="btn sm" onClick={onCopy}>
-        {copied ? <Check size={14} /> : <Copy size={14} />}
-        {copied ? "Copied" : "Copy hex"}
-      </button>
-    </section>
+      {(row.raw_hex || row.plain_hex) && (
+        <button className="btn sm" onClick={onCopy}>
+          {copied ? <Check size={14} /> : <Copy size={14} />}
+          {copied ? "Copied" : "Copy hex"}
+        </button>
+      )}
+    </details>
   );
 }
 

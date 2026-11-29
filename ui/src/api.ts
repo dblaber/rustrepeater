@@ -638,7 +638,15 @@ export interface SnoopEntry {
   text?: string;
   name?: string;
   path?: string;
+  /** Airframe-specific, so it is labelled where it is read, never assumed:
+   * Meshtastic — the header's remaining ttl budget (`hop_limit`); the packet
+   * has travelled `hop_start - hops` relays from its origin.
+   * MeshCore — the flood path's entry count, i.e. the relays that carried it
+   * (0 = the origin transmitted directly). */
   hops?: number;
+  /** Meshtastic header field: the ttl budget the frame was sent with
+   * (`hop_start`). MeshCore frames carry no start and are absent here. */
+  hop_start?: number;
   route?: string;
   /** Absent when `GetPacketStatus` failed — a failed read is not a 0 dBm sample.
    * `snr` is already decibels (the driver's quarter-dB word is divided server-side). */

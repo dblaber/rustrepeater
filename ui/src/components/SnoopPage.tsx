@@ -80,7 +80,15 @@ function whyNotText(e: SnoopEntry): string {
 function origin(e: SnoopEntry): string {
   if (e.protocol === "meshtastic") {
     if (!e.from) return "no sender address";
-    const hop = e.hops === undefined ? "" : ` · hop ${e.hops}`;
+    // `hop_limit` counts *down*, so a bare number reads as a distance travelled
+    // and is neither. Print it the way the daemon's own log lines do — `hop=2/3`
+    // — left-of-start: what the header carries, not what we derived.
+    const hop =
+      e.hops === undefined
+        ? ""
+        : e.hop_start === undefined
+          ? ` · hop ${e.hops} left`
+          : ` · hop ${e.hops}/${e.hop_start}`;
     return `${e.from} → ${e.to ?? "?"}${hop}`;
   }
   if (e.kind === "advert") {
@@ -88,7 +96,17 @@ function origin(e: SnoopEntry): string {
     return `node ${e.id ?? "?"}${name} · identity claimed`;
   }
   const path = e.path ? `path ${e.path}` : "no flood path";
-  return `group traffic · ${e.route ?? "flood"} · ${path} · hops ${e.hops ?? 0}`;
+  // MeshCore's count really is relays-that-carried-it (a flood-path entry each),
+  // so unlike Meshtastic's it needs no start to be read — but 0 means the origin
+  // itself transmitted, which is the useful thing to say, and an absent count is
+  // not a zero.
+  const relays =
+    e.hops === undefined
+      ? "relays unknown"
+      : e.hops === 0
+        ? "no relays yet"
+        : `${e.hops} relay${e.hops === 1 ? "" : "s"}`;
+  return `group traffic · ${e.route ?? "flood"} · ${path} · ${relays}`;
 }
 
 /**
