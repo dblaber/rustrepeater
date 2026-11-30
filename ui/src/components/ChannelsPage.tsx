@@ -17,6 +17,7 @@ import {
   type DefaultChannel,
 } from "../api";
 import { useToken } from "../context/TokenContext";
+import { PageTitle } from "./PageTitle";
 
 /**
  * `/channels` — the config's channel tables, editable: **add, rekey, rename,
@@ -352,14 +353,24 @@ export function ChannelsPage() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>Channels</h1>
-          <div className="sub">
-            The tables this run decrypts with and signs with — add, rekey, rename, remove. A key is write-only here: a page
-            sends one and never reads it back.
-          </div>
-        </div>
+      <PageTitle
+        title="Channels"
+        summary="The tables this run decrypts with and signs with."
+        help={
+          <>
+            <p>
+              Add, rekey, rename, remove. A key is write-only here: a page sends one and never
+              reads it back.
+            </p>
+            <p>
+              No endpoint serves a key value, in any encoding — so a generated key never enters
+              this browser at all, and a pasted one is sent once and dropped. Rename and remove
+              carry no key at all. Every action writes the config file and answers{" "}
+              <code>restart_required</code>.
+            </p>
+          </>
+        }
+      >
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {pendingRestart ? <span className="badge amber">restart pending</span> : null}
           {file?.matches_running === true ? <span className="badge dim">file in sync</span> : null}
@@ -375,16 +386,8 @@ export function ChannelsPage() {
             <Plus size={14} /> {panel?.kind === "add" ? "Close" : "Add channel…"}
           </button>
         </div>
-      </div>
+      </PageTitle>
 
-      <div className="notice">
-        <ShieldCheck size={16} />
-        <span>
-          No endpoint serves a key value, in any encoding — so a generated key never enters this browser at all, and a pasted
-          one is sent once and dropped. Rename and remove carry no key at all. Every action writes the config file and answers{" "}
-          <code>restart_required</code>.
-        </span>
-      </div>
 
       {pendingRestart ? (
         <div className="notice warn">

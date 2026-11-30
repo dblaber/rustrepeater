@@ -139,7 +139,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401 + WWW
 | `GET /api/config/effective` | what the config *derives to*: dwell, preamble, sync word, coverage, CAD plan, duty, channel hashes |
 | `GET /api/config/slots` | the scan plan as editable slot drafts, each with what it derives to |
 | `GET /api/config/presets` | the curated radio presets a slot can start from, both airframes |
-| `GET /api/snoop?n=&since=&protocol=&kind=&decoded=` | every frame the receiver heard, as fields: source, channel, plaintext where a key opened it |
+| `GET /api/snoop?n=&since=&protocol=&kind=&packet=&decoded=` | every frame the receiver heard, as fields: source, channel, packet label, a non-binary preview, and plaintext where a key opened it |
 | `GET /api/snoop/packet/<seq>` (or `…/packet/latest`) | one heard frame unpacked as far as its bytes allow — the packet viewer's data; never decrypts, never touches the radio |
 | `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view and the `condition` block |
 | `GET /api/noise[?window_s=]` | the receiver's *own* background floor per slot (`GetRssiInst`), the gaps between frames it watched, and channel-occupancy estimates |
@@ -446,6 +446,15 @@ curl -s -X POST localhost:8080/api/shutdown
 the door, and again in the scan loop, because "RX only" is the whole promise of
 that mode.
 
+A Meshtastic body may name `channel`. The configured `[channel]` is the default;
+`"LongFast"` names firmware's public PSK #1 channel, and the reply carries
+`channel_hash: "08"` (header hash `0x08`). That row exists only while
+`[relay] default_channel` is on, and the file's own row is not already that
+channel (same name and PSK #1). Any other name is refused (`code: "no_channel"`) with the names this run
+armed, because the header hash is the name ⊕ key and the daemon cannot invent the
+missing half. With no `channel`, the configured row is used; with no `[channel]`
+table at all, the built-in `LongFast` row is the fallback.
+
 ## Config endpoints
 
 ```sh
@@ -671,9 +680,11 @@ all, which is why this endpoint writes the file instead of handing text to
   are slot facts.
 * **`remove`** needs the name to exist (`409 no_such_channel`). It answers
   `removed: {protocol, name, index}` and `tx_default_changed: true` when the row
-  was the one a send signs with (`[channel]`, or `mc_channels[0]`), and its
-  `warnings` name the row that takes over or state that sends of that protocol
-  are refused until a channel exists. `channel` is null.
+  was the one a send signs with (`[channel]`, or `mc_channels[0]`). `warnings`
+  name the row that takes over — after a Meshtastic `[channel]` remove that is
+  the built-in `LongFast` row when armed — or, with `[relay] default_channel`
+  off, state that sends of that protocol are refused until a channel exists.
+  `channel` is null.
 * The candidate goes through the same checks as `validate`; a refusal is a 400
   that still carries `new_toml` and `diff`, and the file is untouched. Every
   other table keeps its bytes — a value is moved with `toml_edit` in place, not
@@ -712,23 +723,29 @@ all, which is why this endpoint writes the file instead of handing text to
   carries **no** `secret_b64`: its key is `sha256("#name")[..16]`, derived from a
   name anyone may type. Such a row is armed, and it is not private — a page that
   showed it as a normal key would be lying about the confidentiality.
-* `.data.channels` is the **armed** table; `.data.channels_file` is the same
-  facts read from the **file on disk** (null when this run has no file, or it no
-  longer parses). A key edit writes the file and answers `restart_required`, so
-  the editor reads the file half — the armed half is exactly the table the edit
-  replaced. Neither half is shaped differently, and neither carries a key.
+* `.data.channels` is the **armed** table, including the one `builtin: true`
+  row for firmware's public `LongFast` channel (PSK #1, hash `08`, `index: -1`).
+  That row is served only while `[relay] default_channel` is on, and only when
+  the file's own row is not already that channel (same name and PSK #1). No editor can write it.
+* `.data.channels_file` is the same facts read from the **file on disk** (null
+  when this run has no file, or it no longer parses) and is deliberately
+  file-only: the built-in row is filtered out because no editor can address it.
+  A key edit writes the file and answers `restart_required`, so the editor reads
+  the file half — the armed half is exactly the table the edit replaced. Neither
+  half carries a key.
 
 ### The published default keys (`default_channel`)
 
-`effective.default_channel` is one object, **beside** `channels` and never inside
-it: every row of `channels` is a row the editor can add, rename and remove, and
-these two are switched by `[relay] default_channel` instead.
+`effective.default_channel` describes the RX keys that are not file rows. They
+are switched by `[relay] default_channel`, not by a channel write; the one TX
+exception is a separate `channels` row named `LongFast` (`builtin: true`), never
+this object.
 
 ```json
 {"armed":true,
  "meshtastic":{"armed":true,"builtin":true,"name":"default #1","hash":"02",
    "psk_index":1,"bytes":16,"source":"meshtastic-firmware",
-   "is_tx_default":false,"note":"tried for any channel hash, because …"},
+   "is_tx_default":false,"note":"the unnamed default channel (hash 02) stays RX-only; `LongFast` is the explicit public TX row …"},
  "meshcore":{"armed":true,"builtin":true,"name":"Public","hash":"11",
    "bytes":16,"source":"meshcore-firmware","is_tx_default":false,
    "note":"tried for one channel hash only: …"}}
@@ -746,14 +763,18 @@ an endpoint an operator cannot lock down, and `bytes` here is a length.
   hash no configured row covers. A **MeshCore** hash is `sha256(secret)[0]`, a
   function of the key alone, so the `Public` row answers one hash byte
   (`0x11`) and nothing else.
-* `is_tx_default` is `false` in both halves by construction. A transmit signs with
-  a row the operator chose: `engine::mt_send` uses `[channel]` and `engine::mc_send`
-  uses `mc_channels[0]`, and neither table gains a row from this flag.
-* `builtin` is `false` when a row of the file's own table **is** this key (a
+* `is_tx_default` is `false` in both halves by construction. The unnamed
+  Meshtastic default (`02`) and MeshCore `Public` are RX-only; Meshtastic's
+  explicit public TX row is the separate built-in `LongFast` row in `channels`.
+  Everything else signs with a row the operator chose: `engine::mt_egress` uses
+  `[channel]` or `LongFast`, and `engine::mc_send` uses `mc_channels[0]`.
+* `builtin` is `false` when a row of the file's own table **is** this RX key (a
   Meshtastic row whose key expands to these bytes, or a MeshCore row whose hash is
-  `0x11`). Then that row is the label — its name, and `is_tx_default` if it is the
-  egress — and this half only reports the overlap, because two "default" rows
-  would make a page count two egresses where the file has one.
+  `0x11`). Then that row is the label — its name, and `is_tx_default` if it is
+  the egress — and this half only reports the overlap, because two "default" rows
+  would make a page count two egresses where the file has one. The `LongFast` TX
+  row carries the same `builtin: true` marker in `channels`, where it means
+  "firmware ships this row", not "overlaps the file".
 * When `[relay] default_channel = false`, both halves answer `{"armed":false}` and
   the page says so rather than showing two rows it knows are not armed.
 
@@ -1027,14 +1048,16 @@ One row, as the receiver built it:
 | --- | --- |
 | `seq`, `ts` | the snoop cursor (1-based, its own — *not* `LogEvent::seq`) and the unix second |
 | `protocol`, `slot` | which airframe parsed it and **which slot in the plan heard it** — the source the page leads with |
-| `kind` | `text` \| `advert` \| `frame` — what it carried, not whether it decrypted |
-| `decoded` | an armed channel opened it (plaintext follows); an advert is deliberately *not* `decoded` — its payload was read, not decrypted |
+| `kind` | the semantic bucket: Meshtastic `text` \| `position` \| `nodeinfo` \| `routing` \| `telemetry` \| `traceroute` \| `waypoint` \| `admin` \| `packet`; MeshCore `text` \| `advert` \| `frame`. What the port/frame *is*, not whether a channel opened it — a `POSITION_APP` is `position` whether or not a key decrypted it |
+| `packet` | firmware's exact type label: a Meshtastic `PortNum` enum name (`TEXT_MESSAGE_APP`, `POSITION_APP`, `TELEMETRY_APP`, …) or a MeshCore `Frame::type_name()` (`GRP_TXT`, `ADVERT`, …). Absent when the frame could not be decoded far enough to know |
+| `preview` | one line of human-readable content, and never binary: the text of a text port, coordinates for a position, a name for a nodeinfo, `acknowledgement`/`error: …` for routing, or an explicit `TELEMETRY_APP · 24 B — payload not decoded by this daemon`. Absent when there is nothing honest to say |
+| `decoded` | an armed channel opened it (plaintext follows); an advert is deliberately *not* `decoded` — its payload was read, not decrypted. A decoded non-text port (position, telemetry) still has `decoded: true` because a key opened the frame, but no `text` |
 | `dup` | a repeat hearing of something already seen; kept, because a hearing is a fact |
-| `channel`, `channel_hash` | the configured name when the frame decrypted, and the hash that is on air. A Meshtastic row has `channel_hash` as soon as the header parsed and `channel` only once the PSK worked (which is when `kind` becomes `text`) |
+| `channel`, `channel_hash` | the configured name when the frame decrypted, and the hash that is on air. A Meshtastic row has `channel_hash` as soon as the header parsed and `channel` only once the PSK worked |
 | `from`, `to`, `id`, `portnum` | Meshtastic addressing, when the header parsed |
-| `name` | MeshCore advert: the claimed name. A claim — the signature is not verified here |
+| `name` | MeshCore advert's claimed name, or a Meshtastic `NODEINFO_APP` long name. A claim — the signature is not verified here |
 | `path`, `hops`, `route` | MeshCore flood path as hex, its count, and the route flags |
-| `text` | plaintext, only where `decoded` is true |
+| `text` | the real plaintext, only where the payload *is* text (a text port, or a MeshCore group text whose MAC verified). Never a lossy rendering of a binary payload |
 | `rssi`, `snr` | the chip's own measurement, **absent** when `GetPacketStatus` failed — a failed read is never stored as 0 dBm |
 | `tried_default` | `true` when no armed key opened the frame **and** the airframe's published default key did not either (see *The published default keys*). Absent/false otherwise, so a row that was simply never eligible does not read as a refusal |
 
@@ -1046,7 +1069,8 @@ them inside the ring walk, not in the browser:
 | `since` | cursor | everything after it, oldest first; `truncated` says if the ring already evicted part of that span |
 | `n` | 1…5000 | default 200, clamped to the ring |
 | `protocol` | `meshtastic`/`mt`, `meshcore`/`mc` | both spellings are accepted — the config and the CLI disagree and both are typed by hand |
-| `kind` | `text`, `advert`, `frame` | |
+| `kind` | `text`, `position`, `nodeinfo`, `routing`, `telemetry`, `traceroute`, `waypoint`, `admin`, `packet`, `advert`, `frame` | the semantic bucket above |
+| `packet` | `TEXT_MESSAGE_APP`, `POSITION_APP`, `GRP_TXT`, … | exact match after the value is trimmed; **case-sensitive** (`TEXT_MESSAGE_APP` ≠ `text_message_app`) |
 | `decoded` | `1`/`true`/`yes` | only frames a channel opened |
 
 The response also carries `retained` (rows in the ring now), `capacity` and
@@ -1058,10 +1082,10 @@ key in this process the operator did not put there.
 as `/api/events` — `hello` (including the filter it accepted and the ring's
 `capacity`/`retained`/`heard`, so a client knows what it is looking at before it
 asks for anything), `backlog`, `truncated`, `lag`, then **one row per frame** — a
-bare `SnoopEntry`, whose own `kind` is `text`/`advert`/`frame`. There is no
-`kind:"event"` wrapper on a live row, which is why a row is recognised by
-carrying `seq` and `protocol` and not by a control kind the reader hopes no frame
-ever takes. The ordering problem is
+bare `SnoopEntry` (whose own `kind` is the semantic bucket above and whose
+`packet` is firmware's label). There is no `kind:"event"` wrapper on a live row,
+which is why a row is recognised by carrying `seq` and `protocol` and not by a
+control kind the reader hopes no frame ever takes. The ordering problem is
 identical: **subscribe before reading the backlog**, follow by cursor, and say
 `lag` rather than letting a slow client draw a gap as silence. The dashboard's
 retention control (including "all") is a *display* setting in `localStorage`;
@@ -1086,8 +1110,9 @@ scan loop already knew — which key was tried and what hash the air carried —
 no amount of asking this endpoint again changes that.
 
 The reply is the snoop row verbatim (`seq`, `ts`, `slot`, `protocol`, `kind`,
-`decoded`, `dup`, `rssi`, `snr`, `channel`, `channel_hash`, `from`/`to`/`id`,
-`portnum`, `text` where one opened, `len`, `raw_hex`, `plain_hex`, `tried_default`)
+`packet`, `preview`, `decoded`, `dup`, `rssi`, `snr`, `channel`, `channel_hash`,
+`from`/`to`/`id`, `portnum`, `text` where the payload is really text, `len`,
+`raw_hex`, `plain_hex`, `tried_default`)
 plus one `view` object:
 
 | `view` field | meaning |
@@ -1536,9 +1561,11 @@ in the shapes above:
   moves (name ⊕ key) and names old → new; for MeshCore it says the hash is
   unchanged.
 * **Remove** is a confirm that names the consequence in words: the default
-  egress moves to the next row, or Meshtastic sends are refused until a
-  `[channel]` exists. Every action ends in the same outcome notice, refetches
-  effective + config, and states `tx_default_changed` when it fired.
+  egress moves to the next row — after a Meshtastic `[channel]` remove, the
+  built-in `LongFast` row when `[relay] default_channel` is on — or sends wait
+  for a row when the table empties. Every action ends in the same outcome
+  notice, refetches effective + config, and states `tx_default_changed` when it
+  fired.
 
 A `loopback` run is refused with `403 not_loopback` for a network browser; the
 page repeats the remedy (an SSH forward, or `[web] key_edits = "any"` on a

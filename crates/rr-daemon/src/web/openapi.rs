@@ -167,12 +167,13 @@ pub fn doc(claims: &[Credential]) -> Value {
             "/api/snoop",
             json!({"get": {
             "summary": "Every frame the receiver heard, as fields (the snoop ring)",
-            "description": "Separate from `/api/packets`: a larger ring with its own cursor, and structured rows instead of prose. `text` appears only for frames an armed channel decrypted — there is no option that decrypts more, because there is no key here the operator did not put there. A frame nobody can open is still a row (`decoded: false`), which is a different fact from hearing nothing.",
+            "description": "Separate from `/api/packets`: a larger ring with its own cursor, and structured rows instead of prose. `text` appears only when the payload really is text; `preview` carries a one-line, non-binary rendering, and `packet` is firmware's exact port/frame label. A frame nobody can open is still a row (`decoded: false`), which is a different fact from hearing nothing.",
             "parameters": [
                 {"name": "n", "in": "query", "schema": {"type": "integer", "default": 200, "maximum": 5000}},
                 {"name": "since", "in": "query", "schema": {"type": "integer"}, "description": "Rows with `seq` greater than this, oldest first"},
                 {"name": "protocol", "in": "query", "schema": {"type": "string", "enum": ["meshtastic", "meshcore", "mt", "mc"]}},
-                {"name": "kind", "in": "query", "schema": {"type": "string", "enum": ["text", "advert", "frame"]}},
+                {"name": "kind", "in": "query", "schema": {"type": "string", "enum": ["text", "position", "nodeinfo", "routing", "telemetry", "traceroute", "waypoint", "admin", "packet", "advert", "frame"]}},
+                {"name": "packet", "in": "query", "schema": {"type": "string"}, "description": "Exact `packet` label after trimming; case-sensitive"},
                 {"name": "decoded", "in": "query", "schema": {"type": "string"}, "description": "`1`/`true`/`yes`: only rows a channel opened"}
             ],
             "responses": ok(json!({
@@ -198,6 +199,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                 {"name": "n", "in": "query", "schema": {"type": "integer", "default": 200}},
                 {"name": "protocol", "in": "query", "schema": {"type": "string"}},
                 {"name": "kind", "in": "query", "schema": {"type": "string"}},
+                {"name": "packet", "in": "query", "schema": {"type": "string"}},
                 {"name": "decoded", "in": "query", "schema": {"type": "string"}}
             ],
             "responses": {
@@ -454,7 +456,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                         "name": {"type": "string"},
                         "index": {"type": "integer", "description": "Position it held before deletion"}
                     }}, {"type": "null"}], "description": "`remove` only: what left the file."},
-                    "tx_default_changed": {"type": "boolean", "description": "True when the removed row was the one a send signs with (`[channel]`, or `mc_channels[0]`) and the next row took over, or no row is left."},
+                    "tx_default_changed": {"type": "boolean", "description": "True when the removed row was the one a send signs with (`[channel]`, or `mc_channels[0]`) and the next row took over — for Meshtastic, the built-in `LongFast` row when armed — or no row is left (`[relay] default_channel` off)."},
                     "bytes": {"type": ["integer", "null"], "description": "Length of the key just written — never the key. Null for rename/remove."},
                     "generated": {"type": "boolean", "description": "True only for `set`+`generate`."},
                     "new_toml": {"type": "string", "description": "The file as written, so the diff can be read without this run's disk."},
@@ -626,7 +628,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "ts": {"type": "integer", "description": "Unix seconds"},
                     "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
                     "slot": {"type": "string", "description": "Which slot heard it — the source, along with `channel`"},
-                    "kind": {"type": "string", "enum": ["text", "advert", "frame"], "description": "What it carried: a group text or portnum payload, a MeshCore advert, or a frame that carried neither"},
+                    "kind": {"type": "string", "enum": ["text", "position", "nodeinfo", "routing", "telemetry", "traceroute", "waypoint", "admin", "packet", "advert", "frame"], "description": "The semantic bucket the port/frame belongs to — not 'any decoded packet is text'"},
                     "decoded": {"type": "boolean", "description": "An armed channel opened it (MeshCore group text only when its MAC verified)"},
                     "dup": {"type": "boolean", "description": "A repeat hearing of something already seen"},
                     "tried_default": {"type": "boolean", "description": "The frame is still sealed, and firmware's **published** default key was tried against it too and did not open it either — the one conclusion about an unreadable frame an operator can act on. Only meaningful beside `decoded: false`. It is never true for a key the config supplied: a private PSK is not tried against hashes it does not produce."},
@@ -637,8 +639,10 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "to": {"type": "string"},
                     "id": {"type": "string", "description": "Meshtastic packet id"},
                     "portnum": {"type": "integer"},
-                    "text": {"type": "string", "description": "Plaintext, and only when `decoded`"},
-                    "name": {"type": "string", "description": "Advert name: a claim, not a verified identity"},
+                    "packet": {"type": "string", "description": "Firmware's exact type label: a Meshtastic PortNum enum name (`TEXT_MESSAGE_APP`, `POSITION_APP`, …) or a MeshCore frame type (`GRP_TXT`, `ADVERT`, …). Absent when the frame could not be decoded far enough to know."},
+                    "preview": {"type": "string", "description": "One-line human-readable content. Never binary or lossy payload bytes: coordinates for a position, a name for a nodeinfo, or an explicit 'payload not decoded by this daemon'."},
+                    "text": {"type": "string", "description": "The real plaintext, only where the payload is text (a text port, or a MeshCore group text whose MAC verified); never a lossy rendering of a binary payload"},
+                    "name": {"type": "string", "description": "MeshCore advert's claimed name, or a Meshtastic NODEINFO_APP long name: a claim, not a verified identity"},
                     "path": {"type": "string", "description": "MeshCore flood path as hex"},
                     "hops": {"type": "integer"},
                     "route": {"type": "string", "description": "MeshCore route flags"},
@@ -1025,11 +1029,11 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "slots": {"type": "array", "items": {"type": "object"}},
                     "coverage": {"type": "object"},
                     "cad": {"type": "object"},
-                    "channels": {"type": "array", "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "What the run armed. A channel write answers `restart_required` and changes the file, so this list is the table being replaced."},
-                    "channels_file": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "The same three public facts read from the file on disk — the editor's view, because a key edit is a file write. Null when this run has no config file (or it no longer parses)."},
+                    "channels": {"type": "array", "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "What the run armed, including the explicit built-in `LongFast` row (`builtin: true`, `index: -1`) when `[relay] default_channel` arms it. A channel write answers `restart_required` and changes the file, so the file rows here are the table being replaced."},
+                    "channels_file": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "The same public facts read from the file on disk — the editor's view, because a key edit is a file write. Deliberately file-only: the built-in `LongFast` row is filtered out because no editor can address it. Null when this run has no config file (or it no longer parses)."},
                     "default_channel": {
                         "$ref": "#/components/schemas/DefaultChannel",
-                        "description": "The published default channel key of each airframe, armed for RX and served **beside** `channels` rather than inside it: every row of `channels` is a row an editor can write, and these two are switched by `[relay] default_channel`, not by a channel write."
+                        "description": "The published default key of each airframe, served **beside** `channels` and switched by `[relay] default_channel`, not by a channel write. The unnamed Meshtastic default (`02`) and MeshCore `Public` are RX-only; Meshtastic's explicit TX row is the separate built-in `LongFast` row in `channels`."
                     }
                 }
             },
@@ -1065,7 +1069,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "properties": {
                     "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
                     "name": {"type": "string"},
-                    "index": {"type": "integer", "description": "Position in its table; `[channel]` is always 0 and MeshCore order is file order."},
+                    "index": {"type": "integer", "description": "Position in its table; `[channel]` is always 0 and MeshCore order is file order. `-1` for the built-in `LongFast` row, which has no file position."},
                     "hash": {"type": ["string", "null"], "description": "Two hex digits — the channel hash stamped in every frame header. Null when the key does not decode."},
                     "key": {
                         "type": "object",
@@ -1075,10 +1079,12 @@ pub fn doc(claims: &[Credential]) -> Value {
                             "bytes": {"type": ["integer", "null"], "description": "16 or 32; null when unreadable"},
                             "psk_index": {"type": ["integer", "null"], "description": "Meshtastic only: `Some(n)` when the file holds a **one-byte short PSK**, which is firmware's published key #n (base64 `AQ==` is #1) rather than a secret this daemon holds — so the bytes are public and the index is the whole configuration."},
                             "derived": {"type": ["string", "null"], "description": "MeshCore only: `hashtag-sha256` when the row holds **no key** because a `#hashtag` channel's key is derived from its name (`sha256(\"#name\")[..16]`, a derivation MeshCore's own docs publish). Anyone who can guess the name can read it, so the row says out loud what the missing key means."},
-                            "note": {"type": ["string", "null"], "description": "What was done to the key to make it usable — a short PSK expanded to firmware's default, or a truncated key padded the way `Channels::getKey` pads it. The hash is computed over the result, which is not the hash of the bytes that were typed, so the sentence has to be shown."}
+                            "note": {"type": ["string", "null"], "description": "What was done to the key to make it usable — a short PSK expanded to firmware's default, or a truncated key padded the way `Channels::getKey` pads it. The hash is computed over the result, which is not the hash of the bytes that were typed, so the sentence has to be shown."},
+                            "builtin": {"type": "boolean", "description": "Only on the built-in `LongFast` row: the key ships in firmware (PSK #1) rather than in a config-file row."}
                         }
                     },
-                    "is_tx_default": {"type": "boolean", "description": "The entry a send signs with: Meshtastic's single `[channel]`, or `mc_channels[0]` — a fact about file order, not a setting."}
+                    "is_tx_default": {"type": "boolean", "description": "The entry a send signs with: Meshtastic's configured `[channel]`, or `mc_channels[0]` — a fact about file order, not a setting. The built-in `LongFast` row is `false`."},
+                    "builtin": {"type": "boolean", "description": "`true` for firmware's explicit public `LongFast` TX row: a channel no editor can write, listed only while `[relay] default_channel` arms it. Absent (or `false`) for every file row."}
                 }
             }
     });

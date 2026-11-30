@@ -279,13 +279,13 @@ pub fn summary(cfg: &Config) -> Value {
     // key" the same field. `hash` is `null` now and `key.error` carries the
     // sentence, because only a decoded key has a hash to show.
     let mut channels: Vec<Value> = Vec::new();
-    // `channels` stays **the file's table**: every row in it is one an editor
-    // can address by name and index, and nothing in it is not in the file. The
-    // built-in default key is armed but not file content, so it is served
-    // beside this array as `default_channel`, where the UI cannot mistake it
-    // for a row a write could change. A hash is a public fact about the air (it
-    // is in every frame header); a key is not, and no part of this object
-    // carries one.
+    // `channels` is the **armed** table: every file row (addressable by name
+    // and index) plus, when armed, the one built-in `LongFast` TX row marked
+    // `builtin: true` and `index: -1`, which no editor can write. The RX-only
+    // default key is served beside this array as `default_channel`, where the
+    // UI cannot mistake it for a row a write could change. A hash is a public
+    // fact about the air (it is in every frame header); a key is not, and no
+    // part of this object carries one.
     if let Some(c) = &cfg.channel {
         let (hash, key) = match c.key() {
             Ok(psk) => (
@@ -316,9 +316,41 @@ pub fn summary(cfg: &Config) -> Value {
             "index": 0,
             "hash": hash,
             "key": key,
-            // `[channel]` is one table and the Meshtastic copy path signs with
-            // it, so the only channel there is the egress by construction.
+            // `[channel]` is one table and this row is the file's own
+            // Meshtastic egress; the built-in `LongFast` row below is the
+            // explicit public alternative, not a second file row.
             "is_tx_default": true,
+            // Every row in this array used to be file content. The `builtin`
+            // flag now marks the one exception (below): firmware's LongFast
+            // row is a channel a caller may transmit on, not a file row.
+            "builtin": false,
+        }));
+    }
+    // The explicit public egress: firmware's `LongFast` channel with PSK #1.
+    // It is not file content, so `builtin` marks it and `index: -1` keeps it
+    // out of any table-position arithmetic an editor might do. It is
+    // suppressed when the file's own `[channel]` already *is* this channel,
+    // and it exists only while `[relay] default_channel` arms it.
+    if cfg.relay.default_channel && !cfg.configured_is_public_longfast() {
+        let psk = rr_meshtastic::crypto::default_psk(rr_meshtastic::crypto::DEFAULT_PSK_INDEX)
+            .expect("index #1 is a key, not \"no encryption\"");
+        channels.push(json!({
+            "protocol": "meshtastic",
+            "name": rr_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME,
+            "index": -1,
+            "hash": format!("{:02X}", rr_meshtastic::crypto::default_public_channel_hash()),
+            "key": {
+                "ok": true,
+                "error": null,
+                "bytes": psk.len(),
+                "psk_index": rr_meshtastic::crypto::DEFAULT_PSK_INDEX,
+                "note": "firmware's published default key (PSK #1)",
+                "builtin": true,
+            },
+            // The explicit public row: naming `LongFast` signs with it, but a
+            // send with no channel still resolves the configured row first.
+            "is_tx_default": false,
+            "builtin": true,
         }));
     }
     for (i, c) in cfg.mc_channels.iter().enumerate() {
@@ -359,6 +391,7 @@ pub fn summary(cfg: &Config) -> Value {
             // (`engine::mc_send`), so the first entry is the egress — a fact
             // about file order, not a setting.
             "is_tx_default": i == 0,
+            "builtin": false,
         }));
     }
 
@@ -525,18 +558,16 @@ fn default_channel_view(cfg: &Config) -> Value {
             "psk_index": crypto::DEFAULT_PSK_INDEX,
             "bytes": psk.len(),
             "source": "meshtastic-firmware",
-            // Never the egress, and this object is never the egress *row* either:
-            // stamping air with a key nobody chose is not the daemon's decision, and
-            // when the operator's own `[channel]` is this key that row is already
-            // `is_tx_default` — two true rows would make a UI count two egresses.
+            // The unnamed default channel is RX-only: its hash (`02`) is tried
+            // on frames no configured row covers, but it is never offered for
+            // transmit. The *named* public channel — `LongFast`, PSK #1, hash
+            // `08` — is the explicit TX row, served in `channels` with
+            // `builtin: true`; that row, not this object, is what a caller picks.
             "is_tx_default": false,
-            "note": if mt_configured {
-                "this is the configured `[channel]`'s key".to_string()
-            } else {
-                "tried for any channel hash, because a channel name is an input to the hash and \
-                 never travels on air"
-                    .to_string()
-            },
+            "note": "the unnamed default channel (hash 02) is tried against any hash no \
+                     configured row covers, but stays RX-only; `LongFast` (PSK #1, hash 08) \
+                     is the explicit public TX row this daemon offers"
+                .to_string(),
         },
         "meshcore": {
             "armed": true,
@@ -575,11 +606,13 @@ fn hex_or_auto(raw: &str) -> String {
 /// `GET /api/config/effective` — [`summary`] on its own, for a dashboard that
 /// does not want the file too.
 ///
-/// `channels` is the *armed* table (what the scan loop holds). `channels_file`
-/// is the same three public facts read from the file on disk, and it is the
-/// half the channel editor uses: a key edit writes the file and answers
-/// `restart_required`, so the run's channels are the rows being replaced. Both
-/// carry only hash, decodability and length — no key appears in either.
+/// `channels` is the *armed* table (what the scan loop holds), including the
+/// explicit built-in `LongFast` TX row when `[relay] default_channel` arms it.
+/// `channels_file` is read from the file on disk and stays file-only: it is the
+/// half the channel editor uses, because a key edit writes the file and answers
+/// `restart_required`, so the run's channels are the rows being replaced. A
+/// built-in row is deliberately filtered out of that half — no editor can
+/// address one. Neither half carries a key.
 ///
 /// `mqtt_file` is that same idea for the bus: the `[mqtt]` table as the file has
 /// it, because `POST /api/config/mqtt` writes and answers `restart_required` and
@@ -601,7 +634,15 @@ pub(crate) fn effective_payload(api: &Api) -> Value {
         .and_then(|text| toml::from_str::<Config>(text).ok());
     data["channels_file"] = file
         .as_ref()
-        .map(|cfg| summary(cfg)["channels"].clone())
+        .map(|cfg| {
+            let mut rows = summary(cfg)["channels"].clone();
+            if let Some(a) = rows.as_array_mut() {
+                // The editor writes file rows; a built-in row here would be a
+                // row it could never address.
+                a.retain(|r| !r["builtin"].as_bool().unwrap_or(false));
+            }
+            rows
+        })
         .unwrap_or(Value::Null);
     data["mqtt_file"] = match (text.as_deref(), file.as_ref()) {
         (Some(text), Some(cfg)) => super::mqtt_api::mqtt_view(text, &cfg.mqtt),
@@ -1078,7 +1119,13 @@ password_env = "RR_MQTT_PW"
         assert_eq!(v["slots"][0]["dwell_ms"], 2250, "derived, not written");
         assert!(v["slots"][0]["coverage_pct"].as_f64().unwrap() > 0.0);
         assert_eq!(v["channels"][0]["name"], "dmb");
-        assert_eq!(v["channels"][1]["protocol"], "meshcore");
+        assert_eq!(v["channels"][1]["name"], "LongFast");
+        assert_eq!(v["channels"][1]["builtin"], true);
+        assert!(v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["protocol"] == "meshcore"));
         assert_eq!(
             v["mc_advertise"]["key"],
             "/home/op/.config/rustrepeater/mc-identity.key"
@@ -1095,13 +1142,13 @@ password_env = "RR_MQTT_PW"
         );
     }
 
-    /// Firmware's published default keys, as the API serves them: **beside** the
-    /// file's table, never inside it, and never the egress. The reason is the
-    /// same rule the rest of this endpoint is built on — every row a client can
-    /// see must be a row a client can write, and these ones are not writable
-    /// (their switch is `[relay] default_channel`, not a channel write).
+    /// Firmware's published RX defaults as the API serves them: **beside** the
+    /// file's table, never inside it, and never a TX egress. The one built-in
+    /// row *inside* `channels` is the explicit public TX row (`LongFast`),
+    /// marked `builtin: true` so a client can tell it from file content. The RX
+    /// defaults switch is `[relay] default_channel`, not a channel write.
     #[test]
-    fn the_default_key_is_a_row_beside_the_file_not_one_in_it() {
+    fn the_rx_defaults_stay_beside_the_file_and_the_tx_row_is_builtin() {
         let cfg = check(WITH_SECRETS).unwrap().0;
         let v = summary(&cfg);
         let d = &v["default_channel"]["meshtastic"];
@@ -1139,18 +1186,26 @@ password_env = "RR_MQTT_PW"
                 .contains("one channel hash only"),
             "the two airframes differ here, and the page must not blur it: {m}"
         );
-        // The array a client enumerates to find something to edit stays exactly
-        // the file: `dmb` plus the MeshCore row, and no invented third row.
-        assert_eq!(v["channels"].as_array().unwrap().len(), 2);
+        // The array a client enumerates is the *armed* table: the file's two
+        // rows plus the one built-in TX row (`LongFast`), which no editor can
+        // write. The RX-only default key stays beside the array as
+        // `default_channel`, because it has no row here.
+        let rows = v["channels"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(
-            !v["channels"]
-                .as_array()
-                .unwrap()
+            !rows
                 .iter()
                 .any(|c| c["name"] == "default #1" || c["name"] == "Public"),
-            "the built-in rows must not look like file content: {}",
+            "the RX default rows stay beside the array: {}",
             v["channels"]
         );
+        let lf = rows
+            .iter()
+            .find(|c| c["builtin"] == true)
+            .expect("the explicit LongFast row");
+        assert_eq!(lf["name"], "LongFast");
+        assert_eq!(lf["hash"], "08");
+        assert_eq!(lf["is_tx_default"], false);
         // And no key is served, published or not. The bytes ship in every
         // firmware binary, which is not the same thing as this endpoint being
         // allowed to print key material: one exception is the hole every other
@@ -1165,6 +1220,71 @@ password_env = "RR_MQTT_PW"
         ] {
             assert!(!text.contains(form), "no form of a key may appear: {form}");
         }
+    }
+
+    /// The explicit public egress is the one built-in row in `channels`: a
+    /// `builtin: true` Meshtastic row for `LongFast` with firmware's PSK #1
+    /// facts. It is suppressed only when the file's own row already *is* that
+    /// channel; it never appears in `channels_file`, the editor's half.
+    #[test]
+    fn the_public_longfast_tx_row_is_exposed_and_only_suppressed_by_the_same_channel() {
+        let cfg = check(WITH_SECRETS).unwrap().0;
+        let v = summary(&cfg);
+        assert!(
+            v["default_channel"]["meshtastic"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("LongFast"),
+            "the RX default says where the explicit public TX row is: {}",
+            v["default_channel"]["meshtastic"]["note"]
+        );
+        let rows = v["channels"].as_array().unwrap();
+        let lf = rows
+            .iter()
+            .find(|c| c["builtin"] == true)
+            .expect("the explicit LongFast row");
+        assert_eq!(lf["protocol"], "meshtastic");
+        assert_eq!(lf["name"], "LongFast");
+        assert_eq!(lf["index"], -1, "not a table position");
+        assert_eq!(lf["hash"], "08");
+        assert_eq!(lf["is_tx_default"], false);
+        assert_eq!(lf["key"]["ok"], true);
+        assert_eq!(lf["key"]["error"], Value::Null);
+        assert_eq!(lf["key"]["bytes"], 16);
+        assert_eq!(lf["key"]["psk_index"], 1);
+        assert_eq!(lf["key"]["builtin"], true);
+        assert_eq!(
+            lf["key"]["note"],
+            "firmware's published default key (PSK #1)"
+        );
+
+        // A file row that *is* LongFast + PSK #1 suppresses the duplicate.
+        let doc = WITH_SECRETS
+            .replace(
+                "[channel]\nname = \"dmb\"",
+                "[channel]\nname = \"LongFast\"",
+            )
+            .replace(
+                "psk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"",
+                "psk_b64 = \"AQ==\"",
+            );
+        let cfg = check(&doc).unwrap().0;
+        let v = summary(&cfg);
+        let rows = v["channels"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().filter(|c| c["builtin"] == true).count(),
+            0,
+            "the file row already is the public channel: {rows:?}"
+        );
+        let mt: Vec<_> = rows
+            .iter()
+            .filter(|c| c["protocol"] == "meshtastic")
+            .collect();
+        assert_eq!(mt.len(), 1, "{rows:?}");
+        assert_eq!(mt[0]["name"], "LongFast");
+        assert_eq!(mt[0]["hash"], "08");
+        assert_eq!(mt[0]["is_tx_default"], true);
+        assert_eq!(mt[0]["builtin"], false);
     }
 
     /// Opting out is *said*, not implied by an absent field: the dashboard can
@@ -1236,7 +1356,13 @@ password_env = "RR_MQTT_PW"
         );
         assert_eq!(m["name"], "dmb", "and their label is the honest one");
         assert_eq!(m["hash"], "11");
-        assert_eq!(v["channels"][1]["hash"], "11", "the file row says the same");
+        let mc = v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["protocol"] == "meshcore")
+            .expect("the file row");
+        assert_eq!(mc["hash"], "11", "the file row says the same");
     }
 
     /// A `#hashtag` row carries no key at all: MeshCore derives it from the name
@@ -1248,7 +1374,11 @@ password_env = "RR_MQTT_PW"
         let doc = format!("{WITH_SECRETS}\n[[mc_channels]]\nname = \"#lab\"\n");
         let cfg = check(&doc).unwrap().0;
         let v = summary(&cfg);
-        let row = &v["channels"][2];
+        let rows = v["channels"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|c| c["name"] == "#lab")
+            .expect("the hashtag row");
         assert_eq!(row["name"], "#lab");
         assert_eq!(
             row["key"]["ok"], true,
@@ -1258,8 +1388,12 @@ password_env = "RR_MQTT_PW"
         assert_eq!(row["key"]["bytes"], 16);
         assert_eq!(row["hash"], "80", "sha256(sha256(\"#lab\")[..16])[0]");
         assert_eq!(row["is_tx_default"], false, "it is not the first row");
+        let keyed = rows
+            .iter()
+            .find(|c| c["protocol"] == "meshcore" && c["name"] == "dmb")
+            .expect("the keyed MeshCore row");
         assert_eq!(
-            v["channels"][1]["key"]["derived"],
+            keyed["key"]["derived"],
             Value::Null,
             "a row that holds a key does not claim a derivation"
         );
@@ -1271,7 +1405,13 @@ password_env = "RR_MQTT_PW"
         // the operator has to fix.
         let bad = format!("{WITH_SECRETS}\n[[mc_channels]]\nname = \"lab\"\n");
         let cfg = check(&bad).unwrap().0;
-        let row = &summary(&cfg)["channels"][2];
+        let v = summary(&cfg);
+        let row = v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "lab")
+            .expect("the bad row");
         assert_eq!(row["name"], "lab");
         assert_eq!(row["hash"], Value::Null, "no key, so no hash to show");
         assert_eq!(row["key"]["ok"], false);
@@ -1327,9 +1467,14 @@ password_env = "RR_MQTT_PW"
         assert_eq!(ch["is_tx_default"], true);
         let hash = ch["hash"].as_str().expect("a 2-hex hash");
         assert_eq!(hash.len(), 2);
-        assert_eq!(v["channels"][1]["protocol"], "meshcore");
-        assert_eq!(v["channels"][1]["key"]["bytes"], 16);
-        assert_eq!(v["channels"][1]["is_tx_default"], true);
+        let mc = v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["protocol"] == "meshcore")
+            .expect("the MeshCore row");
+        assert_eq!(mc["key"]["bytes"], 16);
+        assert_eq!(mc["is_tx_default"], true);
         assert!(
             !v.to_string().contains("AAECAwQFBgcICQoLDA0ODx"),
             "no channel key may appear in the summary"
@@ -1397,8 +1542,16 @@ password_env = "RR_MQTT_PW"
         );
 
         let v = effective_payload(&api);
-        assert_eq!(v["channels"].as_array().unwrap().len(), 2);
+        assert_eq!(v["channels"].as_array().unwrap().len(), 3);
         assert_eq!(v["channels_file"].as_array().unwrap().len(), 2);
+        assert!(
+            v["channels_file"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["builtin"] == false),
+            "the editor's half never carries a built-in row"
+        );
 
         // A third entry that only ever reached the file: the run cannot see it,
         // and neither can a stale reader.
@@ -1409,12 +1562,16 @@ password_env = "RR_MQTT_PW"
         let v = effective_payload(&api);
         assert_eq!(
             v["channels"].as_array().unwrap().len(),
-            2,
+            3,
             "the run did not move"
         );
         let file = v["channels_file"].as_array().expect("file half present");
         assert_eq!(file.len(), 3);
         assert!(file.iter().any(|c| c["name"] == "late"));
+        assert!(
+            file.iter().all(|c| c["builtin"] == false),
+            "the file half stays writable rows only"
+        );
         assert!(
             !v.to_string().contains("AAECAwQFBgcICQoLDA0ODx"),
             "neither half serves a key"

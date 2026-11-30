@@ -1195,9 +1195,9 @@ impl Channel {
 /// One Meshtastic key the daemon may decrypt a received frame with.
 ///
 /// Built by [`Config::mt_keyring`]: the configured `[channel]`, plus firmware's
-/// published default key. This is RX-only data — the transmit egress stays
-/// `[channel]`, because stamping a frame with a key nobody chose is not a
-/// decision the daemon gets to make.
+/// published default key. This is RX-only data — it names what may decode a
+/// frame. TX egresses are derived separately (`[channel]` and the explicit
+/// built-in `LongFast` row), so a key here never decides what a send signs with.
 #[derive(Debug, Clone)]
 pub struct MtKey {
     /// What a frame decoded with this key is labelled as. The built-in row's
@@ -1213,7 +1213,7 @@ pub struct MtKey {
     /// nothing else covers tests a *published* key, not somebody's secret.
     pub index: Option<u8>,
     /// The built-in default row: never the transmit egress, and its absence
-    /// never makes a send refuse (that stays `[channel]`'s job).
+    /// never makes a send refuse (the configured `[channel]` owns that).
     pub builtin: bool,
     /// What we did to the bytes we were given (expanded from an index, or
     /// zero-padded), so the banner can say it instead of implying it.
@@ -2190,15 +2190,24 @@ fn tighten_secret_file_mode(path: &std::path::Path) {
 
 impl Config {
     /// The TX-capable channel rows, in the order the airframes pick a default:
-    /// `[channel]` (the only Meshtastic egress there is) then `[[mc_channels]]`
-    /// in file order. This is what the `/tx` form offers and what `send`'s
-    /// `channel` is validated against, so it is the same derivation the scan
-    /// loop signs with — not a second table that can drift from it.
+    /// `[channel]`, then firmware's explicit public `LongFast` row when
+    /// `[relay] default_channel` arms it, then `[[mc_channels]]` in file order.
+    /// This is what the `/tx` form offers and what `send`'s `channel` is
+    /// validated against, so it is the same derivation the scan loop signs
+    /// with — not a second table that can drift from it.
     ///
     /// A row whose key will not decode is still listed, with `key_ok: false`:
     /// an operator who typos a PSK should see the channel they meant sitting
     /// there unusable rather than watch it vanish from the list. No key, and no
     /// hash for those rows either — only a decoded key has a hash.
+    ///
+    /// The built-in row is firmware's published `LongFast` channel (PSK #1,
+    /// hash `0x08`), and it is the *explicit* public egress: `is_default:
+    /// false`, so a configured `[channel]` keeps the unnamed default, and
+    /// `builtin: true`, so no editor mistakes it for file content. It is
+    /// suppressed when the file's own row already is that channel, and it
+    /// appears at all only while `[relay] default_channel` is on. No file row
+    /// changes because it exists.
     pub fn tx_channels(&self) -> Vec<crate::server::ArmedChannel> {
         let mut rows = Vec::new();
         if let Some(c) = &self.channel {
@@ -2218,6 +2227,19 @@ impl Config {
                 hash,
                 key_ok: ok,
                 is_default: true,
+                builtin: false,
+            });
+        }
+        if self.relay.default_channel && !self.configured_is_public_longfast() {
+            rows.push(crate::server::ArmedChannel {
+                protocol: "meshtastic",
+                name: rr_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME.to_string(),
+                hash: Some(rr_meshtastic::crypto::default_public_channel_hash()),
+                key_ok: true,
+                // The unnamed default channel is RX-only; this row is a
+                // deliberate choice a caller makes by naming `LongFast`.
+                is_default: false,
+                builtin: true,
             });
         }
         for (i, c) in self.mc_channels.iter().enumerate() {
@@ -2236,9 +2258,24 @@ impl Config {
                 // What `tx_from_socket` signs with when nothing is named: the
                 // first row, the rule this file has always had.
                 is_default: i == 0,
+                builtin: false,
             });
         }
         rows
+    }
+
+    /// True when the file's `[channel]` already **is** the public `LongFast`
+    /// channel: the same name (case-insensitive) and firmware's PSK #1. A
+    /// second built-in row beside it would put the same hash on air under a
+    /// second label, so it is suppressed rather than listed twice.
+    pub(crate) fn configured_is_public_longfast(&self) -> bool {
+        use rr_meshtastic::crypto;
+        self.channel.as_ref().is_some_and(|c| {
+            c.name
+                .eq_ignore_ascii_case(crypto::DEFAULT_PUBLIC_CHANNEL_NAME)
+                && c.key()
+                    .is_ok_and(|p| p.key.as_slice() == crypto::DEFAULTPSK.as_slice())
+        })
     }
 }
 
@@ -3941,6 +3978,47 @@ cr = 5
             keys[0].hash,
             rr_meshtastic::crypto::channel_hash(b"public", &keys[0].psk)
         );
+    }
+
+    /// The TX picker offers firmware's public `LongFast` row beside the file's,
+    /// not instead of it: explicit (`is_default: false`), derived from PSK #1,
+    /// and suppressed only when the file's own row already *is* that channel.
+    #[test]
+    fn tx_rows_offer_the_public_longfast_channel_without_touching_the_file() {
+        use rr_meshtastic::crypto;
+
+        // No `[channel]`: the only Meshtastic TX row is the built-in one.
+        let bare: Config = toml::from_str(BASE).expect("parses");
+        let rows = bare.tx_channels();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].protocol, "meshtastic");
+        assert_eq!(rows[0].name, crypto::DEFAULT_PUBLIC_CHANNEL_NAME);
+        assert_eq!(rows[0].hash, Some(0x08));
+        assert!(rows[0].key_ok && rows[0].builtin && !rows[0].is_default);
+
+        // A private file row stays the default; LongFast is listed beside it.
+        let cfg = parse(
+            "[channel]\nname = \"dmb\"\n\
+             psk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n",
+        );
+        let rows = cfg.tx_channels();
+        let mt: Vec<_> = rows.iter().filter(|r| r.protocol == "meshtastic").collect();
+        assert_eq!(mt.len(), 2, "{rows:?}");
+        assert!(mt[0].is_default && !mt[0].builtin);
+        assert!(mt[1].builtin && !mt[1].is_default);
+        assert_eq!(mt[1].hash, Some(0x08));
+
+        // A file row that *is* the public channel suppresses the duplicate.
+        let public = parse("[channel]\nname = \"LongFast\"\npsk_b64 = \"AQ==\"\n");
+        let rows = public.tx_channels();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(!rows[0].builtin && rows[0].is_default);
+        assert_eq!(rows[0].hash, Some(0x08), "same channel, operator's label");
+
+        // The switch is `[relay] default_channel`, not a channel write.
+        let off: Config =
+            toml::from_str(&format!("{BASE}[relay]\ndefault_channel = false\n")).expect("parses");
+        assert!(off.tx_channels().is_empty());
     }
 
     /// The two key shapes firmware itself cannot use — index #0 (plaintext) and

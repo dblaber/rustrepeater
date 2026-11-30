@@ -77,6 +77,7 @@ pub async fn packet(
             n: 1,
             protocol: None,
             kind: None,
+            packet: None,
             decoded_only: false,
         });
         let note = if heard == 0 {

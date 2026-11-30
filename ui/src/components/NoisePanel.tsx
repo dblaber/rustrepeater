@@ -634,37 +634,39 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
             return (
               <li className="noise-brief-row" key={`${row.protocol}-${row.slot}`}>
                 <span className="noise-brief-slot">{row.slot}</span>
-                <span className={`noise-fact${isNum(row.noise.floor_dbm) ? "" : " na"}`}>
-                  floor{" "}
-                  <b title={`${src.label}: ${src.qualifier}`}>
-                    {isNum(row.noise.floor_dbm) ? `${row.noise.floor_dbm} dBm` : "not measured"}
-                  </b>
-                </span>
-                <span className={`badge ${src.tone}`}>{src.label}</span>
-                <span className="noise-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span className={`noise-fact${isNum(row.cadence.median_gap_ms) ? "" : " na"}`}>
-                  median gap{" "}
-                  <b title="the interval between frames WE HEARD on this slot, measured only while it was listening">
-                    {isNum(row.cadence.median_gap_ms)
-                      ? ms(row.cadence.median_gap_ms)
-                      : "not measured"}
-                  </b>
-                </span>
-                <span className="noise-fact">
-                  frames{" "}
-                  <b title="every hearing this slot's PHY reported inside the window, CRC failures included — not only frames that decoded">
-                    {formatNumber(row.cadence.frames)}
-                  </b>
-                </span>
-                <span className="noise-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span className={`noise-fact${busyKnown ? "" : " na"}`}>
-                  <b title={busyWhy}>
-                    {busyLabel} {busyKnown ? `${row.usage.busy_pct!.toFixed(1)} %` : "not measured"}
-                  </b>
+                <span className="noise-brief-facts">
+                  <span className={`noise-fact${isNum(row.noise.floor_dbm) ? "" : " na"}`}>
+                    floor{" "}
+                    <b title={`${src.label}: ${src.qualifier}`}>
+                      {isNum(row.noise.floor_dbm) ? `${row.noise.floor_dbm} dBm` : "not measured"}
+                    </b>
+                  </span>
+                  <span className={`badge ${src.tone}`}>{src.label}</span>
+                  <span className="noise-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className={`noise-fact${isNum(row.cadence.median_gap_ms) ? "" : " na"}`}>
+                    median gap{" "}
+                    <b title="the interval between frames WE HEARD on this slot, measured only while it was listening">
+                      {isNum(row.cadence.median_gap_ms)
+                        ? ms(row.cadence.median_gap_ms)
+                        : "not measured"}
+                    </b>
+                  </span>
+                  <span className="noise-fact">
+                    frames{" "}
+                    <b title="every hearing this slot's PHY reported inside the window, CRC failures included — not only frames that decoded">
+                      {formatNumber(row.cadence.frames)}
+                    </b>
+                  </span>
+                  <span className="noise-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className={`noise-fact${busyKnown ? "" : " na"}`}>
+                    <b title={busyWhy}>
+                      {busyLabel} {busyKnown ? `${row.usage.busy_pct!.toFixed(1)} %` : "not measured"}
+                    </b>
+                  </span>
                 </span>
                 {histTotal > 0 ? (
                   <span
@@ -691,12 +693,15 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
         </ul>
       )}
 
-      <p className="n">
-        These are the daemon&rsquo;s window ({data ? period(data.window_s) : "unknown"}) and every slot in the
-        plan, so they will not match the lamps above, which count only what this page has watched
-        since it opened. A bound from heard frames and a lower bound from airtime are labelled as
-        bounds: the floor is never 0 dBm because nothing was measured.
-      </p>
+      <details className="help-note">
+        <summary aria-label="Noise brief help">?</summary>
+        <p className="n">
+          These are the daemon&rsquo;s window ({data ? period(data.window_s) : "unknown"}) and every slot in the
+          plan, so they will not match the lamps above, which count only what this page has watched
+          since it opened. A bound from heard frames and a lower bound from airtime are labelled as
+          bounds: the floor is never 0 dBm because nothing was measured.
+        </p>
+      </details>
     </div>
   );
 }

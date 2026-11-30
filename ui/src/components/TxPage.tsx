@@ -335,6 +335,14 @@ export function TxPage() {
                             </span>
                           )}
                           {r.is_tx_default ? <span className="badge teal">default</span> : null}
+                          {r.builtin ? (
+                            <span
+                              className="badge teal"
+                              title="Ships in Meshtastic firmware as the public LongFast channel (PSK #1, hash 0x08); it is not a [channel] row and no editor can change it."
+                            >
+                              firmware key
+                            </span>
+                          ) : null}
                         </span>
                       </label>
                     );
@@ -356,7 +364,7 @@ export function TxPage() {
                   </p>
                 ) : null}
 
-                {protocol === "meshtastic" && rows.length === 1 ? (
+                {protocol === "meshtastic" && rows.length === 1 && !rows[0].builtin ? (
                   <p className="n">
                     Meshtastic has one <code>[channel]</code>, so every send signs with it — the
                     row is listed so you can see which hash leaves, not because there is a
@@ -386,10 +394,32 @@ export function TxPage() {
                 ) : null}
 
                 {effective.data?.default_channel?.armed ? (
-                  <p className="n">
-                    The published default keys are armed for <b>RX only</b>, so they are not
-                    offered here: a send never leaves under a key this daemon did not hold.
-                  </p>
+                  <details className="help-note">
+                    <summary>About the published default channel</summary>
+                    <p className="n">
+                      {rows.some((r) => r.builtin) ? (
+                        <>
+                          <b>LongFast</b> (PSK #1, hash <code>0x08</code>) is firmware's
+                          public channel, offered above as an explicit transmit row. The
+                          unnamed default channel (hash <code>0x02</code>) stays <b>RX only</b>;
+                          no other published key is an egress.
+                        </>
+                      ) : effective.data?.default_channel?.meshtastic?.name === "LongFast" ? (
+                        <>
+                          The configured <code>[channel]</code> already <b>is</b> firmware's
+                          public LongFast channel (hash <code>0x08</code>), so it is the
+                          transmit row above and no duplicate is listed. The unnamed default
+                          channel (hash <code>0x02</code>) stays <b>RX only</b>.
+                        </>
+                      ) : (
+                        <>
+                          The published default keys are armed for <b>RX only</b>, so they are
+                          not offered here: a send never leaves under a key this daemon did not
+                          hold.
+                        </>
+                      )}
+                    </p>
+                  </details>
                 ) : null}
               </>
             )}

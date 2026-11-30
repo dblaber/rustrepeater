@@ -11,6 +11,7 @@ import { useEvents } from "../hooks/useEvents";
 import { useFollowScroll, countUnseen } from "../hooks/useFollowScroll";
 import { clock, splitEventLine } from "../format";
 import type { LogEvent } from "../api";
+import { PageTitle } from "./PageTitle";
 
 /**
  * Console event kinds, grouped the way the operator reads them: what came in,
@@ -77,6 +78,22 @@ export function EventsConsole() {
 
   return (
     <div className="console-wrap">
+      <PageTitle
+        title="Live events"
+        summary="The daemon's event stream, oldest first."
+        help={
+          <>
+            <p>
+              Following is scroll-derived: the view is pinned to the newest event while it is at the
+              bottom and parks when you scroll up.
+            </p>
+            <p>
+              Clear hides what is already here; re-sync pulls whatever the stream missed. Counts
+              below are the rows on screen, not the daemon's totals.
+            </p>
+          </>
+        }
+      />
       <div className="console-toolbar">
         <div className="kind-chips">
           {KIND_GROUPS.map((g) => (

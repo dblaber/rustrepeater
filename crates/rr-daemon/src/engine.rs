@@ -16,6 +16,7 @@ use rr_core::airtime::SlotBudgets;
 use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_meshcore::relay::{flood_would_loop, SeenRing};
+use rr_meshtastic::ports;
 use rr_meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 use rr_sx1262::{
     is_rx_mode, CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
@@ -2178,6 +2179,136 @@ fn measured_rssi(rssi: i8) -> Option<i8> {
     (rssi != 0).then_some(rssi)
 }
 
+/// The Meshtastic fields a snoop row gets from one decoded port.
+///
+/// One pure function so the rule can be tested without a radio: `text` is set
+/// only when the payload really *is* text, and a port this daemon cannot decode
+/// becomes a stated preview instead of lossy payload bytes.
+#[derive(Debug, Clone, PartialEq)]
+struct MtSnoop {
+    packet: String,
+    kind: &'static str,
+    text: Option<String>,
+    preview: Option<String>,
+    name: Option<String>,
+}
+
+/// Fill what a Meshtastic port carried for the snoop feed.
+///
+/// `packet` is firmware's exact `PortNum` name, `kind` the semantic bucket from
+/// [`rr_meshtastic::ports::kind`], and `text`/`preview` are set only from a
+/// real decode. Every "we do not decode this" branch names the packet and its
+/// byte count — never a string built from the payload.
+fn mt_snoop(portnum: u32, payload: &[u8]) -> MtSnoop {
+    let packet = ports::portnum(portnum).name;
+    let mut out = MtSnoop {
+        packet,
+        kind: ports::kind(portnum),
+        text: None,
+        preview: None,
+        name: None,
+    };
+    match ports::decode(portnum, payload) {
+        ports::Decoded::Text { text, .. } => {
+            out.preview = Some(one_line(&text));
+            out.text = Some(text);
+        }
+        ports::Decoded::Position(p) => {
+            out.preview = Some(match (p.latitude_i, p.longitude_i) {
+                (Some(lat), Some(lon)) => {
+                    format!("{:.5}, {:.5}", ports::degrees(lat), ports::degrees(lon))
+                }
+                _ => "position with no latitude/longitude on the wire".to_string(),
+            });
+        }
+        ports::Decoded::User(u) => {
+            let label = match (u.long_name.as_deref(), u.short_name.as_deref()) {
+                (Some(long), Some(short)) => format!("{long} ({short})"),
+                (Some(long), None) => long.to_string(),
+                (None, Some(short)) => format!("{short} (no long name)"),
+                (None, None) => {
+                    u.id.clone()
+                        .unwrap_or_else(|| "nodeinfo with no name".to_string())
+                }
+            };
+            out.name = u.long_name.clone();
+            out.preview = Some(one_line(&label));
+        }
+        ports::Decoded::Routing(r) => {
+            let discovery = r.route_request.as_ref().or(r.route_reply.as_ref());
+            out.preview = Some(if let Some(reason) = r.error_reason {
+                let why = ports::enum_name(ports::Msg::Routing, 3, u64::from(reason))
+                    .map_or_else(|| reason.to_string(), |name| name.to_string());
+                format!("error: {why}")
+            } else if let Some(d) = discovery {
+                route_preview(&d.route)
+            } else {
+                "acknowledgement".to_string()
+            });
+        }
+        ports::Decoded::RouteDiscovery(d) => {
+            out.preview = Some(route_preview(&d.route));
+        }
+        ports::Decoded::Waypoint(w) => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(name) = w.name.as_deref() {
+                parts.push(name.to_string());
+            }
+            if let Some(desc) = w.description.as_deref() {
+                parts.push(format!("({desc})"));
+            }
+            if let (Some(lat), Some(lon)) = (w.latitude_i, w.longitude_i) {
+                parts.push(format!(
+                    "{:.5}, {:.5}",
+                    ports::degrees(lat),
+                    ports::degrees(lon)
+                ));
+            }
+            out.preview = Some(if parts.is_empty() {
+                "waypoint with no name or coordinates on the wire".to_string()
+            } else {
+                one_line(&parts.join(" · "))
+            });
+        }
+        ports::Decoded::Undecoded => {
+            out.preview = Some(if portnum == 7 {
+                format!(
+                    "{} · {} B — compressed text this daemon does not decompress",
+                    out.packet,
+                    payload.len()
+                )
+            } else {
+                format!(
+                    "{} · {} B — payload not decoded by this daemon",
+                    out.packet,
+                    payload.len()
+                )
+            });
+        }
+    }
+    out
+}
+
+/// A route as firmware's node ids. A `RouteDiscovery` with no nodes is still a
+/// fact about the wire, so it says so instead of showing an empty `via`.
+fn route_preview(route: &[u32]) -> String {
+    if route.is_empty() {
+        return "route discovery with no nodes on the wire".to_string();
+    }
+    let nodes = route
+        .iter()
+        .map(|n| format!("!{n:08x}"))
+        .collect::<Vec<_>>()
+        .join(" → ");
+    format!("route via {nodes}")
+}
+
+/// Whitespace in a preview is one line, even when the plaintext it came from
+/// was not.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Decode one received frame for the slot it arrived on: print/emit it,
 /// decrypt with any armed channel, update the neighbour table, and queue a
 /// retransmission when relaying is enabled (Meshtastic always relays to its
@@ -2247,7 +2378,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             snr_s(snr4),
         ),
     );
-    let mut decoded: Option<(u32, String)> = None;
+    let mut decoded: Option<(u32, MtSnoop)> = None;
     let mut decoded_bytes: Option<Vec<u8>> = None;
     let mut decoded_data: Option<Vec<u8>> = None;
     let mut channel_name: Option<String> = None;
@@ -2269,23 +2400,24 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             // `decoded_payload` does, and the packet viewer needs the whole
             // `Data` to read `portnum`, `want_ack` and `source` from it.
             let data = encrypt_channel(&k.psk, h.from, h.id, ct);
-            data_decode(&data).map(|(portnum, payload)| {
-                let text = String::from_utf8_lossy(&payload).trim_end().to_string();
-                (portnum, payload, data, text)
-            })
+            data_decode(&data).map(|(portnum, payload)| (portnum, payload, data))
         };
         // Fast path: the header's hash byte *is* what this key produces for its
         // own name, which is also how a peer's channel is identified when the
         // key is a real secret.
         for k in keys.iter().filter(|k| k.hash == h.channel_hash) {
-            if let Some((portnum, payload, data, text)) = open(k) {
+            if let Some((portnum, payload, data)) = open(k) {
+                let info = mt_snoop(portnum, &payload);
                 emit(
                     sink,
                     "dec-mt",
-                    format!("    dec portnum={portnum} {text:?}"),
+                    format!(
+                        "    dec portnum={portnum} {}",
+                        info.preview.as_deref().unwrap_or("(no preview)")
+                    ),
                 );
                 channel_name = Some(k.name.clone());
-                decoded = Some((portnum, text));
+                decoded = Some((portnum, info));
                 decoded_bytes = Some(payload);
                 decoded_data = Some(data);
                 break;
@@ -2302,14 +2434,19 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 .filter(|k| k.published() && k.hash != h.channel_hash)
             {
                 tried_default = true;
-                if let Some((portnum, payload, data, text)) = open(k) {
+                if let Some((portnum, payload, data)) = open(k) {
+                    let info = mt_snoop(portnum, &payload);
                     emit(
                         sink,
                         "dec-mt",
-                        format!("    dec portnum={portnum} {text:?} (psk of {:?})", k.name),
+                        format!(
+                            "    dec portnum={portnum} {} (psk of {:?})",
+                            info.preview.as_deref().unwrap_or("(no preview)"),
+                            k.name
+                        ),
                     );
                     channel_name = Some(k.name.clone());
-                    decoded = Some((portnum, text));
+                    decoded = Some((portnum, info));
                     decoded_bytes = Some(payload);
                     decoded_data = Some(data);
                     break;
@@ -2356,11 +2493,16 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     // default key and it is not that either" are different things for whoever
     // reads the feed, so the second is said rather than implied.
     sn.tried_default = tried_default && decoded.is_none();
-    if let Some((portnum, text)) = decoded {
+    if let Some((portnum, info)) = decoded {
         sn.channel = channel_name;
         sn.portnum = Some(portnum);
-        sn.text = Some(text);
-        sn.kind = "text".into();
+        sn.packet = Some(info.packet);
+        sn.kind = info.kind.to_string();
+        sn.text = info.text;
+        sn.preview = info.preview;
+        if info.name.is_some() {
+            sn.name = info.name;
+        }
         sn.decoded = true;
     }
     if monitor {
@@ -2643,14 +2785,29 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     sn.route = Some(route.to_string());
     sn.hops = Some(f.path_hops() as u8);
     sn.path = Some(hex::encode(f.path));
-    sn.kind = if pt == rr_meshcore::PT_ADVERT {
-        "advert".into()
-    } else if pt == rr_meshcore::PT_GRP_TXT {
+    sn.packet = Some(f.type_name().to_string());
+    sn.kind = match pt {
+        rr_meshcore::PT_GRP_TXT | rr_meshcore::PT_TXT_MSG => "text",
+        rr_meshcore::PT_ADVERT => "advert",
+        _ => "frame",
+    }
+    .into();
+    if pt == rr_meshcore::PT_GRP_TXT {
         sn.channel_hash = f.payload.first().copied();
-        "text".into()
-    } else {
-        "frame".into()
-    };
+    } else if pt == rr_meshcore::PT_TXT_MSG {
+        sn.preview = Some(format!(
+            "TXT · {} B — direct text message, not decrypted by this daemon",
+            f.payload.len()
+        ));
+    } else if pt != rr_meshcore::PT_ADVERT {
+        // A frame type this daemon does not parse: name it and its length,
+        // never a string decoded from bytes that are not text.
+        sn.preview = Some(format!(
+            "{} · {} B — this daemon does not decode this frame type",
+            f.type_name(),
+            f.payload.len()
+        ));
+    }
     // Positive witness that our own MeshCore TX reaches the net. A flood path is
     // written only by a node that put the frame on air (`routeRecvPacket`
     // appends its own hash before retransmitting), so a path carrying *our*
@@ -2748,7 +2905,9 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                     // when we actually produced text the MAC vouches for.
                     sn.channel = Some(mc.name.clone());
                     if msg.mac_ok {
-                        sn.text = Some(msg.text.trim_end().to_string());
+                        let text = msg.text.trim_end().to_string();
+                        sn.preview = Some(text.clone());
+                        sn.text = Some(text);
                         sn.decoded = true;
                     }
                 }
@@ -3184,6 +3343,70 @@ fn hex_head(frame: &[u8], n: usize) -> String {
         .join("")
 }
 
+/// Resolve a Meshtastic TX request to `(name, key, on-air hash)`.
+///
+/// The configured `[channel]` is the default egress. `LongFast` names
+/// firmware's published public channel (PSK #1, hash `0x08`) when
+/// `[relay] default_channel` arms it. No other name can be honoured, and the
+/// refusal lists the names this run has: the alternative is a frame signed
+/// under a channel nobody chose.
+fn mt_egress(cfg: &Config, asked: Option<&str>) -> anyhow::Result<(String, Vec<u8>, u8)> {
+    use rr_meshtastic::crypto;
+
+    let builtin = || -> (String, Vec<u8>, u8) {
+        let psk = crypto::default_psk(crypto::DEFAULT_PSK_INDEX)
+            .expect("index #1 is a key, not \"no encryption\"");
+        (
+            crypto::DEFAULT_PUBLIC_CHANNEL_NAME.to_string(),
+            psk.to_vec(),
+            crypto::default_public_channel_hash(),
+        )
+    };
+
+    if let Some(name) = asked {
+        if let Some(c) = cfg
+            .channel
+            .as_ref()
+            .filter(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            let psk = c.psk()?;
+            let hash = crypto::channel_hash(c.name.as_bytes(), &psk);
+            return Ok((c.name.clone(), psk, hash));
+        }
+        if cfg.relay.default_channel
+            && crypto::DEFAULT_PUBLIC_CHANNEL_NAME.eq_ignore_ascii_case(name)
+        {
+            return Ok(builtin());
+        }
+        let mut have: Vec<String> = cfg
+            .tx_channels()
+            .into_iter()
+            .filter(|r| r.protocol == "meshtastic")
+            .map(|r| format!("{:?}", r.name))
+            .collect();
+        have.sort_unstable();
+        have.dedup();
+        anyhow::bail!(
+            "meshtastic TX has no channel named {name:?}; this run can send on {}",
+            if have.is_empty() {
+                "none".to_string()
+            } else {
+                have.join(", ")
+            }
+        );
+    }
+
+    if let Some(c) = &cfg.channel {
+        let psk = c.psk()?;
+        let hash = crypto::channel_hash(c.name.as_bytes(), &psk);
+        Ok((c.name.clone(), psk, hash))
+    } else if cfg.relay.default_channel {
+        Ok(builtin())
+    } else {
+        anyhow::bail!("no [channel] configured for meshtastic send")
+    }
+}
+
 /// Execute a companion-socket TX request: retune to the right slot, build
 /// the frame (Meshtastic channel text or MeshCore group text), transmit.
 /// Returns the log line plus the slot it went out on.
@@ -3241,24 +3464,10 @@ fn tx_from_socket(
             (slot, line, frame)
         }
         "meshtastic" => {
-            let ch = cfg
-                .channel
-                .as_ref()
-                .context("no [channel] configured for meshtastic send")?;
-            // Meshtastic has exactly one egress row, so a request that names a
-            // *different* channel is not a choice the daemon can honour: the
-            // hash in the header is name XOR PSK, and the name is the file's.
-            // Say that instead of quietly sending on the row that exists.
-            if let Some(name) = req.channel.as_deref() {
-                if !ch.name.eq_ignore_ascii_case(name) {
-                    anyhow::bail!(
-                        "meshtastic TX has one egress channel {:?}; {:?} would need its own                          [channel] row (the airframe's hash is the name with the key, so a name                          without its key cannot be transmitted)",
-                        ch.name,
-                        name
-                    );
-                }
-            }
-            let psk = ch.psk()?;
+            // `[channel]` is the default row; `LongFast` is the explicit
+            // public one; any other name is refused with the names this run
+            // has, instead of sending under a channel the caller did not pick.
+            let (name, psk, hash) = mt_egress(cfg, req.channel.as_deref())?;
             let my = cfg.node_id().unwrap_or(0xF00D_1A2B);
             let id = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3273,15 +3482,15 @@ fn tx_from_socket(
                 id,
                 hop_limit: 3,
                 hop_start: 3,
-                channel_hash: crypto::channel_hash(ch.name.as_bytes(), &psk),
+                channel_hash: hash,
                 next_hop: 0,
                 relay_node: my as u8,
             };
             let mut frame = h.encode().to_vec();
             frame.extend_from_slice(&payload);
             let line = format!(
-                "  tx mt ch={:?} hash={:02X} id={id:08X} {:?}",
-                ch.name, h.channel_hash, req.text
+                "  tx mt ch={name:?} hash={:02X} id={id:08X} {:?}",
+                h.channel_hash, req.text
             );
             (0, line, frame)
         }
@@ -3785,6 +3994,56 @@ cr = 5
         let cfg: Config = toml::from_str(&text).expect("parses");
         cfg.validate().expect("validates");
         cfg
+    }
+
+    fn mt_cfg(extra: &str) -> Config {
+        let text = format!("{TWO_SLOTS}{extra}");
+        let cfg: Config = toml::from_str(&text).expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    /// `LongFast` is a real egress only when the caller names it; the
+    /// configured row stays the default, and an unknown name is refused with
+    /// the names this run actually has.
+    #[test]
+    fn mt_egress_resolves_longfast_and_refuses_an_unknown_name() {
+        use rr_meshtastic::crypto;
+
+        let cfg = mt_cfg(
+            "[channel]\nname = \"dmb\"\n\
+             psk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n",
+        );
+
+        let (name, key, hash) = mt_egress(&cfg, Some("DMB")).expect("case-insensitive file row");
+        assert_eq!(name, "dmb");
+        assert_eq!(key.len(), 32);
+        assert_eq!(hash, crypto::channel_hash(b"dmb", &key));
+
+        let (name, key, hash) = mt_egress(&cfg, Some("LongFast")).expect("built-in public row");
+        assert_eq!(name, crypto::DEFAULT_PUBLIC_CHANNEL_NAME);
+        assert_eq!(key, crypto::DEFAULTPSK.to_vec());
+        assert_eq!(hash, 0x08);
+
+        // No name: the configured row stays the default egress.
+        assert_eq!(mt_egress(&cfg, None).unwrap().0, "dmb");
+
+        let err = mt_egress(&cfg, Some("nope")).unwrap_err().to_string();
+        assert!(err.contains("dmb") && err.contains("LongFast"), "{err}");
+
+        // With no `[channel]`, no name resolves the public row; the switch
+        // removes both the fallback and the named row.
+        let bare = mt_cfg("");
+        let (name, key, hash) = mt_egress(&bare, None).expect("public fallback");
+        assert_eq!(name, "LongFast");
+        assert_eq!(key, crypto::DEFAULTPSK.to_vec());
+        assert_eq!(hash, 0x08);
+
+        let off = mt_cfg("[relay]\ndefault_channel = false\n");
+        let err = mt_egress(&off, None).unwrap_err().to_string();
+        assert!(err.contains("no [channel]"), "{err}");
+        let err = mt_egress(&off, Some("LongFast")).unwrap_err().to_string();
+        assert!(err.contains("no channel named"), "{err}");
     }
 
     #[test]
@@ -4310,5 +4569,52 @@ lbt_force_ms = 200
         run.join()
             .expect("scan loop exits on Stop")
             .expect("scan loop returns Ok");
+    }
+
+    #[test]
+    fn a_position_row_is_labelled_position_and_has_no_text() {
+        let mut wire = Vec::new();
+        wire.extend([0x0d]); // field 1 (latitude_i), fixed32
+        wire.extend((407_793_700i32).to_le_bytes());
+        wire.extend([0x15]); // field 2 (longitude_i), fixed32
+        wire.extend((-1_221_234_560i32).to_le_bytes());
+        let s = mt_snoop(3, &wire);
+        assert_eq!(s.packet, "POSITION_APP");
+        assert_eq!(s.kind, "position");
+        assert_eq!(s.text, None, "a position payload is not text");
+        let preview = s.preview.expect("a position preview");
+        assert!(preview.contains("40.77937"), "{preview}");
+        assert!(preview.contains("-122.1234"), "{preview}");
+    }
+
+    #[test]
+    fn a_telemetry_row_says_it_was_not_decoded_and_has_no_text() {
+        let s = mt_snoop(67, &[0x08, 0x01, 0x12, 0x02, 0x03, 0x04]);
+        assert_eq!(s.packet, "TELEMETRY_APP");
+        assert_eq!(s.kind, "telemetry");
+        assert_eq!(s.text, None, "telemetry bytes must never become text");
+        let preview = s.preview.expect("an explicit non-decode line");
+        assert!(preview.contains("not decoded by this daemon"), "{preview}");
+    }
+
+    #[test]
+    fn a_text_port_carries_the_plaintext_and_a_preview() {
+        let s = mt_snoop(1, b"cad scan alpha");
+        assert_eq!(s.packet, "TEXT_MESSAGE_APP");
+        assert_eq!(s.kind, "text");
+        assert_eq!(s.text.as_deref(), Some("cad scan alpha"));
+        assert_eq!(s.preview.as_deref(), Some("cad scan alpha"));
+    }
+
+    #[test]
+    fn a_compressed_text_is_labelled_text_but_never_faked() {
+        // Port 7 is compressed text: the bucket is `text`, the payload is not
+        // plaintext and this daemon has no Unishox2, so `text` stays absent.
+        let s = mt_snoop(7, b"\x00\x01compressed");
+        assert_eq!(s.packet, "TEXT_MESSAGE_COMPRESSED_APP");
+        assert_eq!(s.kind, "text");
+        assert_eq!(s.text, None);
+        let preview = s.preview.expect("an explicit non-decode line");
+        assert!(preview.contains("does not decompress"), "{preview}");
     }
 }

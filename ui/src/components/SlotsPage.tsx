@@ -9,6 +9,7 @@ import {
   type PresetsData, type RadioPreset,
 } from "../api";
 import { useToken } from "../context/TokenContext";
+import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
 
 /** The draft lives in localStorage between visits — a page reload must never
@@ -334,17 +335,17 @@ export function SlotsPage() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>Slots</h1>
-          <div className="sub">The scan plan, edited as drafts. Nothing is written until you apply — the diff shows exactly what would change.</div>
-        </div>
+      <PageTitle
+        title="Slots"
+        summary="The scan plan, edited as drafts."
+        help="Nothing is written until you apply — the diff shows exactly what would change."
+      >
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {fabric ? <span className="badge violet">fabric</span> : null}
           {isPendingRestart ? <span className="badge amber">restart pending</span> : null}
           {matchesRunning === true && !isPendingRestart ? <span className="badge dim">file in sync</span> : null}
         </div>
-      </div>
+      </PageTitle>
 
       {data?.note ? (
         <div className="notice warn">

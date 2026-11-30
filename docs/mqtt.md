@@ -339,10 +339,12 @@ One message per row of the snoop ring, which is where "which slot heard it" and
 * `rssi`/`snr` are what the chip measured. A failed `GetPacketStatus` read leaves
   them absent — never `0` dBm.
 * `text` is present only when a key opened the frame **and** `[mqtt] plaintext =
-  true`. Everything else in the row is already on the air in the clear for anyone
-  with an antenna; the decrypted text is the part an armed key bought, and a broker
-  anything can subscribe to `#` on is a different trust domain from this machine's
-  RAM. That is why the flag exists and why it is off.
+  true`. `preview` and a Meshtastic `NODEINFO_APP` `name` are decoded from the
+  same opened bytes and follow the same rule; a MeshCore advert's `name` is
+  public air and stays. Everything else in the row is already on the air in the
+  clear for anyone with an antenna; the decrypted content is the part an armed
+  key bought, and a broker anything can subscribe to `#` on is a different trust
+  domain from this machine's RAM. That is why the flag exists and why it is off.
 * `seq` is the **snoop** cursor. It is not the event ring's `seq` and the two feeds'
   numbers must not be compared.
 * A MeshCore row carries what a flood copy is read by instead of `portnum`: `name`
@@ -442,7 +444,7 @@ Every `metrics_interval_s` (default 60; `0` turns the topic off):
 * The identity key's **path**. `/api/status` answers it, because a credential-gated
   loopback reader is the one fixing a permissions problem on that file; a broker on
   another host is not. `status` answers `key_configured` instead.
-* Decrypted message text, unless `[mqtt] plaintext = true`.
+* Decrypted message text or previews, unless `[mqtt] plaintext = true`.
 * The web credentials — the `[web] token` and the admin password, in any of its three
   forms (`admin_password_hash`, `admin_password_env`, `admin_password`). This module
   never reads either, and no payload, topic or error string carries a credential of any

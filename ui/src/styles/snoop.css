@@ -152,6 +152,11 @@
 
 .srow-body .chip { margin-left: 0; }
 
+/* The protocol's own name for the frame — the specific fact the semantic bucket
+   beside it only stands for. */
+.srow-packet { color: var(--text); }
+.srow-packet b { color: var(--teal); }
+
 /* Decrypted text is the only thing on the row that is worth reading, so it gets
    the body size and the reading measure; the chrome stays mono and small. */
 .stext {
@@ -167,6 +172,16 @@
   color: var(--dim);
   font-style: normal;
   max-width: 65ch;
+}
+
+/* A preview is the daemon's summary, not opened plaintext: dimmer and smaller
+   than `.stext`, and held to the same reading measure so the row stays a row. */
+.spreview {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  max-width: 65ch;
+  overflow-wrap: anywhere;
 }
 
 .snoop-more { width: 100%; justify-content: center; margin-top: 12px; }

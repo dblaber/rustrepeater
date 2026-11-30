@@ -36,6 +36,9 @@ use std::sync::Arc;
 fn keeps(f: &SnoopFilter, e: &SnoopEntry) -> bool {
     f.protocol.as_deref().is_none_or(|p| e.protocol == p)
         && f.kind.as_deref().is_none_or(|k| e.kind == k)
+        && f.packet
+            .as_deref()
+            .is_none_or(|p| e.packet.as_deref() == Some(p))
         && (!f.decoded_only || e.decoded)
 }
 
@@ -64,6 +67,14 @@ impl SnoopFilter {
                 .decoded
                 .is_some_and(|d| matches!(d.as_str(), "1" | "true" | "yes")),
             kind: q.kind,
+            // Trimmed but never case-folded: firmware's labels are enum names,
+            // and two labels that differ only in case are not the same packet.
+            packet: q
+                .packet
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
         }
     }
 }
@@ -75,11 +86,15 @@ pub struct SnoopQ {
     protocol: Option<String>,
     /// `"1"`, `"true"`, `"yes"` — only frames a channel decrypted.
     decoded: Option<String>,
-    /// `text` | `advert` | `frame`.
+    /// `text` | `position` | `nodeinfo` | `routing` | `traceroute` | `waypoint`
+    /// | `telemetry` | `admin` | `advert` | `frame` | `packet`.
     kind: Option<String>,
+    /// Firmware's exact packet/frame label, matched after trimming.
+    packet: Option<String>,
 }
 
-/// `GET /api/snoop?since=&n=&protocol=&decoded=&kind=` — newest `n` by default,
+/// `GET /api/snoop?since=&n=&protocol=&decoded=&kind=&packet=` — newest `n` by
+/// default,
 /// or everything after a cursor (oldest first) when `since` is given.
 ///
 /// `truncated` is true only in the cursor form, when the ring has already
@@ -149,6 +164,7 @@ async fn pipe(
             "filter": {
                 "protocol": filter.protocol,
                 "kind": filter.kind,
+                "packet": filter.packet.clone(),
                 "decoded": filter.decoded_only,
             },
         }),
@@ -414,5 +430,73 @@ mod tests {
             };
             assert!(!SnoopFilter::from_query(q).decoded_only, "{no}");
         }
+    }
+
+    #[test]
+    fn the_packet_filter_is_exact_after_trimming() {
+        let q = SnoopQ {
+            packet: Some("  TEXT_MESSAGE_APP \n".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            SnoopFilter::from_query(q).packet.as_deref(),
+            Some("TEXT_MESSAGE_APP")
+        );
+        let q = SnoopQ {
+            packet: Some("   ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            SnoopFilter::from_query(q).packet,
+            None,
+            "an empty packet query is no filter at all"
+        );
+        let q = SnoopQ {
+            packet: Some("text_message_app".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            SnoopFilter::from_query(q).packet.as_deref(),
+            Some("text_message_app"),
+            "matching is exact; the case is not folded"
+        );
+    }
+
+    #[test]
+    fn packet_filter_keeps_only_rows_with_that_label() {
+        let s = Shared::default();
+        let mut pos = SnoopEntry::new("meshtastic", "slot", 40);
+        pos.packet = Some("POSITION_APP".into());
+        pos.kind = "position".into();
+        let mut tel = SnoopEntry::new("meshtastic", "slot", 40);
+        tel.packet = Some("TELEMETRY_APP".into());
+        tel.kind = "telemetry".into();
+        let frame = SnoopEntry::new("meshtastic", "slot", 40);
+        s.push_snoop(pos);
+        s.push_snoop(tel);
+        s.push_snoop(frame);
+
+        let f = SnoopFilter {
+            n: 10,
+            packet: Some("POSITION_APP".into()),
+            ..Default::default()
+        };
+        let rows = s.snoop_rows(&f).0;
+        assert_eq!(rows.len(), 1, "the absent label is not a wildcard");
+        assert_eq!(rows[0].packet.as_deref(), Some("POSITION_APP"));
+        assert!(
+            keeps(&f, &rows[0]),
+            "the live stream applies the same filter"
+        );
+        assert!(
+            !keeps(
+                &SnoopFilter {
+                    packet: Some("TELEMETRY_APP".into()),
+                    ..Default::default()
+                },
+                &rows[0]
+            ),
+            "a position row is not a telemetry row"
+        );
     }
 }

@@ -647,11 +647,21 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
             let name = row["name"].as_str().unwrap_or_default().to_string();
             let index = row["index"].as_u64().unwrap_or(0);
             if plan.protocol == "meshtastic" {
-                out.push(
-                    "Meshtastic sends are refused until a `[channel]` exists: there is exactly \
-                     one table and it was the row a send signed with"
-                        .to_string(),
-                );
+                if cfg.relay.default_channel {
+                    out.push(
+                        "the Meshtastic egress is now the built-in `LongFast` row (PSK #1, \
+                         hash 0x08): name it explicitly, because there is no `[channel]` left \
+                         to edit"
+                            .to_string(),
+                    );
+                } else {
+                    out.push(
+                        "Meshtastic sends are refused until a `[channel]` exists: \
+                         `[relay] default_channel` is off, so there is no built-in `LongFast` \
+                         fallback"
+                            .to_string(),
+                    );
+                }
             } else if cfg.mc_channels.is_empty() {
                 out.push(
                     "no `[[mc_channels]]` rows are left, so MeshCore sends are refused until one \
@@ -939,9 +949,10 @@ fn rewrite_mt(
                     doc.as_table_mut().remove("channel");
                     Ok(Outcome::Moved {
                         removed: Some(row("meshtastic", &plan.name, 0)),
-                        // `[channel]` is the only Meshtastic row and the row a send
-                        // signs with, so removing it always moves the default — to
-                        // nothing. `action_warnings` says what that means for sends.
+                        // `[channel]` is the file's Meshtastic egress, so removing
+                        // it moves the default — to the built-in `LongFast` row
+                        // when armed, otherwise to nothing. `action_warnings`
+                        // says what that means for sends.
                         tx_default_changed: true,
                     })
                 }
@@ -2838,13 +2849,13 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert_eq!(cfg.mc_channels[0].name, "dmb");
     }
 
-    /// Meshtastic has exactly one channel table and it is the egress, so a
-    /// remove always empties the protocol and always moves the default — to
-    /// nothing. The candidate still has to validate: a run with no `[channel]` is
-    /// a legal config (it just cannot send Meshtastic), and the warning is what
-    /// tells the operator that.
+    /// A Meshtastic `[channel]` remove leaves the protocol with the built-in
+    /// `LongFast` TX row when `[relay] default_channel` is on, so the send
+    /// default moves rather than disappearing. The candidate still has to
+    /// validate: a run with no `[channel]` is legal and can send on `LongFast`,
+    /// and the warning is what tells the operator that.
     #[tokio::test]
-    async fn removing_the_only_meshtastic_channel_empties_the_protocol() {
+    async fn removing_the_only_meshtastic_file_row_leaves_the_builtin_public_row() {
         let run = Run::new(MT);
         let (status, v, raw) = post(
             run.api(),
@@ -2862,7 +2873,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert!(
             warnings(&v)
                 .iter()
-                .any(|w| w.contains("Meshtastic sends are refused")),
+                .any(|w| w.contains("LongFast") && w.contains("Meshtastic")),
             "{:?}",
             warnings(&v)
         );
@@ -2875,11 +2886,16 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert!(!after.contains("[channel]"), "{after}");
         assert!(!after.contains("psk_b64"), "the key left with the row");
         assert!(after.contains("[relay]"), "the rest of the file is intact");
-        assert!(summary(&cfg)["channels"]
-            .as_array()
-            .unwrap()
+        let armed = summary(&cfg);
+        let rows = armed["channels"].as_array().unwrap();
+        let mt: Vec<_> = rows
             .iter()
-            .all(|c| c["protocol"] != "meshtastic"));
+            .filter(|c| c["protocol"] == "meshtastic")
+            .collect();
+        assert_eq!(mt.len(), 1);
+        assert_eq!(mt[0]["name"], "LongFast");
+        assert_eq!(mt[0]["hash"], "08");
+        assert_eq!(mt[0]["builtin"], true);
         assert_no_key(&raw, KEY32, &decode(KEY32));
     }
 

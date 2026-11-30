@@ -33,6 +33,7 @@ import { useToken } from "../context/TokenContext";
 import { StatCard } from "./StatCard";
 import { SignalHistogram } from "./SignalHistogram";
 import { NoisePanel } from "./NoisePanel";
+import { PageTitle } from "./PageTitle";
 import {
   ColumnChart,
   StepChart,
@@ -62,6 +63,9 @@ const NOISE_WINDOWS: Array<[number, string]> = [
   [300, "5 min"],
   [900, "15 min"],
 ];
+
+const PAGE_HELP =
+  "A chart and a total cannot disagree: every series is binned from the same minute counters. The condition panel has its own window in seconds and prints the window it was given. A movement spread over several quiet minutes lands in the minute the engine finally saw it; decoded counts where the decrypt happens and neighbours is a gauge, not a count. Nothing is persisted: a restart starts a new series.";
 
 /** Existing tokens only, and every legend key carries its own total: a series
  * is never identifiable by hue alone. */
@@ -151,12 +155,7 @@ export function MetricsPage() {
   if (error && !data) {
     return (
       <>
-        <div className="page-head">
-          <div>
-            <h1>Metrics</h1>
-            <div className="sub">Minute buckets from the engine's counters</div>
-          </div>
-        </div>
+        <PageTitle title="Metrics" summary="Minute buckets from the engine's counters" help={PAGE_HELP} />
         <div className="card pad">
           <div className="empty">
             <div className="big">⚠</div>
@@ -201,14 +200,16 @@ export function MetricsPage() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>Metrics</h1>
-          <div className="sub">
-            One-minute buckets of the counters <code>ctl status</code> reports, so a chart and a
-            total cannot disagree. <span className="mono">{span}</span>
-          </div>
-        </div>
+      <PageTitle
+        title="Metrics"
+        summary={
+          <>
+            One-minute buckets of the counters <code>ctl status</code> reports ·{" "}
+            <span className="mono">{span}</span>
+          </>
+        }
+        help={PAGE_HELP}
+      >
         <div className="window-pick" role="group" aria-label="window">
           {WINDOWS.map(([m, label]) => (
             <button
@@ -222,7 +223,7 @@ export function MetricsPage() {
             </button>
           ))}
         </div>
-      </div>
+      </PageTitle>
 
       {data && summary ? (
         <div className="stat-grid">
@@ -280,17 +281,6 @@ export function MetricsPage() {
         </div>
       ) : null}
 
-      <div className="notice">
-        <Activity size={16} />
-        <span>
-          A minute's count is what the engine <b>observed</b> in it. The counters are sampled when
-          something happens, so movement spread over several quiet minutes lands in the minute it
-          was finally seen — the only claim a passive reader can make. <code>decoded</code> is
-          counted where the decrypt happens and <code>neighbours</code> is a gauge, not a count of
-          events. Nothing here is persisted: a restart starts a new series, because subtracting one
-          process's totals from another's would print a fiction.
-        </span>
-      </div>
 
       <div className="section-title">
         <h2>Heard</h2>

@@ -80,6 +80,12 @@ pub struct ArmedChannel {
     pub key_ok: bool,
     /// True for the row a send with no `channel` picks.
     pub is_default: bool,
+    /// True when this row is a key that **ships in firmware**, not a row of the
+    /// config file: the built-in Meshtastic `LongFast` public egress. Such a row
+    /// is never edited, has no `[channel]`/`[[mc_channels]]` entry, and is
+    /// listed only while `[relay] default_channel` is on. `false` for every row
+    /// the file owns.
+    pub builtin: bool,
 }
 
 /// What a slot's air has sounded like since the run started: how many frames
@@ -237,11 +243,14 @@ pub struct PacketRef {
 
 ///
 /// This is deliberately *not* [`LogEvent`]: a log line is stamped prose, while
-/// this is the structured thing a UI can sort and filter. It carries only what
-/// the wire already made public — header fields, the channel hash, RSSI/SNR —
-/// plus the plaintext **when an armed channel decrypted it**. A frame that no
-/// channel can open is still an entry (`decoded: false`, no `text`), because
-/// "heard but not decryptable here" is a different fact from "heard nothing".
+/// this is the structured thing a UI can sort and filter. It carries what the
+/// header made public — addressing, the channel hash, RSSI/SNR — plus decoded
+/// content **only when an armed channel opened the frame**: `text` only for a
+/// payload that really is text, and `preview` as a one-line, non-binary rendering
+/// (coordinates, a node name, or an explicit "not decoded"). A frame that no
+/// channel can open is still an entry (`decoded: false`, no `text`/`preview`),
+/// because "heard but not decryptable here" is a different fact from "heard
+/// nothing".
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SnoopEntry {
     /// Monotonic snoop cursor, 1-based. Independent of [`LogEvent::seq`].
@@ -249,8 +258,12 @@ pub struct SnoopEntry {
     pub ts: u64,
     pub protocol: String,
     pub slot: String,
-    /// `text` | `advert` | `frame` — a frame that decrypted is still labelled by
-    /// what it carried, so the UI does not have to infer it from `text.is_some`.
+    /// The semantic bucket the frame belongs to. Meshtastic: the port's own
+    /// [`rr_meshtastic::ports::kind`] (`text`, `position`, `nodeinfo`,
+    /// `routing`, `telemetry`, `traceroute`, `waypoint`, `admin`, `packet`),
+    /// not "any decoded packet is text". MeshCore: `text`, `advert`, or
+    /// `frame`. A frame that decrypted is still labelled by what it carried,
+    /// so the UI does not have to infer it from `text.is_some`.
     pub kind: String,
     pub decoded: bool,
     /// A repeat hearing of something already seen (the engine's dedup gate).
@@ -273,9 +286,23 @@ pub struct SnoopEntry {
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portnum: Option<u32>,
+    /// Firmware's exact packet/frame type label: a Meshtastic `PortNum` enum
+    /// name (`TEXT_MESSAGE_APP`, `POSITION_APP`, `TELEMETRY_APP`, …) or a
+    /// MeshCore `Frame::type_name()` (`GRP_TXT`, `ADVERT`, …). Absent when the
+    /// frame could not be decoded far enough to know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packet: Option<String>,
+    /// A one-line human-readable preview of what the frame carried: text for a
+    /// text port, coordinates for a position, a name for a nodeinfo, and an
+    /// explicit "payload not decoded by this daemon" for anything this build
+    /// does not parse. Never binary or lossy payload bytes. `text` stays the
+    /// real plaintext and only for text ports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// MeshCore advert: the advertised node id prefix and its claimed name.
+    /// MeshCore advert's claimed name, or a Meshtastic `NODEINFO_APP` long name.
+    /// A claim in both cases — the signature is not verified here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// MeshCore flood path as hex, and its hop count.
@@ -1492,8 +1519,13 @@ pub struct SnoopFilter {
     pub n: usize,
     /// `"meshtastic"` | `"meshcore"`.
     pub protocol: Option<String>,
-    /// `"text"` | `"advert"` | `"frame"`.
+    /// `"text"` | `"position"` | `"nodeinfo"` | `"routing"` | `"traceroute"` |
+    /// `"waypoint"` | `"telemetry"` | `"admin"` | `"advert"` | `"frame"` |
+    /// `"packet"`.
     pub kind: Option<String>,
+    /// Firmware's exact packet/frame label (`TEXT_MESSAGE_APP`, `GRP_TXT`, …),
+    /// matched exactly after the query value is trimmed.
+    pub packet: Option<String>,
     /// Only rows a channel decrypted.
     pub decoded_only: bool,
 }
@@ -1718,6 +1750,9 @@ impl Shared {
         let keep = |e: &SnoopEntry| {
             f.protocol.as_deref().is_none_or(|p| e.protocol == p)
                 && f.kind.as_deref().is_none_or(|k| e.kind == k)
+                && f.packet
+                    .as_deref()
+                    .is_none_or(|p| e.packet.as_deref() == Some(p))
                 && (!f.decoded_only || e.decoded)
         };
         let mut rows: Vec<SnoopEntry> = match f.since {
@@ -2834,6 +2869,15 @@ mod tests {
                 hash: Some(0x78),
                 key_ok: true,
                 is_default: true,
+                builtin: false,
+            },
+            ArmedChannel {
+                protocol: "meshtastic",
+                name: "LongFast".into(),
+                hash: Some(0x08),
+                key_ok: true,
+                is_default: false,
+                builtin: true,
             },
             ArmedChannel {
                 protocol: "meshcore",
@@ -2841,6 +2885,7 @@ mod tests {
                 hash: Some(0xd9),
                 key_ok: true,
                 is_default: true,
+                builtin: false,
             },
             ArmedChannel {
                 protocol: "meshcore",
@@ -2848,6 +2893,7 @@ mod tests {
                 hash: Some(0x11),
                 key_ok: true,
                 is_default: false,
+                builtin: false,
             },
         ]);
 
@@ -2886,6 +2932,27 @@ mod tests {
         assert_eq!(v["data"]["channel_hash"], "78");
         s.take_tx();
 
+        // The built-in public row is queued by name, with firmware's hash.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "send", "text": "hi", "protocol": "meshtastic", "channel": "LongFast"}),
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["channel"], "LongFast");
+        assert_eq!(v["data"]["channel_hash"], "08");
+        assert_eq!(s.take_tx().unwrap().channel.as_deref(), Some("LongFast"));
+
+        // An unknown Meshtastic name is still refused with the rows it has.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "send", "text": "hi", "protocol": "meshtastic", "channel": "nope"}),
+        );
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "no_channel");
+        let err = v["error"].as_str().unwrap();
+        assert!(err.contains("dmb") && err.contains("LongFast"), "{err}");
+        assert!(s.take_tx().is_none(), "a refused send parks nothing");
+
         // A row whose key will not decode is listed but not usable.
         s.note_tx_channels(vec![ArmedChannel {
             protocol: "meshtastic",
@@ -2893,6 +2960,7 @@ mod tests {
             hash: None,
             key_ok: false,
             is_default: true,
+            builtin: false,
         }]);
         let v = dispatch(
             &s,

@@ -146,6 +146,30 @@ pub fn is_text_port(number: u32) -> bool {
     matches!(number, 1 | 10 | 11 | 32 | 66)
 }
 
+/// The semantic bucket a portnum belongs in, for the snoop feed. This is the
+/// port's own kind, not "did a channel open it": an encrypted `POSITION_APP`
+/// and a decrypted one are both `position`.
+///
+/// `1`, `10`, `11`, `32` and `66` are plaintext per firmware's own `ENCODING:`
+/// comment. `7` (`TEXT_MESSAGE_COMPRESSED_APP`) is text too, but compressed
+/// with Unishox2 — firmware decompresses it to port 1, and this daemon does
+/// **not** decompress it, so [`kind`] says `text` while [`decode`] answers
+/// [`Decoded::Undecoded`] and the feed shows the bytes undecoded rather than
+/// pretending the payload is plaintext.
+pub fn kind(number: u32) -> &'static str {
+    match number {
+        1 | 7 | 10 | 11 | 32 | 66 => "text",
+        3 => "position",
+        4 => "nodeinfo",
+        5 => "routing",
+        6 => "admin",
+        8 => "waypoint",
+        67 => "telemetry",
+        70 => "traceroute",
+        _ => "packet",
+    }
+}
+
 /// Which message a port's payload holds, when it holds one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg {
@@ -864,6 +888,30 @@ mod tests {
         // Unishox2: claiming it as text would be the fake decode.
         assert!(!is_text_port(7));
         assert!(!is_text_port(3));
+    }
+
+    #[test]
+    fn a_portnum_has_one_semantic_kind() {
+        for n in [1, 10, 11, 32, 66] {
+            assert_eq!(kind(n), "text", "{n} is plaintext");
+        }
+        // Compressed text is still text on the portnum axis; the daemon does
+        // not have Unishox2, so `decode(7, …)` stays Undecoded even though the
+        // bucket is `text`.
+        assert_eq!(kind(7), "text");
+        assert_eq!(decode(7, b"compressed"), Decoded::Undecoded);
+        assert_eq!(kind(3), "position");
+        assert_eq!(kind(4), "nodeinfo");
+        assert_eq!(kind(5), "routing");
+        assert_eq!(kind(6), "admin");
+        assert_eq!(kind(8), "waypoint");
+        assert_eq!(kind(67), "telemetry");
+        assert_eq!(kind(70), "traceroute");
+        // Everything firmware names but this daemon has no bucket for, and
+        // every number it does not name at all, is a packet.
+        for n in [0, 2, 9, 64, 65, 68, 71, 73, 400] {
+            assert_eq!(kind(n), "packet", "{n}");
+        }
     }
 
     /// The writer in this very crate is the oracle for the reader: a `Data`

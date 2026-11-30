@@ -983,12 +983,19 @@ fn node_num(text: &Option<String>) -> Option<u32> {
 /// The plaintext is the private part, and it is the only thing here that is not
 /// already on the air in the clear: slot, channel hash, length and levels are all
 /// in a frame anyone with an antenna can record. `plaintext = true` puts the text
-/// on the bus anyway, which is the operator's call, not ours.
+/// on the bus anyway, which is the operator's call, not ours. Two other fields are
+/// decoded from the opened bytes and follow the same rule: `preview`, and a
+/// Meshtastic `NODEINFO_APP` `name`. A MeshCore advert's `name` is on-air data and
+/// stays: the advert is not encrypted.
 fn rx_payload(row: &crate::server::SnoopEntry, plaintext: bool) -> serde_json::Value {
     let mut body = serde_json::to_value(row).unwrap_or_else(|_| json!({}));
     if !plaintext {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("text");
+            obj.remove("preview");
+            if row.protocol == "meshtastic" {
+                obj.remove("name");
+            }
         }
     }
     body

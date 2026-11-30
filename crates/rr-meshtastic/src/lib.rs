@@ -190,6 +190,11 @@ pub mod meshtastic {
         /// (`Channels::initDefaultChannel`, Channels.cpp:174).
         pub const DEFAULT_PSK_INDEX: u8 = 1;
 
+        /// The name firmware gives the *published public* channel: `LongFast`.
+        /// A channel is a name plus a key, and this name with firmware's PSK #1
+        /// stamps `0x08` — the hash this bench hears on the public air.
+        pub const DEFAULT_PUBLIC_CHANNEL_NAME: &str = "LongFast";
+
         /// The name firmware gives the default channel: empty
         /// (`Channels.cpp:177`). The name is an *input to the hash*, so a node
         /// that names its channel and leaves the default key in place stamps a
@@ -213,6 +218,14 @@ pub mod meshtastic {
         /// [`DEFAULT_CHANNEL_NAME`] and PSK #1.
         pub fn default_channel_hash() -> u8 {
             channel_hash(DEFAULT_CHANNEL_NAME.as_bytes(), &DEFAULTPSK)
+        }
+
+        /// The hash of firmware's *named* public channel: [`DEFAULT_PUBLIC_CHANNEL_NAME`]
+        /// with PSK #1 — `0x08`. This is the air this bench hears and the row a
+        /// caller means by "the public channel"; it is a different byte from
+        /// [`default_channel_hash`] because the name is an input to the hash.
+        pub fn default_public_channel_hash() -> u8 {
+            channel_hash(DEFAULT_PUBLIC_CHANNEL_NAME.as_bytes(), &DEFAULTPSK)
         }
 
         /// Turn whatever a client showed the operator into the key firmware
@@ -429,6 +442,21 @@ pub mod meshtastic {
                     0x08,
                     "the public channel this bench hears is psk #1"
                 );
+            }
+
+            /// The public channel is a *named* default-key channel: `LongFast`
+            /// with PSK #1. Its hash is `0x08`, the byte the air carries, and
+            /// it is deliberately not [`default_channel_hash`]'s `0x02` — the
+            /// name is an input to the hash even though it never travels.
+            #[test]
+            fn the_public_channel_is_longfast_with_psk_1() {
+                assert_eq!(DEFAULT_PUBLIC_CHANNEL_NAME, "LongFast");
+                assert_eq!(default_public_channel_hash(), 0x08);
+                assert_eq!(
+                    default_public_channel_hash(),
+                    channel_hash(b"LongFast", &DEFAULTPSK)
+                );
+                assert_ne!(default_public_channel_hash(), default_channel_hash());
             }
 
             /// A short psk is not a mistake to reject: firmware pads it and every

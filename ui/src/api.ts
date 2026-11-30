@@ -372,6 +372,9 @@ export interface ChannelKey {
    * `#hashtag` channel's key is derived from its name. Anyone who can guess the
    * name can read it, so the row says what a missing key here actually means. */
   derived?: string | null;
+  /** Meshtastic built-in row only: the key ships in firmware (PSK #1) rather
+   * than in the config file, so there is no file value behind it. */
+  builtin?: boolean;
   /** What was done to the key to make it usable. The on-air hash is computed
    * over the result, which is not the hash of the bytes that were typed, so this
    * sentence has to be shown rather than summarised away. */
@@ -401,10 +404,11 @@ export interface BuiltinChannel {
   note: string;
 }
 
-/** The published default key of each airframe, armed for RX and served
- * **beside** `Effective.channels` rather than inside it: every row of that table
- * is a row the editor can write, and these two are switched by
- * `[relay] default_channel`, not by a channel write. */
+/** The published default keys of each airframe, armed for RX and served
+ * **beside** `Effective.channels` rather than inside it. The unnamed defaults
+ * stay RX-only; Meshtastic's explicit TX row is the separate built-in
+ * `LongFast` row in `channels`. Both are switched by `[relay] default_channel`,
+ * not by a channel write. */
 export interface DefaultChannel {
   armed: boolean;
   meshtastic?: BuiltinChannel;
@@ -418,13 +422,18 @@ export interface ChannelRow {
   protocol: ChannelProtocol;
   name: string;
   /** Position in its table: `[channel]` is always 0, `[[mc_channels]]` is file
-   * order. Paired with `protocol` it addresses the row for a write. */
+   * order. `-1` for a built-in row, which has no file position. Paired with
+   * `protocol` it addresses the row for a write. */
   index: number;
   hash: string | null;
   key: ChannelKey;
-  /** The row a send signs with: Meshtastic's single `[channel]`, or MeshCore's
-   * `mc_channels[0]`. A fact about file order, not a setting. */
+  /** The row a send signs with: Meshtastic's configured `[channel]`, or
+   * MeshCore's `mc_channels[0]`. A fact about file order, not a setting. */
   is_tx_default: boolean;
+  /** True when this row ships in firmware rather than the config file: the
+   * explicit Meshtastic `LongFast` public egress (hash `08`). No editor can
+   * write it, and it only appears while `[relay] default_channel` arms it. */
+  builtin?: boolean;
 }
 
 /** The name this type had before `hash` became nullable and `key`/`index`/
@@ -625,7 +634,12 @@ export interface SnoopEntry {
   ts: number;
   protocol: "meshtastic" | "meshcore" | string;
   slot: string;
-  kind: "text" | "advert" | "frame" | string;
+  /** The semantic bucket the daemon filed this frame under — `text`,
+   * `position`, `nodeinfo`, `telemetry`, `routing`, `traceroute`, `waypoint`,
+   * `admin`, `packet` (a decoded packet no narrower bucket names), `advert` or
+   * `frame` (heard, not decoded far enough to say). Only `text` means plaintext
+   * was opened: a decoded position packet is `position`, not `text`. */
+  kind: string;
   decoded: boolean;
   dup: boolean;
   len: number;
@@ -635,6 +649,16 @@ export interface SnoopEntry {
   to?: string;
   id?: string;
   portnum?: number;
+  /** The protocol's own name for the frame, exactly as the daemon's decoder
+   * spells it: a Meshtastic firmware port name (`TEXT_MESSAGE_APP`,
+   * `POSITION_APP`, `TELEMETRY_APP`, …) or a MeshCore frame type
+   * (`GRP_TXT`, `ADVERT`, …). Absent when the frame was not decoded far enough
+   * to name one, so this is the fact to label a packet with — never assumed. */
+  packet?: string;
+  /** The daemon's one-line summary of what this frame carries, for rows whose
+   * content is not `text` (a position, a telemetry sample). It is a summary,
+   * not the payload: `text` is the only field that holds opened plaintext. */
+  preview?: string;
   text?: string;
   name?: string;
   path?: string;

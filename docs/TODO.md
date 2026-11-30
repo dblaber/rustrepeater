@@ -475,3 +475,13 @@ daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
 - **Docker USB grant**: one `/dev/bus/usb/<bus>/<addr>` node, chosen by a udev
   rule (`99-meshtoad.rules`), not `--privileged` and not the whole `c 189:*`
   char-device class.
+
+## 2026-11-29 review round 2 — snoop typing, TX default channel, UI help
+
+| # | Ask | Status |
+|---|---|---|
+| 1 | Snoop filter by packet type (e.g. text only) and show the packet type | done — `kind` is the semantic bucket (`text`, `position`, `nodeinfo`, `telemetry`, …), `packet` carries firmware's exact label, and `/api/snoop?kind=` filters on the former while `?packet=` matches the exact label |
+| 2 | Snoop must not show binary junk; open rows must agree with what they say | done — Meshtastic decoding no longer labels every port `text` or stores `from_utf8_lossy` payloads as text; non-text ports get a one-line `preview` (coordinates, a node name, or an explicit "payload not decoded") |
+| 3 | Air activity layout has an indent before slot names | done — the noise-brief `<ul>` resets its UA padding; rows start on the card edge |
+| 4 | Help copy is too much everywhere | done — page-head descriptions live behind a native `?`/`<details>`; the longest static notices moved into it, and the overview's air-activity/noise briefs keep only a `?` |
+| 5 | No way to send Meshtastic to the default channel | done — `/tx` offers the built-in `LongFast` row (PSK #1, hash `0x08`), `POST /api/send` accepts `channel:"LongFast"`, and it is armed only while `[relay] default_channel` is on and the file's own `[channel]` is not already that channel |

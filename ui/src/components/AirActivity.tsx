@@ -204,15 +204,18 @@ export function AirActivity() {
         error={noise.error?.message ?? null}
       />
 
-      <p className="n">
-        RX flashes on a frame the radio heard, again when one decrypts. TX flashes only on the <code>on air</code>{" "}
-        receipt and on an advert that left — the <code>mc fwd</code> and <code>bridge</code> lines that decide a repeat
-        are earlier and may never be followed by a transmit, so they do not light it. A lamp goes dark {LIT_S} s after
-        the frame that lit it, so a quiet air reads as quiet. Everything on this row is what <em>this page</em> has
-        watched happen since it opened; the daemon&rsquo;s own totals for the run are the cards above, the per-minute
-        series on the metrics tab, and the condition lines below — which are the daemon&rsquo;s window and need a
-        daemon new enough to answer <code>/api/noise</code>.
-      </p>
+      <details className="help-note">
+        <summary aria-label="Air activity help">?</summary>
+        <p className="n">
+          RX flashes on a frame the radio heard, again when one decrypts. TX flashes only on the <code>on air</code>{" "}
+          receipt and on an advert that left — the <code>mc fwd</code> and <code>bridge</code> lines that decide a repeat
+          are earlier and may never be followed by a transmit, so they do not light it. A lamp goes dark {LIT_S} s after
+          the frame that lit it, so a quiet air reads as quiet. Everything on this row is what <em>this page</em> has
+          watched happen since it opened; the daemon&rsquo;s own totals for the run are the cards above, the per-minute
+          series on the metrics tab, and the condition lines below — which are the daemon&rsquo;s window and need a
+          daemon new enough to answer <code>/api/noise</code>.
+        </p>
+      </details>
     </section>
   );
 }

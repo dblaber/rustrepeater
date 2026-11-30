@@ -13,6 +13,7 @@ import { useToken } from "../context/TokenContext";
 import { clock, formatNumber, latLon, relative, rssiDba, snrDba } from "../format";
 import { useNow } from "../hooks/useNow";
 import { PacketViewerDialog, type ViewerTarget } from "./PacketViewerDialog";
+import { PageTitle } from "./PageTitle";
 import "../styles/nodes.css";
 
 /**
@@ -532,21 +533,22 @@ export function NodesPage() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>Nodes</h1>
-          <div className="sub">
+      <PageTitle
+        title="Nodes"
+        summary={
+          <>
             {d?.direct_rule ?? "The daemon has not answered the rule this list was taken under."}{" "}
             Ordered {order}
-            {sort.directFirst ? ", direct nodes first" : ""}. A name is what a sender said about
-            itself; the frame it arrived in is named on the node.
-          </div>
-        </div>
+            {sort.directFirst ? ", direct nodes first" : ""}.
+          </>
+        }
+        help="A name is what a sender said about itself; the frame it arrived in is named on the node."
+      >
         <span className="nd-live" role="status">
           <span className="nd-live-dot" />
           every 5 s
         </span>
-      </div>
+      </PageTitle>
 
       {data.error && !d ? (
         <div className="card pad">

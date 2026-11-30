@@ -11,6 +11,7 @@ import {
 import { useSnoop, RETENTION_CHOICES, RETENTION_UNLIMITED } from "../hooks/useSnoop";
 import { useFollowScroll, countUnseen } from "../hooks/useFollowScroll";
 import { PacketViewerDialog, type ViewerTarget } from "./PacketViewerDialog";
+import { PageTitle } from "./PageTitle";
 import { relative } from "../format";
 import { useNow } from "../hooks/useNow";
 import type { SnoopEntry } from "../api";
@@ -26,12 +27,46 @@ const PROTOCOLS: Array<[string, string]> = [
   ["meshcore", "MeshCore"],
 ];
 
-const KINDS: Array<[string, string]> = [
+/**
+ * The buckets a row can be filed under, offered per airframe: the filter is the
+ * row's semantic `kind`, not an exact `packet` label, so the choices are the
+ * daemon's own buckets rather than every port name it may answer with. MeshCore
+ * has no port-number taxonomy — `text`, `advert` and the frames it does not
+ * decode further are all it can be asked for — and an advert is a MeshCore
+ * thing, so Meshtastic never offers one.
+ */
+type Option = Array<[string, string]>;
+
+const ANY_KINDS: Option = [
+  ["", "anything"],
+  ["text", "text"],
+  ["position", "position"],
+  ["nodeinfo", "node info"],
+  ["telemetry", "telemetry"],
+  ["routing", "routing"],
+  ["traceroute", "traceroute"],
+  ["waypoint", "waypoint"],
+  ["admin", "admin"],
+  ["packet", "other decoded packet"],
+  ["advert", "advert"],
+  ["frame", "other frame"],
+];
+
+const MESHTASTIC_KINDS: Option = ANY_KINDS.filter(([v]) => v !== "advert");
+
+const MESHCORE_KINDS: Option = [
   ["", "anything"],
   ["text", "text"],
   ["advert", "advert"],
   ["frame", "other frame"],
 ];
+
+/** What this airframe can be asked for. No protocol yet = both, so the union. */
+function kindOptions(protocol: string): Option {
+  if (protocol === "meshcore") return MESHCORE_KINDS;
+  if (protocol === "meshtastic") return MESHTASTIC_KINDS;
+  return ANY_KINDS;
+}
 
 function clock(ts: number): string {
   return new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
@@ -41,22 +76,21 @@ function hashHex(b: number): string {
   return `0x${b.toString(16).padStart(2, "0")}`;
 }
 
-/**
- * Why a row has no plaintext, in the daemon's own terms. A row that is not
- * `decoded` is the record of hearing something this daemon cannot open, which
- * is a different fact from hearing nothing (AGENTS fact 21) — so the view names
- * which of the reasons it is rather than dropping the row.
- */
-/** Why a row has no text. The two airframes answer this differently, and the
- * sentence has to be the one this airframe can honestly say: a Meshtastic frame
+/** Why a row has no text. Both airframes answer this differently, and the
+ * sentence has to be the one that airframe can honestly say: a Meshtastic frame
  * names its channel by a hash no key alone predicts, a MeshCore group text says
- * which channel it is on in its own payload.
+ * which channel it is on in its own payload, and a frame that was parsed only
+ * far enough to name its type is not a PHY hearing with no header at all.
  *
  * `tried_default` is the difference between "no key here" and "not the public
  * channel": the published default of this airframe was tried and did not open it
  * either. It is only ever true when that key is armed. */
 function whyNotText(e: SnoopEntry): string {
   const also = e.tried_default ? ", and the published default key does not open it either" : "";
+  // The protocol's own label for this frame when it got far enough to have one,
+  // else the bucket: the sentence names what it is, never "unparseable" when the
+  // daemon parsed it and read no text out of it.
+  const frame = e.packet ?? e.kind;
   if (e.protocol === "meshcore" && e.kind === "advert") {
     return "advert — the identity is claimed by the sender, this daemon does not verify the signature";
   }
@@ -65,6 +99,17 @@ function whyNotText(e: SnoopEntry): string {
     return e.channel_hash === undefined
       ? "group text with no channel hash byte"
       : `group text on channel ${hashHex(e.channel_hash)} — no armed MeshCore channel opens it${also}`;
+  }
+  // A MeshCore frame the daemon parsed far enough to name (or to file as a
+  // decoded packet) is not a PHY hearing whose header never parsed: it is a
+  // frame type this daemon files and names but does not decode further.
+  if (e.protocol === "meshcore" && (e.packet !== undefined || e.kind === "packet")) {
+    return `${frame} — this daemon does not decode this frame type`;
+  }
+  // A parsed Meshtastic packet whose port is not a text port carries no text to
+  // show; it is not an encrypted text the daemon failed to open.
+  if (e.decoded) {
+    return `${frame} — this packet type carries no text payload`;
   }
   if (e.channel_hash === undefined) {
     return "no header we could parse — a PHY frame, not a packet";
@@ -111,8 +156,11 @@ function origin(e: SnoopEntry): string {
 
 /**
  * The one-line description the packet viewer shows for a row, built from this
- * row's own fields and nothing else: what arrived, which slot heard it, how the
- * frame names its channel, and who sent it when the airframe says so. A channel
+ * row's own fields and nothing else: what arrived, what it carried, which slot
+ * heard it, how the frame names its channel, and who sent it when the airframe
+ * says so. The frame's own name comes first (`POSITION_APP`, `GRP_TXT`), and the
+ * bucket only stands in when the daemon did not name it; the content is clipped
+ * to stay one line, because a title is a line and not a paragraph. A channel
  * hash is public air and may be named; a node name or a peer the row does not
  * carry may not be.
  */
@@ -123,8 +171,16 @@ function rowLabel(e: SnoopEntry): string {
       ? "no channel named by this frame"
       : `channel ${hashHex(e.channel_hash)}`;
   const who = e.from ? `from ${e.from}` : e.id ? `node ${e.id}` : null;
-  return [`${e.protocol} ${e.kind}`, `slot ${e.slot}`, where, who, `${e.len} B`]
-    .filter((part): part is string => part !== null)
+  const content = (e.text ?? e.preview)?.replace(/\s+/g, " ").trim();
+  return [
+    `${e.protocol} ${e.packet ?? e.kind}`,
+    content ? (content.length > 72 ? `${content.slice(0, 71)}…` : content) : null,
+    `slot ${e.slot}`,
+    where,
+    who,
+    `${e.len} B`,
+  ]
+    .filter((part): part is string => Boolean(part))
     .join(" · ");
 }
 
@@ -148,6 +204,13 @@ function Source({ e }: { e: SnoopEntry }) {
           channel <b>{hashHex(e.channel_hash)}</b>
         </span>
       )}
+      {e.packet === undefined ? null : (
+        <span className="chip mono srow-packet" title="the protocol's own name for this frame type">
+          type <b>{e.packet}</b>
+        </span>
+      )}
+      {/* The bucket is the daemon's own kind, so `text` here means plaintext
+          was opened — never "some decoded Meshtastic packet". */}
       <span className={`badge mono${e.decoded ? " teal" : " dim"}`}>{e.kind}</span>
       {e.dup ? <span className="badge amber">repeat</span> : null}
     </div>
@@ -221,10 +284,19 @@ function SnoopRow({
             port <b>{e.portnum}</b>
           </span>
         )}
-        {e.text === undefined ? (
-          <span className="stext-none">{whyNotText(e)}</span>
-        ) : (
+        {e.text !== undefined ? (
           <span className="stext">{e.text}</span>
+        ) : e.preview !== undefined ? (
+          // The daemon's own summary of what this packet carries. Marked as a
+          // summary, never set in the plaintext face: only `text` is opened air.
+          <span
+            className="spreview"
+            title="the daemon's one-line summary of what this packet carries — not opened plaintext"
+          >
+            {e.preview}
+          </span>
+        ) : (
+          <span className="stext-none">{whyNotText(e)}</span>
         )}
         <span className="snoop-cta">
           <ChevronRight size={14} />
@@ -288,28 +360,48 @@ export function SnoopPage() {
     fromRef.current = null;
   }, []);
 
+  // What this airframe can be asked for. A bucket the newly chosen airframe has
+  // no rows for would leave the select blank and the feed filtered to nothing,
+  // so an airframe change that drops the current bucket clears it in one update.
+  const kinds = kindOptions(snoop.filters.protocol);
+  const setProtocol = (protocol: string) =>
+    snoop.setFilters(
+      kindOptions(protocol).some(([v]) => v === snoop.filters.kind)
+        ? { protocol }
+        : { protocol, kind: "" },
+    );
+
   return (
-    <>
-      <div className="page-head">
-        <div>
-          <h1>Snoop</h1>
-          <div className="sub">
-            Every frame the receiver heard, on every slot, with the airframe, slot and channel it
-            arrived on. It updates as frames land and holds still while you are reading — there is
-            nothing to refresh. Any row opens the frame behind it — what the daemon recorded at
-            that cursor and how it read it, including the rows it could not decrypt.
-          </div>
-        </div>
+      <>
+      <PageTitle
+        title="Snoop"
+        summary="Every frame the receiver heard, on every slot; any row opens the frame behind it."
+        help={
+          <>
+            <p>
+              Every frame the receiver heard, on every slot, with the airframe, slot and channel it
+              arrived on. It updates as frames land and holds still while you are reading — there is
+              nothing to refresh.
+            </p>
+            <p>
+              Any row opens the frame behind it — what the daemon recorded at that cursor and how it
+              read it, including the rows it could not decrypt. Text appears only where an armed key
+              opened the frame; an unopened row says why. A MeshCore group text carries no sender
+              identity, and an advert name is claimed by its sender, not verified here.
+            </p>
+          </>
+        }
+      >
         <span className={`snoop-state${live ? " live" : ""}`} role="status">
           <span className="snoop-dot" />
           {snoop.status}
         </span>
-      </div>
+      </PageTitle>
 
       <div className="card pad snoop-bar">
         <label className="field">
           <span>Airframe</span>
-          <select value={snoop.filters.protocol} onChange={(ev) => snoop.setFilters({ protocol: ev.target.value })}>
+          <select value={snoop.filters.protocol} onChange={(ev) => setProtocol(ev.target.value)}>
             {PROTOCOLS.map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
@@ -318,9 +410,9 @@ export function SnoopPage() {
           </select>
         </label>
         <label className="field">
-          <span>Carrying</span>
+          <span>Packet type</span>
           <select value={snoop.filters.kind} onChange={(ev) => snoop.setFilters({ kind: ev.target.value })}>
-            {KINDS.map(([v, l]) => (
+            {kinds.map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
               </option>
@@ -379,12 +471,7 @@ export function SnoopPage() {
 
       <div className="notice">
         <KeyRound size={16} />
-        <span>
-          Text appears only where a channel this daemon has armed opened the frame — no endpoint
-          serves a key, so a row this daemon cannot read stays visible and says why. A MeshCore
-          group text carries no sender identity, and an advert name is claimed by its sender, not
-          verified here.
-        </span>
+        <span>Text appears only where an armed key opened the frame; an unopened row says why.</span>
       </div>
 
       {snoop.status === "offline" ? (

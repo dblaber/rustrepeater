@@ -4,6 +4,7 @@ import { get, post, ApiError, type ChannelRow } from "../api";
 import { useToken } from "../context/TokenContext";
 import { usePoll } from "../hooks/usePoll";
 import { MqttPanel } from "./MqttPanel";
+import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
 
 interface EffectivePlan {
@@ -131,11 +132,23 @@ export function ConfigPage() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>Config</h1>
-          <div className="sub">The derived plan — what the radio is actually told — plus the file behind it.</div>
-        </div>
+      <PageTitle
+        title="Config"
+        summary="The derived plan, plus the file behind it."
+        help={
+          <>
+            <p>
+              The plan is what the radio is actually told. The file below is the text it was
+              derived from.
+            </p>
+            <p>
+              Secrets are never served: <b>{data?.redacted.length ?? 0}</b> field(s) are redacted.
+              A config pasted below must carry the real keys itself — applying one that drops a
+              secret the running config holds is refused.
+            </p>
+          </>
+        }
+      >
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <span className={`badge ${eff.authenticated ? "teal" : "red"}`}>
             {eff.authenticated ? <Lock size={12} /> : <ShieldAlert size={12} />}
@@ -143,15 +156,8 @@ export function ConfigPage() {
           </span>
           {eff.fabric ? <span className="badge violet">fabric</span> : null}
         </div>
-      </div>
+      </PageTitle>
 
-      <div className="notice">
-        <ShieldCheck size={16} />
-        <span>
-          Secrets are never served: <b>{data?.redacted.length ?? 0}</b> field(s) are redacted.
-          A config pasted below must carry the real keys itself — applying one that drops a secret the running config holds is refused.
-        </span>
-      </div>
 
       <Section title="Effective plan" open={open.plan} onToggle={() => toggle("plan")}>
         <Row k="Device" v={`${eff.device.name ?? "—"}${eff.device.node_id ? ` · ${eff.device.node_id}` : ""}`} />

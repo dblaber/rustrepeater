@@ -160,13 +160,17 @@ firmware `Channels::getKey` (unnamed + PSK #1 is hash `02`, `"LongFast"` + #1 is
 `08`, both pinned by tests) and `rr-meshcore::channel::PUBLIC_SECRET` is the group
 secret every client ships (on-air hash `0x11`), with `hashtag_secret()` deriving
 `sha256("#name")[..16]` for hashtag channels (`#test` → byte `0xd9`, recorded as
-`key.derived: "hashtag-sha256"`). These are armed **RX-only** behind
+`key.derived: "hashtag-sha256"`). These are armed for RX behind
 `[relay] default_channel` (default true) under one rule: a *published* key may be
-tried against a hash no operator row covers, an operator-supplied key never may be,
-and none of these rows is ever a TX egress. They live outside `effective.channels`
-as `effective.default_channel` (the editor's half reads the file), are suppressed
-when the file's own row *is* that key, and `SnoopEntry.tried_default` is what lets
-the feed say "the default key didn't open it either" instead of a bare `encrypted`.
+tried against a hash no operator row covers, and an operator-supplied key never may
+be. The **unnamed Meshtastic default (`02`)** and MeshCore `Public` stay RX-only;
+the one TX exception is a separate built-in `LongFast` row (PSK #1, hash `08`) that
+`Config::tx_channels()` appends unless the file's own row already is that channel
+(same name and PSK #1), so a caller can POST `channel:"LongFast"` explicitly. The RX-only defaults live
+outside `effective.channels` as `effective.default_channel` (the editor's half
+reads the file), are suppressed when the file's own row *is* that key, and
+`SnoopEntry.tried_default` is what lets the feed say "the default key didn't open
+it either" instead of a bare `encrypted`.
 Key *usability* errors stay **out** of `Config::validate` — putting them there
 broke `every_example_config_loads` through `config.fabric.toml`'s placeholder PSK —
 so they surface from `Config::mt_keyring()` at startup and as `key.ok`/`key.error`.
@@ -656,13 +660,17 @@ line on the assumption the server masked it. A 403 `not_loopback` notice repeats
 the server's remedy (`ssh -L …`, or `key_edits = "any"`).
 **The published default keys are a separate read-only card**
 (`effective.default_channel`, from `config_api::default_channel_view`), because they
-are armed but not editable and are never TX egress: it names each built-in row, the
-hash it answers, which protocol's rule that hash follows (Meshtastic tries a key for
-*any* hash it is not claimed by, MeshCore answers *one* hash), whether the file's own
-row already is that key (then the row is suppressed rather than doubled), and how to
-drop the whole behaviour. `/snoop` uses the matching flag: a frame no key opened says
-`encrypted — the default key didn't open it either` when `tried_default` is set, which
-is a different fact from "nothing is armed for hash 0x…".
+are armed but not editable: it names each built-in RX row, the hash it answers,
+which protocol's rule that hash follows (Meshtastic tries a key for *any* hash it
+is not claimed by, MeshCore answers *one* hash), whether the file's own row already
+is that key (then the row is suppressed rather than doubled), and how to drop the
+whole behaviour. The unnamed Meshtastic default (`02`) and MeshCore `Public` stay
+RX-only; the one TX exception is the separate built-in `LongFast` row (PSK #1,
+`0x08`) in `effective.channels`, which `/tx` offers as an explicit selection and
+`POST /api/send` accepts as `channel: "LongFast"`. `/snoop` uses the matching flag:
+a frame no key opened says `encrypted — the default key didn't open it either` when
+`tried_default` is set, which is a different fact from "nothing is armed for hash
+0x…".
 
 **`GET /api/config/presets` is that page's menu data** (`web/presets_api.rs`):
 the curated tables from `rr_meshtastic::presets` and `rr_meshcore::presets`, every

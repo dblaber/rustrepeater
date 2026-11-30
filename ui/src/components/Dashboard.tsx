@@ -3,6 +3,7 @@ import { StatCard } from "./StatCard";
 import { SlotCard } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
 import { IdentityCard } from "./IdentityCard";
+import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
 import { get, type BusView, type Effective, type Status } from "../api";
 import { useToken } from "../context/TokenContext";
@@ -56,14 +57,15 @@ export function Dashboard() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>Overview</h1>
-          <div className="sub">
-            {data.radio} · {data.monitor ? "monitor (RX only)" : "relay run"} · up {uptime(data.started, now)}
-          </div>
-        </div>
-      </div>
+      <PageTitle
+        title="Overview"
+        summary={
+          <>
+            {data.radio} · {data.monitor ? "monitor (RX only)" : "relay run"} · up{" "}
+            {uptime(data.started, now)}
+          </>
+        }
+      />
 
       <div className="stat-grid">
         <StatCard k="Events" v={formatNumber(data.events)} n="captured this run" tone="teal" icon={<Radio size={13} />} />

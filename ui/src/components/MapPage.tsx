@@ -9,6 +9,7 @@ import { usePoll } from "../hooks/usePoll";
 import { useNow } from "../hooks/useNow";
 import { clock, formatNumber, latLon, relative, rssiDba, snrDba } from "../format";
 import { PacketViewerDialog, type ViewerTarget } from "./PacketViewerDialog";
+import { PageTitle } from "./PageTitle";
 import "../styles/map.css";
 
 /**
@@ -224,21 +225,21 @@ export function MapPage() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1>Map</h1>
-          <div className="sub">
+      <PageTitle
+        title="Map"
+        summary={
+          <>
             {d?.direct_rule ?? "The daemon has not answered the rule these nodes were taken under."}{" "}
             {formatNumber(plotted.length)} of {formatNumber(nodes.length)} rows have coordinates.
-            Every position is <b>stated</b>: the node said where it is, in a frame this daemon can
-            name but did not verify.
-          </div>
-        </div>
+          </>
+        }
+        help="Every position is stated: the node said where it is, in a frame this daemon can name but did not verify. A node with no coordinates is listed under the map, never drawn at 0, 0."
+      >
         <span className="badge dim">
           <MapPin size={13} />
           {tiles ? "OpenStreetMap tiles" : "tiles off"}
         </span>
-      </div>
+      </PageTitle>
 
       {data.error && !d ? (
         <div className="card pad">

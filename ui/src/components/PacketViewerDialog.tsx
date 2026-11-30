@@ -215,11 +215,18 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
         ? `${row.hops} of ${row.hop_start}`
         : `${row.hops}`;
 
+  // The protocol's own name for this frame, with the bucket beside it only when
+  // the two disagree — the name is the specific fact, the bucket what the daemon
+  // filed it as. A row the daemon could not name falls back to its bucket.
+  const packet =
+    row.packet === undefined || row.packet === row.kind ? row.kind : `${row.packet} · ${row.kind}`;
+
   return (
     <section className="pv-block">
       <h3 className="section-title">Heard</h3>
       <dl className="pv-facts">
-        <Fact k="Airframe" v={`${row.protocol} · ${row.kind}`} />
+        <Fact k="Airframe" v={row.protocol} />
+        <Fact k="Packet type" v={packet} mono />
         <Fact k="Slot" v={row.slot} />
         <Fact k="Channel" v={row.channel ?? (hash ? `hash ${hash}` : "not named by this frame")} />
         <Fact k="From" v={who} />
