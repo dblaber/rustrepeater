@@ -98,9 +98,11 @@ pub struct Airframe {
 ///
 /// CAD detection is the measured skirt — fact 44: 21 % hit rate at ±BW/2
 /// off-center, silence on any foreign SF/BW/CR/sync — while demodulation
-/// needs the center (zero full decodes at ±BW/2, and the survey's fine
-/// lattice is built so its farthest point sits within ±BW/4). `demod`
-/// picks the skirt: detection ±BW/2, a completed frame ±BW/4.
+/// needs the measured narrow skirt: the probe's `--demod-skirt` phase
+/// armed RX directly and counted completions at ±BW/8 (fully demodulates:
+/// 29 frames, zero partials) and ±BW/4 (asymmetric — the +62.5 kHz side
+/// only ever produced header errors). `demod` picks the skirt: detection
+/// ±BW/2, a completed frame ±BW/8.
 pub(crate) fn hearable(tag: &Airframe, arm: &Airframe, demod: bool) -> bool {
     if tag.sf != arm.sf
         || tag.bw_khz != arm.bw_khz
@@ -113,7 +115,7 @@ pub(crate) fn hearable(tag: &Airframe, arm: &Airframe, demod: bool) -> bool {
     }
     let df = (i64::from(tag.freq_hz) - i64::from(arm.freq_hz)).abs();
     let limit = if demod {
-        i64::from(arm.bw_khz) * 250
+        i64::from(arm.bw_khz) * 125
     } else {
         i64::from(arm.bw_khz) * 500
     };

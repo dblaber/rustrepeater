@@ -957,37 +957,39 @@ function Diff({ lines }: { lines: Array<{ text: string; kind: string }> }) {
 function PerSlotDerived({ slots }: { slots: SlotView[] }) {
   if (!slots.length) return null;
   return (
-    <table className="data" style={{ marginTop: 12 }}>
-      <thead>
-        <tr><th>Slot</th><th>Air</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Role</th></tr>
-      </thead>
-      <tbody>
-        {slots.map((s) => (
-          <tr key={`${s.index}-${s.name}`}>
-            <td className="mono">{s.name}</td>
-            <td className="mono">{freqMHz(s.freq_hz)} MHz · SF{s.sf} · {s.bw_khz} kHz</td>
-            <td className="mono">{s.effective.derived_preamble}</td>
-            <td className="mono">{s.effective.derived_sync_word}</td>
-            <td className="mono">{s.effective.dwell_ms} ms</td>
-            <td className="mono">{s.effective.rx_window_ms} ms</td>
-            <td className="mono">
-              {s.effective.blind ? <span className="badge amber" style={{ fontSize: 9.5 }}>blind</span> : `${s.effective.coverage_pct}%`}
-            </td>
-            <td className="mono">
-              {s.role ? (
-                <>
-                  {s.role.replace(/_/g, " ")}
-                  {s.role_source === "relay" ? " · plan" : ""}
-                </>
-              ) : (
-                // MeshCore answers no role, so the row says which air that is
-                // rather than leaving a blank to be read as a missing value.
-                <span className="hist-label">none · MeshCore</span>
-              )}
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className="table-wrap" style={{ marginTop: 12 }}>
+      <table className="data">
+        <thead>
+          <tr><th>Slot</th><th>Air</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Role</th></tr>
+        </thead>
+        <tbody>
+          {slots.map((s) => (
+            <tr key={`${s.index}-${s.name}`}>
+              <td className="mono">{s.name}</td>
+              <td className="mono">{freqMHz(s.freq_hz)} MHz · SF{s.sf} · {s.bw_khz} kHz</td>
+              <td className="mono">{s.effective.derived_preamble}</td>
+              <td className="mono">{s.effective.derived_sync_word}</td>
+              <td className="mono">{s.effective.dwell_ms} ms</td>
+              <td className="mono">{s.effective.rx_window_ms} ms</td>
+              <td className="mono">
+                {s.effective.blind ? <span className="badge amber" style={{ fontSize: 9.5 }}>blind</span> : `${s.effective.coverage_pct}%`}
+              </td>
+              <td className="mono">
+                {s.role ? (
+                  <>
+                    {s.role.replace(/_/g, " ")}
+                    {s.role_source === "relay" ? " · plan" : ""}
+                  </>
+                ) : (
+                  // MeshCore answers no role, so the row says which air that is
+                  // rather than leaving a blank to be read as a missing value.
+                  <span className="hist-label">none · MeshCore</span>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }

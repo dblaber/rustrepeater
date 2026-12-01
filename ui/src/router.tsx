@@ -4,6 +4,7 @@ export type Route =
   | "/"
   | "/events"
   | "/snoop"
+  | "/scan"
   | "/metrics"
   | "/nodes"
   | "/map"
@@ -16,6 +17,7 @@ const ROUTES: Route[] = [
   "/",
   "/events",
   "/snoop",
+  "/scan",
   "/metrics",
   "/nodes",
   "/map",
@@ -28,6 +30,7 @@ const ROUTE_LABELS: Record<Route, string> = {
   "/": "Overview",
   "/events": "Live events",
   "/snoop": "Snoop",
+  "/scan": "Scan",
   "/metrics": "Metrics",
   "/nodes": "Neighbours",
   "/map": "Map",

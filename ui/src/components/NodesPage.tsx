@@ -668,7 +668,7 @@ export function NodesPage() {
         </p>
       </div>
 
-      <div className="card">
+      <div className="card table-wrap">
         {table.length === 0 ? (
           <div className="empty">
             <div className="big">◎</div>
@@ -725,24 +725,26 @@ export function NodesPage() {
               "The daemon answered no relay table and no sentence explaining it, so nothing is claimed here."}
           </p>
         ) : (
-          <table className="data nd-ro">
-            <thead>
-              <tr>
-                <th>Byte</th>
-                <th>Protocol</th>
-                <th>Heard</th>
-                <th>First / last</th>
-                <th>Path positions</th>
-                <th>RSSI / SNR</th>
-                <th>Named nodes for this byte</th>
-              </tr>
-            </thead>
-            <tbody>
-              {relays.map((r) => (
-                <RelayRow key={`${r.protocol}:${r.byte}`} r={r} now={now} />
-              ))}
-            </tbody>
-          </table>
+          <div className="table-wrap">
+            <table className="data nd-ro">
+              <thead>
+                <tr>
+                  <th>Byte</th>
+                  <th>Protocol</th>
+                  <th>Heard</th>
+                  <th>First / last</th>
+                  <th>Path positions</th>
+                  <th>RSSI / SNR</th>
+                  <th>Named nodes for this byte</th>
+                </tr>
+              </thead>
+              <tbody>
+                {relays.map((r) => (
+                  <RelayRow key={`${r.protocol}:${r.byte}`} r={r} now={now} />
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { LayoutDashboard, ScrollText, Users, Send, Layers, KeyRound, Settings, LogOut, MessagesSquare, ChartNoAxesGantt, MapPin } from "lucide-react";
+import { LayoutDashboard, ScrollText, Users, Send, Layers, KeyRound, Settings, LogOut, MessagesSquare, ChartNoAxesGantt, MapPin, Radar } from "lucide-react";
 import { useEvents } from "./hooks/useEvents";
 import { useRoute } from "./router";
 import { useToken } from "./context/TokenContext";
@@ -7,6 +7,7 @@ import type { AuthApi } from "./authStore";
 import { Dashboard } from "./components/Dashboard";
 import { EventsConsole } from "./components/EventsConsole";
 import { SnoopPage } from "./components/SnoopPage";
+import { ScanPage } from "./components/ScanPage";
 import { MetricsPage } from "./components/MetricsPage";
 import { NodesPage } from "./components/NodesPage";
 import { MapPage } from "./components/MapPage";
@@ -19,6 +20,7 @@ type NavTarget =
   | "/"
   | "/events"
   | "/snoop"
+  | "/scan"
   | "/metrics"
   | "/nodes"
   | "/map"
@@ -30,6 +32,7 @@ const NAV: Array<{ to: NavTarget; label: string; icon: typeof LayoutDashboard }>
   { to: "/", label: "Overview", icon: LayoutDashboard },
   { to: "/events", label: "Live events", icon: ScrollText },
   { to: "/snoop", label: "Snoop", icon: MessagesSquare },
+  { to: "/scan", label: "Scan", icon: Radar },
   { to: "/metrics", label: "Metrics", icon: ChartNoAxesGantt },
   { to: "/nodes", label: "Neighbours", icon: Users },
   { to: "/map", label: "Map", icon: MapPin },
@@ -147,6 +150,7 @@ function Shell() {
       case "/": return <Dashboard />;
       case "/events": return <EventsConsole />;
       case "/snoop": return <SnoopPage />;
+      case "/scan": return <ScanPage />;
       case "/metrics": return <MetricsPage />;
       case "/nodes": return <NodesPage />;
       case "/map": return <MapPage />;

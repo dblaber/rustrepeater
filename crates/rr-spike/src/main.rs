@@ -503,6 +503,7 @@ fn main() {
     let regs = args.iter().any(|a| a == "--regs");
     let air = args.iter().any(|a| a == "--airtime");
     let scan_probe = args.iter().any(|a| a == "--scan-probe");
+    let demod_skirt = args.iter().any(|a| a == "--demod-skirt");
     if std::env::args().any(|a| a == "--inlen") {
         probe_inlen();
         return;
@@ -1017,6 +1018,10 @@ fn main() {
     }
     if scan_probe {
         probe_scan_feasibility(&mut radio);
+        return;
+    }
+    if demod_skirt {
+        probe_demod_skirt(&mut radio, 60);
         return;
     }
     radio.write_buffer(0, &probe).ok();
@@ -2618,6 +2623,136 @@ fn probe_det_peak<B: LoraBus>(
         t_curve.push((add, frac));
     }
     (q13, q22, t19, q19, q16, t_curve)
+}
+
+/// The demodulation skirt, measured. CAD's detection skirt is ±BW/2 (the
+/// probe's phases measured 21 % at ±125 kHz), but how far off-center a
+/// receiver still *completes* frames was never measured — it is the fine
+/// lattice's design claim (±BW/4) and the sim's `hearable(demod)` rule.
+/// This phase arms RX directly (no CAD gate) at the MT air's center,
+/// ±BW/8 and ±BW/4 with the MT sync, and counts what completes. Passive:
+/// the live net is the transmitter; the glue guards are classify_hit's.
+fn probe_demod_skirt<B: LoraBus>(radio: &mut Sx1262<B>, secs_per_pos: u64) {
+    use rr_sx1262::{
+        rssi_inst_plausible, IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_HEADER_VALID,
+        IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
+    };
+    const CENTER: u32 = 906_875_000;
+    const BW_KHZ: u32 = 250;
+    const SF: u8 = 11;
+    let p = scan_probe_params(CENTER, SF, BW_KHZ);
+    let sym_ms = p.symbol_us() as f64 / 1000.0;
+    // Offsets are Hz: BW/8 = 31.25 kHz and BW/4 = 62.5 kHz for 250 kHz BW.
+    let positions: [(i64, &'static str); 5] = [
+        (0, "center"),
+        (i64::from(BW_KHZ) * 1000 / 8, "+BW/8"),
+        (-(i64::from(BW_KHZ)) * 1000 / 8, "-BW/8"),
+        (i64::from(BW_KHZ) * 1000 / 4, "+BW/4"),
+        (-(i64::from(BW_KHZ)) * 1000 / 4, "-BW/4"),
+    ];
+    let ap = rr_core::airtime::AirtimeParams {
+        sf: SF,
+        bw_khz: BW_KHZ,
+        cr: 5,
+        preamble: p.preamble,
+        crc: true,
+        ldro: p.ldro_auto(),
+        explicit_header: true,
+    };
+    let wait_ms = rr_core::airtime::airtime_ms(255, &ap).ceil() as u64 + 500;
+    let done_min_ms = rr_core::airtime::airtime_ms(1, &ap).ceil() as u64 + 40;
+    let hdr_min_ms = ((f64::from(p.preamble) + 10.0) * sym_ms).ceil() as u64;
+    // The probe window: 8 symbols + the fact-43 command-latency floor.
+    let probe_ms = (((8u64 << SF) / u64::from(BW_KHZ)).max(60)) as u32;
+    println!(
+        "== demod skirt: direct-armed RX (no CAD), MT sync SF{SF}/{BW_KHZ}k, {secs_per_pos}s per \
+         position =="
+    );
+    for (off_hz, label) in positions {
+        let hz = (i64::from(CENTER) + off_hz) as u32;
+        let (mut decoded, mut crc, mut hdr, mut timeouts, mut glued) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut other = 0u64;
+        let mut arm_rssi: Vec<i16> = Vec::new();
+        radio.standby_rc().ok();
+        if scan_tune(radio, hz, SF, BW_KHZ).is_err() {
+            println!("  {label:>7}: tune failed");
+            continue;
+        }
+        radio.set_stop_rx_timer_on_preamble(true).ok();
+        let t_end = Instant::now() + Duration::from_secs(secs_per_pos);
+        while Instant::now() < t_end {
+            if radio.set_rx(probe_ms).is_err() {
+                radio.standby_rc().ok();
+                radio.clear_irq(IRQ_ALL).ok();
+                continue;
+            }
+            let arm_at = Instant::now();
+            if let Ok(b) = radio.get_rssi_inst_raw() {
+                let dbm = -(i16::from(b)) / 2;
+                if rssi_inst_plausible(dbm) {
+                    arm_rssi.push(dbm);
+                }
+            }
+            loop {
+                if arm_at.elapsed() > Duration::from_millis(wait_ms) {
+                    // Host bound: a preamble-stopped window has to be broken
+                    // by hand.
+                    timeouts += 1;
+                    break;
+                }
+                let irq = radio.irq_status().unwrap_or(0);
+                if irq & IRQ_TIMEOUT != 0 {
+                    timeouts += 1;
+                    break;
+                }
+                if irq & IRQ_RX_DONE != 0 {
+                    let real = irq & (IRQ_HEADER_VALID | IRQ_SYNC_WORD_VALID) != 0;
+                    if !real || (arm_at.elapsed().as_millis() as u64) < done_min_ms {
+                        glued += 1;
+                    } else {
+                        let (len, off) = radio.rx_buffer_status().unwrap_or((0, 0));
+                        if len > 0 {
+                            if let Ok(f) = radio.read_buffer(off, len as usize) {
+                                if rr_meshtastic::RadioHeader::decode(&f).is_some() {
+                                    decoded += 1;
+                                } else {
+                                    other += 1;
+                                }
+                            }
+                        } else {
+                            other += 1;
+                        }
+                    }
+                    break;
+                }
+                if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
+                    let real = irq & (IRQ_HEADER_VALID | IRQ_SYNC_WORD_VALID) != 0;
+                    if !real && (arm_at.elapsed().as_millis() as u64) < hdr_min_ms {
+                        glued += 1;
+                    } else if irq & IRQ_CRC_ERROR != 0 {
+                        crc += 1;
+                    } else {
+                        hdr += 1;
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            radio.standby_rc().ok();
+            radio.clear_irq(IRQ_ALL).ok();
+        }
+        let med = median_i16(arm_rssi.clone());
+        println!(
+            "  {label:>7} @ {} MHz: decoded={decoded} crc={crc} hdr={hdr} t/o={timeouts} \
+             glued={glued} other={other} arm-RSSI median {med:?} dBm",
+            f64::from(hz) / 1e6,
+        );
+    }
+    println!(
+        "  note: a position with decoded=0 and crc/hdr=0 is silence, not a verdict (fact 21) — \
+         compare positions only against each other in the same run."
+    );
 }
 
 /// does CAD detect its own air (control), does it fire on frames already

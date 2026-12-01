@@ -190,6 +190,11 @@
   .snoop-bar .field,
   .snoop-actions { max-width: none; flex: 1 1 100%; margin-left: 0; }
   .srow-signal { margin-left: 0; }
+
+  /* The decrypted preview is the row's content, not its chrome, and it is the
+     line a phone is actually held up to read — 12.5 px is a desk distance. The
+     slot, hash and age around it stay small on purpose. */
+  .spreview { font-size: 14px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

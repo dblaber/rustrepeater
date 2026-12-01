@@ -291,11 +291,29 @@ table.data.nd-ro tbody tr:hover {
 .nd-card {
   width: min(720px, 100%);
   max-height: calc(100vh - 48px);
+  /* A phone counts its URL bar in `vh`, so the card measured taller than the
+     screen and its own scroll could never reach the last note. `dvh` is the
+     visible height; the line above stays for a browser without it. */
+  max-height: calc(100dvh - 48px);
   overflow-y: auto;
   padding: 20px 22px 22px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+/* 390 px of screen, and this dialog carries a name, a verdict, four columns of
+   notes and two frame links: the gutters are the first thing that can go
+   without losing a fact. The facts already fall to one column above 280 px. */
+@media (max-width: 640px) {
+  .nd-gate {
+    padding: 12px 10px;
+  }
+
+  .nd-card {
+    padding: 16px;
+    gap: 14px;
+  }
 }
 
 .nd-card-head {

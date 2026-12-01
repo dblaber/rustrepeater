@@ -130,7 +130,7 @@ function Policy({ effective, bus, now }: { effective: Effective | null; bus: Bus
   return (
     <>
       <Row label="Runtime policy" hint="what this run armed — derived defaults included" />
-      <div className="card pad">
+      <div className="card pad table-wrap">
         <table className="data facts">
           <tbody>
             <Fact

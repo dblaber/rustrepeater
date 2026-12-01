@@ -22,6 +22,10 @@
 .pv-card {
   width: min(760px, 100%);
   max-height: calc(100vh - 48px);
+  /* A phone counts its URL bar in `vh`, so the card measured taller than the
+     screen and its own scroll could never reach the last block. `dvh` is the
+     visible height; the line above stays for a browser without it. */
+  max-height: calc(100dvh - 48px);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -169,6 +173,18 @@
   .pv-f {
     grid-template-columns: 1fr;
     gap: 2px;
+  }
+
+  /* A phone has 390 px and the dialog had 16 px of gutter plus 22 px of card
+     padding on each side: 132 px of the width was padding before a fact was
+     readable. The label/value rows already stack above. */
+  .pv-gate {
+    padding: 12px 10px;
+  }
+
+  .pv-card {
+    padding: 16px;
+    gap: 14px;
   }
 }
 

@@ -271,6 +271,42 @@
   white-space: nowrap;
 }
 
+/* ------------------------------------------------------- touch, narrow --- */
+
+/* Leaflet draws its own zoom buttons 30 px square, and on a phone they are the
+ * only way to zoom. The design system's target is 44 px; the control bar is
+ * somebody else's markup, so the floor is applied here rather than in
+ * styles.css, where it would have no selector to reach. */
+@media (pointer: coarse) {
+  .mp-map .leaflet-bar a {
+    width: 44px;
+    height: 44px;
+    line-height: 44px;
+  }
+}
+
+/* The pane measured itself against `vh`, which on a phone includes the URL bar
+ * that is drawn over the page: the bottom of the map, its attribution and the
+ * first row of the side panel went under it. `dvh` is the visible height, and
+ * the line above stays as the fallback for a browser without it. */
+@media (max-width: 760px) {
+  .mp-map {
+    height: min(62vh, 620px);
+    height: min(62dvh, 620px);
+  }
+
+  /* The bar's fields are selects with a sentence of label above them; 200 px
+     was already the floor and a phone has 358, so they simply go one per row. */
+  .mp-field {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  .mp-legend {
+    margin-left: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mp-unplaced-row {
     transition: none;

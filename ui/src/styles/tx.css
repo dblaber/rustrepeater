@@ -212,3 +212,12 @@
   flex: none;
   margin-top: 2px;
 }
+
+/* ── Narrow screens ────────────────────────────────────────────────────── */
+
+/* The sentence that says why a channel cannot sign is the one thing on this
+   page an operator has to read rather than scan, and 12.5 px is a desk
+   distance. The channel rows, their hashes and the receipt keep their sizes. */
+@media (max-width: 700px) {
+  .txp-why { font-size: 14px; }
+}

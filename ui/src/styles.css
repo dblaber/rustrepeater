@@ -335,6 +335,16 @@ label.field { display: flex; flex-direction: column; gap: 6px; color: var(--mute
 .kind-dec-mt .k, .kind-dec-mc .k { color: var(--violet); }
 .kind-phy .k { color: var(--muted); }
 
+/* Time and kind on one line, the message under them. The kind column is 118 px
+   and the time another 50: at 390 px that left about 160 px for the message,
+   which wrapped every frame to three lines anyway and made the log unreadable
+   as a log. */
+@media (max-width: 560px) {
+  .event-row { flex-wrap: wrap; }
+  .event-row .k { width: auto; }
+  .event-row .line { flex: 1 1 100%; }
+}
+
 /* ── Tables ────────────────────────────────────────────────────────────── */
 
 table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -355,6 +365,24 @@ table.data.facts th {
 }
 .mono { font-family: var(--mono); }
 table.data .mono { font-family: var(--mono); }
+
+/* A wide table is the one thing on these pages that cannot be squeezed: the
+   neighbours table has seven columns of facts and no phone has 900 px of
+   width. The wrapper scrolls the table inside its own card. Without it the
+   table's minimum content width pushes the whole page sideways, and the
+   header, the nav and every card above it slide off with it. */
+.table-wrap { overflow-x: auto; }
+
+/* The fact table's 200 px label column is half a phone. Below this width the
+   label sits above its value: a two-column table with no room for a second
+   column is a list, and reading it as one is the difference between a
+   diagnosis and a scroll bar. */
+@media (max-width: 560px) {
+  table.data.facts th,
+  table.data.facts td { display: block; width: auto; }
+  table.data.facts th { padding-bottom: 0; }
+  table.data.facts td { padding-top: 4px; }
+}
 
 .empty { color: var(--muted); text-align: center; padding: 44px 20px; }
 .empty p { max-width: 65ch; margin: 4px auto; }
@@ -413,6 +441,16 @@ table.data .mono { font-family: var(--mono); }
 .auth-card {
   width: min(480px, 100%); padding: 28px; display: flex; flex-direction: column; gap: 14px;
 }
+
+/* The gate is a fixed overlay: a card taller than a phone held sideways was
+   centred past both edges of a thing that cannot scroll, so the Connect button
+   — the only way into the daemon — was unreachable. Start it at the top and
+   let the overlay itself scroll. */
+@media (max-width: 760px) {
+  .auth-gate { align-items: flex-start; overflow-y: auto; padding: 16px; }
+  .auth-card { padding: 20px; }
+}
+
 .auth-logo { width: 46px; height: 46px; border-radius: 12px; margin-bottom: 2px; }
 .auth-card h1 { margin: 0; font-size: 21px; letter-spacing: -0.01em; }
 .auth-card .n { color: var(--muted); font-size: 13.5px; line-height: 1.6; }
@@ -449,10 +487,94 @@ table.data .mono { font-family: var(--mono); }
 
 .two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
 @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+/* ── Narrow screens: the sidebar becomes a header ───────────────────────
+   A 240 px column on a 390 px screen leaves 150 px for a table, so the
+   sidebar cannot stay a column here. The old answer was `display: none`,
+   which took the entire nav with it and left every page but the overview
+   unreachable on a phone. Below this width the shell turns into a header over
+   the page instead: brand and connection status share one row, the ten
+   sections wrap to as many rows as they need, and the document — not `.main`
+   — scrolls. No script and no disclosure state: the nav is always open
+   because it is always in the flow. */
 @media (max-width: 760px) {
-  .sidebar { display: none; }
+  .app {
+    flex-direction: column;
+    height: auto;
+    min-height: 100vh;
+    /* A phone counts its URL bar in the viewport `100vh` measures, so the
+       shell was taller than the screen and the last row of every page sat
+       under the bar. `dvh` is the visible height; the line above is the
+       fallback for a browser that has not got it. */
+    min-height: 100dvh;
+    overflow: visible;
+  }
+
+  .sidebar {
+    width: auto;
+    flex: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    padding: 12px 16px;
+  }
+
+  .brand { flex: 1 1 auto; padding: 0; }
+
+  /* The whole section list is well over a thousand pixels of 44 px pills: it
+     wraps onto as many rows as it needs rather than scroll sideways or shrink
+     under the target size. `flex-basis: 100%` puts the nav on its own row under
+     the brand. */
+  .nav {
+    flex: 1 1 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+    overflow: visible;
+  }
+
+  .nav-link { width: auto; flex: 1 1 auto; }
+
+  /* The status line is one row of the header now, not a foot pinned to the
+     bottom of a column that no longer has a bottom. */
+  .sidebar-foot {
+    margin-top: 0;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  .main { overflow: visible; }
   .main-inner { padding: 18px 16px 50px; }
-  .console-wrap { min-height: calc(100vh - 68px); }
+
+  /* Six stat cards are three rows of 170 px on a phone, and the note under each
+     number — `12 MeshCore · 34 Meshtastic` — wrapped to two lines inside the
+     139 px that was left for it. One card a row is taller and every note stays
+     one line; the slot cards, the identity halves and the two-column charts
+     already reach one column on their own at this width. */
+  .stat-grid { grid-template-columns: 1fr; }
+
+  /* The apply bar is cut to the page's wide 28 px gutters; against the 16 px
+     gutters above it hung 12 px past the screen and gave the slots page a
+     sideways scroll on every phone. */
+  .sticky-bar { margin: 4px -16px -50px; padding: 12px 16px 18px; }
+
+  /* The console sized itself to the fixed shell it no longer has: with the
+     document scrolling, a viewport-tall wrapper pushed the log below the fold
+     and left the page with two vertical scrolls. The log keeps its own scroll
+     at a height that fits one screen. */
+  .console-wrap { min-height: 0; }
+  .event-list { min-height: 55vh; }
+
+  /* A notice is a flex row, and the restart button inside it is not allowed to
+     squeeze the sentence that explains it down to twenty characters a line. */
+  .notice { flex-wrap: wrap; }
 }
 
 /* ── Slots: structured editor + preview + apply ───────────────────── */
@@ -568,6 +690,34 @@ table.data tbody tr.pending { background: var(--surface-2); }
 .confirm-panel { border-color: rgba(255, 107, 107, 0.45); }
 .confirm-list { margin: 12px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
 .confirm-list li::marker { color: var(--dim); }
+
+/* ── Touch and type: what a phone needs that a desk does not ──────── */
+
+/* 13 px is a desk distance. The classes an operator reads — the page summary,
+   the notices, the explanations — step up to 14 px on a narrow screen. The
+   mono metadata, the uppercase micro-labels and the tables keep their sizes:
+   those are chrome, and a table that grows is a table that scrolls. */
+@media (max-width: 700px) {
+  .n,
+  .notice,
+  .auth-card .n,
+  .muted-note,
+  .preset-note { font-size: 14px; }
+
+  .page-head .sub,
+  .page-help-body,
+  .empty .n { font-size: 13.5px; }
+}
+
+/* The 44 px target is a design-system rule, not a wide-screen one. Page
+   stylesheets are bundled before this sheet, so a page that later trims a
+   control for its own layout loses the tie here and the fingertip floor wins;
+   the two glyph targets keep their 44 px hit areas, painted by `::after`
+   above. Leaflet's own zoom buttons are lifted in styles/map.css. */
+@media (pointer: coarse) {
+  .btn, .btn.sm, .btn.icon-only, .nav-link, .kind-chip, .adv summary,
+  .input, .textarea, select.input { min-height: 44px; }
+}
 
 /* ── Motion: transform/opacity only, reduced motion respected ─────── */
 

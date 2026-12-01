@@ -471,7 +471,7 @@ export function MetricsPage() {
         <span className="rule" />
       </div>
 
-      <div className="card">
+      <div className="card table-wrap">
         {data && data.slots.length > 0 ? (
           <table className="data">
             <thead>

@@ -3740,17 +3740,24 @@ fn survey_targets(sv: &crate::config::Survey) -> Vec<SurveyTarget> {
         .collect()
 }
 
-/// The fine lattice around one coarse point: offsets in `bw/4` steps out to
-/// ±`step/2`, so a real air whose center sits anywhere between two coarse
-/// points has a lattice point within ±BW/4 of it — the farthest offset is
-/// still inside CAD's detection skirt, and the nearest one demodulates.
+/// The fine lattice around one coarse point: offsets in **`bw/8`** steps out
+/// to ±`step/2`. The step is measured, not derived: the probe's
+/// `--demod-skirt` phase (fact 44) armed RX directly at the MT air's center,
+/// ±BW/8 and ±BW/4 and counted completions — ±BW/8 demodulates fully (29
+/// full frames, zero partials), ±BW/4 is asymmetric (the +62.5 kHz side
+/// never completed a frame, only header errors; the −62.5 kHz side
+/// sometimes did, an AFC pull that only works one way), and the reliable
+/// skirt is therefore ±BW/8. A `bw/8` lattice puts a point within ±BW/8 of
+/// any air whose center lies anywhere between two coarse points, which is
+/// what makes refinement able to *decode*, not just detect.
 fn survey_fine_offsets(step_hz: u64, bw_khz: u32) -> Vec<i64> {
-    let quarter = i64::from(bw_khz) * 250;
-    if quarter <= 0 {
+    // bw/8 in Hz: 250 kHz → 31.25 kHz.
+    let eighth = i64::from(bw_khz) * 125;
+    if eighth <= 0 {
         return vec![0];
     }
-    let n = ((step_hz / 2) as i64 / quarter).max(1);
-    (-n..=n).map(|k| k * quarter).collect()
+    let n = ((step_hz / 2) as i64 / eighth).max(1);
+    (-n..=n).map(|k| k * eighth).collect()
 }
 
 /// The airframe label a sync word implies — the same mapping [`SurveyTarget`]
@@ -6113,10 +6120,12 @@ decode_ms = 3000
                 .rows
                 .iter()
                 .filter(|r| {
-                    matches!(
-                        r.freq_hz,
-                        906_625_000 | 906_687_500 | 906_812_500 | 906_875_000
-                    ) && r.decoded > 0
+                    // The fine tier's points: any row that is neither a
+                    // coarse grid point nor the baseline. The lattice's
+                    // offsets moved to bw/8 steps (the measured demod
+                    // skirt), so naming offsets here would be pinning
+                    // geometry the test does not need.
+                    !matches!(r.freq_hz, 906_750_000 | 907_000_000 | 920_000_000) && r.decoded > 0
                 })
                 .count()
         };

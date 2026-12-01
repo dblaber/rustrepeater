@@ -186,23 +186,25 @@ export function ConfigPage() {
       </Section>
 
       <Section title="Slots" open={open.slots} onToggle={() => toggle("slots")}>
-        <table className="data">
-          <thead>
-            <tr><th>Slot</th><th>Air</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Duty</th></tr>
-          </thead>
-          <tbody>
-            {eff.slots.map((s) => (
-              <tr key={s.name}>
-                <td className="mono">{s.name}</td>
-                <td className="mono">{freqMHz(s.freq_hz)} MHz · SF{s.sf} · {s.bw_khz} kHz · CR{s.cr} · {s.sync_word}</td>
-                <td className="mono">{s.dwell_ms} ms</td>
-                <td className="mono">{s.window_ms} ms</td>
-                <td className="mono">{pct(s.coverage_pct)}</td>
-                <td className="mono">{pct(s.duty_pct)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div className="table-wrap">
+          <table className="data">
+            <thead>
+              <tr><th>Slot</th><th>Air</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Duty</th></tr>
+            </thead>
+            <tbody>
+              {eff.slots.map((s) => (
+                <tr key={s.name}>
+                  <td className="mono">{s.name}</td>
+                  <td className="mono">{freqMHz(s.freq_hz)} MHz · SF{s.sf} · {s.bw_khz} kHz · CR{s.cr} · {s.sync_word}</td>
+                  <td className="mono">{s.dwell_ms} ms</td>
+                  <td className="mono">{s.window_ms} ms</td>
+                  <td className="mono">{pct(s.coverage_pct)}</td>
+                  <td className="mono">{pct(s.duty_pct)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </Section>
 
       <Section title="Message bus" open={open.bus} onToggle={() => toggle("bus")}>

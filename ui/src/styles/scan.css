@@ -1,0 +1,234 @@
+/* Scan: the survey run's table — one row per (frequency, SF, bandwidth,
+   airframe) combination this run has visited.
+
+   Every class here is `sc-`-prefixed: the shared stylesheet's single-word
+   classes are global, and a page element that borrows one inherits a layout it
+   was never meant to have (the RSSI histogram's `.empty` is the cautionary tale
+   in the design notes). The table itself is the shared `table.data`, the same
+   one `/nodes`, `/channels` and `/metrics` answer with.
+
+   The styling rule that follows from what this page is for: a tint never says
+   something the words do not also say. `air decoded` and `floor` are badges,
+   the sort order is an `aria-sort` header plus a glyph, and the polling state
+   is a sentence — the dot only marks which sentence is being told. */
+
+/* The head's control cluster: the poll cadence and a manual re-read. */
+.sc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sc-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.sc-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--dim);
+}
+
+/* The loop is moving the table, so the cadence is live. No pulse: a pulse would
+   claim frames are arriving, and that is what the rows say. */
+.sc-live-dot.on { background: var(--teal); }
+
+/* ── the status line ─────────────────────────────────────────────────────── */
+
+.sc-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 16px;
+}
+
+.sc-status-line {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-status-line code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--text);
+}
+
+/* ── the filter bar ──────────────────────────────────────────────────────── */
+
+.sc-bar {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.sc-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.sc-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.sc-chip:active { transform: scale(0.96); }
+
+/* Pressed (`aria-pressed`) plus a border and a tint: the word is the state. */
+.sc-chip.on {
+  color: var(--teal);
+  border-color: rgba(70, 214, 192, 0.45);
+  background: var(--teal-soft);
+}
+
+.sc-chip .n {
+  color: var(--dim);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-chip.on .n { color: var(--teal); opacity: 0.8; }
+
+.sc-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sc-check input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--teal);
+  cursor: pointer;
+}
+
+/* The frequency field is a substring box, not a number: an operator types the
+   digits they remember (`906.8`) and the run answers in Hz. */
+.sc-field { flex: 1 1 220px; min-width: 200px; max-width: 320px; }
+.sc-field .input { text-transform: none; letter-spacing: 0; }
+
+.sc-tally {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.sc-tally .badge { white-space: nowrap; }
+
+/* A caveat belongs under the controls that produced it. */
+.sc-note { margin: 16px 0 0; }
+
+/* ── the table ───────────────────────────────────────────────────────────── */
+
+/* Hundreds of combinations is normal for a survey (coarse probes, the fine
+   lattice around anything that keeps detecting, a floor row per probe shape),
+   so the table scrolls sideways rather than crushing eleven columns into a
+   phone — the sideways scroll itself is the shared `.table-wrap` the wrapper
+   carries, and only the width the eleven columns need is declared here. */
+.sc-scroll table.data { min-width: 920px; }
+.sc-scroll .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* A header is a control: the whole cell answers a click, so the target is the
+   cell's own height rather than a 12 px glyph. `aria-sort` on the `th` carries
+   the order; the arrow is a second, redundant cue. */
+.sc-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.sc-sort:hover { color: var(--text); }
+.sc-sort:active { transform: scale(0.96); }
+.sc-arrow { font-size: 9px; color: var(--teal); }
+
+.sc-kind { color: var(--text); font-size: 12.5px; margin-right: 8px; }
+
+/* The row that found an air AND read it. The inset bar is decoration: the row
+   also carries the words `air decoded`, and the default order puts these rows
+   first. A bar on the first cell rather than a border, so it never pairs with
+   the row hover's background as a second box would. */
+.sc-air td { background: rgba(70, 214, 192, 0.045); }
+.sc-air td:first-child { box-shadow: inset 3px 0 0 var(--teal); }
+
+/* ── the cap ─────────────────────────────────────────────────────────────── */
+
+.sc-more {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding: 16px;
+}
+
+.sc-more .n { margin: 0; }
+
+@media (max-width: 700px) {
+  .sc-bar { gap: 12px; }
+  .sc-field { flex-basis: 100%; max-width: none; }
+  .sc-tally { margin-left: 0; }
+  .sc-scroll table.data { font-size: 12.5px; }
+  .sc-scroll table.data td { padding: 8px; }
+  .sc-more { padding: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sc-chip:active,
+  .sc-sort:active { transform: none; }
+}

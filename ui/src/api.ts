@@ -1611,3 +1611,78 @@ export interface RestartQueued {
 export async function postRestart(token: string | null): Promise<RestartQueued> {
   return post<RestartQueued>("/api/restart", null, token);
 }
+
+/* ------------------------------------------------------------ survey scan --- */
+
+/**
+ * The airframe label the survey loop gave one visit.
+ *
+ * `baseline` is not an airframe: it is the **false-alarm floor** — the same
+ * probe run at `quiet_hz`, a frequency the run rests on because nothing is
+ * expected there. Its hit rate is what every other row's hit rate reads
+ * against, which is why the page labels it instead of letting it sort in as
+ * just another kind. The daemon writes a free string, so a label newer than
+ * these four is possible; the page compares against these and prints any
+ * other word verbatim.
+ */
+export type SurveyKind = "meshtastic" | "meshcore" | "lorawan" | "baseline";
+
+/** `idle` before the loop starts the survey, `scanning` after. */
+export type SurveyPhase = "idle" | "scanning";
+
+/**
+ * One (frequency, SF, bandwidth, airframe) combination the survey loop has
+ * visited, with what it heard there.
+ *
+ * `visits` counts every cycle the loop sampled the combination hit or not —
+ * the denominator `SurveyView.note` needs, because detection is probabilistic
+ * (one visit per cycle). A hit that failed its CRC is still a hit, so `hits`
+ * is not a subset of `decoded`; the decode attempt's verdict is spread over
+ * `decoded`/`crc_err`/`hdr_err`/`timeouts`. `last_rssi_dbm` is `null` when the
+ * newest hit carried no measurement — never 0.
+ */
+export interface SurveyRow {
+  /** Hz, not MHz. */
+  freq_hz: number;
+  sf: number;
+  /** kHz; 62 means 62.5, like the config file. */
+  bw_khz: number;
+  kind: SurveyKind;
+  visits: number;
+  hits: number;
+  decoded: number;
+  crc_err: number;
+  hdr_err: number;
+  timeouts: number;
+  /** Epoch-ms of the first / newest detection; `null` until this row has hit. */
+  first_hit: number | null;
+  last_hit: number | null;
+  last_rssi_dbm: number | null;
+}
+
+/**
+ * The whole `GET /api/scan` answer: the table the survey loop has built.
+ *
+ * `note` is the honesty caveat and it travels in **every** answer, so the page
+ * carries the daemon's sentence instead of keeping its own copy of the rule.
+ */
+export interface SurveyView {
+  /** Unix seconds the survey began; `null` until the loop reports it. */
+  started: number | null;
+  phase: SurveyPhase;
+  /** How many (frequency, SF, bandwidth) combinations this run cycles through. */
+  targets: number;
+  /** Hz: the baseline frequency the run rests on between targets. */
+  quiet_hz: number;
+  rows: SurveyRow[];
+  note: string;
+}
+
+/**
+ * `GET /api/scan` — the survey table as the loop reports it. Nothing samples on
+ * demand: the loop owns the radio, so a combination the operator wants
+ * re-checked is answered by the loop's next cycle, not by this request.
+ */
+export async function fetchScan(token: string | null): Promise<SurveyView> {
+  return get<SurveyView>("/api/scan", token);
+}

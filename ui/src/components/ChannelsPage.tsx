@@ -420,7 +420,7 @@ export function ChannelsPage() {
           </div>
         </section>
       ) : (
-        <section className="card pad" aria-label="channels">
+        <section className="card pad table-wrap" aria-label="channels">
           <table className="data">
             <thead>
               <tr>
@@ -702,50 +702,52 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
         </p>
       ) : (
         <>
-          <table className="data" style={{ marginTop: 10 }}>
-            <thead>
-              <tr>
-                <th>Key</th>
-                <th>Hash</th>
-                <th>Length</th>
-                <th>What it can open</th>
-              </tr>
-            </thead>
-            <tbody>
-              {halves.map((row) => (
-                <tr key={row.name}>
-                  <td>
-                    <div className="mono">{row.name}</div>
-                    <div className="hist-label" style={{ marginTop: 2 }}>
-                      {row.builtin ? (
-                        <>built in · {row.source}</>
-                      ) : (
-                        <>this is a row of the file’s own table</>
-                      )}
-                    </div>
-                  </td>
-                  <td>
-                    <span className="mono">0x{row.hash}</span>
-                    <div className="hist-label" style={{ marginTop: 2 }}>frame header</div>
-                  </td>
-                  <td>
-                    <span className="mono">{row.bytes} B</span>
-                    {row.psk_index != null ? (
-                      <div className="hist-label" style={{ marginTop: 2 }}>short PSK #{row.psk_index}</div>
-                    ) : null}
-                  </td>
-                  <td>
-                    <span className="hist-label">{row.note}</span>
-                    <div style={{ marginTop: 6 }}>
-                      <span className="badge dim" title="engine::mc_send and mt_send sign with the file’s row, never with a published key">
-                        receive only
-                      </span>
-                    </div>
-                  </td>
+          <div className="table-wrap" style={{ marginTop: 10 }}>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>Key</th>
+                  <th>Hash</th>
+                  <th>Length</th>
+                  <th>What it can open</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {halves.map((row) => (
+                  <tr key={row.name}>
+                    <td>
+                      <div className="mono">{row.name}</div>
+                      <div className="hist-label" style={{ marginTop: 2 }}>
+                        {row.builtin ? (
+                          <>built in · {row.source}</>
+                        ) : (
+                          <>this is a row of the file’s own table</>
+                        )}
+                      </div>
+                    </td>
+                    <td>
+                      <span className="mono">0x{row.hash}</span>
+                      <div className="hist-label" style={{ marginTop: 2 }}>frame header</div>
+                    </td>
+                    <td>
+                      <span className="mono">{row.bytes} B</span>
+                      {row.psk_index != null ? (
+                        <div className="hist-label" style={{ marginTop: 2 }}>short PSK #{row.psk_index}</div>
+                      ) : null}
+                    </td>
+                    <td>
+                      <span className="hist-label">{row.note}</span>
+                      <div style={{ marginTop: 6 }}>
+                        <span className="badge dim" title="engine::mc_send and mt_send sign with the file’s row, never with a published key">
+                          receive only
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           <p className="n" style={{ marginTop: 10 }}>
             The two rows are not the same promise. A <b>Meshtastic</b> channel hash is derived from
             the key <b>and</b> the channel name, and the name never travels, so this key is tried
