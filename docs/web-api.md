@@ -1277,11 +1277,18 @@ always contains the midpoint between two coarse points — and those points
 record their own rows. The measured reason (fact 44): a coarse point half a
 bandwidth off-center detects all day and demodulates nothing — the first
 trial sat on 906.75/907.0 with the MT air live at 906.875, the exact
-midpoint, and decoded zero. The energy map re-runs every few cycles as a
-second candidate source, so a narrow-band air the coarse grid is blind to
-still gets refined at every SF/bandwidth. Rows persist in `[state]` and a
-restarted run restores them: a survey accumulates across bounded runs
-rather than starting over every `--seconds`.
+midpoint, and decoded zero. The probe measured that off-center air at a 21 %
+hit rate with detPeak `sf + 13`, while `sf + 16` — chosen on quiet air
+alone — was graded indistinguishable from the floor there (bg_19), so the
+survey probes at `sf + 13` and its false alarms are what the baseline rows
+price. The energy map re-runs **every cycle** as the second candidate
+source (a narrow-band air the coarse probe cannot see still gets refined),
+and the sync rotation moves only on detecting arms that produced no frame
+artifacts at all — an arm that latched partial decodes is the frequency
+skirt, and rotating on it would hand the fine tier a wrong sync word. Rows
+persist in `[state]` and a restarted run restores them: a survey
+accumulates across bounded runs rather than starting over every
+`--seconds`.
 
 ## Metrics — `GET /api/metrics?minutes=`
 

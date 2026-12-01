@@ -1538,6 +1538,34 @@ All in PLAN.md §1.3; highlights that bite hardest:
       ±125 kHz); the survey had to learn it the hard way.
     - Survey rows persist in `[state]` (`survey:` key) and a restarted run
       restores them — a survey accumulates across bounded runs.
+    - **The trial verdicts, graded 2026-12-01 (900 s run, step 125 kHz,
+      detPeak sf+13, 3730 rows):** the survey DETECTED the live MT air at
+      its own grid point and DECODED one of its frames —
+      `906875000/11/250/meshtastic: 7 visits, 2 hits, 1 decoded` — while the
+      ±125 kHz skirt rows got hits with **zero decodes** (906.75: 2 hits/0
+      dec; 907.0: 3 hits/0 dec), fact 44's split confirmed live: detection
+      reaches ±BW/2, demodulation needs the center. With `step = 125` the
+      air sits ON a grid point, so the coarse arm itself is the decoder;
+      the operator's `step_khz` is the practical lever for any air. The
+      demod question at ±BW/4 (the fine lattice's farthest point) stayed
+      unmeasured — the fine tier fired and recorded rows, but this trial
+      could not grade it because the air no longer needed it. Overall
+      2007 hits / 16368 visits = 12.3%, the sf+13 false-alarm floor
+      dominating — which is exactly what the baseline rows price. The
+      engine's rotation behaved as designed: it moves a combination only
+      on detecting arms that produced no frame artifacts (the wrong-sync
+      signature), never on an arm that latched partial decodes (the
+      frequency skirt — rotating on it would hand the fine tier a wrong
+      sync word).
+    - **The sim's park model now mirrors this physics** (2026-12-01,
+      `657fd48`): parked/InFlight frames carry the sender's airframe
+      frozen at inject time; `hearable()` gives CAD detection the ±BW/2
+      skirt and demodulation ±BW/4; a skirt-only pull latches the
+      header-error artifact and re-parks the frame; `0x9F` holds a window
+      while a matching park is queued (the preamble is audible before the
+      frame arrives). The pull's `airframe: mine` stamp was the bug that
+      made every pull a full delivery — the survey sim tests were grading
+      a lie until it was removed.
 
 ## The operator round of 2026-11-29 (five features)
 

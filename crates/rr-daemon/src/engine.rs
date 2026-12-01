@@ -3550,14 +3550,17 @@ fn tx_from_socket(
 // alarm costs per combination, and without them a hit rate cannot be read.
 // =====================================================================
 
-/// The detPeak offset above the SF every survey probe programs.
-///
-/// detPeak is the survey's false-alarm lever. RadioLib's default `sf + 13`
-/// false-alarmed on 14.3 % of visits to a *quiet* frequency at SF11/250 with a
-/// two-symbol CAD; `sf + 16` takes the same control to 1.7 % while the busy air
-/// still answers (the `--scan-probe` detPeak sweep). It is a constant rather
-/// than a knob on purpose: the rows in `GET /api/scan` mean one thing.
-const SURVEY_DET_PEAK_OFFSET: u8 = 16;
+/// detPeak is the survey's false-alarm lever, and the value is measured, not
+/// guessed: the `--scan-probe` phases that found the off-center air (21 %
+/// hit rate at ±125 kHz, 20 arms above floor) ran detPeak `sf + 13`, and
+/// the survey's own `sf + 16` — calibrated on quiet air only — proved
+/// unable to see that air at all (bg_19: 2.2 % vs the 1.7 % floor,
+/// indistinguishable). `sf + 13` false-alarms more on a quiet frequency
+/// (14.3 % of visits at SF11/250, two-symbol CAD), which is exactly what
+/// the baseline rows are for: every rate in `GET /api/scan` reads against
+/// its combination's floor. It is a constant rather than a knob on
+/// purpose: the rows in `GET /api/scan` mean one thing.
+const SURVEY_DET_PEAK_OFFSET: u8 = 13;
 
 /// The sync words a combination is probed with, and the airframe each names.
 ///
@@ -3594,11 +3597,11 @@ const SURVEY_REPORT_S: u64 = 60;
 
 /// A coarse-grid row this many detections deep earns a decode attempt at the
 /// true center: the coarse grid can sit a half step away from a real air and
-/// CAD-detect it without ever demodulating it — and at detPeak sf+16 the
-/// coarse rows barely detect off-center (the trial saw ~0 hits in 8–16
-/// visits per row at ±125 kHz while the probe measured 21 % there with
-/// sf+13; bg_19's detPeak curve grades sf+16 directly), so this trigger
-/// mostly serves airs near a grid point.
+/// CAD-detect it without ever demodulating it — the probe measured a 21 %
+/// hit rate at ±125 kHz with detPeak sf+13 (the first trial, sat on
+/// sf+16, saw ~0 hits there: bg_19's detPeak curve grades sf+16 as
+/// indistinguishable from floor), so the trigger depends on the probe
+/// actually hearing the air.
 const SURVEY_REFINE_AFTER: u64 = 3;
 /// The energy map re-runs EVERY cycle — it is the survey's real off-center
 /// detector: one pass costs ~67 ms/frequency (~7 s over the 902–928 band,
