@@ -160,7 +160,11 @@ impl Medium {
 
     /// Put one frame in front of `node`, as if a transmitter had just started
     /// sending it: a board that is in RX hears it now, one that is not hears it
-    /// the next time it arms an RX window.
+    /// the next time it arms an RX window. The park rides the node's *current*
+    /// airframe, frozen at inject time — so an arm whose modem settings later
+    /// differ (a survey run's energy map re-tuning to SF7/250, a baseline's
+    /// foreign sync) neither receives nor detects it, exactly as a real radio
+    /// cannot demodulate a foreign airframe.
     ///
     /// This is the harness hook, not a physical model — a real frame only exists
     /// because somebody transmitted it, and the simulator cannot conjure a real
@@ -172,6 +176,23 @@ impl Medium {
         self.inject_speed(node, frame, 0.0)
     }
 
+    /// [`Medium::inject`] with the fixture's own airframe, for a board whose
+    /// arms re-tune: a survey run's energy map arms SF7/250 and a cad-scan's
+    /// other slot arms SF7/62, and a park that rode whatever the board was
+    /// armed with at the inject moment would be undeliverable and
+    /// undetectable by the slot the fixture is actually shaped for.
+    pub fn inject_as(&self, node: usize, frame: &[u8], airframe: Airframe) -> bool {
+        let mut nodes = self.lock();
+        match nodes.get_mut(node) {
+            Some(n) => {
+                let now = Instant::now();
+                n.put_on_air(frame.to_vec(), airframe, now, chip::speed_of(0.0));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// [`Medium::inject`] with the caller's own wall-clock speed-up, for a
     /// harness that opened the board without one and still wants the fixture to
     /// land in the same millisecond as the rest of the run.
@@ -179,8 +200,12 @@ impl Medium {
         let mut nodes = self.lock();
         match nodes.get_mut(node) {
             Some(n) => {
+                // The park's airframe is frozen here, before any later arm
+                // re-tunes the node — the survey run's energy map is the
+                // case that proved the rule.
+                let airframe = n.airframe();
                 let now = Instant::now();
-                n.put_on_air(frame.to_vec(), now, chip::speed_of(speed));
+                n.put_on_air(frame.to_vec(), airframe, now, chip::speed_of(speed));
                 true
             }
             None => false,

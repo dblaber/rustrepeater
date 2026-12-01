@@ -3594,14 +3594,19 @@ const SURVEY_REPORT_S: u64 = 60;
 
 /// A coarse-grid row this many detections deep earns a decode attempt at the
 /// true center: the coarse grid can sit a half step away from a real air and
-/// CAD-detect it all day without ever demodulating it (measured on air — the
-/// trial decoded zero at 906.75/907.0 with the MT air live at 906.875, the
-/// exact midpoint between them).
+/// CAD-detect it without ever demodulating it — and at detPeak sf+16 the
+/// coarse rows barely detect off-center (the trial saw ~0 hits in 8–16
+/// visits per row at ±125 kHz while the probe measured 21 % there with
+/// sf+13; bg_19's detPeak curve grades sf+16 directly), so this trigger
+/// mostly serves airs near a grid point.
 const SURVEY_REFINE_AFTER: u64 = 3;
-/// The energy map re-runs every this-many cycles: a narrow-band air the
-/// coarse grid is blind to (BW62.5 under a 250 kHz step) is still visible to
-/// the wideband level read, and its candidates need the fine lattice.
-const SURVEY_ENERGY_EVERY: u64 = 4;
+/// The energy map re-runs EVERY cycle — it is the survey's real off-center
+/// detector: one pass costs ~67 ms/frequency (~7 s over the 902–928 band,
+/// ~20 % of a cycle) and a pass that lands in a burst reads the air's level
+/// a half step away from any grid point (−23 dBm measured at 906.75 with
+/// the MT air live at 906.875). The first trial ran it once per four cycles
+/// and missed the live air both times; a detector this cheap does not get
+/// to be sparse.
 /// A frequency this far above the map's quietest sampled level is a
 /// refinement candidate.
 const SURVEY_ENERGY_DB: i16 = 8;
@@ -4357,11 +4362,26 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
                 &shared,
             );
             // A miss does not reset this: the rotation answers *arms that produced
-            // nothing*, and a combination that is never even detected has given the
-            // sync word no evidence either way.
+            // nothing*, and the evidence it reads is the row's own. A detecting
+            // arm that times out with **no** frame artifacts (`crc_err`/`hdr_err`
+            // stay 0) is the wrong-sync signature — the preamble was heard, the
+            // sync never matched, nothing beyond it ever happened. A detecting
+            // arm that latched partial decodes is the frequency skirt (fact 44:
+            // zero full decodes at ±BW/2 even with the right sync) — the fine
+            // lattice is the mechanism that answers that, and rotating on it
+            // would hand the fine tier a wrong sync word, which is how the sim
+            // test locked every fine point onto `meshcore`. Quiet air produces
+            // no arms at all (the CAD gate never opens the window), so a dead
+            // frequency keeps its sync word — fact 21, silence is not evidence.
             if listen.outcome == server::SurveyHitOutcome::Timeout {
+                let artifacts = shared
+                    .survey_view()
+                    .rows
+                    .iter()
+                    .find(|r| r.freq_hz == freq && r.sf == sf && r.bw_khz == bw && r.kind == kind)
+                    .map_or(0, |r| r.crc_err + r.hdr_err);
                 t.timeouts += 1;
-                if t.timeouts >= SURVEY_SYNC_ROTATE_AFTER {
+                if artifacts == 0 && t.timeouts >= SURVEY_SYNC_ROTATE_AFTER {
                     t.sync = (t.sync + 1) % SURVEY_SYNCS.len();
                     t.timeouts = 0;
                     println!(
@@ -4421,10 +4441,10 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
         // live at 906.875 — the exact midpoint — and decoded zero. Two
         // candidate sources feed the fine lattice: coarse rows that keep
         // detecting (their own combination at their point), and the energy
-        // map (re-run every few cycles — a narrow-band air the coarse grid
-        // is blind to still stands out in the level read), which refines
-        // every combination at that frequency.
-        if cycles.is_multiple_of(SURVEY_ENERGY_EVERY) {
+        // map, re-run EVERY cycle (SURVEY_ENERGY_EVERY = 1) because it is
+        // the survey's real off-center detector and a detector this cheap
+        // does not get to be sparse.
+        {
             let freqs: Vec<u32> = targets
                 .iter()
                 .map(|t| t.freq_hz)
@@ -4538,6 +4558,32 @@ mod tests {
     use super::*;
     use crate::advertise;
     use crate::server::COND_WINDOW_S;
+
+    /// An MT SF11/250 frame's airframe, as the MT slot arms it — what a
+    /// fixture rides when the board it lands on re-tunes (the survey run's
+    /// energy map arms SF7/250 mid-cycle; the cad-scan's MC slot arms
+    /// SF7/62), and what [`rr_sim::Medium::inject_as`] exists for.
+    const MT_AIRFRAME: rr_sim::Airframe = rr_sim::Airframe {
+        freq_hz: 906_875_000,
+        sf: 11,
+        bw_khz: 250,
+        cr: 5,
+        ldro: false,
+        sync_word: 0x24B4,
+        invert_iq: false,
+    };
+
+    /// The MeshCore fixture's airframe (the one-radio MC repeater test's
+    /// slot): the same rule [`MT_AIRFRAME`] states, for an MC-shaped frame.
+    const MC_AIRFRAME: rr_sim::Airframe = rr_sim::Airframe {
+        freq_hz: 910_525_000,
+        sf: 7,
+        bw_khz: 62,
+        cr: 5,
+        ldro: false,
+        sync_word: 0x1424,
+        invert_iq: false,
+    };
     use std::thread;
 
     /// `--seconds` is worth a test because its whole point is what happens *on
@@ -4746,7 +4792,7 @@ path = "{state_s}"
         let secret: Vec<u8> = (0..16u8).collect();
         let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "third repeat", 0);
         let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
-        assert!(air.inject(0, &frame), "node 0 is not open");
+        assert!(air.inject_as(0, &frame, MC_AIRFRAME), "node 0 is not open");
 
         let copies = until(|| !grp_copies(&air, 0).is_empty());
         assert!(
@@ -5284,7 +5330,7 @@ rx_timeout_s = 10
         let mut injected = false;
         assert!(
             until(&mut || {
-                if air.inject(0, &frame) {
+                if air.inject_as(0, &frame, MT_AIRFRAME) {
                     injected = true;
                 }
                 injected
@@ -5377,7 +5423,7 @@ rx_timeout_s = 60
         assert!(
             until_ms(
                 || {
-                    air.inject(0, &frame);
+                    air.inject_as(0, &frame, MT_AIRFRAME);
                     heard = air.received(0).iter().any(|f| f == &frame);
                     heard
                 },
@@ -5475,7 +5521,7 @@ cr = 5
         let frame = vec![0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
         let heard = until_ms(
             || {
-                air.inject(0, &frame);
+                air.inject_as(0, &frame, MT_AIRFRAME);
                 view.condition_view(COND_WINDOW_S).slots[0].cadence.frames > 0
             },
             5_000,
@@ -5578,7 +5624,7 @@ lbt_force_ms = 200
         };
         let mut frame = h.encode().to_vec();
         frame.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-        assert!(air.inject(0, &frame), "node 0 is open");
+        assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is open");
         assert!(
             until(&mut || air.received(0).iter().any(|f| f == &frame)),
             "the relay candidate never landed in RX"
@@ -5758,7 +5804,7 @@ decode_ms = 3000
         let mut parked = 0usize;
         let heard = until_ms(
             || {
-                if air.received(0).len() == parked && air.inject(0, &frame) {
+                if air.received(0).len() == parked && air.inject_as(0, &frame, MT_AIRFRAME) {
                     parked += 1;
                 }
                 row(906_875_000, "meshtastic").is_some_and(|r| r.decoded > 0)
@@ -5766,9 +5812,15 @@ decode_ms = 3000
             30_000,
         );
         let got = row(906_875_000, "meshtastic");
+        let all: Vec<(u32, String, u64, u64, u64)> = view
+            .survey_view()
+            .rows
+            .iter()
+            .map(|r| (r.freq_hz, r.kind.clone(), r.visits, r.hits, r.decoded))
+            .collect();
         assert!(
             heard,
-            "the survey never decoded the injected air on its own row: {got:?}"
+            "the survey never decoded the injected air on its own row: {got:?} | all rows: {all:?}"
         );
         let got = got.expect("the target row exists");
         assert!(got.visits > 0, "a decoded hit is also a visit: {got:?}");
@@ -5812,15 +5864,17 @@ decode_ms = 3000
             .expect("the survey loop returns Ok");
     }
 
-    /// The sync rotation, which only a *detection that never demodulates* can
-    /// drive: a combination whose arms keep timing out is more likely a
-    /// different airframe than a dead one, so the survey tries it under the next
-    /// sync word and records that as its own row.
+    /// The sync rotation, which only a *detecting arm that never demodulates*
+    /// can drive: a combination whose arms keep timing out with no frame
+    /// artifacts at all is more likely a different airframe than a dead one,
+    /// so the survey tries it under the next sync word and records that as its
+    /// own row. An arm that latched partial decodes is the frequency skirt
+    /// (fact 44), not a sync question — the fine lattice answers that one.
     ///
     /// The sim's foreign-carrier hook is what makes this deterministic — CAD
-    /// answers busy, RX is handed nothing, and every arm ends in a timeout. The
-    /// baseline rows must *not* rotate: their `kind` claims no airframe, so
-    /// there is no guess to revise.
+    /// answers busy, RX is handed nothing (no artifacts either), and every arm
+    /// ends in a timeout. The baseline rows must *not* rotate: their `kind`
+    /// claims no airframe, so there is no guess to revise.
     #[test]
     fn a_combination_that_keeps_timing_out_is_retried_under_the_next_sync() {
         let tag = "survey-rotate-sim";
@@ -5866,7 +5920,8 @@ decode_ms = 200
             let cfg = cfg.clone();
             thread::spawn(move || survey_run_view(&cfg, stop, Some(view)))
         };
-        // The board has to be open before the carrier can be put on its channel.
+        // The board has to be open before the carrier can be put on its
+        // channel.
         assert!(
             until(|| air.set_channel_busy(0, true)),
             "the simulated board never opened"
@@ -5916,6 +5971,7 @@ decode_ms = 200
 
         air.set_channel_busy(0, false);
         stop.request();
+
         run.join()
             .expect("the survey loop exits on Stop")
             .expect("the survey loop returns Ok");
@@ -6021,7 +6077,7 @@ decode_ms = 3000
         assert!(
             until_ms(
                 || {
-                    if air.received(0).len() == parked && air.inject(0, &frame) {
+                    if air.received(0).len() == parked && air.inject_as(0, &frame, MT_AIRFRAME) {
                         parked += 1;
                     }
                     row(&view, 906_750_000, "meshtastic")
@@ -6033,26 +6089,42 @@ decode_ms = 3000
             view.survey_view()
         );
 
-        // The lattice: ±bw/4·k out to ±step/2 — for step 250/BW250 that is
-        // 906.625 … 906.875 from the 906.75 point, and the midpoint
-        // 906.875 (the air the trial could not demodulate) is a lattice
-        // point. It must appear as its own row and decode there.
+        // On sim the parked frame is consumed by exactly one RX arm, and
+        // the sorted lattice lets earlier points win the race — so WHICH
+        // fine point decodes is a scheduling artifact, not physics. What
+        // the mechanism guarantees (and what the sim can prove) is that a
+        // lattice-offset point — not the coarse point itself — decodes the
+        // air; on real air the true center demodulates (fact 44), which
+        // the air trial grades.
         assert!(
             until_ms(|| row(&view, 906_875_000, "meshtastic").is_some(), 30_000),
-            "the fine lattice never recorded the midpoint: frequencies {:?}",
+            "the fine lattice never recorded the midpoint: rows {:?}",
             view.survey_view()
                 .rows
                 .iter()
-                .map(|r| r.freq_hz)
+                .map(|r| (r.freq_hz, r.kind.clone(), r.hits, r.decoded))
                 .collect::<Vec<_>>()
         );
+        let fine_decoded = || {
+            view.survey_view()
+                .rows
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.freq_hz,
+                        906_625_000 | 906_687_500 | 906_812_500 | 906_875_000
+                    ) && r.decoded > 0
+                })
+                .count()
+        };
         assert!(
-            until_ms(
-                || row(&view, 906_875_000, "meshtastic").is_some_and(|r| r.decoded > 0),
-                30_000
-            ),
-            "the fine point never decoded the injected air: {:?}",
-            row(&view, 906_875_000, "meshtastic")
+            until_ms(|| fine_decoded() > 0, 30_000),
+            "no fine-lattice offset point ever decoded the injected air: {:?}",
+            view.survey_view()
+                .rows
+                .iter()
+                .map(|r| (r.freq_hz, r.kind.clone(), r.hits, r.decoded))
+                .collect::<Vec<_>>()
         );
         assert_eq!(air.tx_count(0), 0, "a survey run transmitted");
 

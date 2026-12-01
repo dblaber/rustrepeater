@@ -8,3 +8,4 @@ description = "Simulated SX1262 + shared air medium behind LoraBus: runs N radio
 [dependencies]
 rr-core.workspace = true
 rr-sx1262.workspace = true
+

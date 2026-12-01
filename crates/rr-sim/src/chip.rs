@@ -94,13 +94,53 @@ pub struct Airframe {
     pub invert_iq: bool,
 }
 
-/// A frame on the air, heading for one receiver.
+/// Can an arm whose modem settings are `arm` hear a frame riding `tag`?
+///
+/// CAD detection is the measured skirt — fact 44: 21 % hit rate at ±BW/2
+/// off-center, silence on any foreign SF/BW/CR/sync — while demodulation
+/// needs the center (zero full decodes at ±BW/2, and the survey's fine
+/// lattice is built so its farthest point sits within ±BW/4). `demod`
+/// picks the skirt: detection ±BW/2, a completed frame ±BW/4.
+pub(crate) fn hearable(tag: &Airframe, arm: &Airframe, demod: bool) -> bool {
+    if tag.sf != arm.sf
+        || tag.bw_khz != arm.bw_khz
+        || tag.cr != arm.cr
+        || tag.ldro != arm.ldro
+        || tag.sync_word != arm.sync_word
+        || tag.invert_iq != arm.invert_iq
+    {
+        return false;
+    }
+    let df = (i64::from(tag.freq_hz) - i64::from(arm.freq_hz)).abs();
+    let limit = if demod {
+        i64::from(arm.bw_khz) * 250
+    } else {
+        i64::from(arm.bw_khz) * 500
+    };
+    df <= limit
+}
+/// A frame on the air, heading for one receiver. `airframe` is the *sender's*
+/// modem settings, frozen when the harness parked the frame: a real SF7/250
+/// arm cannot demodulate an SF11/250 frame, so a park must not deliver to one
+/// — and a CAD probe on a foreign combination must not detect it (fact 44's
+/// measured cross-combo blindness).
 #[derive(Debug, Clone)]
 struct InFlight {
     data: Vec<u8>,
+    airframe: Airframe,
     arrive: Instant,
     rssi_dbm: i8,
     snr_db: f64,
+}
+
+/// A parked frame and the airframe it rides. A bare `Vec<u8>` let any arm —
+/// including the energy map's SF7/250 level-sample arms and the baseline's
+/// MeshCore-sync arms — consume an MT-shaped park, which is exactly what no
+/// real radio can do.
+#[derive(Debug, Clone)]
+struct Parked {
+    data: Vec<u8>,
+    airframe: Airframe,
 }
 
 /// What `GetRxBufferStatus`/`GetPacketStatus` report after an RX-Done.
@@ -186,8 +226,12 @@ pub(crate) struct Node {
     /// Frames already on the air heading for us, in arrival order.
     inbound: VecDeque<InFlight>,
     /// Frames parked by [`crate::Medium::inject`]: delivered the next time this
-    /// node arms an RX window, which is what makes a test deterministic.
-    queued: VecDeque<Vec<u8>>,
+    /// node arms an RX window *whose modem settings match the park's airframe*
+    /// — the park rides the sender's settings, frozen at inject time, and a
+    /// mismatched arm (the energy map's SF7/250 level samples, a baseline's
+    /// foreign sync) neither receives nor detects it, exactly as a real radio
+    /// cannot demodulate a foreign airframe.
+    queued: VecDeque<Parked>,
     rx_info: Option<RxInfo>,
 
     // --- observables for the harness ---
@@ -372,15 +416,22 @@ impl Node {
     /// two ways: a node already sitting in RX hears it after the frame's own
     /// airtime (computed with the *receiver's* modem settings, because that is
     /// what it takes to demodulate it), and a node that is not hears it the next
-    /// time it arms an RX window.
-    pub fn put_on_air(&mut self, frame: Vec<u8>, now: Instant, speed: f64) {
+    /// time it arms an RX window. Either way the park rides the `airframe` the
+    /// harness froze at inject time, and an arm whose modem settings differ
+    /// from it neither receives nor detects — a real SF7/250 arm cannot
+    /// demodulate an SF11/250 frame.
+    pub fn put_on_air(&mut self, frame: Vec<u8>, airframe: Airframe, now: Instant, speed: f64) {
         if self.mode != Mode::Rx {
-            self.queued.push_back(frame);
+            self.queued.push_back(Parked {
+                data: frame,
+                airframe,
+            });
             return;
         }
         let airtime = self.airtime(frame.len());
         self.inbound.push_back(InFlight {
             data: frame,
+            airframe,
             arrive: now + Duration::from_secs_f64(airtime.as_secs_f64() / speed),
             rssi_dbm: RX_RSSI_DBM,
             snr_db: RX_SNR_DB,
@@ -437,6 +488,33 @@ impl Node {
                 // the frame parked; a real re-arm clears the flag.
                 break;
             }
+            if !hearable(&f.airframe, &self.airframe(), true) {
+                if hearable(&f.airframe, &self.airframe(), false) {
+                    // Inside CAD's detection skirt but outside demodulation's:
+                    // fact 44's measured signature — the preamble is heard, the
+                    // frame never completes. The chip latches the preamble and
+                    // a header error, puts nothing in the buffer, and the frame
+                    // goes back to the park for an arm that can demodulate it —
+                    // the harness hook, not a physical model.
+                    let f = self.inbound.pop_front().expect("front checked above");
+                    self.irq |= IRQ_SYNC_WORD_VALID | IRQ_HEADER_VALID | IRQ_HEADER_ERROR;
+                    self.queued.push_back(Parked {
+                        data: f.data,
+                        airframe: f.airframe,
+                    });
+                    continue;
+                }
+                // The settings changed between push and arrival (a survey run
+                // re-tunes mid-frame): the frame goes back to the park for an
+                // arm that can demodulate it — the harness hook, not a
+                // physical model, and the same rule the park itself obeys.
+                let f = self.inbound.pop_front().expect("front checked above");
+                self.queued.push_back(Parked {
+                    data: f.data,
+                    airframe: f.airframe,
+                });
+                continue;
+            }
             let f = self.inbound.pop_front().expect("front checked above");
             let ptr = self.rx_base as usize;
             let end = (ptr + f.data.len()).min(BUF_LEN);
@@ -463,10 +541,18 @@ impl Node {
                     // detection instead, so a frame that has already started is
                     // allowed to finish — that is what lets a scanner arm an
                     // eight-symbol probe window and still hear a 255-byte frame.
-                    // A false alarm (nothing in the air) still expires cheaply,
-                    // which is the other half of why that is affordable.
+                    // The preamble is audible the moment the park exists, not
+                    // only when the frame has arrived, so a queued park holds
+                    // the window too. A false alarm (nothing in the air) still
+                    // expires cheaply, which is the other half of why that is
+                    // affordable.
                     self.rx_timeout = None;
-                    if !(self.stop_rx_timer_on_preamble && !self.inbound.is_empty()) {
+                    let preamble_audible = !self.inbound.is_empty()
+                        || self
+                            .queued
+                            .iter()
+                            .any(|p| hearable(&p.airframe, &self.airframe(), false));
+                    if !(self.stop_rx_timer_on_preamble && preamble_audible) {
                         self.mode = Mode::StandbyRc;
                         // The clone glues stray bits onto a timeout (fact 10); the
                         // sim stays clean, because a harness that tolerates a messy
@@ -495,17 +581,36 @@ impl Node {
             let s = u64::from(timeout_ticks) as f64 * 15.625e-6;
             Some(now + Duration::from_secs_f64(s / speed))
         };
-        if let Some(data) = self.queued.pop_front() {
+        // Pull every park the arm can at least hear the preamble of (the
+        // CAD skirt); a foreign park stays queued for an arm that can
+        // actually demodulate it. The tick's delivery decides how much of
+        // a skirt pull completes — the full frame inside demodulation's
+        // skirt, fact 44's header-error artifact outside it.
+        let mine = self.airframe();
+        let mut pulled: Vec<Parked> = Vec::new();
+        while let Some(p) = self.queued.front() {
+            if hearable(&p.airframe, &mine, false) {
+                pulled.push(self.queued.pop_front().expect("front checked"));
+            } else {
+                break;
+            }
+        }
+        for Parked { data, airframe } in pulled {
             // A parked frame is heard from its first symbol, as if we had been
             // armed for its whole preamble — and it still takes its own airtime
             // to complete, computed with the *receiver's* modem settings. Handing
             // it over the instant RX was armed would let a listener pass the
             // "no packet completes before the shortest frame" gate (fact 10's
-            // glue bound) on a frame that never had time to exist.
+            // glue bound) on a frame that never had time to exist. The park
+            // keeps its OWN airframe through the pull: the delivery rule
+            // compares the frame's airframe against the arm's, which is the
+            // whole point of tagging — stamping the receiver's airframe here
+            // made every pull a full delivery and unmade fact 44's skirt.
             let airtime = self.airtime(data.len());
             self.inbound.push_back(InFlight {
                 arrive: now + Duration::from_secs_f64(airtime.as_secs_f64() / speed),
                 data,
+                airframe,
                 rssi_dbm: RX_RSSI_DBM,
                 snr_db: RX_SNR_DB,
             });
@@ -692,12 +797,17 @@ pub(crate) fn command(
             // resolves after the programmed symbol count. Detection is the
             // physical question the bench asked: is there activity on this
             // airframe? A frame the harness injected *for us* counts, and so
-            // does a peer that is mid-transmit on a matching airframe.
+            // does a peer that is mid-transmit on a matching airframe. A park
+            // on a foreign airframe does not: cross-combo CAD is blind on the
+            // bench (fact 44), and the same holds here.
             let airframe = nodes.get(node).map(Node::airframe);
             let (symbols, exit, timeout_ticks) = nodes.get(node).map_or((0, 0, 0), |n| {
                 (n.cad_symbols, n.cad_exit, n.cad_timeout_ticks)
             });
-            let queued = nodes.get(node).is_some_and(|n| !n.queued.is_empty());
+            let queued = match (nodes.get(node), airframe) {
+                (Some(n), Some(a)) => n.queued.iter().any(|p| hearable(&p.airframe, &a, false)),
+                _ => false,
+            };
             let foreign = nodes.get(node).is_some_and(|n| n.channel_busy);
             let peer_tx = nodes.iter().enumerate().any(|(i, p)| {
                 i != node
@@ -835,6 +945,7 @@ fn transmit(nodes: &mut [Node], node: usize, now: Instant, speed: f64) {
         }
         peer.inbound.push_back(InFlight {
             data: payload.clone(),
+            airframe: frame,
             arrive,
             rssi_dbm: RX_RSSI_DBM,
             snr_db: RX_SNR_DB,

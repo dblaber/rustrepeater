@@ -2552,16 +2552,20 @@ fn probe_rssi_sweep<B: LoraBus>(radio: &mut Sx1262<B>) {
 /// the quiet control (a pure noise measurement) and re-checks the target
 /// air at one stricter value, so real frames surviving the threshold show
 /// up as target ≫ quiet at the same detPeak. Returns
-/// (quiet@13, quiet@22, target@19, quiet@19).
+/// (quiet@13, quiet@22, target@19, quiet@19) and the target-side curve at
+/// sf+13/16/19 — the survey's lever was calibrated on quiet air alone, and
+/// the off-center sensitivity it costs is exactly what a coarse grid lives
+/// or dies by.
 fn probe_det_peak<B: LoraBus>(
     radio: &mut Sx1262<B>,
     target_hz: u32,
     quiet_hz: u32,
     secs: u64,
-) -> (f64, f64, f64, f64) {
+) -> (f64, f64, f64, f64, f64, Vec<(u8, f64)>) {
     let sf = 11u8;
     let bw = 250u32;
     let mut q13 = 0.0;
+    let mut q16 = 0.0;
     let mut q19 = 0.0;
     let mut q22 = 0.0;
     for add in [13u8, 16, 19, 22] {
@@ -2580,6 +2584,7 @@ fn probe_det_peak<B: LoraBus>(
         match add {
             13 => q13 = frac,
             19 => q19 = frac,
+            16 => q16 = frac,
             22 => q22 = frac,
             _ => {}
         }
@@ -2596,10 +2601,25 @@ fn probe_det_peak<B: LoraBus>(
         "  target detPeak={} (sf+19): {hits} hits / {done} CAD_DONE → {t19:.1}% (does a stricter threshold still see the busy air?)",
         sf.saturating_add(19)
     );
-    (q13, q22, t19, q19)
+    let mut t_curve = Vec::new();
+    for add in [13u8, 16, 19] {
+        let (mut done, mut hits) = (0u64, 0u64);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let (d, dn, _c) = scan_visit(radio, target_hz, sf, bw, sf.saturating_add(add));
+            done += u64::from(dn);
+            hits += u64::from(d);
+        }
+        let frac = hits as f64 / done.max(1) as f64 * 100.0;
+        println!(
+            "  target detPeak={} (sf+{add}): {hits} hits / {done} CAD_DONE → {frac:.1}%",
+            sf.saturating_add(add)
+        );
+        t_curve.push((add, frac));
+    }
+    (q13, q22, t19, q19, q16, t_curve)
 }
 
-/// Answers, on this hardware, for the wide survey scanner's grid design:
 /// does CAD detect its own air (control), does it fire on frames already
 /// in progress (payload vs preamble-only), does a cross-SF/cross-BW probe
 /// see a different combo's traffic (whether the 18-combo grid collapses),
@@ -2697,7 +2717,7 @@ fn probe_scan_feasibility<B: LoraBus>(radio: &mut Sx1262<B>) {
             }
         }
     }
-    let (q13, q22, t19, q19) = probe_det_peak(radio, target_hz, quiet_hz, secs(30));
+    let (q13, q22, t19, q19, q16, t_curve) = probe_det_peak(radio, target_hz, quiet_hz, secs(30));
     probe_rssi_sweep(radio);
     println!("\n== answers the survey grid needs ==");
     step(
@@ -2735,6 +2755,26 @@ fn probe_scan_feasibility<B: LoraBus>(radio: &mut Sx1262<B>) {
         println!(
             "[SKIP] detPeak sf+19 vs the busy air: not measurable — the control phase saw \
              no real frames, so the air may have been quiet during the sweep (fact 21)"
+        );
+    }
+    if ctl_ok {
+        let t13 = t_curve.iter().find(|(a, _)| *a == 13).map(|(_, f)| *f);
+        let t16 = t_curve.iter().find(|(a, _)| *a == 16).map(|(_, f)| *f);
+        println!(
+            "  detPeak target curve: sf+13 = {}  sf+16 (survey lever) = {}  sf+19 = {t19:.1}%",
+            t13.map_or("?".into(), |f| format!("{f:.1}%")),
+            t16.map_or("?".into(), |f| format!("{f:.1}%"))
+        );
+        if let (Some(t), _) = (t16, q16) {
+            step(
+                "the survey's lever (sf+16) still sees this air ≫ its own quiet floor at the same detPeak",
+                t > q16 * 2.0,
+            );
+        }
+    } else {
+        println!(
+            "[SKIP] detPeak target curve: not measurable — the control phase saw no real frames \
+             (fact 21: silence is not evidence)"
         );
     }
     println!(
