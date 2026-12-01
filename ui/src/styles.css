@@ -298,7 +298,7 @@ label.field { display: flex; flex-direction: column; gap: 6px; color: var(--mute
 
 /* ── Event console ─────────────────────────────────────────────────────── */
 
-.console-wrap { display: flex; flex-direction: column; gap: 12px; }
+.console-wrap { display: flex; flex-direction: column; gap: 12px; min-height: calc(100vh - 88px); }
 .console-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .kind-chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .kind-chip {
@@ -314,7 +314,7 @@ label.field { display: flex; flex-direction: column; gap: 6px; color: var(--mute
 
 .event-list {
   background: #0d131d; border: 1px solid var(--border); border-radius: var(--radius);
-  height: calc(100vh - 330px); min-height: 320px; overflow-y: auto;
+  flex: 1 1 0; min-height: 240px; overflow-y: auto;
   font-family: var(--mono); font-size: 12.5px; line-height: 1.7;
   padding: 8px 0;
 }
@@ -452,7 +452,7 @@ table.data .mono { font-family: var(--mono); }
 @media (max-width: 760px) {
   .sidebar { display: none; }
   .main-inner { padding: 18px 16px 50px; }
-  .event-list { height: calc(100vh - 250px); }
+  .console-wrap { min-height: calc(100vh - 68px); }
 }
 
 /* ── Slots: structured editor + preview + apply ───────────────────── */

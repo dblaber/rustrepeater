@@ -6,6 +6,7 @@ import { useToken } from "../context/TokenContext";
 import { getNoise } from "../api";
 import { NoiseBrief } from "./NoisePanel";
 import { formatNumber, relative } from "../format";
+import { isOnAirKind, isRxKind, liveRows, tally } from "../live";
 import "../styles/activity.css";
 // The brief's own classes live with the panel it is the compact half of; the
 // import is here as well so this component carries the styles it renders.
@@ -27,29 +28,10 @@ const TRAIL = 24;
  * with its dwell or its frame, whichever comes first. */
 const LIT_S = 2;
 
-/** A frame the radio heard: the PHY hit and the decrypt that came out of it. */
-const isRx = (kind: string) => kind.startsWith("rx-") || kind.startsWith("dec-");
-
 /**
- * A frame this radio actually put on the air — which is a narrower set than the
- * kinds that *look* like transmitting:
- *
- * - `tx` is the on-air receipt (`on air slot … mode=… irq=…`), the moment the
- *   queued frame left, and the only kind logged for a relay.
- * - `mc-adv` and `nodeinfo` are the two identity broadcasts, logged only on the
- *   `Ok` arm of `emit_frame`, so the frame is on air when they appear. A repeater
- *   that announces itself has to be seen to do it: an advert the operator cannot
- *   see a lamp light for is indistinguishable from one that never left.
- * - `tx-mt`/`tx-mc`/`bridge` are the *decision* to forward (`mc fwd`, `bridge ->
- *   slot`) and include the lines that decided NOT to send (`mc fwd skip`,
- *   `bridge drop`). `tx-err`, `tx-refused`, `mc-adv-err` and `nodeinfo-err` are
- *   attempts that failed. Lighting a lamp for any of those would make it lie, so
- *   none of them count here — the caption says so instead.
- *
- * A peer's copy of our frame arrives as `rx-mc` (we heard it), so it lights RX,
- * which is the truthful reading.
+ * What counts as heard, decoded and on the air is defined once, in `live.ts`:
+ * the events console tallies the same kinds, and the two must not drift apart.
  */
-const isTx = (kind: string) => kind === "tx" || kind === "mc-adv" || kind === "nodeinfo";
 
 /**
  * Live air activity: one lamp for what the radio hears, one for what we put on
@@ -80,25 +62,11 @@ export function AirActivity() {
   const noise = usePoll(() => getNoise(token), 10000, [token]);
 
   /** Frames that arrived while we were listening. History is not traffic. */
-  const live = useMemo(() => events.filter((e) => e.seq > liveFrom), [events, liveFrom]);
+  const live = useMemo(() => liveRows(events, liveFrom), [events, liveFrom]);
 
   const totals = useMemo(() => {
-    let heard = 0;
-    let decoded = 0;
-    let sent = 0;
-    let lastRx = 0;
-    let lastTx = 0;
-    for (const e of live) {
-      if (isRx(e.kind)) {
-        if (e.kind.startsWith("dec-")) decoded += 1;
-        else heard += 1;
-        if (e.ts > lastRx) lastRx = e.ts;
-      } else if (isTx(e.kind)) {
-        sent += 1;
-        if (e.ts > lastTx) lastTx = e.ts;
-      }
-    }
-    return { heard, decoded, sent, lastRx, lastTx };
+    const t = tally(live);
+    return { heard: t.heard, decoded: t.decoded, sent: t.onAir, lastRx: t.lastHeard, lastTx: t.lastOnAir };
   }, [live]);
 
   // Oldest-last walking backwards, then reversed: newest at the right edge.
@@ -106,8 +74,8 @@ export function AirActivity() {
     const marks: Array<"rx" | "tx"> = [];
     for (let i = live.length - 1; i >= 0 && marks.length < TRAIL; i -= 1) {
       const kind = live[i].kind;
-      if (isRx(kind)) marks.push("rx");
-      else if (isTx(kind)) marks.push("tx");
+      if (isRxKind(kind)) marks.push("rx");
+      else if (isOnAirKind(kind)) marks.push("tx");
     }
     return marks.reverse();
   }, [live]);

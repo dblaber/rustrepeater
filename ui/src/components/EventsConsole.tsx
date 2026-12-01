@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Trash2,
   RefreshCw,
@@ -9,9 +9,12 @@ import {
 } from "lucide-react";
 import { useEvents } from "../hooks/useEvents";
 import { useFollowScroll, countUnseen } from "../hooks/useFollowScroll";
-import { clock, splitEventLine } from "../format";
+import { useNow } from "../hooks/useNow";
+import { clock, formatNumber, relative, splitEventLine, uptime } from "../format";
+import { cadence, liveRows, tally, type Cadence } from "../live";
 import type { LogEvent } from "../api";
 import { PageTitle } from "./PageTitle";
+import "../styles/events.css";
 
 /**
  * Console event kinds, grouped the way the operator reads them: what came in,
@@ -45,6 +48,11 @@ const groupOf = (kind: string) => KIND_GROUP.get(kind) ?? "phy";
 export function EventsConsole() {
   const { status, events, lagged, truncated, resync, clear, cursor } = useEvents();
   const [activeGroups, setActiveGroups] = useState<Set<string>>(new Set());
+
+  // Bumping this remounts the live strip, so Clear restarts its clock and tally
+  // with the buffer it emptied: a counter that outlived the rows would claim
+  // traffic the page no longer shows.
+  const [sessionKey, setSessionKey] = useState(0);
 
   const groupCounts = useMemo(() => {
     const m = new Map<string, number>();
@@ -84,16 +92,21 @@ export function EventsConsole() {
         help={
           <>
             <p>
-              Following is scroll-derived: the view is pinned to the newest event while it is at the
-              bottom and parks when you scroll up.
+              The strip above counts what has reached <em>this page</em> since it opened: counters,
+              rate and the arrival plot include live rows only. The REST seed and the tail the daemon
+              restored from <code>[state]</code> are history, so they stay out — the list below can
+              carry rows the strip never counts.
             </p>
             <p>
-              Clear hides what is already here; re-sync pulls whatever the stream missed. Counts
-              below are the rows on screen, not the daemon's totals.
+              Following is scroll-derived: the view is pinned to the newest event while it is at the
+              bottom and parks when you scroll up. Clear hides what is already here and restarts the
+              strip&rsquo;s clock; re-sync pulls whatever the stream missed. The chip counts are the
+              rows currently in the list, not the daemon&rsquo;s totals.
             </p>
           </>
         }
       />
+      <ConsoleLive key={sessionKey} />
       <div className="console-toolbar">
         <div className="kind-chips">
           {KIND_GROUPS.map((g) => (
@@ -145,7 +158,15 @@ export function EventsConsole() {
           >
             <RefreshCw size={14} />
           </button>
-          <button type="button" className="btn sm ghost" onClick={clear} title="hide the buffer">
+          <button
+            type="button"
+            className="btn sm ghost"
+            onClick={() => {
+              clear();
+              setSessionKey((n) => n + 1);
+            }}
+            title="hide the buffer and restart the live strip"
+          >
             <Trash2 size={14} />
           </button>
         </div>
@@ -208,4 +229,163 @@ export function EventsConsole() {
       </div>
     </div>
   );
+}
+
+/**
+ * What has reached this page since it opened, and what arrived when.
+ *
+ * This is deliberately *not* the daemon's totals: it is a reader's tally of the
+ * live fan-out, so it starts empty on every open, drops the history the buffer
+ * was seeded with, and is restarted by Clear. It exists because a log that only
+ * appends gives no sense of cadence — the numbers and the arrival plot are the
+ * honest way to show the page is still hearing the daemon.
+ */
+function ConsoleLive() {
+  const { status, events, liveFrom } = useEvents();
+  const now = useNow();
+  const openedAt = useRef(Math.floor(Date.now() / 1000)).current;
+  const live = useMemo(() => liveRows(events, liveFrom), [events, liveFrom]);
+  const t = useMemo(() => tally(live), [live]);
+  const cad = useMemo(() => cadence(live), [live]);
+  const elapsed = Math.max(1, now - openedAt);
+  const history = events.length - live.length;
+  const perMin = Math.round((t.rows / elapsed) * 60 * 10) / 10;
+  const streaming = status === "live";
+  const link = streaming ? "live" : status === "connecting" ? "" : "offline";
+  const word = streaming ? "listening" : status === "connecting" ? "connecting" : "reconnecting";
+  const decodedNote = t.decoded
+    ? `${formatNumber(t.decoded)} of ${formatNumber(t.heard)} heard`
+    : t.heard
+      ? "nothing read yet"
+      : "no frames yet";
+
+  return (
+    <section className="console-live card" aria-label="Live totals since this page opened">
+      <div className="live-bar">
+        <span className={`live-dot${link ? ` ${link}` : ""}`}>
+          <span className="pulse" aria-hidden="true" />
+          {word}
+        </span>
+        <span className="live-since">
+          counting since <b>{clock(openedAt)}</b> · {uptime(openedAt, now)}
+        </span>
+        <span className="live-seed">
+          {history > 0
+            ? `${formatNumber(history)} earlier row${history === 1 ? "" : "s"} in the list are history, not counted`
+            : "no history in the list"}
+        </span>
+        <span className="live-last">
+          {t.lastRow ? `last row ${relative(t.lastRow, now)}` : "waiting for the first live row"}
+        </span>
+      </div>
+
+      <div className="live-body">
+        <div className="live-cells">
+          <Cell k="events" v={formatNumber(t.rows)} n={t.rows ? `${perMin} / min` : "none yet"} />
+          <Cell
+            k="heard"
+            v={formatNumber(t.heard)}
+            n={t.heard ? `last ${relative(t.lastHeard, now)}` : "none yet"}
+          />
+          <Cell k="decoded" v={formatNumber(t.decoded)} n={decodedNote} />
+          <Cell
+            k="on air"
+            v={formatNumber(t.onAir)}
+            tone="teal"
+            n={t.onAir ? `last ${relative(t.lastOnAir, now)}` : "nothing sent yet"}
+          />
+          <Cell
+            k="failed"
+            v={formatNumber(t.failed)}
+            tone={t.failed ? "red" : undefined}
+            n={t.failed ? `last ${relative(t.lastFailed, now)}` : "no refused attempt"}
+          />
+        </div>
+
+        <div className="live-cadence">
+          <div className="live-cap">
+            <span>arrivals since the page opened</span>
+            <span className="live-cap-note">
+              {cad
+                ? `${formatNumber(t.rows)} row${t.rows === 1 ? "" : "s"} · each column ${columnWidth(cad.seconds)}`
+                : "nothing to draw"}
+            </span>
+          </div>
+          {cad ? (
+            <>
+              <Spark data={cad} />
+              <div className="live-axis">
+                <span>{clock(cad.from)}</span>
+                <span>{clock(cad.from + cad.span - 1)}</span>
+              </div>
+            </>
+          ) : (
+            <div className="live-quiet">
+              No live rows yet — everything in the list below is history the daemon had already logged.
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function Cell({ k, v, n, tone }: {
+  k: string;
+  v: string;
+  n: string;
+  tone?: "teal" | "red";
+}) {
+  return (
+    <div className="live-cell">
+      <span className="k">{k}</span>
+      <span className={`v${tone ? ` ${tone}` : ""}`}>{v}</span>
+      <span className="n">{n}</span>
+    </div>
+  );
+}
+
+const SPARK_W = 480;
+const SPARK_H = 44;
+
+function Spark({ data }: { data: Cadence }) {
+  const n = data.counts.length;
+  const colW = SPARK_W / n;
+  const barW = Math.max(1, Math.min(colW, colW * 0.72));
+  const usable = SPARK_H - 3;
+  const barHeight = (v: number) => Math.max(1, Math.round((v / Math.max(1, data.peak)) * usable));
+  const total = data.counts.reduce((a, b) => a + b, 0);
+
+  return (
+    <svg
+      className="spark"
+      viewBox={`0 0 ${SPARK_W} ${SPARK_H}`}
+      preserveAspectRatio="none"
+      role="img"
+      aria-label={`${formatNumber(total)} live rows in ${n} columns, peak ${data.peak} per column`}
+    >
+      <line className="rule" x1="0" y1={SPARK_H - 1} x2={SPARK_W} y2={SPARK_H - 1} />
+      {data.counts.map((count, i) => {
+        if (!count) return null;
+        const h = barHeight(count);
+        return (
+          <rect
+            key={i}
+            className="spark-bar"
+            x={i * colW + (colW - barW) / 2}
+            y={SPARK_H - 1 - h}
+            width={barW}
+            height={h}
+          />
+        );
+      })}
+    </svg>
+  );
+}
+
+/** A column's width in the unit a human reads it in, not a raw second count. */
+function columnWidth(seconds: number): string {
+  if (seconds < 120) return `${seconds} s`;
+  if (seconds < 7200) return `${(seconds / 60).toFixed(seconds % 60 ? 1 : 0)} min`;
+  return `${(seconds / 3600).toFixed(1)} h`;
 }

@@ -625,6 +625,27 @@ picker over six keys and a direct-first checkbox that partitions on `hops === 0`
 rows: the console's old Pause kept its own frozen snapshot of the buffer, which is a
 second truth about what the daemon logged.
 
+**The console's live strip (2026-11-30, operator ask).** `/events` opens with
+five counters — `events` (with a per-minute rate), `heard` (`rx-*`), `decoded`
+(`dec-*`), `on air` (`tx`/`mc-adv`/`nodeinfo`, the receipt-only rule of fact 39)
+and `failed` (`tx-refused`, `tx-err`, `*-err`; attempts, never transmits) — plus
+an arrival plot. `ui/src/live.ts` is the single definition of those kinds and of
+the filter: `e.seq > liveFrom`, the same one `AirActivity` uses, so the REST
+seed, the WS backlog and the daemon's restored `[state]` tail are excluded, and
+the header says how many rows in the list are therefore history. The plot bins
+the live rows by **daemon** `ts` into at most 56 columns and prints each
+column's width and the peak; it never mixes in the client clock. Clear empties
+the buffer *and remounts* the strip, so the counters and their clock restart
+together; a page left open on a quiet air keeps ticking with zeros rather than
+inventing traffic. Layout moved from a `100vh - px` height to a flex column:
+`.console-wrap` fills the viewport minus its padding and `.event-list` is
+`flex: 1 1 0; min-height: 240px`, so the strip can wrap at 700 px without
+pushing the list off-screen. Browser-verified against a `backend = "sim"`
+daemon: three TX receipts made three bars and `events 3`; a reload seeded three
+rows and counted none of them; Clear reset to zero; the next two receipts were
+counted; a MeshCore send with no `[[mc_channels]]` table turned the
+`failed` cell red at 1.
+
 The `/slots` page is one edit surface. It holds the scan plan as structured
 drafts (the thirteen slot keys, optional keys absent not empty) in `localStorage`
 (`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
