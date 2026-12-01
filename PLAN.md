@@ -1159,7 +1159,14 @@ under it started 2026-11-24)*
   rotation (Meshtastic 0x24B4 / MeshCore-private 0x1424 / LoRaWAN-public
   0x3444) turns repeated undecodable hits into airframe identification.
   Verified offline on `rr-sim` (injected frame decoded, zero on-air
-  transmits); the on-air trial is the operator's next datum.
+  transmits); the on-air trial is the operator's next datum. The trial's
+  own finding then shaped the second tier: a coarse point half a bandwidth
+  off-center CAD-detects an air all day and demodulates nothing (the trial
+  sat on 906.75/907.0 with the MT air live at the 906.875 midpoint and
+  decoded zero), so a coarse row that keeps detecting earns a fine lattice
+  walk (offsets in `bw/4` out to ±step/2, the midpoint always a point) and
+  the energy map re-runs every few cycles as a second candidate source; rows
+  persist in `[state]` across bounded restarts.
 
 ## 5. Open questions (blocking further work)
 

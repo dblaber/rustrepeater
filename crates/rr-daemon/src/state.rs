@@ -32,6 +32,11 @@ pub struct StateFile {
     /// `[nodeinfo]` schedule, present only when announcing is on.
     #[serde(default)]
     pub nodeinfo: Option<NodeInfoState>,
+    /// `[survey]` rows, present once a survey run has visited anything. The
+    /// survey accumulates across bounded restarts, so the rows ride the same
+    /// file the rest of the loop's books ride.
+    #[serde(default)]
+    pub survey: Option<Vec<crate::server::SurveyRow>>,
 }
 
 /// What `[mc_advertise]` has to remember between runs.
@@ -141,6 +146,7 @@ mod tests {
                 last_id: 0x1234_5678,
                 next_epoch: 1_795_603_600,
             }),
+            survey: None,
             // The merged rows and the relay bytes ride beside the legacy array,
             // `flatten`ed into the same object: a file has `nodes` and `relays`,
             // not a nested `store` nobody asked for.
@@ -253,6 +259,7 @@ mod tests {
                 neighbours: vec![],
                 advert: None,
                 nodeinfo: None,
+                survey: None,
                 store: crate::neighbours::StoreState {
                     nodes: vec![crate::neighbours::NodeRow::new(
                         crate::neighbours::Neighbour {

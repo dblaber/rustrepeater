@@ -1271,6 +1271,18 @@ travels in every answer, and a page is expected to carry it beside the table —
 an operator reading the survey as a spectrum map would be reading a sampling
 artefact as a fact about the air.
 
+A coarse row that keeps detecting earns a **refinement tier**: the loop walks
+a fine lattice around it — offsets in `bw/4` steps out to ±`step/2`, which
+always contains the midpoint between two coarse points — and those points
+record their own rows. The measured reason (fact 44): a coarse point half a
+bandwidth off-center detects all day and demodulates nothing — the first
+trial sat on 906.75/907.0 with the MT air live at 906.875, the exact
+midpoint, and decoded zero. The energy map re-runs every few cycles as a
+second candidate source, so a narrow-band air the coarse grid is blind to
+still gets refined at every SF/bandwidth. Rows persist in `[state]` and a
+restarted run restores them: a survey accumulates across bounded runs
+rather than starting over every `--seconds`.
+
 ## Metrics — `GET /api/metrics?minutes=`
 
 The engine's counters, bucketed per minute, for as long as the ring is

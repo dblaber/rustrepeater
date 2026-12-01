@@ -1524,6 +1524,20 @@ All in PLAN.md §1.3; highlights that bite hardest:
     - The glue gate held under fire: 43 target-side arms on false alarms
       all landed as honest `t/o`, and the quiet side decoded **zero** in
       every phase — a quiet decode would have meant the gate leaked.
+    - **A coarse grid point can detect an air it cannot demodulate** (the
+      first trial's lesson, 2026-12-01): the survey sat on the 250 kHz-step
+      points 906.75/907.0 while the MT air's center sat at 906.875 — the
+      exact midpoint — and decoded **zero** across ten minutes of air the
+      `mt-listen` check proved live (3 frames/min). CAD detects through the
+      skirt (±BW/2 still answers), the demodulator does not. That is why the
+      engine survey grew the **refinement tier**: a coarse row that keeps
+      detecting (≥3 hits) or a frequency the energy map ranks ≥ floor+8 dB
+      earns a fine lattice walk — `bw/4` steps out to ±step/2, which always
+      contains the midpoint — and those points record their own rows. The
+      probe's own sweep labels knew this (`← MT air (off-center)` at
+      ±125 kHz); the survey had to learn it the hard way.
+    - Survey rows persist in `[state]` (`survey:` key) and a restarted run
+      restores them — a survey accumulates across bounded runs.
 
 ## The operator round of 2026-11-29 (five features)
 

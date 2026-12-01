@@ -1741,7 +1741,7 @@ impl Default for BusView {
 /// denominator the honesty note in `SurveyView` needs, because detection is
 /// probabilistic (one visit per cycle) and "zero hits" means "no detections
 /// while this run sampled it", never proof a frequency is empty.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SurveyRow {
     pub freq_hz: u32,
     pub sf: u8,
@@ -2291,6 +2291,23 @@ impl Shared {
             quiet_hz: st.quiet_hz,
             rows: st.rows.clone(),
             note: SURVEY_NOTE.to_string(),
+        }
+    }
+
+    /// Loads a previous run's survey rows into this one's table. The survey
+    /// accumulates across bounded restarts, so `flush_state` carries the rows
+    /// and this puts them back — find-or-push by the same (freq, sf, bw,
+    /// kind) key `note_survey_visit` uses, replacing a fresh run's empty row
+    /// with the file's counters.
+    pub fn restore_survey(&self, rows: Vec<SurveyRow>) {
+        let mut st = self.survey_state.lock().unwrap_or_else(|p| p.into_inner());
+        for r in rows {
+            match st.rows.iter_mut().find(|x| {
+                x.freq_hz == r.freq_hz && x.sf == r.sf && x.bw_khz == r.bw_khz && x.kind == r.kind
+            }) {
+                Some(x) => *x = r,
+                None => st.rows.push(r),
+            }
         }
     }
 

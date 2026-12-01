@@ -2053,6 +2053,7 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
             last_id: n.last_id,
             next_epoch: n.next_epoch,
         }),
+        survey: shared.map(|s| s.survey_view().rows),
     };
     if let Err(e) = crate::state::save(path, &st) {
         eprintln!("state save failed: {e}");
@@ -3591,6 +3592,22 @@ const SURVEY_SAMPLE_SETTLE_MS: u64 = 60;
 /// first question a bench log gets asked.
 const SURVEY_REPORT_S: u64 = 60;
 
+/// A coarse-grid row this many detections deep earns a decode attempt at the
+/// true center: the coarse grid can sit a half step away from a real air and
+/// CAD-detect it all day without ever demodulating it (measured on air — the
+/// trial decoded zero at 906.75/907.0 with the MT air live at 906.875, the
+/// exact midpoint between them).
+const SURVEY_REFINE_AFTER: u64 = 3;
+/// The energy map re-runs every this-many cycles: a narrow-band air the
+/// coarse grid is blind to (BW62.5 under a 250 kHz step) is still visible to
+/// the wideband level read, and its candidates need the fine lattice.
+const SURVEY_ENERGY_EVERY: u64 = 4;
+/// A frequency this far above the map's quietest sampled level is a
+/// refinement candidate.
+const SURVEY_ENERGY_DB: i16 = 8;
+/// The refinement pass visits at most this many loud frequencies per cycle.
+const SURVEY_LOUD_CAP: usize = 6;
+
 /// One point of the survey grid.
 struct SurveyTarget {
     freq_hz: u32,
@@ -3713,6 +3730,29 @@ fn survey_targets(sv: &crate::config::Survey) -> Vec<SurveyTarget> {
         })
         .map(|(f, sf, bw)| SurveyTarget::new(f, sf, bw))
         .collect()
+}
+
+/// The fine lattice around one coarse point: offsets in `bw/4` steps out to
+/// ±`step/2`, so a real air whose center sits anywhere between two coarse
+/// points has a lattice point within ±BW/4 of it — the farthest offset is
+/// still inside CAD's detection skirt, and the nearest one demodulates.
+fn survey_fine_offsets(step_hz: u64, bw_khz: u32) -> Vec<i64> {
+    let quarter = i64::from(bw_khz) * 250;
+    if quarter <= 0 {
+        return vec![0];
+    }
+    let n = ((step_hz / 2) as i64 / quarter).max(1);
+    (-n..=n).map(|k| k * quarter).collect()
+}
+
+/// The airframe label a sync word implies — the same mapping [`SurveyTarget`]
+/// carries, for points built outside the grid.
+fn survey_kind_of(sync_word: u16) -> &'static str {
+    SURVEY_SYNCS
+        .iter()
+        .find(|(w, _)| *w == sync_word)
+        .map(|(_, k)| *k)
+        .unwrap_or(SURVEY_SYNCS[1].1)
 }
 
 /// One CAD probe of a combination: retune, program the detector, and report
@@ -3960,6 +4000,43 @@ fn survey_scan(
     Some(listen)
 }
 
+/// The loop-side bookkeeping one completed listen earns, shared by the coarse
+/// walk and the refinement tier: the arm counters and, when a frame opened,
+/// the `rx-survey` log line. Rotation stays with the coarse walk — a fine
+/// point borrows its combination's sync family and does not move it.
+fn survey_note(
+    listen: &SurveyListen,
+    freq_hz: u32,
+    sf: u8,
+    bw_khz: u32,
+    arm_reads: &mut u64,
+    arm_rejected: &mut u64,
+    shared: &server::Shared,
+) {
+    *arm_reads += 1;
+    if listen.rssi_dbm.is_none() {
+        *arm_rejected += 1;
+    }
+    if listen.outcome == server::SurveyHitOutcome::Decoded {
+        if let Some((air, len)) = listen.decoded {
+            emit(
+                Some(shared),
+                "rx-survey",
+                format!(
+                    "survey: SF{}/{}k @ {} MHz {} hdr len={} rssi={} snr={}",
+                    sf,
+                    bw_khz,
+                    mhz(freq_hz),
+                    air,
+                    len,
+                    rssi_s(listen.frame_rssi),
+                    snr_s(listen.frame_snr4)
+                ),
+            );
+        }
+    }
+}
+
 /// Tier 0: one `GetRssiInst` sample per frequency, to order the grid.
 ///
 /// The energy map is SF-agnostic and cheap — the level at the front end does not
@@ -4023,7 +4100,7 @@ fn survey_restore(cfg: &Config, run: &mut Run, shared: &server::Shared) {
     let Some(path) = &cfg.state.path else {
         return;
     };
-    let st = crate::state::load(path);
+    let mut st = crate::state::load(path);
     let unix = unix_now();
     run.seen.restore(&st.seen, Instant::now(), unix);
     // The same two file shapes the relay loop reads: merged rows come back whole,
@@ -4050,6 +4127,10 @@ fn survey_restore(cfg: &Config, run: &mut Run, shared: &server::Shared) {
     }
     let events = st.log.len();
     shared.restore_log(st.log);
+    let survey_rows = st.survey.take().unwrap_or_default();
+    if !survey_rows.is_empty() {
+        shared.restore_survey(survey_rows);
+    }
     println!(
         "state restored from {path}: {} seen entries, {} neighbours, {} events (a survey \
          adds no traffic of its own — the books come back unchanged)",
@@ -4190,6 +4271,21 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.freq_hz.cmp(&b.freq_hz),
     });
+    // The refinement candidates the first map found; refreshed every few
+    // cycles below. A frequency standing above the map's quietest level is a
+    // candidate regardless of what the coarse CAD rows say — a narrow-band
+    // air under a wide step produces coarse rows that never detect at all.
+    let mut loud: std::collections::BTreeSet<u32> = map
+        .values()
+        .copied()
+        .min()
+        .map(|floor| {
+            map.iter()
+                .filter(|(_, d)| **d >= floor + SURVEY_ENERGY_DB)
+                .map(|(f, _)| *f)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let started = Instant::now();
     let mut last_report = started;
@@ -4251,28 +4347,15 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
             let (freq, sf, bw, kind) = (point.freq_hz, point.sf, point.bw_khz, point.kind);
             let listen = survey_scan(&mut radio, rxen, &shared, &point, symbols, sv.decode_ms);
             let Some(listen) = listen else { continue };
-            arm_reads += 1;
-            if listen.rssi_dbm.is_none() {
-                arm_rejected += 1;
-            }
-            if listen.outcome == server::SurveyHitOutcome::Decoded {
-                if let Some((air, len)) = listen.decoded {
-                    emit(
-                        Some(&shared),
-                        "rx-survey",
-                        format!(
-                            "survey: SF{}/{}k @ {} MHz {} hdr len={} rssi={} snr={}",
-                            sf,
-                            bw,
-                            mhz(freq),
-                            air,
-                            len,
-                            rssi_s(listen.frame_rssi),
-                            snr_s(listen.frame_snr4)
-                        ),
-                    );
-                }
-            }
+            survey_note(
+                &listen,
+                freq,
+                sf,
+                bw,
+                &mut arm_reads,
+                &mut arm_rejected,
+                &shared,
+            );
             // A miss does not reset this: the rotation answers *arms that produced
             // nothing*, and a combination that is never even detected has given the
             // sync word no evidence either way.
@@ -4331,6 +4414,89 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
             continue;
         }
         cycles += 1;
+
+        // ── Refinement tier ─────────────────────────────────────────────
+        // A coarse point can CAD-detect an air whose center it cannot
+        // demodulate: the first trial sat on 906.75/907.0 with the MT air
+        // live at 906.875 — the exact midpoint — and decoded zero. Two
+        // candidate sources feed the fine lattice: coarse rows that keep
+        // detecting (their own combination at their point), and the energy
+        // map (re-run every few cycles — a narrow-band air the coarse grid
+        // is blind to still stands out in the level read), which refines
+        // every combination at that frequency.
+        if cycles.is_multiple_of(SURVEY_ENERGY_EVERY) {
+            let freqs: Vec<u32> = targets
+                .iter()
+                .map(|t| t.freq_hz)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let map = survey_energy_map(&mut radio, rxen, &freqs, &stop);
+            if let Some(floor) = map.values().copied().min() {
+                loud = map
+                    .iter()
+                    .filter(|(_, d)| **d >= floor + SURVEY_ENERGY_DB)
+                    .map(|(f, _)| *f)
+                    .collect();
+            }
+        }
+        let mut fine: Vec<(u32, u8, u32)> = shared
+            .survey_view()
+            .rows
+            .iter()
+            .filter(|r| r.kind != SURVEY_BASELINE_KIND && r.hits >= SURVEY_REFINE_AFTER)
+            .map(|r| (r.freq_hz, r.sf, r.bw_khz))
+            .collect();
+        for &f in loud.iter().take(SURVEY_LOUD_CAP) {
+            for &(sf, bw) in &combos {
+                fine.push((f, sf, bw));
+            }
+        }
+        fine.sort_unstable();
+        fine.dedup();
+        for (f, sf, bw) in fine {
+            // The fine point borrows the coarse combination's sync family —
+            // its rotation state, not a fresh default.
+            let sync_word = targets
+                .iter()
+                .find(|t| t.freq_hz == f && t.sf == sf && t.bw_khz == bw)
+                .map(|t| t.sync_word())
+                .unwrap_or(SURVEY_SYNCS[1].0);
+            let kind = survey_kind_of(sync_word);
+            for off in survey_fine_offsets(u64::from(sv.step_khz) * 1000, bw) {
+                if stop.requested() || shared.stop_requested() {
+                    leaving = true;
+                    break;
+                }
+                let Some(freq) = u32::try_from(i64::from(f) + off).ok() else {
+                    continue;
+                };
+                let point = SurveyPoint {
+                    freq_hz: freq,
+                    sf,
+                    bw_khz: bw,
+                    sync_word,
+                    kind,
+                };
+                let Some(listen) =
+                    survey_scan(&mut radio, rxen, &shared, &point, symbols, sv.decode_ms)
+                else {
+                    continue;
+                };
+                survey_note(
+                    &listen,
+                    freq,
+                    sf,
+                    bw,
+                    &mut arm_reads,
+                    &mut arm_rejected,
+                    &shared,
+                );
+            }
+            if leaving {
+                break;
+            }
+        }
 
         if last_report.elapsed() >= Duration::from_secs(SURVEY_REPORT_S) {
             last_report = Instant::now();
@@ -5753,5 +5919,176 @@ decode_ms = 200
         run.join()
             .expect("the survey loop exits on Stop")
             .expect("the survey loop returns Ok");
+    }
+
+    /// The refinement tier and the books. A coarse grid point can CAD-detect
+    /// an air whose center it cannot demodulate — measured on air: the first
+    /// trial sat on 906.75/907.0 with the MT air live at 906.875, the exact
+    /// midpoint, and decoded zero across six cycles. When a coarse row keeps
+    /// detecting, the loop walks the fine lattice around it (`bw/4` steps out
+    /// to ±step/2, so the midpoint is always a lattice point) and those
+    /// points record their own rows.
+    ///
+    /// The sim cannot model the skirt physics — its parked frame is
+    /// frequency-blind, so the coarse point decodes too — so this test pins
+    /// the *mechanics*: the lattice's offset points appear as rows and
+    /// decode there, with the coarse point's own detection depth as the
+    /// trigger. The physics is fact 44's addendum, an air measurement.
+    ///
+    /// The second half is the persistence: `flush_state` carries the survey
+    /// rows and a restarted run restores them, because a survey accumulates
+    /// across bounded runs rather than starting over every `--seconds`.
+    #[test]
+    fn the_fine_lattice_records_its_own_rows_and_they_survive_a_restart() {
+        let tag = "survey-fine-sim";
+        let state = format!(
+            "{}/rr-survey-fine-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 1
+
+[state]
+path = "{state}"
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[survey]
+band = [906750000, 907000000]
+step_khz = 250
+sfs = [11]
+bws = [250]
+symbols = 2
+baseline_hz = 920000000
+decode_ms = 3000
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "fine-sim",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let air = rr_sim::medium(tag);
+        let run = {
+            let (cfg, stop, view) = (cfg.clone(), stop.clone(), view.clone());
+            thread::spawn(move || survey_run_view(&cfg, stop, Some(view)))
+        };
+        let row = |v: &std::sync::Arc<server::Shared>, freq: u32, kind: &str| {
+            v.survey_view()
+                .rows
+                .iter()
+                .find(|r| r.freq_hz == freq && r.kind == kind)
+                .cloned()
+        };
+
+        let mut frame = RadioHeader {
+            to: BROADCAST,
+            from: 0xDEAD_BEEF,
+            id: 0x1234_5678,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: 0x52,
+            next_hop: 0,
+            relay_node: 0,
+        }
+        .encode()
+        .to_vec();
+        frame.extend_from_slice(&[0xA5; 35]);
+
+        // Keep the air fed until the coarse point's row is three detections
+        // deep — the refinement threshold. Some copies land on the baseline's
+        // window instead (the sim parks one frame for the next RX arm
+        // wherever it falls); the loop re-offers until the target row has
+        // its three.
+        let mut parked = 0usize;
+        assert!(
+            until_ms(
+                || {
+                    if air.received(0).len() == parked && air.inject(0, &frame) {
+                        parked += 1;
+                    }
+                    row(&view, 906_750_000, "meshtastic")
+                        .is_some_and(|r| r.hits >= SURVEY_REFINE_AFTER)
+                },
+                60_000
+            ),
+            "the coarse row never reached the refinement threshold: {:?}",
+            view.survey_view()
+        );
+
+        // The lattice: ±bw/4·k out to ±step/2 — for step 250/BW250 that is
+        // 906.625 … 906.875 from the 906.75 point, and the midpoint
+        // 906.875 (the air the trial could not demodulate) is a lattice
+        // point. It must appear as its own row and decode there.
+        assert!(
+            until_ms(|| row(&view, 906_875_000, "meshtastic").is_some(), 30_000),
+            "the fine lattice never recorded the midpoint: frequencies {:?}",
+            view.survey_view()
+                .rows
+                .iter()
+                .map(|r| r.freq_hz)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            until_ms(
+                || row(&view, 906_875_000, "meshtastic").is_some_and(|r| r.decoded > 0),
+                30_000
+            ),
+            "the fine point never decoded the injected air: {:?}",
+            row(&view, 906_875_000, "meshtastic")
+        );
+        assert_eq!(air.tx_count(0), 0, "a survey run transmitted");
+
+        let before = row(&view, 906_750_000, "meshtastic").expect("coarse row");
+        stop.request();
+        run.join()
+            .expect("the survey loop exits on Stop")
+            .expect("the survey loop returns Ok");
+
+        // The restarted run restores the rows from the file and keeps
+        // counting on top of them.
+        let stop2 = Stop::default();
+        let view2 = std::sync::Arc::new(server::Shared::with_stop(
+            "fine-sim",
+            Vec::new(),
+            stop2.clone(),
+        ));
+        let run2 = {
+            let (cfg, stop2, view2) = (cfg.clone(), stop2.clone(), view2.clone());
+            thread::spawn(move || survey_run_view(&cfg, stop2, Some(view2)))
+        };
+        assert!(
+            until_ms(
+                || {
+                    row(&view2, 906_750_000, "meshtastic").is_some_and(|r| r.visits > before.visits)
+                },
+                30_000
+            ),
+            "the restored row did not survive the restart or keep counting: \
+             before {before:?}, now {:?}",
+            row(&view2, 906_750_000, "meshtastic")
+        );
+        stop2.request();
+        run2.join()
+            .expect("the second run exits on Stop")
+            .expect("the second run returns Ok");
+        std::fs::remove_file(&state).ok();
     }
 }
