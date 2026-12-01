@@ -275,7 +275,7 @@ held.
 
 ```json
 {"online":true,"ts":1764400000,"radio":"primary","client_id":"rustrepeater-primary",
- "monitor":false,"uptime_s":3721,
+ "monitor":false,"survey":false,"uptime_s":3721,
  "rx":412,"mc_raw":18,"mc_dup":9,"mc_fwd":3,"dup":77,"skip":0,"relayed":26,
  "tx_err":0,"crc_err":31,"budget_drops":0,"slot_switches":1860,
  "neighbours":13,"snoop_retained":5000,

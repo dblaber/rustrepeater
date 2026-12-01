@@ -1,0 +1,15 @@
+/* Slots page extras. The page's shared pieces — cards, chips, the sticky bar,
+   the add-slot button — live in styles.css; this file holds what only the
+   slots page renders. Colours are the tokens styles.css already defines;
+   this file invents none. */
+
+/* The restart control inside the apply notice. The write is already done, so
+   this is the one action that makes the run arm what the file says: it takes
+   the accent the Apply button uses and hugs the notice's right edge, staying
+   centred against text that wraps. While the restart is in flight the label,
+   not a colour, says what it is doing. */
+.restart-btn {
+  flex: none;
+  align-self: center;
+  margin-left: auto;
+}

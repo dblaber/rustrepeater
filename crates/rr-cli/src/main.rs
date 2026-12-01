@@ -25,7 +25,7 @@ rr-cli — one-shot MeshToad TX/RX tools (each run re-initialises the radio)
   RX  rr-cli mt-listen [flags]            Meshtastic slot    (alias: listen)
   RX  rr-cli mc-listen [flags]            MeshCore slot
       rr-cli listen --protocol <mt|mc>    same, explicit
-      rr-cli ctl <status|packets|nodes|send|shutdown>   the running daemon
+      rr-cli ctl <status|packets|nodes|send|restart|shutdown>  the running daemon
       rr-cli devices                      list radios + the flags that pick one
       rr-cli probe                        the same, and check each radio answers
 

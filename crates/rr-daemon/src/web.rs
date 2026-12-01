@@ -28,6 +28,7 @@ mod noise_api;
 mod openapi;
 mod packet_api;
 mod presets_api;
+mod scan_api;
 pub(crate) mod slots_api;
 mod snoop_api;
 
@@ -60,6 +61,11 @@ pub const ROUTES: &[(&str, Method)] = &[
     ("/api/nodes", Method::GET),
     ("/api/send", Method::POST),
     ("/api/shutdown", Method::POST),
+    // The cooperative restart, parked like `send` and `shutdown`: the loop
+    // exits at the top of its next iteration — state flush + MQTT goodbye —
+    // and the process re-execs itself with the same argv. The request itself
+    // never kills the process.
+    ("/api/restart", Method::POST),
     ("/api/events", Method::GET),
     // The snoop ring (structured per-frame capture, its own cursor) as a page
     // and as a stream, and the per-minute metric buckets. Readers only, like
@@ -76,6 +82,11 @@ pub const ROUTES: &[(&str, Method)] = &[
     // there is no "go and measure now" endpoint, because that would be this
     // thread doing radio work (see `web/noise_api.rs`).
     ("/api/noise", Method::GET),
+    // The survey run's table: what each frequency/SF/bandwidth combination
+    // has been sampled and heard. A reader of the rows the survey loop
+    // reports — the same rule as `/api/noise`, there is no "go and sample
+    // now" endpoint.
+    ("/api/scan", Method::GET),
     ("/api/config", Method::GET),
     ("/api/config/effective", Method::GET),
     ("/api/config/validate", Method::POST),
@@ -314,6 +325,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/nodes", get(nodes))
         .route("/send", post(send))
         .route("/shutdown", post(shutdown))
+        .route("/restart", post(restart))
         .route("/events", get(live::events))
         // The snoop ring: every heard frame as fields. Two routes, because the
         // page and the stream answer different questions (see
@@ -324,6 +336,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/snoop/packet/{seq}", get(packet_api::packet))
         .route("/metrics", get(metrics_api::metrics))
         .route("/noise", get(noise_api::noise))
+        .route("/scan", get(scan_api::scan))
         .route("/config", get(config_api::get_config))
         .route("/config/effective", get(config_api::effective))
         .route("/config/validate", post(config_api::validate))
@@ -563,7 +576,7 @@ fn reply(v: Value) -> Response {
     let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let status = match (ok, v.get("code").and_then(Value::as_str)) {
         (true, _) => StatusCode::OK,
-        (false, Some("monitor")) => StatusCode::CONFLICT,
+        (false, Some("monitor")) | (false, Some("survey")) => StatusCode::CONFLICT,
         (false, _) => StatusCode::BAD_REQUEST,
     };
     (status, Json(v)).into_response()
@@ -592,7 +605,13 @@ async fn index(
         "name": "rustrepeater",
         "version": env!("CARGO_PKG_VERSION"),
         "radio": api.shared.radio,
-        "mode": if api.shared.is_monitor() { "monitor" } else { "run" },
+        "mode": if api.shared.is_survey() {
+            "survey"
+        } else if api.shared.is_monitor() {
+            "monitor"
+        } else {
+            "run"
+        },
         "authenticated": api.token.is_some(),
         "routes": routes,
         "openapi": "/openapi.json",
@@ -704,6 +723,15 @@ async fn send(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response 
 /// state (Ctrl-C does not; see AGENTS "Commands").
 async fn shutdown(State(api): State<Arc<Api>>) -> Response {
     reply(server::dispatch(&api.shared, json!({"cmd": "shutdown"})))
+}
+
+/// `POST /api/restart` — parks the request like `send` and `shutdown`: the
+/// scan loop owns the radio, so the restart happens at the top of its next
+/// iteration — the loop exits cooperatively (state flush + MQTT goodbye) and
+/// the process re-execs itself with the same argv. The request itself never
+/// kills the process.
+async fn restart(State(api): State<Arc<Api>>) -> Response {
+    reply(server::dispatch(&api.shared, json!({"cmd": "restart"})))
 }
 
 #[cfg(test)]
@@ -967,6 +995,20 @@ cr = 5
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["data"]["stopping"], true);
         assert!(stop.requested());
+    }
+
+    #[tokio::test]
+    async fn restart_parks_the_request_for_the_loop() {
+        let shared = Arc::new(Shared::new("web", Vec::new()));
+        let c = cfg("");
+        let a = Arc::new(Api::new(shared.clone(), &c, None));
+        let (status, v) = post(a, "/api/restart", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["data"]["queued"], true);
+        assert!(shared.restart_requested());
+        // It parks the request; it does not stop the loop — the engine hook
+        // owns the exit, the flush and the re-exec.
+        assert!(!shared.stop_requested());
     }
 
     #[tokio::test]

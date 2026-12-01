@@ -16,8 +16,9 @@ usage: rr-cli ctl <cmd> [flags]
                            [--table] a column view instead of JSON
     send <text...>         queue a one-shot TX (executed between dwells)
                            [--protocol meshtastic|meshcore, default meshtastic]
-    shutdown               ask the daemon to finish its iteration and exit
-                           (state flushed; with a fabric, every radio stops)
+    restart                ask the daemon to restart itself on the file on disk
+                           (cooperative stop, then re-exec with the same argv;
+                           a fabric run refuses it — stop and start it instead)
   --port <n>              companion socket port               (default: 7789)";
 
 /// `ctl nodes --table`: the neighbour table as the question it answers — *who is
@@ -191,9 +192,12 @@ pub fn run() -> Result<()> {
             }
             req
         }
+        "restart" => json!({"cmd": "restart"}),
         "shutdown" => json!({"cmd": "shutdown"}),
         other => {
-            anyhow::bail!("unknown command {other:?} (status|packets|nodes|send|shutdown)\n{USAGE}")
+            anyhow::bail!(
+                "unknown command {other:?} (status|packets|nodes|send|restart|shutdown)\n{USAGE}"
+            )
         }
     };
     let resp = ask(port, &req)?;

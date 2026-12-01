@@ -7,7 +7,8 @@ plus a live stream, a config surface, and a machine-readable contract.
   from the same bind, when the binary carries it (see *The dashboard*). Route
   docs: `GET /openapi.json`.
 * **The scan loop owns the radio.** No handler touches the chip. Reads come from
-  the engine's published views; the two writes (`send`, `shutdown`) park a
+  the engine's published views; the three writes (`send`, `shutdown`,
+  `restart`) park a
   request the loop picks up between dwells. `POST /api/config/apply` writes the
   file and answers `restart_required` rather than pretending to retune a live
   run.
@@ -143,6 +144,7 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401 + WWW
 | `GET /api/snoop/packet/<seq>` (or `…/packet/latest`) | one heard frame unpacked as far as its bytes allow — the packet viewer's data; never decrypts, never touches the radio |
 | `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view and the `condition` block |
 | `GET /api/noise[?window_s=]` | the receiver's *own* background floor per slot (`GetRssiInst`), the gaps between frames it watched, and channel-occupancy estimates |
+| `GET /api/scan` | the RX-only survey run's table: one row per frequency/SF/bandwidth/airframe combination visited, with visit, hit and decode-outcome counts — zero hits means "this run sampled it and heard nothing", never proof the frequency is empty |
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
@@ -439,6 +441,11 @@ curl -s -X POST localhost:8080/api/send -H 'content-type: application/json' \
 # The cooperative stop: the run still flushes its state. So do SIGTERM and
 # Ctrl-C; a second signal is the one that skips it.
 curl -s -X POST localhost:8080/api/shutdown
+
+# The cooperative restart: parks the request; the loop exits at the top of
+# its next iteration (state flush + MQTT goodbye) and the process re-execs
+# itself with the same argv. A `[[radios]]` fabric run refuses it instead.
+curl -s -X POST localhost:8080/api/restart
 ```
 
 `send` accepts `meshtastic` (default) or `meshcore`. A monitor run answers
@@ -454,6 +461,15 @@ channel (same name and PSK #1). Any other name is refused (`code: "no_channel"`)
 armed, because the header hash is the name ⊕ key and the daemon cannot invent the
 missing half. With no `channel`, the configured row is used; with no `[channel]`
 table at all, the built-in `LongFast` row is the fallback.
+
+`restart` parks the request exactly like `send` and `shutdown`: the answer is
+immediate — `queued: true`, the radio's name and a note saying what happens
+next — and the request itself never kills the process. The scan loop acts on
+the parked flag at the top of its next iteration: a single-radio run exits
+cooperatively — state flush + MQTT goodbye — and the process re-execs itself
+with the same argv; a `[[radios]]` fabric run refuses it with a clear message
+instead of re-execing a process that serves every radio. Auth is like every
+other POST.
 
 ## Config endpoints
 
@@ -1216,6 +1232,45 @@ channel-occupancy measurement in the regulatory sense, and no field here claims 
 be one. `busy_pct` is **absent** when nothing was watched: "0 % busy" and "we did
 not look" are different answers, and only one of them is a fact about the air.
 
+## Survey run — `GET /api/scan`
+
+A survey run (`scan` mode) walks a set of frequency/SF/bandwidth combinations
+instead of the slot plan; the mode is opt-in by how the daemon was started,
+and `[survey]` holds its parameter set. This endpoint answers the table the
+survey loop has built. The loop owns the radio here too, so nothing samples
+on demand: a row is what the survey loop noticed on its own cycle.
+
+```sh
+curl -s localhost:8080/api/scan | jq '.data | {phase, targets, quiet_hz}'
+curl -s localhost:8080/api/scan | jq '.data.rows[]'
+```
+
+| key | meaning |
+| --- | --- |
+| `started` | unix seconds the survey began; `null` until the loop reports it |
+| `phase` | `idle` before the loop starts the survey, `scanning` after |
+| `targets` | how many (frequency, SF, bandwidth) combinations this run cycles through |
+| `quiet_hz` | the baseline frequency the run rests on between targets |
+| `rows[]` | one row per (frequency, SF, bandwidth, airframe) combination visited, in first-visit order |
+| `note` | the honesty caveat, repeated in every answer |
+
+A row counts what the loop did with one combination:
+
+| field | meaning |
+| --- | --- |
+| `visits` | every cycle the combination was sampled, hit or not |
+| `hits` | detections — something was on the air when we looked |
+| `decoded`, `crc_err`, `hdr_err`, `timeouts` | the decode attempt's verdict, one counter each; a hit that failed its CRC is still a hit |
+| `first_hit`, `last_hit` | epoch-ms of the first and newest detection |
+| `last_rssi_dbm` | the newest hit's level; `null` when that hit carried no measurement — never 0 |
+
+**Zero hits is not an empty frequency.** Detection is probabilistic and the
+run visits each combination once per cycle, so `hits: 0` means exactly and
+only "no detections were observed while this run sampled it". The same `note`
+travels in every answer, and a page is expected to carry it beside the table —
+an operator reading the survey as a spectrum map would be reading a sampling
+artefact as a fact about the air.
+
 ## Metrics — `GET /api/metrics?minutes=`
 
 The engine's counters, bucketed per minute, for as long as the ring is
@@ -1579,8 +1634,10 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
 
 * No live radio control: no tuning, no dwell changes, no CAD sweep. The loop
   owns the chip; a config change is a restart.
-* No active noise floor / RSSI sweep. An "RF survey" is the histogram of what
-  arriving frames measured — the honest version of that number.
+* No endpoint measures on demand. `/api/noise` answers what the loop noticed
+  while it was watching its slots, and the survey run (`GET /api/scan`) is a
+  mode the *loop* runs and reports after the fact — never something a request
+  can trigger mid-run.
 * No JWT, and no accounts. A single-tenant local daemon has no session to issue, so
   the plan's JWT is the documented deviation. What shipped instead is two shared
   credentials: the admin password (HTTP Basic, user `admin` or empty) and the bearer

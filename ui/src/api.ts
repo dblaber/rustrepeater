@@ -1593,3 +1593,21 @@ export async function getPacket(
     token,
   );
 }
+/* -------------------------------------------------------- daemon restart --- */
+
+/** The answer to `POST /api/restart` — the envelope `/api/shutdown` answers:
+ * the daemon parks the request, the scan loop exits cooperatively (state
+ * flush, MQTT goodbye), and the process re-execs itself with the same argv. */
+export interface RestartQueued {
+  queued: boolean;
+}
+
+/**
+ * Ask the daemon to restart itself. The HTTP connection and the `/api/events`
+ * websocket drop while the old process leaves, and the new one takes over the
+ * same port within a few seconds — so this reply alone proves nothing about
+ * the run that follows. Poll `getConfigState` until `matches_running` is true.
+ */
+export async function postRestart(token: string | null): Promise<RestartQueued> {
+  return post<RestartQueued>("/api/restart", null, token);
+}

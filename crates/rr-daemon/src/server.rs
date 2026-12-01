@@ -1733,6 +1733,85 @@ impl Default for BusView {
         }
     }
 }
+/// One (frequency, SF, bandwidth, airframe) combination the survey loop has
+/// visited, with what it heard there.
+///
+/// Counters are since the survey started, and `visits` counts every cycle the
+/// loop sampled the combination whether or not anything was heard — the
+/// denominator the honesty note in `SurveyView` needs, because detection is
+/// probabilistic (one visit per cycle) and "zero hits" means "no detections
+/// while this run sampled it", never proof a frequency is empty.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SurveyRow {
+    pub freq_hz: u32,
+    pub sf: u8,
+    pub bw_khz: u32,
+    /// The airframe label the loop gave the visit.
+    pub kind: String,
+    pub visits: u64,
+    /// Detections: something was on the air when we looked.
+    pub hits: u64,
+    /// Of the hits, the frames a channel actually opened.
+    pub decoded: u64,
+    /// Of the hits, frames that failed their CRC — still a signal on the air.
+    pub crc_err: u64,
+    pub hdr_err: u64,
+    /// Of the hits, listens that demodulated nothing.
+    pub timeouts: u64,
+    /// Epoch-ms of the first and newest detection — wall clock, the same
+    /// clock [`Stamp`] reads in seconds; survey visits burst inside one
+    /// second, which is why the finer unit.
+    pub first_hit: Option<u64>,
+    pub last_hit: Option<u64>,
+    /// The newest hit's level; `None` when that hit carried no measurement —
+    /// absent, never 0 dBm.
+    pub last_rssi_dbm: Option<i16>,
+}
+
+/// The whole `GET /api/scan` answer.
+///
+/// `phase` is "idle" until the loop starts the survey and "scanning" after;
+/// `note` repeats the honesty caveat in every answer, so a page can carry it
+/// without keeping its own copy of the rule.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SurveyView {
+    /// Unix seconds the survey started; `None` until the loop reports it.
+    pub started: Option<u64>,
+    pub phase: String,
+    /// How many (frequency, SF, bandwidth) combinations this run cycles
+    /// through.
+    pub targets: usize,
+    /// The baseline frequency (Hz) the run rests on between targets.
+    pub quiet_hz: u32,
+    pub rows: Vec<SurveyRow>,
+    pub note: String,
+}
+
+/// The verdict of one decode attempt after a detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurveyHitOutcome {
+    Decoded,
+    CrcErr,
+    HdrErr,
+    Timeout,
+}
+
+/// The honesty caveat, repeated verbatim in every [`SurveyView`].
+const SURVEY_NOTE: &str = "per-combo detection is probabilistic (one visit per cycle): a row \
+ with zero hits means no detections were observed while this run sampled it — never proof \
+ that a frequency is empty";
+
+/// The survey run's private state: when it started, what it walks, and the
+/// rows it has accumulated. Written by the survey loop, read by
+/// [`Shared::survey_view`].
+#[derive(Debug, Default)]
+struct SurveyState {
+    started: Option<u64>,
+    targets: usize,
+    quiet_hz: u32,
+    rows: Vec<SurveyRow>,
+}
 
 impl Shared {
     /// A page of the snoop ring honouring [`SnoopFilter`]. Returns the rows
@@ -1834,6 +1913,18 @@ pub struct Shared {
     /// a monitor that silently transmitted is a bug this project has already
     /// had once (see AGENTS "Commands").
     monitor: AtomicBool,
+    /// `scan` run mode: the loop is walking the survey table instead of the
+    /// slot plan. Like `monitor` this is a run fact the API states, and the
+    /// flag the `send` refusal keys on.
+    survey_run: AtomicBool,
+    /// Set by `restart`; the engine's loop-top hook owns the exit — it stops
+    /// the loop, flushes state, says goodbye on MQTT and re-execs the process
+    /// with the same argv. A parked request, never a signal: nothing here
+    /// kills the process, because the loop owns the radio and the restart has
+    /// to happen where the radio can be handed over cleanly.
+    restart: AtomicBool,
+    /// The survey run's table (see [`SurveyState`]).
+    survey_state: Mutex<SurveyState>,
     /// When set, [`crate::engine::emit`] skips its `println!` because the
     /// caller (the offline replay harness) prints the captured lines itself.
     quiet: AtomicBool,
@@ -2064,6 +2155,143 @@ impl Shared {
 
     pub fn is_monitor(&self) -> bool {
         self.monitor.load(Ordering::Relaxed)
+    }
+
+    pub fn set_survey(&self, survey: bool) {
+        self.survey_run.store(survey, Ordering::Relaxed);
+    }
+
+    pub fn is_survey(&self) -> bool {
+        self.survey_run.load(Ordering::Relaxed)
+    }
+
+    /// Park a restart request (the engine hook reads it at the top of its
+    /// loop).
+    pub fn park_restart(&self) {
+        self.restart.store(true, Ordering::Relaxed);
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(Ordering::Relaxed)
+    }
+
+    /// Clears a parked restart. Only the fabric refusal uses it: the message
+    /// answered the operator, and a flag that lingered would re-trigger the
+    /// refusal on every later loop iteration instead of resting.
+    pub fn clear_restart(&self) {
+        self.restart.store(false, Ordering::Relaxed);
+    }
+
+    /// The survey run started, or re-reported its shape: `targets` is the
+    /// number of (frequency, SF, bandwidth) combinations the loop walks, and
+    /// `quiet_hz` the baseline it rests on between them.
+    ///
+    /// Idempotent on purpose: the loop may call this at the top of every
+    /// iteration, so the first start stamp wins and rows accumulated so far
+    /// are kept — re-reporting the shape must not read as a new survey and
+    /// cannot wipe the table.
+    pub fn survey_start(&self, targets: usize, quiet_hz: u32) {
+        let mut st = self.survey_state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.started.is_none() {
+            st.started = Some(unix_now());
+        }
+        st.targets = targets;
+        st.quiet_hz = quiet_hz;
+    }
+
+    /// One visit of the survey loop to one (frequency, SF, bandwidth,
+    /// airframe) combination. The row is found or pushed keyed by the whole
+    /// tuple, so the same frequency under two bandwidths is two rows, not one.
+    ///
+    /// `visits` counts every visit, hit or not; a hit bumps `hits`, stamps
+    /// first/last and records the level the frame was heard at. An `outcome`
+    /// is the decode attempt's verdict and goes to its own counter: a hit
+    /// that failed its CRC is still a hit (something was on the air), which
+    /// is why the two counters exist side by side. A miss is not nothing
+    /// either — `Timeout` says the listen ran and demodulated nothing, which
+    /// is the row's evidence for "this run sampled it and heard nothing".
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the visit's signature is the loop's one call per combination; every \
+         argument is a distinct fact about the visit"
+    )]
+    pub fn note_survey_visit(
+        &self,
+        freq_hz: u32,
+        sf: u8,
+        bw_khz: u32,
+        kind: &str,
+        hit: bool,
+        rssi_dbm: Option<i16>,
+        outcome: Option<SurveyHitOutcome>,
+    ) {
+        let mut st = self.survey_state.lock().unwrap_or_else(|p| p.into_inner());
+        let row =
+            match st.rows.iter_mut().find(|r| {
+                r.freq_hz == freq_hz && r.sf == sf && r.bw_khz == bw_khz && r.kind == kind
+            }) {
+                Some(row) => row,
+                None => {
+                    st.rows.push(SurveyRow {
+                        freq_hz,
+                        sf,
+                        bw_khz,
+                        kind: kind.to_string(),
+                        visits: 0,
+                        hits: 0,
+                        decoded: 0,
+                        crc_err: 0,
+                        hdr_err: 0,
+                        timeouts: 0,
+                        first_hit: None,
+                        last_hit: None,
+                        last_rssi_dbm: None,
+                    });
+                    st.rows.last_mut().expect("row was just pushed")
+                }
+            };
+        row.visits += 1;
+        if hit {
+            row.hits += 1;
+            let ms = unix_now_ms();
+            if row.first_hit.is_none() {
+                row.first_hit = Some(ms);
+            }
+            row.last_hit = Some(ms);
+            // The last hit's level — `None` when that hit carried no
+            // measurement, stated rather than carried over from the hit
+            // before it.
+            row.last_rssi_dbm = rssi_dbm;
+        }
+        if let Some(outcome) = outcome {
+            match outcome {
+                SurveyHitOutcome::Decoded => row.decoded += 1,
+                SurveyHitOutcome::CrcErr => row.crc_err += 1,
+                SurveyHitOutcome::HdrErr => row.hdr_err += 1,
+                SurveyHitOutcome::Timeout => row.timeouts += 1,
+            }
+        }
+    }
+
+    /// The survey read: phase ("idle" until the loop starts the run, then
+    /// "scanning"), the target count, and the rows in first-visit order.
+    /// `note` repeats the honesty caveat in every answer, so a page can carry
+    /// it without keeping its own copy of the rule.
+    pub fn survey_view(&self) -> SurveyView {
+        let st = self.survey_state.lock().unwrap_or_else(|p| p.into_inner());
+        SurveyView {
+            started: st.started,
+            phase: if st.started.is_some() {
+                "scanning"
+            } else {
+                "idle"
+            }
+            .to_string(),
+            targets: st.targets,
+            quiet_hz: st.quiet_hz,
+            rows: st.rows.clone(),
+            note: SURVEY_NOTE.to_string(),
+        }
     }
 
     /// Events with `seq > since`, oldest first, at most `n` — the cursor a
@@ -2377,6 +2605,16 @@ pub(crate) fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Wall-clock milliseconds since the epoch — [`unix_now`] one step finer, for
+/// timestamps a whole second would collapse: survey visits burst inside one
+/// wall-clock second, and a seconds stamp would hide that.
+pub(crate) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Bind localhost and serve in a background thread.
 pub fn start(port: u16, shared: Arc<Shared>) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))
@@ -2450,6 +2688,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "now": crate::state::unix_now(),
                     "radio": shared.radio,
                     "monitor": shared.is_monitor(),
+                    "survey": shared.is_survey(),
                     "started": shared.started,
                     "events": shared.event_count(),
                     "stats": shared.stats(),
@@ -2577,6 +2816,13 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 return json!({"ok": false, "code": "monitor",
                               "error": "this is a monitor run (RX only): TX refused"});
             }
+            // Same rule for a survey run: the mode is RX-only by definition,
+            // and the refusal carries its own code so a page can say which
+            // mode said no.
+            if shared.is_survey() {
+                return json!({"ok": false, "code": "survey",
+                              "error": "this is a survey run (RX only): TX refused"});
+            }
             let text = req.get("text").and_then(Value::as_str).unwrap_or("");
             if text.is_empty() {
                 return json!({"ok": false, "error": "send: text required"});
@@ -2668,6 +2914,20 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             // a refused command from a daemon that just exited.
             shared.request_stop();
             json!({"ok": true, "data": {"stopping": true, "radio": shared.radio}})
+        }
+        "restart" => {
+            // Parked like `send` and `shutdown`: the request itself never
+            // kills the process. The engine's loop-top hook owns what happens
+            // next — a cooperative exit (state flush + MQTT goodbye) and a
+            // re-exec with the same argv; a `[[radios]]` fabric run refuses
+            // it instead of re-execing a process that serves every radio.
+            shared.park_restart();
+            json!({"ok": true, "data": {
+                "queued": true,
+                "radio": shared.radio,
+                "note": "the scan loop stops at the top of its next iteration, flushes \
+                         state and re-execs itself with the same argv",
+            }})
         }
         _ => {
             json!({"ok": false, "error": format!(
@@ -3398,5 +3658,158 @@ mod tests {
         let v: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(v["data"]["slots"][0]["protocol"], "meshtastic");
         drop(h); // the accept loop runs forever; detach the test thread
+    }
+
+    #[test]
+    fn survey_rows_accumulate_and_view_reports() {
+        // Before the loop starts the survey the view must say idle, not
+        // present an empty table as a run in progress.
+        let s = Shared::new("a", vec![]);
+        let v = s.survey_view();
+        assert_eq!(v.phase, "idle");
+        assert_eq!(v.started, None);
+        assert!(v.rows.is_empty());
+        assert!(v.note.contains("zero hits"), "{}", v.note);
+
+        s.survey_start(6, 920_000_000);
+        let started = s.survey_view().started.expect("the loop stamped it");
+        assert!(started <= unix_now());
+
+        // Misses still count as visits, and the timeout verdict lands on its
+        // own counter — this row is the evidence for "sampled and heard
+        // nothing".
+        s.note_survey_visit(906_875_000, 11, 250, "meshtastic", false, None, None);
+        s.note_survey_visit(
+            906_875_000,
+            11,
+            250,
+            "meshtastic",
+            false,
+            None,
+            Some(SurveyHitOutcome::Timeout),
+        );
+        // A different bandwidth of the same frequency is a different row.
+        s.note_survey_visit(
+            906_875_000,
+            11,
+            125,
+            "meshtastic",
+            true,
+            Some(-72),
+            Some(SurveyHitOutcome::Decoded),
+        );
+        let v = s.survey_view();
+        assert_eq!(v.phase, "scanning");
+        assert_eq!(v.targets, 6);
+        assert_eq!(v.quiet_hz, 920_000_000);
+        assert_eq!(v.rows.len(), 2);
+        let dwell = &v.rows[0];
+        assert_eq!(
+            (dwell.freq_hz, dwell.sf, dwell.bw_khz),
+            (906_875_000, 11, 250)
+        );
+        assert_eq!(dwell.visits, 2);
+        assert_eq!(dwell.hits, 0);
+        assert_eq!(dwell.timeouts, 1);
+        assert_eq!(dwell.first_hit, None);
+        assert_eq!(dwell.last_rssi_dbm, None);
+
+        // A hit stamps the row and records the level it was heard at.
+        let fast = &v.rows[1];
+        assert_eq!(fast.bw_khz, 125);
+        assert_eq!(fast.visits, 1);
+        assert_eq!(fast.hits, 1);
+        assert_eq!(fast.decoded, 1);
+        assert_eq!(
+            fast.first_hit, fast.last_hit,
+            "first stamp is the only one so far"
+        );
+        assert_eq!(fast.last_rssi_dbm, Some(-72));
+
+        // A CRC failure is still a hit (something was on the air) and lands
+        // on its own counter; the newest stamp moves, the first one does not.
+        let first = fast.first_hit;
+        s.note_survey_visit(
+            906_875_000,
+            11,
+            125,
+            "meshtastic",
+            true,
+            None,
+            Some(SurveyHitOutcome::CrcErr),
+        );
+        let v = s.survey_view();
+        let fast = &v.rows[1];
+        assert_eq!(fast.visits, 2);
+        assert_eq!(fast.hits, 2);
+        assert_eq!(fast.crc_err, 1);
+        assert_eq!(fast.first_hit, first);
+        assert!(fast.last_hit.unwrap_or(0) >= first.unwrap_or(0));
+        // The same combination under a different airframe label is another
+        // row, because `kind` is part of the key — and a header error is
+        // still a hit, so the outcome counter can be exercised on it.
+        s.note_survey_visit(
+            906_875_000,
+            11,
+            250,
+            "meshcore",
+            true,
+            Some(-80),
+            Some(SurveyHitOutcome::HdrErr),
+        );
+        let v = s.survey_view();
+        assert_eq!(v.rows.len(), 3);
+        let mc = &v.rows[2];
+        assert_eq!(mc.kind, "meshcore");
+        assert_eq!(mc.hits, 1);
+        assert_eq!(mc.hdr_err, 1);
+        assert_eq!(mc.last_rssi_dbm, Some(-80));
+
+        // Re-starting (the loop may re-report its shape each iteration) keeps
+        // the table and the original start stamp.
+        let (started, rows_before) = (v.started, v.rows.len());
+        s.survey_start(6, 920_000_000);
+        let v = s.survey_view();
+        assert_eq!(v.started, started);
+        assert_eq!(v.rows.len(), rows_before);
+    }
+
+    #[test]
+    fn survey_send_refused() {
+        let s = Shared::new("a", vec![]);
+        s.set_survey(true);
+        let v = dispatch(&s, json!({"cmd": "send", "text": "hi"}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "survey");
+        assert_eq!(v["error"], "this is a survey run (RX only): TX refused");
+        assert!(s.take_tx().is_none(), "refused at the door, not parked");
+        // The monitor refusal keeps its own code and message.
+        s.set_survey(false);
+        s.set_monitor(true);
+        let v = dispatch(&s, json!({"cmd": "send", "text": "hi"}));
+        assert_eq!(v["code"], "monitor");
+        assert_eq!(v["error"], "this is a monitor run (RX only): TX refused");
+    }
+
+    #[test]
+    fn restart_parks_and_dispatches() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        assert!(!s.restart_requested());
+        let v = dispatch(&s, json!({"cmd": "restart"}));
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["queued"], true);
+        assert_eq!(v["data"]["radio"], "a");
+        assert!(
+            v["data"]["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("re-execs"),
+            "{}",
+            v["data"]["note"]
+        );
+        assert!(s.restart_requested());
+        // It parks the request; it does not stop the loop itself — the engine
+        // hook owns the exit, the flush and the re-exec.
+        assert!(!s.stop_requested());
     }
 }

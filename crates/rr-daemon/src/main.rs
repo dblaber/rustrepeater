@@ -7,9 +7,10 @@
 // limit, not a schema cut.
 #![recursion_limit = "512"]
 //!
-//! Modes: `run` (relay), `monitor` (RX dump), `tx-test` (transmit one
-//! frame, then listen for its echo), `replay` (offline inject→expect
-//! harness, no radio), `gen-frames` (write that harness's fixtures).
+//! Modes: `run` (relay), `monitor` (RX dump), `survey` (passive grid scan
+//! over `[survey]`, never transmits), `tx-test` (transmit one frame, then
+//! listen for its echo), `replay` (offline inject→expect harness, no radio),
+//! `gen-frames` (write that harness's fixtures).
 
 mod advertise;
 mod auth;
@@ -25,6 +26,7 @@ mod neighbours;
 mod nodeinfo;
 mod passwd;
 mod replay;
+mod restart;
 mod server;
 mod signals;
 mod state;
@@ -40,9 +42,10 @@ pub mod hex {
 
 use anyhow::Result;
 
-const MODES: [&str; 7] = [
+const MODES: [&str; 8] = [
     "run",
     "monitor",
+    "survey",
     "tx-test",
     "replay",
     "gen-frames",
@@ -54,6 +57,7 @@ const USAGE: &str = "\
 usage: rustrepeater [mode] [args]
   run [config.toml]                        relay traffic (default mode)
   monitor [config.toml]                    RX dump only, no TX
+  survey [config.toml]                     walk the [survey] grid; RX only, never TX
   tx-test [config.toml]                    transmit one frame, listen for echo
   replay <config.toml> <script.hexl>       offline inject→expect harness
   gen-frames <config.toml> <script.hexl>   write that harness's fixtures
@@ -65,7 +69,7 @@ usage: rustrepeater [mode] [args]
          --password <pw>  for passwd: take the password here instead of the
                           terminal — visible in `ps`, so prefer the prompt or a
                           pipe on a shared machine (piped stdin is read as-is)
-         --seconds <n> stop a run/monitor after n seconds, cooperatively
+         --seconds <n> stop a run/monitor/survey after n seconds, cooperatively
                        (the state flush still happens — prefer this to timeout(1))
          --usb <sel>   override [radio.usb]: 3:7 | port=3-2.4 | serial=ABC
          --spi <node>  use an SBC SPI radio (/dev/spidev0.0) — untested
@@ -140,10 +144,12 @@ fn main() -> Result<()> {
         positional
     };
 
-    if run_for.is_some() && !matches!(mode.as_str(), "run" | "monitor") {
+    if run_for.is_some() && !matches!(mode.as_str(), "run" | "monitor" | "survey") {
         // Silently ignoring a flag that sounds like a deadline is how a bench
         // run ends up lasting seven hours instead of one.
-        anyhow::bail!("--seconds bounds a run/monitor session; {mode} does not take it\n{USAGE}");
+        anyhow::bail!(
+            "--seconds bounds a run/monitor/survey session; {mode} does not take it\n{USAGE}"
+        );
     }
 
     if mode == "devices" {
@@ -203,6 +209,7 @@ fn main() -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| "rustrepeater.toml".into());
             let cfg = apply_overrides(config::load(std::path::Path::new(&path))?, &usb, &spi)?;
+            survey_guard(&mode, cfg.is_fabric())?;
             let stop = engine::Stop::default();
             // A supervisor's stop is a signal, and this is the run's only chance to
             // turn it into the cooperative one that flushes state and says goodbye
@@ -214,14 +221,25 @@ fn main() -> Result<()> {
                 );
                 stop.request_after(std::time::Duration::from_secs(secs));
             }
-            match mode.as_str() {
+            let out = match mode.as_str() {
                 // Two or more radios: one task each plus the bridge. With one
                 // radio this is exactly the Phase-1/2 single-radio loop.
                 "monitor" if cfg.is_fabric() => fabric::start_stop(&cfg, true, stop),
                 "tx-test" => txtest::tx_test(&cfg),
+                // `survey_guard` refused a fabric config above, so this arm is only
+                // ever reached with the one radio the grid is walked on.
+                "survey" => engine::survey_run_stop(&cfg, stop),
                 _ if cfg.is_fabric() => fabric::start_stop(&cfg, is_monitor(&mode), stop),
                 _ => engine::relay_run_stop(&cfg, is_monitor(&mode), None, stop),
+            };
+            // A parked restart left the loop through the cooperative exit
+            // (flush + MQTT goodbye — fact 40's ordering, now also the
+            // restart's); the exec replaces the image only after that, in
+            // this same PID, so a supervisor sees one continuous process.
+            if restart::take_pending() {
+                restart::reexec_self();
             }
+            out
         }
     }
 }
@@ -231,6 +249,23 @@ fn main() -> Result<()> {
 /// here until 2026-11-24, because only the fabric arm honoured it).
 fn is_monitor(mode: &str) -> bool {
     mode == "monitor"
+}
+
+/// `survey` is a one-radio mode: it owns the antenna and walks a grid of
+/// (frequency, SF, bandwidth) across it. A `[[radios]]` config runs one task per
+/// radio plus the bridge, and N survey loops would each believe they own the
+/// band — so the config is refused at routing, before a radio is opened. The
+/// engine keeps its own fabric branch on the restart hook for the same reason:
+/// a rule with two entry points has to say no at both.
+fn survey_guard(mode: &str, is_fabric: bool) -> Result<()> {
+    if mode == "survey" && is_fabric {
+        anyhow::bail!(
+            "survey scans one radio — a config with [[radios]] runs a task per radio plus the \
+             bridge. Point it at a config with a single [radio], or start `run` to serve every \
+             radio."
+        );
+    }
+    Ok(())
 }
 
 /// `passwd`: hash an admin password, and store it in a config file when one is
@@ -467,12 +502,37 @@ fn parse_hex(s: &str, what: &str) -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_monitor;
+    use super::{is_monitor, survey_guard, MODES};
 
     #[test]
-    fn only_monitor_is_passive() {
+    fn only_monitor_is_the_relay_shaped_passive_mode() {
         assert!(is_monitor("monitor"));
         assert!(!is_monitor("run"));
         assert!(!is_monitor("tx-test"));
+        // `survey` is passive too, but not through this flag: it builds no
+        // queue at all, and `Shared` carries its own mode bit so `send` can
+        // answer `code = "survey"` rather than pretending it was a monitor.
+        assert!(!is_monitor("survey"));
+    }
+
+    /// The mode list is what `main` routes on and what `--help` promises, so a
+    /// mode that is in one and not the other is a mode nobody can start.
+    #[test]
+    fn survey_is_a_routable_mode() {
+        assert!(MODES.contains(&"survey"));
+    }
+
+    /// A `[[radios]]` config runs one task per radio plus the bridge; N survey
+    /// loops would each believe they own the band, so the guard says no before
+    /// a radio is opened — and says nothing for every other mode, which the
+    /// fabric path has to keep working.
+    #[test]
+    fn survey_refuses_a_fabric_config_and_nothing_else_does() {
+        let e = survey_guard("survey", true).unwrap_err().to_string();
+        assert!(e.contains("one radio"), "{e}");
+        assert!(survey_guard("survey", false).is_ok());
+        for mode in ["run", "monitor", "tx-test"] {
+            assert!(survey_guard(mode, true).is_ok(), "{mode} is fabric");
+        }
     }
 }

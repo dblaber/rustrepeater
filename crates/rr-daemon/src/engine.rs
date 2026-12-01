@@ -20,7 +20,7 @@ use rr_meshtastic::ports;
 use rr_meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
 use rr_sx1262::{
     is_rx_mode, CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
-    IRQ_HEADER_VALID, IRQ_RX_DONE, IRQ_TIMEOUT,
+    IRQ_HEADER_VALID, IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
 };
 
 use crate::bridge::{mt_key, Proto};
@@ -936,6 +936,9 @@ pub fn relay_run_view(
     // for minutes. A dashboard should see the duty budget and the active slot
     // from the first request, not zeros until something is heard.
     push_views(shared, &plan, &mut run, 0);
+    // Set when a parked restart breaks the loop: the cooperative exit below
+    // still runs (state flush, MQTT goodbye), and `main` re-execs after it.
+    let mut restart_pending = false;
 
     loop {
         // `ctl shutdown` (or a fabric teardown), read through the companion
@@ -948,6 +951,31 @@ pub fn relay_run_view(
         // hands in a view of its own must not end up with a run it cannot stop.
         if stop.requested() || shared.is_some_and(|s| s.stop_requested()) {
             println!("stopping on request");
+            break;
+        }
+        // A parked restart (`ctl restart`, `POST /api/restart`) leaves through
+        // this same cooperative exit, and the caller in `main` re-execs the
+        // process with the same argv afterwards, so the applied file becomes
+        // the running one. A fabric member refuses instead: `per_radio()`
+        // keeps the `fabric` marker precisely so this branch can tell "one
+        // radio of many" from a standalone run — restarting one member alone
+        // would drop the other boards' scan state while the bridge keeps
+        // routing to it.
+        if shared.is_some_and(|s| s.restart_requested()) {
+            if cfg.fabric {
+                let line = "  restart refused: this run is a [[radios]] fabric member — one \
+                            process serves every radio, and restarting this member alone \
+                            would drop the other boards' scan state. Stop the fabric and \
+                            start it again instead.";
+                eprintln!("{line}");
+                if let Some(s) = shared {
+                    s.clear_restart();
+                    s.push_tx("tx-refused", line);
+                }
+                continue;
+            }
+            println!("restart requested — stopping cooperatively, then re-exec");
+            restart_pending = true;
             break;
         }
         let now = Instant::now();
@@ -1780,6 +1808,12 @@ pub fn relay_run_view(
     // must not be able to hold the exit open.
     if let Some(publisher) = publisher {
         publisher.finish(crate::mqtt::GOODBYE_GRACE);
+    }
+    // The restart's exec happens in `main`, after this cooperative exit —
+    // the same ordering rule as the MQTT goodbye (fact 40): the flush and
+    // the goodbye must complete before the image is replaced.
+    if restart_pending {
+        crate::restart::mark_pending();
     }
     Ok(())
 }
@@ -3499,6 +3533,840 @@ fn tx_from_socket(
     emit_frame(cfg, radio, rxen, run, slot_idx, &frame, &line)
 }
 
+// =====================================================================
+// The `survey` run mode: a passive (frequency × SF × bandwidth) scanner.
+//
+// It answers one question — *what is on this band that nobody configured?* —
+// with nothing but a receiver. No queue is built, no frame ever leaves, and
+// `POST /api/send` answers 409 `code = "survey"`.
+//
+// The grid is walked one combination at a time because there is no shortcut:
+// CAD correlates the chirp slope (`BW / 2^SF`), and no two points on the grid
+// share one, so a probe at SF7/250 on an SF11/250 air detects at exactly the
+// rate it does on a quiet frequency (`rr-spike --scan-probe`). Every
+// (frequency, SF, bandwidth) point has to be visited on its own terms, which
+// is also why the loop keeps its own baseline rows: they say what a *false*
+// alarm costs per combination, and without them a hit rate cannot be read.
+// =====================================================================
+
+/// The detPeak offset above the SF every survey probe programs.
+///
+/// detPeak is the survey's false-alarm lever. RadioLib's default `sf + 13`
+/// false-alarmed on 14.3 % of visits to a *quiet* frequency at SF11/250 with a
+/// two-symbol CAD; `sf + 16` takes the same control to 1.7 % while the busy air
+/// still answers (the `--scan-probe` detPeak sweep). It is a constant rather
+/// than a knob on purpose: the rows in `GET /api/scan` mean one thing.
+const SURVEY_DET_PEAK_OFFSET: u8 = 16;
+
+/// The sync words a combination is probed with, and the airframe each names.
+///
+/// A survey cannot know whose air it found until a header decodes, and the sync
+/// word is what decides whether this chip reports RX-Done at all (fact 30's
+/// silence), so a combination is tried under each candidate in turn. The label
+/// is the row's `kind`: it records what the loop was *listening for*, not what
+/// it proved — a row under `lorawan` with zero hits says no LoRaWAN-shaped air
+/// was detected while this run sampled it.
+const SURVEY_SYNCS: [(u16, &str); 3] = [
+    (0x24B4, "meshtastic"),
+    (0x1424, "meshcore"),
+    (0x3444, "lorawan"),
+];
+
+/// Consecutive arms on one combination that end in a timeout before the survey
+/// moves that combination to the next sync word. Three is a guess with a reason:
+/// a real airframe missed three times in a row is more likely a different sync
+/// than a duty cycle that keeps dodging the visits.
+const SURVEY_SYNC_ROTATE_AFTER: u32 = 3;
+
+/// The `kind` of the baseline rows — the per-combination false-alarm floor.
+const SURVEY_BASELINE_KIND: &str = "baseline";
+
+/// One tier-0 energy sample: the RX window armed to read `GetRssiInst`, and how
+/// long the loop waits for the front end to settle before reading it.
+const SURVEY_SAMPLE_MS: u32 = 400;
+const SURVEY_SAMPLE_SETTLE_MS: u64 = 60;
+
+/// How often the survey says where it has got to, in seconds. A pass over a
+/// whole band is minutes of silence, and "is it stuck or is it scanning" is the
+/// first question a bench log gets asked.
+const SURVEY_REPORT_S: u64 = 60;
+
+/// One point of the survey grid.
+struct SurveyTarget {
+    freq_hz: u32,
+    sf: u8,
+    bw_khz: u32,
+    /// Index into [`SURVEY_SYNCS`]; advances when this combination keeps
+    /// timing out, which is why it is per-combination state and not a constant
+    /// of the grid.
+    sync: usize,
+    /// Arms on this combination that ended in a timeout, in a row.
+    timeouts: u32,
+}
+
+impl SurveyTarget {
+    fn new(freq_hz: u32, sf: u8, bw_khz: u32) -> Self {
+        Self {
+            freq_hz,
+            sf,
+            bw_khz,
+            // Meshtastic's air is the one combination this project knows the
+            // answer for (SF11/250, 0x24B4); everything else starts on the
+            // private/MeshCore byte, which is also the chip's reset value.
+            sync: usize::from(!(sf == 11 && bw_khz == 250)),
+            timeouts: 0,
+        }
+    }
+
+    fn sync_word(&self) -> u16 {
+        SURVEY_SYNCS[self.sync].0
+    }
+
+    fn kind(&self) -> &'static str {
+        SURVEY_SYNCS[self.sync].1
+    }
+
+    /// This combination as one visit needs it: the grid point, the sync word it
+    /// is being tried under right now, and the airframe label that implies.
+    fn point(&self) -> SurveyPoint {
+        SurveyPoint {
+            freq_hz: self.freq_hz,
+            sf: self.sf,
+            bw_khz: self.bw_khz,
+            sync_word: self.sync_word(),
+            kind: self.kind(),
+        }
+    }
+}
+
+/// One combination as the loop is about to probe it.
+///
+/// The baseline is a point too — same probing, a frequency chosen to be empty,
+/// and a `kind` that claims no airframe — which is what keeps the two paths
+/// from drifting apart on the one rule that matters: a visit is a visit.
+struct SurveyPoint {
+    freq_hz: u32,
+    sf: u8,
+    bw_khz: u32,
+    sync_word: u16,
+    kind: &'static str,
+}
+
+/// The air parameters one grid point is probed with.
+///
+/// Same shape as a slot's ([`slot_params`]) with two survey-only choices: the
+/// preamble follows the SF the way the probe measured it, and `payload_len` is
+/// the 255 the receiver has room for — a survey never transmits, so this only
+/// ever sizes the RX buffer.
+fn survey_params(freq_hz: u32, sf: u8, bw_khz: u32, sync_word: u16) -> LoRaParams {
+    LoRaParams {
+        freq_hz,
+        bw_khz,
+        sf,
+        cr: 5,
+        preamble: if sf <= 8 { 32 } else { 16 },
+        payload_len: 0xFF,
+        crc: true,
+        invert_iq: false,
+        sync_word,
+        ldro_override: None,
+    }
+}
+
+/// What one CAD visit to a combination costs, milliseconds.
+///
+/// [`crate::cad::visit_ms`] is the same model, but it is written against a
+/// [`Slot`]; the survey's grid is built from `[survey]`, not from the plan, so
+/// the arithmetic lives here and reads the parameters directly.
+fn survey_visit_ms(p: &LoRaParams, symbols: u8) -> f32 {
+    let sym = f64::from(p.symbol_us() as u32) as f32 / 1000.0;
+    crate::cad::VISIT_FIXED_MS + (f32::from(symbols) + crate::cad::CAD_TAIL_SYMBOLS) * sym
+}
+
+/// The grid `[survey]` describes: every explicit `freqs` entry and every step
+/// of `band`, crossed with every SF and every bandwidth.
+///
+/// The cross product is the point (see the header note above): there is no
+/// combination that hears another one's air.
+fn survey_targets(sv: &crate::config::Survey) -> Vec<SurveyTarget> {
+    let mut freqs: std::collections::BTreeSet<u32> = sv.freqs.iter().copied().collect();
+    // `Config::validate` has already checked the band is two in-range edges
+    // with start < end and a step of 50..=500 kHz; the guards here are only so
+    // a hand-built `Survey` cannot loop.
+    if let Some(b) = sv.band.as_deref().filter(|b| b.len() == 2) {
+        let step = sv.step_khz.saturating_mul(1000).max(1);
+        let mut f = b[0];
+        while f <= b[1] {
+            freqs.insert(f);
+            f = match f.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+    freqs
+        .iter()
+        .flat_map(|&f| {
+            sv.sfs
+                .iter()
+                .flat_map(move |&sf| sv.bws.iter().map(move |&bw| (f, sf, bw)))
+        })
+        .map(|(f, sf, bw)| SurveyTarget::new(f, sf, bw))
+        .collect()
+}
+
+/// One CAD probe of a combination: retune, program the detector, and report
+/// whether a preamble was seen.
+///
+/// [`cad_visit`] in miniature — the same command sequence, with the parameters
+/// built from the grid instead of from a [`Slot`], and detPeak at
+/// [`SURVEY_DET_PEAK_OFFSET`]. RXEN goes high first for the reason that cost a
+/// whole bench afternoon once (fact 35): a CAD run with the front end disabled
+/// still latches CAD_DONE/DETECTED, but it hears its own noise floor.
+fn survey_probe(
+    radio: &mut rr_radio::Radio,
+    rxen: u8,
+    p: &LoRaParams,
+    symbols: u8,
+) -> Result<bool> {
+    radio
+        .bus()
+        .gpio_write(rxen, true)
+        .map_err(|e| anyhow::anyhow!("survey cad rxen: {e}"))?;
+    radio.standby_rc().context("survey cad standby")?;
+    radio
+        .set_rf_frequency(p.freq_hz)
+        .context("survey cad freq")?;
+    radio.set_lora_params(p).context("survey cad params")?;
+    // Standby drops the RX gain reg to power-saving (§1.3-8); re-boost so the
+    // detector's threshold matches what the RX path will see.
+    radio.set_rx_gain_boosted().context("survey cad gain")?;
+    // RadioLib's encoded symbol count: 0=1, 1=2, 2=4, 3=8, 4=16.
+    let code = match symbols {
+        0 | 1 => 0x00,
+        2 | 3 => 0x01,
+        4..=7 => 0x02,
+        8..=15 => 0x03,
+        _ => 0x04,
+    };
+    radio
+        .enter_cad_from(
+            CadStart::Current,
+            code,
+            p.sf.saturating_add(SURVEY_DET_PEAK_OFFSET),
+            10,
+            0x00,
+            0,
+        )
+        .context("survey cad start")?;
+    let budget = Duration::from_millis(survey_visit_ms(p, symbols).ceil() as u64 + 60);
+    let deadline = Instant::now() + budget;
+    let mut irq = 0u16;
+    while Instant::now() < deadline {
+        irq = radio.irq_status().unwrap_or(0);
+        if irq & IRQ_CAD_DONE != 0 {
+            break;
+        }
+    }
+    radio.clear_irq(IRQ_ALL).ok();
+    if irq & IRQ_CAD_DONE == 0 {
+        anyhow::bail!("CAD_DONE did not arrive within {budget:?}");
+    }
+    Ok(irq & IRQ_CAD_DETECTED != 0)
+}
+
+/// What one post-detection listen ended with.
+struct SurveyListen {
+    outcome: server::SurveyHitOutcome,
+    /// The level the moment RX was armed. Only ever valid in RX (fact 43), and
+    /// `None` when the read answered out of band — never a carried-over or
+    /// defaulted 0 dBm.
+    rssi_dbm: Option<i16>,
+    /// A header the survey could parse, as (airframe, frame length). Header
+    /// level only: the survey finds airs, it does not decrypt content, and it
+    /// arms no channel keys to do it with.
+    decoded: Option<(&'static str, usize)>,
+    frame_rssi: Option<i8>,
+    frame_snr4: Option<i8>,
+}
+
+/// Arm a probe window on a detection and grade how it ended.
+///
+/// The window is eight symbols of the combination's own SF, floored at 60 ms,
+/// with `SetStopRxTimerOnPreambleDetect` (`0x9F`) on: a false alarm expires it
+/// cheaply, a real preamble stops the timer and gets to finish. The floor is
+/// not decoration — at SF7/62 the natural 16 ms window expired before the ~25 ms
+/// of SPI commands between `set_rx` and the RSSI read reached the chip, so every
+/// level came back as the out-of-band 0xFF.
+///
+/// The gate on the way out is fact 10's, in both of its forms: a `IRQ_TIMEOUT`
+/// wins over any completion bits glued to it, and an `IRQ_RX_DONE` is a real
+/// reception only with the sync/header bits latched *and* no sooner than the
+/// shortest frame this combination can put on air. Reading the buffer without
+/// that gate returns the previous packet (fact 18) — the first probe run
+/// manufactured eleven "decoded" frames that way.
+fn survey_listen(
+    radio: &mut rr_radio::Radio,
+    rxen: u8,
+    p: &LoRaParams,
+    decode_ms: u64,
+) -> SurveyListen {
+    let mut out = SurveyListen {
+        outcome: server::SurveyHitOutcome::Timeout,
+        rssi_dbm: None,
+        decoded: None,
+        frame_rssi: None,
+        frame_snr4: None,
+    };
+    let ap = rr_core::airtime::AirtimeParams {
+        sf: p.sf,
+        bw_khz: p.bw_khz,
+        cr: p.cr,
+        preamble: p.preamble,
+        crc: p.crc,
+        ldro: p.ldro_auto(),
+        explicit_header: true,
+    };
+    let sym_ms = p.symbol_us() as f64 / 1000.0;
+    // A fresh packet cannot complete before the shortest possible frame, and
+    // its header cannot fail before preamble + sync + header symbols.
+    let done_min_ms = rr_core::airtime::airtime_ms(1, &ap).ceil() as u64 + 40;
+    let hdr_min_ms = ((f64::from(p.preamble) + 10.0) * sym_ms).ceil() as u64;
+
+    radio.set_stop_rx_timer_on_preamble(true).ok();
+    let probe_ms = (((8u64 << p.sf) / u64::from(p.bw_khz)).max(60)) as u32;
+    if enter_rx(radio, rxen, probe_ms).is_err() {
+        radio.standby_rc().ok();
+        return out;
+    }
+    let arm_at = Instant::now();
+    if let Ok(dbm) = radio.get_rssi_inst() {
+        if rr_sx1262::rssi_inst_plausible(dbm) {
+            out.rssi_dbm = Some(dbm);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(decode_ms);
+    loop {
+        if Instant::now() > deadline {
+            // The host-side bound: a window a preamble stopped has to be broken
+            // by hand, and "we listened for the whole decode window and demodulated
+            // nothing" is the honest answer.
+            break;
+        }
+        let irq = radio.irq_status().unwrap_or(0);
+        if irq & IRQ_TIMEOUT != 0 {
+            break;
+        }
+        if irq & IRQ_RX_DONE != 0 {
+            let synced = irq & (IRQ_HEADER_VALID | IRQ_SYNC_WORD_VALID) != 0;
+            if !synced || (arm_at.elapsed().as_millis() as u64) < done_min_ms {
+                // Completion bits with nothing behind them. Not evidence.
+                break;
+            }
+            let (len, off) = radio.rx_buffer_status().unwrap_or((0, 0));
+            if len > 0 {
+                if let Ok(f) = radio.read_buffer(off, len as usize) {
+                    if RadioHeader::decode(&f).is_some() {
+                        out.decoded = Some(("meshtastic", f.len()));
+                    } else if rr_meshcore::Frame::parse(&f).is_some() {
+                        out.decoded = Some(("meshcore", f.len()));
+                    }
+                }
+            }
+            let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+            out.frame_rssi = Some(rssi);
+            out.frame_snr4 = Some(snr4);
+            out.outcome = if irq & IRQ_CRC_ERROR != 0 {
+                server::SurveyHitOutcome::CrcErr
+            } else {
+                server::SurveyHitOutcome::Decoded
+            };
+            break;
+        }
+        if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
+            // The error-only glue forms: believed with sync/header bits, or
+            // (where the combination's timing separates an expiry from header
+            // time) past the header bound.
+            let synced = irq & (IRQ_HEADER_VALID | IRQ_SYNC_WORD_VALID) != 0;
+            if !synced && (arm_at.elapsed().as_millis() as u64) < hdr_min_ms {
+                break;
+            }
+            out.outcome = if irq & IRQ_CRC_ERROR != 0 {
+                server::SurveyHitOutcome::CrcErr
+            } else {
+                server::SurveyHitOutcome::HdrErr
+            };
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    radio.standby_rc().ok();
+    radio.clear_irq(IRQ_ALL).ok();
+    radio.set_stop_rx_timer_on_preamble(false).ok();
+    out
+}
+
+/// One grid visit, recorded: probe, listen on a detection, and move the row.
+///
+/// Exactly one `note_survey_visit` per visit, hit or not — `visits` is the
+/// denominator the honesty note in `SurveyView` is written against, and a hit
+/// that cost two visits would deflate every rate on the page.
+///
+/// `None` means no listen ran. That covers a clean miss *and* a probe that
+/// never reported; the latter records nothing at all, because a visit that did
+/// not complete is not a sample of the combination.
+fn survey_scan(
+    radio: &mut rr_radio::Radio,
+    rxen: u8,
+    shared: &server::Shared,
+    point: &SurveyPoint,
+    symbols: u8,
+    decode_ms: u64,
+) -> Option<SurveyListen> {
+    let SurveyPoint {
+        freq_hz,
+        sf,
+        bw_khz,
+        sync_word,
+        kind,
+    } = *point;
+    let p = survey_params(freq_hz, sf, bw_khz, sync_word);
+    let hit = match survey_probe(radio, rxen, &p, symbols) {
+        Ok(hit) => hit,
+        Err(e) => {
+            eprintln!(
+                "survey: probe at {} MHz SF{}/{}k did not complete: {e}",
+                mhz(freq_hz),
+                sf,
+                bw_khz
+            );
+            return None;
+        }
+    };
+    if !hit {
+        shared.note_survey_visit(freq_hz, sf, bw_khz, kind, false, None, None);
+        return None;
+    }
+    let listen = survey_listen(radio, rxen, &p, decode_ms);
+    shared.note_survey_visit(
+        freq_hz,
+        sf,
+        bw_khz,
+        kind,
+        true,
+        listen.rssi_dbm,
+        Some(listen.outcome),
+    );
+    Some(listen)
+}
+
+/// Tier 0: one `GetRssiInst` sample per frequency, to order the grid.
+///
+/// The energy map is SF-agnostic and cheap — the level at the front end does not
+/// care which spreading factor the demodulator is set for, and a sample costs
+/// one tune plus one read (~67 ms measured on the bench, against a CAD visit per
+/// SF per bandwidth). It is a *priority hint and never a verdict*: a burst that
+/// starts and ends between two samples is simply not in the map (fact 21), so a
+/// quiet line here has cost the frequency its place in the order and nothing
+/// more. A sample that is not plausible is dropped, never stored as 0 dBm.
+fn survey_energy_map(
+    radio: &mut rr_radio::Radio,
+    rxen: u8,
+    freqs: &[u32],
+    stop: &Stop,
+) -> std::collections::BTreeMap<u32, i16> {
+    let mut map: std::collections::BTreeMap<u32, i16> = std::collections::BTreeMap::new();
+    radio.set_stop_rx_timer_on_preamble(false).ok();
+    for &f in freqs {
+        if stop.requested() {
+            break;
+        }
+        radio.standby_rc().ok();
+        radio.set_rf_frequency(f).ok();
+        // SF7/250: the widest sample width on the chip, and the setting the
+        // sweep was priced at.
+        if radio
+            .set_lora_params(&survey_params(f, 7, 250, SURVEY_SYNCS[1].0))
+            .is_err()
+        {
+            continue;
+        }
+        if enter_rx(radio, rxen, SURVEY_SAMPLE_MS).is_err() {
+            continue;
+        }
+        radio.bus().delay_ms(SURVEY_SAMPLE_SETTLE_MS);
+        if let Ok(dbm) = radio.get_rssi_inst() {
+            if rr_sx1262::rssi_inst_plausible(dbm) {
+                // The loudest sample wins: one pass sees a burst once, and the
+                // honest reading of "was it ever loud" is the highest level it
+                // was loud at.
+                map.entry(f)
+                    .and_modify(|v| *v = (*v).max(dbm))
+                    .or_insert(dbm);
+            }
+        }
+    }
+    radio.standby_rc().ok();
+    map
+}
+
+/// Load the state file into the [`Run`] the exit path flushes.
+///
+/// A survey transmits nothing and relays nothing, so on its own it has nothing
+/// worth persisting — which is exactly why it has to read first. `flush_state`
+/// writes what `Run` holds, so flushing a run that never loaded the file would
+/// replace an operator's seen-cache, neighbour table and advert bookkeeping with
+/// zeros. Restoring makes the survey's exit a round trip instead of a wipe, and
+/// it is also what puts the event tail back into `Shared` so `GET
+/// /api/packets?since=` keeps its cursor across a restart.
+fn survey_restore(cfg: &Config, run: &mut Run, shared: &server::Shared) {
+    let Some(path) = &cfg.state.path else {
+        return;
+    };
+    let st = crate::state::load(path);
+    let unix = unix_now();
+    run.seen.restore(&st.seen, Instant::now(), unix);
+    // The same two file shapes the relay loop reads: merged rows come back whole,
+    // a pre-names file has only the legacy neighbour array. One branch, never
+    // both — they are snapshots of the same cumulative counters.
+    if st.store.nodes.is_empty() {
+        run.neighbours.load(st.neighbours, unix);
+    } else {
+        run.neighbours.restore(&st.store, unix);
+    }
+    if let Some(a) = &st.advert {
+        run.adv = Some(AdvBook {
+            last_ts: a.last_ts,
+            next_epoch: a.next_epoch,
+            sent: a.sent,
+        });
+    }
+    if let Some(n) = &st.nodeinfo {
+        run.ni = Some(NiBook {
+            last_id: n.last_id,
+            next_epoch: n.next_epoch,
+            sent: n.sent,
+        });
+    }
+    let events = st.log.len();
+    shared.restore_log(st.log);
+    println!(
+        "state restored from {path}: {} seen entries, {} neighbours, {} events (a survey \
+         adds no traffic of its own — the books come back unchanged)",
+        run.seen.len(),
+        run.neighbours.len(),
+        events
+    );
+}
+
+/// The survey loop, plus a stop handle. See the section note above for what the
+/// mode is and [`survey_run_view`] for how it walks the grid.
+pub fn survey_run_stop(cfg: &Config, stop: Stop) -> Result<()> {
+    survey_run_view(cfg, stop, None)
+}
+
+/// The same loop with the status view supplied by the caller rather than built
+/// at startup, so a test can read `GET /api/scan`'s rows **while the loop is
+/// still running** — the same reason [`relay_run_view`] takes one.
+pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared>>) -> Result<()> {
+    let spec = cfg.radio_spec();
+    let mut radio = open_radio(&spec)?;
+    let rxen = cfg.radio.pins.rxen;
+    let sv = cfg.survey.clone();
+    let symbols = sv.symbols.max(1);
+    let mut targets = survey_targets(&sv);
+    if targets.is_empty() {
+        anyhow::bail!(
+            "survey: [survey] describes an empty grid — it needs at least one frequency \
+             (freqs and/or band = [start_hz, end_hz]) and at least one sf and one bw"
+        );
+    }
+
+    let shared = view.unwrap_or_else(|| {
+        Arc::new(server::Shared::with_stop(
+            &cfg.radio.name,
+            Vec::new(),
+            stop.clone(),
+        ))
+    });
+    // The mode on every status surface, because the one bug this project has
+    // already had once is a passive mode that transmitted anyway.
+    shared.set_monitor(false);
+    shared.set_survey(true);
+    shared.survey_start(targets.len(), sv.baseline_hz);
+
+    let mut run = Run::new(cfg);
+    survey_restore(cfg, &mut run, &shared);
+    if let Some(port) = cfg.server.port {
+        server::start(port, shared.clone())
+            .unwrap_or_else(|e| eprintln!("companion socket disabled: {e}"));
+    }
+    if let Err(e) = crate::web::start(cfg, shared.clone()) {
+        eprintln!("web API disabled: {e}");
+    }
+    let publisher = match crate::mqtt::start(cfg, shared.clone(), stop.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mqtt publisher disabled: {e}");
+            None
+        }
+    };
+
+    // The grid's price, printed before it is walked: a survey over a whole band
+    // is a long job and an operator is entitled to know how long a pass is.
+    let combos: Vec<(u8, u32)> = sv
+        .sfs
+        .iter()
+        .flat_map(|&sf| sv.bws.iter().map(move |&bw| (sf, bw)))
+        .collect();
+    let visit_cost = |sf: u8, bw: u32| {
+        f64::from(survey_visit_ms(
+            &survey_params(0, sf, bw, SURVEY_SYNCS[0].0),
+            symbols,
+        ))
+    };
+    let cycle_ms: f64 = targets
+        .iter()
+        .map(|t| visit_cost(t.sf, t.bw_khz))
+        .sum::<f64>()
+        + combos
+            .iter()
+            .map(|&(sf, bw)| visit_cost(sf, bw))
+            .sum::<f64>();
+    let freq_count = targets
+        .iter()
+        .map(|t| t.freq_hz)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    println!(
+        "survey: {} target(s) = {} freq × {} sf × {} bw, baseline {} MHz, cad {} symbol(s) \
+         detPeak sf+{}, decode window {} ms",
+        targets.len(),
+        freq_count,
+        sv.sfs.len(),
+        sv.bws.len(),
+        mhz(sv.baseline_hz),
+        symbols,
+        SURVEY_DET_PEAK_OFFSET,
+        sv.decode_ms
+    );
+    println!(
+        "survey: one cycle ≈ {:.1} s of probes ({} target visits + {} baseline visits); every \
+         detection adds its own listen window",
+        cycle_ms / 1000.0,
+        targets.len(),
+        combos.len()
+    );
+    println!(
+        "survey: this run transmits nothing — the relay queue is disabled and POST /api/send \
+         answers 409 code=survey"
+    );
+
+    // Tier 0: order the grid by what the front end can already hear.
+    let freqs: Vec<u32> = targets
+        .iter()
+        .map(|t| t.freq_hz)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let map = survey_energy_map(&mut radio, rxen, &freqs, &stop);
+    println!(
+        "survey: energy map — {} of {} frequencies sampled (a priority hint, never a verdict: \
+         a burst that starts and ends between two samples is not in this map)",
+        map.len(),
+        freqs.len()
+    );
+    let mut loud: Vec<(u32, i16)> = map.iter().map(|(f, d)| (*f, *d)).collect();
+    loud.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    for (f, dbm) in loud.iter().take(10) {
+        println!("  {:.3} MHz  {dbm} dBm", f64::from(*f) / 1e6);
+    }
+    // Loud first, unsampled last: the map may only cover part of the grid, and a
+    // frequency with no sample has earned no priority rather than a demotion to
+    // "never visited".
+    targets.sort_by(|a, b| match (map.get(&a.freq_hz), map.get(&b.freq_hz)) {
+        (Some(x), Some(y)) => y.cmp(x).then(a.freq_hz.cmp(&b.freq_hz)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.freq_hz.cmp(&b.freq_hz),
+    });
+
+    let started = Instant::now();
+    let mut last_report = started;
+    let mut cycles = 0u64;
+    let mut arm_reads = 0u64;
+    let mut arm_rejected = 0u64;
+    let mut restart_pending = false;
+
+    loop {
+        // Both handles ask for the same thing and both are honoured: this loop's
+        // own (`--seconds`) and the one the status view carries (`ctl shutdown`,
+        // the API's `shutdown`). Leaving through the top of the loop is what keeps
+        // the final state flush and the MQTT goodbye.
+        if stop.requested() || shared.stop_requested() {
+            println!("stopping on request");
+            break;
+        }
+        // A parked restart leaves through the same cooperative exit, and `main`
+        // re-execs afterwards. A fabric member refuses instead — survey is a
+        // one-radio mode and `main` refuses the config at routing already, but the
+        // branch stays so a caller that reaches the loop cannot restart one member
+        // of a multi-radio process behind the others' backs.
+        if shared.restart_requested() {
+            if cfg.fabric {
+                let line = "  restart refused: this run is a [[radios]] fabric member — one \
+                            process serves every radio, and restarting this member alone would \
+                            drop the other boards' scan state. Stop the fabric and start it \
+                            again instead.";
+                eprintln!("{line}");
+                shared.clear_restart();
+                shared.push_tx("tx-refused", line);
+                continue;
+            }
+            println!("restart requested — stopping cooperatively, then re-exec");
+            restart_pending = true;
+            break;
+        }
+        // Defence in depth: `dispatch` already refuses with `code = "survey"`, so
+        // nothing should ever be parked here. If some future caller forgets to ask,
+        // a mode whose entire promise is "this run transmits nothing" still must not
+        // reach the PA.
+        if let Some(req) = shared.take_tx() {
+            let line = format!(
+                "  tx refused: {} is a survey run (RX only, it never transmits) — start \
+                 `rustrepeater run` to transmit ({} {:?} not sent)",
+                cfg.radio.name, req.protocol, req.text
+            );
+            eprintln!("{line}");
+            shared.push_tx("tx-refused", &line);
+        }
+
+        let mut leaving = false;
+        for t in targets.iter_mut() {
+            if stop.requested() || shared.stop_requested() {
+                leaving = true;
+                break;
+            }
+            let point = t.point();
+            let (freq, sf, bw, kind) = (point.freq_hz, point.sf, point.bw_khz, point.kind);
+            let listen = survey_scan(&mut radio, rxen, &shared, &point, symbols, sv.decode_ms);
+            let Some(listen) = listen else { continue };
+            arm_reads += 1;
+            if listen.rssi_dbm.is_none() {
+                arm_rejected += 1;
+            }
+            if listen.outcome == server::SurveyHitOutcome::Decoded {
+                if let Some((air, len)) = listen.decoded {
+                    emit(
+                        Some(&shared),
+                        "rx-survey",
+                        format!(
+                            "survey: SF{}/{}k @ {} MHz {} hdr len={} rssi={} snr={}",
+                            sf,
+                            bw,
+                            mhz(freq),
+                            air,
+                            len,
+                            rssi_s(listen.frame_rssi),
+                            snr_s(listen.frame_snr4)
+                        ),
+                    );
+                }
+            }
+            // A miss does not reset this: the rotation answers *arms that produced
+            // nothing*, and a combination that is never even detected has given the
+            // sync word no evidence either way.
+            if listen.outcome == server::SurveyHitOutcome::Timeout {
+                t.timeouts += 1;
+                if t.timeouts >= SURVEY_SYNC_ROTATE_AFTER {
+                    t.sync = (t.sync + 1) % SURVEY_SYNCS.len();
+                    t.timeouts = 0;
+                    println!(
+                        "survey: SF{}/{}k @ {} MHz heard nothing on {} {} time(s) — now probing \
+                         it as {}",
+                        sf,
+                        bw,
+                        mhz(freq),
+                        kind,
+                        SURVEY_SYNC_ROTATE_AFTER,
+                        t.kind()
+                    );
+                }
+            } else {
+                t.timeouts = 0;
+            }
+        }
+        if leaving {
+            continue;
+        }
+
+        // The baseline: the same probing, on a frequency chosen to be empty.
+        // These rows are the per-combination false-alarm floor — a 2-symbol CAD
+        // at detPeak sf+13 false-alarms at ~4 % on SF7/250 and ~23 % on SF9/125,
+        // and without a row that says so per combination a hit rate on the grid is
+        // unreadable. They are visits like any other, and they are labelled
+        // `baseline` rather than an airframe because nothing about them is a guess
+        // at whose air it is.
+        for &(sf, bw) in &combos {
+            if stop.requested() || shared.stop_requested() {
+                leaving = true;
+                break;
+            }
+            survey_scan(
+                &mut radio,
+                rxen,
+                &shared,
+                &SurveyPoint {
+                    freq_hz: sv.baseline_hz,
+                    sf,
+                    bw_khz: bw,
+                    sync_word: SURVEY_SYNCS[1].0,
+                    kind: SURVEY_BASELINE_KIND,
+                },
+                symbols,
+                sv.decode_ms,
+            );
+        }
+        if leaving {
+            continue;
+        }
+        cycles += 1;
+
+        if last_report.elapsed() >= Duration::from_secs(SURVEY_REPORT_S) {
+            last_report = Instant::now();
+            let v = shared.survey_view();
+            let visits: u64 = v.rows.iter().map(|r| r.visits).sum();
+            let hits: u64 = v.rows.iter().map(|r| r.hits).sum();
+            let decoded: u64 = v.rows.iter().map(|r| r.decoded).sum();
+            println!(
+                "survey: {:.0} min, {} cycle(s), {} visit(s), {} hit(s), {} decoded, {} arm(s) \
+                 of which {} heard no usable level ({} row(s))",
+                started.elapsed().as_secs_f64() / 60.0,
+                cycles,
+                visits,
+                hits,
+                decoded,
+                arm_reads,
+                arm_rejected,
+                v.rows.len()
+            );
+        }
+    }
+
+    // Reached only when the loop was asked to stop. The books go back the way they
+    // came (a survey has added no traffic to them), then the bus says the same
+    // thing, and only then does a parked restart get its exec — the ordering fact
+    // 40 established for the goodbye.
+    flush_state(cfg, &mut run, Some(&shared));
+    if let Some(publisher) = publisher {
+        publisher.finish(crate::mqtt::GOODBYE_GRACE);
+    }
+    if restart_pending {
+        crate::restart::mark_pending();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4616,5 +5484,274 @@ lbt_force_ms = 200
         assert_eq!(s.text, None);
         let preview = s.preview.expect("an explicit non-decode line");
         assert!(preview.contains("does not decompress"), "{preview}");
+    }
+
+    /// The `[survey]` mode end to end on a simulated board: it walks its grid,
+    /// records per-combination rows the `GET /api/scan` page reads, decodes an
+    /// injected air, keeps its baseline rows, and transmits nothing.
+    ///
+    /// Two setup choices are load-bearing. The grid is one combination wide —
+    /// one frequency, one SF, one bandwidth — so the row under test cannot be
+    /// confused with another one. And `speed = 1` is not a preference: the glue
+    /// gate compares the *host's* clock against the chip's airtime, and the sim
+    /// compresses the chip's timers without compressing `Instant`, so a faster
+    /// board completes a frame "too early" for the gate to believe it — which is
+    /// the fact-18 artifact the gate exists to reject, not a survey finding.
+    #[test]
+    fn a_survey_walks_its_grid_and_decodes_an_injected_air() {
+        let tag = "survey-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 1
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[survey]
+freqs = [906875000]
+sfs = [11]
+bws = [250]
+symbols = 2
+baseline_hz = 920000000
+decode_ms = 3000
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "survey-sim",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let air = rr_sim::medium(tag);
+        let run = {
+            let stop = stop.clone();
+            let view = view.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || survey_run_view(&cfg, stop, Some(view)))
+        };
+        let row = |freq: u32, kind: &str| {
+            view.survey_view()
+                .rows
+                .iter()
+                .find(|r| r.freq_hz == freq && r.kind == kind)
+                .cloned()
+        };
+
+        // The first target visit is also the proof the tier-0 energy pass is
+        // over: a frame parked any earlier would be taken by the sweep's own RX
+        // dwell and attributed to no row at all.
+        assert!(
+            until_ms(
+                || row(906_875_000, "meshtastic").is_some_and(|r| r.visits > 0),
+                15_000
+            ),
+            "the survey never visited its only target: {:?}",
+            view.survey_view()
+        );
+        let v = view.survey_view();
+        assert_eq!(v.phase, "scanning", "the loop reported its own start");
+        assert_eq!(v.targets, 1);
+        assert_eq!(v.quiet_hz, 920_000_000);
+
+        // A Meshtastic-shaped air: a real 16-byte radio header plus enough
+        // payload that the frame's airtime clears the glue gate's "no packet
+        // completes before the shortest frame" bound. A 6-byte fixture would be
+        // refused as a glued completion — the correct verdict for it, and the
+        // reason the fixture is a real length rather than the shortest one.
+        let mut frame = RadioHeader {
+            to: BROADCAST,
+            from: 0xDEAD_BEEF,
+            id: 0x1234_5678,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: 0x52,
+            next_hop: 0,
+            relay_node: 0,
+        }
+        .encode()
+        .to_vec();
+        frame.extend_from_slice(&[0xA5; 35]);
+
+        // The sim's parked frame is frequency-blind: `inject` parks it for the
+        // node and the next visit that arms RX takes it, target or baseline. So
+        // the frame is offered until the *target* row has it — the row the
+        // assertion is about — and the baseline is checked on its own below.
+        let mut parked = 0usize;
+        let heard = until_ms(
+            || {
+                if air.received(0).len() == parked && air.inject(0, &frame) {
+                    parked += 1;
+                }
+                row(906_875_000, "meshtastic").is_some_and(|r| r.decoded > 0)
+            },
+            30_000,
+        );
+        let got = row(906_875_000, "meshtastic");
+        assert!(
+            heard,
+            "the survey never decoded the injected air on its own row: {got:?}"
+        );
+        let got = got.expect("the target row exists");
+        assert!(got.visits > 0, "a decoded hit is also a visit: {got:?}");
+        assert!(got.hits > 0, "{got:?}");
+        assert!(got.first_hit.is_some() && got.last_hit.is_some());
+        assert_eq!(
+            got.last_rssi_dbm,
+            Some(-30),
+            "the level the hit was armed at, not a default"
+        );
+
+        // The baseline rows are the per-combination false-alarm floor, and they
+        // only exist if the loop finished a whole cycle.
+        assert!(
+            until_ms(
+                || row(920_000_000, "baseline").is_some_and(|r| r.visits > 0),
+                15_000
+            ),
+            "no baseline row after a full cycle: {:?}",
+            view.survey_view()
+        );
+
+        // The mode's whole promise, checked where it could have been broken: the
+        // sim bus records every frame this board put on the air.
+        assert_eq!(air.tx_count(0), 0, "a survey run transmitted");
+        assert!(air.aired(0).is_empty(), "{:?}", air.aired(0));
+
+        // And the mode bit the API's 409 reads, through the same dispatch the
+        // companion socket and `POST /api/send` share.
+        assert!(view.is_survey());
+        let send = server::dispatch(
+            &view,
+            serde_json::json!({"cmd": "send", "text": "survey must not send"}),
+        );
+        assert_eq!(send["ok"], false, "{send}");
+        assert_eq!(send["code"], "survey", "{send}");
+
+        stop.request();
+        run.join()
+            .expect("the survey loop exits on Stop")
+            .expect("the survey loop returns Ok");
+    }
+
+    /// The sync rotation, which only a *detection that never demodulates* can
+    /// drive: a combination whose arms keep timing out is more likely a
+    /// different airframe than a dead one, so the survey tries it under the next
+    /// sync word and records that as its own row.
+    ///
+    /// The sim's foreign-carrier hook is what makes this deterministic — CAD
+    /// answers busy, RX is handed nothing, and every arm ends in a timeout. The
+    /// baseline rows must *not* rotate: their `kind` claims no airframe, so
+    /// there is no guess to revise.
+    #[test]
+    fn a_combination_that_keeps_timing_out_is_retried_under_the_next_sync() {
+        let tag = "survey-rotate-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 20
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[survey]
+freqs = [906875000]
+sfs = [11]
+bws = [250]
+symbols = 2
+baseline_hz = 920000000
+decode_ms = 200
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "survey-rotate-sim",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let air = rr_sim::medium(tag);
+        let run = {
+            let stop = stop.clone();
+            let view = view.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || survey_run_view(&cfg, stop, Some(view)))
+        };
+        // The board has to be open before the carrier can be put on its channel.
+        assert!(
+            until(|| air.set_channel_busy(0, true)),
+            "the simulated board never opened"
+        );
+
+        let kinds = |freq: u32| {
+            let mut k: Vec<String> = view
+                .survey_view()
+                .rows
+                .iter()
+                .filter(|r| r.freq_hz == freq)
+                .map(|r| r.kind.clone())
+                .collect();
+            k.sort();
+            k.dedup();
+            k
+        };
+        assert!(
+            until_ms(
+                || {
+                    let k = kinds(906_875_000);
+                    k.contains(&"meshtastic".to_string())
+                        && k.contains(&"meshcore".to_string())
+                        && k.contains(&"lorawan".to_string())
+                },
+                20_000
+            ),
+            "the target never walked all three sync words: {:?}",
+            view.survey_view()
+        );
+        // Every one of those rows is a timeout row, and a timeout row says so —
+        // "sampled and heard nothing", which is what the page has to be able to
+        // tell apart from a frequency that was never visited.
+        for r in view
+            .survey_view()
+            .rows
+            .iter()
+            .filter(|r| r.freq_hz == 906_875_000)
+        {
+            assert!(r.hits > 0, "a rotation needs detections: {r:?}");
+            assert!(r.timeouts > 0, "{r:?}");
+            assert_eq!(r.decoded, 0, "a foreign carrier is not a frame: {r:?}");
+        }
+        // The baseline keeps its one label however many arms it times out.
+        assert_eq!(kinds(920_000_000), vec!["baseline".to_string()]);
+        assert_eq!(air.tx_count(0), 0, "a survey run transmitted");
+
+        air.set_channel_busy(0, false);
+        stop.request();
+        run.join()
+            .expect("the survey loop exits on Stop")
+            .expect("the survey loop returns Ok");
     }
 }

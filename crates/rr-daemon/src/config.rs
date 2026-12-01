@@ -78,6 +78,11 @@ pub struct Config {
     /// Telemetry to an MQTT broker. Off unless `[mqtt] enabled` **and** `url`.
     #[serde(default)]
     pub mqtt: Mqtt,
+    /// RX-only survey parameters (`[survey]`). Defaults, and inert when
+    /// absent: the mode is chosen by the run (`scan`), not by this table's
+    /// presence.
+    #[serde(default)]
+    pub survey: Survey,
     /// The file this config was read from, when it came from one
     /// (`load` sets it; it is never written). The API's `/api/config` reads it
     /// back so the operator sees the file they own — comments and all — rather
@@ -129,6 +134,92 @@ pub struct StateConf {
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConf {
     pub port: Option<u16>,
+}
+/// `[survey]` — the parameter set the RX-only survey run mode (`scan`) walks.
+///
+/// A survey is a run mode, not a config presence: an absent `[survey]` parses
+/// to defaults and is inert, and the mode is chosen by how the daemon is
+/// started, not by writing this table. The table says what that run samples
+/// and how: the frequency set (a band swept in `step_khz` steps plus any
+/// explicit `freqs`), the spreading factors and bandwidths visited per
+/// frequency, the symbol count and decode window one listen uses, and the
+/// baseline frequency the run rests on between targets.
+///
+/// Every field is defaulted, so the table can carry just the keys an operator
+/// wants to move — and [`Config::validate`] checks them whether or not this
+/// run ever enters the mode, because a table that parses but names an
+/// impossible frequency would only be discovered the day someone starts
+/// `scan`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Survey {
+    /// Extra explicit target frequencies (Hz), visited in addition to the
+    /// band sweep — or as the whole target list when `band` is absent.
+    #[serde(default)]
+    pub freqs: Vec<u32>,
+    /// The band to sweep, `[start_hz, end_hz]` — exactly two entries when
+    /// present.
+    #[serde(default)]
+    pub band: Option<Vec<u32>>,
+    /// Sweep step in kHz.
+    #[serde(default = "default_survey_step_khz")]
+    pub step_khz: u32,
+    /// Spreading factors to visit per frequency.
+    #[serde(default = "default_survey_sfs")]
+    pub sfs: Vec<u8>,
+    /// Bandwidths (kHz) to visit per frequency. MeshCore's 62.5 kHz is
+    /// carried as 62, the integer-kHz spelling the slot table and the presets
+    /// use.
+    #[serde(default = "default_survey_bws")]
+    pub bws: Vec<u32>,
+    /// Symbol count one detection listen uses.
+    #[serde(default = "default_survey_symbols")]
+    pub symbols: u8,
+    /// The baseline frequency (Hz) the run rests on between survey targets.
+    #[serde(default = "default_survey_baseline_hz")]
+    pub baseline_hz: u32,
+    /// How long one decode listen runs (ms) before the attempt is called off.
+    #[serde(default = "default_survey_decode_ms")]
+    pub decode_ms: u64,
+}
+
+fn default_survey_step_khz() -> u32 {
+    250
+}
+
+fn default_survey_sfs() -> Vec<u8> {
+    vec![7, 9, 11]
+}
+
+fn default_survey_bws() -> Vec<u32> {
+    vec![62, 125, 250]
+}
+
+fn default_survey_symbols() -> u8 {
+    2
+}
+
+fn default_survey_baseline_hz() -> u32 {
+    920_000_000
+}
+
+fn default_survey_decode_ms() -> u64 {
+    3000
+}
+
+impl Default for Survey {
+    fn default() -> Self {
+        Self {
+            freqs: Vec::new(),
+            band: None,
+            step_khz: default_survey_step_khz(),
+            sfs: default_survey_sfs(),
+            bws: default_survey_bws(),
+            symbols: default_survey_symbols(),
+            baseline_hz: default_survey_baseline_hz(),
+            decode_ms: default_survey_decode_ms(),
+        }
+    }
 }
 
 /// The HTTP/WS API (`[web]`, Phase 4). Absent, or `listen` absent → no API.
@@ -2359,6 +2450,75 @@ impl Config {
                  transmit is forced; yayrf uses 4000)"
             );
         }
+        // `[survey]` is checked whether or not this run ever enters the
+        // survey mode: a table that parses but names an impossible frequency
+        // would only be discovered the day someone starts `scan`, and the
+        // API's candidate check runs the same rule.
+        let sv = &self.survey;
+        for &f in &sv.freqs {
+            anyhow::ensure!(
+                (150_000_000..=960_000_000).contains(&f),
+                "[survey] freqs entry {} Hz is outside 150_000_000..=960_000_000",
+                f
+            );
+        }
+        if let Some(band) = &sv.band {
+            anyhow::ensure!(
+                band.len() == 2,
+                "[survey] band is {} entries — want exactly two: band = \
+                 [902_000_000, 928_000_000] (start_hz, end_hz)",
+                band.len()
+            );
+            let (start, end) = (band[0], band[1]);
+            for &hz in band {
+                anyhow::ensure!(
+                    (150_000_000..=960_000_000).contains(&hz),
+                    "[survey] band edge {} Hz is outside 150_000_000..=960_000_000",
+                    hz
+                );
+            }
+            anyhow::ensure!(
+                start < end,
+                "[survey] band [{}, {}] must run start_hz → end_hz, low to high",
+                start,
+                end
+            );
+        }
+        anyhow::ensure!(
+            (150_000_000..=960_000_000).contains(&sv.baseline_hz),
+            "[survey] baseline_hz {} Hz is outside 150_000_000..=960_000_000",
+            sv.baseline_hz
+        );
+        anyhow::ensure!(
+            (50..=500).contains(&sv.step_khz),
+            "[survey] step_khz {} kHz is outside 50..=500",
+            sv.step_khz
+        );
+        for &sf in &sv.sfs {
+            anyhow::ensure!(
+                (5..=12).contains(&sf),
+                "[survey] sfs entry {} is outside 5..=12 — the SX1262 demodulates SF5..SF12",
+                sf
+            );
+        }
+        for &bw in &sv.bws {
+            anyhow::ensure!(
+                matches!(bw, 62 | 125 | 250 | 500),
+                "[survey] bws entry {} kHz is not one of the chip's bandwidths \
+                 (62 | 125 | 250 | 500)",
+                bw
+            );
+        }
+        anyhow::ensure!(
+            (1..=16).contains(&sv.symbols),
+            "[survey] symbols {} is outside 1..=16",
+            sv.symbols
+        );
+        anyhow::ensure!(
+            (100..=10_000).contains(&sv.decode_ms),
+            "[survey] decode_ms {} ms is outside 100..=10000",
+            sv.decode_ms
+        );
         if let Some(listen) = &self.web.listen {
             let port = self.web.port().ok_or_else(|| {
                 anyhow::anyhow!("[web] listen {listen:?} is not host:port (try \"127.0.0.1:8080\")")
@@ -4085,5 +4245,88 @@ cr = 5
             "and not a key we may try against strangers' frames"
         );
         assert!(keys[0].note.unwrap().contains("padded"));
+    }
+
+    /// `[survey]` absent → defaults, and a partial table keeps the keys it did
+    /// not set on theirs: the survey mode is opt-in by run mode, so a file
+    /// that never mentions the table must not read as a survey configuration.
+    #[test]
+    fn survey_defaults_parse() {
+        let cfg = parse("");
+        assert_eq!(cfg.survey.freqs, Vec::<u32>::new());
+        assert_eq!(cfg.survey.band, None);
+        assert_eq!(cfg.survey.step_khz, 250);
+        assert_eq!(cfg.survey.sfs, vec![7, 9, 11]);
+        assert_eq!(cfg.survey.bws, vec![62, 125, 250]);
+        assert_eq!(cfg.survey.symbols, 2);
+        assert_eq!(cfg.survey.baseline_hz, 920_000_000);
+        assert_eq!(cfg.survey.decode_ms, 3_000);
+
+        // A table naming only some keys leaves the rest on their defaults.
+        let cfg = parse("[survey]\nfreqs = [915_000_000]\nstep_khz = 100\n");
+        assert_eq!(cfg.survey.freqs, vec![915_000_000]);
+        assert_eq!(cfg.survey.step_khz, 100);
+        assert_eq!(cfg.survey.sfs, vec![7, 9, 11]);
+        assert_eq!(cfg.survey.baseline_hz, 920_000_000);
+
+        // Unknown keys are refused like everywhere else in this file.
+        let err = toml::from_str::<Config>(&format!("{BASE}\n[survey]\nbogus = 1\n"))
+            .expect_err("unknown key");
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    /// Every bound `validate` enforces, refused with the key named — the
+    /// survey table is validated whether or not the run ever enters the mode,
+    /// so a typo here is a startup refusal and not a surprise on the day of
+    /// the sweep.
+    #[test]
+    fn survey_validates_bounds() {
+        let cases: &[(&str, &str)] = &[
+            ("freqs = [100_000_000]", "freqs"),
+            ("band = [100_000_000, 200_000_000]", "band"),
+            ("baseline_hz = 1_000_000_000", "baseline_hz"),
+            ("step_khz = 25", "step_khz"),
+            ("step_khz = 501", "step_khz"),
+            ("sfs = [13]", "sfs"),
+            ("bws = [333]", "bws"),
+            ("symbols = 0", "symbols"),
+            ("symbols = 17", "symbols"),
+            ("decode_ms = 50", "decode_ms"),
+            ("decode_ms = 10001", "decode_ms"),
+        ];
+        for (extra, key) in cases {
+            let cfg: Config =
+                toml::from_str(&format!("{BASE}[survey]\n{extra}\n")).expect("parses");
+            let err = cfg.validate().unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+        // In-range values are accepted, so the bounds are bounds and not a
+        // refusal of the table itself.
+        parse("[survey]\nsymbols = 1\ndecode_ms = 100\nstep_khz = 50\nsfs = [5]\nbws = [500]\n");
+    }
+
+    /// `band` is a two-entry range, low end first: a one- or three-entry band
+    /// is a typo of the bracket list, and a reversed one would sweep a
+    /// negative range silently.
+    #[test]
+    fn survey_band_needs_two_entries() {
+        for band in [
+            "band = [902_000_000]",
+            "band = [902_000_000, 906_000_000, 910_000_000]",
+        ] {
+            let cfg: Config = toml::from_str(&format!("{BASE}[survey]\n{band}\n")).expect("parses");
+            let err = cfg.validate().unwrap_err();
+            assert!(err.to_string().contains("two"), "{band}: {err}");
+        }
+        // Exactly two, low → high, parses and is kept as written.
+        let cfg = parse("[survey]\nband = [902_000_000, 928_000_000]\n");
+        assert_eq!(cfg.survey.band, Some(vec![902_000_000, 928_000_000]));
+        // Reversed is refused rather than swept backwards.
+        let cfg: Config = toml::from_str(&format!(
+            "{BASE}[survey]\nband = [928_000_000, 902_000_000]\n"
+        ))
+        .expect("parses");
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("start_hz"), "{err}");
     }
 }

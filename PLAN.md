@@ -1142,6 +1142,25 @@ under it started 2026-11-24)*
   open questions in §5 before adding one: an HTTP body can be refused with a 400, a
   broker message has nowhere to refuse to.
 
+- **Survey scanner (`[survey]`, 2026-12-01)** — the operator's "scan whatever
+  the radio supports" ask, landed as a passive run mode rather than a slot
+  plan: `rustrepeater survey cfg.toml` walks a grid of (frequency × SF ×
+  bandwidth) combinations with 2-symbol CAD probes and never transmits
+  (`POST /api/send` refuses with `code:"survey"`). The design is built on
+  fact 44's measured physics: cross-combo CAD is blind (chirp slope
+  BW/2^SF never collides in the grid), so the survey visits every combo
+  itself; detPeak sf+16 is the measured false-alarm lever (14.4% → 2.4% on
+  the quiet control, and the busy air still answered 8.6% at the stricter
+  sf+19); a GetRssiInst energy pass (67 ms/frequency, ~7 s for the whole
+  902–928 band) orders targets loud-first as a hint, never a verdict; and
+  per-combo baseline rows at `survey.baseline_hz` measure the false-alarm
+  floor live. `/api/scan` answers the rows with the honesty note that zero
+  hits means "sampled and heard nothing", not proof of emptiness. Sync
+  rotation (Meshtastic 0x24B4 / MeshCore-private 0x1424 / LoRaWAN-public
+  0x3444) turns repeated undecodable hits into airframe identification.
+  Verified offline on `rr-sim` (injected frame decoded, zero on-air
+  transmits); the on-air trial is the operator's next datum.
+
 ## 5. Open questions (blocking further work)
 
 1. **Hardware on hand**: which and how many? (MeshToad V1/V2/V3 ×N? RPi SPI hat?

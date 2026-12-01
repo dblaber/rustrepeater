@@ -373,7 +373,9 @@ impl LoraBus for SimBus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rr_sx1262::{LoRaParams, Sx1262, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_RX_DONE, IRQ_TX_DONE};
+    use rr_sx1262::{
+        LoRaParams, Sx1262, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_RX_DONE, IRQ_TIMEOUT, IRQ_TX_DONE,
+    };
 
     /// A plain LoRa airframe for the chip-level tests: SF7/500 kHz is only a few
     /// milliseconds of airtime, so the suite stays fast at any speed.
@@ -658,6 +660,62 @@ mod tests {
             "a parked frame must arrive on the next arm"
         );
         assert_eq!(air.received(0), vec![frame]);
+    }
+
+    /// The survey's hand-off, priced: an eight-symbol probe window plus `0x9F`
+    /// must be enough to hear a frame far longer than the window, and *without*
+    /// the bit the same window must abandon it. Both halves matter — a short
+    /// window is only affordable because a false alarm still expires on the
+    /// timer, while a real preamble gets to finish (fact 35's hand-off rule,
+    /// which this clone implements for a plain `SetRx`).
+    #[test]
+    fn stop_rx_timer_on_preamble_lets_a_long_frame_finish() {
+        // SF11/125: 16.4 ms symbols, so eight of them are ~131 ms of window and
+        // a 4-byte frame is ~610 ms of air. At `speed = 20` that is 6.5 ms of
+        // window against 30 ms of frame — the frame outlasts the window either
+        // way, and only the bit decides what the chip does about it.
+        let p = LoRaParams {
+            sf: 11,
+            bw_khz: 125,
+            preamble: 16,
+            ..airframe(0x24B4)
+        };
+        let frame = vec![0x00, 0x11, 0x22, 0x33];
+
+        let mut armed = radio("timer-on", 0, 20.0, &p);
+        assert!(medium("timer-on").inject(0, &frame));
+        armed
+            .set_stop_rx_timer_on_preamble(true)
+            .expect("SetStopRxTimerOnPreambleDetect");
+        armed.set_rx(131).expect("short probe window");
+        assert!(
+            wait_rx_done(&mut armed, 500).is_some(),
+            "0x9F must let a frame longer than the window complete"
+        );
+        assert_eq!(medium("timer-on").received(0), vec![frame.clone()]);
+        assert!(
+            medium("timer-on").is_rx(0),
+            "a stopped window does not drop the chip out of RX"
+        );
+
+        let mut plain = radio("timer-off", 0, 20.0, &p);
+        assert!(medium("timer-off").inject(0, &frame));
+        plain.set_rx(131).expect("the same window, bit off");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut expired = false;
+        while Instant::now() < deadline {
+            if plain.irq_status().expect("irq") & IRQ_TIMEOUT != 0 {
+                expired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(expired, "without 0x9F the window must expire on the timer");
+        assert!(
+            !medium("timer-off").is_rx(0),
+            "an expired window leaves the chip in standby, which is what makes \
+             a false alarm cheap"
+        );
     }
 
     #[test]

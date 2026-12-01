@@ -828,6 +828,12 @@ impl Session {
             "radio": self.radio,
             "client_id": self.client_id,
             "monitor": shared.is_monitor(),
+            // Its own bit, not folded into `monitor`: a survey run refuses a
+            // transmit for a different reason (it builds no queue at all) and a
+            // subscriber that has to tell "RX-only because monitoring" from
+            // "RX-only because scanning a grid" cannot recover that from one
+            // boolean. `/api/status` carries the same pair.
+            "survey": shared.is_survey(),
             "uptime_s": unix_now().saturating_sub(shared.started),
             "rx": stats.rx,
             "mc_raw": stats.mc_raw,

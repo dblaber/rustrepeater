@@ -1,16 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus, Trash2, RefreshCw, ShieldCheck, Save, AlertTriangle, CheckCircle2,
-  AlertCircle, Eraser, Layers, FileWarning, ChevronUp, ChevronDown,
+  AlertCircle, Eraser, Layers, FileWarning, ChevronUp, ChevronDown, Power,
 } from "lucide-react";
 import {
-  ApiError, post, getSlots, postSlots, getPresets,
+  ApiError, post, getSlots, postSlots, getPresets, getConfigState, postRestart,
   type SlotDraft, type SlotView, type SlotsData, type SlotsPreview, type SlotsErrorBody,
   type PresetsData, type RadioPreset,
 } from "../api";
 import { useToken } from "../context/TokenContext";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
+import "../styles/slots.css";
 
 /** The draft lives in localStorage between visits — a page reload must never
  * throw away an in-progress slot plan. Cleared after a successful apply, when
@@ -72,6 +73,17 @@ function renderedDiffLines(diff: string): Array<{ text: string; kind: "add" | "d
 
 const LIMIT_NOTE = "Nothing is written until you apply — the diff shows the exact file change, and the apply writes it and asks the daemon to restart.";
 
+/** The restart button's life: idle while the notice offers it, `sending` while
+ * the POST is in flight, `polling` while the re-exec'd daemon is awaited,
+ * `done`/`failed` at the end. */
+type RestartPhase = "idle" | "sending" | "polling" | "done" | "failed";
+
+/** How the wait is paced: ask `/api/config` every 2 s whether the new run has
+ * armed the file, and give the re-exec 60 s to answer before reporting that
+ * nothing came back. */
+const RESTART_POLL_MS = 2000;
+const RESTART_TIMEOUT_MS = 60_000;
+
 /** The keys a preset writes. Everything else on the slot — name, duty budget,
  * target radio — is deliberately left alone. The derived four (preamble, sync
  * word, LDRO, dwell) are CLEARED so they re-derive from the new protocol and
@@ -127,6 +139,13 @@ export function SlotsPage() {
   const [refused, setRefused] = useState<{ message: string; detail: SlotsErrorBody | null } | null>(null);
   const [applyMsg, setApplyMsg] = useState<{ kind: "ok" | "err"; msg: string; warnings?: string[] } | null>(null);
   const [busy, setBusy] = useState<"preview" | "apply" | null>(null);
+  // The restart the apply notice offers. `restartInFlight` stops a double
+  // click from queueing two restarts; `restartSeq` is bumped on unmount so a
+  // wait that outlives the page never updates a dead component.
+  const [restartPhase, setRestartPhase] = useState<RestartPhase>("idle");
+  const [restartMsg, setRestartMsg] = useState<string | null>(null);
+  const restartSeq = useRef(0);
+  const restartInFlight = useRef(false);
 
   const invalidate = useCallback(() => {
     setPreview(null);
@@ -168,7 +187,9 @@ export function SlotsPage() {
     void getPresets(token)
       .then((p) => { if (alive) setPresets(p); })
       .catch(() => { if (alive) setPresets(null); });
-    return () => { alive = false; };
+    // Unmount orphans an in-flight restart wait: a poll resolving after the
+    // page is gone must not update it.
+    return () => { alive = false; restartSeq.current += 1; };
   }, [refresh, token]);
 
   const updateSlot = useCallback((i: number, patch: Partial<SlotDraft>) => {
@@ -279,13 +300,16 @@ export function SlotsPage() {
     if (!preview) return;
     setBusy("apply");
     setApplyMsg(null);
+    // A fresh write replaces whatever the previous restart attempt reported.
+    setRestartPhase("idle");
+    setRestartMsg(null);
     try {
       const res = await post<{ written?: string; backup?: string; restart_required?: boolean; warnings?: string[] }>(
         "/api/config/apply", preview.new_toml, token,
       );
       setApplyMsg({
         kind: "ok",
-        msg: `Written — restart to apply${res.backup ? ` · backup: ${res.backup}` : ""}`,
+        msg: `restart to apply${res.backup ? ` · backup: ${res.backup}` : ""}`,
         warnings: res.warnings,
       });
       // The file now holds the draft: drop the stored copy and re-read the plan.
@@ -302,6 +326,61 @@ export function SlotsPage() {
     }
   }, [preview, token, refresh]);
 
+  /** Make the written plan live. `POST /api/restart` parks the request, the
+   * scan loop exits cleanly (state flush, MQTT goodbye) and the process
+   * re-execs itself — so both the HTTP connection and the event websocket
+   * drop while the old run leaves. Failed polls during the wait are that
+   * drop, not a refusal; the deadline is what turns "still down" into words
+   * the operator can act on. The draft is never touched here: the apply
+   * already dropped it, and an edit made since must survive a restart that
+   * arms only the file. */
+  const runRestart = useCallback(async () => {
+    if (restartInFlight.current) return;
+    restartInFlight.current = true;
+    const run = ++restartSeq.current;
+    setRestartPhase("sending");
+    setRestartMsg(null);
+    try {
+      try {
+        await postRestart(token);
+      } catch (e) {
+        if (run !== restartSeq.current) return;
+        if (e instanceof ApiError) {
+          // The daemon answered and said no — carry its words, keep offering.
+          setRestartPhase("failed");
+          setRestartMsg(`restart was refused — ${e.message}`);
+          return;
+        }
+        // No HTTP answer: the reply and the daemon's exit race, so the
+        // restart may still be under way. Let the poll decide, not this throw.
+      }
+      if (run !== restartSeq.current) return;
+      setRestartPhase("polling");
+      const deadline = Date.now() + RESTART_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, RESTART_POLL_MS));
+        if (run !== restartSeq.current || Date.now() >= deadline) break;
+        try {
+          const state = await getConfigState(token);
+          if (run !== restartSeq.current) return;
+          if (state.matches_running === true) {
+            setRestartPhase("done");
+            // Re-read the badges and the armed plan; drafts stay as they are.
+            void refresh();
+            return;
+          }
+        } catch {
+          // The old process is leaving or the new one has not taken the port.
+        }
+      }
+      if (run !== restartSeq.current) return;
+      setRestartPhase("failed");
+      setRestartMsg("no answer from the daemon after restart — check it is running");
+    } finally {
+      restartInFlight.current = false;
+    }
+  }, [token, refresh]);
+
   // Derived views for the current drafts come from a fresh preview (or the
   // refusal, which carries the same data). The file's own view is shown only
   // while the drafts are unchanged — an edit never keeps stale numbers on
@@ -311,6 +390,8 @@ export function SlotsPage() {
   const showDiff = preview ? preview.changed && diffLines.length > 0 : false;
 
   const applyEnabled = !busy && rewritable && !!preview && preview.changed;
+
+  const restartBusy = restartPhase === "sending" || restartPhase === "polling";
 
   if (loadError && !data) {
     return (
@@ -457,19 +538,46 @@ export function SlotsPage() {
       )}
 
       {applyMsg ? (
-        <div className={`notice ${applyMsg.kind === "ok" ? "ok" : "err"}`}>
-          {applyMsg.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+        <div className={`notice ${applyMsg.kind === "ok" ? (restartPhase === "failed" ? "warn" : "ok") : "err"}`}>
+          {applyMsg.kind === "ok" && restartPhase !== "failed" ? (
+            <CheckCircle2 size={16} />
+          ) : (
+            <AlertTriangle size={16} />
+          )}
           <span>
-            <b>{applyMsg.kind === "ok" ? "Written" : "Not applied"}</b> — {applyMsg.msg}
+            {applyMsg.kind === "ok" && restartPhase === "done" ? (
+              <><b>Restarted</b> — running the file on disk</>
+            ) : (
+              <>
+                <b>{applyMsg.kind === "ok" ? "Written" : "Not applied"}</b> — {applyMsg.msg}
+                {restartPhase === "failed" && restartMsg ? (
+                  <div style={{ marginTop: 4, fontSize: 12.5 }}>· {restartMsg}</div>
+                ) : null}
+              </>
+            )}
             {applyMsg.warnings?.map((w, i) => <div key={i} style={{ marginTop: 4, fontSize: 12.5 }}>· {w}</div>)}
           </span>
+          {applyMsg.kind === "ok" && restartPhase !== "done" ? (
+            <button
+              type="button"
+              className="btn primary restart-btn"
+              onClick={() => void runRestart()}
+              disabled={restartBusy || busy !== null}
+              title={restartBusy ? "waiting for the daemon to answer again" : "the daemon exits cleanly and starts again on the same port"}
+            >
+              <Power size={14} /> {restartBusy ? "Restarting…" : "Restart daemon"}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
       <div className="sticky-bar">
         <div className="sticky-status">
           {applyMsg ? (
-            applyMsg.kind === "ok" ? "written — restart to apply" : "apply refused"
+            restartPhase === "done" ? "restarted — running the file on disk"
+            : restartBusy ? "restarting the daemon…"
+            : restartPhase === "failed" ? "written — restart did not confirm"
+            : applyMsg.kind === "ok" ? "written — restart to apply" : "apply refused"
           ) : preview ? (
             preview.changed ? "plan differs — review the diff" : "plan unchanged — nothing to apply"
           ) : refused ? (

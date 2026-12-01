@@ -67,6 +67,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "version": {"type": "string"},
                     "radio": {"type": "string"},
                     "monitor": {"type": "boolean", "description": "True when this run is RX-only."},
+                    "survey": {"type": "boolean", "description": "True when this run is the passive survey (`[survey]`): it transmits nothing and `GET /api/scan` answers its grid."},
                     "events": {"type": "integer", "description": "Events ever recorded: the live cursor's starting point."},
                     "stats": {"type": "object"},
                     "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotRow"}},
@@ -146,6 +147,21 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "summary": "Cooperative stop (the run flushes its state; SIGTERM and Ctrl-C park this \
                  same stop, a second signal exits without the flush)",
                 "responses": ok(json!({"type": "object", "properties": {"stopping": {"type": "boolean"}}}))}}),
+        ),
+        (
+            "/api/restart",
+            json!({"post": {
+            "summary": "Cooperative restart: the loop exits at the top of its next \
+             iteration — state flush + MQTT goodbye — and the process re-execs itself \
+             with the same argv",
+            "description": "Parked like `send` and `shutdown`: the request itself never \
+             kills the process. A `[[radios]]` fabric run refuses it instead of \
+             re-execing a process that serves every radio.",
+            "responses": ok(json!({"type": "object", "properties": {
+                "queued": {"type": "boolean"},
+                "radio": {"type": "string"},
+                "note": {"type": "string", "description": "What the loop does with the parked request"}
+            }}))}}),
         ),
         (
             "/api/events",
@@ -276,6 +292,23 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "window_s": {"type": "integer", "description": "The window actually answered"},
                     "scan_mode": {"type": "string", "enum": ["dwell", "cad"], "description": "The receive mechanism the loop is running, which is what bounds two of the three blocks"},
                     "slots": {"type": "array", "items": {"$ref": "#/components/schemas/ConditionSlot"}}
+                }
+            }))}}),
+        ),
+        (
+            "/api/scan",
+            json!({"get": {
+            "summary": "The RX-only survey run's table: what each frequency/SF/bandwidth combination has been sampled and heard",
+            "description": "One row per (frequency, SF, bandwidth, airframe) combination the survey loop has visited, in first-visit order. `visits` counts every cycle, `hits` the detections, and the decode attempt's verdict is split into `decoded`/`crc_err`/`hdr_err`/`timeouts`. Detection is probabilistic — one visit per cycle — so zero hits means this run sampled the combination and heard nothing, **never proof that the frequency is empty**. The loop owns the radio: nothing here samples on demand.",
+            "responses": ok(json!({
+                "type": "object",
+                "properties": {
+                    "started": {"type": ["integer", "null"], "description": "Unix seconds the survey began; null until the loop reports it"},
+                    "phase": {"type": "string", "enum": ["idle", "scanning"]},
+                    "targets": {"type": "integer", "description": "How many combinations this run cycles through"},
+                    "quiet_hz": {"type": "integer", "description": "The baseline frequency the run rests on between targets"},
+                    "rows": {"type": "array", "items": {"$ref": "#/components/schemas/SurveyRow"}},
+                    "note": {"type": "string", "description": "The honesty caveat, repeated in every answer"}
                 }
             }))}}),
         ),
@@ -909,6 +942,25 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "snr4": {"type": ["integer", "null"]},
                     "last_seen": {"type": "integer"},
                     "matched": {"type": "string", "enum": ["low-byte", "leading-byte"], "description": "Which end of the id the byte matched, so a view can say *how* it guessed"}
+                }
+            },
+            "SurveyRow": {
+                "type": "object",
+                "description": "One (frequency, SF, bandwidth, airframe) combination the survey loop has visited. Counters are since the survey started.",
+                "properties": {
+                    "freq_hz": {"type": "integer"},
+                    "sf": {"type": "integer"},
+                    "bw_khz": {"type": "integer"},
+                    "kind": {"type": "string", "description": "The airframe label the visit carried"},
+                    "visits": {"type": "integer", "description": "Every cycle the combination was sampled, hit or not"},
+                    "hits": {"type": "integer", "description": "Detections: something was on the air when we looked"},
+                    "decoded": {"type": "integer", "description": "Of the hits, frames a channel opened"},
+                    "crc_err": {"type": "integer", "description": "Of the hits, frames that failed their CRC — still a signal on the air"},
+                    "hdr_err": {"type": "integer"},
+                    "timeouts": {"type": "integer", "description": "Of the hits, listens that demodulated nothing"},
+                    "first_hit": {"type": ["integer", "null"], "description": "Epoch-ms of the first detection"},
+                    "last_hit": {"type": ["integer", "null"], "description": "Epoch-ms of the newest detection"},
+                    "last_rssi_dbm": {"type": ["integer", "null"], "description": "The newest hit's level; null when that hit carried no measurement — never 0"}
                 }
             },
     });

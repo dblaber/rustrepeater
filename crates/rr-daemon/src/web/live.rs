@@ -82,7 +82,13 @@ async fn pipe(
             "seq": 0,
             "version": env!("CARGO_PKG_VERSION"),
             "radio": api.shared.radio,
-            "mode": if api.shared.is_monitor() { "monitor" } else { "run" },
+            "mode": if api.shared.is_survey() {
+                "survey"
+            } else if api.shared.is_monitor() {
+                "monitor"
+            } else {
+                "run"
+            },
             "filter": kinds.iter().collect::<Vec<_>>(),
         }),
     )

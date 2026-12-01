@@ -502,6 +502,7 @@ fn main() {
     let modes = args.iter().any(|a| a == "--modes");
     let regs = args.iter().any(|a| a == "--regs");
     let air = args.iter().any(|a| a == "--airtime");
+    let scan_probe = args.iter().any(|a| a == "--scan-probe");
     if std::env::args().any(|a| a == "--inlen") {
         probe_inlen();
         return;
@@ -1012,6 +1013,10 @@ fn main() {
     }
     if noise_n > 0 {
         probe_noise(&mut radio, noise_n);
+        return;
+    }
+    if scan_probe {
+        probe_scan_feasibility(&mut radio);
         return;
     }
     radio.write_buffer(0, &probe).ok();
@@ -1960,4 +1965,783 @@ fn probe_cad_tcxo<B: LoraBus>(radio: &mut Sx1262<B>) {
     // Leave the verified value in place; later probes rely on it.
     radio.standby_rc().ok();
     radio.raw_cmd(0x97, &[0x02, 0x00, 0x01, 0x40]).ok();
+}
+
+// =====================================================================
+// --scan-probe: the hardware questions a wide survey scanner needs
+// answered before its grid is designed. Everything here is passive —
+// the busy Meshtastic net is the transmitter, a quiet frequency is the
+// false-alarm control, and this radio only CADs and listens (RXEN is
+// held high the whole run; fact 35: a CAD with the FEM disabled latches
+// the noise floor).
+// =====================================================================
+
+const SCAN_SYM_CODE: u8 = 0x01; // RadioLib encoding: 0x01 = 2 symbols
+
+#[derive(Default)]
+struct SideStats {
+    visits: u64,
+    hits: u64,
+    /// The rate-only window (before classification starts), measured in
+    /// *visit* time, not wall clock — classification pauses stretch the
+    /// wall clock and would otherwise deflate the rate.
+    rate_visits: u64,
+    rate_hits: u64,
+    /// Cumulative time spent visiting (tune + CAD + poll), ms.
+    visited_ms: f64,
+    decoded_mt: u64,
+    decoded_mc: u64,
+    crc_err: u64,
+    hdr_err: u64,
+    timeouts: u64,
+    /// Arms the fact-10 second-form gate swallowed (completion bits glued
+    /// onto a window expiry with no timeout bit): not evidence, and a
+    /// number the survey design needs — it is the per-arm artifact rate.
+    glued: u64,
+    other: u64,
+    no_done: u64,
+    /// Airtime of frames the classification arm actually heard, the honest
+    /// busy-fraction estimate for this air.
+    busy_ms: f64,
+    arm_rssi: Vec<i16>,
+    /// Arm reads that answered out of band (fact 43: raw 0xFF outside RX)
+    /// — no sample, and a diagnosis of its own.
+    arm_rssi_rejected: u64,
+    frame_rssi: Vec<i8>,
+    /// Median CAD visit cost (tune + CAD + poll) in ms — the grid's price.
+    cost_ms: Vec<f64>,
+    /// Decoded frames whose hit began *after* frame start + preamble —
+    /// after the glue gate this should stay 0; nonzero means the airtime
+    /// model is wrong for this combo, not that CAD sees backwards.
+    late: u64,
+}
+
+#[derive(Default)]
+struct HitOutcome {
+    decoded: Option<&'static str>,
+    frame_len: Option<usize>,
+    crc: bool,
+    hdr: bool,
+    timeout: bool,
+    /// Completion bits glued onto a window expiry (fact 10, second form).
+    glued: bool,
+    /// The at-arm RSSI read answered out of band (fact 43) — no sample.
+    arm_bad: bool,
+    arm_rssi: Option<i16>,
+    frame_rssi: Option<i8>,
+    frame_snr4: Option<i8>,
+    rx_done_at: Option<Duration>,
+}
+
+struct ScanPhase {
+    label: &'static str,
+    sf: u8,
+    bw_khz: u32,
+    secs: u64,
+    /// Seconds of rate-only visiting before hits start being classified
+    /// (arm RX, read the level, wait for the outcome). Every phase
+    /// classifies now — the quiet side's arms are the noise floor the
+    /// at-arm evidence is measured against.
+    classify_from: u64,
+}
+
+struct PhaseVerdict {
+    hit_frac_pct: f64,
+    busy_pct: f64,
+    pre_share_pct: f64,
+    /// Frames the classification arm actually completed (decoded or
+    /// CRC-failed) — real evidence, immune to the false-alarm floor.
+    real_hits: u64,
+    /// Arms whose at-arm level was ≥ floor+10 dB — the level-only evidence
+    /// a cross-combo probe can produce (it cannot decode).
+    arm_hi_tgt: u64,
+    arm_hi_qui: u64,
+}
+
+fn scan_probe_params(hz: u32, sf: u8, bw_khz: u32) -> LoRaParams {
+    let preamble: u16 = if sf <= 8 { 32 } else { 16 };
+    // Sync only matters when the visit arms RX: the MT air is SF11/250 and
+    // decodes with Meshtastic's sync; every other combo arms with
+    // MeshCore's private sync (0x1424 — which is also LoRaWAN's, so an
+    // SF9/125 decode there would be a LoRaWAN header, not MeshCore).
+    let sync_word: u16 = if sf == 11 && bw_khz == 250 {
+        0x24B4
+    } else {
+        0x1424
+    };
+    LoRaParams {
+        freq_hz: hz,
+        bw_khz,
+        sf,
+        cr: 5,
+        preamble,
+        payload_len: 0xFF,
+        crc: true,
+        invert_iq: false,
+        sync_word,
+        ldro_override: None,
+    }
+}
+
+fn scan_tune<B: LoraBus>(
+    radio: &mut Sx1262<B>,
+    hz: u32,
+    sf: u8,
+    bw_khz: u32,
+) -> rr_sx1262::Result<()> {
+    radio.standby_rc()?;
+    radio.set_rf_frequency(hz)?;
+    radio.set_lora_params(&scan_probe_params(hz, sf, bw_khz))?;
+    // Standby drops the RX gain reg to power-saving (§1.3-8); re-boost so
+    // the detector sees what the RX path would see.
+    radio.set_rx_gain_boosted()
+}
+
+/// One CAD visit — the engine's `cad_visit` in miniature (same command
+/// sequence; the probe holds RXEN high once at start instead of per visit).
+/// Returns (detected, CAD_DONE latched, visit cost ms).
+fn scan_visit<B: LoraBus>(
+    radio: &mut Sx1262<B>,
+    hz: u32,
+    sf: u8,
+    bw_khz: u32,
+    det_peak: u8,
+) -> (bool, bool, f64) {
+    use rr_sx1262::{CadStart, IRQ_CAD_DETECTED, IRQ_CAD_DONE};
+    let t = Instant::now();
+    if scan_tune(radio, hz, sf, bw_khz).is_err() {
+        return (false, false, f64::MAX);
+    }
+    let sym_ms = scan_probe_params(hz, sf, bw_khz).symbol_us() as f64 / 1000.0;
+    // cad.rs's visit model: 11 ms fixed + (2 + 1.1) symbols, + poll slack.
+    let budget = Duration::from_millis((11.0 + 3.1 * sym_ms).ceil() as u64 + 60);
+    if radio
+        .enter_cad_from(CadStart::Current, SCAN_SYM_CODE, det_peak, 10, 0x00, 0)
+        .is_err()
+    {
+        return (false, false, f64::MAX);
+    }
+    let deadline = Instant::now() + budget;
+    let mut irq = 0u16;
+    while Instant::now() < deadline {
+        irq = radio.irq_status().unwrap_or(0);
+        if irq & IRQ_CAD_DONE != 0 {
+            break;
+        }
+    }
+    radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    (
+        irq & IRQ_CAD_DONE != 0 && irq & IRQ_CAD_DETECTED != 0,
+        irq & IRQ_CAD_DONE != 0,
+        ms,
+    )
+}
+
+/// Arm RX on a CAD hit and grade what happens: the fact-35 handoff with a
+/// short probe window + `0x9F` (a real preamble stops the timer; a false
+/// alarm expires it cheaply). The RSSI-at-arm is the fact-43 read — valid
+/// because we are in RX; a false alarm arms at the noise floor, a real
+/// frame arms elevated. The outcome waits one full 255 B frame + margin.
+///
+/// Two traps the first run fell into, now guarded: the probe window has to
+/// outlast the command latency or the RSSI read lands after the chip
+/// already dropped out of RX and answers 0xFF (fact 43 — the SF7/62 arm
+/// levels were median −127 for exactly that reason), and an expiry can
+/// arrive with completion bits glued on and NO timeout bit (fact 10's
+/// second form) — reading the buffer then returns the previous packet
+/// (fact 18), which manufactured 11 "decoded" frames that never existed.
+fn classify_hit<B: LoraBus>(
+    radio: &mut Sx1262<B>,
+    sf: u8,
+    bw_khz: u32,
+    wait_ms: u64,
+    done_min_ms: u64,
+    hdr_min_ms: u64,
+    t_hit: Duration,
+) -> HitOutcome {
+    use rr_sx1262::{
+        IRQ_ALL, IRQ_CRC_ERROR, IRQ_HEADER_ERROR, IRQ_HEADER_VALID, IRQ_RX_DONE,
+        IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
+    };
+    let mut out = HitOutcome::default();
+    radio.set_stop_rx_timer_on_preamble(true).ok();
+    // Floor at 60 ms: SF7/62's natural 16 ms window expired before the
+    // ~25 ms of SPI commands between set_rx and the RSSI read reached the
+    // chip.
+    let probe_ms = (((8u64 << sf) / u64::from(bw_khz)).max(60)) as u32;
+    let v0 = Instant::now();
+    if radio.set_rx(probe_ms).is_err() {
+        out.timeout = true;
+        radio.standby_rc().ok();
+        radio.clear_irq(IRQ_ALL).ok();
+        return out;
+    }
+    let arm_at = Instant::now();
+    match radio.get_rssi_inst_raw() {
+        Ok(b) => {
+            let dbm = -(i16::from(b)) / 2;
+            if rr_sx1262::rssi_inst_plausible(dbm) {
+                out.arm_rssi = Some(dbm);
+            } else {
+                out.arm_bad = true;
+            }
+        }
+        Err(_) => out.arm_bad = true,
+    }
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        if Instant::now() > deadline {
+            // host-side bound: an RX whose timer a preamble stopped has to
+            // be broken by hand
+            out.timeout = true;
+            break;
+        }
+        let irq = radio.irq_status().unwrap_or(0);
+        // Fact 10, first form: a timeout arrives glued to stray
+        // RxDone/CrcErr/HdrErr bits — the timeout wins, the other bits are
+        // not evidence.
+        if irq & IRQ_TIMEOUT != 0 {
+            out.timeout = true;
+            break;
+        }
+        if irq & IRQ_RX_DONE != 0 {
+            // Fact 10, second form: some expiries arrive WITHOUT the
+            // timeout bit (plain 0x63 shapes), and the buffer then still
+            // holds the previous packet (fact 18) — the first run read
+            // that and manufactured 11 "decoded" frames that never
+            // existed. A packet is real only if the chip actually synced
+            // (HEADER_VALID is proven to latch on this clone — fact 35)
+            // and completed no sooner than the minimum frame.
+            let real = irq & (IRQ_HEADER_VALID | IRQ_SYNC_WORD_VALID) != 0;
+            if !real || (arm_at.elapsed().as_millis() as u64) < done_min_ms {
+                out.glued = true;
+                break;
+            }
+            out.rx_done_at = Some(t_hit + v0.elapsed());
+            let (len, off) = radio.rx_buffer_status().unwrap_or((0, 0));
+            if len > 0 {
+                out.frame_len = Some(len as usize);
+                if let Ok(f) = radio.read_buffer(off, len as usize) {
+                    if rr_meshtastic::RadioHeader::decode(&f).is_some() {
+                        out.decoded = Some("mt hdr ok");
+                    } else if rr_meshcore::Frame::parse(&f).is_some() {
+                        out.decoded = Some("mc frame");
+                    }
+                }
+            }
+            let (rssi, snr4, _) = radio.packet_status().unwrap_or((0, 0, 0));
+            out.frame_rssi = Some(rssi);
+            out.frame_snr4 = Some(snr4);
+            if irq & IRQ_CRC_ERROR != 0 {
+                out.crc = true;
+            }
+            break;
+        }
+        if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
+            // The error-only glue forms: accept them only with sync/header
+            // bits, or (where the combo's timing separates expiry from
+            // header time) past the header bound.
+            let real = irq & (IRQ_HEADER_VALID | IRQ_SYNC_WORD_VALID) != 0;
+            if !real && (arm_at.elapsed().as_millis() as u64) < hdr_min_ms {
+                out.glued = true;
+                break;
+            }
+            if irq & IRQ_CRC_ERROR != 0 {
+                out.crc = true;
+            } else {
+                out.hdr = true;
+            }
+            let (len, _) = radio.rx_buffer_status().unwrap_or((0, 0));
+            if len > 0 {
+                out.frame_len = Some(len as usize);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    radio.standby_rc().ok();
+    radio.clear_irq(IRQ_ALL).ok();
+    out
+}
+
+fn median_i16(mut v: Vec<i16>) -> Option<i16> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    Some(v[v.len() / 2])
+}
+
+fn median_f64(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(v[v.len() / 2])
+}
+
+fn run_scan_phase<B: LoraBus>(
+    radio: &mut Sx1262<B>,
+    ph: &ScanPhase,
+    target_hz: u32,
+    quiet_hz: u32,
+) -> (SideStats, SideStats, PhaseVerdict) {
+    let (mut tgt, mut qui) = (SideStats::default(), SideStats::default());
+    let p = scan_probe_params(target_hz, ph.sf, ph.bw_khz);
+    let sym_ms = p.symbol_us() as f64 / 1000.0;
+    let ap = rr_core::airtime::AirtimeParams {
+        sf: ph.sf,
+        bw_khz: ph.bw_khz,
+        cr: 5,
+        preamble: p.preamble,
+        crc: true,
+        ldro: p.ldro_auto(),
+        explicit_header: true,
+    };
+    // One full 255 B frame + margin: the longest thing this combo can put
+    // on air; the classification arm has to be able to see it end.
+    // (airtime_ms already returns ms — the first run multiplied by 1000
+    // and inflated the wait, the busy fraction and every delta.)
+    let wait_ms = rr_core::airtime::airtime_ms(255, &ap).ceil() as u64 + 500;
+    // Fact-10 glue bounds: a fresh packet cannot complete before the
+    // shortest possible frame, and its header cannot fail before
+    // preamble + sync + header symbols.
+    let done_min_ms = rr_core::airtime::airtime_ms(1, &ap).ceil() as u64 + 40;
+    let hdr_min_ms = ((f64::from(p.preamble) + 10.0) * sym_ms).ceil() as u64;
+    println!(
+        "== {}: SF{}/{}k target {} Hz vs quiet {} Hz, {}s (rate {} s, then classified hits) ==",
+        ph.label, ph.sf, ph.bw_khz, target_hz, quiet_hz, ph.secs, ph.classify_from,
+    );
+    let t0 = Instant::now();
+    let mut on_target = true;
+    while t0.elapsed() < Duration::from_secs(ph.secs) {
+        let on_t = on_target;
+        let hz = if on_t { target_hz } else { quiet_hz };
+        let (det, done, cost) = scan_visit(radio, hz, ph.sf, ph.bw_khz, ph.sf.saturating_add(13));
+        {
+            let side = if on_t { &mut tgt } else { &mut qui };
+            side.visits += 1;
+            if cost.is_finite() {
+                side.cost_ms.push(cost);
+                side.visited_ms += cost;
+            }
+            if !done {
+                side.no_done += 1;
+            }
+            if det {
+                side.hits += 1;
+            }
+        }
+        // The rate window is WALL time, as the first run had it: the
+        // false-alarm rate per minute is measured before any arm costs
+        // change the visit cadence, then classification takes over. (The
+        // first rerun measured it in accumulated per-side visit time,
+        // which never closes when the sides alternate — every phase
+        // classified zero hits and every arm median was None.)
+        let rate_open = t0.elapsed() < Duration::from_secs(ph.classify_from);
+        if rate_open {
+            let side = if on_t { &mut tgt } else { &mut qui };
+            side.rate_visits += 1;
+            if det {
+                side.rate_hits += 1;
+            }
+        }
+        // Classification runs on BOTH sides after the rate window: the
+        // quiet side's arms are the noise floor the at-arm evidence is
+        // measured against, and its decoded count is the check that the
+        // glue gate holds (a quiet "decoded" would mean the gate leaked).
+        if det && !rate_open {
+            let t_hit = t0.elapsed();
+            let out = classify_hit(
+                radio,
+                ph.sf,
+                ph.bw_khz,
+                wait_ms,
+                done_min_ms,
+                hdr_min_ms,
+                t_hit,
+            );
+            let side = if on_t { &mut tgt } else { &mut qui };
+            if out.glued {
+                side.glued += 1;
+            } else if out.crc {
+                side.crc_err += 1;
+                if let Some(len) = out.frame_len {
+                    side.busy_ms += rr_core::airtime::airtime_ms(len, &ap);
+                }
+            } else if out.hdr {
+                side.hdr_err += 1;
+            } else if out.timeout {
+                side.timeouts += 1;
+            } else if let Some(kind) = out.decoded {
+                if kind == "mt hdr ok" {
+                    side.decoded_mt += 1;
+                } else {
+                    side.decoded_mc += 1;
+                }
+                if let Some(len) = out.frame_len {
+                    let air = rr_core::airtime::airtime_ms(len, &ap);
+                    side.busy_ms += air;
+                    if let Some(done_at) = out.rx_done_at {
+                        let start = done_at.as_secs_f64() * 1000.0 - air;
+                        let delta = t_hit.as_secs_f64() * 1000.0 - start;
+                        let pre_ms = f64::from(p.preamble) * sym_ms;
+                        if delta > pre_ms {
+                            side.late += 1;
+                        }
+                        println!(
+                            "  hit@{:.1}s ({}) → {kind} len={len} rssi={:?} snr4={:?} | hit began {delta:+.0} ms after frame start (preamble {pre_ms:.0} ms)",
+                            t_hit.as_secs_f64(),
+                            if on_t { "tgt" } else { "qui" },
+                            out.frame_rssi,
+                            out.frame_snr4,
+                        );
+                    }
+                }
+            } else {
+                side.other += 1;
+            }
+            if out.arm_bad {
+                side.arm_rssi_rejected += 1;
+            }
+            if let Some(r) = out.arm_rssi {
+                side.arm_rssi.push(r);
+            }
+            if let Some(r) = out.frame_rssi {
+                side.frame_rssi.push(r);
+            }
+        }
+        on_target = !on_target;
+    }
+    let cf_ms = ph.classify_from as f64 * 1000.0;
+    let tr = tgt.rate_hits as f64 * 60_000.0 / cf_ms;
+    let qr = qui.rate_hits as f64 * 60_000.0 / cf_ms;
+    println!(
+        "  target: visits={} hits={} rate={:.2}/min | quiet: visits={} hits={} rate={:.2}/min | visit cost median {:.1}/{:.1} ms (tgt/qui) | no CAD_DONE {} {}",
+        tgt.visits,
+        tgt.hits,
+        tr,
+        qui.visits,
+        qui.hits,
+        qr,
+        median_f64(tgt.cost_ms.clone()).unwrap_or(0.0),
+        median_f64(qui.cost_ms.clone()).unwrap_or(0.0),
+        tgt.no_done,
+        qui.no_done,
+    );
+    let air128 = rr_core::airtime::airtime_ms(128, &ap);
+    let pre_share = f64::from(p.preamble) * sym_ms / air128 * 100.0;
+    let hit_frac = tgt.rate_hits as f64 / tgt.rate_visits.max(1) as f64 * 100.0;
+    let busy = tgt.busy_ms / (ph.secs as f64 * 1000.0) * 100.0;
+    let floor = median_i16(qui.arm_rssi.clone());
+    let hi = |v: &Vec<i16>, fl: Option<i16>| -> u64 {
+        match fl {
+            Some(f) => v.iter().filter(|r| **r >= f + 10).count() as u64,
+            None => 0,
+        }
+    };
+    let (hi_t, hi_q) = (hi(&tgt.arm_rssi, floor), hi(&qui.arm_rssi, floor));
+    println!(
+        "  classified hits: mt={} mc={} crc={} hdr={} t/o={} glued={} other={} late={} | frames imply {:.1}% busy | arm-RSSI median {:?} dBm (rejected {}) | quiet floor {:?} dBm | arms ≥ floor+10: tgt {} qui {}",
+        tgt.decoded_mt,
+        tgt.decoded_mc,
+        tgt.crc_err,
+        tgt.hdr_err,
+        tgt.timeouts,
+        tgt.glued,
+        tgt.other,
+        tgt.late,
+        busy,
+        median_i16(tgt.arm_rssi.clone()),
+        tgt.arm_rssi_rejected,
+        floor,
+        hi_t,
+        hi_q,
+    );
+    println!(
+        "  fractions: hit {hit_frac:.1}% vs busy {busy:.1}% vs preamble share {pre_share:.1}% (128 B frame)",
+    );
+    let v = PhaseVerdict {
+        hit_frac_pct: hit_frac,
+        busy_pct: busy,
+        pre_share_pct: pre_share,
+        real_hits: tgt.decoded_mt + tgt.decoded_mc + tgt.crc_err,
+        arm_hi_tgt: hi_t,
+        arm_hi_qui: hi_q,
+    };
+    (tgt, qui, v)
+}
+
+/// The survey's energy map, priced: GetRssiInst (fact 43 — a level only in
+/// RX) across the US band at 250 kHz steps with SF7/BW250 armed, two
+/// passes. Measures what a tier-1 RSSI sweep costs per frequency and shows
+/// the map the survey would build. Absence of energy is a hint, never a
+/// verdict (fact 21: a burst is sampled once per pass).
+fn probe_rssi_sweep<B: LoraBus>(radio: &mut Sx1262<B>) {
+    use rr_sx1262::rssi_inst_plausible;
+    use std::collections::BTreeMap;
+    let (start, end, step) = (902_000_000u32, 928_000_000u32, 250_000u32);
+    println!("== GetRssiInst energy sweep {start}..{end} step {step} Hz, SF7/BW250, 2 passes ==");
+    println!("  the sample's width is the RX bandwidth (250 kHz), so 250 kHz steps tile the band");
+    radio.set_stop_rx_timer_on_preamble(false).ok();
+    radio.standby_rc().ok();
+    if radio
+        .set_lora_params(&scan_probe_params(start, 7, 250))
+        .is_err()
+    {
+        println!("[FAIL] sweep params");
+        return;
+    }
+    let mut by_freq: BTreeMap<u32, Vec<i16>> = BTreeMap::new();
+    let mut costs: Vec<f64> = Vec::new();
+    for _pass in 0..2 {
+        for f in (start..=end).step_by(step as usize) {
+            let t = Instant::now();
+            radio.standby_rc().ok();
+            radio.set_rf_frequency(f).ok();
+            if radio.set_rx(400).is_err() {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            if let Ok(b) = radio.get_rssi_inst_raw() {
+                let dbm = -(i16::from(b)) / 2;
+                if rssi_inst_plausible(dbm) {
+                    by_freq.entry(f).or_default().push(dbm);
+                }
+            }
+            costs.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let n_samples: usize = by_freq.values().map(|v| v.len()).sum();
+    let mut sc = costs.clone();
+    sc.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_cost = sc.get(sc.len() / 2).copied().unwrap_or(0.0);
+    let n_freqs = ((end - start) / step + 1) as f64;
+    println!(
+        "sweep: {n_samples} plausible samples over {} frequencies; per-frequency cost median {med_cost:.1} ms → one full-band pass ≈ {:.1} s",
+        by_freq.len(),
+        med_cost * n_freqs / 1000.0,
+    );
+    let mut ranked: Vec<(u32, f64)> = by_freq
+        .iter()
+        .map(|(f, v)| {
+            let mut vv = v.clone();
+            vv.sort_unstable();
+            (*f, f64::from(vv[vv.len() / 2]))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    println!("loudest frequencies (median dBm):");
+    for (f, dbm) in ranked.iter().take(10) {
+        let tag = match *f {
+            f if (i64::from(f) - 906_875_000).abs() <= 125_000 => " ← MT air (off-center)",
+            f if (i64::from(f) - 910_525_000).abs() <= 125_000 => " ← MC air (off-center)",
+            _ => "",
+        };
+        println!("  {:.3} MHz  {dbm:.0} dBm{tag}", f64::from(*f) / 1e6);
+    }
+    println!(
+        "  note: an empty line is not an empty frequency (fact 21) — this map is a priority hint for a CAD grid, never a verdict."
+    );
+}
+
+/// The survey's other cost lever besides symbol count: detPeak. RadioLib's
+/// default `sf+13` false-alarms heavily at 2 symbols (the first run saw
+/// ~26% on a quiet frequency at SF11/250); this sweeps the threshold on
+/// the quiet control (a pure noise measurement) and re-checks the target
+/// air at one stricter value, so real frames surviving the threshold show
+/// up as target ≫ quiet at the same detPeak. Returns
+/// (quiet@13, quiet@22, target@19, quiet@19).
+fn probe_det_peak<B: LoraBus>(
+    radio: &mut Sx1262<B>,
+    target_hz: u32,
+    quiet_hz: u32,
+    secs: u64,
+) -> (f64, f64, f64, f64) {
+    let sf = 11u8;
+    let bw = 250u32;
+    let mut q13 = 0.0;
+    let mut q19 = 0.0;
+    let mut q22 = 0.0;
+    for add in [13u8, 16, 19, 22] {
+        let (mut done, mut hits) = (0u64, 0u64);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            let (d, dn, _c) = scan_visit(radio, quiet_hz, sf, bw, sf.saturating_add(add));
+            done += u64::from(dn);
+            hits += u64::from(d);
+        }
+        let frac = hits as f64 / done.max(1) as f64 * 100.0;
+        println!(
+            "  quiet detPeak={} (sf+{add}): {hits} hits / {done} CAD_DONE → {frac:.1}% false-alarm",
+            sf.saturating_add(add)
+        );
+        match add {
+            13 => q13 = frac,
+            19 => q19 = frac,
+            22 => q22 = frac,
+            _ => {}
+        }
+    }
+    let (mut done, mut hits) = (0u64, 0u64);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let (d, dn, _c) = scan_visit(radio, target_hz, sf, bw, sf.saturating_add(19));
+        done += u64::from(dn);
+        hits += u64::from(d);
+    }
+    let t19 = hits as f64 / done.max(1) as f64 * 100.0;
+    println!(
+        "  target detPeak={} (sf+19): {hits} hits / {done} CAD_DONE → {t19:.1}% (does a stricter threshold still see the busy air?)",
+        sf.saturating_add(19)
+    );
+    (q13, q22, t19, q19)
+}
+
+/// Answers, on this hardware, for the wide survey scanner's grid design:
+/// does CAD detect its own air (control), does it fire on frames already
+/// in progress (payload vs preamble-only), does a cross-SF/cross-BW probe
+/// see a different combo's traffic (whether the 18-combo grid collapses),
+/// what the false-alarm floor does under a stricter detPeak, and what a
+/// tier-1 RSSI energy sweep costs per frequency. All passive.
+fn probe_scan_feasibility<B: LoraBus>(radio: &mut Sx1262<B>) {
+    let target_hz = lab_freq();
+    let quiet_hz: u32 = std::env::var("RR_QUIET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(920_000_000);
+    let scale: f64 = std::env::var("RR_SCAN_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
+    println!("== scan feasibility probe (passive) ==");
+    println!("  target = {target_hz} Hz (RR_FREQ), quiet control = {quiet_hz} Hz (RR_QUIET)");
+    let secs = |s: u64| ((s as f64 * scale) as u64).max(10);
+    let phases = [
+        ScanPhase {
+            label: "positive control (the MT air, own SF/BW)",
+            sf: 11,
+            bw_khz: 250,
+            secs: secs(90),
+            classify_from: secs(90) / 2,
+        },
+        ScanPhase {
+            label: "cross-SF (SF7 probe on the SF11 air)",
+            sf: 7,
+            bw_khz: 250,
+            secs: secs(75),
+            classify_from: secs(75) / 2,
+        },
+        ScanPhase {
+            label: "cross-BW near (SF11/125 probe on the SF11/250 air)",
+            sf: 11,
+            bw_khz: 125,
+            secs: secs(75),
+            classify_from: secs(75) / 2,
+        },
+        ScanPhase {
+            label: "cross-BW far (SF11/62.5 probe on the SF11/250 air)",
+            sf: 11,
+            bw_khz: 62,
+            secs: secs(75),
+            classify_from: secs(75) / 2,
+        },
+        ScanPhase {
+            label: "all-cross (the MC preset shape SF7/62.5)",
+            sf: 7,
+            bw_khz: 62,
+            secs: secs(90),
+            classify_from: secs(90) / 2,
+        },
+        ScanPhase {
+            label: "all-cross (SF9/125, the LoRaWAN-ish shape)",
+            sf: 9,
+            bw_khz: 125,
+            secs: secs(75),
+            classify_from: secs(75) / 2,
+        },
+    ];
+    let mut ctl_ok = false;
+    let mut payload_ok = false;
+    let mut xsf_ok = false;
+    let mut xbw_near_ok = false;
+    let mut xbw_far_ok = false;
+    let mut xmc_ok = false;
+    let mut x9125_ok = false;
+    for (i, ph) in phases.iter().enumerate() {
+        let (_tgt, _qui, v) = run_scan_phase(radio, ph, target_hz, quiet_hz);
+        match i {
+            0 => {
+                // The honest control: frames actually completed on the air
+                // (decoded or CRC-failed), not a rate race — the first run
+                // showed the rate comparison is polluted by a ~25%
+                // false-alarm floor a 2-symbol CAD cannot avoid.
+                ctl_ok = v.real_hits >= 3;
+                payload_ok = v.busy_pct > 2.0 * v.pre_share_pct.max(0.5)
+                    && (v.hit_frac_pct - v.busy_pct).abs()
+                        < (v.hit_frac_pct - v.pre_share_pct).abs();
+            }
+            _ => {
+                // Cross combos cannot decode the air (wrong sync/SF); the
+                // level evidence is the only evidence: arms whose at-arm
+                // RSSI sat ≥ floor+10 dB, only on the target side.
+                let cross_ok = v.arm_hi_tgt > v.arm_hi_qui + 3;
+                match i {
+                    1 => xsf_ok = cross_ok,
+                    2 => xbw_near_ok = cross_ok,
+                    3 => xbw_far_ok = cross_ok,
+                    4 => xmc_ok = cross_ok,
+                    _ => x9125_ok = cross_ok,
+                }
+            }
+        }
+    }
+    let (q13, q22, t19, q19) = probe_det_peak(radio, target_hz, quiet_hz, secs(30));
+    probe_rssi_sweep(radio);
+    println!("\n== answers the survey grid needs ==");
+    step(
+        "CAD detects its own air (≥3 real frames classified on it)",
+        ctl_ok,
+    );
+    step(
+        "CAD fires on frames already in progress (payload-triggered, not preamble-only)",
+        payload_ok,
+    );
+    step("cross-SF CAD (SF7 probe sees the SF11/250 air)", xsf_ok);
+    step(
+        "cross-BW CAD near (SF11/125 probe sees SF11/250)",
+        xbw_near_ok,
+    );
+    step(
+        "cross-BW CAD far (SF11/62.5 probe sees SF11/250)",
+        xbw_far_ok,
+    );
+    step("all-cross CAD (SF7/62.5 probe sees SF11/250)", xmc_ok);
+    step("all-cross CAD (SF9/125 probe sees SF11/250)", x9125_ok);
+    step(
+        "raising detPeak cuts the quiet false-alarm floor (survey cost lever)",
+        q22 < q13 * 0.6,
+    );
+    if ctl_ok {
+        step(
+            "detPeak sf+19 still sees the busy air (target ≫ quiet at the same threshold)",
+            t19 > q19 * 2.0,
+        );
+    } else {
+        // Fact 21: a quiet sweep proves nothing about the threshold. The
+        // comparison is only meaningful when the control phase itself saw
+        // real frames on the air.
+        println!(
+            "[SKIP] detPeak sf+19 vs the busy air: not measurable — the control phase saw \
+             no real frames, so the air may have been quiet during the sweep (fact 21)"
+        );
+    }
+    println!(
+        "  reading: cross-* FAIL means the survey probes every SF×BW combo itself; the level evidence (arms ≥ floor+10 dB) is what a cross-combo survey records instead of a decode."
+    );
+    println!(
+        "  payload-triggered CAD (PASS) means hits track the busy fraction; the measured false-alarm floor per combo is the survey's fixed cost per visit, and the detPeak curve is the lever against it."
+    );
+    println!("  run again with RR_SCAN_SCALE=0.5 (or lower) for a quicker re-check.");
 }

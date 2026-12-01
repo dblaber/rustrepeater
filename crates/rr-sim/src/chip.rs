@@ -176,6 +176,11 @@ pub(crate) struct Node {
 
     // --- time-based events, resolved on the next bus touch ---
     tx_done: Option<Instant>,
+    /// `SetStopRxTimerOnPreambleDetect` (`0x9F`): the RX timeout stops while a
+    /// frame is on the air. The survey's probe window is deliberately short
+    /// (eight symbols), and this is the only reason a frame longer than the
+    /// window can still complete — the same mechanism yayrf's CAD_RX leans on.
+    stop_rx_timer_on_preamble: bool,
     rx_timeout: Option<Instant>,
     fs_until: Option<Instant>,
     /// Frames already on the air heading for us, in arrival order.
@@ -228,6 +233,7 @@ impl Node {
             rssi_inst_absent: false,
             noise_step: 0,
             tx_done: None,
+            stop_rx_timer_on_preamble: false,
             rx_timeout: None,
             fs_until: None,
             inbound: VecDeque::new(),
@@ -274,6 +280,7 @@ impl Node {
         self.channel_busy = false;
         self.tx_done = None;
         self.rx_timeout = None;
+        self.stop_rx_timer_on_preamble = false;
         self.fs_until = None;
         self.inbound.clear();
         self.rx_info = None;
@@ -442,18 +449,30 @@ impl Node {
                 snr_db: f.snr_db,
             });
             self.got.push(f.data[..n].to_vec());
-            // Header Valid + RxDone, as a clean explicit-header LoRa frame.
-            self.irq |= IRQ_HEADER_VALID | IRQ_RX_DONE;
+            // Sync-word + Header Valid + RxDone, as a clean explicit-header
+            // LoRa frame. The sync bit is latched too: fact 35 proves
+            // `HEADER_VALID` latches on this clone, and a scanner's glue gate
+            // (fact 10) asks for both, so a listener written against the real
+            // chip's word has to be able to pass here.
+            self.irq |= IRQ_SYNC_WORD_VALID | IRQ_HEADER_VALID | IRQ_RX_DONE;
         }
         if self.mode == Mode::Rx {
             if let Some(t) = self.rx_timeout {
                 if now >= t {
+                    // The window is over. `0x9F` says it stops at preamble
+                    // detection instead, so a frame that has already started is
+                    // allowed to finish — that is what lets a scanner arm an
+                    // eight-symbol probe window and still hear a 255-byte frame.
+                    // A false alarm (nothing in the air) still expires cheaply,
+                    // which is the other half of why that is affordable.
                     self.rx_timeout = None;
-                    self.mode = Mode::StandbyRc;
-                    // The clone glues stray bits onto a timeout (fact 10); the
-                    // sim stays clean, because a harness that tolerates a messy
-                    // IRQ here proves nothing extra.
-                    self.irq |= IRQ_TIMEOUT;
+                    if !(self.stop_rx_timer_on_preamble && !self.inbound.is_empty()) {
+                        self.mode = Mode::StandbyRc;
+                        // The clone glues stray bits onto a timeout (fact 10); the
+                        // sim stays clean, because a harness that tolerates a messy
+                        // IRQ here proves nothing extra.
+                        self.irq |= IRQ_TIMEOUT;
+                    }
                 }
             }
         }
@@ -478,10 +497,15 @@ impl Node {
         };
         if let Some(data) = self.queued.pop_front() {
             // A parked frame is heard from its first symbol, as if we had been
-            // armed for its whole preamble.
+            // armed for its whole preamble — and it still takes its own airtime
+            // to complete, computed with the *receiver's* modem settings. Handing
+            // it over the instant RX was armed would let a listener pass the
+            // "no packet completes before the shortest frame" gate (fact 10's
+            // glue bound) on a frame that never had time to exist.
+            let airtime = self.airtime(data.len());
             self.inbound.push_back(InFlight {
+                arrive: now + Duration::from_secs_f64(airtime.as_secs_f64() / speed),
                 data,
-                arrive: now,
                 rssi_dbm: RX_RSSI_DBM,
                 snr_db: RX_SNR_DB,
             });
@@ -554,6 +578,10 @@ pub(crate) fn command(
                 // valid from standby, and SetCAD is cancelled by it).
                 n.cad_until = None;
                 n.cad_rx_broken = false;
+                // Standby drops the RX window with the mode: a timeout armed
+                // before it cannot fire against a later SetRx, which arms its
+                // own.
+                n.rx_timeout = None;
             });
         }
         OP_SET_DIO3_TCXO => {
@@ -568,6 +596,11 @@ pub(crate) fn command(
         OP_SET_RX => {
             let ticks = be24(1);
             return write(nodes, node, |n| n.set_rx(ticks, now, speed));
+        }
+        OP_SET_TIMER_ON_PREAMBLE => {
+            // Accepted *and honoured*: see the RX-timeout branch of [`Node::tick`].
+            let on = arg(1) != 0;
+            return write(nodes, node, |n| n.stop_rx_timer_on_preamble = on);
         }
         OP_SET_TX => {
             // Datasheet: SetTx is valid only from STBY_RC/STBY_XOSC. From RX the real

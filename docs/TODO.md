@@ -485,3 +485,10 @@ daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
 | 3 | Air activity layout has an indent before slot names | done — the noise-brief `<ul>` resets its UA padding; rows start on the card edge |
 | 4 | Help copy is too much everywhere | done — page-head descriptions live behind a native `?`/`<details>`; the longest static notices moved into it, and the overview's air-activity/noise briefs keep only a `?` |
 | 5 | No way to send Meshtastic to the default channel | done — `/tx` offers the built-in `LongFast` row (PSK #1, hash `0x08`), `POST /api/send` accepts `channel:"LongFast"`, and it is armed only while `[relay] default_channel` is on and the file's own `[channel]` is not already that channel |
+
+## 2026-12-01 round — survey scanner and the restart button
+
+| # | Ask | Status |
+|---|---|---|
+| 1 | A scanner that sweeps whatever the LoRa radio supports (frequencies, spread factors, …), to find what is out there | **engine mode in flight** — `rr-spike --scan-probe` measured the physics on air first (fact 44: cross-combo CAD is blind at every shape tested, detPeak sf+16 cuts false alarms 14.4%→2.4%, the busy air still answers at sf+19, GetRssiInst sweep ≈ 7 s for the whole 902–928 band, and every BW62.5 arm read is rejected — open). `[survey]` config + `/api/scan` are landed; the engine loop (`survey_run_stop`, sync rotation, baseline rows) is being wired now, then a bounded on-air trial |
+| 2 | A restart button on the slots page, instead of just "restart required" | **done and verified end to end on a sim run** — `POST /api/restart` parks like shutdown; the loop exits cooperatively (state flush + MQTT goodbye) and the process re-execs itself with the same argv in the same PID (806959 before and after, state written then restored, socket rebound); `rr-cli ctl restart` sends it; `/slots` has the button that polls `matches_running` until it flips true. A `[[radios]]` fabric run refuses it at loop-top with the message naming why (verified: parked, refused, daemon stayed alive) |

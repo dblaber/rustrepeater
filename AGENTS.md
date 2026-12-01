@@ -506,6 +506,8 @@ cargo test --workspace                        # rr-core codec/dedup/queue tests
 cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
 cargo run -p rr-spike -- --noise 30      # GetRssiInst in RX: is the opcode live, and is the floor plausible? (fact 43)
+cargo run -p rr-spike -- --scan-probe      # survey-grid feasibility on air (fact 44); RR_SCAN_SCALE=0.5 halves it
+cargo run -p rr-daemon -- survey cfg.toml --seconds 3600  # passive survey run: never transmits, /api/scan answers the grid
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml  # RX only ([monitor] in header)
 cargo run -p rr-daemon -- monitor cfg.toml --seconds 3600   # bounded capture: self-stops and flushes (not `timeout`)
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
@@ -1478,6 +1480,50 @@ All in PLAN.md §1.3; highlights that bite hardest:
      −84 dBm (MT SF11/250) and −98 dBm (MC SF7/62.5k), ~36 dB and ~28 dB above
      the arithmetic thermal floor — noise figure plus environment, and nothing
      here separates the two. Long-form: `docs/low-level-radio.md` §13.
+
+44. **The survey grid's physics, measured on air** (2026-12-01, `rr-spike
+    --scan-probe`, third run — the first run's arm code was right about the
+    hardware but wrong about its own bookkeeping, and the second run's rate
+    window never closed; see the probe's own comments). The MT air was busy
+    ~16% of the 90 s control window and every number below is from that run.
+    - **CAD sees its own air mid-payload.** 11 real frames (10 MT decodes +
+      1 CRC-fail) classified on the SF11/250 own-combo; hits began
+      +242…+1142 ms after frame start against a 131 ms preamble — a
+      2-symbol CAD window fires during the payload, not only at preamble.
+      Hit fraction 13.9% ≈ busy 16.2% ≫ preamble share 6.6%, which is the
+      fingerprint of payload-triggered detection.
+    - **Cross-combo CAD is blind, at every shape tested** (SF7/250,
+      SF11/125, SF11/62, SF7/62, SF9/125 against the SF11/250 air): target
+      hit rates ≈ the quiet side's false alarms, zero decodes, and no
+      at-arm separation (tgt 0–3 vs qui 0–4 arms ≥ floor+10 dB). LoRa CAD
+      correlates chirp slope (BW/2^SF) and no two grid combos share one.
+      **A survey must probe every (freq, SF, BW) combo itself.**
+    - **detPeak is the false-alarm lever, and real frames survive it**
+      (quiet side, 2-symbol CAD, SF11/250): sf+13 → 14.4%, sf+16 → 2.4%,
+      sf+19 → 1.6%, sf+22 → 0.8% per visit; **the busy target at sf+19
+      still answered 8.6% vs quiet 1.6%** (5.4×) — measured on live air,
+      not inferred. sf+16 is the survey default (9× fewer false arms than
+      sf+13, still catching frames); sf+19 costs ~half the detections.
+    - **False-alarm floors per combo** (per visit, sf+13): SF11/250 14%,
+      SF9/125 23%, SF7/250 4%, SF11/125 18%, SF11/62 17%, SF7/62 5%.
+      These are the survey's fixed cost per visit; baseline rows measure
+      them live.
+    - **At-arm RSSI separates strong frames from false alarms cleanly**:
+      real frames armed at −17…−26 dBm, false alarms at the −86…−88 dBm
+      floor. At floor+10 the separation catches strong frames only
+      (tgt 8 vs qui 3); weak frames (−86…−88 copies) need the outcome.
+    - **The energy map is SF-agnostic and cheap**: GetRssiInst sweep =
+      67 ms/frequency → a 902–928 MHz pass at 250 kHz steps ≈ 7 s, and the
+      busy MT air ranked first (906.750 MHz, −23 dBm). Absence of energy is
+      not emptiness (fact 21) — it is an ordering hint, never a verdict.
+    - **OPEN: BW62.5 arm reads are 100% rejected.** Every SF7/62 and
+      SF11/62 arm's GetRssiInst answered raw `0xff` (18/18 and 34/34) while
+      BW125/250 arms read fine. Cause unresolved; fact 43's rule already
+      handles it (rejected = no sample, counted), so the survey's level
+      evidence degrades on 62.5 kHz rows but decode evidence still works.
+    - The glue gate held under fire: 43 target-side arms on false alarms
+      all landed as honest `t/o`, and the quiet side decoded **zero** in
+      every phase — a quiet decode would have meant the gate leaked.
 
 ## The operator round of 2026-11-29 (five features)
 
