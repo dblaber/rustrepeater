@@ -22,3 +22,4 @@ ui/*.tsbuildinfo
 # Compose environment (RR_WEB_TOKEN). `.env.example` is the template; this file is
 # the one that holds the token, and compose reads it from the project directory.
 .env
+rustrepeater-web.json
