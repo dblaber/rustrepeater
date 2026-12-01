@@ -37,7 +37,7 @@
   gap: 10px 16px;
   align-items: end;
   padding: 12px 14px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
 }
 
 .mp-field {
@@ -55,7 +55,7 @@
   min-height: 44px;
   padding: 0 4px;
   font-size: 13px;
-  color: var(--ink-2);
+  color: var(--muted);
 }
 
 .mp-toggle input {
@@ -74,7 +74,7 @@
   gap: 4px 6px;
   margin-left: auto;
   font-size: 12px;
-  color: var(--ink-3);
+  color: var(--dim);
 }
 
 .mp-key {
@@ -110,36 +110,36 @@
   height: min(62vh, 620px);
   min-height: 380px;
   background: var(--surface-2);
-  outline: 1px solid var(--line);
+  outline: 1px solid var(--border);
   outline-offset: -1px;
 }
 
 .mp-map.leaflet-container {
   font: inherit;
-  color: var(--ink);
+  color: var(--text);
 }
 
 /* The tiles are somebody else's artwork; their attribution stays legible on a
  * dark surface without restyling their controls wholesale. */
 .mp-map .leaflet-control-attribution {
   background: rgb(12 15 18 / 72%);
-  color: var(--ink-3);
+  color: var(--dim);
 }
 
 .mp-map .leaflet-control-attribution a {
-  color: var(--ink-2);
+  color: var(--muted);
 }
 
 .mp-map .leaflet-bar a {
   background: var(--surface-2);
-  color: var(--ink);
-  border-color: var(--line);
+  color: var(--text);
+  border-color: var(--border);
 }
 
 .mp-map .leaflet-tooltip.mp-tip {
   background: var(--surface-2);
-  border: 1px solid var(--line);
-  color: var(--ink);
+  border: 1px solid var(--border);
+  color: var(--text);
   box-shadow: none;
   font-size: 12px;
   max-width: 34ch;
@@ -171,7 +171,7 @@
 .mp-sub {
   display: block;
   font-size: 12px;
-  color: var(--ink-3);
+  color: var(--dim);
   overflow-wrap: anywhere;
 }
 
@@ -204,7 +204,7 @@
 }
 
 .mp-facts dt {
-  color: var(--ink-3);
+  color: var(--dim);
 }
 
 .mp-facts dd {
@@ -228,7 +228,7 @@
 
 /* The rows this page cannot draw, listed rather than invented. */
 .mp-unplaced {
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
   padding-top: 14px;
   margin-top: 14px;
 }
@@ -252,7 +252,7 @@
   padding: 6px 10px;
   text-align: left;
   background: transparent;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 8px;
   color: inherit;
   font: inherit;

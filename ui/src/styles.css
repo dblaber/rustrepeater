@@ -560,11 +560,6 @@ table.data .mono { font-family: var(--mono); }
      already reach one column on their own at this width. */
   .stat-grid { grid-template-columns: 1fr; }
 
-  /* The apply bar is cut to the page's wide 28 px gutters; against the 16 px
-     gutters above it hung 12 px past the screen and gave the slots page a
-     sideways scroll on every phone. */
-  .sticky-bar { margin: 4px -16px -50px; padding: 12px 16px 18px; }
-
   /* The console sized itself to the fixed shell it no longer has: with the
      document scrolling, a viewport-tall wrapper pushed the log below the fold
      and left the page with two vertical scrolls. The log keeps its own scroll
@@ -651,6 +646,16 @@ table.data .mono { font-family: var(--mono); }
   background: rgba(11, 15, 22, 0.88); backdrop-filter: blur(8px);
   border-top: 1px solid var(--border);
 }
+
+/* The bar is cut to the page's wide 28 px gutters. Against the narrow gutters a
+   phone gets it hung 12 px past the screen and gave the slots page a sideways
+   scroll on every visit. This rule lives under the one above rather than in the
+   narrow-screen block with the rest of them: a media query adds no specificity,
+   so two rules for one class tie, and the later one in the file wins. */
+@media (max-width: 760px) {
+  .sticky-bar { margin: 4px -16px -50px; padding: 12px 16px 18px; }
+}
+
 .sticky-status { color: var(--muted); font-size: 12.5px; flex: 1 1 auto; min-width: 160px; }
 
 .page-foot { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 11.5px; font-family: var(--mono); max-width: 65ch; }

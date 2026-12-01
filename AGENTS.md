@@ -1566,6 +1566,19 @@ All in PLAN.md §1.3; highlights that bite hardest:
       frame arrives). The pull's `airframe: mine` stamp was the bug that
       made every pull a full delivery — the survey sim tests were grading
       a lie until it was removed.
+    - **The demod skirt is measured** (2026-12-01, `--demod-skirt`, direct-armed
+      RX at the MT air's center, ±BW/8, ±BW/4, 60 s each, air live — center
+      decoded 8): ±BW/8 demodulates **fully** (29 frames, zero partials);
+      ±BW/4 is **asymmetric** — the +62.5 kHz side never completed a frame
+      (8 header errors, the fact-44 partial signature), while the −62.5 kHz
+      side sometimes did (4 full + 3 partials) — an AFC pull that only
+      works one way. The reliable demod skirt is **±BW/8**, so
+      `survey_fine_offsets` steps at `bw/8` (9 points per refined row) and
+      the sim's `hearable(demod)` limit is `bw_khz * 125`. The probe's
+      first two runs were wasted by an offset bug (kHz×250/8 landed the
+      arms at 914/922/891 MHz, then ×1000 again at 938/875/969 MHz) — the
+      fixed run is the evidence; 844.375 MHz decoded 6 MT-shaped headers in
+      the ×1000 run, which is a *different* air, not this band's.
 
 ## The operator round of 2026-11-29 (five features)
 
