@@ -467,7 +467,7 @@ export function SlotsPage() {
       <section aria-label="slots" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         {drafts.map((draft, i) => (
           <SlotCard
-            key={`${i}-${draft.name}`}
+            key={String(i)}
             index={i}
             total={drafts.length}
             draft={draft}
