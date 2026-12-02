@@ -660,6 +660,11 @@ pub fn relay_run_view(
     // Say which mode this is: a monitor that transmits anyway is a bug this
     // project has already had, so the mode belongs on every status surface.
     shared.set_monitor(monitor);
+    // Whether a scan *can* be started from here: the grid lives in the config
+    // file, and the fresh `survey` image re-reads that file — so "there is no
+    // grid" is a fact about the file this run was given, and the API answers it
+    // instead of letting the exec fail after the repeater has already stopped.
+    shared.note_survey_grid(!survey_targets(&cfg.survey).is_empty());
     // The TX form's channel list comes from here, not from the API re-reading
     // the file: these are the rows this run can sign with, and `send`'s channel
     // check compares a requested name against them.
@@ -936,9 +941,11 @@ pub fn relay_run_view(
     // for minutes. A dashboard should see the duty budget and the active slot
     // from the first request, not zeros until something is heard.
     push_views(shared, &plan, &mut run, 0);
-    // Set when a parked restart breaks the loop: the cooperative exit below
-    // still runs (state flush, MQTT goodbye), and `main` re-execs after it.
-    let mut restart_pending = false;
+    // Set when a parked restart or scan request breaks the loop: the
+    // cooperative exit below still runs (state flush, MQTT goodbye), and `main`
+    // re-execs afterwards — as the same argv, or as the scan the request asked
+    // for.
+    let mut restart_target: Option<crate::restart::Target> = None;
 
     loop {
         // `ctl shutdown` (or a fabric teardown), read through the companion
@@ -961,7 +968,7 @@ pub fn relay_run_view(
         // radio of many" from a standalone run — restarting one member alone
         // would drop the other boards' scan state while the bridge keeps
         // routing to it.
-        if shared.is_some_and(|s| s.restart_requested()) {
+        if let Some(target) = shared.as_ref().and_then(|s| s.take_restart()) {
             if cfg.fabric {
                 let line = "  restart refused: this run is a [[radios]] fabric member — one \
                             process serves every radio, and restarting this member alone \
@@ -969,13 +976,15 @@ pub fn relay_run_view(
                             start it again instead.";
                 eprintln!("{line}");
                 if let Some(s) = shared {
-                    s.clear_restart();
+                    // `take_restart` already consumed the request, which is why
+                    // the refusal cannot leave a flag behind to re-trigger on
+                    // every later iteration.
                     s.push_tx("tx-refused", line);
                 }
                 continue;
             }
-            println!("restart requested — stopping cooperatively, then re-exec");
-            restart_pending = true;
+            print_restart_intent(&target);
+            restart_target = Some(target);
             break;
         }
         let now = Instant::now();
@@ -1812,8 +1821,8 @@ pub fn relay_run_view(
     // The restart's exec happens in `main`, after this cooperative exit —
     // the same ordering rule as the MQTT goodbye (fact 40): the flush and
     // the goodbye must complete before the image is replaced.
-    if restart_pending {
-        crate::restart::mark_pending();
+    if let Some(target) = restart_target {
+        crate::restart::mark_pending(target);
     }
     Ok(())
 }
@@ -4161,6 +4170,26 @@ pub fn survey_run_stop(cfg: &Config, stop: Stop) -> Result<()> {
     survey_run_view(cfg, stop, None)
 }
 
+/// Say out loud what the parked request is going to do to this process. The
+/// distinction matters to whoever is watching the log: a `Same` restart is the
+/// operator applying a config file, while a `Survey`/`Mode` pair is a scan
+/// starting or ending, and the operator's repeater is about to stop (or come
+/// back) either way.
+fn print_restart_intent(target: &crate::restart::Target) {
+    use crate::restart::Target;
+    match target {
+        Target::Same => println!("restart requested — stopping cooperatively, then re-exec"),
+        Target::Survey { secs, resume } => println!(
+            "scan requested — stopping cooperatively, then walking the [survey] grid for \
+             {secs}s; relaying is off meanwhile, and `{resume}` resumes when the window closes"
+        ),
+        Target::Mode(mode) => println!(
+            "scan ending early — stopping cooperatively, then resuming `{mode}` (the window's \
+             deadline is dropped)"
+        ),
+    }
+}
+
 /// The same loop with the status view supplied by the caller rather than built
 /// at startup, so a test can read `GET /api/scan`'s rows **while the loop is
 /// still running** — the same reason [`relay_run_view`] takes one.
@@ -4191,6 +4220,9 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     shared.set_survey(true);
     shared.survey_start(targets.len(), sv.baseline_hz);
 
+    // This run proved its own grid non-empty above, so a scan started from a
+    // scan can be armed the same way.
+    shared.note_survey_grid(true);
     let mut run = Run::new(cfg);
     survey_restore(cfg, &mut run, &shared);
     if let Some(port) = cfg.server.port {
@@ -4307,7 +4339,7 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     let mut cycles = 0u64;
     let mut arm_reads = 0u64;
     let mut arm_rejected = 0u64;
-    let mut restart_pending = false;
+    let mut restart_target: Option<crate::restart::Target> = None;
 
     loop {
         // Both handles ask for the same thing and both are honoured: this loop's
@@ -4323,19 +4355,19 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
         // one-radio mode and `main` refuses the config at routing already, but the
         // branch stays so a caller that reaches the loop cannot restart one member
         // of a multi-radio process behind the others' backs.
-        if shared.restart_requested() {
+        if let Some(target) = shared.take_restart() {
             if cfg.fabric {
                 let line = "  restart refused: this run is a [[radios]] fabric member — one \
                             process serves every radio, and restarting this member alone would \
                             drop the other boards' scan state. Stop the fabric and start it \
                             again instead.";
                 eprintln!("{line}");
-                shared.clear_restart();
+                // `take_restart` consumed the request, so the refusal rests.
                 shared.push_tx("tx-refused", line);
                 continue;
             }
-            println!("restart requested — stopping cooperatively, then re-exec");
-            restart_pending = true;
+            print_restart_intent(&target);
+            restart_target = Some(target);
             break;
         }
         // Defence in depth: `dispatch` already refuses with `code = "survey"`, so
@@ -4557,8 +4589,8 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     if let Some(publisher) = publisher {
         publisher.finish(crate::mqtt::GOODBYE_GRACE);
     }
-    if restart_pending {
-        crate::restart::mark_pending();
+    if let Some(target) = restart_target {
+        crate::restart::mark_pending(target);
     }
     Ok(())
 }

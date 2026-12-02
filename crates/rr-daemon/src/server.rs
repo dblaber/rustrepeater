@@ -1785,6 +1785,19 @@ pub struct SurveyView {
     pub quiet_hz: u32,
     pub rows: Vec<SurveyRow>,
     pub note: String,
+    /// What this process is running: `run`, `monitor` or `survey`. The page's
+    /// button depends on it — a scan pauses a repeater, a monitor has nothing
+    /// to pause, and a scan cannot nest — and the daemon states it rather than
+    /// letting the page infer a mode from which fields happen to be set.
+    pub mode: String,
+    /// Whether a scan could be started from this run at all: the grid lives in
+    /// the config file the fresh image re-reads, so a run started from a file
+    /// with no `[survey]` cannot scan until one is written.
+    pub can_start: bool,
+    /// For a scan run: the mode it returns to when the window closes.
+    pub resumes: Option<String>,
+    /// For a scan run given a window: the Unix second it ends.
+    pub until: Option<u64>,
 }
 
 /// The verdict of one decode attempt after a detection.
@@ -1917,12 +1930,19 @@ pub struct Shared {
     /// slot plan. Like `monitor` this is a run fact the API states, and the
     /// flag the `send` refusal keys on.
     survey_run: AtomicBool,
-    /// Set by `restart`; the engine's loop-top hook owns the exit — it stops
-    /// the loop, flushes state, says goodbye on MQTT and re-execs the process
-    /// with the same argv. A parked request, never a signal: nothing here
-    /// kills the process, because the loop owns the radio and the restart has
-    /// to happen where the radio can be handed over cleanly.
-    restart: AtomicBool,
+    /// The parked request: `Same` (the operator applied a config file), or a
+    /// mode switch — a scan starting, or a scan being stopped. The engine's
+    /// loop-top hook owns what happens next: it stops the loop, flushes state,
+    /// says goodbye on MQTT and lets `main` re-exec the process. A parked
+    /// request, never a signal: nothing here kills the process, because the
+    /// loop owns the radio and the handover has to happen where the radio can
+    /// be given up cleanly.
+    restart: Mutex<Option<crate::restart::Target>>,
+    /// Whether the config file this run was started from describes a survey
+    /// grid. Pushed by the engine at startup, read by `scan/start` — the fresh
+    /// `survey` image re-reads that file, so the grid's absence is knowable
+    /// now, and refusing now beats stopping the repeater and then failing.
+    can_start: AtomicBool,
     /// The survey run's table (see [`SurveyState`]).
     survey_state: Mutex<SurveyState>,
     /// When set, [`crate::engine::emit`] skips its `println!` because the
@@ -2165,21 +2185,34 @@ impl Shared {
         self.survey_run.load(Ordering::Relaxed)
     }
 
-    /// Park a restart request (the engine hook reads it at the top of its
-    /// loop).
-    pub fn park_restart(&self) {
-        self.restart.store(true, Ordering::Relaxed);
+    /// Park a restart or a scan request (the engine hook takes it at the top of
+    /// its loop).
+    pub fn park_restart(&self, target: crate::restart::Target) {
+        *self.restart.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
     }
 
-    pub fn restart_requested(&self) -> bool {
-        self.restart.load(Ordering::Relaxed)
+    /// Take the parked request. Taking it is the whole API: the loop-top hook
+    /// either acts on it or refuses it, and either way it must not fire again —
+    /// which is why there is no `restart_requested`/`clear_restart` pair for a
+    /// refusal to get wrong.
+    pub fn take_restart(&self) -> Option<crate::restart::Target> {
+        self.restart
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
-    /// Clears a parked restart. Only the fabric refusal uses it: the message
-    /// answered the operator, and a flag that lingered would re-trigger the
-    /// refusal on every later loop iteration instead of resting.
-    pub fn clear_restart(&self) {
-        self.restart.store(false, Ordering::Relaxed);
+    /// Whether the config this run was given describes a survey grid, so
+    /// `scan/start` can refuse *before* stopping the repeater rather than
+    /// leaving the fresh image to fail on an empty grid.
+    pub fn note_survey_grid(&self, present: bool) {
+        self.can_start.store(present, Ordering::Relaxed);
+    }
+
+    /// The read of that flag: `/api/scan` answers it as `can_start`, and the
+    /// web route has to test it before it offers a scan at all.
+    pub fn can_start_now(&self) -> bool {
+        self.can_start.load(Ordering::Relaxed)
     }
 
     /// The survey run started, or re-reported its shape: `targets` is the
@@ -2291,6 +2324,17 @@ impl Shared {
             quiet_hz: st.quiet_hz,
             rows: st.rows.clone(),
             note: SURVEY_NOTE.to_string(),
+            mode: if self.is_survey() {
+                "survey"
+            } else if self.is_monitor() {
+                "monitor"
+            } else {
+                "run"
+            }
+            .to_string(),
+            can_start: self.can_start.load(Ordering::Relaxed),
+            resumes: crate::restart::resume_mode(),
+            until: crate::restart::scan_until(),
         }
     }
 
@@ -2684,6 +2728,13 @@ fn serve_stream(stream: TcpStream, shared: Arc<Shared>) {
     }
 }
 
+/// The scan window a `scan/start` request gets when it names no duration, and
+/// the longest one the API will accept. Minutes because that is how a person
+/// picks a scan; the ceiling is what stops a mistyped `9999` from parking a
+/// repeater for a week — a longer survey is a CLI run with `--seconds`.
+const DEFAULT_SCAN_MINUTES: u64 = 15;
+const MAX_SCAN_MINUTES: u64 = 1440;
+
 /// Pure request dispatch (unit-testable without hardware).
 pub fn dispatch(shared: &Shared, req: Value) -> Value {
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
@@ -2938,7 +2989,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             // next — a cooperative exit (state flush + MQTT goodbye) and a
             // re-exec with the same argv; a `[[radios]]` fabric run refuses
             // it instead of re-execing a process that serves every radio.
-            shared.park_restart();
+            shared.park_restart(crate::restart::Target::Same);
             json!({"ok": true, "data": {
                 "queued": true,
                 "radio": shared.radio,
@@ -2946,9 +2997,93 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                          state and re-execs itself with the same argv",
             }})
         }
+        // A scan is a mode switch, and a mode switch here is a restart with a
+        // different argv — which is what makes it allowed: it goes through the
+        // loop's own cooperative exit instead of retuning a live run. The grid
+        // comes from the config file the fresh image re-reads; this verb never
+        // touches the file (the web route `POST /api/scan/start` may write one,
+        // through the config API's single write path).
+        "scan" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
+            "start" => {
+                let resumes = if shared.is_monitor() {
+                    "monitor"
+                } else {
+                    "run"
+                };
+                if shared.is_survey() {
+                    return json!({"ok": false, "code": "scanning", "error":
+                        "this run is already walking the survey grid — stop it first \
+                         (POST /api/scan/stop, or `rr-cli ctl scan-stop`)"});
+                }
+                if !shared.can_start.load(Ordering::Relaxed) {
+                    return json!({"ok": false, "code": "no_survey", "error":
+                        "this run's config file has no [survey] grid, so there is nothing \
+                         for a scan to walk — write one first (the dashboard's Start scan \
+                         writes the default, or add band/sfs/bws under [survey] and \
+                         restart)"});
+                }
+                // Minutes, because that is the unit a human picks a scan by. The
+                // bound keeps a mistyped number from parking a repeater for a
+                // week; a longer survey is a CLI run with `--seconds`.
+                let mins = req
+                    .get("minutes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_SCAN_MINUTES)
+                    .clamp(1, MAX_SCAN_MINUTES);
+                shared.park_restart(crate::restart::Target::Survey {
+                    secs: mins * 60,
+                    resume: resumes.to_string(),
+                });
+                json!({"ok": true, "data": {
+                    "queued": true,
+                    "radio": shared.radio,
+                    "minutes": mins,
+                    "resumes": resumes,
+                    // `format!`, not a bare string: an interpolated-looking note
+                    // that never sees its argument is a `{resumes}` the operator reads.
+                    "note": format!(
+                        "the scan loop stops at the top of its next iteration and re-execs as a \
+                         survey run: relaying is OFF for the duration and returns to `{resumes}` \
+                         when the window closes"
+                    ),
+                }})
+            }
+            "stop" => {
+                // The survey loop pushes its (empty) table before its first visit,
+                // but the web listener can come up between the two — so a scan run
+                // that has not pushed yet is still a scan run, and the process knows
+                // it from its own window.
+                if !shared.is_survey() && crate::restart::scan_until().is_none() {
+                    return json!({"ok": false, "code": "not_scanning", "error":
+                        "this run is not scanning, so there is no scan window to close"});
+                }
+                let resumes = crate::restart::resume_mode().unwrap_or_else(|| {
+                    if shared.is_monitor() {
+                        "monitor"
+                    } else {
+                        "run"
+                    }
+                    .to_string()
+                });
+                // `Mode`, not `Same`: keeping the injected `--seconds` would put
+                // the resumed repeater on a deadline nobody set for it.
+                shared.park_restart(crate::restart::Target::Mode(resumes.clone()));
+                json!({"ok": true, "data": {
+                    "queued": true,
+                    "radio": shared.radio,
+                    "resumes": resumes,
+                    "note": format!(
+                        "the scan stops at the top of its next iteration, flushes state, and the \
+                         process resumes `{resumes}` with no window of its own"
+                    ),
+                }})
+            }
+            other => json!({"ok": false, "error": format!(
+                "unknown scan action {other:?} (start|stop)")}),
+        },
         _ => {
             json!({"ok": false, "error": format!(
-                "unknown cmd {cmd:?} (ping|status|packets|nodes|send|shutdown)")})
+                "unknown cmd {cmd:?} (ping|status|packets|nodes|send|shutdown|restart|scan)")})
         }
     }
 }
@@ -3809,9 +3944,9 @@ mod tests {
     }
 
     #[test]
-    fn restart_parks_and_dispatches() {
+    fn restart_parks_the_same_argv_and_is_taken_once() {
         let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
-        assert!(!s.restart_requested());
+        assert!(s.take_restart().is_none());
         let v = dispatch(&s, json!({"cmd": "restart"}));
         assert_eq!(v["ok"], true);
         assert_eq!(v["data"]["queued"], true);
@@ -3824,9 +3959,149 @@ mod tests {
             "{}",
             v["data"]["note"]
         );
-        assert!(s.restart_requested());
+        assert_eq!(s.take_restart(), Some(crate::restart::Target::Same));
+        // Taken, not merely read: a loop-top refusal must not be able to fire
+        // the same request twice.
+        assert!(s.take_restart().is_none());
         // It parks the request; it does not stop the loop itself — the engine
         // hook owns the exit, the flush and the re-exec.
         assert!(!s.stop_requested());
+    }
+
+    #[test]
+    fn a_scan_start_parks_a_bounded_survey_that_returns_to_this_mode() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        s.note_survey_grid(true);
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "start", "minutes": 20}));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["data"]["minutes"], 20);
+        // A repeater run hands the radio back to `run`; the answer says so,
+        // because "the repeater is off" is only honest with an end.
+        assert_eq!(v["data"]["resumes"], "run");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::Survey {
+                secs: 1200,
+                resume: "run".into()
+            })
+        );
+        // The monitor hands it back to the monitor: a scan started from a
+        // passive run must not turn it into a transmitter afterwards.
+        s.set_monitor(true);
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "start"}));
+        assert_eq!(v["data"]["resumes"], "monitor");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::Survey {
+                secs: DEFAULT_SCAN_MINUTES * 60,
+                resume: "monitor".into()
+            }),
+            "no duration means the default window, not zero"
+        );
+    }
+
+    #[test]
+    fn a_scan_is_refused_before_the_repeater_is_stopped() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        // No grid in the file: the fresh image would fail on an empty grid
+        // *after* the repeater had already stopped, so refuse while it still
+        // runs and say what to write.
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "start"}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "no_survey");
+        assert!(s.take_restart().is_none(), "refused, not parked");
+        s.note_survey_grid(true);
+        // A scan cannot nest: a survey run already holds the radio.
+        s.set_survey(true);
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "start", "minutes": 5}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "scanning");
+        assert!(s.take_restart().is_none());
+        s.set_survey(false);
+        // A mistyped duration is clamped, not obeyed: the ceiling is what keeps
+        // `minutes: 99999` from parking a repeater for months.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "scan", "action": "start", "minutes": 99_999}),
+        );
+        assert_eq!(v["data"]["minutes"], MAX_SCAN_MINUTES);
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::Survey {
+                secs: MAX_SCAN_MINUTES * 60,
+                resume: "run".into()
+            })
+        );
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "start", "minutes": 0}));
+        assert_eq!(v["data"]["minutes"], 1);
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::Survey {
+                secs: 60,
+                resume: "run".into()
+            }),
+            "a zero-minute scan is one minute, not an instant switch"
+        );
+        // An unknown action is a refusal that names the two that exist.
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "pause"}));
+        assert_eq!(v["ok"], false);
+        assert!(v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("start|stop"));
+    }
+
+    #[test]
+    fn stopping_a_scan_drops_the_window_it_would_otherwise_keep() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        // A run that is not scanning has no window to close; saying "ok" here
+        // would park a mode switch nobody asked for.
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "stop"}));
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["code"], "not_scanning");
+        assert!(s.take_restart().is_none());
+        s.set_survey(true);
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "stop"}));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["data"]["resumes"], "run");
+        // `Mode`, never `Same`: the same-argv exec would keep the injected
+        // `--seconds` and stop the resumed repeater on a timer nobody set.
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::Mode("run".into()))
+        );
+        s.set_survey(false);
+        s.set_monitor(true);
+        s.set_survey(true);
+        let v = dispatch(&s, json!({"cmd": "scan", "action": "stop"}));
+        assert_eq!(v["data"]["resumes"], "monitor");
+        assert_eq!(
+            s.take_restart(),
+            Some(crate::restart::Target::Mode("monitor".into()))
+        );
+    }
+
+    #[test]
+    fn the_scan_view_names_the_mode_and_whether_a_scan_can_start() {
+        let s = Shared::with_stop("a", Vec::new(), crate::engine::Stop::default());
+        let v = s.survey_view();
+        assert_eq!(v.phase, "idle");
+        assert_eq!(v.mode, "run");
+        assert!(!v.can_start, "no grid has been reported to this run");
+        assert_eq!(v.until, None);
+        s.note_survey_grid(true);
+        s.set_monitor(true);
+        assert_eq!(s.survey_view().mode, "monitor");
+        assert!(s.survey_view().can_start);
+        // A survey run's view carries its own mode; `resumes`/`until` stay
+        // unset here because only `main` can record a window this process was
+        // actually started with.
+        s.set_monitor(false);
+        s.set_survey(true);
+        s.survey_start(4, 920_000_000);
+        let v = s.survey_view();
+        assert_eq!(v.mode, "survey");
+        assert_eq!(v.phase, "scanning");
+        assert_eq!(v.resumes, None);
     }
 }

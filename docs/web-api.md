@@ -145,6 +145,8 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401 + WWW
 | `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view and the `condition` block |
 | `GET /api/noise[?window_s=]` | the receiver's *own* background floor per slot (`GetRssiInst`), the gaps between frames it watched, and channel-occupancy estimates |
 | `GET /api/scan` | the RX-only survey run's table: one row per frequency/SF/bandwidth/airframe combination visited, with visit, hit and decode-outcome counts — zero hits means "this run sampled it and heard nothing", never proof the frequency is empty |
+| `POST /api/scan/start` | stop relaying and walk the `[survey]` grid for a bounded window (writes the default grid if the file has none; the run returns to the mode it stopped) |
+| `POST /api/scan/stop` | close the scan window now; relaying resumes |
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
@@ -1241,7 +1243,7 @@ survey loop has built. The loop owns the radio here too, so nothing samples
 on demand: a row is what the survey loop noticed on its own cycle.
 
 ```sh
-curl -s localhost:8080/api/scan | jq '.data | {phase, targets, quiet_hz}'
+curl -s localhost:8080/api/scan | jq '.data | {mode, phase, targets, quiet_hz, can_start, until}'
 curl -s localhost:8080/api/scan | jq '.data.rows[]'
 ```
 
@@ -1252,6 +1254,10 @@ curl -s localhost:8080/api/scan | jq '.data.rows[]'
 | `targets` | how many (frequency, SF, bandwidth) combinations this run cycles through |
 | `quiet_hz` | the baseline frequency the run rests on between targets |
 | `rows[]` | one row per (frequency, SF, bandwidth, airframe) combination visited, in first-visit order |
+| `mode` | `run` \| `monitor` \| `survey`, stated by the daemon — a page must not infer it from which fields are set, because a survey that has heard nothing and an idle run answer with almost the same table |
+| `can_start` | whether a scan can start from this run as it stands (the grid lives in the config file, so a run whose file has no `[survey]` answers `false`) |
+| `resumes` | for a scan run: the mode it returns to when its window closes; `null` otherwise |
+| `until` | for a scan run given a window: the unix second it ends; `null` when the run was started by hand with no `--seconds` |
 | `note` | the honesty caveat, repeated in every answer |
 
 A row counts what the loop did with one combination:
@@ -1289,6 +1295,72 @@ skirt, and rotating on it would hand the fine tier a wrong sync word. Rows
 persist in `[state]` and a restarted run restores them: a survey
 accumulates across bounded runs rather than starting over every
 `--seconds`.
+
+### Starting and stopping a scan — `POST /api/scan/start`, `POST /api/scan/stop`
+
+A scan is a **mode switch**, not a radio command, and the endpoints say so in what
+they cost: the scan loop parks the request, leaves through its normal exit path
+(state flushed, the MQTT publisher's retained `online:false reason:"clean"`
+before DISCONNECT), and the process `exec`s itself into `survey <file> --seconds
+<window> --resume <mode>` **in the same PID**, so a supervisor sees one continuous
+process and systemd's `Restart=` never fires. When the window closes the same
+mechanism hands the radio back: `run` (or `monitor`, if that is what was
+interrupted). `--resume` is accepted only on `survey`, and `run --resume` is
+refused at startup rather than silently ignored — a flag that does nothing is a
+bug waiting to be read as a feature.
+
+```sh
+curl -s -X POST localhost:8080/api/scan/start -H 'content-type: application/json' \
+  -d '{"minutes": 20}' | jq '.data | {queued, minutes, resumes, written, moved}'
+curl -s -X POST localhost:8080/api/scan/stop -d '{}' | jq '.data'
+rr-cli ctl scan-start --minutes 20    # the same parked request over the socket
+rr-cli ctl scan-stop
+```
+
+The body is optional; `minutes` is clamped to 1-1440 (default 20), because that is
+the unit a human picks a scan by and a mistyped number must not park a repeater
+for a week — a longer survey is a CLI run with `--seconds`.
+
+**The grid lives in the file, so `start` may write the file.** `[survey]` is a
+config table and a run's grid comes from its file; a run started from a file with
+no `[survey]` therefore has nothing to walk (`can_start: false`, and
+`code: no_survey` from the socket). The HTTP route fixes that the way `/slots`
+does: it materialises the grid into the file through `config_api::write_toml` —
+the one write path, which owns the `.bak` at `0600` and the file mode — and
+answers `written`, `backup`, `diff` and `moved`. Two rules it holds to:
+
+- **Only keys that moved are rewritten**, and only the keys the request named.
+  Posting `{}` against a file that already walks a grid writes nothing and does
+  not claim to have. A key whose text is unchanged keeps the file's own spelling,
+  so `band = [906_000_000, …]` survives its underscores.
+- **The candidate goes through `Config::validate` before it becomes the file.** A
+  grid outside the synthesizer (the reason `[survey].validate()` exists) is a 400
+  that carries the text and the diff, and leaves both the file and the running
+  loop untouched.
+
+`rr-cli ctl scan-start` deliberately does **not** write: a CLI flag silently
+editing the operator's config is a different kind of tool. It refuses with the
+same `no_survey` sentence and points at the dashboard.
+
+Three things the answer warns about, because each one surprises someone:
+
+- **`switching: true` means "not yet".** `/api/scan` keeps answering `mode: run`
+  for the rest of the dwell the loop takes to leave. The page waits for `mode` to
+  move *away from the mode the request was made in*, not for it to match the
+  awaited mode.
+- **A file with no `[web] listen` serves no dashboard during the scan.** The
+  route appends that to its `note` when it can see it is true: the page will drop
+  and only reconnect when the run resumes.
+- **A signal ends the process; it does not pause the scan.** `docker stop`,
+  `systemctl stop` and Ctrl-C park the cooperative stop (fact 41), and a scan that
+  was asked to stop by a signal prints `not resuming 'run'` and exits instead of
+  re-execing into a repeater the supervisor just asked to terminate. A window that
+  closes on its own, or a `stop` from the API, is what resumes relaying.
+
+While a scan runs, TX stays refused exactly as in a hand-started survey run:
+`POST /api/send` answers `409 code=survey`, the relay queue is disabled, and the
+only rows the page shows are the ones the loop measured.
+
 
 ## Metrics — `GET /api/metrics?minutes=`
 

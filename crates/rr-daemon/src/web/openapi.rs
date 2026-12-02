@@ -308,9 +308,65 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "targets": {"type": "integer", "description": "How many combinations this run cycles through"},
                     "quiet_hz": {"type": "integer", "description": "The baseline frequency the run rests on between targets"},
                     "rows": {"type": "array", "items": {"$ref": "#/components/schemas/SurveyRow"}},
+                    "mode": {"type": "string", "enum": ["run", "monitor", "survey"], "description": "What this process is running, stated by the daemon — the page's Start/Stop button depends on it and must not infer a mode from which fields are set"},
+                    "can_start": {"type": "boolean", "description": "Whether a scan could start from this run: the grid lives in the config file the fresh image re-reads"},
+                    "resumes": {"type": ["string", "null"], "description": "For a scan run: the mode it returns to when the window closes"},
+                    "until": {"type": ["integer", "null"], "description": "For a scan run given a window: the Unix second it ends"},
                     "note": {"type": "string", "description": "The honesty caveat, repeated in every answer"}
                 }
             }))}}),
+        ),
+        (
+            "/api/scan/start",
+            json!({"post": {
+            "summary": "Stop the repeater and walk the survey grid for a bounded window",
+            "description": "A **mode switch**, not a radio command: the request writes the `[survey]` grid if the file lacks one (through the config API's single write path, `.bak` and file mode included) and parks the same request `rr-cli ctl scan-start` parks. The scan loop leaves at the top of its next iteration — state flush, MQTT goodbye — and the process re-execs as `survey <config> --seconds <n> --resume <mode>`. Relaying is **off** for the duration; the window always has an end, and `--resume` brings the previous mode back by itself. A `[[radios]]` fabric member refuses the switch at the top of its loop and logs why — one process serves every board, so a re-exec would drop the other radios' state — which is why `queued` there is not a promise.",
+            "requestBody": {"required": false, "content": {"application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "minutes": {"type": "integer", "minimum": 1, "maximum": 1440, "default": 20, "description": "The window; the answer reports the number actually used"},
+                        "freqs": {"type": "array", "items": {"type": "integer"}, "description": "Explicit target frequencies (Hz)"},
+                        "band": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "[start_hz, end_hz] to sweep"},
+                        "step_khz": {"type": "integer", "minimum": 1},
+                        "sfs": {"type": "array", "items": {"type": "integer", "minimum": 5, "maximum": 12}},
+                        "bws": {"type": "array", "items": {"type": "integer"}, "description": "Bandwidths in kHz, as the config file writes them (MeshCore's 62.5 is 62)"},
+                        "symbols": {"type": "integer", "minimum": 1, "maximum": 8, "description": "CAD detection length"},
+                        "baseline_hz": {"type": "integer", "description": "The frequency the run rests on between targets"},
+                        "decode_ms": {"type": "integer", "minimum": 100, "description": "How long a detection gets to deliver a frame"}
+                    }
+                }
+            }}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "queued": {"type": "boolean"},
+                    "radio": {"type": "string"},
+                    "minutes": {"type": "integer", "description": "The window the scan will actually run"},
+                    "resumes": {"type": "string", "description": "The mode that comes back when the window closes"},
+                    "written": {"type": ["string", "null"], "description": "The config file, when the grid had to be written"},
+                    "backup": {"type": ["string", "null"]},
+                    "diff": {"type": "string", "description": "The unified diff of the grid that was written, with any secret in either text scrubbed"},
+                    "moved": {"type": "array", "items": {"type": "string"}, "description": "Which `[survey]` keys actually changed"},
+                    "note": {"type": "string", "description": "What the loop does next, including a warning when the file has no [web] listen and the page will drop"}
+                }})),
+                "400": {"description": "A malformed body, a grid outside the synthesizer's range, or one that did not validate — nothing was written", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "`scanning`: this run is already walking a grid, so there is nothing to pause", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
+            "/api/scan/stop",
+            json!({"post": {
+            "summary": "Close the scan window early and resume relaying now",
+            "description": "Parks a `Mode` switch (not `Same`), so the resumed repeater is not left running on the scan's `--seconds` deadline. Like `start`, the radio is handed over by the thread that owns it.",
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "queued": {"type": "boolean"},
+                    "radio": {"type": "string"},
+                    "resumes": {"type": "string"},
+                    "note": {"type": "string"}
+                }})),
+                "409": {"description": "`not_scanning`: this run is not scanning, so there is no window to close", "content": {"application/json": {"schema": error}}}
+            }}}),
         ),
         (
             "/api/config",

@@ -87,6 +87,13 @@ pub const ROUTES: &[(&str, Method)] = &[
     // reports — the same rule as `/api/noise`, there is no "go and sample
     // now" endpoint.
     ("/api/scan", Method::GET),
+    // Start and stop a scan from the dashboard. `start` is the same parked
+    // request `rr-cli ctl scan-start` parks — the loop-top hook exits
+    // cooperatively and the process re-execs as a survey run — plus the one
+    // thing only the HTTP side can do: write the `[survey]` grid the file is
+    // missing, through the config API's single write path.
+    ("/api/scan/start", Method::POST),
+    ("/api/scan/stop", Method::POST),
     ("/api/config", Method::GET),
     ("/api/config/effective", Method::GET),
     ("/api/config/validate", Method::POST),
@@ -337,6 +344,8 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/metrics", get(metrics_api::metrics))
         .route("/noise", get(noise_api::noise))
         .route("/scan", get(scan_api::scan))
+        .route("/scan/start", post(scan_api::post_start))
+        .route("/scan/stop", post(scan_api::post_stop))
         .route("/config", get(config_api::get_config))
         .route("/config/effective", get(config_api::effective))
         .route("/config/validate", post(config_api::validate))
@@ -1005,7 +1014,10 @@ cr = 5
         let (status, v) = post(a, "/api/restart", "").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["data"]["queued"], true);
-        assert!(shared.restart_requested());
+        assert!(
+            matches!(shared.take_restart(), Some(crate::restart::Target::Same)),
+            "taking it is the API: the loop's hook either acts on the target or refuses it"
+        );
         // It parks the request; it does not stop the loop — the engine hook
         // owns the exit, the flush and the re-exec.
         assert!(!shared.stop_requested());

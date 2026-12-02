@@ -28,8 +28,17 @@
  * the rows themselves are labelled `floor`.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { AlertTriangle, Info, RefreshCw } from "lucide-react";
-import { fetchScan, type SurveyKind, type SurveyRow, type SurveyView } from "../api";
+import { AlertTriangle, Info, Radar, RefreshCw, Square } from "lucide-react";
+import {
+  ApiError,
+  fetchScan,
+  startScan,
+  stopScan,
+  type ScanSwitch,
+  type SurveyKind,
+  type SurveyRow,
+  type SurveyView,
+} from "../api";
 import { useToken } from "../context/TokenContext";
 import { clock, formatNumber, freqMHz, rssiDba } from "../format";
 import { PageTitle } from "./PageTitle";
@@ -38,6 +47,35 @@ import "../styles/scan.css";
 /** The contract's cadence: the loop rewrites the table every cycle, and a cycle
  * is seconds, not milliseconds. Cleared on unmount (see the effect below). */
 const POLL_MS = 10_000;
+
+/** The window a scan gets, in the unit a human picks a scan by. The daemon
+ * bounds it too (`dispatch` clamps); this bound only has to keep a mistyped
+ * number from parking a repeater for a week. */
+const MINUTES_KEY = "rustrepeater.scan.minutes";
+const DEFAULT_MINUTES = 20;
+const MAX_MINUTES = 1_440;
+
+/** The last window this browser asked for. A blocked store is not a reason to
+ * lose the default, so a throw is swallowed rather than propagated into render. */
+const readMinutes = (): number => {
+  try {
+    const n = Number(window.localStorage.getItem(MINUTES_KEY));
+    return Number.isFinite(n) && n >= 1 && n <= MAX_MINUTES ? Math.trunc(n) : DEFAULT_MINUTES;
+  } catch {
+    return DEFAULT_MINUTES;
+  }
+};
+
+/** `≈ N min left`, from the Unix second the daemon said its window ends. Only
+ * ever `≈`: it is the daemon's clock, the poll is every 10 s, and a scan that
+ * was started by hand has no window at all (`until: null`). */
+const aboutLeft = (until: number | null | undefined): string | null => {
+  if (!until) return null;
+  const secs = Math.round(until - Date.now() / 1000);
+  if (secs <= 0) return "ending now";
+  if (secs < 90) return `≈ ${Math.round(secs / 10) * 10} s left`;
+  return `≈ ${Math.round(secs / 60)} min left`;
+};
 
 /** Rows mounted at a time. A long survey accumulates thousands of combinations
  * (coarse probes, the fine lattice around anything that keeps detecting, and a
@@ -241,6 +279,13 @@ export function ScanPage() {
   const [freq, setFreq] = useState("");
   const [sort, setSort] = useState<Sort>(DEFAULT_SORT);
   const [limit, setLimit] = useState(RENDER_STEP);
+  const [minutes, setMinutes] = useState(readMinutes);
+  /** A switch that is parked but has not landed yet, remembered as the mode the
+   * request was made in. `null` when nothing is in flight. */
+  const [switching, setSwitching] = useState<{ from: string } | null>(null);
+  const [result, setResult] = useState<ScanSwitch | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -261,14 +306,25 @@ export function ScanPage() {
 
   const scanning = view?.phase === "scanning";
 
+  // A parked switch is not the switch. `/api/scan` goes on answering the OLD
+  // mode until the loop has left (one dwell), flushed state and re-exec'd, so the
+  // pending state ends when the view moves **away from the mode the request was
+  // made in** — never merely because it still matches the awaited mode, which it
+  // does for the whole dwell after the request. Clearing on the awaited mode was
+  // the first version of this line, and it dropped the pending message on the
+  // very next poll, one dwell before anything had changed.
+  useEffect(() => {
+    if (switching && view && view.mode !== switching.from) setSwitching(null);
+  }, [switching, view]);
+
   // Poll only while the loop is actually moving the table. An idle run answers
   // the same bytes forever, so the interval exists for as long as `phase` says
   // `scanning` and is cleared when that changes or the page unmounts.
   useEffect(() => {
-    if (!scanning) return;
+    if (!scanning && !switching) return;
     const id = window.setInterval(() => void refresh(), POLL_MS);
     return () => window.clearInterval(id);
-  }, [scanning, refresh]);
+  }, [scanning, switching, refresh]);
 
   // Any filter or order change puts the cap back to one page: a `show more`
   // count carried over from a wider result reads as a bug.
@@ -317,6 +373,33 @@ export function ScanPage() {
 
   const filtersOn = kind !== "all" || decodedOnly || freq.trim() !== "";
 
+  /** Park a mode switch and keep the daemon's own sentence about what happens
+   * next. Refusals (`scanning`, `not_scanning`, no config file) are the
+   * daemon's words too — the page never invents a reason it did not start. */
+  const switchNow = async (action: "start" | "stop") => {
+    setBusy(true);
+    setRefused(null);
+    try {
+      const r = action === "start" ? await startScan(token, minutes) : await stopScan(token);
+      try {
+        window.localStorage.setItem(MINUTES_KEY, String(minutes));
+      } catch {
+        /* a blocked store keeps the default; not worth a notice */
+      }
+      setResult(r);
+      // Remember what the daemon said *before* the switch: that is what the
+      // pending state waits to see change (see the effect above).
+      setSwitching({ from: view?.mode ?? (action === "stop" ? "survey" : "run") });
+      void refresh();
+    } catch (e) {
+      const err = e as ApiError;
+      setRefused(err.code ? `${err.message} (${err.code})` : err.message);
+      void refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <>
       <PageTitle
@@ -325,10 +408,12 @@ export function ScanPage() {
         help={
           <>
             <p>
-              A survey run is started as <code>survey</code>, not <code>run</code>: the loop owns the
-              radio, walks the <code>[survey]</code> target list one visit per cycle, and rests on a
-              quiet frequency between targets. It only ever receives. This page reads the table it
-              is building — there is no endpoint that goes and samples a frequency on demand.
+              A survey run walks the <code>[survey]</code> target list one visit per cycle and only
+              ever receives. Starting one from here <strong>stops the repeater</strong>: the scan
+              loop exits cooperatively (state flushed, MQTT good-bye), the process re-execs as a
+              survey run, and the mode you were running comes back when the window closes. This page
+              reads the table it is building — there is no endpoint that goes and samples a
+              frequency on demand.
             </p>
             <p>
               Every rate is <em>hits over visits</em>, and a visit is one look. The{" "}
@@ -360,6 +445,131 @@ export function ScanPage() {
       <div className="sc-status" role="status">
         <span className={`badge ${scanning ? "teal" : "dim"}`}>{view ? view.phase : "no answer"}</span>
         <span className="sc-status-line">{statusLine(view, error)}</span>
+      </div>
+
+      {/* Starting a scan is a mode switch, so the page says what it costs before
+          the button is pressed: the repeater stops, the process re-execs, and the
+          window has an end. Every word here comes from the daemon's answer when
+          the daemon has one (`note`, `resumes`, `until`); the sentences for the
+          states it has not confirmed are about what this run *is*, not what the
+          request will do. */}
+      <div className="card pad sc-run">
+        <p className="sc-say">
+          {!view ? (
+            "The daemon has not answered GET /api/scan yet, so nothing here can say what the run is doing."
+          ) : switching ? (
+            <>
+              Switch parked — {result?.note ?? "the loop leaves at the top of its next iteration"}.
+              The repeater is off from the moment it leaves; this page keeps reading the table
+              once the survey run is up.
+            </>
+          ) : view.mode === "survey" ? (
+            <>
+              This run <strong>is</strong> the scan: it transmits nothing, the window{" "}
+              {aboutLeft(view.until) ?? "has no end (started by hand, without --seconds)"}, and it
+              returns to <code>{view.resumes ?? "the mode it replaced"}</code> on its own.
+            </>
+          ) : view.mode === "monitor" ? (
+            <>
+              This run is monitoring, so there is no repeater to pause — starting a scan takes the
+              radio either way and returns to <code>monitor</code> when the window closes.
+            </>
+          ) : (
+            <>
+              Starting a scan <strong>stops the repeater</strong>: the loop exits cooperatively
+              (state flushed, MQTT good-bye), the process re-execs as a survey run, and comes back
+              to <code>run</code> when the window closes. Nothing transmits while it scans.
+            </>
+          )}
+        </p>
+        <div className="sc-run-row">
+          {view?.mode === "survey" ? (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => void switchNow("stop")}
+              disabled={busy}
+              title="close the scan window now and resume relaying (POST /api/scan/stop)"
+            >
+              <Square size={14} />
+              Stop the scan
+            </button>
+          ) : (
+            <>
+              <label
+                className="field sc-run-min"
+                title="How long the scan runs before the repeater comes back on its own"
+              >
+                <span>Minutes</span>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={MAX_MINUTES}
+                  value={minutes}
+                  aria-label="Minutes to scan before the repeater resumes"
+                  onChange={(ev) =>
+                    setMinutes(
+                      Math.max(1, Math.min(MAX_MINUTES, Math.trunc(Number(ev.target.value) || 1))),
+                    )
+                  }
+                />
+              </label>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void switchNow("start")}
+                disabled={busy || !view}
+                title={
+                  view && !view.can_start
+                    ? "This file has no [survey] grid: starting the scan writes the default one (the band and the preset SFs/bandwidths) and says so"
+                    : "Park the switch: the loop stops the repeater, scans for this long, then resumes (POST /api/scan/start)"
+                }
+              >
+                <Radar size={14} />
+                {busy
+                  ? "Parking…"
+                  : view && !view.can_start
+                    ? "Start a scan (writes the grid)"
+                    : "Start a scan"}
+              </button>
+            </>
+          )}
+        </div>
+        {refused ? (
+          <div className="notice warn" role="alert">
+            <AlertTriangle size={15} />
+            <span>The daemon refused: {refused}. Nothing changed.</span>
+          </div>
+        ) : null}
+        {result && !refused ? (
+          <div className="notice">
+            <Info size={15} />
+            <span>
+              {result.written ? (
+                <>
+                  Wrote the <code>[survey]</code> grid into <code>{result.written}</code> (backup{" "}
+                  <code>{result.backup}</code>) — keys moved: {result.moved?.join(", ") || "none"}.{" "}
+                </>
+              ) : null}
+              {result.minutes ? (
+                <>
+                  Scanning for {result.minutes} min, then back to <code>{result.resumes}</code>.
+                </>
+              ) : (
+                <>
+                  Closing the window now; back to <code>{result.resumes}</code>.
+                </>
+              )}
+              {result.warnings?.length ? (
+                <>
+                  {" "}
+                  Warnings: {result.warnings.join(" · ")}
+                </>
+              ) : null}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       {error && view ? (

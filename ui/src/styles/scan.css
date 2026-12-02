@@ -76,6 +76,50 @@
   color: var(--text);
 }
 
+/* ── the run control ─────────────────────────────────────────────────────── */
+
+/* Starting a scan stops the repeater, so the sentence that says so is the widest
+   thing in the card and the buttons sit under it: a control a reader can press
+   without having read the cost is the one thing this card must not be. */
+.sc-run {
+  display: grid;
+  gap: 12px;
+}
+
+.sc-say {
+  margin: 0;
+  max-width: 65ch;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-say code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--text);
+}
+
+.sc-run-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sc-run-min {
+  width: 120px;
+}
+
+.sc-run-min .input {
+  font-variant-numeric: tabular-nums;
+}
+
 /* ── the filter bar ──────────────────────────────────────────────────────── */
 
 .sc-bar {
@@ -222,6 +266,9 @@
 @media (max-width: 700px) {
   .sc-bar { gap: 12px; }
   .sc-field { flex-basis: 100%; max-width: none; }
+  /* The action takes the row's remaining width so it stays a thumb target; the
+     minutes field keeps its 120 px because a two-digit number is all it holds. */
+  .sc-run-row > .btn { flex: 1 1 auto; justify-content: center; }
   .sc-tally { margin-left: 0; }
   .sc-scroll table.data { font-size: 12.5px; }
   .sc-scroll table.data td { padding: 8px; }

@@ -508,6 +508,8 @@ cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
 cargo run -p rr-spike -- --noise 30      # GetRssiInst in RX: is the opcode live, and is the floor plausible? (fact 43)
 cargo run -p rr-spike -- --scan-probe      # survey-grid feasibility on air (fact 44); RR_SCAN_SCALE=0.5 halves it
 cargo run -p rr-daemon -- survey cfg.toml --seconds 3600  # passive survey run: never transmits, /api/scan answers the grid
+                       # (`--resume run` is what the dashboard's Start a scan adds: the window
+                       #  closes and the same PID execs back into the repeater — fact 45)
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml  # RX only ([monitor] in header)
 cargo run -p rr-daemon -- monitor cfg.toml --seconds 3600   # bounded capture: self-stops and flushes (not `timeout`)
 cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
@@ -518,6 +520,7 @@ cargo run -p rr-cli -- mc-advert --name "bench" --verify-only          # build+v
 cargo run -p rr-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
 cargo run -p rr-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
 cargo run -p rr-cli -- ctl status | packets | nodes | send | shutdown   # daemon socket
+cargo run -p rr-cli -- ctl scan-start --minutes 20 | scan-stop   # stop relaying, walk [survey], come back
 cargo run -p rr-cli -- <cmd> --help                               # all flags
 cargo run -p rr-cli -- devices              # radios present + how to pick one
 cargo run -p rr-cli -- devices --all-usb    # every USB device, CH34x ids annotated
@@ -550,6 +553,14 @@ mosquitto_sub -h 127.0.0.1 -p 1883 -v -t 'rustrepeater/#'   # what the daemon is
                        #  the captures were taken against `mosquitto -p 18841 -v`)
 BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh   # live bus/API/stop checks (needs a broker)
 ```
+
+The dashboard can start a scan too (`POST /api/scan/start`, `POST /api/scan/stop`):
+the same parked request, plus the one thing only the HTTP side does — writing the
+default `[survey]` grid into a file that has none, through `config_api::write_toml`
+and only for the keys the request named. A `run` started from a file with no
+`[survey]` refuses the CLI verb with `no_survey` for exactly that reason. A scan
+that was stopped by a **signal** does not resume the repeater (fact 45): `docker
+stop` asks for the process to end.
 
 `[mqtt]` does **not** need `[web] listen` (an earlier note here said it did, which is
 wrong): the scan loop builds `server::Shared` for the companion socket anyway and hands
@@ -1579,6 +1590,44 @@ All in PLAN.md §1.3; highlights that bite hardest:
       arms at 914/922/891 MHz, then ×1000 again at 938/875/969 MHz) — the
       fixed run is the evidence; 844.375 MHz decoded 6 MT-shaped headers in
       the ×1000 run, which is a *different* air, not this band's.
+
+45. **A mode switch is an `exec` in the same PID, and a signal means "end", not
+    "pause"** (2026-12-02, the mechanism behind "start the scan from the GUI").
+    `restart::Target` is one enum with two shapes: `Same` (re-exec the same argv —
+    the `/slots` restart button) and `Mode{mode, secs, resume}` — which is what
+    `POST /api/scan/start` and `rr-cli ctl scan-start` park. Both leave through the
+    *cooperative* exit the socket `shutdown` already used (`engine::Stop` →
+    `flush_state` → `Publisher::finish`, fact 40's ordering), and only then does
+    `restart::apply` `exec` — so systemd's `Restart=` never fires, the supervisor
+    sees one continuous process, and the `[state]` file the child restores was
+    written by the parent. Measured on `backend = "sim"`: `run` → start → `survey
+    <file> --seconds 1200 --resume run` in the **same pid**, `mode:"survey"` inside
+    ~5 s; a 60 s window closed itself and the relay banner came back; `scan-stop`
+    returned to `run` in ~5 s. Three rules that are not obvious from the code:
+    - **A signal must not resume.** Fact 41 made SIGTERM the cooperative stop; for
+      a *scan* that is a fork in the intent — `docker stop` asks for this process to
+      end, so re-execing into the repeater would keep the container alive until
+      SIGKILL. `signals::stopped_by_signal()` is consulted before the resume, which
+      prints `not resuming 'run'` and exits. A window that closes on its own, or an
+      API `stop`, is what resumes relaying.
+    - **`--resume` belongs to `survey` alone.** A repeater resuming *from* a
+      repeater is a loop with nothing to come back from, so `run --resume` is
+      refused at startup instead of being ignored.
+    - **The web view lags the switch by a dwell**, because the loop notices the
+      parked request at the *top of its next iteration*: `/api/scan` answers the old
+      `mode` for up to `rx_timeout_s`. `start` therefore answers `switching: true`
+      and the page holds its pending state until `mode` moves away from the mode the
+      request was made in — clearing it when `mode` equals the *awaited* mode was the
+      first version, and the browser caught it dropping the message one dwell early.
+
+    The other half of the feature is a file write, because `[survey]` is config: the
+    route materialises the grid through `config_api::write_toml` (the one write path)
+    but **only the keys the request named**, re-reads the file as its own base (the
+    `apply` rule — a running config's text is not the operator's file), and refreshes
+    the `can_start` flag from the file it just read, since `dispatch`'s `no_survey`
+    gate reads what the engine pushed at startup. `same_text` ignores whitespace *and*
+    `_`, or `band = [906_000_000, …]` would count as a change every time it is
+    rewritten.
 
 ## The operator round of 2026-11-29 (five features)
 

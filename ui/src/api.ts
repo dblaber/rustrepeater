@@ -1676,6 +1676,44 @@ export interface SurveyView {
   quiet_hz: number;
   rows: SurveyRow[];
   note: string;
+  /**
+   * What the process is actually running. The daemon states it — the page must
+   * not infer a mode from which fields happen to be set, because a survey that
+   * has heard nothing and an idle run answer with almost the same table.
+   */
+  mode: "run" | "monitor" | "survey";
+  /** Whether a scan can start from this run as it stands: the grid lives in the
+   * config file, so a run started from a file with no `[survey]` answers false
+   * until one is written — and starting a scan writes the default grid. */
+  can_start: boolean;
+  /** For a scan run: the mode it returns to when the window closes. */
+  resumes: string | null;
+  /** For a scan run given a window: the Unix second it ends; `null` when the
+   * run was started by hand with no `--seconds`. */
+  until: number | null;
+}
+
+/** What `POST /api/scan/start` and `/api/scan/stop` answer: the parked mode
+ * switch, plus (start only) the config write that made it possible. */
+export interface ScanSwitch {
+  queued: boolean;
+  radio: string;
+  /** The window the scan will actually run — the request's minutes, bounded. */
+  minutes?: number;
+  /** The mode that comes back when the window closes. */
+  resumes: string;
+  note: string;
+  /** `start` only: `/api/scan` keeps answering the OLD mode for the rest of the
+   * dwell the loop takes to leave, so the page holds this until it changes. */
+  switching?: boolean;
+  can_start?: boolean;
+  /** The config file, when the `[survey]` grid had to be written into it. */
+  written?: string | null;
+  backup?: string | null;
+  diff?: string;
+  /** Which `[survey]` keys actually moved. */
+  moved?: string[];
+  warnings?: string[];
 }
 
 /**
@@ -1685,4 +1723,21 @@ export interface SurveyView {
  */
 export async function fetchScan(token: string | null): Promise<SurveyView> {
   return get<SurveyView>("/api/scan", token);
+}
+
+/**
+ * `POST /api/scan/start` — stop the repeater and walk the survey grid for a
+ * bounded window. A mode switch, not a radio command: the loop exits
+ * cooperatively (state flush, MQTT good-bye) and the process re-execs as a
+ * survey run, so the repeater is genuinely off until the window closes and
+ * `resumes` brings it back. If the file has no `[survey]` grid, this writes the
+ * default one and says so in `written`/`moved`.
+ */
+export async function startScan(token: string | null, minutes: number): Promise<ScanSwitch> {
+  return post<ScanSwitch>("/api/scan/start", { minutes }, token);
+}
+
+/** `POST /api/scan/stop` — close the scan window early; relaying resumes now. */
+export async function stopScan(token: string | null): Promise<ScanSwitch> {
+  return post<ScanSwitch>("/api/scan/stop", {}, token);
 }

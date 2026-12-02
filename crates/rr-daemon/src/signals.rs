@@ -96,6 +96,17 @@ pub fn install(stop: &Stop) {
         .ok();
 }
 
+/// Has a signal stopped this run? `main` asks before resuming a scan into the
+/// mode it interrupted: a supervisor's SIGTERM (or Ctrl-C) asks for **this
+/// process** to end, not for the scan to pause, and a re-exec there would run
+/// until the supervisor escalates to SIGKILL — fact 41's lesson again.
+/// Deliberately sticky: the exit path runs after the watcher has consumed the
+/// `ARRIVED` mark, so "was a signal ever involved" is the only question that
+/// can still be answered at that point.
+pub fn stopped_by_signal() -> bool {
+    COUNT.load(Ordering::SeqCst) > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,10 +117,15 @@ mod tests {
         // second `take_signal` must not report a signal nobody sent.
         ARRIVED.store(false, Ordering::SeqCst);
         COUNT.store(0, Ordering::SeqCst);
+        assert!(!stopped_by_signal());
         assert_eq!(take_signal(), None);
         note(libc::SIGTERM);
+        assert!(stopped_by_signal());
         assert_eq!(take_signal(), Some(libc::SIGTERM));
+        // The mark is consumed, but the count is not: `stopped_by_signal` has
+        // to still answer at the exit path, after the watcher has taken it.
         assert_eq!(take_signal(), None);
+        assert!(stopped_by_signal());
         COUNT.store(0, Ordering::SeqCst);
     }
 }

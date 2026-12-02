@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 
-const WITH_VALUE: &[&str] = &["--port", "--protocol", "--n"];
+const WITH_VALUE: &[&str] = &["--port", "--protocol", "--n", "--minutes"];
 const USAGE: &str = "\
 usage: rr-cli ctl <cmd> [flags]
   commands:
@@ -19,7 +19,15 @@ usage: rr-cli ctl <cmd> [flags]
     restart                ask the daemon to restart itself on the file on disk
                            (cooperative stop, then re-exec with the same argv;
                            a fabric run refuses it — stop and start it instead)
-  --port <n>              companion socket port               (default: 7789)";
+    scan-start [--minutes n]
+                           stop relaying and walk the [survey] grid for n minutes
+                           (default 20; the run re-execs as a survey run and comes
+                           back to the mode it stopped when the window closes).
+                           A run whose file has no [survey] refuses — the
+                           dashboard's Start a scan writes one, the CLI does not
+    scan-stop              close the scan window now; relaying resumes
+  --port <n>              companion socket port               (default: 7789)
+  --minutes <n>           scan-start window, 1-1440 minutes";
 
 /// `ctl nodes --table`: the neighbour table as the question it answers — *who is
 /// out there, and did I hear them myself?*
@@ -194,9 +202,23 @@ pub fn run() -> Result<()> {
         }
         "restart" => json!({"cmd": "restart"}),
         "shutdown" => json!({"cmd": "shutdown"}),
+        // The same parked request the dashboard parks (`POST /api/scan/start`),
+        // which is why the refusals are worded identically from either side.
+        // Deliberately *not* a config writer: writing a grid is a file change,
+        // and the file is the operator's, not this tool's.
+        "scan-start" => {
+            let mins: u64 = a
+                .flag("--minutes")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(20);
+            json!({"cmd": "scan", "action": "start", "minutes": mins})
+        }
+        "scan-stop" => json!({"cmd": "scan", "action": "stop"}),
         other => {
             anyhow::bail!(
-                "unknown command {other:?} (status|packets|nodes|send|restart|shutdown)\n{USAGE}"
+                "unknown command {other:?} \
+                 (status|packets|nodes|send|restart|shutdown|scan-start|scan-stop)\n{USAGE}"
             )
         }
     };

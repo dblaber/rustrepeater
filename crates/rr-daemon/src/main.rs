@@ -71,6 +71,10 @@ usage: rustrepeater [mode] [args]
                           pipe on a shared machine (piped stdin is read as-is)
          --seconds <n> stop a run/monitor/survey after n seconds, cooperatively
                        (the state flush still happens — prefer this to timeout(1))
+         --resume <mode>  with survey: when the scan's window closes, become
+                          <mode> again in the same process instead of exiting
+                          (POST /api/scan/start injects this, so a scan started
+                          from the dashboard cannot leave the repeater stopped)
          --usb <sel>   override [radio.usb]: 3:7 | port=3-2.4 | serial=ABC
          --spi <node>  use an SBC SPI radio (/dev/spidev0.0) — untested
          a config with [[radios]] runs one task per radio plus the bridge";
@@ -91,6 +95,12 @@ fn main() -> Result<()> {
     // argument is shell history and `ps` output, so the interactive prompt is the
     // form to prefer; this exists because an operator once has to script it.
     let mut admin_password: Option<String> = None;
+    // `survey --resume <mode>`: the mode a scan returns to when its window
+    // closes. Only a scan has somewhere to return to, so only `survey` takes
+    // it (see the guard below); the dashboard's "Start a scan" injects it via
+    // `restart::exec_scan`, which is why it is a flag rather than a config key
+    // — it describes one run, not the operator's file.
+    let mut resume: Option<String> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(a) = argv.next() {
         match a.as_str() {
@@ -128,6 +138,15 @@ fn main() -> Result<()> {
                     spi = Some(v);
                 }
             }
+            "--resume" => {
+                let v = argv
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("{a} needs a mode (run|monitor)\n{USAGE}"))?;
+                if !matches!(v.as_str(), "run" | "monitor") {
+                    anyhow::bail!("--resume takes run or monitor, not {v:?}\n{USAGE}");
+                }
+                resume = Some(v);
+            }
             other if other.starts_with('-') => anyhow::bail!("unknown flag {other}\n{USAGE}"),
             _ => positional.push(a),
         }
@@ -149,6 +168,16 @@ fn main() -> Result<()> {
         // run ends up lasting seven hours instead of one.
         anyhow::bail!(
             "--seconds bounds a run/monitor/survey session; {mode} does not take it\n{USAGE}"
+        );
+    }
+
+    if resume.is_some() && mode != "survey" {
+        // A flag that promises to bring something back and is silently dropped
+        // is the worst kind of flag: the operator would believe the repeater
+        // returns on its own.
+        anyhow::bail!(
+            "--resume belongs to `survey` (a scan is the only mode with something to \
+             return to); {mode} does not take it\n{USAGE}"
         );
     }
 
@@ -220,6 +249,17 @@ fn main() -> Result<()> {
                     "stop: after {secs}s (cooperative — the run flushes its state on the way out)"
                 );
                 stop.request_after(std::time::Duration::from_secs(secs));
+                if resume.is_some() {
+                    // Only a scan has a window the dashboard should count
+                    // down; a bounded `run`/`monitor` stops and stays stopped.
+                    restart::note_scan_window(secs);
+                }
+            }
+            if let Some(m) = resume.as_deref() {
+                // So `dispatch("scan", action:"stop")` can name and switch to
+                // the mode this scan interrupts, rather than inferring it from
+                // the flags a survey loop happens to have set.
+                restart::note_resume_mode(m);
             }
             let out = match mode.as_str() {
                 // Two or more radios: one task each plus the bridge. With one
@@ -232,12 +272,35 @@ fn main() -> Result<()> {
                 _ if cfg.is_fabric() => fabric::start_stop(&cfg, is_monitor(&mode), stop),
                 _ => engine::relay_run_stop(&cfg, is_monitor(&mode), None, stop),
             };
-            // A parked restart left the loop through the cooperative exit
-            // (flush + MQTT goodbye — fact 40's ordering, now also the
-            // restart's); the exec replaces the image only after that, in
-            // this same PID, so a supervisor sees one continuous process.
-            if restart::take_pending() {
-                restart::reexec_self();
+            // An explicit request wins over the window's own end, because it
+            // names its own target. Both leave through the cooperative exit
+            // above (flush + MQTT goodbye — fact 40's ordering, now also the
+            // restart's); the exec replaces the image only after that, in this
+            // same PID, so a supervisor sees one continuous process.
+            if let Some(target) = restart::take_pending() {
+                restart::apply(target);
+            }
+            if let Some(m) = resume.as_deref() {
+                if signals::stopped_by_signal() {
+                    // `docker stop`/`systemctl stop` asked for **this process**
+                    // to end. Re-execing into the repeater would keep the
+                    // container running until the supervisor escalates to
+                    // SIGKILL — fact 41's lesson, in a new place.
+                    eprintln!(
+                        "  not resuming `{m}`: this run was stopped by a signal, which asks \
+                         for the process to end, not for the scan to pause"
+                    );
+                } else if let Err(e) = out {
+                    // A scan that failed still hands the radio back: the
+                    // repeater must not stay stopped because a grid did not
+                    // parse.
+                    eprintln!("scan ended with an error: {e:#}");
+                    println!("resuming `{m}` in the same process");
+                    restart::exec_mode(m);
+                } else {
+                    println!("scan window closed — resuming `{m}` in the same process");
+                    restart::exec_mode(m);
+                }
             }
             out
         }
