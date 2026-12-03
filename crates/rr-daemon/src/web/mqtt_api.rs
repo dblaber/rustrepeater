@@ -1274,8 +1274,8 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         assert_eq!(status, StatusCode::OK, "{v}");
         assert!(run.text().contains("topic_root = \"msh/rustrepeater/NY\""));
         // `msh/<country>/<region>` is firmware's own shape, so the root rules are
-        // silent — other warnings (`[web]` has no token, a tightened file mode) are
-        // the file's own business and are not this test's.
+        // silent — a tightened file mode is the file's own business and is not
+        // this test's.
         assert!(
             !data(&v)["warnings"]
                 .as_array()

@@ -500,9 +500,12 @@ curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/jso
   channel key.
 * **`validate`** parses and runs the same cross-field checks as startup
   (`sync_word` vs protocol, dwell vs airtime, CAD fit, duty, `[web]` bind), and
-  `warnings` lists what is legal and still hurts: a dwell shorter than the frame
-  it expects, a CAD plan that cannot fit the shortest preamble, an
-  unauthenticated API.
+  `warnings` lists what is legal and still hurts **in the scan plan**: a dwell
+  shorter than the frame it expects, a CAD plan that cannot fit the shortest
+  preamble. The listener's credential policy is deliberately not one of them —
+  `Web::open_api_note` says that once, at startup, in the run log; repeating it
+  in every write answer put a sentence about `[web]` under a slot edit that
+  never touched `[web]`.
 * **`apply`** validates, writes `<path>.bak`, then swaps the new file in
   (same-directory temp + rename) and answers `restart_required: true`. It refuses
   with `409 {"code":"secret_loss"}` when the candidate drops a secret the running

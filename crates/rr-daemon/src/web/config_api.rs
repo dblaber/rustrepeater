@@ -485,7 +485,11 @@ pub fn summary(cfg: &Config) -> Value {
         "state_path": cfg.state.path,
         "server_port": cfg.server.port,
         "web_listen": cfg.web.listen,
-        "authenticated": cfg.web.token.is_some() || cfg.web.token_env.is_some(),
+        // Either credential opens the API, so either one makes this true — a
+        // run that guards `/api/*` with `admin_password_hash` and no token was
+        // reported as unauthenticated, which is the same token-only rule that
+        // produced the `[web] has no token` warning under every write.
+        "authenticated": cfg.web.has_credential(),
     })
 }
 
@@ -685,6 +689,14 @@ pub async fn validate(Query(q): Query<ValidateQ>, body: axum::body::Bytes) -> Re
 }
 
 /// Parse, validate, then look for the things that are legal and still wrong.
+///
+/// Every warning here is a property of **this text's scan plan** — a dwell that
+/// blinds a slot, a CAD plan that cannot fit the shortest preamble — because
+/// that is what the caller is about to change. The listener's credential policy
+/// is deliberately not one of them: `Web::open_api_note` says that once, at
+/// startup, in the run log where the operator reads it. Repeating it in every
+/// write answer put a sentence about `[web]` under a slot edit that never
+/// touched `[web]`.
 pub(crate) fn check(text: &str) -> Result<(Config, Vec<String>), String> {
     let cfg: Config = toml::from_str(text).map_err(|e| format!("{e}"))?;
     cfg.validate().map_err(|e| format!("{e:#}"))?;
@@ -703,9 +715,6 @@ pub(crate) fn check(text: &str) -> Result<(Config, Vec<String>), String> {
     let cad = crate::cad::plan(&plan);
     if cfg.relay.scan == "cad" && !cad.fits {
         warnings.push(cad.report());
-    }
-    if cfg.web.listen.is_some() && cfg.web.token.is_none() && cfg.web.token_env.is_none() {
-        warnings.push("[web] has no token: the API is unauthenticated (loopback only)".into());
     }
     Ok((cfg, warnings))
 }
@@ -1107,6 +1116,46 @@ password_env = "RR_MQTT_PW"
         let bad = format!("{WITH_SECRETS}\n[relay]\nscan = \"telepathy\"\n");
         let err = check(&bad).expect_err("an unknown scan mode is refused");
         assert!(err.contains("scan"), "{err}");
+    }
+
+    /// The listener's credential policy is not a warning, and not a token-only
+    /// claim. Both halves are the same bug: a slot edit answered
+    /// `[web] has no token: the API is unauthenticated (loopback only)` — a
+    /// sentence about a table the request never touched, on a run that was in
+    /// fact guarded by `admin_password_hash` — and `effective.authenticated`
+    /// said `false` about that same guarded listener.
+    #[test]
+    fn a_credential_free_listener_is_not_a_warning_and_a_password_is_authentication() {
+        let open = format!("{WITH_SECRETS}\n[web]\nlisten = \"127.0.0.1:8080\"\n");
+        let (cfg, warnings) = check(&open).expect("an unauthenticated listener is legal");
+        assert!(
+            warnings.is_empty(),
+            "the scan plan is what `check` warns about: {warnings:?}"
+        );
+        assert_eq!(summary(&cfg)["authenticated"], false, "nothing is armed");
+
+        // The password alone opens the API, so it alone answers `authenticated`.
+        let hash = crate::auth::cheap_hash("panel-open");
+        let pw = format!("{open}admin_password_hash = \"{hash}\"\n");
+        let (cfg, warnings) = check(&pw).expect("a hashed password is valid");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            summary(&cfg)["authenticated"],
+            true,
+            "a password-guarded listener is authenticated"
+        );
+
+        // And the open listener still gets told, once, where it belongs: the
+        // startup note, which is the mechanism `check` no longer duplicates.
+        let wide: Config = toml::from_str(
+            &pw.replace("listen = \"127.0.0.1:8080\"", "listen = \"0.0.0.0:8080\"")
+                .replace(&format!("admin_password_hash = \"{hash}\"\n"), ""),
+        )
+        .unwrap();
+        assert!(
+            wide.web.open_api_note().is_some(),
+            "the wide bind with no credential is still said out loud at startup"
+        );
     }
 
     #[test]
