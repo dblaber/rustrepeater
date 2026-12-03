@@ -498,3 +498,51 @@ daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
 | # | Ask | Status |
 |---|---|---|
 | 1 | "Can't the scan start from the GUI? I would like to start the scan from the GUI, which would stop the repeater for the duration of the scan." | **done and verified end to end on a sim run** — `POST /api/scan/start` parks a mode switch (`server::dispatch("scan")`, so `rr-cli ctl scan-start` is the same request) and the scan loop's last act execs `survey <file> --seconds <window> --resume <mode>` **in the same PID**, after the cooperative exit (state flush + retained `reason:"clean"` before DISCONNECT — fact 40's ordering). Measured on `backend = "sim"`: `run` → start → `mode:"survey"`, `phase:"scanning"`, `until` set, `POST /api/send` `409 code=survey`, double start `409 scanning`; a 1-minute window closed itself and the log came back with the relay banner and `mode:"run"`; `POST /api/scan/stop` from a 10-minute window returned to `run` in ~5 s. A file with no `[survey]` is handled the way `/slots` handles a plan: the route writes the default grid through `config_api::write_toml` (`.bak` at `0600`, `moved`/`written`/`diff` in the answer) — **only the keys the request named**, so `{}` against a file that already walks a grid writes nothing. The page's Start/Stop lives in a card above the table, holds its pending state until `mode` moves *away from the mode the request was made in* (the view lags a dwell — clearing on the awaited mode was the first version and it dropped the message early), and counts the window down from the daemon's `until`. A signal still **ends** the process rather than resuming: `docker stop` on a scanning run must not leave a repeater the supervisor asked to kill. |
+
+## UI audit round — 2026-12-03 (operator-driven)
+
+The operator read the whole dashboard and named the defects. Each ask and where it
+landed; the design rule every item obeys is unchanged — *the page may only claim
+what the daemon told it*, and a control is the daemon's parked request, never the
+page's own action.
+
+| Ask | Landing |
+|---|---|
+| "Scheduled identity" is a bad name | overview row renamed **Configured identity**; the card's open paragraph became one line + a `?` disclosure |
+| tile sizes/placement inconsistent, overlapping on Transmit | `.stat-grid` moved to the app's one 240 px rail; `.two-col` gets `align-items:start`; `/tx` rebuilt as one card (form) + one run strip — the 554 px right column with the shutdown card is gone |
+| excessively long help, collapse it | every page head keeps `PageTitle`'s single `?`; `/nodes`, `/channels`, `/snoop`, `/metrics`, `/map` paragraphs collapsed into `<details class="help-note">` |
+| RX-only mode | `POST /api/mode {target:"monitor"\|"run"}` parks `restart::Target::Mode`; `run_mode` on the config views states what *this run* is |
+| first-run experience | `FirstRun.tsx`: three-step card on the overview (channel key → scan plan → not RX-only) read from `/api/config/effective`; gone once all three are true. The gate no longer blocks a daemon that configures no credential (`effective.authenticated === false`) |
+| shutdown belongs in the sidebar | `RunControls` in the sidebar: mode badge, **Go RX only / Start relaying**, `Stop daemon…` with a confirm step. Removed from `/tx` |
+| map panel cramped, labels wordy | `/map` panel re-shaped: short keys (`Position heard`, `Carried by`, `Last level`), stacked facts, prose moved into one disclosure |
+| metrics too busy | charts deduplicated, captions one line, caveats collapsed, summary tiles cut from six to four |
+| scan should help find presets in use | `GET /api/scan` gains `presets[]`: every firmware/MeshCore preset joined to the survey rows, with `verdict` (`heard`/`detected`/`quiet`/`unsampled`) and the join rule in `presets_note` |
+| "Stop scan" was a checkmark-looking glyph | Scan page rewritten: plain **Look for airs for N min** / **Stop and resume relaying**, airs-found tile rows with **Use in a slot** (writes `rustrepeater.slots.prefill`, cleared by `/slots`) |
+
+**A bug this round exposed, fixed with it:** `web/config_api.rs::summary()` hardcoded
+`"monitor_only": false`, so every config view claimed "relay run" in monitor mode —
+the one mode the operator is being asked to trust. It is now derived from `Shared`,
+beside the new `run_mode`.
+
+## Overview / disclosure pass — 2026-12-03 (after the round above)
+
+Four operator-read defects, all in the same card and the same control vocabulary:
+
+| Ask | Landing |
+|---|---|
+| live-activity card split by whitespace | one strip: lamps, then the page's counts, then the trail, then the stream badge. The counted band that used to sit under the lamps is gone |
+| help glyphs "floating" | every card-level disclosure is a **word** (`About this card`, `About these numbers`, `How this works`) in a bordered 32 px row with a `+`/`−` marker — the bare `?` that sat on its own line under a value is not used anywhere any more; the page head keeps a disc but adds the word `Help` beside it |
+| noise lines unreadable | the brief is a six-column table (`Slot · Floor · Gap · Frames · Use · Floor spread`) with `table-layout: fixed`, a numeric column flush right, and the spark filling its cell — the four-fact run-on sentence was what made the card feel like loose whitespace |
+| "Full panel" wording | the footer link is **See more →** and `About these numbers` folded into the card's one disclosure |
+| "admin password in this tab" | the sidebar footer no longer restates the credential kind (kind is in the gate and the sidebar's own *Forget credential*); `held:` in the gate says **admin password** without the tab clause |
+
+Two content fixes the pass found, not cosmetic: the published-default-keys table
+rendered both "what it can open" descriptions **in uppercase** (the sentence was
+inside `.hist-label`, which uppercases and letter-spaces — a paragraph in a label's
+face), and `/tx`'s `Signs with` caption was `justify-content: space-between`, which
+put the hash a full card's width from the label that owns it.
+
+Verification: `tsc -b && vite build`, `cargo build -p rr-daemon --release`,
+`cargo clippy --workspace` clean, and every route captured in a real browser over
+CDP at 1440 px (`captureScreenshot`, not `--screenshot`, which races hydration and
+photographs a blank page).

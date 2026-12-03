@@ -88,20 +88,17 @@ export function EventsConsole() {
     <div className="console-wrap">
       <PageTitle
         title="Live events"
-        summary="The daemon's event stream, oldest first."
+        summary="The daemon's event log, oldest first."
         help={
           <>
             <p>
-              The strip above counts what has reached <em>this page</em> since it opened: counters,
-              rate and the arrival plot include live rows only. The REST seed and the tail the daemon
-              restored from <code>[state]</code> are history, so they stay out — the list below can
-              carry rows the strip never counts.
+              The strip counts only what arrived since this page opened, so a seeded row or a
+              restored tail is listed but never counted.
             </p>
             <p>
-              Following is scroll-derived: the view is pinned to the newest event while it is at the
-              bottom and parks when you scroll up. Clear hides what is already here and restarts the
-              strip&rsquo;s clock; re-sync pulls whatever the stream missed. The chip counts are the
-              rows currently in the list, not the daemon&rsquo;s totals.
+              Scrolling up from the bottom parks the view; <em>Follow live</em> jumps back. Clear
+              hides the rows and restarts the strip's clock. Chip counts are rows in the list, not
+              the run's totals.
             </p>
           </>
         }

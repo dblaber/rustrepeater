@@ -652,20 +652,23 @@ export function NodesPage() {
           </p>
         ) : null}
 
-        <span className="nd-sub">
-          Every number here is the daemon&rsquo;s: <code>GET /api/nodes</code> answers these rows
-          already sorted, with its own verdicts and its own counters, and this page adds no
-          arithmetic of its own — the only derived values on it are dB and time formatting, and the
-          rule sentence printed above is <code>direct_rule</code> quoted.
-        </span>
-
-        <p className="n">
-          <b>Direct</b> is the daemon&rsquo;s verdict on the node&rsquo;s <em>last</em> frame: a
-          Meshtastic header whose <em>hop_limit</em> had not moved from <em>hop_start</em>, or a
-          MeshCore advert with an empty flood path. Every other row is a <em>repeater&rsquo;s
-          copy</em> of someone else&rsquo;s frame, so its RSSI describes the repeater, not that
-          node. {DIRECT_VS_EVER}
-        </p>
+        <details className="inline-help nd-help">
+          <summary>How to read these rows</summary>
+          <div className="page-help-body">
+            <p>
+              <b>Direct</b> is the daemon&rsquo;s verdict on a node&rsquo;s <em>last</em> frame: a
+              Meshtastic header whose <em>hop_limit</em> had not moved from <em>hop_start</em>, or a
+              MeshCore advert with an empty flood path. Every other row is a repeater&rsquo;s copy,
+              so its RSSI describes the repeater. {DIRECT_VS_EVER}
+            </p>
+            <p>{CLAIM_NOTE}</p>
+            <p>
+              Every number is the daemon&rsquo;s: <code>GET /api/nodes</code> answers rows already
+              sorted with its own verdicts and counters, and the rule sentence above is{" "}
+              <code>direct_rule</code> quoted.
+            </p>
+          </div>
+        </details>
       </div>
 
       <div className="card table-wrap">
@@ -715,9 +718,8 @@ export function NodesPage() {
           Relay bytes
         </h2>
         <p className="n">
-          The flood-path bytes this run has seen, the positions they arrived at, and the named
-          nodes whose id matches that byte — the leading byte for MeshCore, the low byte for
-          Meshtastic. {RELAY_NOTE}
+          Relay bytes this run has seen, with the ids they match — leading byte for MeshCore,
+          low byte for Meshtastic. {RELAY_NOTE}
         </p>
         {relays.length === 0 ? (
           <p className="n nd-note">
@@ -751,7 +753,7 @@ export function NodesPage() {
       <footer className="page-foot">
         <Info size={13} />
         <span>
-          a node is something this radio heard, not a device it spoke to · names are claims from
+          A node is something this radio heard, not a device it spoke to — names are claims from
           packets {d ? `· the daemon’s rule for these rows: ${d.direct_rule}` : ""}
         </span>
       </footer>

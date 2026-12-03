@@ -539,11 +539,15 @@ pub fn relay_run_view(
     let mut restored_advert: Option<crate::advertise::Restored> = None;
     let mut restored_nodeinfo: Option<crate::nodeinfo::Restored> = None;
     // The event tail goes back into `Shared`, which does not exist yet, so it
-    // waits here.
+    // waits here. So do the survey rows: a `survey --resume run` hands the file
+    // to a relay run, and `flush_state` writes `Shared`'s table on the way out —
+    // a relay run that loaded nothing would answer `GET /api/scan` with an empty
+    // grid and then flush that emptiness over the scan the operator just ran.
     let mut restored_log: Vec<server::LogEvent> = Vec::new();
+    let mut restored_survey: Vec<server::SurveyRow> = Vec::new();
 
     if let Some(path) = &cfg.state.path {
-        let st = crate::state::load(path);
+        let mut st = crate::state::load(path);
         let unix = unix_now();
         run.seen.restore(&st.seen, Instant::now(), unix);
         // Two file shapes. A run of this build writes the merged rows (names,
@@ -567,6 +571,7 @@ pub fn relay_run_view(
             }
         );
         restored_log = st.log;
+        restored_survey = std::mem::take(&mut st.survey).unwrap_or_default();
         restored_advert = st.advert.map(crate::advertise::Restored::from_state);
         restored_nodeinfo = st.nodeinfo.map(crate::nodeinfo::Restored::from_state);
         if let Some(n) = &st.nodeinfo {
@@ -660,6 +665,9 @@ pub fn relay_run_view(
     // Say which mode this is: a monitor that transmits anyway is a bug this
     // project has already had, so the mode belongs on every status surface.
     shared.set_monitor(monitor);
+    // One process serving several radios: a per-member mode switch or restart
+    // would drop the other boards' scan state, so `dispatch` refuses both.
+    shared.set_fabric(cfg.fabric);
     // Whether a scan *can* be started from here: the grid lives in the config
     // file, and the fresh `survey` image re-reads that file — so "there is no
     // grid" is a fact about the file this run was given, and the API answers it
@@ -676,6 +684,15 @@ pub fn relay_run_view(
     // History first, then the listeners: a client that connects to the socket or
     // the API should see what the last run heard, not an empty ring.
     shared.restore_log(std::mem::take(&mut restored_log));
+    // The scan grid is history in the same sense the event log is: a relay run
+    // adds no rows of its own, so what it read is what the next run will be
+    // shown. `phase` stays `idle` because this run is not scanning — the rows are
+    // the previous scan's, and `GET /api/scan` says so.
+    if !restored_survey.is_empty() {
+        let n = restored_survey.len();
+        shared.restore_survey(std::mem::take(&mut restored_survey));
+        println!("survey: {n} row(s) restored from the state file — the last scan's grid, this run is not scanning");
+    }
     if let Some(port) = cfg.server.port {
         server::start(port, shared.clone())
             .unwrap_or_else(|e| eprintln!("companion socket disabled: {e}"));
@@ -4218,6 +4235,9 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     // already had once is a passive mode that transmitted anyway.
     shared.set_monitor(false);
     shared.set_survey(true);
+    // `survey_guard` refuses a fabric config before a radio opens, so this is
+    // false here — but the flag exists for the same reason `monitor` does.
+    shared.set_fabric(cfg.fabric);
     shared.survey_start(targets.len(), sv.baseline_hz);
 
     // This run proved its own grid non-empty above, so a scan started from a
@@ -6205,6 +6225,124 @@ decode_ms = 3000
         run2.join()
             .expect("the second run exits on Stop")
             .expect("the second run returns Ok");
+        std::fs::remove_file(&state).ok();
+    }
+    /// A **relay** run restores the scan grid a survey wrote, and does not
+    /// overwrite it with emptiness on the way out.
+    ///
+    /// `flush_state` writes `Shared`'s survey table on every exit, and only
+    /// `survey_restore` ever read it back — so the shape an operator actually
+    /// uses (`ctl scan-start`, or a bounded `survey --resume run`) handed the
+    /// file to a relay run that loaded nothing, answered `GET /api/scan` with an
+    /// empty grid, and then flushed that emptiness over the scan it had just
+    /// been given. The rows are history in the same sense the event tail is, and
+    /// the tail was already restored here; the grid was simply forgotten.
+    #[test]
+    fn a_relay_run_keeps_the_scan_grid_a_survey_handed_it() {
+        let tag = "survey-handoff-sim";
+        let state = format!(
+            "{}/rr-survey-handoff-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[state]
+path = "{state}"
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        // The file a finished survey leaves behind: rows with counters, and no
+        // `started` (that field is per-run, not persisted).
+        let row = |freq_hz: u32, kind: &str, visits: u64, hits: u64| server::SurveyRow {
+            freq_hz,
+            sf: 9,
+            bw_khz: 125,
+            kind: kind.into(),
+            visits,
+            hits,
+            decoded: 0,
+            crc_err: 0,
+            hdr_err: 0,
+            timeouts: hits,
+            first_hit: None,
+            last_hit: None,
+            last_rssi_dbm: None,
+        };
+        crate::state::save(
+            &state,
+            &crate::state::StateFile {
+                survey: Some(vec![
+                    row(915_000_000, "meshcore", 40, 3),
+                    row(915_075_000, "meshcore", 60, 8),
+                    row(920_000_000, "baseline", 30, 6),
+                ]),
+                ..Default::default()
+            },
+        )
+        .expect("seed the survey's state file");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "handoff-sim",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let run = {
+            let (cfg, stop, view) = (cfg.clone(), stop.clone(), view.clone());
+            thread::spawn(move || relay_run_view(&cfg, true, None, stop, Some(view)))
+        };
+
+        // The rows are there before the run writes anything, and the phase still
+        // says `idle`: this run is not scanning, it is carrying what the last one
+        // learned.
+        assert!(
+            until_ms(|| view.survey_view().rows.len() >= 3, 5_000),
+            "the relay run did not restore the survey's rows: {:?}",
+            view.survey_view()
+        );
+        let view_after_load = view.survey_view();
+        assert_eq!(view_after_load.phase, "idle");
+        let held = |v: &server::Shared, freq: u32| {
+            v.survey_view()
+                .rows
+                .iter()
+                .find(|r| r.freq_hz == freq)
+                .cloned()
+        };
+        assert_eq!(held(&view, 915_075_000).expect("row").hits, 8);
+
+        // And the exit path flushes what it was given, not an empty table.
+        stop.request();
+        run.join()
+            .expect("the scan loop exits on Stop")
+            .expect("the scan loop returns Ok");
+        let flushed = crate::state::load(&state);
+        let rows = flushed.survey.unwrap_or_default();
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.freq_hz == 915_075_000)
+                .map(|r| r.hits),
+            Some(8),
+            "the relay run flushed away the survey's rows: {rows:?}"
+        );
         std::fs::remove_file(&state).ok();
     }
 }

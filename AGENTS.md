@@ -691,6 +691,38 @@ rows and counted none of them; Clear reset to zero; the next two receipts were
 counted; a MeshCore send with no `[[mc_channels]]` table turned the
 `failed` cell red at 1.
 
+**The sidebar owns the run, not a page (2026-12-03).** `RunControls`
+(`ui/src/components/RunControls.tsx`) sits under the nav: the mode badge, one
+button that switches `monitor ⇄ run` through `POST /api/mode` (a parked
+`restart::Target::Mode`, so the loop leaves cooperatively and re-execs — the same
+mechanism a scan start uses), and `Stop daemon…` with a confirm step. Shutdown
+used to live in the Transmit page's right column, which made ending the daemon a
+control of a page about one message; it is a property of the *run*. The page
+proved a bug this round exposed: `web/config_api.rs::summary()` hardcoded
+`"monitor_only": false`, so every config view claimed "relay run" in a monitor
+run. `summary(cfg)` is a *file* view and cannot know the mode, so the run fact is
+set by the handlers (`effective_payload`, `get_config`) from `Shared` as
+`run_mode` (`run|monitor|survey`) and the derived `monitor_only`.
+
+**First run is a checklist, not a wall (2026-12-03).** `FirstRun.tsx` reads
+`/api/config/effective` and shows three steps — arm a channel key, set the scan
+plan, leave RX-only — each linking to the page that owns it, and disappears once
+all three are true. The auth gate also stopped blocking a daemon that configures
+no credential: `gateOpen()` asks `observeNeeded(effective.authenticated)` rather
+than inferring "a gate appears whenever nothing is stored", which put a modal in
+front of every page of a loopback bench with no credential to type.
+
+**`/scan` answers "what airs are here" (2026-12-03).** `GET /api/scan` carries
+`presets[]` — every firmware/MeshCore preset row joined to the survey table by
+`(kind == protocol) ∧ (sf,bw equal) ∧ |row.freq − preset.freq| ≤ bw_khz·500` (the
+±BW/2 CAD skirt of fact 44) — with `verdict` `heard` (a framed decoded),
+`detected` (CAD hits, nothing decoded), `quiet` (visited, nothing detected) or
+`unsampled`. `presets_note` repeats the join rule and says `quiet`/`unsampled`
+are this run's sampling, never proof a preset is unused. The page offers
+**Use in a slot** per row, which writes `rustrepeater.slots.prefill` and lets
+`/slots` pick it up once (and clears it), so finding an air and using it are
+one click apart.
+
 The `/slots` page is one edit surface. It holds the scan plan as structured
 drafts (the thirteen slot keys, optional keys absent not empty) in `localStorage`
 (`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
@@ -767,6 +799,27 @@ single-word classes are global**, so a local element must not borrow one — the
 histogram gave an empty bucket `.empty` and inherited the padded "nothing here"
 placeholder block, which measured 88 px inside a 44 px strip and drew over the
 caption. Empty buckets are `.none` now.
+
+Two more conventions this round settled, both learned from the operator reading the
+real screen at 900 px:
+- **A disclosure carries a word, never a lone glyph.** `.page-help`'s summary is a
+   `?` disc *plus the word* `Help` inside one pill on the title line (`.ph-title`,
+   and `[open]` takes the full line so the body reads under the heading); card-level
+  help is `.inline-help` with a `+`/`−` marker and a sentence summary (`About this
+  card`). The old `.help-note` glyph styles are deleted — grep finds no user, so do
+  not bring them back.
+- **A card's numbers live in columns, not in a run-on.** The noise brief is a
+  six-column `table.nb-table` with `table-layout: fixed`, numeric columns flush
+  right, and the spark filling its cell; `.cfg-row` is the same idea for the config
+  facts (`minmax(9rem,14rem) minmax(0,1fr)`, value on one left edge). Values the
+  daemon did not measure render as an em dash at `--dim`, never 0.
+- **The page head reserves room for its summary.** `.page-head > div:first-child`
+  is `flex: 1 1 26rem` and `.page-head .sub .mono` is `white-space: nowrap`, because
+  a control cluster on the right otherwise squeezed `05:10 PM` into an orphaned
+  "PM" line and pushed the Help pill onto a third row.
+- **`--screenshot` in a headless browser races hydration** and photographs a blank
+  page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has
+  mounted.
 
 A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
 `bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that

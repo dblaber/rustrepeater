@@ -282,104 +282,118 @@
 
 /* The overview's compact floor/cadence lines. Two lines of small type, and the
    only thing on it that the daemon did not answer is the word "not measured". */
+/* The overview's brief is a real table: one row per slot, columns a reader can
+   scan down. A run-on list of four facts per slot is what made the card feel
+   like loose whitespace — the same numbers in columns read in a third the
+   height, and a row's spark sits on the same baseline as its floor. */
 .noise-brief {
   display: grid;
-  gap: 6px;
+  gap: 10px;
   border-top: 1px solid var(--border);
-  padding-top: 8px;
+  padding-top: 14px;
   min-width: 0;
 }
 
 .noise-brief-head {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.noise-brief-head .hist-label:last-of-type {
-  margin-left: auto;
-}
-
-.noise-brief-rows {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+  gap: 12px;
   min-width: 0;
 }
 
-/* One row: the slot keeps a stable column, the facts wrap beside it, and the
-   spark sits at the far edge. No inset, so the row starts on the card's left
-   edge like every other line in the card. */
-.noise-brief-row {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 3px 8px;
-  padding: 3px 0;
+/* The window label takes the middle and pushes the button to the right edge,
+   so the button is flush right on every narrow/wide state. */
+.nbh-window { margin-right: auto; }
+.noise-see { flex: none; }
+
+.nb-table {
+  width: 100%;
+  min-width: 0;
+  border-collapse: collapse;
+  table-layout: fixed;
   font-size: 12px;
-  line-height: 1.45;
-  min-width: 0;
 }
 
-.noise-brief-row + .noise-brief-row {
-  border-top: 1px solid var(--border);
+/* Fixed layout, six columns, numbers flush right: the header label and the
+   value it names sit in the same column box by construction, which an
+   auto-layout table gets wrong the moment one header is a word and one is a
+   number. The slot keeps the widest column, the spark is flush to the card's
+   right edge so it reads as the row's end and not as a stray mark. */
+.nb-table th:nth-child(1) { width: 27%; }
+.nb-table th:nth-child(2) { width: 15%; }
+.nb-table th:nth-child(3) { width: 12%; }
+.nb-table th:nth-child(4) { width: 12%; }
+.nb-table th:nth-child(5) { width: 17%; }
+.nb-table th:nth-child(6) { width: 17%; }
+
+.nb-table th,
+.nb-table td {
+  padding: 7px 14px 7px 0;
+  text-align: left;
+  vertical-align: baseline;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nb-table td:last-child,
+.nb-table th:last-child { padding-right: 0; }
+
+/* Numeric columns read as a column: right-aligned head and value together. */
+.nb-table th:nth-child(n + 2),
+.nb-table td:nth-child(n + 2) { text-align: right; }
+
+.nb-table thead th {
+  padding-top: 0;
+  padding-bottom: 5px;
+  color: var(--dim);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border);
 }
 
-.noise-brief-slot {
-  flex: 0 0 auto;
-  min-width: 4.75rem;
+.nb-table tbody tr + tr th,
+.nb-table tbody tr + tr td { border-top: 1px solid var(--border); }
+
+.nb-table tbody th { font-weight: 400; }
+
+/* The slot and its source badge share a cell: the name on the line, the badge
+   under it, both left-aligned so a reader scans one column. */
+.nb-table .nb-slot {
+  display: block;
   font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--text);
+  font-size: 12px;
   font-weight: 600;
+  color: var(--text);
   overflow-wrap: anywhere;
 }
 
-/* Facts share the middle; when the card narrows they wrap before the spark. */
-.noise-brief-facts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 6px;
-  flex: 1 1 18rem;
-  min-width: 0;
+.nb-table .nb-src {
+  display: inline-block;
+  margin-top: 4px;
 }
 
-.noise-fact {
-  color: var(--muted);
-  white-space: nowrap;
-}
+/* A value the daemon did not measure is a dash at the dim stroke — never 0. */
+.nb-table .na { color: var(--dim); }
+.nb-table .nb-use-k { color: var(--dim); font-size: 10.5px; }
+.nb-table .nb-none { color: var(--dim); font-size: 11px; }
 
-.noise-fact b {
-  color: var(--text);
-  font-family: var(--mono);
-  font-weight: 600;
-}
-
-.noise-fact.na b {
-  color: var(--muted);
-  font-family: var(--sans);
-}
-
-.noise-sep {
-  color: var(--dim);
-}
-
+/* The spark is the last column's content: it fills the cell's width, so it
+   cannot look like a hairline adrift at the card edge. */
+.nb-table td:last-child { padding-top: 4px; padding-bottom: 4px; }
 /* Compact floor sparkline on the overview: the same 4 dB bins the full panel
    draws, scaled down until they are marks rather than a chart. Empty buckets
    get the muted track, not a third state. */
-.noise-brief-spark {
-  display: inline-flex;
+/* Five empty buckets over a 64 px minimum read as a stray tick in the last
+   column; the track fills the cell at any width so it reads as the row's end. */
+.nb-table .noise-brief-spark {
+  display: flex;
   align-items: flex-end;
   gap: 1px;
   height: 18px;
-  min-width: 64px;
-  flex: 0 0 auto;
-  align-self: center;
-  margin-left: auto;
+  width: 100%;
+  min-width: 0;
 }
 .noise-brief-spark.na {
   font-size: 11px;
@@ -396,3 +410,42 @@
   background: transparent;
   border-bottom: 1px solid var(--border);
 }
+
+/* The brief's "there is more" link: one quiet line under the rows, aligned to
+   the card edge so it reads as a footer and not as a third control. */
+.noise-brief-see {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+/* Inline disclosures that carry a *word*, not a floating "?" glyph. The glyph
+   sat on its own line under the numbers and read as a stray square; a sentence
+   is a 44 px row a reader can hit. */
+.inline-help {
+  margin: 4px 0 0;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.inline-help > summary {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  color: var(--dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.inline-help > summary::-webkit-details-marker { display: none; }
+.inline-help > summary::before {
+  content: "+";
+  font-family: var(--mono);
+  margin-right: 8px;
+  color: var(--muted);
+}
+.inline-help[open] > summary::before { content: "\2212"; }
+.inline-help > summary:hover { color: var(--text); }
+.inline-help > .n { margin: 6px 0 0; max-width: 65ch; }

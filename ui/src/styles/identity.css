@@ -3,11 +3,13 @@
    classes are global, and a local element that borrows one inherits a layout it
    was never meant to have (the histogram's `.empty` is the cautionary tale). */
 
+/* The same 320 px rail the slot grid uses, so the two cards on a page line up
+   on one grid instead of each starting a new one. */
 .ident-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
   gap: 16px;
-  margin-top: 16px;
+  align-items: stretch;
 }
 
 /* A surface inside a surface: `--surface-2`, one border, no shadow. */
@@ -175,4 +177,34 @@
     grid-template-columns: 1fr;
     gap: 2px;
   }
+}
+
+/* The card's one-line introduction + the collapsed "how this works". The
+   explanation that used to sit open above the halves now costs one glyph. */
+.ident-intro {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 65ch;
+}
+
+.ident-intro b {
+  color: var(--text);
+}
+
+/* The identity card's disclosure is a word ("How this works"), so it takes the
+   card's own top rule spacing rather than a glyph's negative margin. */
+.ident-intro .inline-help {
+  margin: 2px 0 0;
+}
+
+/* The two halves sit on one grid line at desk width; their headings, name
+   sizes and chips are already identical, so this is the only rule the card
+   needs to keep them from drifting. */
+.ident-half {
+  min-width: 0;
 }

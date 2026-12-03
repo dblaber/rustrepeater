@@ -6,6 +6,7 @@ import { usePoll } from "../hooks/usePoll";
 import { MqttPanel } from "./MqttPanel";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
+import "../styles/config.css";
 
 interface EffectivePlan {
   device: { name?: string; node_id?: string | null };
@@ -23,7 +24,7 @@ interface EffectivePlan {
   cad: { symbols: number[]; cycle_ms: number; shortest_preamble_ms: number; fits: boolean; report: string };
   slots: Array<{
     name: string; protocol: string; freq_hz: number; sf: number; bw_khz: number; cr: number;
-    ldro: string; sync_word: string; preamble: number; dwell_ms: number;
+    ldro: string; sync_word: number; preamble: number; dwell_ms: number;
     airtime_128b_ms: number; window_ms: number; coverage_pct: number; duty_pct: number;
   }>;
   /** The shared row type, not a local copy: `hash` is null exactly when the key
@@ -63,11 +64,14 @@ function Section({ title, open, onToggle, children }: { title: string; open: boo
   );
 }
 
+/** One config fact: a fixed label column so thirteen rows line up with each
+ * other, and the value starting on the same x. `space-between` put every value
+ * on the card's right edge, half a page from the label it belongs to. */
 function Row({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boolean }) {
   return (
-    <div style={{ display: "flex", justifyContent: "space-between", gap: 16, padding: "7px 0", borderBottom: "1px solid var(--border)" }}>
-      <span style={{ color: "var(--muted)", fontSize: 13 }}>{k}</span>
-      <span className={mono ? "mono" : undefined} style={mono ? undefined : { fontSize: 13, color: "var(--text)", textAlign: "right" }}>{v}</span>
+    <div className="cfg-row">
+      <span className="cfg-k">{k}</span>
+      <span className={mono ? "cfg-v mono" : "cfg-v"}>{v}</span>
     </div>
   );
 }
@@ -150,9 +154,16 @@ export function ConfigPage() {
         }
       >
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <span className={`badge ${eff.authenticated ? "teal" : "red"}`}>
+          <span
+            className="badge dim"
+            title={
+              eff.authenticated
+                ? "This listener requires one of the two credentials."
+                : "No credential is configured, so the API answers anyone who can reach the port — a loopback bench is fine; a LAN bind is not."
+            }
+          >
             {eff.authenticated ? <Lock size={12} /> : <ShieldAlert size={12} />}
-            {eff.authenticated ? "authenticated" : "unauthenticated"}
+            {eff.authenticated ? "credential required" : "open listener"}
           </span>
           {eff.fabric ? <span className="badge violet">fabric</span> : null}
         </div>
@@ -170,7 +181,7 @@ export function ConfigPage() {
           k="CAD plan"
           v={
             eff.cad.fits
-              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${eff.cad.cycle_ms} ms · fits (${eff.cad.shortest_preamble_ms} ms preamble)`
+              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${Math.round(eff.cad.cycle_ms)} ms · fits (${eff.cad.shortest_preamble_ms} ms preamble)`
               : `does not fit: ${eff.cad.report}`
           }
           mono
@@ -195,7 +206,12 @@ export function ConfigPage() {
               {eff.slots.map((s) => (
                 <tr key={s.name}>
                   <td className="mono">{s.name}</td>
-                  <td className="mono">{freqMHz(s.freq_hz)} MHz · SF{s.sf} · {s.bw_khz} kHz · CR{s.cr} · {s.sync_word}</td>
+                  <td className="mono">
+                    {freqMHz(s.freq_hz)} MHz · SF{s.sf}/{s.bw_khz}k · CR{s.cr} · sw{" "}
+                    {typeof s.sync_word === "string"
+                      ? s.sync_word
+                      : `0x${s.sync_word.toString(16).toUpperCase().padStart(4, "0")}`}
+                  </td>
                   <td className="mono">{s.dwell_ms} ms</td>
                   <td className="mono">{s.window_ms} ms</td>
                   <td className="mono">{pct(s.coverage_pct)}</td>
@@ -219,8 +235,9 @@ export function ConfigPage() {
 
       <Section title="Candidate editor" open={open.editor} onToggle={() => toggle("editor")}>
         <p className="n" style={{ marginTop: 0 }}>
-          Paste a candidate TOML to check it or apply it. The running config is never writable from this screen — applying
-          rewrites the file on disk; the scan loop keeps the config it armed with until restart.
+          Paste candidate TOML to check or apply it. Applying rewrites the file on disk; the
+          running loop keeps what it armed until it is restarted (the sidebar's Run card switches
+          mode; the Slots page offers the restart after a write).
         </p>
         <div className="notice" style={{ marginBottom: 12 }}>
           <FileText size={16} />

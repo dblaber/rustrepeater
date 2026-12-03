@@ -375,19 +375,16 @@ export function SnoopPage() {
       <>
       <PageTitle
         title="Snoop"
-        summary="Every frame the receiver heard, on every slot; any row opens the frame behind it."
+        summary="Every frame heard, on every slot. Open a row for the frame."
         help={
           <>
             <p>
-              Every frame the receiver heard, on every slot, with the airframe, slot and channel it
-              arrived on. It updates as frames land and holds still while you are reading — there is
-              nothing to refresh.
+              Updates live; it holds still while you read and there is nothing to refresh.
             </p>
             <p>
-              Any row opens the frame behind it — what the daemon recorded at that cursor and how it
-              read it, including the rows it could not decrypt. Text appears only where an armed key
-              opened the frame; an unopened row says why. A MeshCore group text carries no sender
-              identity, and an advert name is claimed by its sender, not verified here.
+              A row opens the frame: what the daemon recorded and how it read it, undecryptable rows
+              included. Text appears only where a key opened it. A MeshCore text carries no sender
+              identity, and an advert's name is the sender's claim.
             </p>
           </>
         }

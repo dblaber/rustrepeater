@@ -1,0 +1,80 @@
+/* The sidebar's run card (components/RunControls.tsx).
+ *
+ * It sits under the nav and above the connection line, so the two facts an
+ * operator reaches for on every page — what mode is running, how to end it —
+ * are one click away from wherever they are. Everything here is `run-`-prefixed:
+ * the shared sheet's single-word classes are global.
+ */
+
+.run-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.run-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.run-k {
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--dim);
+}
+
+/* Two lines at most: the mode's cost, not a paragraph. 34 ch forced three lines
+   in a 132 px column, so the block is sized to the card and the copy is one
+   clause per mode. */
+.run-say {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  max-width: none;
+}
+
+/* One full-width button per action so the card reads as a short stack. */
+.run-btn {
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 12.5px;
+}
+
+.run-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.run-confirm .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+.run-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.run-note.err {
+  color: var(--red);
+}
+
+/* The sidebar becomes a header under 760 px and this card has no business
+ * taking a whole row for its own: the nav is the row that matters there, and
+ * the mode is still on every page's own head. */
+@media (max-width: 760px) {
+  .run-card { display: none; }
+}

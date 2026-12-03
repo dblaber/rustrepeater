@@ -262,13 +262,19 @@ export function IdentityCard({
 
   return (
     <div className="card pad">
-      <p className="n" style={{ marginTop: 0 }}>
-        Both schedules are <b>file writes</b>: enabling one answers <code>restart_required</code> and
-        arms nothing until the daemon restarts, because a MeshCore advert timestamp must be strictly
-        newer than the last one a peer saw, and a schedule started mid-run would reset it. What is
-        on air <em>now</em> is read from <code>GET /api/status</code>; what the file will arm is the
-        write’s own answer.
-      </p>
+      <div className="ident-intro">
+        <b>What peers see this radio call itself.</b>{" "}
+        <span>Both are config — a change applies after restart.</span>
+        <details className="inline-help ident-help">
+          <summary>How this works</summary>
+          <p className="n">
+            Enabling a schedule writes the file and arms nothing until the daemon restarts: a
+            MeshCore advert timestamp must be strictly newer than the last one a peer saw. On-air
+            state comes from <code>GET /api/status</code>; the file's next state comes from the
+            write's own answer.
+          </p>
+        </details>
+      </div>
 
       <div className="ident-grid">
         <Half
@@ -313,21 +319,10 @@ export function IdentityCard({
                   />
                 </label>
                 <p className="muted-note">
-                  {deviceName ? (
-                    <>
-                      Prefilled from <code>[device] name</code> — change it if the name you want on
-                      air is not that one. It is a starting value, not a value the{" "}
-                      <code>[mc_advertise]</code> block holds.
-                    </>
-                  ) : (
-                    <>
-                      <code>[device] name</code> is empty, so there is nothing to prefill — type the
-                      name peers will see.
-                    </>
-                  )}{" "}
-                  The server refuses an enable that would leave the block nameless, because MeshCore
-                  drops a nameless advert (<code>onAdvertRecv</code>) instead of advertising an
-                  anonymous node.
+                  {deviceName
+                    ? "Starts from [device] name — edit it if the on-air name should differ."
+                    : "No [device] name to start from — type the name peers will see."}
+                  {" "}MeshCore drops a nameless advert, so the server refuses one.
                 </p>
                 {nameProblem ? <p className="muted-note">Name: {nameProblem}.</p> : null}
                 <div className="ident-actions">

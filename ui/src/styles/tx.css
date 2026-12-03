@@ -1,15 +1,21 @@
-/* Transmit page: the armed-channel picker and the send receipt.
+/* Transmit page: the armed-channel picker, the send receipt, and this run's
+ * counters.
  *
  * Every class here is prefixed `.txp-`. The shared stylesheet's single-word
  * classes (`.card`, `.notice`, `.badge`, `.n`, `.chip`, `.empty`, `.none`) are
  * global, and a page-local element that borrows one inherits a box it was never
  * sized for — the trap the RSSI histogram and the air trail both fell into.
- */
+ *
+ * Why this file was reshaped: the page used to be a 1fr/1fr split whose right
+ * column carried "This run" and a red Shutdown card. Shutdown now lives in the
+ * sidebar (it is a property of the run, not of a page about sending), and the
+ * two-column split made the send form's prose ragged against a 65ch cap while a
+ * 20px help glyph overlapped the divider under it. Here the send form takes the
+ * wide rail and the counters sit in a single row beneath it. */
 
-/* Card heading. The shared sheet only styles a heading *inside* `.section-title`,
-   so a bare `<h2>` here would fall through to the browser's 1.5em default with
-   its own margins; this is the same 12px/uppercase treatment the other sections
-   use, with 8 px of breathing room below. */
+/* Card heading. The shared sheet only styles a heading inside `.section-title`,
+   so a bare <h2> falls through to the browser's 1.5em default with its own
+   margins; this is the same 12px/uppercase treatment, with 8px below. */
 .txp-h {
   margin: 0 0 8px;
   font-size: 12px;
@@ -19,16 +25,9 @@
   color: var(--muted);
 }
 
-/* The shutdown card keeps the red border it always had; the heading is the same
-   words in the same weight, so the colour is emphasis on a card that is already
-   labelled by its button, never the only signal. */
-.txp-h.danger {
-  color: var(--text);
-}
-
 /* The airframe choice: two pressed-state buttons, because the two airs derive
-   their own sync word and preamble and a `<select>` cannot say which one is
-   chosen without a colour. */
+   their own sync word and preamble and a <select> cannot say which is chosen
+   without a colour. */
 .txp-pick {
   display: flex;
   flex-wrap: wrap;
@@ -41,10 +40,69 @@
   color: var(--teal);
 }
 
-/* One row per armed channel, and each row is a 44 px target. A radio group is
-   used rather than a <select> because a row has to carry four facts at once —
-   name, on-air hash, whether it is the protocol's default egress, and why it
-   cannot be chosen — and an <option> can render none of that. */
+/* The composer: label above a full-width textarea above its counter. */
+.txp-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.txp-compose .textarea {
+  min-height: 96px;
+}
+
+/* 11.5px on purpose: the counter is metadata, and `.n` (13px) beside a 96px
+   textarea reads as a second paragraph. */
+.txp-count {
+  margin: 0;
+  color: var(--dim);
+  font-size: 11.5px;
+}
+
+.txp-count .mono {
+  color: var(--muted);
+}
+
+/* The channel block: heading, rows, then the sentence about the chosen row.
+   `gap: 8px` is the rhythm; a margin on a child would double it (flex gaps do
+   not collapse with margins), so every child here sets `margin: 0`. */
+.txp-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.txp-block > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+/* Head + a quiet right-hand note about *what signs*: the two are one line. */
+/* The caption is a group at the left, not two things at opposite edges: the
+   hash belongs to the same sentence as the label, and a row whose two halves
+   sit a full card apart reads as a stray label over an unowned value. */
+.txp-caption {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.txp-caption .hist-label {
+  margin: 0;
+}
+
+/* The hash is a footnote to the same line, dimmed so it cannot outrank the
+   label it follows. */
+.txp-cap-note { color: var(--dim); }
+
+/* One row per armed channel, and each row is a 44px target. A radio group rather
+   than a <select> because a row carries four facts at once — name, on-air hash,
+   whether it is the protocol's default egress, and why it cannot be chosen. */
 .txp-list {
   display: flex;
   flex-direction: column;
@@ -52,9 +110,10 @@
 }
 
 .txp-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-height: 44px;
   padding: 8px 12px;
   border-radius: var(--radius-sm, 10px);
@@ -86,42 +145,63 @@
 }
 
 .txp-row input[type="radio"] {
-  flex: none;
   width: 16px;
   height: 16px;
   accent-color: var(--teal);
   margin: 0;
 }
 
+/* Name + hash on one line, badges on the next: a wrapping flex row with an
+   auto-margin badge becomes a left-aligned staircase the moment it wraps, and
+   `align-items: baseline` then crowds the hash. A grid of [main | tags] keeps
+   the two in their own columns at every width. */
 .txp-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.txp-id {
   display: flex;
   align-items: baseline;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
   min-width: 0;
+  flex-wrap: wrap;
 }
 
 .txp-name {
   font-size: 14px;
   font-weight: 650;
   letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
 }
 
-/* The hash every frame header already carries. Beside the name because the
-   name is what the operator types and the hash is what the air sees. */
+/* The hash every frame header already carries: the name is what the operator
+   types, the hash is what the air sees. */
 .txp-hash {
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-.txp-main .badge {
-  margin-left: auto;
+.txp-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
-/* Why a row is not selectable, printed outside the list: the row itself cannot
-   hold a sentence, and a refusal nobody can read is a mystery. */
+.txp-tags .badge {
+  white-space: nowrap;
+}
+
+/* Why a row cannot sign, printed outside the list: the row itself cannot hold a
+   sentence, and a refusal nobody can read is a mystery. */
 .txp-why {
   display: flex;
   align-items: flex-start;
@@ -130,7 +210,7 @@
   color: var(--muted);
   font-size: 12.5px;
   line-height: 1.5;
-  max-width: 65ch;
+  max-width: 60ch;
 }
 
 .txp-why svg {
@@ -143,29 +223,33 @@
   color: var(--text);
 }
 
-/* The chosen row's key, described but never displayed: length and what was done
-   to the bytes, never the bytes. */
+/* The chosen row's key, described but never displayed. */
 .txp-keynote {
   margin: 0;
   color: var(--dim);
   font-size: 12px;
   line-height: 1.5;
-  max-width: 65ch;
+  max-width: 60ch;
 }
 
-.txp-block {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+/* The help glyph inside a card that also has a divider: the global 20px glyph
+   keeps `margin: 0 0 -2px -2px` and a 44px `::after` disc, which reaches 12px
+   down through the hairline below it. This one is a 36px disc so it ends before
+   the divider, and the negative margin is dropped. */
+.txp-help {
+  margin: 2px 0 0;
 }
 
-.txp-block + .txp-block {
-  border-top: 1px solid var(--border);
-  padding-top: 14px;
+.txp-help > summary {
+  margin: 0;
+}
+
+.txp-help > summary::after {
+  inset: -8px;
 }
 
 /* The receipt: what this page asked for over what the daemon answered. Mono and
-   in one block so a disagreement is read as one comparison, not two numbers. */
+   in one block, so a disagreement is read as one comparison, not two numbers. */
 .txp-receipt {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -213,11 +297,61 @@
   margin-top: 2px;
 }
 
-/* ── Narrow screens ────────────────────────────────────────────────────── */
+/* ── the run strip under the form ───────────────────────────────────────── */
+
+/* Four counters as one row of cells, not a second card column: the send button
+   is the page's action and this is its receipt. */
+.txp-run {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.txp-run .cell {
+  min-width: 0;
+}
+
+.txp-run .cell .k {
+  color: var(--dim);
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  font-weight: 650;
+}
+
+.txp-run .cell .v {
+  font-family: var(--mono);
+  font-size: 15px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+
+.txp-run .cell .v small {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* ── narrow ────────────────────────────────────────────────────────────── */
 
 /* The sentence that says why a channel cannot sign is the one thing on this
-   page an operator has to read rather than scan, and 12.5 px is a desk
-   distance. The channel rows, their hashes and the receipt keep their sizes. */
+   page an operator has to read rather than scan; 12.5px is a desk distance. */
 @media (max-width: 700px) {
-  .txp-why { font-size: 14px; }
+  .txp-why {
+    font-size: 14px;
+  }
+
+  /* A channel row is two columns wide by definition (radio + content). On a
+     phone the tags go under the identity instead of beside it. */
+  .txp-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .txp-tags {
+    justify-content: flex-start;
+  }
 }

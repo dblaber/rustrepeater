@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { MapPin, ScrollText, X } from "lucide-react";
@@ -457,74 +457,64 @@ function NodePlace({
         </button>
       </div>
 
-      <dl className="mp-facts">
-        <dt>Position</dt>
-        <dd className="mono">
+      <div className="mp-facts">
+        <Fact k="Position">
           {hasPos ? (
-            <>
+            <span className="mono">
               {latLon(n.lat)}, {latLon(n.lon)}
               <span className="badge dim">stated</span>
-            </>
+            </span>
           ) : (
-            "none published"
+            "no coordinate published"
           )}
-        </dd>
+        </Fact>
 
         {hasPos && n.alt_m !== null && n.alt_m !== undefined ? (
-          <>
-            <dt>Altitude</dt>
-            <dd className="mono">
-              {n.alt_m} m <span className="badge dim">stated</span>
-            </dd>
-          </>
+          <Fact k="Altitude">
+            <span className="mono">{n.alt_m} m</span> <span className="badge dim">stated</span>
+          </Fact>
         ) : null}
 
-        <dt>Heard as</dt>
-        <dd>
-          {n.direct === true ? "direct — our own antenna" : "a repeater’s copy"}
-          {n.hops !== null && n.hops !== undefined ? ` · ${n.hops} relay${n.hops === 1 ? "" : "s"}` : ""}
-          {n.via && n.via.length > 0 ? <span className="mono"> · bytes {n.via.map((b) => byteHex(b)).join(" ")}</span> : null}
-        </dd>
+        <Fact k="Heard">
+          {n.direct === true ? "direct" : "via relay"}
+          {n.hops !== null && n.hops !== undefined ? ` · ${n.hops} hop${n.hops === 1 ? "" : "s"}` : ""}
+          {n.via && n.via.length > 0 ? (
+            <span className="mono"> · {n.via.map(byteHex).join(" ")}</span>
+          ) : null}
+        </Fact>
 
-        <dt>How we know the name</dt>
-        <dd>{n.name ? nameShort(n.name_source, n.node) : "nothing named this node"}</dd>
+        <Fact k="Name source">{n.name ? nameShort(n.name_source) : "never named"}</Fact>
+        <Fact k="Carried by">{n.pos_via ?? "never published a position"}</Fact>
+        <Fact k="Position heard">
+          {n.pos_ts ? `${relative(n.pos_ts, now)} · ${clock(n.pos_ts)}` : "—"}
+        </Fact>
+        <Fact k="Sender fix time">
+          {n.pos_fix_ts ? `${relative(n.pos_fix_ts, now)} · ${clock(n.pos_fix_ts)}` : "—"}
+        </Fact>
 
-        <dt>Where we know the position from</dt>
-        <dd>{n.pos_via ?? "this node has never published a position"}</dd>
+        {n.pos_precision_bits ? <Fact k="Precision">{n.pos_precision_bits} bits</Fact> : null}
 
-        <dt>We heard that position</dt>
-        <dd>{n.pos_ts ? `${relative(n.pos_ts, now)} · ${clock(n.pos_ts)}` : "—"}</dd>
+        <Fact k="Last frame">
+          {relative(n.last_seen, now)} · heard {formatNumber(n.heard)},{" "}
+          {formatNumber(n.direct_heard)} direct
+        </Fact>
 
-        {n.pos_fix_ts ? (
-          <>
-            <dt>The sender&rsquo;s own fix time</dt>
-            <dd>
-              {relative(n.pos_fix_ts, now)} ago · {clock(n.pos_fix_ts)}
-            </dd>
-          </>
-        ) : null}
-
-        {n.pos_precision_bits ? (
-          <>
-            <dt>Sender&rsquo;s precision</dt>
-            <dd>
-              {n.pos_precision_bits} bits kept — it chose to publish a coarse position
-            </dd>
-          </>
-        ) : null}
-
-        <dt>Last frame at all</dt>
-        <dd>
-          {relative(n.last_seen, now)} · heard {formatNumber(n.heard)} times,{" "}
-          {formatNumber(n.direct_heard)} of them direct
-        </dd>
-
-        <dt>Level of the last frame</dt>
-        <dd className="mono">
-          {n.rssi === null ? "—" : rssiDba(n.rssi)}
-          {n.snr_last4 !== null && n.snr_last4 !== undefined ? ` · SNR ${snrDba(n.snr_last4)}` : ""}
-        </dd>
-      </dl>
+        <Fact k="Last level">
+          <span className="mono">
+            {n.rssi === null ? "—" : rssiDba(n.rssi)}
+            {n.snr_last4 !== null && n.snr_last4 !== undefined ? ` · SNR ${snrDba(n.snr_last4)}` : ""}
+          </span>
+        </Fact>
+      </div>
+      <details className="inline-help mp-help">
+        <summary>How to read a position</summary>
+        <p className="n">
+          A marker is the node&rsquo;s own statement, kept until it says otherwise. A relayed copy is
+          drawn where its origin said it was, and its RSSI belongs to the repeater that forwarded it.
+          A frame that is no longer in the ring cannot be opened, though the position it carried
+          still stands.
+        </p>
+      </details>
 
       {posPacket ? (
         <button
@@ -540,13 +530,10 @@ function NodePlace({
             })
           }
         >
-          <ScrollText size={15} /> Open the packet that carried it
+          <ScrollText size={15} /> Open packet
         </button>
       ) : hasPos ? (
-        <p className="n mp-sub">
-          The frame this position arrived in is no longer in the daemon&rsquo;s ring, so it cannot be
-          opened. The position itself is still what was heard.
-        </p>
+        <p className="n mp-sub">That frame has aged out of the ring; the position stands.</p>
       ) : null}
 
       {lastPacket && lastPacket.seq !== posPacket?.seq ? (
@@ -560,15 +547,10 @@ function NodePlace({
             })
           }
         >
-          <ScrollText size={15} /> Open its most recent frame
+          <ScrollText size={15} /> Open last frame
         </button>
       ) : null}
 
-      <p className="n mp-sub">
-        A marker is a node&rsquo;s own statement, kept until it says otherwise. A relayed copy is
-        drawn where its <em>origin</em> said it was, and its RSSI belongs to the repeater that
-        forwarded it, not to that node.
-      </p>
     </div>
   );
 }
@@ -578,21 +560,32 @@ function byteHex(b: number): string {
 }
 
 /** The claim behind a name, in one sentence that names the message it came from. */
-function nameShort(source: string | null | undefined, node: string | undefined): string {
-  const who = node ? ` ${node}` : "";
+function nameShort(source: string | null | undefined): string {
   switch ((source ?? "").toLowerCase().replace(/[-_]/g, "")) {
     case "mtnodeinfo":
     case "meshtasticnodeinfo":
-      return `A Meshtastic NodeInfo packet on air named it${who}.`;
+      return "NodeInfo packet";
     case "mcadvert":
     case "meshcoreadvert":
-      return `A MeshCore advert on air named it${who} — with a signature this daemon did not check.`;
+      return "Advert (unsigned)";
     case "mqtt":
-      return `The Meshtastic MQTT bridge named it${who}.`;
+      return "MQTT bridge";
     case "":
-      return node ? `This id was only ever seen on air, never named.` : `Never named.`;
+      return "never named";
     default:
-      return `Named by the daemon’s “${source}”.`;
+      return String(source);
   }
 }
 
+
+/** One row of the side panel: a micro label over a value, stacked so a sentence
+ *  never lands in the label column and the panel cannot be cramped by its own
+ *  longest key. */
+function Fact({ k, children }: { k: string; children: ReactNode }) {
+  return (
+    <div className="mp-fact">
+      <span className="mp-k">{k}</span>
+      <span className="mp-v">{children}</span>
+    </div>
+  );
+}

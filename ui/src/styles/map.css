@@ -312,3 +312,60 @@
     transition: none;
   }
 }
+
+/* ── the side panel, restacked (2026-12-03) ─────────────────────────────────
+   The dl two-column grid put sentence-length labels in a column narrower than
+   the sentence, so values wrapped into a maze. Each fact is now a stacked pair:
+   a micro label over its value. */
+
+.mp-facts {
+  display: grid;
+  gap: 10px;
+  margin: 14px 0 0;
+  font-size: 13px;
+}
+
+.mp-fact {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+/* 10 px uppercase is the same micro-label the chips and tables use elsewhere;
+   weight, not case alone, marks this as chrome. */
+.mp-k {
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.mp-v {
+  min-width: 0;
+  color: var(--text);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mp-v .mono { font-family: var(--mono); }
+.mp-v .badge { margin-left: 6px; }
+
+.mp-help {
+  margin: 14px 0 0;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+/* Narrower than the map's breakpoint, the panel is not a column any more: the
+   facts go two per row so a phone is not one long scroll. */
+@media (min-width: 420px) and (max-width: 1180px) {
+  .mp-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .mp-layout { grid-template-columns: minmax(0, 1fr); }
+}

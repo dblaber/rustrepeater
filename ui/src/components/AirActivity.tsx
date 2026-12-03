@@ -95,7 +95,12 @@ export function AirActivity() {
   const litNote = `lit for ${LIT_S} s after a frame; this bench's air delivers one every 8-20 s`;
 
   return (
-    <section className="air-activity card" aria-label="Air activity">
+    <section className="air-activity card" aria-label="Live activity">
+      {/* One strip: the two lamps, then what the page has counted, then the
+          trail at the right edge with the stream's own state beside it. The
+          numbers are one line because they are a summary of the same frames
+          the lamps are lit by — splitting them into a second full-width band
+          left the card with more rule than content. */}
       <div className="air-row">
         <div className="air-leds">
           <span
@@ -129,6 +134,19 @@ export function AirActivity() {
           </span>
         </div>
 
+        <div className="air-counts" role="status" aria-live="polite" aria-atomic="false">
+          <span>
+            decoded <b>{formatNumber(totals.decoded)}</b>
+          </span>
+          <span className="air-when" title="the last frame this page heard on any slot">
+            last heard {relative(totals.lastRx, now)}
+          </span>
+          <span className="air-when" title="the last frame this radio put on the air">
+            last sent {relative(totals.lastTx, now)}
+          </span>
+          {streaming ? null : <span className="air-stale">{staleNote}</span>}
+        </div>
+
         <span
           className="air-trail"
           role="img"
@@ -143,46 +161,27 @@ export function AirActivity() {
           })}
         </span>
 
-        <span className={`badge ${linkTone}`} title={streaming ? "event stream open" : staleNote}>
+        <span className={`badge air-link ${linkTone}`} title={streaming ? "event stream open" : staleNote}>
           {link}
         </span>
       </div>
 
-      <div className="air-counts" role="status" aria-live="polite" aria-atomic="false">
-        <span>
-          heard <b>{formatNumber(totals.heard)}</b>
-        </span>
-        <span className="sep">·</span>
-        <span>
-          decoded <b>{formatNumber(totals.decoded)}</b>
-        </span>
-        <span className="sep">·</span>
-        <span>
-          sent <b>{formatNumber(totals.sent)}</b>
-        </span>
-        <span className="sep">·</span>
-        <span>last heard {relative(totals.lastRx, now)}</span>
-        <span>last sent {relative(totals.lastTx, now)}</span>
-        {streaming ? null : <span className="air-stale">{staleNote}</span>}
-      </div>
+      <NoiseBrief data={noise.data} loading={noise.loading} error={noise.error?.message ?? null} />
 
-      <NoiseBrief
-        data={noise.data}
-        loading={noise.loading}
-        error={noise.error?.message ?? null}
-      />
-
-      <details className="help-note">
-        <summary aria-label="Air activity help">?</summary>
-        <p className="n">
-          RX flashes on a frame the radio heard, again when one decrypts. TX flashes only on the <code>on air</code>{" "}
-          receipt and on an advert that left — the <code>mc fwd</code> and <code>bridge</code> lines that decide a repeat
-          are earlier and may never be followed by a transmit, so they do not light it. A lamp goes dark {LIT_S} s after
-          the frame that lit it, so a quiet air reads as quiet. Everything on this row is what <em>this page</em> has
-          watched happen since it opened; the daemon&rsquo;s own totals for the run are the cards above, the per-minute
-          series on the metrics tab, and the condition lines below — which are the daemon&rsquo;s window and need a
-          daemon new enough to answer <code>/api/noise</code>.
-        </p>
+      <details className="inline-help air-help">
+        <summary>About this card</summary>
+        <div className="page-help-body">
+          <p>
+            RX flashes on a frame the radio heard, again when one decrypts. TX flashes only on the{" "}
+            <code>on air</code> receipt and on an advert that left — a decision to repeat does not
+            light it. A lamp goes dark {LIT_S} s after its frame, so a quiet air reads quiet.
+          </p>
+          <p>
+            Everything here is what this page watched since it opened; the cards above are the run&rsquo;s
+            totals, so they do not match. The noise rows are the daemon&rsquo;s own window over every
+            slot — a value it did not measure reads &ldquo;—&rdquo;, never 0 dBm.
+          </p>
+        </div>
       </details>
     </section>
   );

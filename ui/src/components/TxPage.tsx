@@ -25,7 +25,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
-  Power,
   Radio,
   Send,
   ShieldAlert,
@@ -33,7 +32,6 @@ import {
 } from "lucide-react";
 import {
   get,
-  post,
   ApiError,
   getEffective,
   postSend,
@@ -103,8 +101,6 @@ export function TxPage() {
   /** The operator's explicit pick, once they click one. Until then the name
    * remembered from a previous visit wins, then the protocol's default row. */
   const [picked, setPicked] = useState<Remembered>({});
-  const [shutdownArmed, setShutdownArmed] = useState(false);
-  const [shutdownState, setShutdownState] = useState<"idle" | "sending" | "ok" | "err">("idle");
 
   // Two reads, both cheap and neither a radio operation: the run's status, and
   // the armed channel table for the picker. 15 s for the table because a channel
@@ -220,55 +216,40 @@ export function TxPage() {
 
   const txTotal = (status?.slots ?? []).reduce((n, s) => n + s.tx, 0);
 
-  const shutdown = async () => {
-    setShutdownState("sending");
-    try {
-      await post("/api/shutdown", null, token);
-      setShutdownState("ok");
-    } catch {
-      setShutdownState("err");
-      setShutdownArmed(false);
-    }
-  };
-
   return (
     <>
       <div className="page-head">
         <div>
           <h1>Transmit</h1>
-          <div className="sub">Park a one-shot on the egress queue — the scan loop transmits it between dwells.</div>
+          <div className="sub">Queue one message; the scan loop sends it between dwells.</div>
         </div>
       </div>
 
-      <div className="two-col">
-        <div className="card pad">
-          <h2 className="txp-h">Send a message</h2>
-          <div className="txp-pick" role="group" aria-label="Airframe">
-            <button
-              type="button"
-              className={`btn sm ghost${protocol === "meshtastic" ? " on" : ""}`}
-              aria-pressed={protocol === "meshtastic"}
-              onClick={() => setProtocol("meshtastic")}
-            >
-              Meshtastic (LongFast)
-            </button>
-            <button
-              type="button"
-              className={`btn sm ghost${protocol === "meshcore" ? " on" : ""}`}
-              aria-pressed={protocol === "meshcore"}
-              onClick={() => setProtocol("meshcore")}
-            >
-              MeshCore (standard preset)
-            </button>
-          </div>
+      <div className="card pad">
+        <h2 className="txp-h">Message</h2>
+        <div className="txp-pick" role="group" aria-label="Airframe">
+          <button
+            type="button"
+            className={`btn sm ghost${protocol === "meshtastic" ? " on" : ""}`}
+            aria-pressed={protocol === "meshtastic"}
+            onClick={() => setProtocol("meshtastic")}
+          >
+            Meshtastic
+          </button>
+          <button
+            type="button"
+            className={`btn sm ghost${protocol === "meshcore" ? " on" : ""}`}
+            aria-pressed={protocol === "meshcore"}
+            onClick={() => setProtocol("meshcore")}
+          >
+            MeshCore
+          </button>
+        </div>
 
-          <label className="field" style={{ marginTop: 12 }} htmlFor="tx-text">
-            Text
-          </label>
+        <label className="txp-compose">
+          <span className="field">Text</span>
           <textarea
-            id="tx-text"
             className="textarea"
-            style={{ minHeight: 90 }}
             placeholder="Message to put on the air…"
             value={text}
             onChange={(e) => {
@@ -280,55 +261,60 @@ export function TxPage() {
             }}
             maxLength={200}
           />
-          <div className="n" style={{ marginTop: 6 }}>
-            {formatNumber(text.length)} / 200 characters. Longer text is fragmented by the
-            daemon; <span className="mono">⌘/Ctrl + Enter</span> sends.
+          <span className="txp-count">
+            {formatNumber(text.length)} / 200 · over 200 is sent in parts ·{" "}
+            <span className="mono">⌘/Ctrl + Enter</span> sends
+          </span>
+        </label>
+
+        <div className="txp-block">
+          <div className="txp-caption">
+            <span className="hist-label" id="tx-channel-label">
+              Signs with
+            </span>
+            {row ? (
+              <span className="hist-label mono txp-cap-note">
+                {hex(row.hash)} · key never shown
+              </span>
+            ) : null}
           </div>
 
-          <div className="txp-block">
-            <div className="hist-label" id="tx-channel-label">
-              Signs with
-            </div>
-
-            {effective.error && !effective.data ? (
-              <p className="txp-why">
-                <ShieldX size={14} aria-hidden="true" />
-                <span>
-                  The armed channel table could not be read ({effective.error.message}), so
-                  this page cannot show which row signs. The request names no channel and the
-                  daemon answers with the row it chose.
-                </span>
-              </p>
-            ) : rows.length === 0 ? (
-              <p className="txp-why">
-                <ShieldX size={14} aria-hidden="true" />
-                <span>
-                  <b>Nothing is armed for {protocol}.</b> A send is refused until the file has
-                  a row for this protocol (<code>{protocol === "meshtastic" ? "[channel]" : "[[mc_channels]]"}</code>),
-                  which the <span className="mono">Channels</span> page writes.
-                </span>
-              </p>
-            ) : (
-              <>
-                <div className="txp-list" role="radiogroup" aria-labelledby="tx-channel-label">
-                  {rows.map((r) => {
-                    const selected = !!row && row.index === r.index;
-                    return (
-                      <label
-                        key={`${r.protocol}-${r.index}`}
-                        className={`txp-row${selected ? " on" : ""}${r.key.ok ? "" : " off"}`}
-                      >
-                        <input
-                          type="radio"
-                          name="tx-channel"
-                          value={r.name}
-                          checked={selected}
-                          disabled={!r.key.ok}
-                          onChange={() => pick(r.name)}
-                        />
-                        <span className="txp-main">
+          {effective.error && !effective.data ? (
+            <p className="txp-why">
+              <ShieldX size={14} aria-hidden="true" />
+              <span>Read the armed channel table failed ({effective.error.message}); the loop names the row in its reply.</span>
+            </p>
+          ) : rows.length === 0 ? (
+            <p className="txp-why">
+              <ShieldX size={14} aria-hidden="true" />
+              <span>
+                <b>Nothing armed for {protocol}.</b> Add a key on the Channels page first.
+              </span>
+            </p>
+          ) : (
+            <>
+              <div className="txp-list" role="radiogroup" aria-labelledby="tx-channel-label">
+                {rows.map((r) => {
+                  const selected = !!row && row.index === r.index;
+                  return (
+                    <label
+                      key={`${r.protocol}-${r.index}`}
+                      className={`txp-row${selected ? " on" : ""}${r.key.ok ? "" : " off"}`}
+                    >
+                      <input
+                        type="radio"
+                        name="tx-channel"
+                        value={r.name}
+                        checked={selected}
+                        disabled={!r.key.ok}
+                        onChange={() => pick(r.name)}
+                      />
+                      <span className="txp-main">
+                        <span className="txp-id">
                           <span className="txp-name">{r.name}</span>
                           <span className="txp-hash">{hex(r.hash)}</span>
+                        </span>
+                        <span className="txp-tags">
                           {r.key.ok ? null : (
                             <span className="badge red">
                               <ShieldX size={11} aria-hidden="true" /> cannot sign
@@ -336,240 +322,186 @@ export function TxPage() {
                           )}
                           {r.is_tx_default ? <span className="badge teal">default</span> : null}
                           {r.builtin ? (
-                            <span
-                              className="badge teal"
-                              title="Ships in Meshtastic firmware as the public LongFast channel (PSK #1, hash 0x08); it is not a [channel] row and no editor can change it."
-                            >
+                            <span className="badge teal" title="Firmware's public LongFast channel (PSK #1, hash 0x08).">
                               firmware key
                             </span>
                           ) : null}
                         </span>
-                      </label>
-                    );
-                  })}
-                </div>
-
-                {broken.length > 0 ? (
-                  <p className="txp-why">
-                    <ShieldX size={14} aria-hidden="true" />
-                    <span>
-                      <b>
-                        {broken.map((r) => r.name).join(", ")}{" "}
-                        {broken.length === 1 ? "is" : "are"} armed but not selectable:
-                      </b>{" "}
-                      {broken
-                        .map((r) => `${r.name} — ${r.key.error ?? "the key does not decode"}`)
-                        .join("; ")}
-                    </span>
-                  </p>
-                ) : null}
-
-                {protocol === "meshtastic" && rows.length === 1 && !rows[0].builtin ? (
-                  <p className="n">
-                    Meshtastic has one <code>[channel]</code>, so every send signs with it — the
-                    row is listed so you can see which hash leaves, not because there is a
-                    choice to make.
-                  </p>
-                ) : null}
-
-                {row ? (
-                  <p className="txp-keynote">
-                    Signing as <b>{row.name}</b> (header hash{" "}
-                    <code>{row.hash ? `0x${row.hash}` : "none"}</code>
-                    {row.key.bytes ? `, ${row.key.bytes}-byte key` : ""}
-                    {row.key.psk_index !== undefined && row.key.psk_index !== null
-                      ? `, short PSK #${row.key.psk_index}`
-                      : ""}
-                    {row.key.derived ? `, key derived (${row.key.derived})` : ""}
-                    {row.key.note ? ` — ${row.key.note}` : ""}
-                    ). The key itself is never shown or sent by this page.
-                  </p>
-                ) : null}
-
-                {choice.note ? (
-                  <div className="notice warn">
-                    <AlertTriangle size={16} aria-hidden="true" />
-                    <span>{choice.note}</span>
-                  </div>
-                ) : null}
-
-                {effective.data?.default_channel?.armed ? (
-                  <details className="help-note">
-                    <summary>About the published default channel</summary>
-                    <p className="n">
-                      {rows.some((r) => r.builtin) ? (
-                        <>
-                          <b>LongFast</b> (PSK #1, hash <code>0x08</code>) is firmware's
-                          public channel, offered above as an explicit transmit row. The
-                          unnamed default channel (hash <code>0x02</code>) stays <b>RX only</b>;
-                          no other published key is an egress.
-                        </>
-                      ) : effective.data?.default_channel?.meshtastic?.name === "LongFast" ? (
-                        <>
-                          The configured <code>[channel]</code> already <b>is</b> firmware's
-                          public LongFast channel (hash <code>0x08</code>), so it is the
-                          transmit row above and no duplicate is listed. The unnamed default
-                          channel (hash <code>0x02</code>) stays <b>RX only</b>.
-                        </>
-                      ) : (
-                        <>
-                          The published default keys are armed for <b>RX only</b>, so they are
-                          not offered here: a send never leaves under a key this daemon did not
-                          hold.
-                        </>
-                      )}
-                    </p>
-                  </details>
-                ) : null}
-              </>
-            )}
-          </div>
-
-          <div className="txp-block">
-            <button
-              type="button"
-              className="btn primary"
-              disabled={!text.trim() || sending || monitor}
-              onClick={() => void send()}
-            >
-              {sending ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
-              {sending ? "Queuing…" : "Transmit"}
-            </button>
-            {!row ? (
-              <p className="txp-cantsend n">
-                <ShieldAlert size={14} aria-hidden="true" />
-                <span>
-                  No selectable row for {protocol}: the request names no channel, and the daemon
-                  answers whether it has anything to sign with.
-                </span>
-              </p>
-            ) : null}
-          </div>
-
-          {monitor ? (
-            <div className="notice warn" style={{ marginTop: 12 }}>
-              <Radio size={16} />
-              <span>This is a <b>monitor run</b> (RX only) — TX is disabled and the server refuses it with <code>409</code>.</span>
-            </div>
-          ) : null}
-
-          {error ? (
-            <div className="notice err" style={{ marginTop: 12 }} role="status">
-              <AlertTriangle size={16} />
-              <div>
-                <b>The daemon refused the send.</b>
-                <p className="txp-err-text">{error}</p>
+                      </span>
+                    </label>
+                  );
+                })}
               </div>
-            </div>
-          ) : null}
 
-          {receipt ? (
-            <div
-              className={`notice ${receipt.agreed ? "ok" : "warn"}`}
-              style={{ marginTop: 12 }}
-              role="status"
-              aria-live="polite"
-            >
-              {receipt.agreed ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-              <div>
-                <b>
-                  {receipt.got === null
-                    ? `Queued for ${protocol} — the loop named no channel`
-                    : receipt.agreed
-                      ? `Queued on the ${protocol} air as "${receipt.got}"`
-                      : `Queued for ${protocol} under a different channel than this page named`}
-                </b>
-                <dl className="txp-receipt">
-                  <dt>this page named</dt>
-                  <dd>
-                    {receipt.asked
-                      ? `${receipt.asked} · ${receipt.askedHash ? `0x${receipt.askedHash}` : "no hash"}`
-                      : "nothing — the loop picks its own row"}
-                  </dd>
-                  <dt>the reply says</dt>
-                  <dd>
-                    {receipt.got ?? "no channel"} ·{" "}
-                    {receipt.gotHash ? `0x${receipt.gotHash}` : "no hash"}
-                  </dd>
-                </dl>
-                {receipt.got === null ? (
-                  <p className="n">
-                    The reply carries no channel and no hash: the running loop holds an empty
-                    armed table for this protocol, so a request naming any row would have been
-                    refused.
-                  </p>
-                ) : !receipt.agreed ? (
-                  <p className="n">
-                    The loop resolved the name against <b>its own</b> armed table — the one the
-                    running scan loop holds. A channel write is a file write, so until a restart
-                    the file and the loop can disagree. The frame goes out under the hash the
-                    reply names.
-                  </p>
-                ) : null}
-                <p className="n">
-                  Queued is not transmitted: the queue drains between dwells and a rebroadcast
-                  delay can hold it a second or more. The console's TX lamp is the receipt.
+              {broken.length > 0 ? (
+                <p className="txp-why">
+                  <ShieldX size={14} aria-hidden="true" />
+                  <span>
+                    <b>
+                      {broken.map((r) => r.name).join(", ")} {broken.length === 1 ? "is" : "are"} armed but cannot sign:
+                    </b>{" "}
+                    {broken.map((r) => `${r.name} — ${r.key.error ?? "key does not decode"}`).join("; ")}
+                  </span>
                 </p>
-              </div>
-            </div>
+              ) : null}
+
+              {row ? (
+                <p className="txp-keynote">
+                  <b>{row.name}</b> · header hash <code>{row.hash ? `0x${row.hash}` : "none"}</code>
+                  {row.key.bytes ? ` · ${row.key.bytes}-byte key` : ""}
+                  {row.key.psk_index !== undefined && row.key.psk_index !== null
+                    ? ` · short PSK #${row.key.psk_index}`
+                    : ""}
+                  {row.key.derived ? ` · derived ${row.key.derived}` : ""}
+                  {row.key.note ? ` · ${row.key.note}` : ""}
+                </p>
+              ) : null}
+
+              {choice.note ? (
+                <div className="notice warn">
+                  <AlertTriangle size={16} aria-hidden="true" />
+                  <span>{choice.note}</span>
+                </div>
+              ) : null}
+
+            </>
+          )}
+        </div>
+
+        <div className="txp-block">
+          <button
+            type="button"
+            className="btn primary"
+            disabled={!text.trim() || sending || monitor}
+            onClick={() => void send()}
+          >
+            {sending ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
+            {sending ? "Queuing…" : "Transmit"}
+          </button>
+          {!row && rows.length > 0 ? (
+            <p className="txp-cantsend n">
+              <ShieldAlert size={14} aria-hidden="true" />
+              <span>No selectable row — the daemon answers whether it has anything to sign with.</span>
+            </p>
           ) : null}
         </div>
 
-        <div style={{ display: "grid", gap: 16, alignContent: "start" }}>
-          <div className="card pad">
-            <div className="section-title">
-              <h2>This run</h2>
-              <span className="rule" />
-            </div>
-            <div className="chips" style={{ marginTop: 12 }}>
-              <span className="chip">
-                mode <b>{monitor ? "monitor (RX only)" : "relay (TX armed)"}</b>
-              </span>
-              <span className="chip">
-                uptime <b>{status ? uptime(status.started, status.now ?? Math.floor(Date.now() / 1000)) : "—"}</b>
-              </span>
-              <span className="chip">
-                transmits <b>{formatNumber(txTotal)}</b>
-              </span>
-              <span className="chip">
-                tx errors <b>{formatNumber(status?.stats.tx_err ?? 0)}</b>
-              </span>
-            </div>
-            <p className="n" style={{ marginTop: 10 }}>
-              Counters are this run's totals, summed over the plan's slots, read from a snapshot
-              the scan loop takes — a send you just queued may not be counted yet.
-            </p>
+        {monitor ? (
+          <div className="notice warn" style={{ marginTop: 12 }}>
+            <Radio size={16} />
+            <span>
+              <b>RX only</b> — the server refuses sends with <code>409</code>. Switch to relaying in the sidebar's Run card.
+            </span>
           </div>
+        ) : null}
 
-          <div className="card pad" style={{ borderColor: "rgba(255,107,107,0.28)" }}>
-            <h2 className="txp-h danger">Shutdown</h2>
-            <p className="n" style={{ marginTop: 0 }}>
-              Stops the scan loop cooperatively — the final state flush still happens, then the daemon exits and this page goes offline.
-            </p>
-            {shutdownState === "ok" ? (
-              <div className="notice ok"><CheckCircle2 size={16} /><span>Shutdown requested — the run is ending.</span></div>
-            ) : shutdownState === "sending" ? (
-              <div className="notice">Awaiting the daemon…</div>
-            ) : shutdownState === "err" ? (
-              <div className="notice err"><AlertTriangle size={16} /><span>Shutdown was refused or the daemon is unreachable.</span></div>
-            ) : !shutdownArmed ? (
-              <button type="button" className="btn danger" onClick={() => setShutdownArmed(true)}>
-                <Power size={15} />
-                Shut down the daemon
-              </button>
-            ) : (
-              <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-                <button type="button" className="btn danger" onClick={() => void shutdown()}>
-                  <Power size={15} />
-                  Confirm shutdown
-                </button>
-                <button type="button" className="btn ghost" onClick={() => setShutdownArmed(false)}>
-                  Cancel
-                </button>
-              </div>
-            )}
+        {error ? (
+          <div className="notice err" style={{ marginTop: 12 }} role="status">
+            <AlertTriangle size={16} />
+            <div>
+              <b>The daemon refused the send.</b>
+              <p className="txp-err-text">{error}</p>
+            </div>
+          </div>
+        ) : null}
+
+        {receipt ? (
+          <div
+            className={`notice ${receipt.agreed ? "ok" : "warn"}`}
+            style={{ marginTop: 12 }}
+            role="status"
+            aria-live="polite"
+          >
+            {receipt.agreed ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+            <div>
+              <b>
+                {receipt.got === null
+                  ? `Queued for ${protocol} — the loop named no channel`
+                  : receipt.agreed
+                    ? `Queued as "${receipt.got}"`
+                    : "Queued under a different channel than this page named"}
+              </b>
+              <dl className="txp-receipt">
+                <dt>asked</dt>
+                <dd>
+                  {receipt.asked
+                    ? `${receipt.asked} · ${receipt.askedHash ? `0x${receipt.askedHash}` : "no hash"}`
+                    : "nothing — the loop picks"}
+                </dd>
+                <dt>reply</dt>
+                <dd>
+                  {receipt.got ?? "no channel"} · {receipt.gotHash ? `0x${receipt.gotHash}` : "no hash"}
+                </dd>
+              </dl>
+              {receipt.got === null ? (
+                <p className="n">
+                  The reply carried no channel: the running loop holds an empty armed table for this
+                  protocol, so any named row would have been refused.
+                </p>
+              ) : !receipt.agreed ? (
+                <p className="n">
+                  A channel write edits the file, not the run — until a restart the loop can hold a
+                  row the page has not seen. The frame leaves under the hash the reply names.
+                </p>
+              ) : null}
+              <p className="n">Queued is not sent yet: the queue drains between dwells, and TX flashes in the console when it does.</p>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="txp-run">
+          <div className="cell">
+            <div className="k">Mode</div>
+            <div className="v">{monitor ? "RX only" : "relay"}</div>
+          </div>
+          <div className="cell">
+            <div className="k">Uptime</div>
+            <div className="v">
+              {status ? uptime(status.started, status.now ?? Math.floor(Date.now() / 1000)) : "—"}
+            </div>
+          </div>
+          <div className="cell">
+            <div className="k">Tx total</div>
+            <div className="v">{formatNumber(txTotal)}</div>
+          </div>
+          <div className="cell">
+            <div className="k">Tx errors</div>
+            <div className="v">
+              {formatNumber(status?.stats.tx_err ?? 0)}
+              <br />
+              <small>snapshot; a just-queued send may be uncounted</small>
+            </div>
           </div>
         </div>
+
+        {/* The disclosure sits at the card's foot, after the act it qualifies:
+            between the channel row and Transmit it split the form from the
+            button that submits it, and the reader who wants it is reading. */}
+        {effective.data?.default_channel?.armed ? (
+          <details className="inline-help txp-help">
+            <summary>About the published default channel</summary>
+            <p className="n">
+              {rows.some((r) => r.builtin) ? (
+                <>
+                  <b>LongFast</b> (PSK #1, <code>0x08</code>) is firmware's public channel and the
+                  only published key this radio may transmit under. The unnamed default channel
+                  (<code>0x02</code>) stays <b>RX only</b>.
+                </>
+              ) : effective.data?.default_channel?.meshtastic?.name === "LongFast" ? (
+                <>
+                  Your <code>[channel]</code> already is firmware's LongFast (<code>0x08</code>), so
+                  it is the row above. The unnamed default channel (<code>0x02</code>) stays{" "}
+                  <b>RX only</b>.
+                </>
+              ) : (
+                <>
+                  Published default keys are armed for <b>RX only</b>. A send never leaves under a
+                  key this daemon did not hold.
+                </>
+              )}
+            </p>
+          </details>
+        ) : null}
       </div>
     </>
   );

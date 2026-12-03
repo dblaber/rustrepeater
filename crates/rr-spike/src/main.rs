@@ -1648,14 +1648,42 @@ fn probe_noise<B: LoraBus>(radio: &mut Sx1262<B>, n: u32) {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(250);
+    let sf: u8 = std::env::var("RR_NOISE_SF")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(7);
     let thermal = -174.0 + 10.0 * (f64::from(bw_khz) * 1000.0).log10();
     println!("== GetRssiInst 0x15: {n} samples in RX, then standby ==");
     println!(
-        "  slot {} Hz / {} kHz — thermal floor {thermal:.1} dBm/Hz·Hz \
+        "  slot {} Hz / SF{sf} / {} kHz — thermal floor {thermal:.1} dBm/Hz·Hz \
          (a real front end sits above this by its noise figure, which is not measured here)",
         lab_freq(),
         bw_khz
     );
+
+    // Program the shape the line above claims. `GetRssiInst` is the level
+    // *inside the channel filter*, so a run that printed "62 kHz" while the chip
+    // still held the bring-up 250 kHz was reporting a level through a filter four
+    // times wider than its own caption — which is how a wideband floor gets
+    // mistaken for a narrow air. Standby first: this clone ignores a modulation
+    // change from RX (the fact-32 mode rule).
+    radio.standby_rc().ok();
+    radio.set_lora().ok();
+    if let Err(e) = radio.set_lora_params(&LoRaParams {
+        freq_hz: lab_freq(),
+        bw_khz,
+        sf,
+        cr: 5,
+        preamble: 16,
+        payload_len: 0xFF,
+        crc: true,
+        invert_iq: false,
+        sync_word: 0x1424,
+        ldro_override: None,
+    }) {
+        println!("[FAIL] set_lora_params: {e}");
+        return;
+    }
 
     radio.set_payload_len(0xFF).ok();
     if let Err(e) = radio.set_rx(u32::MAX) {

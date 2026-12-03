@@ -3,6 +3,7 @@ import { StatCard } from "./StatCard";
 import { SlotCard } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
 import { IdentityCard } from "./IdentityCard";
+import { FirstRun } from "./FirstRun";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
 import { get, type BusView, type Effective, type Status } from "../api";
@@ -67,6 +68,8 @@ export function Dashboard() {
         }
       />
 
+      <FirstRun />
+
       <div className="stat-grid">
         <StatCard k="Events" v={formatNumber(data.events)} n="captured this run" tone="teal" icon={<Radio size={13} />} />
         <StatCard k="RX" v={formatNumber(stats.rx)} n={`${stats.mc_raw} MeshCore · ${Math.max(0, stats.rx - stats.mc_raw)} Meshtastic`} icon={<Antenna size={13} />} />
@@ -87,7 +90,7 @@ export function Dashboard() {
         </div>
       ) : null}
 
-      <Row label="Air activity" hint="heard and sent, live from the event stream" />
+      <Row label="Live activity" hint="heard and sent, live" />
       <AirActivity />
 
       <Row label="Slots" hint={`${data.slots.length} armed`} />
@@ -95,7 +98,7 @@ export function Dashboard() {
         {data.slots.map((slot) => <SlotCard key={slot.name} slot={slot} />)}
       </div>
 
-      <Row label="Scheduled identity" hint="the signed frames this radio broadcasts as itself" />
+      <Row label="Configured identity" hint="the two frames this radio identifies with" />
       <IdentityCard
         identity={data.identity}
         effective={effective}
@@ -129,8 +132,8 @@ function Policy({ effective, bus, now }: { effective: Effective | null; bus: Bus
   const roles = roleSummary(effective);
   return (
     <>
-      <Row label="Runtime policy" hint="what this run armed — derived defaults included" />
-      <div className="card pad table-wrap">
+      <Row label="Runtime policy" hint="what this run armed" />
+      <div className="card pad">
         <table className="data facts">
           <tbody>
             <Fact

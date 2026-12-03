@@ -305,7 +305,8 @@ export interface Effective {
   rx_timeout_s: number;
   lbt: boolean;
   lbt_force_ms: number;
-  duty: { budget_pct: number; window_s: { secs: number; nanos: number } };
+  /** Seconds. A number, not the daemon's `Duration` debug shape. */
+  duty: { budget_pct: number; window_s: number };
   mc_relay: {
     enabled: boolean;
     same_slot: boolean;
@@ -1719,6 +1720,32 @@ export interface SurveyRow {
   last_rssi_dbm: number | null;
 }
 
+/** One firmware/MeshCore preset, joined to this run's survey rows.
+ *
+ * The join is by protocol + SF + bandwidth inside a ±bw/2 skirt rather than
+ * equality: a coarse grid point detects an air it cannot demodulate (fact 44),
+ * so an exact-centre test would hide the airs the page exists to find. */
+export interface SurveyPreset {
+  protocol: "meshtastic" | "meshcore" | string;
+  id: string;
+  label: string;
+  freq_hz: number;
+  bw_khz: number;
+  sf: number;
+  cr: number;
+  region: string;
+  /** This bench received that air itself; `false` means cited from firmware. */
+  verified: boolean;
+  verdict: "heard" | "detected" | "quiet" | "unsampled";
+  decoded: number;
+  hits: number;
+  visits: number;
+  /** Epoch-ms of the newest joined detection, null until one hit. */
+  last_hit: number | null;
+  /** The newest hit's level; null when it carried no measurement — never 0. */
+  last_rssi_dbm: number | null;
+}
+
 /**
  * The whole `GET /api/scan` answer: the table the survey loop has built.
  *
@@ -1750,6 +1777,11 @@ export interface SurveyView {
   /** For a scan run given a window: the Unix second it ends; `null` when the
    * run was started by hand with no `--seconds`. */
   until: number | null;
+  /** Every preset the two protocol crates publish, joined to `rows`. Optional
+   * because a daemon older than the field omits it; absence is not "no airs". */
+  presets?: SurveyPreset[];
+  /** The join rule and the quiet/unsampled caveat, quoted by the page. */
+  presets_note?: string;
 }
 
 /** What `POST /api/scan/start` and `/api/scan/stop` answer: the parked mode

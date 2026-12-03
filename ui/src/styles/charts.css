@@ -116,10 +116,14 @@
   border-radius: 0;
 }
 
+/* One line, one fact under a chart. It wraps at 2 lines at most; anything
+   longer belongs in the page's disclosure, not under a plot. */
 .chart-note {
   color: var(--dim);
   font-size: 11px;
+  line-height: 1.45;
   font-variant-numeric: tabular-nums;
+  max-width: 56ch;
 }
 
 .chart-empty {

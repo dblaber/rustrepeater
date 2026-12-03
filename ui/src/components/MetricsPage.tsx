@@ -15,8 +15,6 @@ import {
   Activity,
   AlertTriangle,
   ArrowDownUp,
-  Ban,
-  Gauge,
   Radio,
   ShieldCheck,
   Users,
@@ -64,8 +62,19 @@ const NOISE_WINDOWS: Array<[number, string]> = [
   [900, "15 min"],
 ];
 
-const PAGE_HELP =
-  "A chart and a total cannot disagree: every series is binned from the same minute counters. The condition panel has its own window in seconds and prints the window it was given. A movement spread over several quiet minutes lands in the minute the engine finally saw it; decoded counts where the decrypt happens and neighbours is a gauge, not a count. Nothing is persisted: a restart starts a new series.";
+const PAGE_HELP = (
+  <>
+    <p>
+      Every series is a delta of the same minute counters, so a chart and a total cannot
+      disagree. A move spread over quiet minutes lands in the minute the engine saw it.
+    </p>
+    <p>
+      <code>decoded</code> is counted where the decrypt happens; <code>neighbours</code> is a
+      gauge, not a delta. Nothing persists — a restart starts a new series. The condition
+      panel has its own window in seconds and prints it.
+    </p>
+  </>
+);
 
 /** Existing tokens only, and every legend key carries its own total: a series
  * is never identifiable by hue alone. */
@@ -184,7 +193,6 @@ export function MetricsPage() {
   // could not read is its own term, so the column height *is* the frame count.
   const heard = binMinutes(series, (i) => [series[i].mt, series[i].mc, series[i].crc]);
   const decoded = one((b) => b.decoded);
-  const crc = one((b) => b.crc);
   const txRelay = binMinutes(series, (i) => [
     series[i].relayed,
     Math.max(0, series[i].tx - series[i].relayed),
@@ -193,7 +201,6 @@ export function MetricsPage() {
   const unused = binMinutes(series, (i) => [series[i].dup, series[i].drop, series[i].errors]);
   const neighbours = one((b) => b.neighbours);
   const rxBySlot = slotSeries(series, order, "rx");
-  const txBySlot = slotSeries(series, order, "tx");
 
   const short = data && data.window.retained_minutes < data.window.minutes;
   const otherTx = summary ? Math.max(0, summary.tx - summary.relayed) : 0;
@@ -204,8 +211,8 @@ export function MetricsPage() {
         title="Metrics"
         summary={
           <>
-            One-minute buckets of the counters <code>ctl status</code> reports ·{" "}
-            <span className="mono">{span}</span>
+            One-minute buckets of the counters <code>ctl status</code> reports —
+            window <span className="mono">{span}</span>
           </>
         }
         help={PAGE_HELP}
@@ -226,7 +233,7 @@ export function MetricsPage() {
       </PageTitle>
 
       {data && summary ? (
-        <div className="stat-grid">
+        <div className="stat-grid four">
           <StatCard
             k="Frames"
             v={summary.frames.toLocaleString()}
@@ -254,18 +261,7 @@ export function MetricsPage() {
             tone="amber"
             icon={<ArrowDownUp size={13} />}
           />
-          <StatCard
-            k="Duplicates"
-            v={summary.dup.toLocaleString()}
-            n={`${summary.drop.toLocaleString()} dropped · ${summary.crc.toLocaleString()} CRC-failed · ${summary.errors.toLocaleString()} TX failures`}
-            icon={<Ban size={13} />}
-          />
-          <StatCard
-            k="Busiest minute"
-            v={`${summary.peak_frames_per_minute}/min`}
-            n={`${ms(summary.duty_ms)} of TX airtime in the window`}
-            icon={<Gauge size={13} />}
-          />
+
         </div>
       ) : null}
 
@@ -291,7 +287,7 @@ export function MetricsPage() {
       <div className="two-col">
         <ChartCard
           title="Frames per minute"
-          hint="three terms that sum to the frame count"
+          hint="mt + mc + crc"
         >
           <ColumnChart
             series={[
@@ -304,13 +300,13 @@ export function MetricsPage() {
             yLabel="frames"
           />
           <div className="chart-note">
-            <code>frames == mt + mc + crc</code>, which is why a MeshCore frame appears once and a
-            CRC failure is not counted as an airframe. Repeats are counted, because the engine
-            counts hearings: a frame three repeaters copy arrives three times.
+            <code>frames == mt + mc + crc</code> · peak {summary?.peak_frames_per_minute ?? 0}/min ·{" "}
+            {summary?.crc.toLocaleString() ?? 0} CRC-failed, not counted as an airframe. Repeats are
+            counted.
           </div>
         </ChartCard>
 
-        <ChartCard title="Opened by an armed channel" hint="the only counter driven by the decoder">
+        <ChartCard title="Opened by an armed channel" hint="decoder-driven">
           <ColumnChart
             series={[{ name: "decrypted", color: TEAL, values: decoded.columns.map((c) => c[0]) }]}
             bins={decoded.bins}
@@ -318,15 +314,14 @@ export function MetricsPage() {
             yLabel="frames"
           />
           <div className="chart-note">
-            A Meshtastic frame whose PSK we hold, or a MeshCore group text whose MAC checks.
-            Repeats decrypt again, so this tracks hearings too — {summary?.decoded.toLocaleString()}{" "}
-            of {summary?.frames.toLocaleString()} frames in the window.
+            {summary?.decoded.toLocaleString() ?? 0} of {summary?.frames.toLocaleString() ?? 0} frames
+            · repeats decrypt again.
           </div>
         </ChartCard>
       </div>
 
       <div className="two-col">
-        <ChartCard title="RX per slot" hint={`${order.length} slot(s), plan order`}>
+        <ChartCard title="RX per slot" hint={`${order.length} slot(s)`}>
           {order.length === 0 ? (
             <div className="chart-empty">No slots armed.</div>
           ) : (
@@ -338,24 +333,6 @@ export function MetricsPage() {
             />
           )}
         </ChartCard>
-
-        <ChartCard
-          title="Frames the PHY could not read"
-          hint="the third term, on its own scale"
-        >
-          <ColumnChart
-            series={[{ name: "CRC / header failed", color: RED, values: crc.columns.map((c) => c[0]) }]}
-            bins={crc.bins}
-            minutesPerColumn={crc.minutesPerColumn}
-            yLabel="frames"
-          />
-          <div className="chart-note">
-            {crc.columns.reduce((a, c) => a + c[0], 0).toLocaleString()} in the window, drawn again
-            here because on a busy hour that term is a few pixels tall in the stack above. These are
-            mostly the noise floor of a slot: the RSSI histograms below include them, because a
-            failed read is still a measurement.
-          </div>
-        </ChartCard>
       </div>
 
       <div className="section-title">
@@ -365,7 +342,7 @@ export function MetricsPage() {
       </div>
 
       <div className="two-col">
-        <ChartCard title="Transmits per minute" hint="relayed, plus adverts and operator sends">
+        <ChartCard title="Transmits per minute" hint="relayed + adverts">
           <ColumnChart
             series={[
               { name: "relayed", color: TEAL, values: txRelay.columns.map((c) => c[0]), stack: true },
@@ -381,13 +358,13 @@ export function MetricsPage() {
             yLabel="transmits"
           />
           <div className="chart-note">
-            A transmit is one burst that left the chip. The <code>on air</code> log line beside it
-            carries <code>mode=</code> and <code>irq=</code>: <code>irq=0x0000</code> there means a
+            {summary?.tx.toLocaleString() ?? 0} transmits · {summary?.relayed.toLocaleString() ?? 0} relayed ·{" "}
+            {otherTx.toLocaleString()} advert or send. <code>irq=0</code> in a log line means a
             transmit that never happened.
           </div>
         </ChartCard>
 
-        <ChartCard title="TX airtime charged" hint="what the duty meter spent, per column">
+        <ChartCard title="TX airtime charged" hint="what duty spent">
           <ColumnChart
             series={[{ name: "airtime", color: AMBER, values: duty.columns.map((c) => c[0]) }]}
             bins={duty.bins}
@@ -395,25 +372,12 @@ export function MetricsPage() {
             yLabel="ms"
           />
           <div className="chart-note">
-            The enforced sliding window right now holds {ms(data?.duty.used_ms ?? 0)} of{" "}
-            {ms(data?.duty.budget_ms ?? 0)} ({dutyPct(data?.duty.used_ms ?? 0, data?.duty.budget_ms ?? 0)}
-            ) — that is the daemon's regulatory window, not this chart's window.
+            the daemon&rsquo;s duty window now holds {ms(data?.duty.used_ms ?? 0)} of{" "}
+            {ms(data?.duty.budget_ms ?? 0)} (
+            {dutyPct(data?.duty.used_ms ?? 0, data?.duty.budget_ms ?? 0)}).
           </div>
         </ChartCard>
       </div>
-
-      <ChartCard title="TX per slot" hint={`${order.length} slot(s), plan order`}>
-        {order.length === 0 ? (
-          <div className="chart-empty">No slots armed.</div>
-        ) : (
-          <ColumnChart
-            series={txBySlot.series}
-            bins={txBySlot.bins}
-            minutesPerColumn={txBySlot.minutesPerColumn}
-            yLabel="tx"
-          />
-        )}
-      </ChartCard>
 
       <div className="section-title">
         <h2>Why a chart is quiet</h2>
@@ -422,7 +386,7 @@ export function MetricsPage() {
       </div>
 
       <div className="two-col">
-        <ChartCard title="Heard, not repeated" hint="stacked · three reasons a frame stopped here">
+        <ChartCard title="Heard, not repeated" hint="why a frame stopped">
           <ColumnChart
             series={[
               {
@@ -444,12 +408,12 @@ export function MetricsPage() {
             yLabel="frames"
           />
           <div className="chart-note">
-            A duplicate is the loop guard working: we heard a frame whose packet hash we already
-            hold — including our own copy coming back.
+            {summary?.dup.toLocaleString() ?? 0} duplicates, {summary?.drop.toLocaleString() ?? 0}{" "}
+            dropped, {summary?.errors.toLocaleString() ?? 0} TX failures.
           </div>
         </ChartCard>
 
-        <ChartCard title="Neighbours known" hint="a gauge — the count at the end of each minute">
+        <ChartCard title="Neighbours known" hint="a gauge, end of each minute">
           <StepChart
             values={neighbours.columns.map((c) => c[0])}
             bins={neighbours.bins}
@@ -457,8 +421,7 @@ export function MetricsPage() {
             minutesPerColumn={neighbours.minutesPerColumn}
           />
           <div className="chart-note">
-            Names and node ids this run has heard, not a count of events. A node that goes quiet is
-            still in the number until the run forgets it.
+            the count at the end of each minute — not a count of events.
           </div>
         </ChartCard>
       </div>
@@ -493,28 +456,19 @@ export function MetricsPage() {
                     <div className="hist-label">{s.protocol}</div>
                   </td>
                   <td className="mono">
-                    {freqMHz(s.freq_hz)} MHz · SF{s.sf}/
-                    {s.bw_khz === 62 ? "62.5" : s.bw_khz}k · CR{s.cr} · sw 0x
-                    {s.sync_word.toString(16).toUpperCase()}
+                    {freqMHz(s.freq_hz)} MHz · SF{s.sf}/{s.bw_khz === 62 ? "62.5" : s.bw_khz}k · CR{s.cr} · sw 0x
+                    {s.sync_word.toString(16).toUpperCase().padStart(4, "0")}
                     <div className="hist-label">
                       dwell {ms(s.dwell_ms)} · duty {ms(s.duty_used_ms)} / {ms(s.duty_budget_ms)}
                     </div>
-                    <div className="hist-label">
+                    <div className="hist-label" title={s.role ? `role source: ${s.role_source ?? "not reported"}` : undefined}>
                       {s.role ? (
                         <>
                           role <b>{s.role.replace(/_/g, " ")}</b>
-                          {s.role_source === "relay"
-                            ? " — takes [relay] role; the window is drawn from it"
-                            : s.role_source === "slot"
-                              ? " — this slot’s own role key"
-                              : // A role with no provenance is still the role in force, but
-                                // the page may not name a source the daemon did not answer.
-                                " — source not reported"}
+                          {s.role_source === "slot" ? " (slot)" : ""}
                         </>
                       ) : (
-                        // MeshCore answers no role, so the row says what that air is
-                        // instead of printing the Meshtastic default it ignores.
-                        "no device role — MeshCore’s forward delay is [mc_relay]"
+                        "no role — MeshCore delay is [mc_relay]"
                       )}
                     </div>
                   </td>
@@ -560,7 +514,7 @@ export function MetricsPage() {
 
       <div className="section-title">
         <h2>Channel condition</h2>
-        <span className="hist-label">how loud the air is · GET /api/noise</span>
+        <span className="hist-label">how loud the air is</span>
         <span className="rule" />
         <div className="window-pick" role="group" aria-label="condition window">
           {NOISE_WINDOWS.map(([s, label]) => (
@@ -576,6 +530,10 @@ export function MetricsPage() {
           ))}
         </div>
       </div>
+      <p className="n metrics-note">
+        Floor, inter-frame gaps and channel use, as the scan loop measured them — its own window,
+        printed by the panel.
+      </p>
 
       <NoisePanel
         data={noise.data}

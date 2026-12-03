@@ -222,7 +222,22 @@ export function SlotsPage() {
       if (!alive || !d) return;
       const fromFile = d.slots.map((s) => ({ ...s.draft }));
       setFileDrafts(fromFile);
-      const stored = loadStoredDrafts();
+      // A "Use in a slot" click on /scan writes one draft here: the key is a
+      // request to seed the editor with that air, never a silent overwrite of a
+      // plan the operator typed, so it wins once and is cleared.
+      let seeded: SlotDraft[] | null = null;
+      try {
+        const raw = window.localStorage.getItem("rustrepeater.slots.prefill");
+        if (raw) {
+          window.localStorage.removeItem("rustrepeater.slots.prefill");
+          const parsed: unknown = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) seeded = parsed as SlotDraft[];
+        }
+      } catch {
+        // A malformed prefill is the browser's own paste, not a fault worth a
+        // page: the file's rows answer instead.
+      }
+      const stored = seeded ?? loadStoredDrafts();
       if (stored && stored.length > 0) {
         setDrafts(stored);
         setDraftOrigin("storage");
@@ -529,9 +544,7 @@ export function SlotsPage() {
         <section className="starters" aria-label="start from a common plan">
           <div className="section-title"><h2>Start from</h2><span className="rule" /></div>
           <p className="n" style={{ marginTop: 4 }}>
-            One click fills the slots below with a common plan — nothing is written
-            until you press Apply. Each button comes from the daemon, so a click can
-            never build a plan this file cannot run.
+            One click fills the slots below. Nothing is written until Apply.
           </p>
           <div className="starter-row">
             {data!.starters!.map((st) => (

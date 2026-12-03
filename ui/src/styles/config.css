@@ -1,0 +1,53 @@
+/* The config page — components/ConfigPage.tsx.
+ *
+ * Two blocks only: a fact list (`Row`) and the tables under it. Nothing here
+ * invents a colour; every token comes from styles.css.
+ */
+
+/* One fact per line, a fixed label column, and the value on one left edge down
+ * the card. `space-between` pinned each value to the card's right edge — a
+ * 13-row block with the values a page away from their labels. */
+.cfg-row {
+  display: grid;
+  grid-template-columns: minmax(9rem, 14rem) minmax(0, 1fr);
+  gap: 4px 16px;
+  align-items: baseline;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.cfg-row:last-child {
+  border-bottom: 0;
+}
+
+.cfg-k {
+  color: var(--muted);
+  font-size: 13px;
+  min-width: 0;
+}
+
+/* A value can be long (a state path, a relay summary), so it wraps instead of
+   pushing the row wider than the card. */
+.cfg-v {
+  color: var(--text);
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cfg-v.mono {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+/* Below ~620 px the label column is dropped: two short columns in a card that
+   narrow leave the value three words wide. */
+@media (max-width: 620px) {
+  .cfg-row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+  .cfg-k {
+    font-size: 11.5px;
+  }
+}

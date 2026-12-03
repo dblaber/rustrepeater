@@ -55,7 +55,158 @@ use crate::server;
 /// loop starts the survey; the rows accumulate from empty.
 pub async fn scan(State(api): State<Arc<Api>>) -> Response {
     let view = api.shared.survey_view();
-    Json(json!({ "ok": true, "data": view })).into_response()
+    let (presets, presets_note) = preset_view(&view.rows);
+    let mut data = json!(view);
+    data["presets"] = json!(presets);
+    data["presets_note"] = json!(presets_note);
+    Json(json!({ "ok": true, "data": data })).into_response()
+}
+
+/// The join rule, in the answer itself, because a `quiet` row is a fact about
+/// this run's sampling and nothing else.
+const PRESETS_NOTE: &str = "A survey row belongs to a preset when it was probed under that protocol's sync \
+ word, with the preset's SF and bandwidth, at a frequency within ±bw/2 of the preset's centre — \
+ the skirt CAD detects through (fact 44). `heard` means a frame decoded there, `detected` means CAD \
+ saw something and nothing opened, `quiet` means this run visited it and detected nothing, and \
+ `unsampled` means it has not been visited yet. Quiet and unsampled are this run's sampling, never \
+ proof that a preset is unused.";
+
+/// The one preset table as the API serves it: protocol, id, label and the four
+/// physical fields.
+struct Air {
+    protocol: &'static str,
+    id: &'static str,
+    label: &'static str,
+    freq_hz: u32,
+    bw_khz: u32,
+    sf: u8,
+    cr: u8,
+    region: &'static str,
+    verified: bool,
+}
+
+fn airs() -> Vec<Air> {
+    let mt = rr_meshtastic::presets::presets().into_iter().map(|p| Air {
+        protocol: p.protocol,
+        id: p.id,
+        label: p.label,
+        freq_hz: p.freq_hz,
+        bw_khz: p.bw_khz,
+        sf: p.sf,
+        cr: p.cr,
+        region: p.region,
+        verified: p.verified,
+    });
+    let mc = rr_meshcore::presets::presets().into_iter().map(|p| Air {
+        protocol: p.protocol,
+        id: p.id,
+        label: p.label,
+        freq_hz: p.freq_hz,
+        bw_khz: p.bw_khz,
+        sf: p.sf,
+        cr: p.cr,
+        region: p.region,
+        verified: p.verified,
+    });
+    mt.chain(mc).collect()
+}
+
+/// Every preset, annotated with what this run has heard there.
+///
+/// The join is deliberately the *detection* skirt and not equality: a coarse
+/// grid point can sit a half step off an air and still detect it (fact 44), so
+/// requiring an exact centre would hide exactly the airs this page exists to
+/// find. A row that decoded is `heard` wherever its centre landed.
+fn preset_view(rows: &[server::SurveyRow]) -> (Vec<Value>, &'static str) {
+    let mut out: Vec<(u8, u64, u64, Value)> = Vec::with_capacity(64);
+    for p in airs() {
+        let skirt = i64::from(p.bw_khz) * 500;
+        let mut decoded = 0u64;
+        let mut hits = 0u64;
+        let mut visits = 0u64;
+        let mut last_hit: Option<u64> = None;
+        let mut level: Option<(u64, i16)> = None;
+        for r in rows {
+            if r.kind != p.protocol || r.sf != p.sf || r.bw_khz != p.bw_khz {
+                continue;
+            }
+            if (i64::from(r.freq_hz) - i64::from(p.freq_hz)).unsigned_abs() as i64 > skirt {
+                continue;
+            }
+            decoded += r.decoded;
+            hits += r.hits;
+            visits += r.visits;
+            if let Some(t) = r.last_hit {
+                if last_hit.is_none_or(|prev| t >= prev) {
+                    last_hit = Some(t);
+                    // The newest hit's own level, never carried over from the hit
+                    // before it: a hit with no measurement is not a 0 dBm sample.
+                    level = r.last_rssi_dbm.map(|v| (t, v));
+                }
+            }
+        }
+        let verdict = if decoded > 0 {
+            "heard"
+        } else if hits > 0 {
+            "detected"
+        } else if visits > 0 {
+            "quiet"
+        } else {
+            "unsampled"
+        };
+        let (last_hit, last_rssi) = match (last_hit, level) {
+            (_, Some((_, v))) => (last_hit, Some(v)),
+            (t, None) => (t, None),
+        };
+        let entry = json!({
+            "protocol": p.protocol,
+            "id": p.id,
+            "label": p.label,
+            "freq_hz": p.freq_hz,
+            "bw_khz": p.bw_khz,
+            "sf": p.sf,
+            "cr": p.cr,
+            "region": p.region,
+            "verified": p.verified,
+            "verdict": verdict,
+            "decoded": decoded,
+            "hits": hits,
+            "visits": visits,
+            "last_hit": last_hit,
+            "last_rssi_dbm": last_rssi,
+        });
+        // Heard first: rank 0 is the row that decoded. Then hits, decoded, and
+        // finally the physical order so the list cannot shuffle between polls.
+        let rank = match verdict {
+            "heard" => 0u8,
+            "detected" => 1,
+            "quiet" => 2,
+            _ => 3,
+        };
+        out.push((rank, decoded, hits, entry));
+    }
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then_with(|| {
+                let x = &a.3;
+                let y = &b.3;
+                let k = |v: &Value| {
+                    (
+                        v["freq_hz"].as_u64().unwrap_or(0),
+                        v["sf"].as_u64().unwrap_or(0),
+                        v["bw_khz"].as_u64().unwrap_or(0),
+                        v["id"].as_str().unwrap_or("").to_string(),
+                    )
+                };
+                k(x).cmp(&k(y))
+            })
+    });
+    (
+        out.into_iter().map(|(_, _, _, v)| v).collect(),
+        PRESETS_NOTE,
+    )
 }
 
 /// What a scan-start request may name. Every field is optional: an empty body
@@ -871,6 +1022,90 @@ listen = \"127.0.0.1:0\"
             api.shared.take_restart(),
             Some(crate::restart::Target::Mode("run".into())),
             "the window must not survive into the resumed run"
+        );
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    fn row(
+        freq_hz: u32,
+        sf: u8,
+        bw_khz: u32,
+        kind: &str,
+        visits: u64,
+        hits: u64,
+        decoded: u64,
+    ) -> server::SurveyRow {
+        server::SurveyRow {
+            freq_hz,
+            sf,
+            bw_khz,
+            kind: kind.to_string(),
+            visits,
+            hits,
+            decoded,
+            crc_err: 0,
+            hdr_err: 0,
+            timeouts: 0,
+            first_hit: None,
+            last_hit: if hits > 0 { Some(1_000) } else { None },
+            last_rssi_dbm: if hits > 0 { Some(-20) } else { None },
+        }
+    }
+
+    fn find<'a>(rows: &'a [Value], id: &str) -> &'a Value {
+        rows.iter()
+            .find(|r| r["id"] == id)
+            .expect("preset id is in the table")
+    }
+
+    #[test]
+    fn the_skirt_is_inclusive_and_the_wrong_sf_never_joins() {
+        // longfast-us is 906.875 MHz SF11/250. Its skirt is ±125 kHz, so 906.75
+        // (250 kHz away is out) — 906.75 is 125 kHz below and joins; 906.625
+        // (250 kHz away) does not.
+        let rows = vec![
+            row(906_750_000, 11, 250, "meshtastic", 4, 2, 0), // inside (±125 kHz)
+            row(907_000_000, 11, 250, "meshtastic", 4, 1, 1), // inside (+125 kHz) and decoded
+            row(907_125_000, 11, 250, "meshtastic", 9, 9, 9), // exactly 250 kHz: outside
+            row(906_875_000, 7, 250, "meshtastic", 9, 9, 9),  // right freq, wrong SF
+            row(906_875_000, 11, 250, "meshcore", 9, 9, 9),   // right freq, wrong sync/kind
+        ];
+        let (view, _) = preset_view(&rows);
+        let p = find(&view, "longfast-us");
+        assert_eq!(p["verdict"], "heard");
+        assert_eq!(p["decoded"], 1);
+        assert_eq!(p["hits"], 3, "two joining rows summed");
+        assert_eq!(p["visits"], 8);
+    }
+
+    #[test]
+    fn the_verdict_ladder_and_the_order() {
+        let rows = vec![row(906_875_000, 11, 250, "meshtastic", 3, 2, 0)];
+        let (view, note) = preset_view(&rows);
+        let p = find(&view, "longfast-us");
+        assert_eq!(p["verdict"], "detected");
+        assert!(note.contains("never") && note.contains("skirt"));
+        // The detected row leads the whole table: everything after it is quiet
+        // or unsampled (`detected` beats both), and the list is ordered
+        // heard -> detected -> quiet -> unsampled.
+        assert_eq!(view[0]["id"], "longfast-us");
+        let rank = |v: &str| match v {
+            "heard" => 0,
+            "detected" => 1,
+            "quiet" => 2,
+            _ => 3,
+        };
+        let ranks: Vec<u8> = view
+            .iter()
+            .map(|r| rank(r["verdict"].as_str().unwrap()))
+            .collect();
+        assert!(
+            ranks.windows(2).all(|w| w[0] <= w[1]),
+            "order is by verdict rank"
         );
     }
 }

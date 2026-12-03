@@ -66,6 +66,10 @@ pub const ROUTES: &[(&str, Method)] = &[
     // and the process re-execs itself with the same argv. The request itself
     // never kills the process.
     ("/api/restart", Method::POST),
+    // The run's mode: RX only <-> relaying, parked like `restart` because a mode
+    // switch is a re-exec, not a radio command. A scan run and a fabric member
+    // refuse it, and the answer names which.
+    ("/api/mode", Method::POST),
     ("/api/events", Method::GET),
     // The snoop ring (structured per-frame capture, its own cursor) as a page
     // and as a stream, and the per-minute metric buckets. Readers only, like
@@ -335,6 +339,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/send", post(send))
         .route("/shutdown", post(shutdown))
         .route("/restart", post(restart))
+        .route("/mode", post(mode))
         .route("/events", get(live::events))
         // The snoop ring: every heard frame as fields. Two routes, because the
         // page and the stream answer different questions (see
@@ -743,6 +748,24 @@ async fn shutdown(State(api): State<Arc<Api>>) -> Response {
 /// kills the process.
 async fn restart(State(api): State<Arc<Api>>) -> Response {
     reply(server::dispatch(&api.shared, json!({"cmd": "restart"})))
+}
+
+/// `POST /api/mode` — park a mode switch (`monitor` <-> `run`). Like `restart`
+/// this never touches the radio: the loop leaves at the top of its next
+/// iteration, flushes state, says good-bye on the bus and re-execs as the mode
+/// asked for. A scan run refuses (stop it first) and a fabric refuses (one
+/// process, many radios).
+async fn mode(State(api): State<Arc<Api>>, body: Bytes) -> Response {
+    // An absent or malformed body is not a panic and not a silent `monitor`: the
+    // dispatch's own `target` refusal names what it wanted.
+    let target = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("target").cloned())
+        .unwrap_or(Value::Null);
+    reply(server::dispatch(
+        &api.shared,
+        json!({"cmd": "mode", "target": target}),
+    ))
 }
 
 #[cfg(test)]

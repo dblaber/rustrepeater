@@ -190,6 +190,10 @@ pub async fn get_config(State(api): State<Arc<Api>>) -> Response {
             "source": null,
             "note": "this run was not started from a config file",
             "config": summary(cfg),
+            "effective": {
+                "run_mode": api.shared.mode_name(),
+                "monitor_only": api.shared.is_monitor(),
+            },
         }}))
         .into_response();
     };
@@ -211,6 +215,13 @@ pub async fn get_config(State(api): State<Arc<Api>>) -> Response {
                 .into_response()
         }
     };
+    // `run_mode`/`monitor_only` are the run's facts, not the file's: this
+    // handler is what knows which runs exist, so it states them beside the
+    // summary rather than inside `summary(cfg)` — a function that only ever
+    // sees a config cannot honestly answer what mode is running.
+    let mut effective = summary(cfg);
+    effective["run_mode"] = json!(api.shared.mode_name());
+    effective["monitor_only"] = json!(api.shared.is_monitor());
     Json(json!({
         "ok": true,
         "data": {
@@ -218,7 +229,7 @@ pub async fn get_config(State(api): State<Arc<Api>>) -> Response {
             "matches_running": api.running_text.as_deref() == Some(text.as_str()),
             "redacted": redacted,
             "config": shown,
-            "effective": summary(cfg),
+            "effective": effective,
         }
     }))
     .into_response()
@@ -401,7 +412,6 @@ pub fn summary(cfg: &Config) -> Value {
         "device": {"name": cfg.device.name, "node_id": cfg.node_id().map(|id| format!("{id:08X}"))},
         "radios": cfg.radios().iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
         "fabric": cfg.is_fabric(),
-        "monitor_only": false,
         "scan": cfg.relay.scan,
         "role": cfg.relay.role,
         // The picker's rows for a slot's `role`, so the page lists what the daemon
@@ -415,11 +425,21 @@ pub fn summary(cfg: &Config) -> Value {
         "lbt": cfg.relay.lbt,
         "lbt_force_ms": cfg.relay.lbt_force_ms,
         "rx_timeout_s": cfg.relay.rx_timeout_s,
-        "duty": {"window_s": window_s, "budget_pct": budget_pct},
-        "coverage": {"cycle_ms": cov.cycle_ms, "frame_bytes": DWELL_FRAME_BYTES},
+        // Seconds, not the `Duration` Debug shape: `{"secs":3600,"nanos":0}` is a
+        // Rust type leaking into a contract, and the page printed it verbatim.
+        "duty": {"window_s": window_s.as_secs(), "budget_pct": budget_pct},
+        // One decimal: a derived model number printed to 13 decimals reads as a
+        // broken field, not a precise one.
+        "coverage": {
+            "cycle_ms": cov.cycle_ms,
+            "frame_bytes": DWELL_FRAME_BYTES,
+        },
         "cad": {
             "symbols": cad.symbols,
-            "cycle_ms": (cad.cycle_ms * 10.0).round() / 10.0,
+            // One decimal, in f64: `cad.cycle_ms` is f32, and rounding *in f32*
+            // hands back the nearest f32 to 53.8 — which json! prints as
+            // `53.79999923706055` again. The cast is what makes the digit real.
+            "cycle_ms": (f64::from(cad.cycle_ms) * 10.0).round() / 10.0,
             "shortest_preamble_ms": (cad.preamble_ms * 10.0).round() / 10.0,
             "fits": cad.fits,
             "report": cad.report(),
@@ -629,6 +649,12 @@ pub async fn effective(State(api): State<Arc<Api>>) -> Json<Value> {
 
 pub(crate) fn effective_payload(api: &Api) -> Value {
     let mut data = summary(&api.running);
+    // The file cannot know the mode — a config file is identical whether it is
+    // run as `run` or `monitor`. This is the *run's* fact, stated from the one
+    // place that knows it, and both forms of it come from the same accessor so
+    // they cannot disagree.
+    data["run_mode"] = json!(api.shared.mode_name());
+    data["monitor_only"] = json!(api.shared.is_monitor());
     // Parse-only on purpose: this only has to name and hash what the file says,
     // so a hand edit that would fail `validate` still shows its rows instead of
     // hiding them behind the run's older table.

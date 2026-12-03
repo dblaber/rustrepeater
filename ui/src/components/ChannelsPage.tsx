@@ -652,8 +652,8 @@ export function ChannelsPage() {
       <footer className="page-foot">
         <Info size={13} />
         <span>
-          every action here is POST /api/config/channels with an action of set, rename or remove · it writes the file and never
-          the radio · restart to bind what it wrote
+          Every action here is <code>POST /api/config/channels</code> with an action of set, rename or
+          remove. It writes the file, never the radio — restart to bind what it wrote.
         </span>
       </footer>
     </>
@@ -683,7 +683,7 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
     <section className="card pad" aria-label="published default keys">
       <div className="section-title">
         <h2>Published default keys</h2>
-        <span className="hist-label">armed for receive only</span>
+        <span className="hist-label">RX only</span>
         <span className="rule" />
         <span className={armed ? "badge teal" : "badge dim"}>
           {armed ? <ShieldCheck size={11} /> : <CircleSlash size={11} />}
@@ -691,8 +691,8 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
         </span>
       </div>
       <p className="n" style={{ marginTop: 10 }}>
-        These keys ship inside the firmware itself. They are not rows of the file’s table:{" "}
-        <code>[relay] default_channel</code> switches them, and a transmit never signs with one.
+        Firmware's own keys, not rows of your file. <code>[relay] default_channel</code> switches
+        them; nothing transmits with one.
       </p>
 
       {!armed ? (
@@ -736,7 +736,10 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
                       ) : null}
                     </td>
                     <td>
-                      <span className="hist-label">{row.note}</span>
+                      {/* A sentence, not a label: `.hist-label` uppercases and
+                          letter-spaces, which turns prose into a shouted
+                          caption. The one-word caveat keeps that face. */}
+                      <span>{row.note}</span>
                       <div style={{ marginTop: 6 }}>
                         <span className="badge dim" title="engine::mc_send and mt_send sign with the file’s row, never with a published key">
                           receive only
@@ -748,15 +751,16 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
               </tbody>
             </table>
           </div>
-          <p className="n" style={{ marginTop: 10 }}>
-            The two rows are not the same promise. A <b>Meshtastic</b> channel hash is derived from
-            the key <b>and</b> the channel name, and the name never travels, so this key is tried
-            against any hash nothing else covers. A <b>MeshCore</b> hash is the first byte of
-            <code> sha256(secret)</code>, so that row answers exactly one hash —{" "}
-            {value.meshcore ? <code>0x{value.meshcore.hash}</code> : "not armed"} — and nothing
-            else. A frame neither opens is a channel whose key this daemon does not hold, and the
-            snoop feed says so.
-          </p>
+          <details className="inline-help">
+            <summary>How the two default keys differ</summary>
+            <p className="n">
+              A <b>Meshtastic</b> hash is derived from key <b>and</b> channel name, so the key is
+              tried against any hash nothing else covers. A <b>MeshCore</b> hash is{" "}
+              <code>sha256(secret)[0]</code>, so it answers exactly one hash (
+              {value.meshcore ? <code>0x{value.meshcore.hash}</code> : "not armed"}). A frame
+              neither opens belongs to a key this daemon does not hold, and the snoop feed says so.
+            </p>
+          </details>
         </>
       )}
     </section>

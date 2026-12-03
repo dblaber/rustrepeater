@@ -3,7 +3,8 @@ import { LayoutDashboard, ScrollText, Users, Send, Layers, KeyRound, Settings, L
 import { useEvents } from "./hooks/useEvents";
 import { useRoute } from "./router";
 import { useToken } from "./context/TokenContext";
-import type { AuthApi } from "./authStore";
+import { gateOpen, observeNeeded } from "./authStore";
+import { get } from "./api";
 import { Dashboard } from "./components/Dashboard";
 import { EventsConsole } from "./components/EventsConsole";
 import { SnoopPage } from "./components/SnoopPage";
@@ -15,6 +16,7 @@ import { TxPage } from "./components/TxPage";
 import { SlotsPage } from "./components/SlotsPage";
 import { ChannelsPage } from "./components/ChannelsPage";
 import { ConfigPage } from "./components/ConfigPage";
+import { RunControls } from "./components/RunControls";
 
 type NavTarget =
   | "/"
@@ -57,10 +59,8 @@ function AuthGate({ onSave }: { onSave: () => void }) {
         <img src="/favicon.svg" alt="" className="auth-logo" />
         <h1>Connect to rustrepeater</h1>
         <p className="n">
-          This daemon's credential is its <b>admin password</b>, sent as HTTP Basic with user{" "}
-          <code>admin</code>. It is kept in this browser tab only — closing the tab forgets it — and
-          goes nowhere but this daemon. A <b>bearer token</b> (<code>[web] token</code>) works here
-          too, and is kept between visits.
+          <b>Admin password</b> (user <code>admin</code>) or a <b>bearer token</b> from{" "}
+          <code>[web]</code>. The password lives in this tab only; the token between visits.
         </p>
         <form
           className="auth-form"
@@ -110,7 +110,7 @@ function AuthGate({ onSave }: { onSave: () => void }) {
         {auth.hasCredential() ? (
           <div className="auth-held">
             <span className="auth-held-badge">
-              held: {auth.hasPassword ? "admin password (this tab)" : "bearer token"}
+              held: {auth.hasPassword ? "admin password" : "bearer token"}
               {auth.token ? " + bearer token" : ""}
             </span>
             <button
@@ -136,12 +136,39 @@ function Shell() {
   const { status } = useEvents();
   const auth = useToken();
   const [denied, setDenied] = useState(auth.isDenied());
+  /** The dialog was closed by its own Connect button; only the shell knows that,
+   * and only until the daemon refuses again. */
+  const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
-    const fire = () => setDenied(true);
+    const fire = () => {
+      setDenied(true);
+      setDismissed(false);
+    };
     window.addEventListener("rr:unauthorized", fire);
     return () => window.removeEventListener("rr:unauthorized", fire);
   }, []);
+
+  // Ask the daemon once, on every credential change, whether it wants a
+  // credential at all. `/api/config/effective` carries `authenticated` (the
+  // listener's own `has_credential()`); an armed listener answers 401 to this
+  // fetch, which is the same answer the gate exists for.
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      try {
+        const eff = await get<{ authenticated?: boolean }>("/api/config/effective", auth.token);
+        if (live) observeNeeded(eff?.authenticated !== false);
+      } catch {
+        // A 401 already recorded itself through `noteUnauthorized`; anything
+        // else (`[web]` absent → this page is a static bundle with no API) leaves
+        // the fact unmeasured, and an unmeasured fact is not a verdict.
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [auth.token, auth]);
 
   const nav = useMemo(() => NAV, []);
 
@@ -163,6 +190,10 @@ function Shell() {
 
   const dotClass = status === "live" ? "live" : status === "offline" ? "offline" : "";
   const dotLabel = status === "live" ? "live" : status === "offline" ? "reconnecting" : "connecting";
+  // The gate's condition is measured, not remembered from one mount: an
+  // `authenticated: false` listener never blocked, so closing the gate is the
+  // daemon's answer and `dismissed` only covers the window before it lands.
+  const blocking = !dismissed && (denied || gateOpen(auth));
 
   return (
     <div className="app">
@@ -188,12 +219,15 @@ function Shell() {
             </button>
           ))}
         </nav>
+        <RunControls />
         <div className="sidebar-foot">
           <div className="meta live-dot">
             <span className={`live-dot ${dotClass}`}><span className="pulse" /></span>
             <span>{dotLabel}</span>
           </div>
-          <div className="version">{credentialLabel(auth)}</div>
+          {/* The credential kind is not printed here: the gate and this sidebar's
+              own Forget button are the places that say what is held, and a
+              second copy in the footer was the redundant one. */}
           {auth.hasCredential() ? (
             <button
               type="button"
@@ -216,25 +250,17 @@ function Shell() {
         <div className="main-inner">{page}</div>
       </main>
 
-      {denied || auth.isDenied() || !auth.hasCredential() ? (
-        <AuthGate onSave={() => setDenied(false)} />
+      {blocking ? (
+        <AuthGate
+          onSave={() => {
+            setDenied(false);
+            setDismissed(true);
+          }}
+        />
       ) : null}
     </div>
   );
 }
-
-/**
- * What this browser holds, in the line an operator reads before debugging a 401.
- * Kind and count only — never a value. It separates "wrong credential" from
- * "nothing typed yet", which are different problems with different fixes.
- */
-function credentialLabel(api: AuthApi): string {
-  if (api.hasPassword && api.token) return "password + token in browser";
-  if (api.hasPassword) return "admin password in this tab";
-  if (api.token) return "token in browser";
-  return "no credential";
-}
-
 export default function App() {
   return <Shell />;
 }

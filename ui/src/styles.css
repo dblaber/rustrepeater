@@ -66,8 +66,8 @@ input:focus-visible {
   flex-direction: column;
   border-right: 1px solid var(--border);
   background: #0e141f;
-  padding: 18px 14px 14px;
-  gap: 18px;
+  padding: 14px 14px 10px;
+  gap: 12px;
 }
 
 .brand { display: flex; align-items: center; gap: 11px; padding: 2px 6px 0; }
@@ -76,9 +76,25 @@ input:focus-visible {
 .brand .wordmark b { display: block; font-size: 15px; letter-spacing: 0.01em; }
 .brand .wordmark span { color: var(--dim); font-size: 10.5px; letter-spacing: 0.14em; text-transform: uppercase; }
 
-/* Seven sections at 44 px each do not fit a short window, and the sidebar
-   cannot scroll: the nav scrolls on its own so no section is unreachable. */
-.nav { display: flex; flex-direction: column; gap: 3px; min-height: 0; overflow-y: auto; }
+/* Eleven sections at 44 px each do not fit a short window, and the sidebar
+   cannot scroll as a whole: the nav scrolls on its own so no section is
+   unreachable. The scrollbar is thin and visible on purpose — a hidden one
+   leaves a clipped item looking like a layout bug, which this bench hit at
+   900 px on Metrics. */
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  padding-right: 4px;
+  margin-right: -4px;
+}
+.nav::-webkit-scrollbar { width: 6px; }
+.nav::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+.nav::-webkit-scrollbar-track { background: transparent; }
 .nav-link {
   display: flex; align-items: center; gap: 11px;
   padding: 10px 12px; min-height: 44px; border-radius: 10px;
@@ -116,33 +132,76 @@ input:focus-visible {
 
 .page-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .page-head h1 { margin: 0; font-size: 22px; letter-spacing: -0.015em; }
-.page-head .sub { color: var(--muted); font-size: 13px; margin-top: 3px; max-width: 65ch; }
+.page-head .sub { color: var(--muted); font-size: 13px; margin-top: 4px; max-width: 65ch; }
+
+/* The heading and its disclosure share one baseline line. */
+.ph-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* Closed, the disclosure is a pill beside the title. Open, it takes the full
+   line and the body sits under the heading — instead of being pinned into the
+   narrow column beside it. */
+.ph-title .page-help { flex: none; }
+.ph-title .page-help[open] { flex: 1 1 100%; }
 
 /* The head is a title/summary column plus controls. Allowing the column to
    shrink keeps a long summary wrapping instead of pushing the controls out. */
-.page-head > div:first-child { min-width: 0; }
+/* The column keeps a real minimum: without it a control cluster on the right
+   squeezes the summary until a word orphans onto its own line ("PM") and the
+   help pill stacks below. The cluster wraps first instead. */
+.page-head > div:first-child { min-width: 0; flex: 1 1 26rem; }
+
+/* A timestamp is one token: "05:06 PM" must not break between the number and
+   the meridiem, or the head loses its last word to a line of its own. */
+.page-head .sub .mono { white-space: nowrap; }
+
 
 /* The page's longer explanation, behind a native disclosure. No script and no
    state: closed until the operator opens it, keyboard-operable via <details>. */
-.page-head .page-help { margin: 2px 0 0; }
+/* A 24 px disc with the word "Help" beside it: a lone glyph under a heading
+   reads as a stray control, and every card-level disclosure now says what it
+   does in words too. */
 .page-help > summary {
   position: relative;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px 4px 4px;
   margin: 2px 0 0 -4px;
   border: 1px solid var(--border-strong);
-  border-radius: 50%;
+  border-radius: 999px;
   color: var(--muted);
-  font-family: var(--mono);
+  font-family: var(--sans);
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
+  letter-spacing: 0.04em;
   line-height: 1;
   cursor: pointer;
   list-style: none;
   user-select: none;
+}
+
+.ph-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.ph-word {
+  padding-right: 2px;
 }
 /* A 24 px glyph with a 44 px hit area. */
 .page-help > summary::after {
@@ -192,19 +251,34 @@ input:focus-visible {
    table name the operator has to type into a file, and `[[SLOTS]]` is not it. */
 .badge.mono { font-family: var(--mono); text-transform: none; letter-spacing: 0; font-size: 10.5px; }
 
-.stat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 16px; }
+/* Six tiles fill three columns, four fill four: an auto-fill rail put six tiles
+   at four per row (4 + 2), so every overview looked like a mistake and the row
+   heights disagreed with the slot grid beneath. One rail, two counts. */
+.stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+.stat-grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1000px) {
+  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-grid.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .stat {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0;
 }
-.stat .k { color: var(--muted); font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; font-weight: 600; }
+/* The icon is inline by default, so its baseline overlapped the uppercase label
+   in every tile. One flex line, one gap, and the glyph cannot sit on the word. */
+.stat .k {
+  display: flex; align-items: center; gap: 6px;
+  color: var(--muted); font-size: 11px; letter-spacing: 0.07em;
+  text-transform: uppercase; font-weight: 600;
+}
+.stat .k svg { flex: none; opacity: 0.8; }
 .stat .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
 .stat .v.amber { color: var(--amber); }
 .stat .v.teal { color: var(--teal); }
 .stat .v.red { color: var(--red); }
 .stat .n { color: var(--dim); font-size: 11px; }
 
-.slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+.slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; align-items: stretch; }
 .slot { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .slot-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .slot-head .name { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
@@ -394,41 +468,6 @@ table.data .mono { font-family: var(--mono); }
    element that means emphasis in prose the API cannot express — so it gets the
    same treatment as `<b>` instead of the browser's serif holdover. */
 .n em { font-style: normal; font-weight: 650; color: var(--text); }
-
-/* The long footnote on the air-activity card and the noise brief. Only the
-   explanation hides; the measured rows stay visible above the disclosure. */
-.help-note { margin: 6px 0 0; }
-.help-note > summary {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  margin: 0 0 -2px -2px;
-  border: 1px solid var(--border-strong);
-  border-radius: 50%;
-  color: var(--dim);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  line-height: 1;
-  cursor: pointer;
-  list-style: none;
-  user-select: none;
-}
-/* A 20 px glyph with a 44 px hit area. */
-.help-note > summary::after {
-  content: "";
-  position: absolute;
-  inset: -12px;
-  border-radius: 50%;
-}
-.help-note > summary::-webkit-details-marker { display: none; }
-.help-note > summary:hover { color: var(--text); border-color: var(--teal); }
-.help-note[open] > summary { color: var(--teal); border-color: var(--teal); }
-.help-note > .n { margin: 0; }
-.help-note[open] > .n { margin-top: 6px; }
 
 /* ── Auth gate ─────────────────────────────────────────────────────────── */
 

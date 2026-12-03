@@ -41,3 +41,13 @@
 /* A number column is a number column: right-aligned with tabular figures, so a
    reader can compare the window totals without re-measuring the digits. */
 .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* A one-line caption under a section head (channel condition). */
+.metrics-note { margin: 4px 0 0; max-width: 65ch; }
+
+/* Slot table: the Armed-as cell is three short lines, not a paragraph. The role
+   sentence that used to sit open moves into the cell's `title`. */
+table.data td .hist-label {
+  font-size: 10.5px;
+  line-height: 1.45;
+}

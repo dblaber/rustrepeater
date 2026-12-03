@@ -164,6 +164,35 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}))}}),
         ),
         (
+            "/api/mode",
+            json!({"post": {
+            "summary": "Switch the run between relay and RX-only (a mode switch, not a radio command)",
+            "description": "Parked like `restart`: the scan loop leaves at the top of its next \
+             iteration — state flush, MQTT good-bye — and the process re-execs itself as \
+             `monitor` or `run` in the same PID. Refused while this run is scanning \
+             (`code:\"survey\"` — stop the scan first) and by a `[[radios]]` fabric member \
+             (`code:\"fabric\"` — one process serves every board). A target that already equals \
+             the run's mode answers `queued: false` and restarts nothing.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["monitor", "run"], "description": "`monitor` is RX only (every transmit refused); `run` arms relaying"}
+                },
+                "required": ["target"]
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "queued": {"type": "boolean", "description": "False when the run already was that mode"},
+                    "radio": {"type": "string"},
+                    "from": {"type": "string", "enum": ["run", "monitor"]},
+                    "to": {"type": "string", "enum": ["run", "monitor"]},
+                    "note": {"type": "string", "description": "What happens next, in the daemon's words"}
+                }})),
+                "400": {"description": "A target that is not `monitor` or `run` (`code:\"target\"`)", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "`code:\"survey\"` (stop the scan first) or `code:\"fabric\"` (one process, many radios)", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
             "/api/events",
             json!({"get": {
             "summary": "Live event stream (websocket)",
@@ -308,6 +337,24 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "targets": {"type": "integer", "description": "How many combinations this run cycles through"},
                     "quiet_hz": {"type": "integer", "description": "The baseline frequency the run rests on between targets"},
                     "rows": {"type": "array", "items": {"$ref": "#/components/schemas/SurveyRow"}},
+                    "presets": {"type": "array", "description": "Every firmware/MeshCore preset, joined to the rows above: `verdict` is `heard` (a frame decoded there), `detected` (CAD hits, nothing decoded), `quiet` (visited, nothing detected) or `unsampled`. The join is by protocol + SF + bandwidth inside a ±bw/2 skirt, not equality — a coarse grid point detects an air it cannot demodulate.", "items": {"type": "object", "properties": {
+                        "protocol": {"type": "string", "enum": ["meshtastic", "meshcore"]},
+                        "id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "freq_hz": {"type": "integer"},
+                        "bw_khz": {"type": "integer"},
+                        "sf": {"type": "integer"},
+                        "cr": {"type": "integer"},
+                        "region": {"type": "string"},
+                        "verified": {"type": "boolean", "description": "This bench received that air itself; false means cited from firmware/docs"},
+                        "verdict": {"type": "string", "enum": ["heard", "detected", "quiet", "unsampled"]},
+                        "decoded": {"type": "integer", "description": "Joined rows' frames a channel opened"},
+                        "hits": {"type": "integer"},
+                        "visits": {"type": "integer"},
+                        "last_hit": {"type": ["integer", "null"], "description": "Epoch-ms of the newest joined detection"},
+                        "last_rssi_dbm": {"type": ["integer", "null"], "description": "The level of the newest hit that carried a measurement — never 0"}
+                    }}},
+                    "presets_note": {"type": "string", "description": "The join rule and the honesty caveat, repeated in every answer"},
                     "mode": {"type": "string", "enum": ["run", "monitor", "survey"], "description": "What this process is running, stated by the daemon — the page's Start/Stop button depends on it and must not infer a mode from which fields are set"},
                     "can_start": {"type": "boolean", "description": "Whether a scan could start from this run: the grid lives in the config file the fresh image re-reads"},
                     "resumes": {"type": ["string", "null"], "description": "For a scan run: the mode it returns to when the window closes"},

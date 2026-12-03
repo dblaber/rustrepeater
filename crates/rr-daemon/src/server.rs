@@ -1930,6 +1930,12 @@ pub struct Shared {
     /// slot plan. Like `monitor` this is a run fact the API states, and the
     /// flag the `send` refusal keys on.
     survey_run: AtomicBool,
+    /// `[[radios]]`: one process serves several radios, so a per-member mode
+    /// switch or restart would drop the other boards' scan state. Set by the
+    /// engine at startup, read by `dispatch("mode")`, `dispatch("restart")`
+    /// and `scan/start` so the refusal answers at the door instead of after a
+    /// dwell.
+    fabric_run: AtomicBool,
     /// The parked request: `Same` (the operator applied a config file), or a
     /// mode switch — a scan starting, or a scan being stopped. The engine's
     /// loop-top hook owns what happens next: it stops the loop, flushes state,
@@ -2185,6 +2191,28 @@ impl Shared {
         self.survey_run.load(Ordering::Relaxed)
     }
 
+    pub fn set_fabric(&self, fabric: bool) {
+        self.fabric_run.store(fabric, Ordering::Relaxed);
+    }
+
+    pub fn is_fabric(&self) -> bool {
+        self.fabric_run.load(Ordering::Relaxed)
+    }
+
+    /// What this process is running, in the one order the survey view uses:
+    /// survey first (it is the mode the tables belong to), then monitor, then
+    /// a relay run. `run_mode` on the config views and `mode` on the survey
+    /// view both come from here, so they cannot disagree.
+    pub fn mode_name(&self) -> &'static str {
+        if self.is_survey() {
+            "survey"
+        } else if self.is_monitor() {
+            "monitor"
+        } else {
+            "run"
+        }
+    }
+
     /// Park a restart or a scan request (the engine hook takes it at the top of
     /// its loop).
     pub fn park_restart(&self, target: crate::restart::Target) {
@@ -2324,14 +2352,7 @@ impl Shared {
             quiet_hz: st.quiet_hz,
             rows: st.rows.clone(),
             note: SURVEY_NOTE.to_string(),
-            mode: if self.is_survey() {
-                "survey"
-            } else if self.is_monitor() {
-                "monitor"
-            } else {
-                "run"
-            }
-            .to_string(),
+            mode: self.mode_name().to_string(),
             can_start: self.can_start.load(Ordering::Relaxed),
             resumes: crate::restart::resume_mode(),
             until: crate::restart::scan_until(),
@@ -2984,6 +3005,12 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             json!({"ok": true, "data": {"stopping": true, "radio": shared.radio}})
         }
         "restart" => {
+            if shared.is_fabric() {
+                return json!({"ok": false, "code": "fabric", "error":
+                    "this run is a [[radios]] fabric: one process serves every radio, and \
+                     re-execing it drops every board's scan state at once. Stop the fabric and \
+                     start it again instead."});
+            }
             // Parked like `send` and `shutdown`: the request itself never
             // kills the process. The engine's loop-top hook owns what happens
             // next — a cooperative exit (state flush + MQTT goodbye) and a
@@ -3003,6 +3030,56 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
         // comes from the config file the fresh image re-reads; this verb never
         // touches the file (the web route `POST /api/scan/start` may write one,
         // through the config API's single write path).
+        // A mode switch the sidebar offers: RX-only <-> relaying. Same handover
+        "mode" => {
+            let target = req.get("target").and_then(Value::as_str).unwrap_or("");
+            let to = match target {
+                "monitor" | "run" => target,
+                other => {
+                    return json!({"ok": false, "code": "target", "error": format!(
+                        "target {other:?} is not a mode: send \"monitor\" (RX only) or \
+                         \"run\" (relaying)")})
+                }
+            };
+            if shared.is_survey() {
+                return json!({"ok": false, "code": "survey", "error":
+                    "this run is scanning: stop the scan first (the Scan page's Stop button, \
+                     or POST /api/scan/stop) — the repeater comes back on its own, then switch \
+                     modes."});
+            }
+            if shared.is_fabric() {
+                return json!({"ok": false, "code": "fabric", "error":
+                    "this run is a [[radios]] fabric: one process serves every radio, so a \
+                     per-member mode switch would drop the other boards' scan state. Stop the \
+                     fabric and start it as the mode you want."});
+            }
+            let from = shared.mode_name();
+            if from == to {
+                return json!({"ok": true, "data": {
+                    "queued": false,
+                    "radio": shared.radio,
+                    "from": from,
+                    "to": to,
+                    "note": format!("this run is already `{to}` — nothing was parked"),
+                }});
+            }
+            shared.park_restart(crate::restart::Target::Mode(to.to_string()));
+            json!({"ok": true, "data": {
+                "queued": true,
+                "radio": shared.radio,
+                "from": from,
+                "to": to,
+                "note": if to == "monitor" {
+                    "the scan loop stops at the top of its next iteration, flushes state, says \
+                     good-bye on the bus and re-execs as `monitor`: RX only from then on, and \
+                     every transmit is refused"
+                } else {
+                    "the scan loop stops at the top of its next iteration, flushes state, says \
+                     good-bye on the bus and re-execs as `run`: relaying armed, so every heard \
+                     frame can leave by another slot"
+                },
+            }})
+        }
         "scan" => match req.get("action").and_then(Value::as_str).unwrap_or("start") {
             "start" => {
                 let resumes = if shared.is_monitor() {

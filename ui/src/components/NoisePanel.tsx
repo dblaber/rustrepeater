@@ -21,7 +21,7 @@
  * `/metrics`, `NoiseBrief` is the compact two-lines block on the overview.
  * Neither fetches — the host owns the poll, so one request answers one view.
  */
-import { Activity, AlertTriangle, Gauge, Info, Timer } from "lucide-react";
+import { Activity, AlertTriangle, ArrowRight, Gauge, Info, Timer } from "lucide-react";
 import { useRoute } from "../router";
 import { clock, formatNumber, freqMHz, ms, period, relative } from "../format";
 import type {
@@ -595,12 +595,13 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
   return (
     <div className="noise-brief">
       <div className="noise-brief-head">
-        <span className="hist-label">Noise floor · cadence · channel use</span>
-        <span className="hist-label">
-          {data ? `last ${period(data.window_s)} · ${data.scan_mode} scan` : loading ? "reading…" : "no answer"}
+        <span className="hist-label">Noise · cadence · channel use</span>
+        <span className="hist-label nbh-window">
+          {data ? `${period(data.window_s)} · ${data.scan_mode}` : loading ? "reading…" : "no answer"}
         </span>
-        <button type="button" className="btn sm ghost" onClick={() => navigate("/metrics")}>
-          Full panel
+        <button type="button" className="btn sm ghost noise-see" onClick={() => navigate("/metrics")}>
+          See more
+          <ArrowRight size={12} />
         </button>
       </div>
 
@@ -614,94 +615,71 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
       ) : data.slots.length === 0 ? (
         <p className="n">The run reports no slots, so there is no air being measured.</p>
       ) : (
-        <ul className="noise-brief-rows">
-          {data.slots.map((row) => {
-            const src = SOURCES[row.noise.source] ?? UNKNOWN_SOURCE;
-            const cad = row.usage.basis === "cad";
-            // A CAD run's percentage is probes; a dwell run's is completed-frame
-            // airtime over our own listening, which is a floor on the real
-            // occupancy — and the ≥ belongs only when there is a number to bound.
-            const busyKnown = isNum(row.usage.busy_pct);
-            const busyLabel = cad ? "probes busy" : busyKnown ? "air busy ≥" : "air busy";
-            const busyWhy = cad
-              ? "CAD probes on this slot that found a preamble, over the probes made"
-              : "airtime of completed frames over the time this slot listened — a lower bound, because a frame that started while another slot was being dwelt on is never counted";
-            // The compact shape of the same histogram the full panel draws:
-            // one strip of 4 dB buckets, pixels tall enough to be read but not
-            // chart-sized. An empty window renders the reason, not blank bars.
-            const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
-            const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
-            return (
-              <li className="noise-brief-row" key={`${row.protocol}-${row.slot}`}>
-                <span className="noise-brief-slot">{row.slot}</span>
-                <span className="noise-brief-facts">
-                  <span className={`noise-fact${isNum(row.noise.floor_dbm) ? "" : " na"}`}>
-                    floor{" "}
-                    <b title={`${src.label}: ${src.qualifier}`}>
-                      {isNum(row.noise.floor_dbm) ? `${row.noise.floor_dbm} dBm` : "not measured"}
-                    </b>
-                  </span>
-                  <span className={`badge ${src.tone}`}>{src.label}</span>
-                  <span className="noise-sep" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className={`noise-fact${isNum(row.cadence.median_gap_ms) ? "" : " na"}`}>
-                    median gap{" "}
-                    <b title="the interval between frames WE HEARD on this slot, measured only while it was listening">
-                      {isNum(row.cadence.median_gap_ms)
-                        ? ms(row.cadence.median_gap_ms)
-                        : "not measured"}
-                    </b>
-                  </span>
-                  <span className="noise-fact">
-                    frames{" "}
-                    <b title="every hearing this slot's PHY reported inside the window, CRC failures included — not only frames that decoded">
-                      {formatNumber(row.cadence.frames)}
-                    </b>
-                  </span>
-                  <span className="noise-sep" aria-hidden="true">
-                    ·
-                  </span>
-                  <span className={`noise-fact${busyKnown ? "" : " na"}`}>
-                    <b title={busyWhy}>
-                      {busyLabel} {busyKnown ? `${row.usage.busy_pct!.toFixed(1)} %` : "not measured"}
-                    </b>
-                  </span>
-                </span>
-                {histTotal > 0 ? (
-                  <span
-                    className="noise-brief-spark"
-                    role="img"
-                    aria-label={`Floor sparkline for ${row.slot}, ${formatNumber(histTotal)} samples across ${row.noise.hist.length} buckets of ${HIST_DB} dB`}
-                    title={`Compressed floor histogram — ${formatNumber(histTotal)} samples, ${row.noise.hist[0].dbm} to ${row.noise.hist[row.noise.hist.length - 1].dbm + HIST_DB} dBm`}
-                  >
-                    {row.noise.hist.map((b) => (
+        <table className="nb-table">
+          <thead>
+            <tr>
+              <th scope="col">Slot</th>
+              <th scope="col">Floor</th>
+              <th scope="col">Gap</th>
+              <th scope="col">Frames</th>
+              <th scope="col">Use</th>
+              <th scope="col">Floor spread</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.slots.map((row) => {
+              const src = SOURCES[row.noise.source] ?? UNKNOWN_SOURCE;
+              const cad = row.usage.basis === "cad";
+              const busyKnown = isNum(row.usage.busy_pct);
+              const busyWhy = cad
+                ? "CAD probes on this slot that found a preamble, over the probes made"
+                : "airtime of completed frames over the time this slot listened — a lower bound";
+              const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
+              const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
+              return (
+                <tr key={`${row.protocol}-${row.slot}`}>
+                  <th scope="row">
+                    <span className="nb-slot">{row.slot}</span>
+                    <span className={`badge ${src.tone} nb-src`} title={src.qualifier}>{src.label}</span>
+                  </th>
+                  <td className={isNum(row.noise.floor_dbm) ? "" : "na"}>
+                    {isNum(row.noise.floor_dbm) ? `${row.noise.floor_dbm} dBm` : "—"}
+                  </td>
+                  <td className={isNum(row.cadence.median_gap_ms) ? "" : "na"}>
+                    {isNum(row.cadence.median_gap_ms) ? ms(row.cadence.median_gap_ms) : "—"}
+                  </td>
+                  <td>{formatNumber(row.cadence.frames)}</td>
+                  <td className={busyKnown ? "" : "na"} title={busyWhy}>
+                    {busyKnown ? `${row.usage.busy_pct!.toFixed(1)}%` : "—"}
+                    <span className="nb-use-k"> {cad ? "probes" : "aired"}</span>
+                  </td>
+                  <td>
+                    {histTotal > 0 ? (
                       <span
-                        key={b.dbm}
-                        aria-hidden="true"
-                        className={`noise-spark-b${b.n === 0 ? " no" : ""}`}
-                        style={{ height: `max(3px, ${(b.n / histMax) * 100}%)` }}
-                      />
-                    ))}
-                  </span>
-                ) : (
-                  <span className="noise-brief-spark na">no floor samples</span>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+                        className="noise-brief-spark"
+                        role="img"
+                        aria-label={`Floor sparkline for ${row.slot}, ${formatNumber(histTotal)} samples across ${row.noise.hist.length} buckets of ${HIST_DB} dB`}
+                        title={`Compressed floor histogram — ${formatNumber(histTotal)} samples, ${row.noise.hist[0].dbm} to ${row.noise.hist[row.noise.hist.length - 1].dbm + HIST_DB} dBm`}
+                      >
+                        {row.noise.hist.map((b) => (
+                          <span
+                            key={b.dbm}
+                            aria-hidden="true"
+                            className={`noise-spark-b${b.n === 0 ? " no" : ""}`}
+                            style={{ height: `max(3px, ${(b.n / histMax) * 100}%)` }}
+                          />
+                        ))}
+                      </span>
+                    ) : (
+                      <span className="nb-none">no samples</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       )}
-
-      <details className="help-note">
-        <summary aria-label="Noise brief help">?</summary>
-        <p className="n">
-          These are the daemon&rsquo;s window ({data ? period(data.window_s) : "unknown"}) and every slot in the
-          plan, so they will not match the lamps above, which count only what this page has watched
-          since it opened. A bound from heard frames and a lower bound from airtime are labelled as
-          bounds: the floor is never 0 dBm because nothing was measured.
-        </p>
-      </details>
     </div>
   );
 }
