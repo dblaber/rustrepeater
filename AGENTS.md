@@ -610,7 +610,13 @@ lucide-react icons, no component kit, no router library
 `/nodes` `/map` `/tx` `/slots` `/channels` `/config`). The one non-local asset is
 the map's basemap: `/map` uses **Leaflet + OpenStreetMap raster tiles**, so the CSP
 in `web/assets.rs` names `https://tile.openstreetmap.org` in `img-src` and the page
-says out loud that the tiles come from there and are OSM's terms. It is Leaflet and
+says out loud that the tiles come from there and are OSM's terms. **The same
+responses answer `Referrer-Policy: origin-when-cross-origin`, never
+`no-referrer`: their CDN refuses a referer-less tile request with HTTP 200 and a
+valid "Access blocked" placeholder PNG, so the browser reports no error, Leaflet's
+`tileerror` never fires, and the map only fills with grey tiles — which is what
+the operator saw. A test in `assets.rs` pins the header and
+`docs/osm-tile-usage.md` §1 carries the measurement.** It is Leaflet and
 not a charting library because Leaflet draws markers in **SVG by default**
 (`circleMarker`), which is what the design rules allow; it does not request images.
 It is **embedded into the daemon binary**

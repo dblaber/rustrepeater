@@ -1456,7 +1456,13 @@ Routing rules:
 * Security headers on every HTML/static response: `Content-Security-Policy`
   with `script-src 'self'` (no inline script), `connect-src 'self'` for the
   websocket, `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, and `X-Frame-Options: DENY` on the shell.
+  `Referrer-Policy: origin-when-cross-origin`, and `X-Frame-Options: DENY` on
+  the shell. The referrer policy is deliberately **not** `no-referrer`: that
+  value breaks the map, because OpenStreetMap's tile CDN refuses a request with
+  no `Referer` and answers it with a 200-status "Access blocked" placeholder
+  PNG, so the browser reports no error at all. `origin-when-cross-origin` sends
+  a foreign host the bare origin (`http://host:port/`) — never a path, never a
+  query, so a `?auth=` or `?token=` on the page URL cannot leave the machine.
   `style-src` is the one place with `'unsafe-inline'`, because React writes
   `style=` attributes — and an attribute cannot execute. `img-src` is the one
   directive with a **foreign** origin: `https://tile.openstreetmap.org`, for the

@@ -33,6 +33,26 @@ img-src 'self' data: https://tile.openstreetmap.org
 `default-src 'self'`. In other words: the tiles are the single deliberate hole,
 it is an image hole, and no script or fetch of any kind can come from outside.
 
+The same responses carry `Referrer-Policy: origin-when-cross-origin`, and that
+value is **load-bearing for the map**, not hygiene: their CDN refuses a tile
+request that arrives with no `Referer` —
+
+```
+x-blocked: No referer sent. Access denied.
+```
+
+— and answers it with **HTTP 200 and a valid 256 px placeholder PNG** that says
+*Access blocked*. A 200 with a decodable image is not an error to a browser, so
+Leaflet's `tileerror` never fires and the page's own "the tiles did not load"
+notice stays silent while the map fills with grey tiles. `no-referrer` was the
+first value here and it is what produced that symptom on the operator's screen.
+`origin-when-cross-origin` is the least their filter accepts: a cross-origin
+tile request carries `http://<daemon host>:<port>/` and nothing else — no path,
+no query, so a `?auth=`/`?token=` page URL cannot reach them — while same-origin
+requests keep the browser's normal full-URL referrer, which stays inside the
+same daemon. Measured against their servers: no referer → 6.7 kB blocked tile;
+origin referer → the real tile, repeatably.
+
 Leaflet is loaded from **`/assets/` on our own origin** — it is bundled into
 `ui/dist` and embedded in the daemon binary. Nothing about the map reaches a
 CDN.
@@ -83,9 +103,11 @@ way around, so nothing here needs Nominatim.
   the CSP allows and why.
 - **No node, name, position or message is ever sent to OpenStreetMap.** The
   request is for tile images, so what their servers see is what any tile request
-  reveals: the operator's IP address and the viewport. No query string carries
-  anything from the daemon, and the URL template has no room for it — `{z}`,
-  `{x}`, `{y}` only.
+  reveals: the operator's IP address, the viewport, and — because their filter
+  requires a `Referer` (§1) — the **origin** of the page that asked for it,
+  `http://<daemon host>:<port>/`. Nothing more of the daemon's URL leaves the
+  machine, no query string carries anything from it, and the URL template has no
+  room for it — `{z}`, `{x}`, `{y}` only.
 - **Tiles are a toggle** (`rustrepeater.map.tiles`, in `localStorage`). Off, the
   map still works: the same markers, the same click-through, on a plain grid.
   Asked for and not delivered, the page says *The tiles did not load* and names
@@ -108,6 +130,10 @@ Three changes, all small, and none of them changes what the map shows:
    ODbL attribution still applies to the *map*; what changes is the tile server's
    load on the public project.
 
+A private server will not demand a `Referer`, so `Referrer-Policy` can stay as it
+is: `origin-when-cross-origin` is the value browsers default to anyway, and it
+costs the daemon nothing it did not already send to its own origin.
+
 What must not happen is leaving the public tile server in the CSP *and* pointing
 the map somewhere else, or adding a second tile host "just in case": a hole
 nobody uses is a hole someone will find.
@@ -116,7 +142,7 @@ nobody uses is a hole someone will find.
 
 | What | Where |
 |---|---|
-| The CSP, and the test that keeps `img-src` honest | `crates/rr-daemon/src/web/assets.rs` |
+| The CSP and the referrer policy, and the tests that keep both honest | `crates/rr-daemon/src/web/assets.rs` |
 | The tile URL, the attribution, the toggle, the offline grid, the tile-failure notice | `ui/src/components/MapPage.tsx` (its header comment is the short form of this document) |
 | The map's own section in the API/UI reference | `docs/web-api.md`, *The map (`/map`)* |
 | Where the positions come from and why they are claims | `docs/INTEGRATE-neighbours.md`, fact 19 |

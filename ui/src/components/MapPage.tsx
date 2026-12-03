@@ -29,7 +29,10 @@ import "../styles/map.css";
  *    reason.
  * 3. **The tiles are somebody else's pixels.** They are fetched by the browser,
  *    from `tile.openstreetmap.org`, which is the one foreign origin the CSP names;
- *    the daemon itself never fetches anything for this page. Tiles are a toggle,
+ *    the daemon itself never fetches anything for this page. Their CDN requires a
+ *    `Referer` on the request, which is why the daemon answers
+ *    `Referrer-Policy: origin-when-cross-origin` and not `no-referrer` — see
+ *    `docs/osm-tile-usage.md` §1 before changing that header. Tiles are a toggle,
  *    and with them off the page is the same information over a grey grid — a host
  *    with no route to the internet gets the nodes, not an empty box.
  * 4. **The view is the operator's.** The map fits itself to the first answer that

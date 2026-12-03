@@ -65,6 +65,17 @@ const CSP: &str = "default-src 'self'; \
                    form-action 'self'; \
                    object-src 'none'";
 
+/// `no-referrer` was the first value here, and it broke `/map`: OpenStreetMap's
+/// tile CDN refuses a request with no `Referer` — `x-blocked: No referer sent` —
+/// and answers it with a 200-status "Access blocked" placeholder PNG, so the
+/// browser never reports an error and the map just fills with grey tiles. The
+/// policy therefore sends the **origin only** across origins: enough for their
+/// filter (`http://host:port/`, never the path, never a query, so a token in a
+/// `?auth=` never travels), and nothing about the daemon's routes leaves the
+/// machine. Same-origin requests still get the full URL, which is the browser's
+/// own default behaviour and stays inside the same daemon.
+const REFERRER_POLICY: &str = "origin-when-cross-origin";
+
 /// Response headers for an embedded asset. Hashed `/assets/*` bundles are
 /// immutable (the name changes when the content changes); everything else —
 /// index.html and the fixed-name public files — is always re-validated, so an
@@ -136,7 +147,7 @@ pub fn respond(path: &str) -> Response {
                 ),
                 (
                     header::REFERRER_POLICY,
-                    HeaderValue::from_static("no-referrer"),
+                    HeaderValue::from_static(REFERRER_POLICY),
                 ),
             ],
             body,
@@ -174,7 +185,7 @@ fn respond_index(_path: &str) -> Response {
             ),
             (
                 header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
+                HeaderValue::from_static(REFERRER_POLICY),
             ),
         ],
         body,
@@ -276,6 +287,34 @@ mod tests {
                 );
             }
             assert!(img.contains("data:"), "{what}: {img}");
+        }
+    }
+
+    /// `no-referrer` here silently broke `/map`: OpenStreetMap's tile CDN
+    /// refuses a referer-less request with a 200-status "Access blocked"
+    /// placeholder image, so the browser reports no error and nothing else in
+    /// this suite would notice. The policy has to send *something* cross-origin,
+    /// and the origin is the least it can send — a path or a query would carry
+    /// the daemon's routes, or a `?auth=` credential, to a third party.
+    #[test]
+    fn the_referrer_policy_lets_the_map_tiles_load_without_leaking_a_path() {
+        for (what, res) in [
+            ("index", index_html()),
+            ("spa route", respond("/some/client/route")),
+            ("asset", respond(INDEX)),
+        ] {
+            let policy = res
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .unwrap_or_else(|| panic!("{what}: no Referrer-Policy header"))
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(policy, "origin-when-cross-origin", "{what}: {policy}");
+            assert_ne!(
+                policy, "no-referrer",
+                "{what}: no-referrer makes tile.openstreetmap.org serve a blocked tile"
+            );
         }
     }
 }
