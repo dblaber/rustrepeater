@@ -37,6 +37,11 @@ pub struct Config {
     /// Additional scanned slots (Phase 2). Round-robin after the primary.
     #[serde(default)]
     pub slots: Vec<Slot>,
+    /// Named, switchable slot plans (`[[slot_groups]]`). **Never scanned**: the
+    /// scan loop reads `[slot]`/`[[slots]]`, and switching to a group is a file
+    /// write that replaces that region. See [`SlotGroup`].
+    #[serde(default)]
+    pub slot_groups: Vec<SlotGroup>,
     #[serde(default)]
     pub duty: Duty,
     #[serde(default)]
@@ -1662,6 +1667,34 @@ pub struct Slot {
     pub role: Option<String>,
 }
 
+/// One named slot plan (`[[slot_groups]]`): a set of slots stored in the file so
+/// the operator can switch the scan plan to it later — the evening plan, the
+/// MeshCore-only plan, the field-day plan.
+///
+/// A group is **never scanned**. Switching is a write: `POST
+/// /api/config/groups` replaces the live `[slot]`/`[[slots]]` region with the
+/// group's slots through the same single write path every other editor uses, and
+/// answers `restart_required` like they do, because the scan loop owns the radio
+/// and nothing retunes a live run. The replacement is the **whole plan**, not a
+/// merge into it: a scan plan is a schedule whose dwells are budgeted against each
+/// other, so a half-replaced one is a coverage split nobody chose.
+///
+/// The slots inside are ordinary [`Slot`]s and get every rule a live slot gets
+/// ([`Config::check_slot`]), because a group holding a MeshCore slot on
+/// Meshtastic's sync word is fact 30 lying in wait — it would be discovered as
+/// silence on an air the operator had already committed to, on the evening they
+/// were not watching for it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotGroup {
+    /// The name `POST /api/config/groups` addresses it by; unique in the file.
+    pub name: String,
+    /// The plan, in scan order. The first slot becomes `[slot]` — the primary —
+    /// when the group is activated, exactly as a posted slot plan does.
+    #[serde(default)]
+    pub slots: Vec<Slot>,
+}
+
 /// The role names `[relay] role` and a slot's `role` accept. One list so the
 /// config error, the startup banner and the API's slot views cannot drift from
 /// what [`rr_meshtastic::role::Role::parse`] accepts.
@@ -2064,6 +2097,12 @@ impl Config {
         self.scan_plan().iter().position(|s| s.name == want.trim())
     }
 
+    /// The stored group with this name, trimmed the way a slot name is.
+    pub fn slot_group(&self, want: &str) -> Option<&SlotGroup> {
+        let want = want.trim();
+        self.slot_groups.iter().find(|g| g.name.trim() == want)
+    }
+
     /// Every radio in the fabric, primary `[radio] first. A single-radio
     /// config yields exactly one entry, so callers handle both shapes the
     /// same way.
@@ -2410,6 +2449,50 @@ impl Config {
         Ok(keys)
     }
 
+    /// The rules every slot must satisfy, whether it is in the live plan or parked
+    /// in a group waiting to be activated. `where_` names the slot's home in the
+    /// message, because `slot "mc"` is not enough information when the slot is in
+    /// a group nobody has switched to yet.
+    fn check_slot(&self, s: &Slot, where_: &str) -> anyhow::Result<()> {
+        match s.protocol.as_str() {
+            "meshtastic" | "meshcore" => {}
+            other => anyhow::bail!("{where_} {:?}: unknown protocol {other:?}", s.name),
+        }
+        // A per-slot role is checked against the same list as `[relay] role`,
+        // with the slot named, because a typo in one slot would otherwise change
+        // that air's rebroadcast window silently — invisible in a log.
+        if let Some(r) = s.role.as_deref() {
+            if rr_meshtastic::role::Role::parse(r).is_none() {
+                anyhow::bail!(
+                    "{where_} {:?} role {r:?} unrecognised — want {} (omit the key to take \
+                     [relay] role {:?})",
+                    s.name,
+                    ROLE_CHOICES.join(" | "),
+                    self.relay.role
+                );
+            }
+        }
+        // The one mistake that makes a slot deaf without any symptom but
+        // silence: the SX1262 filters RX on the sync word, so a MeshCore slot on
+        // Meshtastic's 0x24B4 (or the reverse) reports no RX-Done, no CRC error
+        // and no preamble — and the operator concludes the net is quiet while a
+        // peer is visibly repeating frames. `Slot::sync_word` now derives it per
+        // protocol, so reaching here means it was written by hand; there is no
+        // configuration in which it can receive anything.
+        if s.sync_word_is_wrong_for_protocol() {
+            anyhow::bail!(
+                "{where_} {:?} (protocol {:?}) is armed with sync_word {:#06X}, which cannot \
+                 receive its own airframe — MeshCore transmits 0x1424 and Meshtastic 0x24B4, \
+                 and the receiver drops everything else in silence. Remove the key to take \
+                 the default for the protocol",
+                s.name,
+                s.protocol,
+                s.sync_word()
+            );
+        }
+        Ok(())
+    }
+
     /// Cross-field checks a plain deserialise cannot express.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self.radio.backend.as_str() {
@@ -2616,41 +2699,35 @@ impl Config {
         // deaf in silence, fact 30) and `Channel::key` in the API's per-row
         // `key.ok` / `key.error`.
         for s in self.scan_plan() {
-            match s.protocol.as_str() {
-                "meshtastic" | "meshcore" => {}
-                other => anyhow::bail!("slot {:?}: unknown protocol {other:?}", s.name),
-            }
-            // A per-slot role is checked against the same list as `[relay] role`,
-            // with the slot named: a typo in one slot would otherwise change that
-            // air's rebroadcast window silently, which is invisible in a log.
-            if let Some(r) = s.role.as_deref() {
-                if rr_meshtastic::role::Role::parse(r).is_none() {
-                    anyhow::bail!(
-                        "slot {:?} role {r:?} unrecognised — want {} (omit the key to take \
-                         [relay] role {:?})",
-                        s.name,
-                        ROLE_CHOICES.join(" | "),
-                        self.relay.role
-                    );
-                }
-            }
-            // The one mistake that makes a slot deaf without any symptom but
-            // silence: the SX1262 filters RX on the sync word, so a MeshCore slot
-            // on Meshtastic's 0x24B4 (or the reverse) reports no RX-Done, no CRC
-            // error and no preamble — and the operator concludes the net is quiet
-            // while a peer is visibly repeating frames. `Slot::sync_word` now
-            // derives it per protocol, so reaching here means it was written by
-            // hand; there is no configuration in which it can receive anything.
-            if s.sync_word_is_wrong_for_protocol() {
-                anyhow::bail!(
-                    "slot {:?} (protocol {:?}) is armed with sync_word {:#06X}, which cannot \
-                     receive its own airframe — MeshCore transmits 0x1424 and Meshtastic \
-                     0x24B4, and the receiver drops everything else in silence. Remove the \
-                     key to take the default for the protocol",
-                    s.name,
-                    s.protocol,
-                    s.sync_word()
-                );
+            self.check_slot(s, "slot")?;
+        }
+        // A `[[slot_groups]]` entry is a plan for later, and later is exactly when
+        // nobody is watching, so it gets the same rules now. The name rules are
+        // here for the same reason: a group is addressed by name, and an unnamed
+        // one — or a second one with the same name — is a plan that cannot be
+        // switched to, which is the only thing a group is for.
+        let mut group_names: Vec<&str> = Vec::new();
+        for g in &self.slot_groups {
+            let name = g.name.trim();
+            anyhow::ensure!(
+                !name.is_empty(),
+                "[[slot_groups]] entry {} has no name: a group is addressed by name, and an \
+                 unnamed one can never be activated",
+                group_names.len() + 1
+            );
+            anyhow::ensure!(
+                !group_names.contains(&name),
+                "two [[slot_groups]] entries are named {name:?}: activating a group by name \
+                 could not choose between them"
+            );
+            group_names.push(name);
+            anyhow::ensure!(
+                !g.slots.is_empty(),
+                "[[slot_groups]] {name:?} has no slots — activating it would leave the run \
+                 with no scan plan at all"
+            );
+            for s in &g.slots {
+                self.check_slot(s, &format!("group {name:?} slot"))?;
             }
         }
         if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
@@ -2896,7 +2973,14 @@ impl Config {
                 anyhow::bail!("two radios named {n:?}: slot `radio = ` could not choose");
             }
         }
-        for s in self.scan_plan() {
+        // A group's slots name radios too, and a group naming a radio that does
+        // not exist is only discovered on the evening someone switches to it.
+        for s in self
+            .scan_plan()
+            .iter()
+            .copied()
+            .chain(self.slot_groups.iter().flat_map(|g| g.slots.iter()))
+        {
             if let Some(r) = &s.radio {
                 if !names.contains(&r.as_str()) {
                     anyhow::bail!(

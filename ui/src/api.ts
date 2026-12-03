@@ -867,6 +867,9 @@ export interface SlotsPreview {
   changed: boolean;
   restart_required: boolean;
   matches_running: boolean | null;
+  /** Where the write landed; null when the run has no file to write. */
+  written?: string | null;
+  backup?: string | null;
   warnings: string[];
   new_toml: string;
   diff: string;
@@ -892,13 +895,83 @@ export async function getSlots(token: string | null): Promise<SlotsData> {
   return unwrap(body) as SlotsData;
 }
 
-export async function postSlots(slots: SlotDraft[], token: string | null): Promise<SlotsPreview> {
+/** Saves the drafts as the file's plan — a **write**, not a preview of one.
+ * `/api/config/slots` splices exactly the `[slot]`/`[[slots]]` region through
+ * the config API's single write path and answers `restart_required`, so the
+ * page does not need (and no longer uses) `POST /api/config/apply`.
+ * `base_toml` is the editor's own buffer when it has one, so an edit made
+ * against the file on disk is diffed against the file the operator saw. */
+export async function postSlots(
+  slots: SlotDraft[],
+  token: string | null,
+  baseToml?: string | null,
+): Promise<SlotsPreview> {
   const body = await raw(
     "/api/config/slots",
-    { method: "POST", body: JSON.stringify({ slots }) },
+    { method: "POST", body: JSON.stringify(baseToml ? { slots, base_toml: baseToml } : { slots }) },
     token,
   );
   return unwrap(body) as SlotsPreview;
+}
+
+/* ── Named slot groups (`[[slot_groups]]`) ────────────────────────────────── */
+
+/** One stored plan, and whether it is already what the file or run holds. */
+export interface SlotGroupRow {
+  name: string;
+  slots: SlotDraft[];
+  view: SlotView[];
+  cycle_ms: number;
+  /** True when these slots are the file's own live plan. */
+  matches_file: boolean;
+  /** True when they are the plan the running daemon armed with. */
+  matches_running: boolean;
+}
+
+export interface GroupsData {
+  source: string | null;
+  rewritable: boolean;
+  matches_running: boolean | null;
+  is_fabric: boolean;
+  actions: string[];
+  frame_bytes: number;
+  live: { slots: SlotDraft[]; view: SlotView[]; cycle_ms: number };
+  groups: SlotGroupRow[];
+  note: string | null;
+  hint: string | null;
+}
+
+export interface GroupWrite {
+  action: string;
+  name: string;
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean | null;
+  groups: string[];
+  live: { slots: SlotDraft[]; view: SlotView[]; cycle_ms: number } | null;
+  new_toml: string;
+  diff: string;
+  warnings: string[];
+  note: string;
+}
+
+export type GroupAction = "save" | "capture" | "activate" | "rename" | "remove";
+
+export async function getGroups(token: string | null): Promise<GroupsData> {
+  return get<GroupsData>("/api/config/groups", token);
+}
+
+/** One POST for every group action; the body carries `name` always and
+ * `slots`/`new_name` only for the action that reads them. */
+export async function postGroups(
+  action: GroupAction,
+  name: string,
+  token: string | null,
+  extra: { new_name?: string; slots?: SlotDraft[] } = {},
+): Promise<GroupWrite> {
+  return post<GroupWrite>("/api/config/groups", { action, name, ...extra }, token);
 }
 
 /* ── Radio presets (menu data for the slot editor) ────────────────────────── */
@@ -923,6 +996,27 @@ export interface RadioPreset {
   verified: boolean;
 }
 
+/** One region of a preset table — the menu a picker filters by, derived from the
+ * rows so a region with no presets is never offered. The Meshtastic menu also
+ * answers the legal envelope firmware publishes for a region (band edges, duty
+ * cycle, power limit); the MeshCore menu answers none of it, because MeshCore has
+ * no regulatory region table and an invented duty cycle would be a legal claim
+ * with no source. */
+export interface RadioRegion {
+  /** The value a preset's `region` carries: a firmware region code (`US`,
+   * `EU_N_868`) or a MeshCore region name (`US/CA`). */
+  code: string;
+  label: string;
+  count: number;
+  verified: boolean;
+  band_start_mhz?: number;
+  band_end_mhz?: number;
+  duty_percent?: number;
+  power_dbm?: number;
+  default_preset?: string;
+  default_id?: string | null;
+}
+
 export interface PresetsData {
   meshtastic: RadioPreset[];
   meshcore: RadioPreset[];
@@ -931,6 +1025,10 @@ export interface PresetsData {
   /** Per airframe: what that table does not cover, and why guessing is not
    * free (a wrong frequency reads as silence, not as an error). */
   caveats: Partial<Record<"meshtastic" | "meshcore", string>>;
+  /** The region menu per airframe. Optional because a daemon older than the
+   * endpoint answers the two tables without it; the picker then shows every
+   * preset, which is what it did before there was a filter. */
+  regions?: Partial<Record<"meshtastic" | "meshcore", RadioRegion[]>>;
 }
 
 export async function getPresets(token: string | null): Promise<PresetsData> {

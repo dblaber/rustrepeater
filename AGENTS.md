@@ -73,6 +73,38 @@ pending); rebuilding from the startup text would put a replaced slot region back
 over the operator's new file. A file that no longer parses falls back to the
 running plan with a one-line `note` naming the error. See *The UI* below.
 
+**Stored plans and the region-filtered preset menu landed 2026-12-02, and the
+slot route now writes.** Three changes to the config surfaces, all one shape: the
+file on disk is the base, one write path writes it, and an answer says
+`restart_required` instead of pretending. (1) `[[slot_groups]]`
+(`config::SlotGroup`, `Config::slot_group`) stores a whole scan plan under a name
+— never scanned; `web/groups_api.rs` is `GET`/`POST /api/config/groups` with five
+actions (`save`/`capture`/`activate`/`rename`/`remove`) and one rule per action:
+`activate` replaces the `[slot]`/`[[slots]]` region **whole**, because a plan is a
+schedule whose dwells are budgeted against each other, and every group in `GET`
+carries its own `view` + `cycle_ms` computed for *that* plan. Group slots get
+every check a live slot gets (`Config::check_slot`), since a MeshCore slot on
+`0x24B4` parked in a group is fact 30 waiting for the evening nobody is watching;
+an unnamed/duplicate/empty group is refused by `Config::validate` at startup *and*
+at the route. The base is the file on disk (never the startup text), a base that
+no longer parses is `409 base_unparsable` **before** any value rule, and a refusal
+still answers `new_toml`/`diff` with the file byte-identical. `save`/`capture`/
+`rename`/`remove` splice only `[[slot_groups]]`; `activate` splices only the slot
+region — and a slot key whose value did not move keeps the file's own spelling
+(`906_875_000`, `0x1424`), so posting a group back untouched is a no-op. No
+`key_edits` gate: no secret is in the body. (2) `POST /api/config/slots` **is the
+write**: it goes through `config_api::write_toml` like the channel editor,
+answers `written`/`backup`/`changed`/`restart_required`, writes nothing and
+answers `restart_required:false` when the file already said it, and answers the
+candidate (no write, `written:null`) when the run has no file. `/api/config/apply`
+stays the writer for arbitrary pasted TOML; the plan no longer needs two calls.
+(3) The preset tables are now the whole Meshtastic modem-preset set plus the
+MeshCore region presets, and both carry a `region` — `GET /api/config/presets`'s
+`regions` is that menu derived from the rows, so a region with no preset is never
+offered, and `/slots` filters the preset picker by it. **Region is view state
+only**: it is never written into a draft or the file, and a slot that matches no
+preset opens on `all regions` rather than silently narrowing.
+
 **The channel table is editable, write-only, and gated (2026-11-28)** —
 `POST /api/config/channels` (`web/channels_api.rs`), one route with an `action`:
 `set` (the default; an upsert that appends a block when the name is new — this is
@@ -540,6 +572,12 @@ curl -s "localhost:8080/api/packets?since=1400"   # cursor read; `truncated` say
 curl -s localhost:8080/api/config | jq '.data.redacted'   # the file, secrets redacted, paths listed
 curl -s -X POST localhost:8080/api/config/apply --data-binary @new.toml   # writes + restart_required
 curl -s localhost:8080/api/config/presets | jq '.data | {applies, caveats}'   # menu data: physical params only
+curl -s localhost:8080/api/config/presets | jq '.data.regions'   # the region menu a picker filters by (derived from the rows)
+curl -s localhost:8080/api/config/groups | jq '.data | {live, groups: [.groups[]|{name,matches_file,cycle_ms}]}'
+curl -s -X POST localhost:8080/api/config/groups -H 'content-type: application/json' \
+     -d '{"action":"capture","name":"as-shipped"}'      # store the plan the file runs right now
+curl -s -X POST localhost:8080/api/config/groups -H 'content-type: application/json' \
+     -d '{"action":"activate","name":"evening"}'        # replace the scan plan with a stored one
 curl -s 'localhost:8080/api/snoop?n=20' | jq '.data | {cursor, retained, heard}'   # every heard frame, as fields
 curl -s 'localhost:8080/api/metrics?minutes=180' | jq '.data.summary'   # per-minute deltas of the same counters
 curl -s localhost:8080/openapi.json | jq '.paths | keys'  # the contract (a test keeps it true)
@@ -662,9 +700,17 @@ counted; a MeshCore send with no `[[mc_channels]]` table turned the
 The `/slots` page is one edit surface. It holds the scan plan as structured
 drafts (the thirteen slot keys, optional keys absent not empty) in `localStorage`
 (`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
-applies through `POST /api/config/apply` — the same contract as curl. Drafts
-never silently become the file: the draft is dropped on a successful apply,
-because the file on disk is then the draft, and reloading re-reads the file.
+writes through `POST /api/config/slots` itself — one call, `restart_required` in
+the answer. Drafts never silently become the file: the draft is dropped on a
+successful write, because the file on disk is then the draft, and reloading
+re-reads the file. Below the slots sits **Stored plans**, the `[[slot_groups]]`
+bar: one row per plan (slot chips, `cycle_ms`, `in the file`/`armed` badges from
+`matches_file`/`matches_running`), `Activate` (replaces the file's plan whole),
+`Rename…`, two-step `Remove`, and a `Store as` field whose two buttons differ only
+in what they store — `Capture file's plan` (the file's plan) or `Save draft plan`
+(the drafts, i.e. the edited plan). Every action is the same POST; the page keeps
+one `groups` view, re-reads it and (on `activate`) reloads the drafts, so the
+editor never keeps editing a plan the file no longer holds.
 **The thirteenth key, `role`, is a picker over `role_choices` from
 `GET /api/config`** (never a copy of three strings kept here): its empty option
 says what it means (`plan default — client`), a MeshCore slot gets no picker and a
@@ -1776,6 +1822,14 @@ built around, in one line each:
   min-median-max gap / channel usage the scan loop measured, `source`
   `rssi_inst|heard_frames|unavailable` and a note whenever the number is a proxy —
   the API never infers a floor from packet RSSI without saying so),
+  `web/groups_api.rs` (`GET`/`POST /api/config/groups`; `rewrite_groups` splices the
+  `[[slot_groups]]` region through `region_of(text, is_group_header, …)` +
+  `block_key_text` + `render_slot_keys` — the same string-level renderer
+  `rewrite_slots` uses, which `slots_api` re-exports `pub(crate)` for exactly this
+  second region; `activate` reuses `rewrite_slots`; `NamedPlan` is a group as the
+  writer holds it; every arm ends in `config_api::check` → `write_toml`, and
+  `plan_config()` builds a `Config` whose `scan_plan()` is one group's, for
+  `slot_view` + coverage),
   `web/packet_api.rs` (`GET /api/snoop/packet/<seq>`, `latest` accepted: a reader of
   the same ring, never of the radio; an evicted cursor is a 404 `aged_out` naming the
   oldest still held). The TX channel picker is **not** a new route: `dispatch("send")`

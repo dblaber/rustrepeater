@@ -13,3 +13,58 @@
   align-self: center;
   margin-left: auto;
 }
+
+/* Stored plans (`[[slot_groups]]`). One row per plan: a bordered block inside
+   the card, because a plan is a thing, not a line of text. */
+.group-list {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.group-row {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-2, transparent);
+}
+
+.group-row.active {
+  border-color: var(--teal);
+}
+
+.group-head,
+.group-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.group-slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.group-actions {
+  margin-top: 6px;
+}
+
+.group-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.group-foot .input.sm {
+  min-width: 140px;
+}

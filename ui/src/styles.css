@@ -579,10 +579,20 @@ table.data .mono { font-family: var(--mono); }
 .slot-editor-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 
 .preset-row {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px;
-  align-items: center; margin-top: 12px;
+  display: grid; grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr) minmax(0, 1.5fr);
+  gap: 12px; align-items: center; margin-top: 12px;
 }
-@media (max-width: 900px) { .preset-row { grid-template-columns: 1fr; } }
+/* Region, preset, then what the two say about this slot. Below 1100 px the note
+   drops to its own row rather than squeezing three selects into a strip. */
+@media (max-width: 1100px) {
+  .preset-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .preset-row .preset-side { grid-column: 1 / -1; }
+}
+@media (max-width: 900px) {
+  .preset-row { grid-template-columns: 1fr; }
+  .preset-row .preset-side { grid-column: auto; }
+}
+
 .preset-note { margin: 0; font-size: 12.5px; color: var(--dim); line-height: 1.5; max-width: 65ch; }
 /* The preset select's column partner: the matched preset's note, then the
    caveat as a disclosure, so the row cannot grow into a wall of prose. The

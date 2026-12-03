@@ -21,6 +21,7 @@ mod advert_api;
 mod assets;
 mod channels_api;
 pub(crate) mod config_api;
+pub(crate) mod groups_api;
 mod live;
 mod metrics_api;
 mod mqtt_api;
@@ -100,9 +101,17 @@ pub const ROUTES: &[(&str, Method)] = &[
     ("/api/config/apply", Method::POST),
     // Curated radio presets a slot editor pre-populates from (static data).
     ("/api/config/presets", Method::GET),
-    // The scan plan as editable drafts, and the diff a new plan would make.
+    // The scan plan as editable drafts, and the diff a new plan would make. The
+    // POST is a *write*: it splices exactly the `[slot]`/`[[slots]]` region
+    // through the same single write path `apply` uses and answers
+    // `restart_required`. `apply` stays the writer for arbitrary pasted TOML.
     ("/api/config/slots", Method::GET),
     ("/api/config/slots", Method::POST),
+    // Named, switchable slot plans (`[[slot_groups]]`): a plan stored under a
+    // name, `capture`d from the live one or typed in, and `activate`d to become
+    // the live plan. Never scanned itself.
+    ("/api/config/groups", Method::GET),
+    ("/api/config/groups", Method::POST),
     // Write one channel key. Write-only by design: no endpoint ever serves a
     // key, and this is the only route that writes a file *without* handing the
     // text back for a separate apply — a key generated here must never travel
@@ -354,6 +363,10 @@ pub fn router(api: Arc<Api>) -> Router {
         .route(
             "/config/slots",
             get(slots_api::get_slots).post(slots_api::post_slots),
+        )
+        .route(
+            "/config/groups",
+            get(groups_api::get_groups).post(groups_api::post_groups),
         )
         .route("/config/channels", post(channels_api::post_channel))
         // The two scheduled broadcasts. Both write the config file and answer

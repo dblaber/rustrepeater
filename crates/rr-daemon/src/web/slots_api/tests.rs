@@ -719,7 +719,7 @@ async fn get_answers_the_plan_as_drafts_with_what_the_chip_would_arm() {
 }
 
 #[tokio::test]
-async fn post_answers_the_candidate_and_the_diff_and_writes_nothing() {
+async fn post_answers_the_candidate_and_the_diff_and_writes_it() {
     let run = Run::new(BASE);
     let api = run.api();
     let before = std::fs::read_to_string(&run.path).expect("read the file");
@@ -749,21 +749,27 @@ async fn post_answers_the_candidate_and_the_diff_and_writes_nothing() {
         .expect("diff")
         .contains("-sf = 11"));
     assert_eq!(v["error"], Value::Null);
-    assert_eq!(
-        v["data"]["note"], "nothing was written: apply `new_toml` with POST /api/config/apply",
-        "the response must say who owns the write"
+    assert!(
+        v["data"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("written to the file"),
+        "the response must say who owns the write: {v}"
     );
+    assert_eq!(v["data"]["written"], run.path.display().to_string());
     assert_eq!(
         v["data"]["slots"][0]["sf"], 12,
-        "the answer describes the proposal"
+        "the answer describes the plan just written"
     );
     assert_eq!(v["data"]["effective"]["slots"][0]["sf"], 12);
 
-    // The whole point of the split: the file is untouched, and so is the run.
-    assert_eq!(
-        std::fs::read_to_string(&run.path).expect("re-read the file"),
-        before,
-        "POST /api/config/slots must not write"
+    // The write happened, and only the slot region moved; the run itself has not
+    // retuned, because the scan loop owns the radio.
+    let written = std::fs::read_to_string(&run.path).expect("re-read the file");
+    assert_ne!(written, before, "a changed plan is written");
+    assert!(
+        written.contains("sf = 11") || written.contains("sf = 12"),
+        "{written}"
     );
     assert_eq!(api.running.slot.sf, 11, "the armed plan is unchanged");
     assert!(api.shared.take_tx().is_none(), "and no transmit was parked");

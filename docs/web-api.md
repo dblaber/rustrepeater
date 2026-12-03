@@ -628,6 +628,14 @@ protocol value a slot takes (`meshtastic`, `meshcore`).
 * **`bw_khz` is integer kHz** — the unit the config field and the radio's
   bandwidth byte use — so `62` is 62.5 kHz and `31` is 31.25. The `note` states
   the real bandwidth for those rows.
+* **Region.** `regions` is the region menu, per airframe — the same two tables
+  grouped by the region each row cites, derived from the rows themselves, so a
+  region with no preset is never offered. Each region carries its `label`, its
+  `code`, an optional `duty` (the firmware duty-cycle default) and a `count` of
+  presets in it. A picker filters on it exactly like a country list: the `/slots`
+  preset picker opens on the region of the preset the slot already matches, and
+  `All regions` is what a slot that matches no preset opens on. The region is
+  *view state only*; it is never written into a draft or the config file.
 * **Curated, not enumerated.** `caveats` says what each table leaves out and why.
   Meshtastic firmware picks the default *slot* from the primary channel's name
   hash, so no source fixes a centre frequency for most regional plans; MeshCore's
@@ -1668,11 +1676,19 @@ scan plan as drafts and applies them through two calls.
   `[slot]`/`[[slots]]` region of the file, and answers the unified diff plus
   the candidate TOML. It is also how a refusal surfaces: an invalid plan gets a
   400 whose body carries the same `new_toml`, `diff` and per-slot view, which is
-  the text the operator has to fix. Either way, nothing is written.
-* **Apply.** `POST /api/config/apply` with the preview's `new_toml` writes the
-  `.bak` and the file and answers `restart_required: true`. The UI shows the
-  diff before the apply and refuses to apply without one; the draft is dropped
-  on success, because the file on disk is now the draft.
+  the text the operator has to fix.
+* **Apply — the same call, now a write.** The route writes the `.bak` and the file
+  through `config_api::write_toml`, the same single write path
+  `POST /api/config/apply` and the channel editor use, and answers
+  `written`, `backup`, `changed` and `restart_required`. A plan that did not move
+  answers `changed: false, restart_required: false` and writes nothing, so
+  pressing Apply twice is safe. `POST /api/config/apply` remains the writer for
+  arbitrary pasted TOML; the slot plan no longer needs it. The UI shows the diff
+  before the write and drops the draft afterwards, because the file on disk is now
+  the draft. The scan loop keeps the plan it armed with until it restarts —
+  nothing here retunes a live radio.
+* **Stored plans.** The same page carries the `[[slot_groups]]` bar: see
+  *Stored plans* below.
 
 The page shows what the file says next to each slot while the draft matches it
 (preamble, sync word, LDRO, dwell, role, window, coverage) — and nothing at all once
@@ -1683,6 +1699,51 @@ inheritance and not a per-air choice the operator made. The same resolved value 
 on the overview's policy card (one row, naming the airs that differ), in each slot
 chip there, and under the air it belongs to in `/metrics`; a MeshCore slot says
 `none — MeshCore has no roles` in all four places rather than leaving a blank.
+
+### Stored plans — `GET`/`POST /api/config/groups`
+
+A repeater's scan plan is not one thing. `[[slot_groups]]` stores a whole plan
+under a name — the evening net, the MeshCore-only night, the field day — so
+switching is one request instead of retyping thirteen keys per slot.
+
+```sh
+curl -s localhost:8080/api/config/groups | jq '.data | {live, groups: [.groups[] | {name, matches_file, cycle_ms}]}'
+# Store the plan the file runs right now, under a name
+curl -s -X POST localhost:8080/api/config/groups -H 'content-type: application/json'      -d '{"action":"capture","name":"as-shipped"}' | jq '.data | {changed, written, note}'
+# Switch the file's scan plan to a stored one
+curl -s -X POST localhost:8080/api/config/groups -H 'content-type: application/json'      -d '{"action":"activate","name":"evening"}' | jq '.data | {changed, restart_required, live}'
+```
+
+Five actions, one write path, one rule per action:
+
+* `save` (default) stores the posted `slots` under `name`, creating it when new —
+  the only add. `capture` stores **the file's own** live plan. `activate`
+  replaces `[slot]`/`[[slots]]` with the group's slots **whole**, never a merge: a
+  scan plan is a schedule whose dwells are budgeted against each other.
+  `rename` moves the name and never the slots. `remove` drops the entry, and the
+  last one takes the `[[slot_groups]]` region with it.
+* **A group is never scanned.** Nothing is scheduled from it; `activate` is a file
+  write, and every answer says `restart_required` because the scan loop owns the
+  radio.
+* **The numbers travel with it.** Each group in `GET` carries its `view` (the same
+  per-slot rows `/slots` answers: dwell, airtime, RX window, coverage under
+  `effective`) computed **for that plan**, plus `cycle_ms`, `matches_file` (this
+  group *is* the file's plan) and `matches_running` (it is what the run armed).
+* **The base is the file on disk**, never the startup text — the rule this whole
+  API lives by. A base that no longer parses is refused **before** any value rule
+  (`409 base_unparsable`), so a stale browser tab cannot overwrite an operator who
+  edited the file by hand.
+* **A refusal still answers the text.** A candidate `Config::validate` refuses (a
+  MeshCore slot on `0x24B4`, a nameless or duplicate group) is a `400` carrying
+  `new_toml` and the diff, and the file is left byte-identical. The rules live in
+  `Config::validate`, so a group's slots get every check a live slot gets.
+* **No `[web] key_edits` gate.** A group is thirteen slot keys per slot and no
+  secret; that gate exists to stop a *key* crossing a cleartext link. And
+  `save`/`capture` keep the file's own spelling for any value that did not move,
+  so posting a group back untouched is a byte-for-byte no-op.
+* Errors: `404 no_such_group` names what the file does hold; `409 group_exists`
+  refuses a rename onto a taken name; `409` also covers a slot region that cannot
+  be replaced without stranding another table.
 
 ### The channel editor (`/channels`)
 

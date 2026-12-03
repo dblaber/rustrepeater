@@ -475,7 +475,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                         "content": {"application/json": {"schema": error}}}
             }},
             "post": {
-            "summary": "Rewrite the slot region from a full plan and answer the diff — writes nothing",
+            "summary": "Rewrite the slot region from a full plan, write it, answer the diff",
             "description": "`slots` replaces the whole plan, in scan order: the first slot becomes `[slot]` (the primary) and the rest `[[slots]]`. The text it rewrites is the **file on disk** unless `base_toml` is posted, and the diff is against that file too, because that is what `apply` will overwrite — `matches_running: false` says the run itself is behind the file. Only the `[slot]`/`[[slots]]` region is touched — every other table keeps its bytes, comments included — and inside it a key whose value did not move keeps the text the file used for it, so `freq_hz = 906_875_000` and `sync_word = 0x1424` survive the round trip and the diff contains only what was actually changed. The blocks themselves are rebuilt from the canonical key set, so a comment sitting between two slot blocks leaves with them; the diff shows it going. A region interleaved with other tables is refused rather than flattened. The result goes through the same checks as `POST /api/config/validate`, and a refusal still answers with the candidate file and the diff, because that is the text the operator has to fix. Writing is `POST /api/config/apply`'s job: this endpoint has no write path at all, and `changed: false` means the file already says exactly this.",
             "requestBody": {"required": true, "content": {"application/json": {"schema": {
                 "type": "object",
@@ -486,7 +486,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "required": ["slots"]
             }}}},
             "responses": {
-                "200": ok(json!({"type": "object", "description": "The plan is valid; nothing was written.", "properties": {
+                "200": ok(json!({"type": "object", "description": "The plan is valid; a changed plan was written to the file.", "properties": {
                     "changed": {"type": "boolean", "description": "False when the file already says exactly this plan."},
                     "restart_required": {"type": "boolean", "description": "A new plan is a new run: the scan loop keeps the config it armed with."},
                     "matches_running": {"type": ["boolean", "null"], "description": "Whether the file this candidate is based on still says what the live run is doing."},
@@ -511,6 +511,49 @@ pub fn doc(claims: &[Credential]) -> Value {
                             "required": ["ok", "error"]
                         }}}},
                 "409": {"description": "This run has no config file to rewrite and no `base_toml` was posted",
+                        "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
+            "/api/config/groups",
+            json!({"get": {
+            "summary": "Named, switchable slot plans — read",
+            "description": "`[[slot_groups]]` stores a whole scan plan under a name, so switching is one POST instead of retyping thirteen keys per slot. A group is never scanned: the scan loop reads `[slot]`/`[[slots]]`, and `activate` replaces that region with the group's slots, whole. Every group carries the same per-slot rows `/api/config/slots` answers, computed for that plan, so the operator can see what switching would cost. The list is read from the file on disk, the same text a POST rewrites and the next restart arms.",
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "source": {"type": ["string", "null"]},
+                    "rewritable": {"type": "boolean"},
+                    "matches_running": {"type": ["boolean", "null"]},
+                    "is_fabric": {"type": "boolean"},
+                    "actions": {"type": "array", "items": {"type": "string"}},
+                    "frame_bytes": {"type": "integer"},
+                    "live": {"$ref": "#/components/schemas/SlotPlan"},
+                    "groups": {"type": "array", "items": {"$ref": "#/components/schemas/SlotGroup"}},
+                    "note": {"type": ["string", "null"]},
+                    "hint": {"type": ["string", "null"]}}})),
+                "400": {"description": "A file that no longer parses",
+                        "content": {"application/json": {"schema": error}}}
+            }},
+            "post": {
+            "summary": "Named, switchable slot plans — save, capture, activate, rename, remove",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["save", "capture", "activate", "rename", "remove"], "default": "save"},
+                    "name": {"type": "string"},
+                    "new_name": {"type": "string"},
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotDraft"}},
+                    "base_toml": {"type": "string"}
+                },
+                "required": ["name"]
+            }}}},
+            "responses": {
+                "200": ok(json!({"$ref": "#/components/schemas/GroupWrite"})),
+                "400": {"description": "An unknown action, save without slots, or a plan Config::validate refuses",
+                        "content": {"application/json": {"schema": error}}},
+                "404": {"description": "no_such_group",
+                        "content": {"application/json": {"schema": error}}},
+                "409": {"description": "No config file to write; base_unparsable; group_exists",
                         "content": {"application/json": {"schema": error}}}
             }}}),
         ),
@@ -1072,6 +1115,46 @@ pub fn doc(claims: &[Credential]) -> Value {
                             "blind": {"type": "boolean", "description": "True when the dwell cannot hold a modelled frame at all."}
                         }
                     }
+                }
+            },
+            "SlotPlan": {
+                "type": "object",
+                "description": "One scan plan as drafts plus what it derives to — the live plan or a stored group.",
+                "properties": {
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotDraft"}},
+                    "view": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}},
+                    "cycle_ms": {"type": "integer"}
+                }
+            },
+            "SlotGroup": {
+                "type": "object",
+                "description": "A `[[slot_groups]]` entry: a named plan never scanned until activated.",
+                "properties": {
+                    "name": {"type": "string"},
+                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotDraft"}},
+                    "view": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}},
+                    "cycle_ms": {"type": "integer"},
+                    "matches_file": {"type": "boolean"},
+                    "matches_running": {"type": "boolean"}
+                }
+            },
+            "GroupWrite": {
+                "type": "object",
+                "description": "What one group write answered.",
+                "properties": {
+                    "action": {"type": "string"},
+                    "name": {"type": "string"},
+                    "written": {"type": "string"},
+                    "backup": {"type": ["string", "null"]},
+                    "changed": {"type": "boolean"},
+                    "restart_required": {"type": "boolean"},
+                    "matches_running": {"type": ["boolean", "null"]},
+                    "groups": {"type": "array", "items": {"type": "string"}},
+                    "live": {"anyOf": [{"$ref": "#/components/schemas/SlotPlan"}, {"type": "null"}]},
+                    "new_toml": {"type": "string"},
+                    "diff": {"type": "string"},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string"}
                 }
             },
             "McAdvertise": {

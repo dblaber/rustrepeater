@@ -43,7 +43,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::config_api::{check, summary};
+use super::config_api::{check, summary, write_toml};
 use super::Api;
 use crate::config::{Config, Slot, DWELL_FRAME_BYTES};
 
@@ -59,7 +59,7 @@ const LDRO: [&str; 3] = ["auto", "on", "off"];
 /// `GET → edit → POST` round-trips. An unset optional key is *absent*, not empty
 /// — that is how a derived default (a sync word that follows the protocol, a
 /// dwell derived from the airtime) survives an edit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlotDraft {
     pub name: String,
@@ -165,7 +165,7 @@ pub(crate) fn disk_text(api: &Api) -> Option<String> {
 /// Whether the file still says what the run is doing. `None` when there is no
 /// file to compare with. `Some(false)` means an applied change is waiting on a
 /// restart — the same flag `GET /api/config` answers, with the same meaning.
-fn matches_running(api: &Api, text: &str) -> Value {
+pub(crate) fn matches_running(api: &Api, text: &str) -> Value {
     match api.running_text.as_deref() {
         Some(t) => json!(t == text),
         None => Value::Null,
@@ -174,7 +174,7 @@ fn matches_running(api: &Api, text: &str) -> Value {
 
 /// A `note` is a sentence, and a TOML diagnostic is a paragraph with ASCII art in
 /// it. Keep the words, drop the ruler and the carets, keep it to one line.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let kept: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -379,6 +379,8 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
     let plan = cfg.scan_plan();
     let slots = slot_view(&plan, Some(&cfg));
     if !changed {
+        // Already what the file says, so there is nothing to write and nothing to
+        // restart into: the UI's "apply" is safe to press twice.
         return (
             StatusCode::OK,
             Json(json!({"ok": true, "data": {
@@ -386,19 +388,65 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 "matches_running": matches,
                 "warnings": warnings,
                 "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-                "note": "the plan you sent is the plan this file already describes: nothing to apply",
+                "note": "the plan you sent is the plan this file already describes: nothing was \
+                         written",
             }})),
         )
             .into_response();
+    }
+    // The write, through the same single path `apply` and the channel editor use:
+    // one place decides the `.bak` and the file mode. The base is the file on
+    // disk — `against` — never the startup text, because the disk is what the
+    // operator edited and what the next restart arms.
+    let path = match api.running.source.as_deref() {
+        Some(p) => p,
+        // No file, so there is nothing to write: a run started from a `backend`
+        // config with no `config_file` (or the file deleted after load) still gets
+        // the candidate, and the answer says where it has to be written by hand
+        // rather than pretending this endpoint wrote it.
+        None => {
+            return (
+                StatusCode::OK,
+                Json(json!({"ok": true, "data": {
+                    "changed": true, "restart_required": true,
+                    "matches_running": matches,
+                    "written": Value::Null,
+                    "backup": Value::Null,
+                    "warnings": warnings,
+                    "new_toml": new_toml, "diff": diff, "slots": slots,
+                    "effective": summary(&cfg),
+                    "note": "this run has no config file to write, so the plan is answered as \
+                             `new_toml`: write it yourself and restart",
+                }})),
+            )
+                .into_response()
+        }
+    };
+    let report = match write_toml(std::path::Path::new(path), &new_toml, Some(against)) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": e})),
+            )
+                .into_response()
+        }
+    };
+    let mut warnings = warnings;
+    if let Some(w) = report.warning {
+        warnings.push(w);
     }
     (
         StatusCode::OK,
         Json(json!({"ok": true, "data": {
             "changed": true, "restart_required": true,
             "matches_running": matches,
+            "written": report.written,
+            "backup": report.backup,
             "warnings": warnings,
             "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-            "note": "nothing was written: apply `new_toml` with POST /api/config/apply",
+            "note": "the plan is written to the file; the scan loop keeps the plan it armed \
+                     with until it restarts, because the scan loop owns the radio",
         }})),
     )
         .into_response()
@@ -408,7 +456,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
 /// structural, so the config layer never sees a draft it could not parse and a
 /// typo never reaches a file. The *values* stay `Config::validate`'s decision —
 /// it is the one place that knows which sync word receives which airframe.
-fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
+pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
     if slots.is_empty() {
         return Some(
             "a scan plan needs at least one slot: an empty `slots` array would leave the \
@@ -509,7 +557,7 @@ fn role_row(s: &Slot, plan_role: Option<rr_meshtastic::role::Role>) -> Option<(S
     }
 }
 
-fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
+pub(crate) fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
     let cov = crate::coverage::coverage(slots, DWELL_FRAME_BYTES);
     // `[relay] role` is a file fact, so with no file a slot that does not name
     // its own role answers `role: null` rather than firmware's default: the
@@ -597,6 +645,14 @@ fn is_slot_header(line: &str) -> bool {
     t == "[slot]" || t == "[[slots]]"
 }
 
+/// True for a stored group's own header and its slot sub-blocks. A single-bracket
+/// `[slot_groups]` is someone else's table and is deliberately not matched:
+/// rewriting it as a group would move their data without asking.
+pub(crate) fn is_group_header(line: &str) -> bool {
+    let t = line.trim();
+    t == "[[slot_groups]]" || t == "[[slot_groups.slots]]"
+}
+
 fn is_header(line: &str) -> bool {
     let t = line.trim();
     t.starts_with('[') || t.starts_with('{')
@@ -630,22 +686,33 @@ fn is_key_value(line: &str) -> bool {
     !key.is_empty() && !key.chars().any(char::is_whitespace)
 }
 
-/// The lines of the slot region: the first slot header through the last line that
-/// still belongs to it. Blank and comment lines *between* slot blocks are inside
-/// the region, so it ends at the first table header that is not a slot one.
-///
-/// `None` is a file with no slot region at all; an error is a region that cannot
-/// be replaced without taking someone else's table with it.
 fn slot_region(text: &str) -> Result<Option<Range<usize>>, String> {
+    region_of(text, is_slot_header, "the slot plan")
+}
+
+/// The lines of one replaceable region of the file: the first block header
+/// through the last line that still belongs to it. Blank and comment lines
+/// *between* blocks are inside the region, so it ends at the first table header
+/// that is not one of the region's own.
+///
+/// `None` is a file with no such region at all; an error is a region that cannot
+/// be replaced without taking someone else's table with it. `what` names the
+/// region in both messages, because a refusal that says "the slot plan" while
+/// refusing to rewrite a group tells the operator the wrong story.
+pub(crate) fn region_of(
+    text: &str,
+    is_block: fn(&str) -> bool,
+    what: &str,
+) -> Result<Option<Range<usize>>, String> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let Some(first) = lines.iter().position(|l| is_slot_header(l)) else {
+    let Some(first) = lines.iter().position(|l| is_block(l)) else {
         return Ok(None);
     };
     let mut last = first;
     let mut stop = None;
     for (i, &line) in lines.iter().enumerate().skip(first) {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || is_slot_header(line) {
+        if trimmed.is_empty() || trimmed.starts_with('#') || is_block(line) {
             continue;
         }
         if is_header(line) {
@@ -654,30 +721,31 @@ fn slot_region(text: &str) -> Result<Option<Range<usize>>, String> {
         }
         if !is_key_value(line) {
             return Err(format!(
-                "line {} of the config is neither a slot key nor a table header ({trimmed:?}): \
-                 the slot editor rewrites `[slot]`/`[[slots]]` blocks only",
+                "line {} of the config is neither a key nor a table header ({trimmed:?}): \
+                 {what} is rewritten block by block, so every other line in it has to be a \
+                 table header",
                 i + 1
             ));
         }
         last = i;
     }
 
-    // A slot block *after* the region is the one shape that must never be
-    // rewritten: TOML reads `[[slots]]` after another table as more of the same
-    // array, so replacing only the first block would leave the later one behind
-    // as a slot nobody edited — a plan the operator never sent.
+    // A block *after* the region is the one shape that must never be rewritten:
+    // TOML reads another `[[slots]]` (or `[[slot_groups]]`) after some other table
+    // as more of the same array, so replacing only the first run would leave the
+    // later one behind as something nobody edited — a plan the operator never sent.
     if let Some(at) = stop {
-        if lines[at..].iter().any(|l| is_slot_header(l)) {
+        if lines[at..].iter().any(|l| is_block(l)) {
             let blocker = lines[at..]
                 .iter()
-                .find(|l| is_header(l) && !is_slot_header(l))
+                .find(|l| is_header(l) && !is_block(l))
                 .map(|l| l.trim().to_string())
                 .unwrap_or_default();
             return Err(format!(
-                "the slot plan is not contiguous: {blocker} sits between slot blocks, and \
-                 rewriting only the first run of them would leave the later block as a slot \
-                 nobody edited. Move the slot blocks together, or edit the file by hand and \
-                 use POST /api/config/apply"
+                "{what} is not contiguous: {blocker} sits between its blocks, and rewriting \
+                 only the first run of them would leave the later block behind as something \
+                 nobody edited. Move the blocks together, or edit the file by hand and use \
+                 POST /api/config/apply"
             ));
         }
     }
@@ -698,7 +766,7 @@ fn slot_region(text: &str) -> Result<Option<Range<usize>>, String> {
 /// back means a file that was written by hand shows one normalising diff line
 /// instead of two spellings living side by side forever, and instead of a warning
 /// in someone's run log on every start.
-fn canonicalise(drafts: &mut [SlotDraft]) {
+pub(crate) fn canonicalise(drafts: &mut [SlotDraft]) {
     for d in drafts {
         if let Some(l) = d.ldro.as_mut() {
             *l = l.to_ascii_lowercase();
@@ -733,7 +801,7 @@ pub(crate) fn rewrite_slots(text: &str, drafts: &[SlotDraft]) -> Result<String, 
     // file, because `check` is what tells the operator their config is broken, and
     // a canonical render is the best answer when there is no old plan to match.
     let old: Option<Config> = toml::from_str(text).ok();
-    let raws = block_key_text(&lines[region.clone()]);
+    let raws = block_key_text(&lines[region.clone()], is_slot_header);
 
     let mut out: Vec<String> = lines[..region.start]
         .iter()
@@ -766,11 +834,14 @@ pub(crate) fn rewrite_slots(text: &str, drafts: &[SlotDraft]) -> Result<String, 
 /// The value text of every `key = value` line in the region, grouped per slot
 /// block in file order: the file's own spelling of its own numbers, which the
 /// renderer hands back for any value that did not move.
-fn block_key_text(region: &[&str]) -> Vec<BTreeMap<String, String>> {
+pub(crate) fn block_key_text(
+    region: &[&str],
+    is_block: fn(&str) -> bool,
+) -> Vec<BTreeMap<String, String>> {
     let mut blocks: Vec<BTreeMap<String, String>> = Vec::new();
     for line in region {
         let trimmed = line.trim();
-        if is_slot_header(trimmed) {
+        if is_block(trimmed) {
             blocks.push(BTreeMap::new());
             continue;
         }
@@ -821,99 +892,114 @@ fn render_slots(
         // information and gets canonical text, whatever the old block happened to
         // spell.
         let raw = if prev.is_some() { raws.get(i) } else { None };
-        let kept = |key: &str, same: bool, canonical: String| match raw.and_then(|m| m.get(key)) {
-            Some(text) if same => format!("{key} = {text}\n"),
-            _ => format!("{key} = {canonical}\n"),
-        };
-
-        out.push_str(&format!("name = {}\n", quoted(&d.name)));
-        out.push_str(&kept(
-            "protocol",
-            prev.is_some_and(|s| s.protocol == d.protocol),
-            quoted(&d.protocol),
-        ));
-        out.push_str(&kept(
-            "freq_hz",
-            prev.is_some_and(|s| s.freq_hz == d.freq_hz),
-            d.freq_hz.to_string(),
-        ));
-        out.push_str(&kept(
-            "bw_khz",
-            prev.is_some_and(|s| s.bw_khz == d.bw_khz),
-            d.bw_khz.to_string(),
-        ));
-        out.push_str(&kept(
-            "sf",
-            prev.is_some_and(|s| s.sf == d.sf),
-            d.sf.to_string(),
-        ));
-        out.push_str(&kept(
-            "cr",
-            prev.is_some_and(|s| s.cr == d.cr),
-            d.cr.to_string(),
-        ));
-        if let Some(v) = d.preamble {
-            out.push_str(&kept(
-                "preamble",
-                prev.is_some_and(|s| s.preamble == Some(v)),
-                v.to_string(),
-            ));
-        }
-        if let Some(v) = d.sync_word {
-            out.push_str(&kept(
-                "sync_word",
-                prev.is_some_and(|s| s.sync_word == Some(v)),
-                v.to_string(),
-            ));
-        }
-        if let Some(v) = &d.ldro {
-            // Exact compare, and `v` is already lowercase (`post_slots`
-            // normalises it): a file that wrote `"Auto"` is a spelling the driver
-            // warns about, so normalising it is a change worth one diff line.
-            out.push_str(&kept(
-                "ldro",
-                prev.is_some_and(|s| s.ldro.as_deref() == Some(v.as_str())),
-                quoted(v),
-            ));
-        }
-        if let Some(v) = d.dwell_ms {
-            out.push_str(&kept(
-                "dwell_ms",
-                prev.is_some_and(|s| s.dwell_ms == Some(v)),
-                v.to_string(),
-            ));
-        }
-        if let Some(v) = &d.radio {
-            out.push_str(&kept(
-                "radio",
-                prev.is_some_and(|s| s.radio.as_deref() == Some(v.as_str())),
-                quoted(v),
-            ));
-        }
-        if let Some(v) = d.duty_pct {
-            out.push_str(&kept(
-                "duty_pct",
-                prev.is_some_and(|s| s.duty_pct == Some(v)),
-                v.to_string(),
-            ));
-        }
-        if let Some(v) = &d.role {
-            // Lowercased on the way in with the rest of the plan (`post_slots`
-            // normalises `ldro`), so the file holds the spelling the config
-            // layer and the banner print.
-            out.push_str(&kept(
-                "role",
-                prev.and_then(|s| s.role.as_deref()) == Some(v.as_str()),
-                quoted(v),
-            ));
-        }
+        render_slot_keys(&mut out, d, prev.copied(), raw);
     }
     out
 }
 
+/// One slot block's keys, in the order the config declares them, with the file's
+/// own spelling kept for any value that did not move.
+///
+/// Shared by the live plan and by a stored group, because a group's slots are the
+/// same thirteen keys: a second renderer would be a second rule about which keys a
+/// slot has, and the two would drift the day a fourteenth is added.
+pub(crate) fn render_slot_keys(
+    out: &mut String,
+    d: &SlotDraft,
+    prev: Option<&Slot>,
+    raw: Option<&BTreeMap<String, String>>,
+) {
+    let kept = |key: &str, same: bool, canonical: String| match raw.and_then(|m| m.get(key)) {
+        Some(text) if same => format!("{key} = {text}\n"),
+        _ => format!("{key} = {canonical}\n"),
+    };
+
+    out.push_str(&format!("name = {}\n", quoted(&d.name)));
+    out.push_str(&kept(
+        "protocol",
+        prev.is_some_and(|s| s.protocol == d.protocol),
+        quoted(&d.protocol),
+    ));
+    out.push_str(&kept(
+        "freq_hz",
+        prev.is_some_and(|s| s.freq_hz == d.freq_hz),
+        d.freq_hz.to_string(),
+    ));
+    out.push_str(&kept(
+        "bw_khz",
+        prev.is_some_and(|s| s.bw_khz == d.bw_khz),
+        d.bw_khz.to_string(),
+    ));
+    out.push_str(&kept(
+        "sf",
+        prev.is_some_and(|s| s.sf == d.sf),
+        d.sf.to_string(),
+    ));
+    out.push_str(&kept(
+        "cr",
+        prev.is_some_and(|s| s.cr == d.cr),
+        d.cr.to_string(),
+    ));
+    if let Some(v) = d.preamble {
+        out.push_str(&kept(
+            "preamble",
+            prev.is_some_and(|s| s.preamble == Some(v)),
+            v.to_string(),
+        ));
+    }
+    if let Some(v) = d.sync_word {
+        out.push_str(&kept(
+            "sync_word",
+            prev.is_some_and(|s| s.sync_word == Some(v)),
+            v.to_string(),
+        ));
+    }
+    if let Some(v) = &d.ldro {
+        // Exact compare, and `v` is already lowercase (`post_slots`
+        // normalises it): a file that wrote `"Auto"` is a spelling the driver
+        // warns about, so normalising it is a change worth one diff line.
+        out.push_str(&kept(
+            "ldro",
+            prev.is_some_and(|s| s.ldro.as_deref() == Some(v.as_str())),
+            quoted(v),
+        ));
+    }
+    if let Some(v) = d.dwell_ms {
+        out.push_str(&kept(
+            "dwell_ms",
+            prev.is_some_and(|s| s.dwell_ms == Some(v)),
+            v.to_string(),
+        ));
+    }
+    if let Some(v) = &d.radio {
+        out.push_str(&kept(
+            "radio",
+            prev.is_some_and(|s| s.radio.as_deref() == Some(v.as_str())),
+            quoted(v),
+        ));
+    }
+    if let Some(v) = d.duty_pct {
+        out.push_str(&kept(
+            "duty_pct",
+            prev.is_some_and(|s| s.duty_pct == Some(v)),
+            v.to_string(),
+        ));
+    }
+    if let Some(v) = &d.role {
+        // Lowercased on the way in with the rest of the plan (`post_slots`
+        // normalises `ldro`), so the file holds the spelling the config
+        // layer and the banner print.
+        out.push_str(&kept(
+            "role",
+            prev.and_then(|s| s.role.as_deref()) == Some(v.as_str()),
+            quoted(v),
+        ));
+    }
+}
+
 /// A TOML basic string, escapes and all — written through the parser's own idea
 /// of quoting rather than `{:?}`, which Rust and TOML do not agree on.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     toml::to_string(s).unwrap_or_else(|_| format!("{s:?}"))
 }
 

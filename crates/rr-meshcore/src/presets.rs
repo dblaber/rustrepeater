@@ -35,7 +35,10 @@
 //!
 //! The `Preset`/`Entry` shape here is deliberately identical to
 //! `rr_meshtastic::presets` so `GET /api/config/presets` can merge the two
-//! tables into one envelope.
+//! tables into one envelope — and so can [`regions()`], the region menu the
+//! picker filters by. It carries no band edges or duty cycle, because MeshCore
+//! has no regulatory region table to cite; the Meshtastic menu does, and its
+//! numbers come from firmware's `regions[]`.
 
 use serde::Serialize;
 
@@ -493,6 +496,65 @@ pub fn presets() -> Vec<Entry> {
         .collect()
 }
 
+/// A region of this table, as the menu the official MeshCore app leads with: the
+/// code a row carries, the place in words, how many rows we have for it, and
+/// whether this bench has heard any of it.
+///
+/// Unlike the Meshtastic menu there is no band, duty cycle or power limit to
+/// answer: MeshCore has no regulatory region table — a net's SF, BW and CR are
+/// owner settings ([`UNLISTED`]) — and inventing an envelope for a country would
+/// be claiming a legal fact this project has no source for. The counts come from
+/// [`ALL`], so a region with no rows cannot appear.
+#[derive(Debug, Clone, Serialize)]
+pub struct Region {
+    pub code: &'static str,
+    pub label: &'static str,
+    pub count: usize,
+    pub verified: bool,
+}
+
+/// The region menu, in the order [`ALL`] lists its rows — this bench's own air
+/// first, exactly as the table's order does, so a picker's first region and first
+/// preset are the same measured net.
+pub fn regions() -> Vec<Region> {
+    let mut out: Vec<Region> = Vec::new();
+    for p in ALL {
+        match out.iter_mut().find(|r| r.code == p.region) {
+            Some(r) => {
+                r.count += 1;
+                r.verified |= p.verified;
+            }
+            None => out.push(Region {
+                code: p.region,
+                label: region_label(p.region),
+                count: 1,
+                verified: p.verified,
+            }),
+        }
+    }
+    out
+}
+
+/// The region code in words. Ours, following the labels on the rows it groups
+/// ("USA/Canada (recommended)", "Czech Republic (narrow)") — MeshCore ships no
+/// region names. An unknown code answers itself rather than panicking in an HTTP
+/// handler, and a test asserts no row ever reaches that fallback.
+fn region_label(code: &'static str) -> &'static str {
+    match code {
+        "US/CA" => "USA/Canada",
+        "US/PA" => "USA: Philadelphia",
+        "AU" => "Australia",
+        "EU/UK" => "Europe / UK",
+        "CZ" => "Czech Republic",
+        "EU/433" => "EU 433 MHz",
+        "NZ" => "New Zealand",
+        "PT/433" => "Portugal 433",
+        "PT/868" => "Portugal 868",
+        "VN" => "Vietnam",
+        other => other,
+    }
+}
+
 /// The preamble MeshCore's own firmware programs for an SF, which is also what
 /// `Slot::preamble()` derives — kept here so a preset's consequence can be stated
 /// rather than derived twice: `RadioLibWrappers.h`
@@ -663,5 +725,32 @@ mod tests {
             "the other 2-byte net lost its note: {}",
             US_PHILLY_500.note
         );
+    }
+
+    /// The menu is the table grouped, so it has to account for every row and
+    /// name every region it shows: a region whose label is still its code is a
+    /// picker printing "PT/868" where the app prints "Portugal 868", and a row
+    /// in no region is a preset no filter will ever reveal.
+    #[test]
+    fn the_region_menu_counts_every_row_and_names_every_region() {
+        let menu = regions();
+        assert_eq!(
+            menu.iter().map(|r| r.count).sum::<usize>(),
+            ALL.len(),
+            "a row belongs to no region"
+        );
+        for r in &menu {
+            assert_eq!(
+                r.count,
+                ALL.iter().filter(|p| p.region == r.code).count(),
+                "{}: count drifted from its rows",
+                r.code
+            );
+            assert_ne!(r.label, r.code, "region {} has no name", r.code);
+        }
+        // Bench air first, and exactly one region can claim it.
+        assert_eq!(menu[0].code, ALL[0].region);
+        assert!(menu[0].verified);
+        assert_eq!(menu.iter().filter(|r| r.verified).count(), 1);
     }
 }
