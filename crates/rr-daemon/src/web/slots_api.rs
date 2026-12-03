@@ -266,6 +266,11 @@ pub async fn get_slots(State(api): State<Arc<Api>>, Query(q): Query<SlotsQ>) -> 
     }
     .or(broken);
 
+    // Starters are resolved against **this file**, so a click cannot produce a
+    // plan `Config::validate` refuses (an MC-required file keeps its MeshCore
+    // slot; an MT-identity file keeps its Meshtastic one).
+    let (starters, starter_notes) = super::presets_api::starters_for(&cfg);
+
     Json(json!({"ok": true, "data": {
         "source": source,
         "rewritable": api.running_text.is_some(),
@@ -276,6 +281,8 @@ pub async fn get_slots(State(api): State<Arc<Api>>, Query(q): Query<SlotsQ>) -> 
         "frame_bytes": DWELL_FRAME_BYTES,
         "cycle_ms": cycle_ms,
         "slots": slot_view(&plan, Some(&cfg)),
+        "starters": starters,
+        "starter_notes": starter_notes,
         "effective": summary(&cfg),
     }}))
     .into_response()

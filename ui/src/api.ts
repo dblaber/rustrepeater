@@ -858,6 +858,11 @@ export interface SlotsData {
   frame_bytes: number;
   cycle_ms: number;
   slots: SlotView[];
+  /** One-click plans resolved for **this file**: already extended with any
+   * airframe the file requires, so a click cannot make an invalid plan. */
+  starters?: Starter[];
+  /** Why a starter was dropped, if one could not be honoured on this file. */
+  starter_notes?: string[];
   /** The same summary `/api/config` answers, so the slot page can show the role
    * choices and the plan-wide default without a second request. */
   effective?: Effective;
@@ -969,21 +974,22 @@ export interface PresetsData {
    * endpoint answers the two tables without it; the picker then shows every
    * preset, which is what it did before there was a filter. */
   regions?: Partial<Record<"meshtastic" | "meshcore", RadioRegion[]>>;
-  /** One-click starting plans: the shapes an operator wants on a fresh bench,
-   * each naming the preset ids it is built from. Optional for the same reason
-   * the region menu is: a daemon that predates it answers without it. */
-  starters?: Starter[];
 }
 
-/** One click on a starting plan fills the editor's drafts with these presets. */
+/** A starter resolved by `GET /api/config/slots` for the file that answered it.
+ * `slots` is what a click fills, already extended with any airframe the file
+ * requires (`[mc_advertise]` ⇒ a MeshCore slot), so a click can never produce a
+ * plan the daemon's validator refuses. */
 export interface Starter {
   id: string;
   label: string;
+  /** Shown under the button: usually states what it keeps and why. */
   note: string;
   protocol: "meshtastic" | "meshcore" | "mixed";
-  /** Preset ids the plan is made of — a client copies them, it never invents
-   * a slot the tables do not hold. */
-  presets: string[];
+  slots: SlotDraft[];
+  /** What was added beyond the button's own list, in the operator's words. */
+  added?: string[];
+  fits?: boolean;
 }
 
 export async function getPresets(token: string | null): Promise<PresetsData> {

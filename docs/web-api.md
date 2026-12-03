@@ -639,12 +639,15 @@ protocol value a slot takes (`meshtastic`, `meshcore`).
   preset picker opens on the region of the preset the slot already matches, and
   `All regions` is what a slot that matches no preset opens on. The region is
   *view state only*; it is never written into a draft or the config file.
-* **`starters` is the one-click half.** Three entries — Meshtastic LongFast,
-  MeshCore US standard, both airs — each naming the preset `id`s it is built
-  from. The slot editor renders one button per entry; a click fills the drafts and
-  writes nothing. The list lives on the server (a test pins every id to the
-  tables) so a client cannot assemble a plan from an air the daemon has no row
-  for.
+* **`starters` is the one-click half — but it lives on `/api/config/slots`,**
+  never on this static table, because a starter is only valid *for the file it
+  would rewrite*. `GET /api/config/slots` answers three entries (Meshtastic
+  LongFast, MeshCore US standard, both airs) already resolved to slot drafts,
+  plus `added`: what the file's own sections forced it to keep. A file arming
+  `[mc_advertise]`/`[mc_relay]` sends MeshCore air, so the Meshtastic starter
+  **keeps one MeshCore slot** instead of handing the validator an MC-less plan —
+  the exact error a first click used to produce. `[nodeinfo]` does the symmetric
+  thing the other way. A click fills drafts and writes nothing; Apply writes.
 * **Curated, not enumerated.** `caveats` says what each table leaves out and why.
   Meshtastic firmware picks the default *slot* from the primary channel's name
   hash, so no source fixes a centre frequency for most regional plans; MeshCore's
@@ -1702,11 +1705,13 @@ scan plan as drafts and applies them through two calls.
   before the write and drops the draft afterwards, because the file on disk is now
   the draft. The scan loop keeps the plan it armed with until it restarts —
   nothing here retunes a live radio.
-* **Start from.** The page opens with one button per entry in
-  `/api/config/presets`'s `starters` — `Meshtastic LongFast`, `MeshCore US
-  standard`, `Both airs`. A click fills the drafts with that plan's slots (through
-  the same patch a picked preset uses, so the derived keys stay cleared) and does
-  **not** write: the operator still sees the diff and presses Apply.
+* **Start from.** The page opens with one button per `GET
+  /api/config/slots`'s `starters` — `Meshtastic LongFast`, `MeshCore US
+  standard`, `Both airs` — already resolved for *this* file, with `keeps 1
+  extra` shown when a section like `[mc_advertise]` forced another airframe in.
+  A click replaces the drafts with those slots and does **not** write. Apply was
+  never gated on Preview: the route validates and refuses, so a first-time
+  operator is not blocked behind a second click.
 
 The page shows what the file says next to each slot while the draft matches it
 (preamble, sync word, LDRO, dwell, role, window, coverage) — and nothing at all once

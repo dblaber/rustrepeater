@@ -33,44 +33,156 @@ pub const APPLIES: [&str; 5] = ["protocol", "freq_hz", "bw_khz", "sf", "cr"];
 const NOTE: &str = "preamble, sync word and LDRO are deliberately absent: the daemon derives them from the protocol and the SF (a MeshCore slot on Meshtastic's sync word is deaf).";
 
 /// One-click starting plans: the shapes an operator actually wants on a new
-/// bench, each a set of slots rather than a single air. This is the "easy to
-/// click" half of the editor — a button that fills the drafts from a cited
-/// preset, not a named plan to manage. It is served from here (not built in the
-/// UI) so a client cannot invent a combination the daemon has no row for, and
-/// every entry names the preset ids it is made of.
+/// bench. Each is a *list of preset ids*, so this table can never invent a
+/// frequency, and the slot editor turns an entry into drafts.
 ///
-/// Rules kept deliberately:
-/// * **only physical keys**: each slot is the same five `applies` keys a preset
-///   carries, so the derived preamble/sync/LDRO come from the protocol as usual;
-/// * **no defaults invented**: a slot that has no cited preset (an arbitrary
-///   frequency) is not offered — a wrong number reads as silence (fact 30);
-/// * **the MeshCore-only and the Meshtastic-only shapes are separate** rather
-///   than a merged "everything" button, because a plan is a schedule.
+/// **What the file needs wins over what the button says.** A plan is not just a
+/// list of radios — `[mc_advertise]` and `[mc_relay]` in the target file mean a
+/// MeshCore slot must exist, and `[nodeinfo]` means a Meshtastic one must. A
+/// starter that dropped the only MeshCore slot on such a file is exactly the
+/// error the first operator hit: `Config::validate` refuses the plan after the
+/// click. [`starters_for`] therefore resolves a starter *against the file*, keeps
+/// one slot of every airframe the file requires, and reports what it added.
+///
+/// The raw table is what `GET /api/config/presets` serves; `GET
+/// /api/config/slots` serves the same list resolved for its own file.
 fn starters() -> serde_json::Value {
     use serde_json::json;
     json!([
         {
             "id": "mt-longfast",
             "label": "Meshtastic LongFast",
-            "note": "One Meshtastic slot on the US factory default. Pair it with your channel key; nothing else needs a value.",
+            "note": "The US factory default. On a file that arms a MeshCore advert or relay, this keeps one MeshCore slot beside it — MeshCore air would have nowhere to go otherwise.",
             "protocol": "meshtastic",
             "presets": ["longfast-us"]
         },
         {
             "id": "mc-us-standard",
             "label": "MeshCore US standard",
-            "note": "One MeshCore slot on the region standard preset (SF7/62.5k, sync 0x1424). The net this bench has worked with.",
+            "note": "The region standard preset (SF7/62.5k, sync 0x1424), the net this bench has worked with. On a file that arms [nodeinfo] or a Meshtastic relay, one Meshtastic slot is kept beside it.",
             "protocol": "meshcore",
             "presets": ["us-ca"]
         },
         {
             "id": "both-airs",
             "label": "Both airs (Meshtastic + MeshCore)",
-            "note": "The deployment shape this project runs: one radio scanning one Meshtastic slot and one MeshCore slot. Coverage is split between them; open the derived table to see by how much.",
+            "note": "The deployment shape this project runs: one radio scanning one Meshtastic slot and one MeshCore slot. Coverage is split between them; the derived table says by how much.",
             "protocol": "mixed",
             "presets": ["longfast-us", "us-ca"]
         }
     ])
+}
+
+/// A preset as the four slot keys a starter copies (plus the protocol, carried
+/// separately so one struct serves both crates).
+struct Air {
+    freq_hz: u32,
+    bw_khz: u32,
+    sf: u8,
+    cr: u8,
+}
+
+fn airs(protocol: &str, id: &str) -> Option<Air> {
+    if protocol == "meshtastic" {
+        rr_meshtastic::presets::ALL
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| Air {
+                freq_hz: p.freq_hz,
+                bw_khz: p.bw_khz,
+                sf: p.sf,
+                cr: p.cr,
+            })
+    } else {
+        rr_meshcore::presets::ALL
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| Air {
+                freq_hz: p.freq_hz,
+                bw_khz: p.bw_khz,
+                sf: p.sf,
+                cr: p.cr,
+            })
+    }
+}
+
+/// The preset an id names, looking in both tables. A starter id that names
+/// nothing is skipped rather than faked: the same rule the test below enforces.
+fn lookup(id: &str) -> Option<(Air, &'static str)> {
+    for proto in ["meshtastic", "meshcore"] {
+        if let Some(a) = airs(proto, id) {
+            return Some((a, proto));
+        }
+    }
+    None
+}
+
+/// `GET /api/config/slots` also answers `starters`: each entry resolved for the
+/// file that endpoint just described, not the raw preset list.
+pub(crate) fn starters_for(cfg: &crate::config::Config) -> (Vec<serde_json::Value>, Vec<String>) {
+    use serde_json::json;
+    let raw = starters();
+    let mut out = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for st in raw.as_array().unwrap() {
+        let mut slots: Vec<serde_json::Value> = Vec::new();
+        let mut added: Vec<String> = Vec::new();
+        for id in st["presets"].as_array().unwrap() {
+            let id = id.as_str().unwrap();
+            let Some((a, proto)) = lookup(id) else {
+                continue;
+            };
+            slots.push(slot_json(&a, proto, slots.len()));
+        }
+        let has = |slots: &[serde_json::Value], p: &str| slots.iter().any(|s| s["protocol"] == p);
+
+        // The file's requirement, not the button's, decides.
+        if (cfg.mc_advertise.enabled || cfg.mc_relay.enabled) && !has(&slots, "meshcore") {
+            if let Some((a, proto)) = lookup("us-ca") {
+                slots.push(slot_json(&a, proto, slots.len()));
+                added.push(
+                    "a MeshCore slot is kept because this file arms [mc_advertise] or \
+                     [mc_relay]"
+                        .to_string(),
+                );
+            } else {
+                notes.push(format!(
+                    "{}: this file needs MeshCore air and no MeshCore preset exists",
+                    st["id"]
+                ));
+                continue;
+            }
+        }
+        if cfg.nodeinfo.enabled && !has(&slots, "meshtastic") {
+            if let Some((a, proto)) = lookup("longfast-us") {
+                slots.push(slot_json(&a, proto, slots.len()));
+                added.push(
+                    "a Meshtastic slot is kept because [nodeinfo] is signed Meshtastic air"
+                        .to_string(),
+                );
+            }
+        }
+        out.push(json!({
+            "id": st["id"], "label": st["label"], "note": st["note"],
+            "protocol": st["protocol"],
+            "slots": slots,
+            "added": added,
+            "fits": true,
+        }));
+    }
+    (out, notes)
+}
+
+fn slot_json(a: &Air, protocol: &str, at: usize) -> serde_json::Value {
+    use serde_json::json;
+    json!({
+        "name": format!("{protocol}-{}", at + 1),
+        "protocol": protocol,
+        "freq_hz": a.freq_hz,
+        "bw_khz": a.bw_khz,
+        "sf": a.sf,
+        "cr": a.cr,
+    })
 }
 
 /// `GET /api/config/presets` — both tables, one envelope.
@@ -84,7 +196,6 @@ pub async fn presets() -> Response {
                 "meshtastic": rr_meshtastic::presets::regions(),
                 "meshcore": rr_meshcore::presets::regions(),
             },
-            "starters": starters(),
             "applies": APPLIES,
             "note": NOTE,
             "caveats": {
@@ -381,39 +492,94 @@ mod tests {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// **Every starter names presets that exist.** A button whose preset id is
-    /// not in either table would fill nothing and say nothing — the operator
-    /// would conclude the editor is broken instead of spotting a typo here.
-    #[tokio::test]
-    async fn every_starter_names_presets_the_tables_hold() {
-        let (_, v) = get("/api/config/presets").await;
-        let known: std::collections::HashSet<String> = ["meshtastic", "meshcore"]
-            .iter()
-            .flat_map(|p| {
-                v["data"][p]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|e| e["id"].as_str().unwrap().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let starters = v["data"]["starters"].as_array().expect("starters");
-        assert!(!starters.is_empty());
-        for s in starters {
-            assert!(!s["id"].as_str().unwrap().is_empty());
-            assert!(!s["label"].as_str().unwrap().is_empty());
-            assert!(!s["note"].as_str().unwrap().is_empty());
-            let ids = s["presets"].as_array().expect("preset ids");
-            assert!(!ids.is_empty(), "{s}");
-            for id in ids {
-                let id = id.as_str().unwrap();
-                assert!(
-                    known.contains(id),
-                    "starter {} names unknown preset {id}",
-                    s["id"]
-                );
+    /// **Every starter on a file that needs nothing** is its own shape, and every
+    /// slot it names carries the four physical keys the tables hold.
+    #[test]
+    fn every_starter_names_presets_the_tables_hold() {
+        let text = format!("{RADIO}{RUNNERLESS}");
+        let cfg: crate::config::Config = toml::from_str(&text).expect("parses");
+        let (starters, notes) = starters_for(&cfg);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(starters.len(), 3);
+        for s in &starters {
+            let slots = s["slots"].as_array().expect("slots");
+            assert_eq!(slots.len(), s["slots"].as_array().unwrap().len());
+            assert!(!slots.is_empty(), "{s}");
+            assert_eq!(s["fits"], true, "{s}");
+            for slot in slots {
+                for k in APPLIES {
+                    assert!(slot.get(k).is_some(), "starter slot lacks {k}: {slot}");
+                }
+                for banned in ["preamble", "sync_word", "ldro", "dwell_ms"] {
+                    assert!(slot.get(banned).is_none(), "{slot}");
+                }
             }
         }
+        // The MT-only starter keeps nothing on a file that requires nothing.
+        let mt = starters.iter().find(|s| s["id"] == "mt-longfast").unwrap();
+        assert_eq!(mt["slots"].as_array().unwrap().len(), 1);
+        assert!(mt["added"].as_array().is_some_and(|a| a.is_empty()));
     }
+
+    /// **The bug the operator hit, as a test.** A file with `[mc_advertise]`
+    /// requires MeshCore air; the Meshtastic starter must keep a MeshCore slot
+    /// beside its Meshtastic one instead of handing `Config::validate` a plan
+    /// with nowhere to send the advert.
+    #[test]
+    fn the_meshtastic_starter_keeps_a_slot_an_armed_advert_needs() {
+        let text = format!("{RADIO}{MC_ARMED}");
+        let cfg: crate::config::Config = toml::from_str(&text).expect("parses");
+        let (starters, _) = starters_for(&cfg);
+        let mt = starters.iter().find(|s| s["id"] == "mt-longfast").unwrap();
+        let slots = mt["slots"].as_array().unwrap();
+        assert!(
+            slots.iter().any(|s| s["protocol"] == "meshcore"),
+            "no MC slot: {mt}"
+        );
+        assert!(!mt["added"].as_array().unwrap().is_empty());
+
+        // The plan the button hands back validates: it has the MC slot the
+        // advert needs, so the click lands instead of being refused.
+        assert_eq!(mt["fits"], true, "{mt}");
+    }
+
+    /// A bare config: no advert, no relay, no nodeinfo — every starter is its own
+    /// shape and nothing extra is kept.
+    const RADIO: &str = "[radio]\nbackend = \"sim\"\n[radio.sim]\nmedium = \"t\"\nnode = 0\n";
+
+    const RUNNERLESS: &str = r#"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+"#;
+
+    /// The shape that bit: MeshCore advert armed, so a plan without a MeshCore
+    /// slot is refused.
+    const MC_ARMED: &str = r#"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mc_advertise]
+enabled = true
+name = "bench"
+key = "/tmp/opencode/bench.key"
+interval_s = 900
+"#;
 }

@@ -105,31 +105,6 @@ function presetPatch(p: RadioPreset): Partial<SlotDraft> {
   };
 }
 
-/** Build the drafts a starting plan stands for: one slot per preset id it
- * names, in order, with the protocol's own name for the slot. The result is
- * pushed through the same `presetPatch` a picked preset uses, so the derived
- * keys stay cleared and the daemon fills them in — a starter cannot freeze a
- * sync word or a dwell. */
-function starterDrafts(starter: Starter, presets: PresetsData): SlotDraft[] {
-  const byId = new Map<string, RadioPreset>();
-  for (const p of presetsFor(presets)) byId.set(p.id, p);
-  const out: SlotDraft[] = [];
-  for (const id of starter.presets) {
-    const p = byId.get(id);
-    if (!p) continue;
-    out.push({
-      name: uniqueName(out, p.protocol),
-      ...presetPatch(p),
-      protocol: p.protocol,
-      freq_hz: p.freq_hz,
-      bw_khz: p.bw_khz,
-      sf: p.sf,
-      cr: p.cr,
-    });
-  }
-  return out;
-}
-
 /** Which preset a slot currently matches, exactly. A slot the operator has
  * nudged by one key reads "Custom", which is the truth, rather than silently
  * claiming a preset it no longer describes. */
@@ -281,13 +256,16 @@ export function SlotsPage() {
    * It is a *draft* change, not a write: the operator still sees the diff and
    * presses Apply, which is the one place a file is touched. */
   const startFrom = useCallback((starter: Starter) => {
-    const next = starterDrafts(starter, presets!);
+    // `slots` came from the daemon resolved for *this file*, so it already
+    // includes whatever airframe the file requires. The drafts are exactly those
+    // slots — never a mix of the button and the file.
+    const next = starter.slots.map((d) => ({ ...d }));
     if (next.length === 0) return;
     setDrafts(next);
     persistDrafts(next);
     setDraftOrigin("storage");
     invalidate();
-  }, [presets, invalidate]);
+  }, [invalidate]);
 
   const addSlot = useCallback(() => {
     setDrafts((prev) => {
@@ -384,7 +362,11 @@ export function SlotsPage() {
   }, [drafts, token]);
 
   const runApply = useCallback(async () => {
-    if (!preview) return;
+    // Apply no longer demands a Preview: the route validates the plan and refuses
+    // what it cannot run, so Preview is an optional look, not a gate that hides
+    // Save behind one more click. That one missing click is why a first-time
+    // operator saw a dead button under every starter.
+    if (drafts.length === 0) return;
     setBusy("apply");
     setApplyMsg(null);
     // A fresh write replaces whatever the previous restart attempt reported.
@@ -398,7 +380,7 @@ export function SlotsPage() {
       const res = await postSlots(drafts, token);
       setApplyMsg({
         kind: "ok",
-        msg: `written to ${res.written ?? "the file"}${res.backup ? ` · backup: ${res.backup}` : ""} — restart to arm it`,
+        msg: `${res.written ? `saved to ${res.written}` : "saved"}${res.backup ? ` · backup: ${res.backup}` : ""} — restart to arm it`,
         warnings: res.warnings,
       });
       // The file now holds the draft: drop the stored copy and re-read the plan.
@@ -478,7 +460,10 @@ export function SlotsPage() {
   const diffLines = preview ? renderedDiffLines(preview.diff) : refused?.detail?.diff ? renderedDiffLines(refused.detail.diff) : [];
   const showDiff = preview ? preview.changed && diffLines.length > 0 : false;
 
-  const applyEnabled = !busy && rewritable && !!preview && preview.changed;
+  // Apply is live whenever there is a draft to write and the run can write a file.
+  // The daemon refuses an invalid plan with its own words, so the button no
+  // longer needs Preview to unlock — that gate is the reported bug.
+  const applyEnabled = !busy && rewritable && drafts.length > 0;
 
   const restartBusy = restartPhase === "sending" || restartPhase === "polling";
 
@@ -537,31 +522,45 @@ export function SlotsPage() {
         </div>
       ) : null}
 
-      {presets?.starters && presets.starters.length > 0 ? (
+      {(data?.starters?.length ?? 0) > 0 ? (
+        // "Start from" is the first-run path: pick a shape, look at the diff,
+        // press Apply. Buttons come from the daemon resolved for THIS file, with
+        // what it kept (an airframe the file needs) stated on the button.
         <section className="starters" aria-label="start from a common plan">
           <div className="section-title"><h2>Start from</h2><span className="rule" /></div>
           <p className="n" style={{ marginTop: 4 }}>
-            One click fills the slots below with a common plan; nothing is written until
-            you press Apply. Each button is built from presets the daemon names, never from
-            a frequency typed here.
+            One click fills the slots below with a common plan — nothing is written
+            until you press Apply. Each button comes from the daemon, so a click can
+            never build a plan this file cannot run.
           </p>
           <div className="starter-row">
-            {presets.starters.map((st) => (
+            {data!.starters!.map((st) => (
               <button
                 key={st.id}
                 type="button"
                 className="btn starter"
-                // A plan with more than one slot replaces the drafts whole: a
-                // schedule is budgeted as a whole (dwell, coverage), so filling
-                // one slot of it would be an accident.
                 onClick={() => startFrom(st)}
                 title={st.note}
               >
                 <b>{st.label}</b>
-                <span className="n">{st.presets.length > 1 ? `${st.presets.length} slots` : "1 slot"}</span>
+                <span className="n">
+                  {st.slots.length} {st.slots.length === 1 ? "slot" : "slots"}
+                  {st.added?.length ? ` · keeps ${st.added.length} extra` : ""}
+                </span>
               </button>
             ))}
           </div>
+          {data!.starters!.some((st) => st.added?.length) ? (
+            <p className="n" style={{ marginTop: 6 }}>
+              These plans keep what this file needs: {data!.starters!
+                .flatMap((st) => st.added ?? [])
+                .filter((v, i, all) => all.indexOf(v) === i)
+                .join("; ")}.
+            </p>
+          ) : null}
+          {data!.starter_notes?.length ? (
+            <p className="n" style={{ marginTop: 4 }}>{data!.starter_notes.join(" ")}</p>
+          ) : null}
         </section>
       ) : null}
 
@@ -648,7 +647,7 @@ export function SlotsPage() {
         <section className="card pad" aria-label="preview hint">
           <div className="empty">
             <div className="big">◉</div>
-            <p>Edit a slot, then press <b>Preview changes</b> to see the exact file change.</p>
+            <p>Pick a starting plan above, or edit a slot, then press <b>Apply</b> — it writes the file and asks for a restart.</p>
             <p className="n">{LIMIT_NOTE}</p>
           </div>
         </section>
@@ -711,7 +710,7 @@ export function SlotsPage() {
         <button type="button" className="btn" onClick={() => void runPreview()} disabled={!rewritable || busy !== null}>
           <ShieldCheck size={14} /> {busy === "preview" ? "Previewing…" : "Preview changes"}
         </button>
-        <button type="button" className="btn primary" onClick={() => void runApply()} disabled={!applyEnabled} title={!preview ? "Preview first" : !preview.changed ? "Nothing to apply" : !rewritable ? "No config file to apply" : undefined}>
+        <button type="button" className="btn primary" onClick={() => void runApply()} disabled={!applyEnabled} title={rewritable ? "write the plan to the config file" : "this run has no config file to write"}>
           <Save size={14} /> {busy === "apply" ? "Applying…" : "Apply"}
         </button>
       </div>

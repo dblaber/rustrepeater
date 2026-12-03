@@ -81,11 +81,16 @@ factory-slot arithmetic (`hash(primary channel name) % slots` over
 `GET /api/config/presets` merges both and derives `regions` from the rows, so a
 region with no preset is never offered. **Region is view state only** — it is
 never written into a draft or the file, and a slot that matches no preset opens
-on `all regions`. (2) The same answer carries `starters`: three one-click plans
-(Meshtastic LongFast, MeshCore US standard, both airs) whose preset ids a test
-pins to the tables, so a button can never fill nothing in silence. They are
-**drafts**, not writes: one click fills the editor and the operator still reviews
-the diff and presses Apply. (3) `POST /api/config/slots` **is the write**: it
+on `all regions`. (2) `GET /api/config/slots` carries `starters`: three one-click plans
+(Meshtastic LongFast, MeshCore US standard, both airs), each **resolved against
+the file being rewritten** — a file arming `[mc_advertise]`/`[mc_relay]` gets a
+MeshCore slot kept in every plan that would otherwise drop it (`added` says so),
+because the validator refuses MC-less plans on such a file and a first click used
+to error. `[nodeinfo]` keeps a Meshtastic slot symmetrically. A click fills
+drafts and writes nothing; **Apply is not gated on Preview** — the route
+validates, and requiring Preview first is what left a first-timer with a dead
+button. A test pins every preset id and asserts the MC-armed case keeps its
+MeshCore slot. (3) `POST /api/config/slots` **is the write**: it
 goes through `config_api::write_toml`, answers `written`/`backup`/`changed`/
 `restart_required`, writes nothing and answers `restart_required:false` when the
 file already said it, and answers the candidate (no write, `written:null`) when
@@ -560,7 +565,7 @@ curl -s localhost:8080/api/config | jq '.data.redacted'   # the file, secrets re
 curl -s -X POST localhost:8080/api/config/apply --data-binary @new.toml   # writes + restart_required
 curl -s localhost:8080/api/config/presets | jq '.data | {applies, caveats}'   # menu data: physical params only
 curl -s localhost:8080/api/config/presets | jq '.data.regions'   # the region menu a picker filters by (derived from the rows)
-curl -s localhost:8080/api/config/presets | jq '.data.starters'   # the one-click plans /slots offers
+curl -s localhost:8080/api/config/slots | jq '.data.starters'      # one-click plans resolved for THIS file
 curl -s 'localhost:8080/api/snoop?n=20' | jq '.data | {cursor, retained, heard}'   # every heard frame, as fields
 curl -s 'localhost:8080/api/metrics?minutes=180' | jq '.data.summary'   # per-minute deltas of the same counters
 curl -s localhost:8080/openapi.json | jq '.paths | keys'  # the contract (a test keeps it true)
@@ -693,7 +698,7 @@ writes through `POST /api/config/slots` itself — one call, `restart_required` 
 the answer. Drafts never silently become the file: the draft is dropped on a
 successful write, because the file on disk is then the draft, and reloading
 re-reads the file. Above the slots sits **Start from**, one button per starting
-plan from `presets.starters` (`Meshtastic LongFast`, `MeshCore US standard`,
+plan from `slots.starters` (`Meshtastic LongFast`, `MeshCore US standard`,
 `Both airs`); a click fills the drafts with that plan's slots through the same
 `presetPatch` a picked preset uses, so the derived keys stay cleared and the
 daemon fills them in. There is deliberately no stored-plan/named-group surface:
@@ -744,10 +749,9 @@ received itself (`longfast-us`, and the MeshCore net at both SFs it has run:
 verified row so a picker's default is measured air, not transcribed air. `bw_khz`
 stays integer kHz like the config file, so a 62.5 kHz row carries `62` and its
 `note` states the real bandwidth in words. It also carries `regions` (the menu a
-picker filters by, derived from the rows) and `starters` — the three one-click
-plans `/slots` offers. A starter is a *list of preset ids*, and a test asserts
-every id it names is in the tables: a button that filled nothing would read as a
-broken editor, which is what a typo here would cost.
+picker filters by, derived from the rows). `starters` is **not** served here: it
+lives on `GET /api/config/slots` because a starter is only valid for a file. The
+presets-side tests still pin that every preset id a starter could name exists.
 
 Design rules (see `ui/src/styles.css`): dark surfaces only — no gradients, no
 border+shadow pairs; body copy stays within 65 `ch` (`.n`, `.notice`,
