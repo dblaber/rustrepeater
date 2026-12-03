@@ -32,6 +32,47 @@ pub const APPLIES: [&str; 5] = ["protocol", "freq_hz", "bw_khz", "sf", "cr"];
 /// reason will not "helpfully" re-add them.
 const NOTE: &str = "preamble, sync word and LDRO are deliberately absent: the daemon derives them from the protocol and the SF (a MeshCore slot on Meshtastic's sync word is deaf).";
 
+/// One-click starting plans: the shapes an operator actually wants on a new
+/// bench, each a set of slots rather than a single air. This is the "easy to
+/// click" half of the editor — a button that fills the drafts from a cited
+/// preset, not a named plan to manage. It is served from here (not built in the
+/// UI) so a client cannot invent a combination the daemon has no row for, and
+/// every entry names the preset ids it is made of.
+///
+/// Rules kept deliberately:
+/// * **only physical keys**: each slot is the same five `applies` keys a preset
+///   carries, so the derived preamble/sync/LDRO come from the protocol as usual;
+/// * **no defaults invented**: a slot that has no cited preset (an arbitrary
+///   frequency) is not offered — a wrong number reads as silence (fact 30);
+/// * **the MeshCore-only and the Meshtastic-only shapes are separate** rather
+///   than a merged "everything" button, because a plan is a schedule.
+fn starters() -> serde_json::Value {
+    use serde_json::json;
+    json!([
+        {
+            "id": "mt-longfast",
+            "label": "Meshtastic LongFast",
+            "note": "One Meshtastic slot on the US factory default. Pair it with your channel key; nothing else needs a value.",
+            "protocol": "meshtastic",
+            "presets": ["longfast-us"]
+        },
+        {
+            "id": "mc-us-standard",
+            "label": "MeshCore US standard",
+            "note": "One MeshCore slot on the region standard preset (SF7/62.5k, sync 0x1424). The net this bench has worked with.",
+            "protocol": "meshcore",
+            "presets": ["us-ca"]
+        },
+        {
+            "id": "both-airs",
+            "label": "Both airs (Meshtastic + MeshCore)",
+            "note": "The deployment shape this project runs: one radio scanning one Meshtastic slot and one MeshCore slot. Coverage is split between them; open the derived table to see by how much.",
+            "protocol": "mixed",
+            "presets": ["longfast-us", "us-ca"]
+        }
+    ])
+}
+
 /// `GET /api/config/presets` — both tables, one envelope.
 pub async fn presets() -> Response {
     Json(json!({
@@ -43,6 +84,7 @@ pub async fn presets() -> Response {
                 "meshtastic": rr_meshtastic::presets::regions(),
                 "meshcore": rr_meshcore::presets::regions(),
             },
+            "starters": starters(),
             "applies": APPLIES,
             "note": NOTE,
             "caveats": {
@@ -337,5 +379,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// **Every starter names presets that exist.** A button whose preset id is
+    /// not in either table would fill nothing and say nothing — the operator
+    /// would conclude the editor is broken instead of spotting a typo here.
+    #[tokio::test]
+    async fn every_starter_names_presets_the_tables_hold() {
+        let (_, v) = get("/api/config/presets").await;
+        let known: std::collections::HashSet<String> = ["meshtastic", "meshcore"]
+            .iter()
+            .flat_map(|p| {
+                v["data"][p]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let starters = v["data"]["starters"].as_array().expect("starters");
+        assert!(!starters.is_empty());
+        for s in starters {
+            assert!(!s["id"].as_str().unwrap().is_empty());
+            assert!(!s["label"].as_str().unwrap().is_empty());
+            assert!(!s["note"].as_str().unwrap().is_empty());
+            let ids = s["presets"].as_array().expect("preset ids");
+            assert!(!ids.is_empty(), "{s}");
+            for id in ids {
+                let id = id.as_str().unwrap();
+                assert!(
+                    known.contains(id),
+                    "starter {} names unknown preset {id}",
+                    s["id"]
+                );
+            }
+        }
     }
 }

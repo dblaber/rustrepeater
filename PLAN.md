@@ -1168,38 +1168,29 @@ under it started 2026-11-24)*
   the energy map re-runs every few cycles as a second candidate source; rows
   persist in `[state]` across bounded restarts.
 
-**Preset menu, stored plans, and the slot write LANDED (2026-12-02).** Three
-config-surface changes, operator-requested ("the rest of the meshtastic presets",
-"switchable groups of slots", "a region that shows presets for the selected
-country, like the official apps"):
-1. **The full Meshtastic modem-preset table** (`rr_meshtastic::presets`): every
-   plan firmware's `MeshRadio.h`/`DisplayFormatter` names (`LongFast`, `LongSlow`,
-   `VeryLongSlow`, `MediumSlow`, `MediumFast`, `ShortTurbo`, `ShortFast`, …), each
-   with the `bw`/`cr`/`sf`/duty firmware actually ships, the factory *slot* formula
-   from `RadioInterface.cpp` where a region fixes a centre frequency, and a
-   `verified` flag for the rows this bench has itself received. MeshCore's
-   `presets` grew the same `region` field (meshmonitor's ids alongside
-   upstream docs), and `GET /api/config/presets` serves `regions` — the menu
-   derived **from the rows**, so an empty region is never offered.
-2. **`[[slot_groups]]`** (`config::SlotGroup`): a whole scan plan stored under a
-   name, switched by `POST /api/config/groups` with five `action`s. `activate`
-   replaces the file's `[slot]`/`[[slots]]` region **whole** (a merge would be a
-   coverage split nobody chose); the group is **never scanned** itself, and every
-   answer is `restart_required`. Group slots inherit `Config::check_slot` — the
-   sync-word rule included, because a MeshCore slot parked on `0x24B4` is fact 30
-   asleep in a file nobody reads until the evening it is activated.
-3. **`POST /api/config/slots` writes.** It was a preview of a plan for
-   `POST /api/config/apply`; the two-step shape is gone from the slot editor. The
-   route splices the region and writes it through `config_api::write_toml` (the
-   same `.bak`/mode path `apply` and the channel editor use), and a plan that did
-   not move answers `changed:false, restart_required:false` and writes nothing.
-   `apply` remains the writer for arbitrary pasted TOML.
-Verified: 14 in-module tests for the group route, 25 slots tests (three rewritten
-to the write contract), the full workspace suite green, and a live round trip
-against a `backend = "sim"` daemon on 127.0.0.1:8177 — capture (twice: the second
-is a byte-for-byte no-op), save, activate (its `live` in the answer equalled the
-plan the next start printed from `[slot]`), rename, a `group_exists` refusal, a
-404 naming the groups that exist, and remove.
+**Preset menu, region filter and one-click starting plans LANDED (2026-12-02).**
+Two of the operator's three asks, plus a correction: the "switchable groups"
+idea was tried and **removed** the same day — the operator wanted an easy click,
+not a named-plan surface, so `[[slot_groups]]` and `/api/config/groups` were
+deleted and replaced by `starters` (three plans, one button each, drafts only,
+never a write on their own).
+1. **The full Meshtastic preset table** (`rr_meshtastic::presets`) with firmware's
+   own slot arithmetic, MeshCore's region presets, and `GET /api/config/presets`
+   serving `regions` derived from the rows. Region is view state; it is never
+   written into a draft or the file.
+2. **`starters`**: Meshtastic LongFast, MeshCore US standard, both airs. Each
+   names preset ids, and `/api/config/presets` answers them from one place so the
+   UI cannot invent a blend. A click fills the drafts through the same
+   `presetPatch` a picked preset uses; nothing is written until Apply.
+3. **`POST /api/config/slots` writes.** It splices the slot region and writes it
+   through `config_api::write_toml` (the `.bak`/mode path `apply` and the channel
+   editor use); a plan that did not move answers `changed:false,
+   restart_required:false` and writes nothing. `apply` stays the writer for
+   arbitrary pasted TOML.
+Verified: presets/starters tests (every starter id resolves), 25 slots tests
+(rewritten to the write contract), the full workspace green, clippy clean, and a
+browser pass over `/slots` with the three starter buttons and the EU-433 / US
+region filter.
 
 ## 5. Open questions (blocking further work)
 

@@ -5,10 +5,8 @@ import {
 } from "lucide-react";
 import {
   ApiError, getSlots, postSlots, getPresets, getConfigState, postRestart,
-  getGroups, postGroups,
   type SlotDraft, type SlotView, type SlotsData, type SlotsPreview, type SlotsErrorBody,
-  type PresetsData, type RadioPreset, type RadioRegion,
-  type GroupsData, type GroupWrite, type GroupAction,
+  type PresetsData, type RadioPreset, type RadioRegion, type Starter,
 } from "../api";
 import { useToken } from "../context/TokenContext";
 import { PageTitle } from "./PageTitle";
@@ -47,10 +45,10 @@ function persistDrafts(drafts: SlotDraft[]): void {
   } catch { /* private mode; the draft still works for this visit */ }
 }
 
-function uniqueName(drafts: SlotDraft[]): string {
+function uniqueName(drafts: SlotDraft[], protocol = "slot"): string {
   const used = new Set(drafts.map((d) => d.name));
   for (let i = 1; ; i++) {
-    const candidate = `slot-${i}`;
+    const candidate = `${protocol}-${i}`;
     if (!used.has(candidate)) return candidate;
   }
 }
@@ -105,6 +103,31 @@ function presetPatch(p: RadioPreset): Partial<SlotDraft> {
     ldro: undefined,
     dwell_ms: undefined,
   };
+}
+
+/** Build the drafts a starting plan stands for: one slot per preset id it
+ * names, in order, with the protocol's own name for the slot. The result is
+ * pushed through the same `presetPatch` a picked preset uses, so the derived
+ * keys stay cleared and the daemon fills them in — a starter cannot freeze a
+ * sync word or a dwell. */
+function starterDrafts(starter: Starter, presets: PresetsData): SlotDraft[] {
+  const byId = new Map<string, RadioPreset>();
+  for (const p of presetsFor(presets)) byId.set(p.id, p);
+  const out: SlotDraft[] = [];
+  for (const id of starter.presets) {
+    const p = byId.get(id);
+    if (!p) continue;
+    out.push({
+      name: uniqueName(out, p.protocol),
+      ...presetPatch(p),
+      protocol: p.protocol,
+      freq_hz: p.freq_hz,
+      bw_khz: p.bw_khz,
+      sf: p.sf,
+      cr: p.cr,
+    });
+  }
+  return out;
 }
 
 /** Which preset a slot currently matches, exactly. A slot the operator has
@@ -191,12 +214,6 @@ export function SlotsPage() {
   const [refused, setRefused] = useState<{ message: string; detail: SlotsErrorBody | null } | null>(null);
   const [applyMsg, setApplyMsg] = useState<{ kind: "ok" | "err"; msg: string; warnings?: string[] } | null>(null);
   const [busy, setBusy] = useState<"preview" | "apply" | null>(null);
-  // Stored plans (`[[slot_groups]]`): the switch, the capture and the bookkeeping
-  // are one endpoint with five actions, so the page keeps one `groups` view and
-  // one pending-action string instead of five flags.
-  const [groups, setGroups] = useState<GroupsData | null>(null);
-  const [groupBusy, setGroupBusy] = useState<string | null>(null);
-  const [groupMsg, setGroupMsg] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
   // The restart the apply notice offers. `restartInFlight` stops a double
   // click from queueing two restarts; `restartSeq` is bumped on unmount so a
   // wait that outlives the page never updates a dead component.
@@ -242,9 +259,6 @@ export function SlotsPage() {
     // The preset menu is optional: a daemon that predates the endpoint answers
     // 404, and the slot editor is fully usable without it, so a failure here
     // hides the picker instead of alarming the operator.
-    void getGroups(token)
-      .then((g) => { if (alive) setGroups(g); })
-      .catch(() => { if (alive) setGroups(null); });
     void getPresets(token)
       .then((p) => { if (alive) setPresets(p); })
       .catch(() => { if (alive) setPresets(null); });
@@ -262,6 +276,18 @@ export function SlotsPage() {
     setDraftOrigin("storage");
     invalidate();
   }, [invalidate]);
+
+  /** One click on a starting plan replaces the drafts with that plan's slots.
+   * It is a *draft* change, not a write: the operator still sees the diff and
+   * presses Apply, which is the one place a file is touched. */
+  const startFrom = useCallback((starter: Starter) => {
+    const next = starterDrafts(starter, presets!);
+    if (next.length === 0) return;
+    setDrafts(next);
+    persistDrafts(next);
+    setDraftOrigin("storage");
+    invalidate();
+  }, [presets, invalidate]);
 
   const addSlot = useCallback(() => {
     setDrafts((prev) => {
@@ -389,45 +415,6 @@ export function SlotsPage() {
     }
   }, [drafts, preview, token, refresh]);
 
-  /** Every group action is one POST; the view is re-read after it, because the
-   * answer's `groups` is only the names and the numbers (cycle, coverage) are
-   * what the operator is choosing between. A group write does not touch this
-   * page's drafts unless the action was `activate` — that is the one action that
-   * changes the file's plan, and the drafts then load the plan the file holds. */
-  const runGroup = useCallback(
-    async (action: GroupAction, name: string, extra: { new_name?: string; slots?: SlotDraft[] } = {}) => {
-      const key = `${action}:${name}`;
-      setGroupBusy(key);
-      setGroupMsg(null);
-      try {
-        const res: GroupWrite = await postGroups(action, name, token, extra);
-        setGroupMsg({ kind: "ok", msg: res.note });
-        // Re-read both views: the group list and the file's live plan.
-        const g = await getGroups(token);
-        setGroups(g);
-        if (action === "activate") {
-          // The file's plan is now the group's, so the editor's own drafts load
-          // it — otherwise the page would keep editing a plan the file no longer
-          // holds.
-          const d = await refresh();
-          if (d) {
-            const next = d.slots.map((s) => ({ ...s.draft }));
-            setFileDrafts(next);
-            setDrafts(next);
-            setDraftOrigin("file");
-            try { window.localStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ }
-            invalidate();
-          }
-        }
-      } catch (e) {
-        setGroupMsg({ kind: "err", msg: e instanceof ApiError ? e.message : (e as Error).message });
-      } finally {
-        setGroupBusy(null);
-      }
-    },
-    [invalidate, refresh, token],
-  );
-
   /** Make the written plan live. `POST /api/restart` parks the request, the
    * scan loop exits cleanly (state flush, MQTT goodbye) and the process
    * re-execs itself — so both the HTTP connection and the event websocket
@@ -550,25 +537,33 @@ export function SlotsPage() {
         </div>
       ) : null}
 
-      {/* Stored plans: switch, capture the current plan, save what is drafted,
-          rename, remove. All five go through the one endpoint; the bar is a form
-          because a group is addressed by name and a switch is a decision. */}
-      <GroupsBar
-        groups={groups}
-        busy={groupBusy}
-        message={groupMsg}
-        rewritable={rewritable}
-        disabled={rewritable === false || groupBusy !== null}
-        draftCount={drafts.length}
-        draftDiffers={!fileSnapshotCurrent}
-        onCapture={(name) => void runGroup("capture", name)}
-        onSave={async (name, slots) => { await runGroup("save", name, { slots }); }}
-        onActivate={(name) => void runGroup("activate", name)}
-        onRename={(from, to) => void runGroup("rename", from, { new_name: to })}
-        onRemove={(name) => void runGroup("remove", name)}
-        drafts={drafts}
-        fileDrafts={fileDrafts}
-      />
+      {presets?.starters && presets.starters.length > 0 ? (
+        <section className="starters" aria-label="start from a common plan">
+          <div className="section-title"><h2>Start from</h2><span className="rule" /></div>
+          <p className="n" style={{ marginTop: 4 }}>
+            One click fills the slots below with a common plan; nothing is written until
+            you press Apply. Each button is built from presets the daemon names, never from
+            a frequency typed here.
+          </p>
+          <div className="starter-row">
+            {presets.starters.map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                className="btn starter"
+                // A plan with more than one slot replaces the drafts whole: a
+                // schedule is budgeted as a whole (dwell, coverage), so filling
+                // one slot of it would be an accident.
+                onClick={() => startFrom(st)}
+                title={st.note}
+              >
+                <b>{st.label}</b>
+                <span className="n">{st.presets.length > 1 ? `${st.presets.length} slots` : "1 slot"}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {radios.length > 0 ? (
         <div className="chips" aria-label="radios in this config">
@@ -1159,232 +1154,5 @@ function PerSlotDerived({ slots }: { slots: SlotView[] }) {
         </tbody>
       </table>
     </div>
-  );
-}
-
-/* ── stored plans ───────────────────────────────────────────────────────── */
-
-/** One bar for every group action, because they are one endpoint and one
- * authority: `save` is the only add, `capture` copies the file's live plan,
- * `activate` replaces the live plan, `rename` moves the name, `remove` drops
- * the entry. The active row is the one whose slots are the file's plan; the
- * page never guesses, it reads `matches_file` back from the daemon. */
-function GroupsBar({
-  groups,
-  busy,
-  message,
-  rewritable,
-  disabled,
-  draftCount,
-  draftDiffers,
-  drafts,
-  fileDrafts,
-  onCapture,
-  onSave,
-  onActivate,
-  onRename,
-  onRemove,
-}: {
-  groups: GroupsData | null;
-  busy: string | null;
-  message: { kind: "ok" | "err"; msg: string } | null;
-  rewritable: boolean;
-  disabled: boolean;
-  draftCount: number;
-  draftDiffers: boolean;
-  drafts: SlotDraft[];
-  fileDrafts: SlotDraft[];
-  onCapture: (name: string) => void;
-  onSave: (name: string, slots: SlotDraft[]) => Promise<void>;
-  onActivate: (name: string) => void;
-  onRename: (from: string, to: string) => void;
-  onRemove: (name: string) => void;
-}) {
-  // A name the operator types to store/capture under, and the rename pair.
-  const [captureName, setCaptureName] = useState("");
-  const [renaming, setRenaming] = useState<{ name: string; to: string } | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
-
-  if (!groups) {
-    return (
-      <section className="card pad" aria-label="stored plans">
-        <div className="section-title"><h2>Stored plans</h2><span className="rule" /></div>
-        <p className="n" style={{ marginTop: 8 }}>
-          This daemon does not answer the group endpoint, so plans cannot be stored or switched here.
-          The slot editor above is unaffected.
-        </p>
-      </section>
-    );
-  }
-
-  const name = captureName.trim();
-  const canSave = rewritable && name.length > 0 && draftDiffers && !disabled;
-
-  return (
-    <section className="card pad" aria-label="stored plans">
-      <div className="section-title">
-        <h2>Stored plans</h2>
-        <span className="rule" />
-        <span className="chip"><b>{groups.groups.length}</b> stored</span>
-      </div>
-      <p className="n" style={{ marginTop: 6 }}>
-        A stored plan is a whole scan plan under a name. <b>Activate</b> replaces the
-        file&rsquo;s <code>[slot]</code>/<code>[[slots]]</code> region with it — the whole plan,
-        never a merge — and answers <b>restart required</b>; nothing here retunes a running radio.
-        <b>Capture</b> stores the plan the file runs now.
-      </p>
-      {groups.hint ? <p className="n" style={{ marginTop: 6 }}>{groups.hint}</p> : null}
-
-      {message ? (
-        <div className={`notice ${message.kind === "ok" ? "ok" : "err"}`} style={{ marginTop: 10 }}>
-          {message.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
-          <span>{message.msg}</span>
-        </div>
-      ) : null}
-
-      {groups.groups.length > 0 ? (
-        <ul className="group-list">
-          {groups.groups.map((g) => {
-            const active = g.matches_file;
-            const running = g.matches_running;
-            return (
-              <li key={g.name} className={`group-row${active ? " active" : ""}`}>
-                <div className="group-head">
-                  <b className="mono">{g.name}</b>
-                  <span className="chip"><b>{g.slots.length}</b> slot(s)</span>
-                  <span className="chip">cycle <b>{g.cycle_ms}</b> ms</span>
-                  {active ? <span className="badge teal">in the file</span> : null}
-                  {running ? <span className="badge dim">armed</span> : null}
-                </div>
-                <div className="group-slots">
-                  {g.slots.map((s, i) => (
-                    <span key={i} className="chip">
-                      <b>{s.name}</b> {s.protocol === "meshtastic" ? "MT" : "MC"} {freqMHz(s.freq_hz)} · SF{s.sf}
-                    </span>
-                  ))}
-                </div>
-                <div className="group-actions">
-                  {active ? (
-                    // A plan the file already runs has nothing to activate; a
-                    // disabled button here reads as "one click away" and would
-                    // sit under a badge that says it is already in the file.
-                    <span className="chip"><CheckCircle2 size={12} /> this is the file&rsquo;s plan</span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn primary sm"
-                      disabled={disabled}
-                      title="replace the file's scan plan with this one"
-                      onClick={() => onActivate(g.name)}
-                    >
-                      <Power size={13} /> {busy === `activate:${g.name}` ? "Activating…" : "Activate"}
-                    </button>
-                  )}
-                  {renaming?.name === g.name ? (
-                    <>
-                      <input
-                        className="input sm"
-                        value={renaming.to}
-                        autoFocus
-                        onChange={(e) => setRenaming({ name: g.name, to: e.target.value })}
-                        aria-label={`new name for ${g.name}`}
-                      />
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        disabled={disabled || renaming.to.trim() === "" || renaming.to.trim() === g.name}
-                        onClick={() => { onRename(g.name, renaming.to.trim()); setRenaming(null); }}
-                      >
-                        <CheckCircle2 size={13} /> Rename
-                      </button>
-                      <button type="button" className="btn ghost sm" onClick={() => setRenaming(null)}>Cancel</button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      disabled={disabled}
-                      onClick={() => setRenaming({ name: g.name, to: g.name })}
-                    >
-                      Rename…
-                    </button>
-                  )}
-                  {confirmRemove === g.name ? (
-                    <>
-                      <span className="n">drop <b>{g.name}</b> from the file?</span>
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        disabled={disabled}
-                        onClick={() => { onRemove(g.name); setConfirmRemove(null); }}
-                      >
-                        Remove it
-                      </button>
-                      <button type="button" className="btn ghost sm" onClick={() => setConfirmRemove(null)}>Keep</button>
-                    </>
-                  ) : (
-                    <button type="button" className="btn ghost sm" disabled={disabled} onClick={() => setConfirmRemove(g.name)}>
-                      <Trash2 size={13} /> Remove
-                    </button>
-                  )}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      ) : (
-        <div className="empty" style={{ marginTop: 10 }}>
-          <p>No stored plans yet. Capture the plan the file runs now, then edit a copy of it into a second plan.</p>
-        </div>
-      )}
-
-      {/* Store under a name: one field, and the two actions differ only in what
-          they store — the current draft, or the file's own plan. */}
-      <div className="group-foot">
-        <label className="n" htmlFor="group-name">Store as</label>
-        <input
-          id="group-name"
-          className="input sm"
-          placeholder={groups.groups.length === 0 ? "evening" : "name"}
-          value={captureName}
-          onChange={(e) => setCaptureName(e.target.value)}
-          disabled={disabled}
-        />
-        <button
-          type="button"
-          className="btn"
-          disabled={disabled || !rewritable || draftCount === 0}
-          title="store the plan the file runs right now"
-          onClick={() => { onCapture(name || `plan-${groups.groups.length + 1}`); setCaptureName(""); }}
-        >
-          <ShieldCheck size={13} /> Capture file&rsquo;s plan
-        </button>
-        <button
-          type="button"
-          className="btn primary"
-          disabled={!canSave}
-          title={
-            !rewritable ? "this run has no config file to write"
-            : name === "" ? "type a name for the plan"
-            : !draftDiffers ? "the drafts are the file's own plan — nothing to store"
-            : undefined
-          }
-          onClick={() => {
-            // Drafts hold the same shape the group stores, so they are what is
-            // saved when the operator wants a snapshot of the edited plan.
-            void onSave(name, drafts.map((d) => ({ ...d })));
-            setCaptureName("");
-          }}
-        >
-          <Save size={13} /> {busy === `save:${name}` ? "Saving…" : "Save draft plan"}
-        </button>
-      </div>
-      {fileDrafts.length > 0 && draftDiffers ? (
-        <p className="n" style={{ marginTop: 6 }}>
-          Saving stores the <b>drafts above</b> ({draftCount} slot(s)), not the file — capture the file&rsquo;s
-          own plan with the other button.
-        </p>
-      ) : null}
-    </section>
   );
 }

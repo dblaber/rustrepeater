@@ -68,3 +68,32 @@
 .group-foot .input.sm {
   min-width: 140px;
 }
+
+/* "Start from" one-click plans. A button, not a dialog: the operator came here
+   to stop typing, and every extra step is what made the old bar feel like a
+   second feature. */
+.starters {
+  margin-bottom: 8px;
+}
+
+.starter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.btn.starter {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 12px;
+  min-height: 44px;
+  text-align: left;
+  max-width: 260px;
+}
+
+.btn.starter .n {
+  font-size: 12px;
+  opacity: 0.8;
+}

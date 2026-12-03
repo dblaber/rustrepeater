@@ -914,66 +914,6 @@ export async function postSlots(
   return unwrap(body) as SlotsPreview;
 }
 
-/* ── Named slot groups (`[[slot_groups]]`) ────────────────────────────────── */
-
-/** One stored plan, and whether it is already what the file or run holds. */
-export interface SlotGroupRow {
-  name: string;
-  slots: SlotDraft[];
-  view: SlotView[];
-  cycle_ms: number;
-  /** True when these slots are the file's own live plan. */
-  matches_file: boolean;
-  /** True when they are the plan the running daemon armed with. */
-  matches_running: boolean;
-}
-
-export interface GroupsData {
-  source: string | null;
-  rewritable: boolean;
-  matches_running: boolean | null;
-  is_fabric: boolean;
-  actions: string[];
-  frame_bytes: number;
-  live: { slots: SlotDraft[]; view: SlotView[]; cycle_ms: number };
-  groups: SlotGroupRow[];
-  note: string | null;
-  hint: string | null;
-}
-
-export interface GroupWrite {
-  action: string;
-  name: string;
-  written: string | null;
-  backup: string | null;
-  changed: boolean;
-  restart_required: boolean;
-  matches_running: boolean | null;
-  groups: string[];
-  live: { slots: SlotDraft[]; view: SlotView[]; cycle_ms: number } | null;
-  new_toml: string;
-  diff: string;
-  warnings: string[];
-  note: string;
-}
-
-export type GroupAction = "save" | "capture" | "activate" | "rename" | "remove";
-
-export async function getGroups(token: string | null): Promise<GroupsData> {
-  return get<GroupsData>("/api/config/groups", token);
-}
-
-/** One POST for every group action; the body carries `name` always and
- * `slots`/`new_name` only for the action that reads them. */
-export async function postGroups(
-  action: GroupAction,
-  name: string,
-  token: string | null,
-  extra: { new_name?: string; slots?: SlotDraft[] } = {},
-): Promise<GroupWrite> {
-  return post<GroupWrite>("/api/config/groups", { action, name, ...extra }, token);
-}
-
 /* ── Radio presets (menu data for the slot editor) ────────────────────────── */
 
 /** A curated radio preset. It carries ONLY the physical parameters: preamble,
@@ -1029,6 +969,21 @@ export interface PresetsData {
    * endpoint answers the two tables without it; the picker then shows every
    * preset, which is what it did before there was a filter. */
   regions?: Partial<Record<"meshtastic" | "meshcore", RadioRegion[]>>;
+  /** One-click starting plans: the shapes an operator wants on a fresh bench,
+   * each naming the preset ids it is built from. Optional for the same reason
+   * the region menu is: a daemon that predates it answers without it. */
+  starters?: Starter[];
+}
+
+/** One click on a starting plan fills the editor's drafts with these presets. */
+export interface Starter {
+  id: string;
+  label: string;
+  note: string;
+  protocol: "meshtastic" | "meshcore" | "mixed";
+  /** Preset ids the plan is made of — a client copies them, it never invents
+   * a slot the tables do not hold. */
+  presets: string[];
 }
 
 export async function getPresets(token: string | null): Promise<PresetsData> {

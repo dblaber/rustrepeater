@@ -645,14 +645,6 @@ fn is_slot_header(line: &str) -> bool {
     t == "[slot]" || t == "[[slots]]"
 }
 
-/// True for a stored group's own header and its slot sub-blocks. A single-bracket
-/// `[slot_groups]` is someone else's table and is deliberately not matched:
-/// rewriting it as a group would move their data without asking.
-pub(crate) fn is_group_header(line: &str) -> bool {
-    let t = line.trim();
-    t == "[[slot_groups]]" || t == "[[slot_groups.slots]]"
-}
-
 fn is_header(line: &str) -> bool {
     let t = line.trim();
     t.starts_with('[') || t.starts_with('{')
@@ -731,9 +723,9 @@ pub(crate) fn region_of(
     }
 
     // A block *after* the region is the one shape that must never be rewritten:
-    // TOML reads another `[[slots]]` (or `[[slot_groups]]`) after some other table
-    // as more of the same array, so replacing only the first run would leave the
-    // later one behind as something nobody edited — a plan the operator never sent.
+    // TOML reads another `[[slots]]` after some other table as more of the same
+    // array, so replacing only the first run would leave the later one behind as
+    // something nobody edited — a plan the operator never sent.
     if let Some(at) = stop {
         if lines[at..].iter().any(|l| is_block(l)) {
             let blocker = lines[at..]

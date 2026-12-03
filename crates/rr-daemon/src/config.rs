@@ -37,11 +37,6 @@ pub struct Config {
     /// Additional scanned slots (Phase 2). Round-robin after the primary.
     #[serde(default)]
     pub slots: Vec<Slot>,
-    /// Named, switchable slot plans (`[[slot_groups]]`). **Never scanned**: the
-    /// scan loop reads `[slot]`/`[[slots]]`, and switching to a group is a file
-    /// write that replaces that region. See [`SlotGroup`].
-    #[serde(default)]
-    pub slot_groups: Vec<SlotGroup>,
     #[serde(default)]
     pub duty: Duty,
     #[serde(default)]
@@ -1667,34 +1662,6 @@ pub struct Slot {
     pub role: Option<String>,
 }
 
-/// One named slot plan (`[[slot_groups]]`): a set of slots stored in the file so
-/// the operator can switch the scan plan to it later — the evening plan, the
-/// MeshCore-only plan, the field-day plan.
-///
-/// A group is **never scanned**. Switching is a write: `POST
-/// /api/config/groups` replaces the live `[slot]`/`[[slots]]` region with the
-/// group's slots through the same single write path every other editor uses, and
-/// answers `restart_required` like they do, because the scan loop owns the radio
-/// and nothing retunes a live run. The replacement is the **whole plan**, not a
-/// merge into it: a scan plan is a schedule whose dwells are budgeted against each
-/// other, so a half-replaced one is a coverage split nobody chose.
-///
-/// The slots inside are ordinary [`Slot`]s and get every rule a live slot gets
-/// ([`Config::check_slot`]), because a group holding a MeshCore slot on
-/// Meshtastic's sync word is fact 30 lying in wait — it would be discovered as
-/// silence on an air the operator had already committed to, on the evening they
-/// were not watching for it.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlotGroup {
-    /// The name `POST /api/config/groups` addresses it by; unique in the file.
-    pub name: String,
-    /// The plan, in scan order. The first slot becomes `[slot]` — the primary —
-    /// when the group is activated, exactly as a posted slot plan does.
-    #[serde(default)]
-    pub slots: Vec<Slot>,
-}
-
 /// The role names `[relay] role` and a slot's `role` accept. One list so the
 /// config error, the startup banner and the API's slot views cannot drift from
 /// what [`rr_meshtastic::role::Role::parse`] accepts.
@@ -2095,12 +2062,6 @@ impl Config {
     /// `[mc_advertise] slot` name the same thing the banner prints).
     pub fn slot_index_named(&self, want: &str) -> Option<usize> {
         self.scan_plan().iter().position(|s| s.name == want.trim())
-    }
-
-    /// The stored group with this name, trimmed the way a slot name is.
-    pub fn slot_group(&self, want: &str) -> Option<&SlotGroup> {
-        let want = want.trim();
-        self.slot_groups.iter().find(|g| g.name.trim() == want)
     }
 
     /// Every radio in the fabric, primary `[radio] first. A single-radio
@@ -2701,35 +2662,6 @@ impl Config {
         for s in self.scan_plan() {
             self.check_slot(s, "slot")?;
         }
-        // A `[[slot_groups]]` entry is a plan for later, and later is exactly when
-        // nobody is watching, so it gets the same rules now. The name rules are
-        // here for the same reason: a group is addressed by name, and an unnamed
-        // one — or a second one with the same name — is a plan that cannot be
-        // switched to, which is the only thing a group is for.
-        let mut group_names: Vec<&str> = Vec::new();
-        for g in &self.slot_groups {
-            let name = g.name.trim();
-            anyhow::ensure!(
-                !name.is_empty(),
-                "[[slot_groups]] entry {} has no name: a group is addressed by name, and an \
-                 unnamed one can never be activated",
-                group_names.len() + 1
-            );
-            anyhow::ensure!(
-                !group_names.contains(&name),
-                "two [[slot_groups]] entries are named {name:?}: activating a group by name \
-                 could not choose between them"
-            );
-            group_names.push(name);
-            anyhow::ensure!(
-                !g.slots.is_empty(),
-                "[[slot_groups]] {name:?} has no slots — activating it would leave the run \
-                 with no scan plan at all"
-            );
-            for s in &g.slots {
-                self.check_slot(s, &format!("group {name:?} slot"))?;
-            }
-        }
         if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
             if self.mc_relay.path_hash_is_auto() {
                 anyhow::ensure!(
@@ -2973,14 +2905,7 @@ impl Config {
                 anyhow::bail!("two radios named {n:?}: slot `radio = ` could not choose");
             }
         }
-        // A group's slots name radios too, and a group naming a radio that does
-        // not exist is only discovered on the evening someone switches to it.
-        for s in self
-            .scan_plan()
-            .iter()
-            .copied()
-            .chain(self.slot_groups.iter().flat_map(|g| g.slots.iter()))
-        {
+        for s in self.scan_plan() {
             if let Some(r) = &s.radio {
                 if !names.contains(&r.as_str()) {
                     anyhow::bail!(

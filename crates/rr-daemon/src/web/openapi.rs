@@ -439,6 +439,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                 "properties": {
                     "meshtastic": {"type": "array", "items": {"$ref": "#/components/schemas/Preset"}},
                     "meshcore": {"type": "array", "items": {"$ref": "#/components/schemas/Preset"}},
+                    "starters": {"type": "array", "items": {"type": "object"}, "description": "One-click plans a slot editor fills its drafts from: a label, a note, and the preset ids the plan is built from. Drafts only — a click never writes."},
                     "applies": {"type": "array", "items": {"type": "string"},
                                 "description": "The slot keys a preset sets; everything else on an entry is display metadata."},
                     "note": {"type": "string", "description": "Why the derived keys are missing, for the UI to repeat."},
@@ -511,49 +512,6 @@ pub fn doc(claims: &[Credential]) -> Value {
                             "required": ["ok", "error"]
                         }}}},
                 "409": {"description": "This run has no config file to rewrite and no `base_toml` was posted",
-                        "content": {"application/json": {"schema": error}}}
-            }}}),
-        ),
-        (
-            "/api/config/groups",
-            json!({"get": {
-            "summary": "Named, switchable slot plans — read",
-            "description": "`[[slot_groups]]` stores a whole scan plan under a name, so switching is one POST instead of retyping thirteen keys per slot. A group is never scanned: the scan loop reads `[slot]`/`[[slots]]`, and `activate` replaces that region with the group's slots, whole. Every group carries the same per-slot rows `/api/config/slots` answers, computed for that plan, so the operator can see what switching would cost. The list is read from the file on disk, the same text a POST rewrites and the next restart arms.",
-            "responses": {
-                "200": ok(json!({"type": "object", "properties": {
-                    "source": {"type": ["string", "null"]},
-                    "rewritable": {"type": "boolean"},
-                    "matches_running": {"type": ["boolean", "null"]},
-                    "is_fabric": {"type": "boolean"},
-                    "actions": {"type": "array", "items": {"type": "string"}},
-                    "frame_bytes": {"type": "integer"},
-                    "live": {"$ref": "#/components/schemas/SlotPlan"},
-                    "groups": {"type": "array", "items": {"$ref": "#/components/schemas/SlotGroup"}},
-                    "note": {"type": ["string", "null"]},
-                    "hint": {"type": ["string", "null"]}}})),
-                "400": {"description": "A file that no longer parses",
-                        "content": {"application/json": {"schema": error}}}
-            }},
-            "post": {
-            "summary": "Named, switchable slot plans — save, capture, activate, rename, remove",
-            "requestBody": {"required": true, "content": {"application/json": {"schema": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["save", "capture", "activate", "rename", "remove"], "default": "save"},
-                    "name": {"type": "string"},
-                    "new_name": {"type": "string"},
-                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotDraft"}},
-                    "base_toml": {"type": "string"}
-                },
-                "required": ["name"]
-            }}}},
-            "responses": {
-                "200": ok(json!({"$ref": "#/components/schemas/GroupWrite"})),
-                "400": {"description": "An unknown action, save without slots, or a plan Config::validate refuses",
-                        "content": {"application/json": {"schema": error}}},
-                "404": {"description": "no_such_group",
-                        "content": {"application/json": {"schema": error}}},
-                "409": {"description": "No config file to write; base_unparsable; group_exists",
                         "content": {"application/json": {"schema": error}}}
             }}}),
         ),
@@ -1115,46 +1073,6 @@ pub fn doc(claims: &[Credential]) -> Value {
                             "blind": {"type": "boolean", "description": "True when the dwell cannot hold a modelled frame at all."}
                         }
                     }
-                }
-            },
-            "SlotPlan": {
-                "type": "object",
-                "description": "One scan plan as drafts plus what it derives to — the live plan or a stored group.",
-                "properties": {
-                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotDraft"}},
-                    "view": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}},
-                    "cycle_ms": {"type": "integer"}
-                }
-            },
-            "SlotGroup": {
-                "type": "object",
-                "description": "A `[[slot_groups]]` entry: a named plan never scanned until activated.",
-                "properties": {
-                    "name": {"type": "string"},
-                    "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotDraft"}},
-                    "view": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}},
-                    "cycle_ms": {"type": "integer"},
-                    "matches_file": {"type": "boolean"},
-                    "matches_running": {"type": "boolean"}
-                }
-            },
-            "GroupWrite": {
-                "type": "object",
-                "description": "What one group write answered.",
-                "properties": {
-                    "action": {"type": "string"},
-                    "name": {"type": "string"},
-                    "written": {"type": "string"},
-                    "backup": {"type": ["string", "null"]},
-                    "changed": {"type": "boolean"},
-                    "restart_required": {"type": "boolean"},
-                    "matches_running": {"type": ["boolean", "null"]},
-                    "groups": {"type": "array", "items": {"type": "string"}},
-                    "live": {"anyOf": [{"$ref": "#/components/schemas/SlotPlan"}, {"type": "null"}]},
-                    "new_toml": {"type": "string"},
-                    "diff": {"type": "string"},
-                    "warnings": {"type": "array", "items": {"type": "string"}},
-                    "note": {"type": "string"}
                 }
             },
             "McAdvertise": {
