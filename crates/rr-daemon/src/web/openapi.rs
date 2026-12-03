@@ -352,7 +352,10 @@ pub fn doc(claims: &[Credential]) -> Value {
                         "hits": {"type": "integer"},
                         "visits": {"type": "integer"},
                         "last_hit": {"type": ["integer", "null"], "description": "Epoch-ms of the newest joined detection"},
-                        "last_rssi_dbm": {"type": ["integer", "null"], "description": "The level of the newest hit that carried a measurement — never 0"}
+                        "last_rssi_dbm": {"type": ["integer", "null"], "description": "The newest hit's ARM level — a GetRssiInst read taken on entry to the listen, so the noise floor the arm landed on, not the level of whatever caused it — never 0"},
+                        "floor_pct": {"type": ["number", "null"], "description": "This run's own CAD false-arm rate at this SF and bandwidth, percent, measured on the survey's baseline frequency; absent until a baseline cycle at that shape completes. A measured 0.0 is an observation, not the absence of a floor"},
+                        "floor_visits": {"type": ["integer", "null"], "description": "Baseline visits `floor_pct` was measured over; absent when the floor is unmeasured"},
+                        "above_floor": {"type": ["boolean", "null"], "description": "Whether this row's hit count clears the floor's upper bound by 3σ — a thin row cannot, however good its percentage looks. Null when the floor is unknown, which is not the same answer as false"}
                     }}},
                     "presets_note": {"type": "string", "description": "The join rule and the honesty caveat, repeated in every answer"},
                     "mode": {"type": "string", "enum": ["run", "monitor", "survey"], "description": "What this process is running, stated by the daemon — the page's Start/Stop button depends on it and must not infer a mode from which fields are set"},
@@ -1064,7 +1067,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "timeouts": {"type": "integer", "description": "Of the hits, listens that demodulated nothing"},
                     "first_hit": {"type": ["integer", "null"], "description": "Epoch-ms of the first detection"},
                     "last_hit": {"type": ["integer", "null"], "description": "Epoch-ms of the newest detection"},
-                    "last_rssi_dbm": {"type": ["integer", "null"], "description": "The newest hit's level; null when that hit carried no measurement — never 0"}
+                    "last_rssi_dbm": {"type": ["integer", "null"], "description": "The newest hit's arm level (a GetRssiInst read on entry to the listen, not a frame level); null when that hit carried no measurement — never 0"}
                 }
             },
     });

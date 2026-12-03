@@ -1684,6 +1684,16 @@ fn probe_noise<B: LoraBus>(radio: &mut Sx1262<B>, n: u32) {
         println!("[FAIL] set_lora_params: {e}");
         return;
     }
+    // `RR_NOISE_RXEN=0` drops the FEM RX enable, which disconnects the antenna
+    // from the low-noise amplifier (§1.3-11: RXEN is low outside RX/TX, and a CAD
+    // run with it low hears only the chip's own noise). It is how a level that
+    // appears on *every* frequency from 900 to 926 MHz gets told apart: a level
+    // that survives with the front end disabled is not coming in through the
+    // antenna, and no air can be the explanation for it.
+    if std::env::var("RR_NOISE_RXEN").is_ok_and(|v| v == "0") {
+        radio.bus().gpio_write(1, false).ok();
+        println!("  RXEN driven LOW: the FEM RX enable is off, the antenna is off the LNA");
+    }
 
     radio.set_payload_len(0xFF).ok();
     if let Err(e) = radio.set_rx(u32::MAX) {

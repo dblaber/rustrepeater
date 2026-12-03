@@ -1288,7 +1288,7 @@ A row counts what the loop did with one combination:
 | `hits` | detections — something was on the air when we looked |
 | `decoded`, `crc_err`, `hdr_err`, `timeouts` | the decode attempt's verdict, one counter each; a hit that failed its CRC is still a hit |
 | `first_hit`, `last_hit` | epoch-ms of the first and newest detection |
-| `last_rssi_dbm` | the newest hit's level; `null` when that hit carried no measurement — never 0 |
+| `last_rssi_dbm` | the newest hit's **arm** level — one `GetRssiInst` read taken on entry to the listen, with no AGC settle, so it is the noise floor the arm happened on, not the level of whatever caused it; `null` when that hit carried no measurement — never 0. The frame's own level is measured but only reaches the `rx-survey` log line (fact 46) |
 
 **Zero hits is not an empty frequency.** Detection is probabilistic and the
 run visits each combination once per cycle, so `hits: 0` means exactly and
@@ -1296,6 +1296,44 @@ only "no detections were observed while this run sampled it". The same `note`
 travels in every answer, and a page is expected to carry it beside the table —
 an operator reading the survey as a spectrum map would be reading a sampling
 artefact as a fact about the air.
+
+**A `detected` row is graded against this run's own false-arm floor.** CAD
+answers "is the air free" by correlating a chirp against the receiver's own
+noise, so every (SF, bandwidth) shape has a hit rate with nothing transmitting —
+and the survey already measures it, on the baseline frequency, in the same rows
+it uses for everything else. `GET /api/scan` answers it per preset:
+
+| field | meaning |
+| --- | --- |
+| `floor_pct` | the false-arm rate this run measured at that SF and bandwidth, percent; **absent until a baseline cycle at that shape completes**. A measured `0.0` means "no arms in `floor_visits` visits", which is not the same as no floor — see the bound below |
+| `floor_visits` | how many baseline visits it was measured over, so a thin floor reads as thin |
+| `above_floor` | whether the row's hit **count** clears that floor; `null` when the floor is unknown, which is a different answer from `false` and must not render as one |
+
+The verdict is a statement about two **counts**, not a comparison of two
+percentages, and both counts are thin. The case that forced the first half: a
+preset with 3 hits in 13 visits against a 5.6 % floor — a 23 % rate, and a rate
+comparison calls that evidence, but 13 visits predict 0.7 arms and cannot tell
+0.7 from 3. The case that forced the second: a baseline that had not false-armed
+yet, 0 arms in 18 visits, a floor of 0 % and therefore a threshold of 0, so a
+single hit anywhere "cleared" it. Zero observations bound a rate at ~3/n, not at
+0 (the rule of three), so the floor enters as its **upper bound** —
+`(floor_hits + 3) / floor_visits` — and a row clears only when
+`hits > expected + 3√expected` against that. A short run does not get to claim
+what a long run would, in either direction.
+
+Measured on this bench (fact 46): **4.3–5.6 % at SF7/62.5k and 17–22 % at
+SF9/125k**, per visit, with nothing transmitting — which is why the operator's
+`0 decoded of 1 hits · 36 visits` and `0 of 26 · 203 visits` are both inside
+their floors. The floor is a property of the receiver, not of the band: a
+different antenna, front end or environment moves it, so the API quotes the
+run's own measurement rather than a constant. Only `heard` — a frame that
+decoded — is evidence of traffic.
+
+The reason a floor is needed at all is that `GetRssiInst` on this bench sits on
+a **−74 dBm plateau from ~898 to ~926 MHz** that survives the FEM RX enable being
+driven low, i.e. it is not coming in through the antenna (`docs/low-level-radio.md`
+§13, fact 46). Inside the US band there is no quiet control frequency to compare
+against, which is exactly why the comparison has to be made by the run itself.
 
 A coarse row that keeps detecting earns a **refinement tier**: the loop walks
 a fine lattice around it — offsets in `bw/4` steps out to ±`step/2`, which

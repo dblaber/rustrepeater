@@ -1744,6 +1744,18 @@ export interface SurveyPreset {
   last_hit: number | null;
   /** The newest hit's level; null when it carried no measurement — never 0. */
   last_rssi_dbm: number | null;
+  /** This run's own CAD false-arm rate at this SF and bandwidth, measured on the
+   * survey's baseline frequency — percent, or null until a baseline cycle at this
+   * shape has completed. A measured 0 is an observation, not the absence of a
+   * floor: a `detected` row at or under it is noise, not an air. */
+  floor_pct?: number | null;
+  /** How many baseline visits that floor was measured over; null when it has not
+   * been measured, so a thin floor can be read as thin. */
+  floor_visits?: number | null;
+  /** Whether this row's hit *count* clears the floor's upper bound by 3σ — a thin
+   * row cannot, however good its percentage looks. Null when the floor is
+   * unknown, which is a different answer from "no" and must not render as one. */
+  above_floor?: boolean | null;
 }
 
 /**

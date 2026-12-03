@@ -49,6 +49,7 @@ use super::config_api::{check, write_toml};
 use super::slots_api::{disk_text, unified_diff};
 use super::Api;
 use crate::config::Survey;
+use crate::engine::SURVEY_BASELINE_KIND;
 use crate::server;
 
 /// `GET /api/scan` — the survey view, as the loop reports it. Idle before the
@@ -69,7 +70,12 @@ const PRESETS_NOTE: &str = "A survey row belongs to a preset when it was probed 
  the skirt CAD detects through (fact 44). `heard` means a frame decoded there, `detected` means CAD \
  saw something and nothing opened, `quiet` means this run visited it and detected nothing, and \
  `unsampled` means it has not been visited yet. Quiet and unsampled are this run's sampling, never \
- proof that a preset is unused.";
+ proof that a preset is unused. `detected` is not proof of traffic either: CAD \
+ false-arms on the receiver's own noise, and this run measures that rate on its \
+ baseline frequency at the same SF and bandwidth (`floor_pct`). `above_floor` says \
+ whether a row's hit count clears that floor's upper bound by 3σ — a thin row \
+ cannot, however good its percentage looks, and neither can any row while the \
+ baseline has yet to false-arm. Only `heard` is evidence.";
 
 /// The one preset table as the API serves it: protocol, id, label and the four
 /// physical fields.
@@ -118,6 +124,24 @@ fn airs() -> Vec<Air> {
 /// requiring an exact centre would hide exactly the airs this page exists to
 /// find. A row that decoded is `heard` wherever its centre landed.
 fn preset_view(rows: &[server::SurveyRow]) -> (Vec<Value>, &'static str) {
+    // The false-arm floor, per (SF, bandwidth), from the rows the survey loop
+    // rests on between targets. CAD answers "is the air free" by correlating a
+    // chirp against its own noise, so every combination has a hit rate with
+    // nothing transmitting — fact 44 measured it per combo, and it is SF- and
+    // BW-dependent (SF9 arms far more often than SF7 on the same bench). A
+    // `detected` row is only evidence above this number, and the number belongs
+    // to *this* receiver: a different antenna, front end or environment moves it,
+    // so the run states its own measurement rather than the API quoting one.
+    let mut floor: std::collections::HashMap<(u8, u32), (u64, u64)> =
+        std::collections::HashMap::new();
+    for r in rows {
+        if r.kind != SURVEY_BASELINE_KIND {
+            continue;
+        }
+        let e = floor.entry((r.sf, r.bw_khz)).or_default();
+        e.0 += r.hits;
+        e.1 += r.visits;
+    }
     let mut out: Vec<(u8, u64, u64, Value)> = Vec::with_capacity(64);
     for p in airs() {
         let skirt = i64::from(p.bw_khz) * 500;
@@ -158,6 +182,32 @@ fn preset_view(rows: &[server::SurveyRow]) -> (Vec<Value>, &'static str) {
             (_, Some((_, v))) => (last_hit, Some(v)),
             (t, None) => (t, None),
         };
+        // The floor for this exact shape. It is `None` when the run has not
+        // completed a baseline cycle at this SF and bandwidth — an unmeasured
+        // floor is absent rather than 0 %, because a row would otherwise be graded
+        // against a floor nobody measured. A *measured* 0 % is kept and printed:
+        // it is a real observation ("no arms in n visits"), and the significance
+        // test below is what stops it from meaning "anything clears".
+        let (floor_pct, floor_visits) = match floor.get(&(p.sf, p.bw_khz)) {
+            Some((_, 0)) | None => (None, 0),
+            Some((fh, fv)) => (Some((*fh as f64 / *fv as f64 * 1000.0).round() / 10.0), *fv),
+        };
+        // Clearing the floor is a statement about *counts*, not a comparison of
+        // two rates, and both counts are thin. The live case that proved it was a
+        // preset with 3 hits in 13 visits against a 5.6 % floor — 23 % versus
+        // 5.6 %, and 13 visits cannot tell those apart. The case that proved the
+        // *floor* is thin was a baseline that had yet to false-arm: 0 arms in 18
+        // visits, a floor of 0 %, and a threshold of 0 — so one hit anywhere
+        // "cleared" it. Zero observations bound a rate at ~3/n, not at 0 (the
+        // rule of three), so the floor enters as its upper bound and a row clears
+        // only when its own count still exceeds that by a Poisson 3σ.
+        let above_floor = match floor.get(&(p.sf, p.bw_khz)) {
+            Some((fh, fv)) if *fv > 0 && visits > 0 => {
+                let expected = ((*fh as f64 + 3.0) / *fv as f64) * visits as f64;
+                Some(hits as f64 > expected + 3.0 * expected.sqrt())
+            }
+            _ => None,
+        };
         let entry = json!({
             "protocol": p.protocol,
             "id": p.id,
@@ -174,6 +224,9 @@ fn preset_view(rows: &[server::SurveyRow]) -> (Vec<Value>, &'static str) {
             "visits": visits,
             "last_hit": last_hit,
             "last_rssi_dbm": last_rssi,
+            "floor_pct": floor_pct,
+            "floor_visits": (floor_visits > 0).then_some(floor_visits),
+            "above_floor": above_floor,
         });
         // Heard first: rank 0 is the row that decoded. Then hits, decoded, and
         // finally the physical order so the list cannot shuffle between polls.
@@ -1030,6 +1083,9 @@ listen = \"127.0.0.1:0\"
 mod preset_tests {
     use super::*;
 
+    /// The baseline rows are the floor; spelling the kind inline reads like magic.
+    const BASELINE: &str = SURVEY_BASELINE_KIND;
+
     fn row(
         freq_hz: u32,
         sf: u8,
@@ -1080,6 +1136,148 @@ mod preset_tests {
         assert_eq!(p["decoded"], 1);
         assert_eq!(p["hits"], 3, "two joining rows summed");
         assert_eq!(p["visits"], 8);
+    }
+
+    #[test]
+    fn a_detected_row_is_graded_against_this_runs_own_false_arm_floor() {
+        // Fact 46: CAD false-arms on the receiver's own noise, and the rate is a
+        // property of the (SF, bandwidth) shape — measured on this bench at 4 % on
+        // SF7/62k and 20 % on SF9/125k. The survey already records that on its
+        // baseline frequency, so a `detected` row is graded against the run's own
+        // measurement rather than a constant that belongs to another antenna.
+        //
+        // The two rows the operator asked about, same 1 hit in 36 visits (2.8 %).
+        let rows = vec![
+            // The floor: 9 false arms in 225 baseline visits at SF7/62k = 4 % …
+            row(920_000_000, 7, 62, BASELINE, 225, 9, 0),
+            // … and 45 in 225 at SF11/62k = 20 %. Same bandwidth, same baseline
+            // frequency, only the SF differs: if the floor were keyed on anything
+            // coarser than (SF, bandwidth) these two rows would share a number.
+            row(920_000_000, 11, 62, BASELINE, 225, 45, 0),
+            // The row the operator asked about: 1 hit in 36 visits = 2.8 %.
+            row(915_000_000, 7, 62, "meshcore", 36, 1, 0),
+            row(910_525_000, 7, 62, "meshcore", 36, 1, 0),
+            row(910_525_000, 11, 62, "meshcore", 36, 1, 0),
+        ];
+        let (view, note) = preset_view(&rows);
+
+        let sf7 = find(&view, "us-ca-915-sf7");
+        assert_eq!(sf7["verdict"], "detected");
+        assert_eq!(
+            sf7["floor_pct"], 4.0,
+            "the run's own SF7/62k false-arm rate"
+        );
+        assert_eq!(sf7["floor_visits"], 225);
+        assert_eq!(
+            sf7["above_floor"],
+            Value::from(false),
+            "2.8 % is inside a 4 % floor: noise, and the page must not call it an air"
+        );
+        // The baseline rows are the floor, never a target of their own.
+        assert_eq!(
+            sf7["hits"], 1,
+            "the baseline rows did not leak into the target"
+        );
+        assert_eq!(sf7["visits"], 36);
+
+        // Two presets on one frequency and one bandwidth, differing only in SF,
+        // with the same hit rate: the floors must be 4 % and 20 %, not one merged
+        // number — that separation is the whole reason the map is keyed by shape.
+        assert_eq!(find(&view, "us-ca")["floor_pct"], 4.0);
+        assert_eq!(
+            find(&view, "us-ca-legacy-sf11")["floor_pct"],
+            20.0,
+            "the floor follows the SF, not the frequency or the bandwidth alone"
+        );
+        assert_eq!(
+            find(&view, "us-ca-legacy-sf11")["above_floor"],
+            Value::from(false)
+        );
+
+        // A row that clears its floor is evidence; a decoded row is evidence
+        // whatever the floor says.
+        let (view, _) = preset_view(&[
+            row(920_000_000, 11, 250, BASELINE, 100, 1, 0),
+            row(906_875_000, 11, 250, "meshtastic", 40, 12, 0),
+        ]);
+        let p = find(&view, "longfast-us");
+        assert_eq!(p["floor_pct"], 1.0);
+        assert_eq!(p["above_floor"], Value::from(true));
+
+        // The thin-row case, taken from the live run that exposed it: 3 hits in
+        // 13 visits against a 5.6 % floor is a 23 % rate, and a rate comparison
+        // calls that evidence — but 13 visits predict 0.7 arms and cannot tell
+        // 0.7 from 3. Clearing the floor is a statement about a count, so a row
+        // too thin to clear it by 3σ is not evidence however good its rate looks.
+        let (view, _) = preset_view(&[
+            row(920_000_000, 7, 62, BASELINE, 18, 1, 0), // 5.6 %
+            row(915_000_000, 7, 62, "meshcore", 13, 3, 0),
+        ]);
+        let p = find(&view, "us-ca-915-sf7");
+        assert_eq!(p["floor_pct"], 5.6);
+        assert_eq!(
+            p["above_floor"],
+            Value::from(false),
+            "3 hits in 13 visits is inside what a 5.6 % floor predicts"
+        );
+        // The same shape over enough visits *is* evidence: the test is about the
+        // counts, and a long run earns the verdict a short one has not. The floor
+        // enters at its upper bound (4/18 = 22.2 %, because 1 arm in 18 visits
+        // does not pin a rate), which predicts 88.9 arms in 400 visits and puts
+        // the 3σ line at 117.
+        let (view, _) = preset_view(&[
+            row(920_000_000, 7, 62, BASELINE, 18, 1, 0),
+            row(915_000_000, 7, 62, "meshcore", 400, 150, 0),
+        ]);
+        assert_eq!(
+            find(&view, "us-ca-915-sf7")["above_floor"],
+            Value::from(true),
+            "150 hits where even a pessimistic floor predicts 89 is not noise"
+        );
+        // …and 50 of them is not: 12.5 % against a floor that 18 visits cannot
+        // bound below 22 %. The count and its spread decide, not the percentage.
+        let (view, _) = preset_view(&[
+            row(920_000_000, 7, 62, BASELINE, 18, 1, 0),
+            row(915_000_000, 7, 62, "meshcore", 400, 50, 0),
+        ]);
+        assert_eq!(
+            find(&view, "us-ca-915-sf7")["above_floor"],
+            Value::from(false),
+            "50 hits is inside what a floor this poorly bounded can account for"
+        );
+        // The zero-arm baseline, which is what a run sees in its first cycles and
+        // the case that made the first version lie: a 0 % floor gives a threshold
+        // of 0, so a single hit anywhere "cleared" it. Zero arms bound the rate at
+        // ~3/n, not at 0.
+        let (view, _) = preset_view(&[
+            row(920_000_000, 7, 62, BASELINE, 18, 0, 0),
+            row(915_000_000, 7, 62, "meshcore", 18, 1, 0),
+        ]);
+        let p = find(&view, "us-ca-915-sf7");
+        assert_eq!(p["floor_pct"], 0.0, "the measured rate really is 0 %");
+        assert_eq!(
+            p["above_floor"],
+            Value::from(false),
+            "…and 1 hit in 18 visits is not evidence against it"
+        );
+
+        // No baseline cycle at that shape: the floor is absent, and so is the
+        // verdict — never 0 %, which would make every detection look real.
+        let (view, _) = preset_view(&[row(906_875_000, 11, 250, "meshtastic", 40, 12, 0)]);
+        let p = find(&view, "longfast-us");
+        assert!(
+            p["floor_pct"].is_null(),
+            "an unmeasured floor is absent, not 0"
+        );
+        assert!(
+            p["above_floor"].is_null(),
+            "unknown is not the same answer as false"
+        );
+        assert!(p["floor_visits"].is_null());
+        assert!(
+            note.contains("floor_pct"),
+            "the note has to name the field the rows carry: {note}"
+        );
     }
 
     #[test]

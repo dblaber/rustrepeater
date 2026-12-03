@@ -6,7 +6,7 @@
  * visits built plus `presets`, the same list joined to the firmware and MeshCore
  * presets this project can place. The page has one job: turn that table into
  * "what is on the air near here, and which of those presets would I arm to hear
- * it". Three rules, kept from the last shape of the page:
+ * it". Four rules, kept from the last shape of the page:
  *
  * 1. **The loop counted; the page reports.** Every number is the daemon's. The
  *    only arithmetic here is a sum of the joined rows' counters, and only when
@@ -14,7 +14,12 @@
  * 2. **A zero is a measurement, not a verdict.** `quiet` never means empty, and
  *    `unsampled` never means unused — the daemon's note says so in every answer
  *    and this page prints it rather than paraphrasing.
- * 3. **A preset is physical only.** "Use in a slot" writes the four keys a slot
+ * 3. **A hit is a measurement too.** CAD false-arms on this radio's own noise, so
+ *    `detected` is not traffic: the daemon measures that rate on its own baseline
+ *    frequency and answers `above_floor`, and a row that does not clear it is
+ *    badged `within noise floor` (fact 46). Only `heard` — a frame that decoded —
+ *    is presented as an air.
+ * 4. **A preset is physical only.** "Use in a slot" writes the four keys a slot
  *    needs (`protocol`, `freq_hz`, `bw_khz`, `sf`, `cr`) into the slot editor's
  *    own draft store; the daemon derives preamble, sync word and LDRO, and no
  *    button here freezes them.
@@ -70,6 +75,49 @@ const VERDICT_WORDS: Record<SurveyPreset["verdict"], string> = {
   quiet: "sampled, nothing detected",
   unsampled: "not sampled yet",
 };
+
+/** Whether a `detected` row is evidence. CAD false-arms on the receiver's own
+ * noise, and this run measures that rate on its baseline frequency at the same
+ * SF and bandwidth (`floor_pct`, fact 46). The daemon decides with a count, not
+ * a rate — a row clears only when its hits exceed what the floor predicts by
+ * more than 3σ, because 3 hits in 13 visits is a 23 % rate that 13 visits cannot
+ * distinguish from noise. The words carry the verdict, never the tint alone, and
+ * a row whose floor was never measured gets no badge: "unknown" is not "no". */
+function floorBadge(p: SurveyPreset) {
+  if (p.decoded > 0 || p.above_floor === null || p.above_floor === undefined) return null;
+  return p.above_floor ? (
+    <span
+      className="badge blue"
+      title={`Its ${p.hits} hit(s) in ${p.visits} visits are more than this radio's ${p.floor_pct}% false-arm rate can account for`}
+    >
+      above noise floor
+    </span>
+  ) : (
+    <span
+      className="badge amber"
+      title={`CAD false-arms at ${p.floor_pct}% on this radio with nothing transmitting; ${p.hits} hit(s) in ${p.visits} visits is not more than that predicts`}
+    >
+      within noise floor
+    </span>
+  );
+}
+
+/** The count beside the heading, phrased by what the rows actually are. "Showed
+ * something" is true of a false arm and of a decoded frame, and those are not the
+ * same fact — so when every row is measured at or under this run's own false-arm
+ * floor, the heading says none of it is evidence instead of counting it as a
+ * discovery. A row whose floor was never measured keeps the neutral wording:
+ * unknown is not noise. */
+function foundLabel(found: SurveyPreset[], allNoise: boolean): string {
+  const n = formatNumber(found.length);
+  const one = found.length === 1;
+  if (allNoise) return `all ${n} within this radio’s noise floor`;
+  const heard = found.filter((p) => p.decoded > 0).length;
+  if (heard > 0) {
+    return `${formatNumber(heard)} preset${heard === 1 ? "" : "s"} decoded of ${n} showing activity`;
+  }
+  return `${n} preset${one ? "" : "s"} showed something`;
+}
 
 /** The four slot keys a preset contributes, plus a name a human can read. */
 function draftFor(p: SurveyPreset): Record<string, unknown> {
@@ -127,6 +175,17 @@ export function ScanPage() {
   const quiet = useMemo(
     () => presets.filter((p) => p.decoded === 0 && p.hits === 0),
     [presets],
+  );
+  // A row is evidence if a frame decoded there, or its hit rate clears this
+  // run's own false-arm floor. `above_floor === null` (floor never measured at
+  // that shape) is *not* evidence and *not* noise either, so the "all of this is
+  // noise" sentence is only allowed when every row was actually graded — a null
+  // must not be read as a false.
+  const allNoise = useMemo(
+    () =>
+      found.length > 0 &&
+      found.every((p) => p.decoded === 0 && p.above_floor === false),
+    [found],
   );
 
   const switchNow = async (action: "start" | "stop") => {
@@ -283,11 +342,17 @@ export function ScanPage() {
           <section className="card pad scan-found">
             <div className="section-title">
               <h2>Preset activity</h2>
-              <span className="hist-label">
-                {formatNumber(found.length)} preset{found.length === 1 ? "" : "s"} showed something
-              </span>
+              <span className="hist-label">{foundLabel(found, allNoise)}</span>
               <span className="rule" />
             </div>
+
+            {allNoise ? (
+              <p className="n">
+                CAD false-arms on this radio&rsquo;s own noise, and no row here has more hits than
+                the rate it measures on its baseline frequency can account for. None of this is
+                evidence of traffic — a preset is only heard when a frame decodes.
+              </p>
+            ) : null}
 
             {found.length === 0 ? (
               <p className="n">{emptyFound(scanning, presets)}</p>
@@ -299,6 +364,7 @@ export function ScanPage() {
                       <span className="scan-hit-name">{p.label}</span>
                       <span className="badge dim">{AIRFLOW[p.protocol] ?? p.protocol}</span>
                       {p.decoded > 0 ? <span className="badge teal">decoded</span> : null}
+                      {floorBadge(p)}
                       {p.verified ? <span className="badge dim" title="Received by this bench at least once">seen here</span> : null}
                     </div>
                     <div className="scan-hit-facts">
@@ -310,7 +376,18 @@ export function ScanPage() {
                         {" "}decoded of {formatNumber(p.hits)} hits · {formatNumber(p.visits)} visits
                       </span>
                       {p.last_rssi_dbm !== null ? (
-                        <span className="chip">{rssiDba(p.last_rssi_dbm)}</span>
+                        <span
+                          className="chip"
+                          title="The GetRssiInst level the arm landed on — the noise floor at that moment, not the level of whatever caused the detection (fact 46)"
+                        >
+                          armed at {rssiDba(p.last_rssi_dbm)}
+                        </span>
+                      ) : null}
+                      {p.floor_pct !== null && p.floor_pct !== undefined ? (
+                        <span className="chip mono">
+                          noise floor {p.floor_pct}%
+                          {p.floor_visits ? ` over ${formatNumber(p.floor_visits)} visits` : ""}
+                        </span>
                       ) : null}
                     </div>
                     <div className="scan-hit-foot">
@@ -388,7 +465,9 @@ export function ScanPage() {
                         <th className="num">Decoded</th>
                         <th className="num">CRC / hdr</th>
                         <th className="num">Timeouts</th>
-                        <th className="num">Last RSSI</th>
+                        <th className="num" title="The GetRssiInst level the arm landed on — the noise floor at that moment, not a frame level (fact 46)">
+                          Armed at
+                        </th>
                       </tr>
                     </thead>
                     <tbody>

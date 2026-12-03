@@ -3609,7 +3609,9 @@ const SURVEY_SYNCS: [(u16, &str); 3] = [
 const SURVEY_SYNC_ROTATE_AFTER: u32 = 3;
 
 /// The `kind` of the baseline rows — the per-combination false-alarm floor.
-const SURVEY_BASELINE_KIND: &str = "baseline";
+/// Crate-visible because `GET /api/scan` reads these rows back as the floor a
+/// `detected` verdict has to clear; the literal must not live in two places.
+pub(crate) const SURVEY_BASELINE_KIND: &str = "baseline";
 
 /// One tier-0 energy sample: the RX window armed to read `GetRssiInst`, and how
 /// long the loop waits for the front end to settle before reading it.

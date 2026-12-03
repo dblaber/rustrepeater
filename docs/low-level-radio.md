@@ -659,6 +659,55 @@ is ~36 dB and ~28 dB up, which is this front end's noise figure plus whatever th
 environment is contributing — nothing here separates the two, and the API says so
 instead of naming a cause.
 
+### The −74 dBm plateau: a level that is not the air (2026-12-03)
+
+The floor above was measured on one frequency. Walking the band with the same
+probe shows that a floor is not always a floor:
+
+| frequency | floor / mode of `GetRssiInst` (SF7/BW125) |
+| --- | --- |
+| 820, 860, 880 MHz | −119, −116, −117 dBm — tight, no structure |
+| 890 MHz | −102 dBm |
+| 895 MHz | −92 dBm |
+| **898 – 926 MHz** | **−74 ± 1 dBm, bimodal: ~75 % of samples on a −74 plateau, the rest ~8 dB below it** |
+| 928, 930, 932 MHz | −90, −89, −90 dBm |
+| 906.875 MHz (the MT air) | −87 dBm floor **plus 12 discrete bursts peaking at −20 dBm** |
+
+Three things make that plateau not a signal:
+
+1. **It does not vary with frequency.** 900 MHz is outside the ISM band and reads
+   the same as 915.075. No transmitter behaves like that.
+2. **It survives the front end being switched off.** `RR_NOISE_RXEN=0` drives
+   GPIO1 low, which is the FEM RX enable (§1.3-11) — the antenna stops feeding the
+   LNA. At 912 MHz the plateau then covers 98/100 samples instead of 26/100; at
+   928 MHz nothing changes. A level that grows when the antenna is disconnected is
+   generated at or after the front end, not in the air.
+3. **It has no time structure.** A real air is a floor with bursts; this is a
+   floor with a second, higher floor.
+
+Why it matters for everything else in this document: `GetRssiInst` is the only
+level this stack can read without a frame, so it is what the survey's energy map
+and `/api/noise` publish. Any "this frequency is busy" claim built on it is a
+claim about the receiver unless the number is compared against a frequency known
+to be quiet — and the plateau spans the whole US band, so *inside* the band there
+is no such control. The measured CAD false-alarm rates on the designated quiet
+frequency (920 MHz) are the size of the effect: **SF9/62k 24 %, SF9/125k 20 %,
+SF7/62k 4 %, SF7/125k 4 %** per visit, against fact 44's sf+13 numbers measured
+the same way. SF9 is where the plateau trips the detector; SF7 is not.
+
+The probe's own bug was found doing this: `probe_noise` printed a bandwidth it
+never programmed — `RR_NOISE_BW` only fed the thermal-floor caption, so every
+walk in this section ran through the bring-up SF11/250 until it was fixed to call
+`set_lora_params` with the requested SF/BW (`RR_NOISE_SF` added at the same time).
+Every number in the table above is from a probe that genuinely armed the shape it
+printed. One open item survives: fact 44's "every BW62.5 arm answers `0xff`" is
+specific to `--scan-probe`'s arming — with `--noise` at BW62.5, 20/20 reads at
+four frequencies were plausible.
+
+The RXEN experiment is the only route this bench has to that conclusion: there is
+no second receiver to compare against, and the antenna cannot be unplugged from
+across the room.
+
 ## 14. Protocol-level parameter sets (this bench)
 
 ### Meshtastic LongFast (working)

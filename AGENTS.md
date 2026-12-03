@@ -1711,6 +1711,81 @@ All in PLAN.md §1.3; highlights that bite hardest:
     `_`, or `band = [906_000_000, …]` would count as a change every time it is
     rewritten.
 
+46. **A −74 dBm plateau covers 898–926 MHz on this bench, and it is not coming
+    in through the antenna** (2026-12-03, `rr-spike --noise` with the bandwidth
+    actually programmed). It is the explanation for the survey rows that read as
+    "activity with nothing decoded", and it invalidates a level read as evidence.
+    Measured, SF7/BW125, 120–500 samples per point:
+    - The level sits at **−74 ± 1 dBm on every frequency from ~898 to ~926 MHz**
+      — inside the band and outside it (900 MHz: yes; 928, 930, 932: no; 820, 860,
+      880: no, floors −115…−119). A level that does not vary with frequency is not
+      an air, and 914.875/915.075 are not special inside that range.
+    - **Driving RXEN low makes it dominate, not disappear**: at 912 MHz with the
+      FEM RX enable off (antenna off the LNA, §1.3-11) 98/100 samples read −74/−73
+      versus 26/100 with it on; 928 MHz is unchanged either way. So the plateau is
+      generated at or after the front end — conducted, not radiated.
+    - What a **real** air looks like beside it: 906.875 MHz has a −87 dBm floor and
+      12 discrete bursts peaking at −20 dBm. The plateau has no such structure.
+    - Consequence for `GET /api/scan`: the CAD false-alarm floor is *this*, and it
+      is SF-dependent. Measured live on the designated quiet frequency across two
+      runs — **SF7/62k 4.3–5.6 %, SF9/125k 17–22 %, SF9/62k 24 %** per visit — and
+      every 915 MHz row sat at or below its own floor. `GET /api/scan` now answers
+      that per preset (`floor_pct`, `floor_visits`, `above_floor`) from the run's
+      **own** baseline rows rather than a quoted constant, because the floor is a
+      property of the receiver: another antenna or front end moves it. The page
+      badges a row `within noise floor` and says so in the heading when no row
+      clears, because "N presets showed something" counted false arms beside
+      decodes as one fact.
+    - **The verdict is a count, not a rate comparison — and both counts are
+      thin** (the live run caught the first version twice). (a) 3 hits in 13
+      visits against a 5.6 % floor is a 23 % rate, and comparing 23 % to 5.6 %
+      calls that evidence — but 13 visits predict 0.7 arms and cannot tell 0.7
+      from 3. (b) The fix's first version then graded a baseline that had not
+      false-armed yet: 0 arms in 18 visits is a 0 % floor and a threshold of 0, so
+      *one* hit anywhere cleared it. Zero observations bound a rate at ~3/n, not
+      at 0 (the rule of three). So the floor enters as its upper bound,
+      `(floor_hits + 3) / floor_visits`, and a row clears only when
+      `hits > expected + 3√expected` against that; pinned by tests running the
+      same hits at 13 and 400 visits, and a zero-arm baseline beside them.
+      `above_floor` is `null` (never `false`) when no baseline cycle at that shape
+      has completed — unknown is not "no". `floor_pct` still prints a *measured*
+      0.0, because that is an observation with a denominator.
+    - The **level chip on a survey row is not a frame level**: `last_rssi_dbm` is
+      `SurveyListen::rssi_dbm`, one `GetRssiInst` read taken immediately after
+      `enter_rx` with **no settle delay**, while `survey_energy_map` deliberately
+      waits `SURVEY_SAMPLE_SETTLE_MS` (60 ms) because "the AGC needs a moment to
+      stop chasing its own tail" (`probe_noise`'s own comment, and §1.3-8's gain
+      boost written on entry). So it reads as the arm's noise floor, not as the
+      signal that caused the arm — which is why it is harmless beside a
+      `within noise floor` badge and misleading on its own. The frame's own level
+      *is* measured (`SurveyListen::frame_rssi`, from `GetPacketStatus`) but only
+      reaches the `rx-survey` log line; it is not in `SurveyRow` and no endpoint
+      serves it. Wiring it through is a feature, not part of this fact.
+    - **A null from this stack is never evidence about non-LoRa air**: `set_gfsk`
+      exists in `rr-sx1262` and is called by nothing — every path in the daemon,
+      the CLI and the survey arms LoRa only. A wideband hash on the band would be
+      invisible to every instrument here except as a level.
+    - Instrument fixes that came out of this, each wanted on its own:
+      `probe_noise` **never programmed the bandwidth it printed** (`RR_NOISE_BW`
+      only changed the thermal-floor caption, so every walk ran at the bring-up
+      SF11/250 — fixed, and `RR_NOISE_SF` added); `RR_NOISE_RXEN=0` drives the FEM
+      enable low, which is the only way this bench can tell a conducted level from
+      a radiated one. With a probe that genuinely arms BW62.5, the reads are
+      plausible (20/20 in-RX at four frequencies), so fact 44's open item
+      ("every BW62.5 arm answers `0xff`") does **not** extend to the `--noise`
+      path; it stays open for `--scan-probe`, which arms differently.
+    - What it does *not* explain: the plateau is a level, and CAD needs a chirp.
+      The 24–36 % SF9 hit rate is what the plateau costs the detector, but the
+      one phy-err seen in 25 minutes of continuous RX across the 914/915 MHz
+      points (18 listens; the one at 914.875 SF11/250, `irq=0x0056`, rssi −70) is
+      a real LoRa edge — one in 60 s, which fact 10 already warns can be a timeout
+      with stray bits glued on. Those 18 listens covered both quoted frequencies
+      and the two Meshtastic US centres (914.875, 915.125) at SF5–SF12, BW62–250
+      and all three sync words, and decoded **zero** frames; the positive control
+      was the MT air at 906.875, which heard **42 frames** in the same session.
+      (The MeshCore control at 910.525 heard nothing in its 100 s — fact 21: that
+      is the net being quiet, not the receiver being deaf.)
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is
