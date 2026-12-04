@@ -570,8 +570,13 @@ table.data .mono { font-family: var(--mono); }
      number — `12 MeshCore · 34 Meshtastic` — wrapped to two lines inside the
      139 px that was left for it. One card a row is taller and every note stays
      one line; the slot cards, the identity halves and the two-column charts
-     already reach one column on their own at this width. */
-  .stat-grid { grid-template-columns: 1fr; }
+     already reach one column on their own at this width.
+     The `.four` variant is deliberately named too: its own 2-up rule at 1000 px
+     outranked this one by specificity (two classes beat one), so the metrics
+     tiles were two-across at 390 px while the overview's were one — the tile
+     grid disagreed with itself between pages. One rule, both rails. */
+  .stat-grid,
+  .stat-grid.four { grid-template-columns: 1fr; }
 
   /* The console sized itself to the fixed shell it no longer has: with the
      document scrolling, a viewport-tall wrapper pushed the log below the fold
