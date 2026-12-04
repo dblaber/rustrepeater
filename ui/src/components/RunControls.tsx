@@ -56,9 +56,18 @@ export function RunControls() {
   // the status document, which answers no such thing as a *mode* — a missing
   // flag read as `false`, and every run claimed to be `run` (or, once `mode`
   // was expected here, `null`, which disabled every button).
+  // `typeof` guard because the field is optional in the type and, from an older
+  // daemon, literally absent — `undefined ?? …` is fine, but a *number* or null
+  // arriving over a mis-built proxy would otherwise slip past.
   const mode: RunMode | null = !live
     ? null
-    : live.mode ?? (live.survey ? "survey" : live.monitor ? "monitor" : "run");
+    : typeof live.mode === "string"
+      ? live.mode
+      : live.survey
+        ? "survey"
+        : live.monitor
+          ? "monitor"
+          : "run";
 
   // A parked switch is not the switch: `/api/status` answers the old mode until
   // the loop has left and the new image has bound the socket. The pending state
@@ -180,7 +189,7 @@ export function RunControls() {
               ? "Relaying — a heard frame can leave by another slot."
               : error
                 ? error.message
-                : "Asking the daemon what it is doing…"}
+                : "Waiting for the daemon’s first answer…"}
       </p>
 
       <button
