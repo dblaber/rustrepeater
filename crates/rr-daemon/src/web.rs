@@ -535,18 +535,12 @@ fn unauthorized(api: &Api, reason: &str) -> Response {
     }
     (
         StatusCode::UNAUTHORIZED,
-        [
-            (
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"rustrepeater\", charset=\"UTF-8\""),
-            ),
-            // So a client that speaks only one scheme knows the other door exists.
-            (
-                HeaderName::from_static("x-auth-methods"),
-                HeaderValue::from_static("Basic, Bearer"),
-            ),
-        ],
-        Json(json!({"ok": false, "error": reason})),
+        headers,
+        Json(json!({
+            "ok": false,
+            "error": reason,
+            "auth_methods": methods,
+        })),
     )
         .into_response()
 }
