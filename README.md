@@ -658,7 +658,9 @@ warned about at startup, since a credential over cleartext authenticates without
 encrypting. `/` and `/openapi.json` stay public so the dashboard can render
 its own gate; the page keeps the password in `sessionStorage` and the token in
 `localStorage`, and sends either as a header on REST and as a query parameter on the
-websocket handshake only.
+websocket handshake only. A refusal sends **no** `WWW-Authenticate` — a challenge
+would make the browser ask for the same password in its own dialog before the page
+asks once — and names the schemes it accepts in `x-auth-methods` instead.
 
 `--usb <bus:addr|port=<path>>` and `monitor`/`run` flags behave as for the
 companion socket; a monitor run answers `409` for sends, at the endpoint and in

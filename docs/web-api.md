@@ -71,7 +71,7 @@ Two credentials, either one of which opens the API:
 
 * the **admin password** (`[web] admin_password_hash`, `[web] admin_password`,
   `[web] admin_password_env`), offered as **HTTP Basic** with the user `admin`
-  (or an empty user — a browser that prompts on its own gets `realm="rustrepeater"`);
+  (or an empty user);
 * the **bearer token** (`[web] token`, `[web] token_env`), offered as
   `Authorization: Bearer <token>`. It stays the machine credential: it is what
   `curl -H …` and any script already sends, and it is long and random, which a
@@ -99,6 +99,15 @@ core on an SBC hashing the same password. A failure is never cached, and there i
 nothing to invalidate — changing a credential means editing the file and
 restarting, which is how every other config change works here.
 
+**A refusal never challenges.** `401` carries **no** `WWW-Authenticate` header,
+on purpose: a `Basic` challenge makes the browser open its own credentials dialog
+on top of this dashboard's sign-in page, so the operator was asked for the same
+password twice — and the browser's half caches a credential the page cannot
+clear. The schemes this listener accepts are named instead in the
+`x-auth-methods` header and in the body's `auth_methods` array, which is what a
+script reads; `/openapi.json` declares the same list. A client that wants to
+present Basic simply does, and the daemon still accepts it.
+
 **Query credentials are for the websocket handshake only.** A handshake cannot
 set a header, so `?token=` and `?auth=<base64 user:password>` are accepted — but
 only on a request that asks to `Upgrade: websocket`. A URL ends up in proxy
@@ -124,8 +133,9 @@ curl -s -H "authorization: Bearer $RR_WEB_TOKEN" localhost:8080/api/status
 curl -s "localhost:8080/api/events?auth=$(printf 'admin:secret' | base64)&since=0&n=1" \
      -H 'connection: upgrade' -H 'upgrade: websocket'                # ws-style
 # A listener that holds no credential answers 200 and ignores what it is offered;
-# this is what a listener that holds one answers to a request with none:
-curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/status   # 401 + WWW-Authenticate
+# this is what a listener that holds one answers to a request with none — a 401
+# that names its schemes and sends no `WWW-Authenticate`, so no browser prompts:
+curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 ```
 
 ## Read endpoints
@@ -1528,11 +1538,15 @@ is offered first when both are held — it is the one a person typed as a human 
 token is used whenever it is the only thing stored. Both travel as an `Authorization`
 header on REST calls, and as `?auth=` / `?token=` on the websocket handshake only,
 because a handshake cannot set a header and the daemon honours a query credential only
-on a request that asks to upgrade. Same origin only. A `401` re-shows the gate and
-records that the daemon refused, but it does **not** erase what the browser holds — the
-gate says what is held (`held: admin password (this tab) + bearer token`) and only the
-explicit *Forget credential* action drops it, so a mistyped password cannot silently
-throw away a token that used to work.
+on a request that asks to upgrade. Same origin only. The gate has one trigger:
+**the daemon refused the credential this page sent** — not "nothing is stored",
+which put a second sign-in in front of a browser that was already answering for
+itself (see *Authentication*). A refusal records that fact without erasing what
+the browser holds — the gate says what is held (`held: admin password (this tab)
++ bearer token`) and only the explicit *Forget credential* action drops it, so a
+mistyped password cannot silently throw away a token that used to work. A refusal
+of a credential the page has since replaced (a request still in flight when the
+operator corrects a password) is a dead request and does not re-lock the page.
 
 ### Air activity, snoop and metrics
 
@@ -1806,12 +1820,17 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
   while it was watching its slots, and the survey run (`GET /api/scan`) is a
   mode the *loop* runs and reports after the fact — never something a request
   can trigger mid-run.
-* No JWT, and no accounts. A single-tenant local daemon has no session to issue, so
-  the plan's JWT is the documented deviation. What shipped instead is two shared
-  credentials: the admin password (HTTP Basic, user `admin` or empty) and the bearer
-  token. Either one opens the API, neither is required, and a listener that holds
-  neither answers every request and ignores any credential offered to it — refusing
-  one there would claim an authentication the daemon never performed.
+* No JWT, no sessions, and no accounts. A single-tenant local daemon has no
+  session to issue, so the plan's JWT is the documented deviation. What shipped
+  instead is two shared credentials: the admin password (HTTP Basic, user `admin`
+  or empty) and the bearer token. Either one opens the API, neither is required,
+  and a listener that holds neither answers every request and ignores any
+  credential offered to it — refusing one there would claim an authentication the
+  daemon never performed. A session token would buy nothing here either: it is the
+  same shared secret with an expiry timer attached, still travelling over a
+  cleartext LAN. What the browser-facing half needed was not a better challenge
+  but **no** challenge (see *Authentication*), because the page owns the sign-in
+  surface.
 * No endpoint reads a key. One writes one (`POST /api/config/channels`) and it
   is never served back in any encoding; the read side is a hash, a length and
   whether the value decodes. The same route renames and removes a channel, and

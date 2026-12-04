@@ -44,7 +44,7 @@ const NAV: Array<{ to: NavTarget; label: string; icon: typeof LayoutDashboard }>
   { to: "/config", label: "Config", icon: Settings },
 ];
 
-function AuthGate({ onSave }: { onSave: () => void }) {
+function AuthGate() {
   const auth = useToken();
   const [password, setPassword] = useState("");
   const [token, setTokenValue] = useState(auth.token ?? "");
@@ -53,22 +53,29 @@ function AuthGate({ onSave }: { onSave: () => void }) {
   // One field has to be the obvious one, and it is the password: the daemon's
   // human credential. The token stays reachable because a deployment that has
   // never set `[web] admin_password_hash` has nothing else to offer.
+  //
+  // This dialog is the only sign-in surface. The daemon answers a refusal with
+  // `401` and **no** `WWW-Authenticate`, precisely so the browser does not open
+  // its own credentials box first and leave this one asking again afterwards.
   return (
     <div className="auth-gate" role="dialog" aria-modal="true" aria-label="Connect to the daemon">
       <div className="auth-card card">
         <img src="/favicon.svg" alt="" className="auth-logo" />
         <h1>Connect to rustrepeater</h1>
         <p className="n">
-          <b>Admin password</b> (user <code>admin</code>) or a <b>bearer token</b> from{" "}
-          <code>[web]</code>. The password lives in this tab only; the token between visits.
+          The daemon refused this page. Enter its <b>admin password</b> (user{" "}
+          <code>admin</code>) or a <b>bearer token</b> from <code>[web]</code>. The
+          password lives in this tab only; the token between visits.
         </p>
         <form
           className="auth-form"
           onSubmit={(e) => {
             e.preventDefault();
+            // Storing a credential clears the store's refusal flag, which is the
+            // gate's whole condition — so a correct password closes this dialog
+            // and a wrong one brings it back when the next request is refused.
             if (password.trim()) auth.setPassword(password);
             if (token.trim()) auth.setToken(token);
-            onSave();
           }}
         >
           <input
@@ -135,19 +142,10 @@ function Shell() {
   const { route, navigate } = useRoute();
   const { status } = useEvents();
   const auth = useToken();
-  const [denied, setDenied] = useState(auth.isDenied());
-  /** The dialog was closed by its own Connect button; only the shell knows that,
-   * and only until the daemon refuses again. */
-  const [dismissed, setDismissed] = useState(false);
-
-  useEffect(() => {
-    const fire = () => {
-      setDenied(true);
-      setDismissed(false);
-    };
-    window.addEventListener("rr:unauthorized", fire);
-    return () => window.removeEventListener("rr:unauthorized", fire);
-  }, []);
+  // The gate is the store's `denied` flag and nothing else (`gateOpen`). Storing
+  // a credential clears it, a refusal of the credential currently held sets it,
+  // and `useToken` re-renders on either — so there is no second copy of the fact
+  // here to fall out of step with the one that opened the gate.
 
   // Ask the daemon once, on every credential change, whether it wants a
   // credential at all. `/api/config/effective` carries `authenticated` (the
@@ -190,10 +188,7 @@ function Shell() {
 
   const dotClass = status === "live" ? "live" : status === "offline" ? "offline" : "";
   const dotLabel = status === "live" ? "live" : status === "offline" ? "reconnecting" : "connecting";
-  // The gate's condition is measured, not remembered from one mount: an
-  // `authenticated: false` listener never blocked, so closing the gate is the
-  // daemon's answer and `dismissed` only covers the window before it lands.
-  const blocking = !dismissed && (denied || gateOpen(auth));
+  const blocking = gateOpen(auth);
 
   return (
     <div className="app">
@@ -234,10 +229,7 @@ function Shell() {
               className="btn sm ghost"
               style={{ justifyContent: "flex-start" }}
               title="Forget the credential this browser holds"
-              onClick={() => {
-                auth.forget();
-                setDenied(true);
-              }}
+              onClick={() => auth.forget()}
             >
               <LogOut size={13} />
               Forget credential
@@ -250,14 +242,7 @@ function Shell() {
         <div className="main-inner">{page}</div>
       </main>
 
-      {blocking ? (
-        <AuthGate
-          onSave={() => {
-            setDenied(false);
-            setDismissed(true);
-          }}
-        />
-      ) : null}
+      {blocking ? <AuthGate /> : null}
     </div>
   );
 }

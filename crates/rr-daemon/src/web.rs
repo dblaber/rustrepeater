@@ -35,7 +35,7 @@ mod snoop_api;
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -394,9 +394,13 @@ pub fn router(api: Arc<Api>) -> Router {
 /// cannot set headers: a URL is what a proxy and an access log record, so the same
 /// password in one is a different exposure than in a header.
 ///
-/// A refusal is `401` + `WWW-Authenticate: Basic`, which is what makes a browser
-/// prompt and tells a script what to send. It never says which half was wrong
-/// beyond what the client already knows it sent.
+/// A refusal is `401` **with no `WWW-Authenticate` header, on purpose.** A
+/// `fetch()` that receives a `Basic` challenge makes the browser open its own
+/// credentials dialog, and this dashboard already has a sign-in surface — so the
+/// operator got two prompts for one password, and the browser's half caches a
+/// credential the page cannot clear. The schemes are still named, in
+/// `x-auth-methods` and in the error text, which is what a script reads.
+/// It never says which half was wrong beyond what the client already knows it sent.
 async fn require_token(
     State(api): State<Arc<Api>>,
     req: axum::extract::Request,
@@ -432,7 +436,10 @@ async fn require_token(
         return if ok {
             next.run(req).await
         } else {
-            unauthorized("the bearer token is not the one this daemon was given")
+            unauthorized(
+                &api,
+                "the bearer token is not the one this daemon was given",
+            )
         };
     }
 
@@ -441,10 +448,14 @@ async fn require_token(
         .or_else(|| upgrading.then(|| query_value(&query, "auth")).flatten());
     if let Some(b64) = basic {
         let Some((user, password)) = decode_basic(&b64) else {
-            return unauthorized("that Basic credential is not base64 of `user:password`");
+            return unauthorized(
+                &api,
+                "that Basic credential is not base64 of `user:password`",
+            );
         };
         if !username_is_admin(&user) {
             return unauthorized(
+                &api,
                 "this API has one account: use `admin` as the user, or leave it empty",
             );
         }
@@ -453,15 +464,18 @@ async fn require_token(
         return if api.admin.verify(&password) {
             next.run(req).await
         } else {
-            unauthorized("the admin password is not the one this daemon has")
+            unauthorized(&api, "the admin password is not the one this daemon has")
         };
     }
 
-    unauthorized(if api.token.is_some() {
-        "no credential: send Authorization: Bearer <token>, or the admin password as Basic"
-    } else {
-        "no credential: this daemon asks for its admin password (Basic auth)"
-    })
+    unauthorized(
+        &api,
+        if api.token.is_some() {
+            "no credential: send Authorization: Bearer <token>, or the admin password as Basic"
+        } else {
+            "no credential: this daemon asks for its admin password (Basic auth)"
+        },
+    )
 }
 
 /// The single account this API has: `admin`, or empty (what `curl -u :hunter2`
@@ -502,8 +516,23 @@ fn decode_basic(b64: &str) -> Option<(String, String)> {
 }
 
 /// The `401` every refusal shares: the same envelope shape as the rest of the API,
-/// plus the challenge header a browser needs to show its prompt.
-fn unauthorized(reason: &str) -> Response {
+/// plus `x-auth-methods` naming the schemes **this** listener can check.
+///
+/// Deliberately no `WWW-Authenticate` (see [`require_token`]): a challenge is what
+/// makes a browser open its own credentials dialog, and this daemon already ships
+/// a sign-in surface. A machine client does not need the challenge either — the
+/// schemes are in the header and in the error text, and `/openapi.json` declares
+/// the same list.
+fn unauthorized(api: &Api, reason: &str) -> Response {
+    let methods = auth_method_list(api);
+    let mut headers = HeaderMap::new();
+    if !methods.is_empty() {
+        // A listener that arms nothing never reaches this function, so the value
+        // is always at least one scheme name — plain ASCII either way.
+        if let Ok(value) = HeaderValue::from_str(&methods.join(", ")) {
+            headers.insert(HeaderName::from_static("x-auth-methods"), value);
+        }
+    }
     (
         StatusCode::UNAUTHORIZED,
         [
@@ -520,6 +549,19 @@ fn unauthorized(reason: &str) -> Response {
         Json(json!({"ok": false, "error": reason})),
     )
         .into_response()
+}
+
+/// The schemes this listener holds: `["Bearer", "Basic"]`, `["Basic"]`, or empty
+/// when nothing is armed. Derived from the same claims `/openapi.json` publishes,
+/// so the two cannot disagree about which doors exist.
+fn auth_method_list(api: &Api) -> Vec<&'static str> {
+    api.credential_claims()
+        .iter()
+        .map(|c| match c {
+            openapi::Credential::Bearer => "Bearer",
+            openapi::Credential::Basic => "Basic",
+        })
+        .collect()
 }
 
 /// Constant-time compare: the token is a secret, and `==` on bytes leaks how
@@ -628,7 +670,10 @@ async fn index(
         } else {
             "run"
         },
-        "authenticated": api.token.is_some(),
+        // Either credential opens the API, so either one makes this true — the
+        // same rule `config_api::summary` states, and the same token-only mistake
+        // it records making: a password-guarded listener is not an open one.
+        "authenticated": api.asks_for_something(),
         "routes": routes,
         "openapi": "/openapi.json",
     }))
@@ -1171,16 +1216,24 @@ admin_password_hash = "{hash}"
             let res = with_auth(a.clone(), "/api/status", &basic(user, "panel-open")).await;
             assert_eq!(res.status(), StatusCode::OK, "user {user:?}");
         }
-        // The 401 challenges, so a browser gets the sign-in box.
+        // A refusal never challenges: `WWW-Authenticate: Basic` is what makes a
+        // browser open its own credentials dialog on top of this daemon's sign-in
+        // page, which is the double prompt the operator reported. The schemes are
+        // still named for a client that wants to know what to send.
         let res = with_auth(a.clone(), "/api/status", &basic("admin", "wrong")).await;
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            res.headers().get(header::WWW_AUTHENTICATE).is_none(),
+            "a challenge would pop the browser's own auth box"
+        );
         assert_eq!(
             res.headers()
-                .get(header::WWW_AUTHENTICATE)
+                .get("x-auth-methods")
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "Basic realm=\"rustrepeater\", charset=\"UTF-8\""
+            "Basic",
+            "this listener holds a password and nothing else"
         );
         // A bearer token this listener was never given does not open it either.
         let (status, _) = header_get(a.clone(), "/api/status", "authorization", "Bearer x").await;
@@ -1224,10 +1277,11 @@ admin_password_hash = "{hash}"
         // Bearer still works, because curl and the websocket client still use it.
         let (status, _) = header_get(a.clone(), "/api/status", "authorization", "Bearer tok").await;
         assert_eq!(status, StatusCode::OK);
-        // So does the password, and the password is what a browser is prompted for.
+        // So does the password, offered by the page — not by a browser prompt.
         let res = with_auth(a.clone(), "/api/status", &basic("admin", "panel-open")).await;
         assert_eq!(res.status(), StatusCode::OK);
-        // Neither one is nothing: the challenge names both schemes.
+        // Neither one is nothing: the refusal names both schemes, and challenges
+        // with neither.
         let res = router(a.clone())
             .oneshot(
                 Request::builder()
@@ -1244,8 +1298,9 @@ admin_password_hash = "{hash}"
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "Basic, Bearer"
+            "Bearer, Basic"
         );
+        assert!(res.headers().get(header::WWW_AUTHENTICATE).is_none());
         // A listener with no credential answers, and ignores one that is offered:
         // it has nothing to compare it against, and refusing would be a lie about
         // having authenticated the caller. `Web::open_api_note` is what tells the

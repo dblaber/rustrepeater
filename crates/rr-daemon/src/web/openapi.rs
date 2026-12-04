@@ -37,6 +37,23 @@ pub fn doc(claims: &[Credential]) -> Value {
         },
         "required": ["ok", "error"]
     });
+    // A refusal of the credential adds one thing to the ordinary error body: the
+    // schemes this listener would accept. It has to be in the body because the
+    // response deliberately carries no `WWW-Authenticate` challenge (see the
+    // `Unauthorized` description below) — a challenge is what makes a browser
+    // open its own credentials dialog on top of this daemon's sign-in page.
+    let unauthorized = json!({
+        "allOf": [error.clone(), {
+            "type": "object",
+            "properties": {
+                "auth_methods": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["Bearer", "Basic"]},
+                    "description": "The schemes this listener can check, also sent as the `x-auth-methods` header. Empty only for a listener that arms no credential, which never refuses."
+                }
+            }
+        }]
+    });
     let ok = |data: Value| {
         json!({
             "type": "object",
@@ -1285,8 +1302,8 @@ pub fn doc(claims: &[Credential]) -> Value {
         "schemas": schemas,
         "responses": {
             "Unauthorized": {
-                "description": "No credential, or the one presented is not the one this daemon has. Answers with `WWW-Authenticate: Basic`.",
-                "content": {"application/json": {"schema": error}}
+                "description": "No credential, or the one presented is not the one this daemon has. Names the schemes it would accept in `x-auth-methods` and in `auth_methods`, and sends **no** `WWW-Authenticate`: a challenge makes a browser open its own credentials dialog on top of this daemon's sign-in page, and the page already has one.",
+                "content": {"application/json": {"schema": unauthorized}}
             }
         },
         "securitySchemes": schemes

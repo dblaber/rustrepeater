@@ -54,7 +54,15 @@ const EVENT_CAP = 1000;
 const Ctx = createContext<EventsApi | null>(null);
 
 export function EventsProvider({ children }: { children: ReactNode }) {
-  const { token } = useToken();
+  const auth = useToken();
+  const { token } = auth;
+  // The seed and the handshake are keyed on the credential actually put on the
+  // wire, not on the bearer token alone: a daemon guarded only by
+  // `[web] admin_password_hash` has no token, so keying on `token` left this
+  // loop never restarting when the operator signed in with the password — the
+  // page unlocked and its live stream stayed dead. `auth.header()` is exactly
+  // what `api.ts` sends, so this changes when that changes.
+  const credential = auth.header() ?? (token ? `Bearer ${token}` : null);
   const [status, setStatus] = useState<ConnStatus>("connecting");
   const [hello, setHello] = useState<Hello | null>(null);
   const [events, setEvents] = useState<LogEvent[]>([]);
@@ -111,7 +119,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
     } catch {
       if (alive.current) setStatus("offline");
     }
-  }, [token, merge, asHistory]);
+  }, [credential, merge, asHistory]);
 
   const connect = useCallback(() => {
     if (!alive.current || unauthorized.current) return;
@@ -172,11 +180,12 @@ export function EventsProvider({ children }: { children: ReactNode }) {
     ws.onerror = () => {
       setStatus("offline");
     };
-  }, [token, merge, resync, asHistory]);
+  }, [credential, merge, resync, asHistory]);
 
-  // A 401 anywhere (seed, poll, WS) means the token is not accepted. Tear the
-  // loop down — the shell renders the gate from the same event. The token
-  // effect re-runs with the corrected token and re-seeds from scratch.
+  // A refusal anywhere (seed, poll, WS) means the credential on the wire is not
+  // the one this daemon has. Tear the loop down — the shell renders the gate from
+  // the same store flag. The `credential` effect re-runs with the corrected one
+  // and re-seeds from scratch.
   useEffect(() => {
     const fire = () => {
       unauthorized.current = true;
@@ -219,7 +228,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [token, connect, merge, asHistory]);
+  }, [credential, connect, merge, asHistory]);
 
   const clear = useCallback(() => {
     bufferRef.current = [];

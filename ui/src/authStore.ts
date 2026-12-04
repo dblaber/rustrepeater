@@ -20,12 +20,16 @@
  * A WebSocket handshake cannot set a header, so the same two credentials go as
  * query parameters (`?token=`, `?auth=`), which the daemon honours **only on an
  * upgrade request** — a URL gets logged, an `Authorization` header does not.
+ *
+ * The gate this store drives is the only sign-in surface: the daemon answers a
+ * refusal with `401` and **no** `WWW-Authenticate`, so the browser never opens its
+ * own credentials box first and leaves the page asking again (fact 47).
  */
 
 const TOKEN_KEY = "rustrepeater.token";
 const BASIC_KEY = "rustrepeater.auth";
 
-/** Fired when the daemon answers 401: the shell shows the gate. */
+/** Fired when the daemon refuses the credential this store holds. */
 export const UNAUTHORIZED = "rr:unauthorized";
 
 let token: string | null = read(TOKEN_KEY, "local");
@@ -80,12 +84,8 @@ export interface AuthApi {
   token: string | null;
   /** Whether the daemon asks for a credential: `null` until measured. */
   needed: () => boolean | null;
-  /** Forget what this browser holds and close the gate. */
-  dismiss: () => void;
   /** Whether a Basic credential is held; never the password itself. */
   hasPassword: boolean;
-  /** What the browser will send: `"basic"` | `"token"` | `null`. */
-  kind: () => "basic" | "token" | null;
   /** Whether any credential is held at all. */
   hasCredential: () => boolean;
   /** Whether the daemon refused the credential we hold. */
@@ -109,11 +109,6 @@ export const auth: AuthApi = {
     return basic !== null;
   },
   needed: () => needed,
-  dismiss: () => {
-    denied = false;
-    notify();
-  },
-  kind: () => (basic ? "basic" : token ? "token" : null),
   hasCredential: () => basic !== null || token !== null,
   isDenied: () => denied,
   setToken: (t: string) => {
@@ -135,13 +130,14 @@ export const auth: AuthApi = {
     basic = null;
     keep(TOKEN_KEY, null, "local");
     keep(BASIC_KEY, null, "session");
+    // The next request will be refused, and the operator just asked to be
+    // locked out: show the gate now rather than when a poll finds out. A
+    // listener that arms no credential still will not block (`gateOpen` asks
+    // `needed` first), so this cannot re-create the doorless modal.
+    denied = true;
     notify();
   },
-  header: () => {
-    if (basic) return `Basic ${basic}`;
-    if (token) return `Bearer ${token}`;
-    return null;
-  },
+  header: currentHeader,
   query: () => {
     if (basic) return `auth=${encodeURIComponent(basic)}`;
     if (token) return `token=${encodeURIComponent(token)}`;
@@ -170,30 +166,56 @@ export function observeNeeded(wants: boolean) {
   notify();
 }
 
-/** The shell's gate condition, in one place: the daemon asks for a credential
- * (`needed !== false`), nothing valid is held, or a stored one was refused. A
- * daemon that answered `authenticated: false` never shows the gate — there is
- * nothing it could accept. */
+/** The shell's gate condition, in one place: **the daemon refused us.**
+ *
+ * It used to be "the daemon asks for a credential and this browser holds none",
+ * which put a second sign-in on top of a session that was already working — a
+ * browser that had cached an HTTP Basic credential answered every request, and
+ * the page still blocked, because the credential was in the browser and not in
+ * this store. A refusal is the fact that matters, and `noteUnauthorized` is the
+ * only thing that states it: a fresh visitor to a guarded daemon gets a 401 from
+ * the first poll and the gate with it, one prompt later.
+ *
+ * A daemon that answered `authenticated: false` never blocks — there is nothing
+ * it could accept, and the modal had no door. */
 export function gateOpen(api: AuthApi): boolean {
-  if (api.isDenied()) return true;
-  const wants = api.needed();
-  // Unmeasured is not "yes": the shell asks the daemon once and only then blocks.
-  // A modal rendered before the answer is the wall this round removed.
-  if (wants === null) return false;
-  if (!wants) return false;
-  return !api.hasCredential();
+  if (api.needed() === false) return false;
+  return api.isDenied();
 }
 
-/** Record that the daemon said no, and let the shell know. `needed` is left
- * alone: a refusal proves a credential was checked, which is `true`; an ignored
- * header (a listener with nothing armed) proves nothing. */
-export function noteUnauthorized() {
+/** The `Authorization` value this store would put on a request right now, or
+ * null when it holds nothing. One definition, because a refusal has to be
+ * compared against exactly what was sent. */
+function currentHeader(): string | null {
+  if (basic) return `Basic ${basic}`;
+  if (token) return `Bearer ${token}`;
+  return null;
+}
+
+/**
+ * Record that the daemon said no, and let the shell know.
+ *
+ * `offered` is the credential the refusing request actually carried (`null` for
+ * "sent none"). It matters because a refusal is a statement about *that*
+ * credential: correct a wrong password and a poll already in flight still
+ * carries the old one, and its late 401 used to reopen the gate the good
+ * password had just closed — a page that would not unlock no matter what was
+ * typed. A refusal of a credential this store no longer holds describes a dead
+ * request, not this session, so it is dropped. Called with no argument (a
+ * stream that cannot say what it sent), the refusal stands.
+ *
+ * `needed` is left alone either way: a refusal proves a credential was checked,
+ * which is `true`; an ignored header (a listener with nothing armed) proves
+ * nothing.
+ */
+export function noteUnauthorized(offered?: string | null) {
+  if (offered !== undefined && offered !== currentHeader()) return;
   denied = true;
+  // React learns through the subscription every other credential change uses,
+  // so the gate stays a property of the store rather than of whichever component
+  // happened to be listening below.
+  notify();
+  // The live stream needs the event too: it tears its own loop down instead of
+  // retrying a handshake the daemon keeps refusing.
   window.dispatchEvent(new CustomEvent(UNAUTHORIZED));
-}
-
-/** A credential was just stored: the gate closes whether or not the 401 came
- * from this tab's own request. */
-export function clearUnauthorized() {
-  denied = false;
 }

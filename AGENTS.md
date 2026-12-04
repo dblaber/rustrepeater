@@ -45,6 +45,11 @@ file (redacted by key-name substring, and `apply` refuses `409 secret_loss` beca
 that redacted document cannot be round-tripped) — but `Config::validate` now only
 **warns** at startup instead of refusing, because a credential over cleartext
 authenticates without encrypting, so it was never what made a LAN bind safe.
+**A refusal never challenges** (fact 47): `401` carries no `WWW-Authenticate`,
+because a `Basic` challenge makes the browser open its own credentials dialog on
+top of the dashboard's sign-in page — the operator was asked twice for one
+password — and the schemes are named in `x-auth-methods` and the body's
+`auth_methods` instead, which is what a script reads.
 `LogEvent.seq` is a monotonic cursor that survives a restart (`Shared::restore_log`
 restores the tail *and* the counter), which is what `/api/packets?since=` and the
 WS `lag` frame depend on; the WS subscribes **before** reading the backlog so a
@@ -644,11 +649,13 @@ live where their lifetime belongs — the bearer token in `localStorage`
 a closed tab forgets it) — and travel as an `Authorization` header (`Basic` when a
 password is held, else `Bearer`) or as `?auth=`/`?token=` on the WS handshake, same
 origin only; the config editor is a paste-a-candidate-TOML box (never a round-trip of
-the redacted file) and apply answers `restart_required`, never a live reload; the gate
-renders whenever nothing is stored *or* the daemon answered 401, and every 401 maps to
-the same gate — it records the refusal without erasing what the browser holds, because
-a mistyped password must not silently discard a token that used to work, and only
-*Forget credential* drops them. The `/channels` editor
+the redacted file) and apply answers `restart_required`, never a live reload; the
+gate renders on **one** fact — the daemon refused the credential this page sent
+(fact 47) — so a browser that answers for itself is never handed a second sign-in,
+and every refusal maps to the same gate. It records the refusal without erasing
+what the browser holds, because a mistyped password must not silently discard a
+token that used to work; *Forget credential* drops them and shows the gate.
+The `/channels` editor
 asks for a key once (`type="password"`, no autofill, no `localStorage`, cleared
 on submit and unmount) and never renders one back, because no endpoint serves
 one. Tests: none — the
@@ -1785,6 +1792,49 @@ All in PLAN.md §1.3; highlights that bite hardest:
       was the MT air at 906.875, which heard **42 frames** in the same session.
       (The MeshCore control at 910.525 heard nothing in its 100 s — fact 21: that
       is the net being quiet, not the receiver being deaf.)
+
+47. **A `WWW-Authenticate` challenge is a second login screen** (2026-12-03, the
+    operator's "I get a browser basic auth box and then the page asks after").
+    `web::unauthorized` used to answer every `/api/*` refusal with
+    `WWW-Authenticate: Basic realm="rustrepeater"`. That is not a hint: a
+    `fetch()` that receives it makes the browser open its **own** credentials
+    dialog, and this dashboard already ships a sign-in page — so the operator
+    entered the password into the browser's box, the page then asked for the same
+    password again (its own store held nothing), and the browser's half cached a
+    credential the page cannot clear. The fix is to **stop challenging**: the
+    daemon still *accepts* Basic a client offers on its own (`curl -u`, a cached
+    credential, a script), it just never *demands* it. The schemes are named in
+    `x-auth-methods` and in the body's `auth_methods`, both derived from
+    `Api::credential_claims()` — the same list `/openapi.json` publishes — so a
+    machine client loses nothing it read before. Two tests pin it (a password-only
+    listener answers `x-auth-methods: Basic` and no challenge; a both-credentials
+    listener answers `Bearer, Basic` and no challenge).
+    The UI half was the other half of the same complaint, and the browser caught
+    two bugs the tests could not:
+    - **The gate keyed on the wrong fact.** `gateOpen` was "the daemon asks for a
+      credential **and** this browser holds none", so a browser that was already
+      answering for itself (a cached Basic credential) got a wall anyway. The gate
+      is now one fact: **the daemon refused us** (`noteUnauthorized`), with the
+      `authenticated: false` exemption kept so a credential-less loopback bench
+      still never shows a doorless modal. A fresh visitor to a guarded daemon gets
+      a 401 from the first poll and the gate with it — one prompt, later.
+    - **A refusal must be attributed to the credential that earned it.** With the
+      gate on "refused", a wrong password followed by the right one stayed locked:
+      a poll still in flight carried the *old* password and its late 401 reopened
+      the gate. `noteUnauthorized(offered)` now ignores a refusal of a credential
+      the store no longer holds (`api.ts` passes what it sent). Verified in a real
+      browser: gate → wrong password → gate still → right password → unlocked and
+      `live` → *Forget credential* → gate again.
+    - **The live stream keyed on `token` alone**, so a daemon guarded only by
+      `[web] admin_password_hash` (no token exists) unlocked the page and left the
+      event stream dead — the sidebar sat on `reconnecting` forever. `useEvents`
+      now keys seed + handshake on `auth.header()`, the credential actually put on
+      the wire. Verified against a password-only daemon: sign in with the password
+      alone and the dot goes `live`.
+    `auth.dismiss()` ("close the gate while holding nothing") and `AuthApi.kind()`
+    are deleted: the first contradicts a refusal-based gate, the second had no
+    caller. `auth.forget()` sets the refusal itself, because the next request will
+    earn one and the operator just asked to be locked out.
 
 ## The operator round of 2026-11-29 (five features)
 

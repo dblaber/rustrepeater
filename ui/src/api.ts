@@ -53,11 +53,12 @@ async function raw(path: string, init: RequestInit, token: string | null): Promi
   let json: unknown = null;
   try { json = JSON.parse(text); } catch { /* HTML body or plain text */ }
   if (res.status === 401) {
-    // Any page can be the one that finds out. The shell listens and offers the
-    // gate instead of a silent empty screen. `noteUnauthorized` also records it
-    // in the store, so the gate appears even when the 401 came from a request a
-    // background poll made after the credential stopped working.
-    noteUnauthorized();
+    // Any page can be the one that finds out. The store records the refusal
+    // **against the credential this request carried**, and the shell renders the
+    // gate from that fact: a 401 for a credential the store has since replaced
+    // (a poll still in flight when the operator corrects a password) is a dead
+    // request, not a reason to lock the page again.
+    noteUnauthorized(offered);
     throw new ApiError(401, "unauthorized");
   }
   const env = (json as Envelope | null) ?? null;
