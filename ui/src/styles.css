@@ -278,7 +278,11 @@ input:focus-visible {
 .stat .v.red { color: var(--red); }
 .stat .n { color: var(--dim); font-size: 11px; }
 
-.slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; align-items: stretch; }
+/* `minmax(320px, 1fr)` is a floor no 320 px phone can satisfy beside the page
+   gutter: the card's own padding puts the track past the screen. The track is
+   capped at the column width it may not exceed, so a 320 px card cannot force
+   a sideways scroll below ~360 px. */
+.slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 16px; align-items: stretch; }
 .slot { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .slot-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .slot-head .name { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }

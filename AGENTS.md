@@ -862,7 +862,18 @@ navigation finds no shell. Registered after hydration (`registerServiceWorker`,
 `no-cache` with `application/manifest+json` on the manifest (`web/assets.rs`,
 measured: `200`, `manifest+json`, `no-cache`), pinned by two tests — the document
 parses and every icon it names resolves through `serve` with one maskable, and
-both files revalidate. `useInstall()` holds the browser's own
+both files revalidate. (5) **Two grid traps this pass fixed, both of them the same bug in
+different clothes:** a `1fr` track is `minmax(auto, 1fr)` and its automatic
+minimum is the track's *min-content*, so five tab labels and a 320 px slot card
+both pushed the document 16 px sideways at 320 px. The tab bar's
+`grid-auto-columns` is `minmax(0, 1fr)` and `.slot-grid`'s floor is
+`minmax(min(320px, 100%), 1fr)`; a full-width sweep over `/` `/events` `/snoop`
+`/scan` `/metrics` `/nodes` `/map` `/tx` `/slots` `/channels` `/config` at
+320/360/390 px now measures `scrollWidth == clientWidth` everywhere (it found
+`/` at 320 px before the fix: 336 vs 320). Re-tapping the **lit** tab scrolls to
+the top of its page — the scroller is asked for, not named (`.main` on a desk,
+the document on a phone).
+`useInstall()` holds the browser's own
 `beforeinstallprompt` open for one button in the sheet and the sidebar foot; the
 page never invents an install promise. Safari's route (Share ▸ Add to Home Screen
 / File ▸ Add to Dock) and the hard gate — **a service worker is refused on plain
