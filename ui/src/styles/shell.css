@@ -364,6 +364,18 @@
 
   /* Metrics / noise windows: one row of equal segments instead of a wrapped
      cluster with one button on a line of its own. */
+
+  /* The metrics page's four tiles are a *summary*, not six unrelated counters:
+     one per row made four ~110 px cards over four screenfuls of scrolling for
+     four numbers. At phone width they are a 2×2 rail of compact cards — the
+     same shape the desktop's four-across rail has, just wrapped. */
+  .stat-grid.four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .stat-grid.four .stat { padding: 12px; gap: 2px; }
+  .stat-grid.four .stat .v { font-size: 19px; }
+  .stat-grid.four .stat .n { font-size: 10.5px; }
   .window-pick { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); width: 100%; }
   .window-pick .btn { justify-content: center; padding-inline: 4px; }
 
