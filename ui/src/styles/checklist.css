@@ -166,26 +166,38 @@
 }
 
 @media (max-width: 620px) {
-  /* Title and sentence span the row; the action word drops under them with the
-     arrow, and the step disc stays in its own column. */
+  /* Row 1 is the disc, the title, the action word and the arrow; the sentence
+     spans beneath both. The step's status is then on the title's own line — a
+     "Done" under a three-line sentence reads as a different paragraph, not as
+     the row's verdict. `display: contents` promotes the title and sentence out
+     of their wrapper so they can sit in different grid rows; the markup and its
+     semantics are unchanged. */
   .fr-row {
-    grid-template-columns: 24px minmax(0, 1fr) 13px;
-    row-gap: 2px;
+    grid-template-columns: 24px minmax(0, 1fr) auto 13px;
+    grid-template-areas:
+      "n title what arrow"
+      "n desc desc desc";
+    align-items: start;
+    row-gap: 3px;
+    column-gap: 10px;
   }
 
-  .fr-what {
-    grid-column: 2;
-    grid-row: 2;
-    justify-self: start;
-    font-size: 12.5px;
+  .fr-step.done .fr-row {
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "n title what"
+      "n desc desc";
   }
 
-  .fr-row svg {
-    grid-column: 3;
-    grid-row: 1 / span 2;
-  }
+  .fr-body { display: contents; }
+  .fr-body b { grid-area: title; align-self: center; }
+  .fr-p { grid-area: desc; margin: 0; }
+  .fr-what { grid-area: what; align-self: center; }
+  .fr-row > svg { grid-area: arrow; align-self: center; }
+  .fr-n { grid-area: n; }
 
   .fr-dots {
     display: none;
   }
 }
+
