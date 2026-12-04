@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import type { Route } from "../router";
 import { NAV } from "../nav";
 import { RunControls } from "./RunControls";
-import { InstallApp, ForgetCredential } from "./InstallApp";
+import { InstallApp, Logout } from "./InstallApp";
 import { useToken } from "../context/TokenContext";
 import { useMedia } from "../hooks/useMedia";
 
@@ -96,12 +96,11 @@ export function MoreSheet({
             ))}
           </nav>
 
-          <div className="sheet-sep" role="presentation" />
-          {phone ? <RunControls onQueued={onClose} /> : null}
+          {phone ? <RunControls onQueued={onClose} destructive /> : null}
           <div className="sheet-sep" role="presentation" />
           <InstallApp variant="sheet" />
           <div className="sheet-foot">
-            <ForgetCredential auth={auth} />
+            <Logout auth={auth} />
           </div>
         </div>
       </div>

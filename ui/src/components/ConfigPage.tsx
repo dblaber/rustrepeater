@@ -7,6 +7,7 @@ import { MqttPanel } from "./MqttPanel";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
 import "../styles/config.css";
+import { RunControls } from "./RunControls";
 
 interface EffectivePlan {
   device: { name?: string; node_id?: string | null };
@@ -170,6 +171,12 @@ export function ConfigPage() {
           </span>
           {eff.fabric ? <span className="badge violet">fabric</span> : null}
         </div>
+        {/* Ending the run lives on this page, not in the sidebar: the page that
+            owns the config owns the process behind it. The mode switch stays in
+            the sidebar for every page; only the destructive half moved. The
+            card is the component's own chrome (border, surface, full-width
+            buttons), so it is not nested in the head's flex row. */}
+        <RunControls destructive />
       </PageTitle>
 
 

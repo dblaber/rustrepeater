@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Download, LogOut } from "lucide-react";
 import { installPrompt, useInstall } from "../pwa";
 import type { AuthApi } from "../authStore";
@@ -79,19 +80,30 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
   );
 }
 
-/** The credential line, identical in both places the shell shows it. */
-export function ForgetCredential({ auth }: { auth: AuthApi }) {
+/**
+ * The credential line: **Logout** — drop what this browser holds and the gate
+ * comes back on the next refusal. It used to read "Forget credential", which
+ * named the mechanism instead of the act, and it used to live in the sidebar's
+ * constant chrome: a credential is a property of the *browser*, so the control
+ * belongs where a session's end belongs, not above every page.
+ *
+ * It renders nothing when the browser holds nothing, because a logout button
+ * with nothing to log out of is a lie.
+ */
+export function Logout({ auth }: { auth: AuthApi }) {
+  const [, setTick] = useState(0);
+  useEffect(() => auth.subscribe(() => setTick((n) => n + 1)), [auth]);
   if (!auth.hasCredential()) return null;
   return (
     <button
       type="button"
       className="btn sm ghost"
       style={{ justifyContent: "flex-start" }}
-      title="Forget the credential this browser holds"
+      title="Log out: drop the credential this browser holds and sign in again"
       onClick={() => auth.forget()}
     >
       <LogOut size={13} />
-      Forget credential
+      Logout
     </button>
   );
 }

@@ -7,14 +7,19 @@ import { useToken } from "../context/TokenContext";
 import "../styles/run.css";
 
 /**
- * The sidebar's run controls: what this process is doing, one button to change
- * mode, one to stop it.
+ * The sidebar's run control: one badge that names what this process is doing,
+ * one button that changes the mode, and — when `destructive` — the stop.
  *
- * Why it lives in the sidebar at all: mode and shutdown are properties of the
- * *run*, not of a page. The shutdown button used to sit in the Transmit page's
- * right column, which made ending the daemon a control of a page about sending
- * one message — and put it out of reach while reading the event log, which is
- * exactly when an operator wants it.
+ * Why it lives in the sidebar at all: mode is a property of the *run*, not of a
+ * page. The shutdown button used to sit in the Transmit page's right column,
+ * which made ending the daemon a control of a page about sending one message.
+ * It has since moved out of the sidebar's constant chrome into the two pages
+ * that own a run's end (`destructive`): Config and Overview. The mode switch
+ * stays everywhere, because it is the one action an operator takes mid-read.
+ *
+ * The badge carries the mode word itself — `RELAYING`, `MONITORING`,
+ * `SCANNING` — and the card prints no explanatory sentence: the word is the
+ * fact, and a clause under it was the crowding. Tooltips carry the nuance.
  *
  * Both writes are the daemon's **parked requests**, never this page's actions:
  * the scan loop owns the radio, leaves at the top of its next iteration
@@ -45,7 +50,7 @@ interface Pending {
 /** `onQueued` fires once a switch/restart/stop request has actually been parked
  *  by the daemon. The More sheet closes itself with it: a phone reader's next
  *  useful surface is the page the mode now shows, not a menu over it. */
-export function RunControls({ onQueued }: { onQueued?: () => void } = {}) {
+export function RunControls({ onQueued, destructive = false }: { onQueued?: () => void; destructive?: boolean } = {}) {
   const { token } = useToken();
   const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status", token), 4000, [token]);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -173,7 +178,19 @@ export function RunControls({ onQueued }: { onQueued?: () => void } = {}) {
       ? error
         ? "no answer"
         : "…"
-      : mode;
+      : mode === "run"
+        ? "relaying"
+        : mode === "monitor"
+          ? "monitoring"
+          : "scanning";
+  const modeTitle =
+    mode === "monitor"
+      ? "Monitor only — decodes, never transmits."
+      : mode === "survey"
+        ? "Scanning; relaying is off until the window closes."
+        : mode === "run"
+          ? "Relaying — a heard frame can leave by another slot."
+          : "Waiting for the daemon's first answer…";
 
   const canSwitch = pending === null && busy === null;
   const toRelay = mode === "monitor";
@@ -183,21 +200,13 @@ export function RunControls({ onQueued }: { onQueued?: () => void } = {}) {
     <div className="run-card">
       <div className="run-head">
         <span className="run-k">Run</span>
-        <span className={`badge ${mode === "monitor" ? "amber" : mode === "survey" ? "violet" : mode === "run" ? "teal" : "dim"}`}>
+        <span
+          className={`badge ${mode === "monitor" ? "amber" : mode === "survey" ? "violet" : mode === "run" ? "teal" : "dim"}`}
+          title={modeTitle}
+        >
           {label}
         </span>
       </div>
-      <p className="run-say">
-        {mode === "monitor"
-          ? "Monitor only — decodes, never transmits."
-          : mode === "survey"
-            ? "Scanning; relaying is off until the window closes."
-            : mode === "run"
-              ? "Relaying — a heard frame can leave by another slot."
-              : error
-                ? error.message
-                : "Waiting for the daemon’s first answer…"}
-      </p>
 
       <button
         type="button"
@@ -238,7 +247,7 @@ export function RunControls({ onQueued }: { onQueued?: () => void } = {}) {
             Cancel
           </button>
         </div>
-      ) : armed ? (
+      ) : destructive && armed ? (
         <div className="run-confirm">
           <button type="button" className="btn sm danger" disabled={busy !== null} onClick={() => void shutdown()}>
             {busy === "stop" ? <Loader2 size={13} className="spin" /> : <Power size={13} />}
@@ -261,10 +270,12 @@ export function RunControls({ onQueued }: { onQueued?: () => void } = {}) {
             <RefreshCw size={13} />
             Restart daemon…
           </button>
-          <button type="button" className="btn sm ghost run-btn" onClick={() => setArmed(true)} disabled={busy !== null}>
-            <Power size={13} />
-            Stop daemon…
-          </button>
+          {destructive ? (
+            <button type="button" className="btn sm ghost run-btn" onClick={() => setArmed(true)} disabled={busy !== null}>
+              <Power size={13} />
+              Stop daemon…
+            </button>
+          ) : null}
         </>
       )}
 

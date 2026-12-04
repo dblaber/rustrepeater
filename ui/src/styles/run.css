@@ -1,9 +1,11 @@
 /* The sidebar's run card (components/RunControls.tsx).
  *
- * It sits under the nav and above the connection line, so the two facts an
- * operator reaches for on every page — what mode is running, how to end it —
- * are one click away from wherever they are. Everything here is `run-`-prefixed:
- * the shared sheet's single-word classes are global.
+ * It sits under the nav and above the live strip, so the mode is one click away
+ * from wherever the reader is. Ending the run is *not* here any more: the stop
+ * moved to the two pages that own it (Config, Overview) and the More sheet,
+ * because a constant chrome button for a destructive action was the crowding.
+ * Everything here is `run-`-prefixed: the shared sheet's single-word classes are
+ * global.
  */
 
 .run-card {
@@ -31,15 +33,25 @@
   color: var(--dim);
 }
 
-/* Two lines at most: the mode's cost, not a paragraph. 34 ch forced three lines
-   in a 132 px column, so the block is sized to the card and the copy is one
-   clause per mode. */
-.run-say {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--muted);
-  max-width: none;
+
+/* On a page (Overview, Config) the card is the head's control cluster, not the
+   sidebar's column: it sits inline with the badges, takes its natural width and
+   lays its buttons out in a row, so the head stays one line. */
+.page-head .run-card {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  width: auto;
+}
+.page-head .run-card .run-btn { width: auto; }
+.page-head .run-card .run-confirm { flex-wrap: nowrap; }
+.page-head .run-card .run-note { display: none; }
+
+@media (max-width: 760px) {
+  /* A phone head has no room for a third cluster: the page's copy of the card
+     steps aside and the More sheet carries the stop. */
+  .page-head .run-card { display: none; }
 }
 
 /* One full-width button per action so the card reads as a short stack. */

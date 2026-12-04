@@ -4,6 +4,7 @@ import { SlotCard } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
 import { IdentityCard } from "./IdentityCard";
 import { FirstRun } from "./FirstRun";
+import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
 import { get, type BusView, type Effective, type Status } from "../api";
@@ -62,11 +63,16 @@ export function Dashboard() {
         title="Overview"
         summary={
           <>
-            {data.radio} · {data.monitor ? "monitor (RX only)" : "relay run"} · up{" "}
+            {data.radio} · {data.mode === "survey" ? "scanning" : data.monitor ? "monitoring" : "relaying"} · up{" "}
             {uptime(data.started, now)}
           </>
         }
-      />
+      >
+        {/* The run's end lives on the two pages that own it; the sidebar keeps
+            only the mode switch and the live numbers. `destructive` is the flag
+            that adds the Stop button to the shared run card. */}
+        <RunControls destructive />
+      </PageTitle>
 
       <FirstRun />
 

@@ -536,7 +536,7 @@ Four operator-read defects, all in the same card and the same control vocabulary
 | help glyphs "floating" | every card-level disclosure is a **word** (`About this card`, `About these numbers`, `How this works`) in a bordered 32 px row with a `+`/`−` marker — the bare `?` that sat on its own line under a value is not used anywhere any more; the page head keeps a disc but adds the word `Help` beside it |
 | noise lines unreadable | the brief is a six-column table (`Slot · Floor · Gap · Frames · Use · Floor spread`) with `table-layout: fixed`, a numeric column flush right, and the spark filling its cell — the four-fact run-on sentence was what made the card feel like loose whitespace |
 | "Full panel" wording | the footer link is **See more →** and `About these numbers` folded into the card's one disclosure |
-| "admin password in this tab" | the sidebar footer no longer restates the credential kind (kind is in the gate and the sidebar's own *Forget credential*); `held:` in the gate says **admin password** without the tab clause |
+| "admin password in this tab" | the sidebar footer no longer restates the credential kind (kind is in the gate and the footer's own *Logout*); `held:` in the gate says **admin password** without the tab clause |
 
 Two content fixes the pass found, not cosmetic: the published-default-keys table
 rendered both "what it can open" descriptions **in uppercase** (the sentence was

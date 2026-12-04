@@ -654,7 +654,7 @@ gate renders on **one** fact — the daemon refused the credential this page sen
 (fact 47) — so a browser that answers for itself is never handed a second sign-in,
 and every refusal maps to the same gate. It records the refusal without erasing
 what the browser holds, because a mistyped password must not silently discard a
-token that used to work; *Forget credential* drops them and shows the gate.
+token that used to work; *Logout* drops them and shows the gate.
 The `/channels` editor
 asks for a key once (`type="password"`, no autofill, no `localStorage`, cleared
 on submit and unmount) and never renders one back, because no endpoint serves
@@ -710,6 +710,25 @@ proved a bug this round exposed: `web/config_api.rs::summary()` hardcoded
 run. `summary(cfg)` is a *file* view and cannot know the mode, so the run fact is
 set by the handlers (`effective_payload`, `get_config`) from `Shared` as
 `run_mode` (`run|monitor|survey`) and the derived `monitor_only`.
+
+**The sidebar slimmed to three things (2026-12-04, operator ask: "too crowded,
+needs scrolling").** (1) The run card prints **no sentence**: the badge is the
+mode word — `RELAYING` / `MONITORING` / `SCANNING` (was `run`/`monitor`/`survey`)
+— and the explanatory clause moved to its `title`. (2) **Stop daemon left the
+sidebar** for the two pages that own a run: Overview and Config render
+`<RunControls destructive />` in their page head, and the More sheet keeps the
+destructive copy for phones (`.page-head .run-card` is `display: none` under
+760 px). The mode switch and Restart stay everywhere. (3) **`Forget credential`
+is `Logout`** (`InstallApp.tsx::Logout`, formerly `ForgetCredential`): it
+subscribes to the auth store so it appears the moment a credential is held and
+disappears when it is dropped, instead of rendering a dead button. (4) The
+**live metrics strip** (`SidebarMetrics.tsx`, `styles/sidebar-metrics.css`) is
+`/api/status` (5 s) + `/api/noise` (10 s) in the columns convention: six
+counters on one wrapped line of `term value` chips (`RX`, `MT/MC`, `TX`, `CRC`,
+`Duty`, `Nodes`) rather than six rows, then a per-slot `floor / gap / use` table
+with the slot name as the row header and every unmeasured value an em dash. It
+is **hidden under 1200 px** — a narrow window has neither the width nor the
+vertical room, and `/metrics` carries the same numbers.
 
 **First run is a checklist, not a wall (2026-12-03).** `FirstRun.tsx` reads
 `/api/config/effective` and shows three steps — arm a channel key, set the scan
@@ -840,8 +859,9 @@ the four tabs lights More, which is also the "where am I" answer.
 window. The active tab is a word at full weight **and** a rule above the glyph —
 never tint alone.
 (3) **The More sheet** (`components/MoreSheet.tsx`): every section as a
-two-column grid of 46 px cells, then `RunControls`, then the install block, then
-the credential line. A run action parked from the sheet closes it (`onQueued`),
+two-column grid of 46 px cells, then `RunControls destructive` (the sheet is the
+phone's only Stop), then the install block, then **Logout**. A run action parked
+from the sheet closes it (`onQueued`),
 and closing returns focus to the control that opened it. `role="dialog"`/`aria-modal` over a scrim — the auth gate and
 the packet viewer already use that shape, so this is a third user of one
 convention, not a second one. Escape and the backdrop close it, `body.sheet-open`
@@ -1889,7 +1909,7 @@ All in PLAN.md §1.3; highlights that bite hardest:
       the gate. `noteUnauthorized(offered)` now ignores a refusal of a credential
       the store no longer holds (`api.ts` passes what it sent). Verified in a real
       browser: gate → wrong password → gate still → right password → unlocked and
-      `live` → *Forget credential* → gate again.
+      `live` → *Logout* → gate again.
     - **The live stream keyed on `token` alone**, so a daemon guarded only by
       `[web] admin_password_hash` (no token exists) unlocked the page and left the
       event stream dead — the sidebar sat on `reconnecting` forever. `useEvents`
@@ -2208,6 +2228,14 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   `./target/release/rustrepeater passwd config/bench-hw.toml --password <pw>`
   (the old Argon2 hash is not invertible; restart again to apply it) and tell
   the operator the new one.
+- **The sidebar is not a control panel.** It carries exactly three things: the
+  nav, the run card (mode badge + the mode switch) and the live metrics strip.
+  Destructive run actions (Stop daemon) belong to the pages that own a run —
+  Overview and Config — behind `RunControls destructive`, and a browser
+  credential belongs where a session ends (the foot's **Logout**), not in
+  constant chrome. The run card prints **no explanatory sentence**: the badge
+  says `RELAYING` / `MONITORING` / `SCANNING` and the tooltip carries the clause.
+  The live strip hides under 1200 px — every number it prints is on `/metrics`.
 - Keep `cargo fmt --all` + `cargo clippy --workspace` warning-free.
 - Never gate a commit on `cargo test --workspace | tail` (or `| grep`): a pipeline
   reports the *last* command's status, so a compile error passes the `&&` and lands

@@ -53,10 +53,9 @@
   gap: 8px;
 }
 
-/* The sidebar's foot is a stack of full-width rows (`Forget credential`,
- * `Install app`), so a button that is inline-width among full-width ones was
- * the one that read as a stray. Same shape as the run buttons: full width,
- * label left. */
+/* The sidebar's foot is a stack of full-width rows (`Logout`, `Install app`),
+ * so a button that is inline-width among full-width ones was the one that read
+ * as a stray. Same shape as the run buttons: full width, label left. */
 .sidebar-foot .btn { width: 100%; justify-content: flex-start; }
 
 /* ── Phone: header row over a painted tab bar ─────────────────────────── */
@@ -314,7 +313,6 @@
     background: var(--surface-2);
   }
   .sheet .run-btn { font-size: 13px; }
-  .sheet .run-say { font-size: 12px; }
 
   .sheet .install-row { display: flex; flex-direction: column; gap: 8px; }
   .sheet .install-btn { justify-content: center; }

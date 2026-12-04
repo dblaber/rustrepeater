@@ -20,7 +20,7 @@ import { ConfigPage } from "./components/ConfigPage";
 import { RunControls } from "./components/RunControls";
 import { SidebarMetrics } from "./components/SidebarMetrics";
 import { MoreSheet } from "./components/MoreSheet";
-import { InstallApp, ForgetCredential } from "./components/InstallApp";
+import { InstallApp, Logout } from "./components/InstallApp";
 import { useMedia } from "./hooks/useMedia";
 
 
@@ -266,7 +266,7 @@ function Shell() {
               credential is a re-entry, install is a one-time action, and the
               two never read as one stack. */}
           <InstallApp variant="foot" />
-          <ForgetCredential auth={auth} />
+          <Logout auth={auth} />
         </div>
       </aside>
 

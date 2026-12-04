@@ -7,6 +7,12 @@
  * the per-row floor/gap/use come from the scan loop's own condition rings, one
  * row per slot, so "is this air busy *right now*" is answerable without opening
  * /metrics. Everything absent renders as an em dash, never 0.
+ *
+ * Space is the constraint: this sits under a nav that already scrolls, so the
+ * six counters are one line of `term value` pairs (not six rows), the per-slot
+ * table keeps only the three columns that change minute to minute, and the
+ * whole strip is hidden under 1200 px — a narrow window has neither the width
+ * nor the vertical room, and the pages carry the same numbers.
  */
 import { usePoll } from "../hooks/usePoll";
 import { get, getNoise, type ConditionView, type Status } from "../api";
@@ -23,27 +29,22 @@ export function SidebarMetrics() {
   const s = status.data;
   const stats = s?.stats;
 
-  const rows: Array<{ k: string; v: string; title?: string }> = [];
+  const counters: Array<{ k: string; v: string; title?: string }> = [];
   if (stats) {
-    rows.push({ k: "RX", v: formatNumber(stats.rx), title: "frames heard since the run started" });
-    const mt = stats.rx - stats.mc_raw;
-    rows.push({
-      k: "MT / MC",
-      v: `${formatNumber(mt)} / ${formatNumber(stats.mc_raw)}`,
+    counters.push({ k: "RX", v: formatNumber(stats.rx), title: "frames heard since the run started" });
+    counters.push({
+      k: "MT/MC",
+      v: `${Math.max(0, stats.rx - stats.mc_raw)}/${stats.mc_raw}`,
       title: "Meshtastic / MeshCore frames of the RX count (frames == mt + mc + crc)",
     });
-    rows.push({ k: "TX", v: formatNumber(stats.relayed), title: "relayed frames transmitted since the run started" });
-    rows.push({
-      k: "CRC",
-      v: formatNumber(stats.crc_err),
-      title: "hearings the PHY could not read — counted, never an airframe",
-    });
-    rows.push({
+    counters.push({ k: "TX", v: formatNumber(stats.relayed), title: "relayed frames transmitted since the run started" });
+    counters.push({ k: "CRC", v: formatNumber(stats.crc_err), title: "hearings the PHY could not read — counted, never an airframe" });
+    counters.push({
       k: "Duty",
-      v: `${ms(s?.duty.used_ms ?? 0)} / ${ms(s?.duty.budget_ms ?? 0)}`,
+      v: `${ms(s?.duty.used_ms ?? 0)}/${ms(s?.duty.budget_ms ?? 0)}`,
       title: "TX airtime charged in the current duty window / its budget",
     });
-    rows.push({ k: "Nodes", v: formatNumber(stats.neighbours), title: "neighbours known" });
+    counters.push({ k: "Nodes", v: formatNumber(stats.neighbours), title: "neighbours known" });
   }
 
   return (
@@ -62,20 +63,18 @@ export function SidebarMetrics() {
       {!s ? (
         <p className="side-metrics-na">{status.error ? "no answer" : "reading…"}</p>
       ) : (
-        <table className="side-metrics-table">
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.k} title={r.title}>
-                <th scope="row">{r.k}</th>
-                <td>{r.v}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div className="side-metrics-counters">
+          {counters.map((c) => (
+            <span className="side-counter" key={c.k} title={c.title}>
+              <b className="side-counter-k">{c.k}</b>
+              <b className="side-counter-v">{c.v}</b>
+            </span>
+          ))}
+        </div>
       )}
       {noise.data && noise.data.slots.length > 0 ? (
         <table
-          className="side-metrics-table side-metrics-air"
+          className="side-metrics-table"
           title="per slot, last 5 min: floor dBm / median gap / channel use"
         >
           <tbody>
@@ -84,25 +83,11 @@ export function SidebarMetrics() {
               const gap = typeof row.cadence.median_gap_ms === "number" ? ms(row.cadence.median_gap_ms) : "—";
               const floor = typeof row.noise.floor_dbm === "number" ? `${row.noise.floor_dbm}` : "—";
               return (
-                <tr key={`${row.protocol}-${row.slot}`}>
-                  <th scope="row" title={`${row.slot} · ${row.protocol}`}>
-                    {row.slot}
-                  </th>
-                  <td className={typeof row.noise.floor_dbm === "number" ? "" : "na"} title="floor dBm">
-                    {floor}
-                  </td>
-                  <td
-                    className={typeof row.cadence.median_gap_ms === "number" ? "" : "na"}
-                    title="median gap between heard frames"
-                  >
-                    {gap}
-                  </td>
-                  <td
-                    className={typeof row.usage.busy_pct === "number" ? "" : "na"}
-                    title="channel use — CAD probes busy or aired ÷ watched"
-                  >
-                    {busy}
-                  </td>
+                <tr key={`${row.protocol}-${row.slot}`} title={`${row.slot} · ${row.protocol}`}>
+                  <th scope="row">{row.slot}</th>
+                  <td className={typeof row.noise.floor_dbm === "number" ? "" : "na"}>{floor}</td>
+                  <td className={typeof row.cadence.median_gap_ms === "number" ? "" : "na"}>{gap}</td>
+                  <td className={typeof row.usage.busy_pct === "number" ? "" : "na"}>{busy}</td>
                 </tr>
               );
             })}

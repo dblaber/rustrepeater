@@ -1543,7 +1543,7 @@ on a request that asks to upgrade. Same origin only. The gate has one trigger:
 which put a second sign-in in front of a browser that was already answering for
 itself (see *Authentication*). A refusal records that fact without erasing what
 the browser holds — the gate says what is held (`held: admin password (this tab)
-+ bearer token`) and only the explicit *Forget credential* action drops it, so a
++ bearer token`) and only the explicit *Logout* action drops it, so a
 mistyped password cannot silently throw away a token that used to work. A refusal
 of a credential the page has since replaced (a request still in flight when the
 operator corrects a password) is a dead request and does not re-lock the page.
