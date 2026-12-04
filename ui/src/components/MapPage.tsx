@@ -232,7 +232,8 @@ export function MapPage() {
         title="Map"
         summary={
           <>
-            {d?.direct_rule ?? "The daemon has not answered the rule these nodes were taken under."}{" "}
+            {d?.direct_rule ?? "The daemon has not answered the rule these nodes were taken under."}
+            {" — "}
             {formatNumber(plotted.length)} of {formatNumber(nodes.length)} rows have coordinates.
           </>
         }

@@ -824,6 +824,60 @@ real screen at 900 px:
   is `flex: 1 1 26rem` and `.page-head .sub .mono` is `white-space: nowrap`, because
   a control cluster on the right otherwise squeezed `05:10 PM` into an orphaned
   "PM" line and pushed the Help pill onto a third row.
+**The phone shell and the PWA landed 2026-12-03 (operator ask).** The wrapped rail
+of eleven 44 px nav pills under 760 px is gone: that width now gets a **phone
+shape**, behind one shell table (`ui/src/nav.ts` — `label` for the sidebar,
+`short` for a tab) so the three surfaces cannot disagree about what exists.
+(1) **One 54 px sticky header row** — logo, wordmark, one status dot plus word,
+and one `…` glyph that opens the sheet. No rail, no second row, no wrapped pills.
+(2) **A painted bottom tab bar** over four sections — Overview, Events, Snoop,
+Nodes — plus More. `--tabbar-h` (`58px + env(safe-area-inset-bottom)`) is reserved
+as `.main-inner`'s bottom padding, so no page's last card sits under the bar, and
+the sticky Slots Apply bar is lifted to `bottom: var(--tabbar-h)`. A route outside
+the four tabs lights More, which is also the "where am I" answer.
+`safe-area-inset-{top,bottom,left,right}` are padded once each, and
+`viewport-fit=cover` in `index.html` is what makes them non-zero in an installed
+window. The active tab is a word at full weight **and** a rule above the glyph —
+never tint alone.
+(3) **The More sheet** (`components/MoreSheet.tsx`): every section as a
+two-column grid of 46 px cells, then `RunControls`, then the install block, then
+the credential line. A run action parked from the sheet closes it (`onQueued`),
+and closing returns focus to the control that opened it. `role="dialog"`/`aria-modal` over a scrim — the auth gate and
+the packet viewer already use that shape, so this is a third user of one
+convention, not a second one. Escape and the backdrop close it, `body.sheet-open`
+freezes the page under a finger, and it closes on every navigation
+(`useEffect(…, [route])`). `run.css` no longer `display: none`s the card at this
+width: the shell hides the sidebar copy and the sheet shows it full width, so
+"switch to relaying" is reachable from every phone page — which the old rail never
+offered.
+(4) **The PWA** (`ui/public/manifest.webmanifest`, `ui/public/sw.js`,
+`ui/src/pwa.ts`): `display: standalone`, `start_url: "/"` with `scope: "/"`, 192
+and 512 `any` icons plus a 512 maskable one (from `favicon.svg`, 358 px inset on
+`#0B0F16`), and four shortcuts. The worker **never touches `/api/*`** — a cached
+status document read as "now" is exactly the lie this UI's rules forbid — it is
+network-first on navigations, cache-first on hashed `/assets/*`,
+stale-while-revalidate on named static files, and answers a readable 503 if a
+navigation finds no shell. Registered after hydration (`registerServiceWorker`,
+`main.tsx`), skipped in dev; the daemon serves the two fixed-name PWA files
+`no-cache` with `application/manifest+json` on the manifest (`web/assets.rs`,
+measured: `200`, `manifest+json`, `no-cache`), pinned by two tests — the document
+parses and every icon it names resolves through `serve` with one maskable, and
+both files revalidate. `useInstall()` holds the browser's own
+`beforeinstallprompt` open for one button in the sheet and the sidebar foot; the
+page never invents an install promise. Safari's route (Share ▸ Add to Home Screen
+/ File ▸ Add to Dock) and the hard gate — **a service worker is refused on plain
+`http` outside `localhost`, so a LAN dashboard cannot be installed until it is
+behind `https`** — are stated in words, not designed around. Browser-verified at
+390×844 over CDP (Chrome for Testing 150, token seeded, mobile+touch emulation):
+tab routing and the lit tab (`Events` from `/events`), the sheet opening over
+every page with all eleven sections and the run card, a sheet section navigating
+and closing it, Escape and backdrop close, focus returning to the opener, back
+button keeping the lit tab in sync, and the Slots Apply bar measuring
+`top: 655 / bottom: 786` against a tab bar at `786` with the bar itself under the
+pointer. Desktop 1440×900 unchanged, sidebar's own `Install app` present. Also
+measured: `isSecureContext` true on `127.0.0.1`, false on `http://10.0.0.3:8110`,
+where the sheet states the https/LAN boundary instead of offering a dead button.
+
 - **`--screenshot` in a headless browser races hydration** and photographs a blank
   page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has
   mounted.

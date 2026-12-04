@@ -390,7 +390,7 @@ export function TxPage() {
           <div className="notice warn" style={{ marginTop: 12 }}>
             <Radio size={16} />
             <span>
-              <b>RX only</b> — the server refuses sends with <code>409</code>. Switch to relaying in the sidebar's Run card.
+              <b>RX only</b> — the server refuses sends with <code>409</code>. Switch to relaying in the Run card (More ▸ Run on a phone).
             </span>
           </div>
         ) : null}

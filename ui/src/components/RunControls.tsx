@@ -42,7 +42,10 @@ interface Pending {
   from: string;
 }
 
-export function RunControls() {
+/** `onQueued` fires once a switch/restart/stop request has actually been parked
+ *  by the daemon. The More sheet closes itself with it: a phone reader's next
+ *  useful surface is the page the mode now shows, not a menu over it. */
+export function RunControls({ onQueued }: { onQueued?: () => void } = {}) {
   const { token } = useToken();
   const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status", token), 4000, [token]);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -93,9 +96,11 @@ export function RunControls() {
           // promise the daemon did not make.
           setNote({ kind: "ok", text: r.note });
           setPending(null);
+          onQueued?.();
         } else {
           setPending({ to, from: mode ?? r.from });
           setNote({ kind: "ok", text: r.note });
+          onQueued?.();
         }
         void refresh();
       } catch (e) {
@@ -106,7 +111,7 @@ export function RunControls() {
         setBusy(null);
       }
     },
-    [token, mode, refresh],
+    [token, mode, refresh, onQueued],
   );
 
   /** Re-exec the process in place with the same argv. `POST /api/restart` parks
@@ -119,6 +124,7 @@ export function RunControls() {
     setNote(null);
     try {
       await post("/api/restart", null, token);
+      onQueued?.();
       setNote({ kind: "ok", text: "restarting — the run flushes state and re-execs; this page reconnects" });
       const deadline = Date.now() + 30_000;
       // Give it a beat to actually go down first, or the reply's own request can
@@ -144,13 +150,14 @@ export function RunControls() {
     } finally {
       setBusy(null);
     }
-  }, [token, refresh]);
+  }, [token, refresh, onQueued]);
 
   const shutdown = useCallback(async () => {
     setBusy("stop");
     setNote(null);
     try {
       await post("/api/shutdown", null, token);
+      onQueued?.();
       setNote({ kind: "ok", text: "stopping — the run flushes its state and exits" });
     } catch {
       setNote({ kind: "err", text: "the daemon did not answer; it may already be gone" });
@@ -158,7 +165,7 @@ export function RunControls() {
     } finally {
       setBusy(null);
     }
-  }, [token]);
+  }, [token, onQueued]);
 
   const label = pending
     ? `→ ${pending.to}…`

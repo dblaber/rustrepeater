@@ -67,7 +67,7 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
       n: "3",
       title: monitor ? "Switch out of RX only" : "Relaying is armed",
       body: monitor
-        ? "This run is monitoring: it decodes but repeats nothing. Switch in the sidebar's Run card."
+        ? "This run is monitoring: it decodes but repeats nothing. Switch it to relay in the Run card (on a phone: More ▸ Run)."
         : "A heard frame can leave by another slot. Send one from the Transmit page to see the TX lamp answer.",
       done: !monitor,
       to: "/config",

@@ -537,8 +537,9 @@ export function NodesPage() {
         title="Nodes"
         summary={
           <>
-            {d?.direct_rule ?? "The daemon has not answered the rule this list was taken under."}{" "}
-            Ordered {order}
+            {d?.direct_rule ?? "The daemon has not answered the rule this list was taken under."}
+            {" — "}
+            ordered {order}
             {sort.directFirst ? ", direct nodes first" : ""}.
           </>
         }

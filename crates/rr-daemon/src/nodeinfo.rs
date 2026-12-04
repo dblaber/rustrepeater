@@ -1118,10 +1118,10 @@ short_name = "ABCDEFGH""#,
         // No [channel] and no built-in LongFast to fall back on: there is
         // nothing for the frame to be signed with, and the refusal names both
         // ways out instead of claiming a frame cannot be encrypted at all.
-        let no_channel = (BASE.replace(
+        let no_channel = BASE.replace(
             "\n[channel]\nname = \"dmb\"\npsk_b64 = \"ZQdD5UUFw3CuuVWp0E4QpQ==\"",
             "",
-        ) + "\n[relay]\ndefault_channel = false\n\n[nodeinfo]\nenabled = true\nkey = \"/tmp/rr-ni-noch.key\"\n");
+        ) + "\n[relay]\ndefault_channel = false\n\n[nodeinfo]\nenabled = true\nkey = \"/tmp/rr-ni-noch.key\"\n";
         let err = toml::from_str::<Config>(&no_channel)
             .unwrap()
             .validate()

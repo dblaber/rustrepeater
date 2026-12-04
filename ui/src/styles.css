@@ -350,6 +350,20 @@ input:focus-visible {
   border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px;
 }
 
+/* Every picker in this dashboard is one field with one look, and a native
+   `<select>` is a light UA control until it is told otherwise — the neighbours
+   table's two pickers were painting themselves the platform's grey while every
+   input around them was `#0d131d`. `color-scheme: dark` on `:root` is what makes
+   the OS-painted option list dark too; this is only the closed control. */
+select {
+  font-family: var(--mono); font-size: 13px; color: var(--text);
+  background: #0d131d; border: 1px solid var(--border-strong); border-radius: 10px;
+  padding: 10px 12px; min-height: 44px; width: 100%;
+  outline: none; transition: border-color 0.15s ease;
+}
+select:focus-visible { border-color: var(--teal); }
+select:disabled { color: var(--dim); }
+
 .input, .textarea, select.input {
   width: 100%; font-family: var(--mono); font-size: 13px; color: var(--text);
   background: #0d131d; border: 1px solid var(--border-strong); border-radius: 10px;
@@ -527,70 +541,26 @@ table.data .mono { font-family: var(--mono); }
 .two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
 @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
 
-/* ── Narrow screens: the sidebar becomes a header ───────────────────────
-   A 240 px column on a 390 px screen leaves 150 px for a table, so the
-   sidebar cannot stay a column here. The old answer was `display: none`,
-   which took the entire nav with it and left every page but the overview
-   unreachable on a phone. Below this width the shell turns into a header over
-   the page instead: brand and connection status share one row, the ten
-   sections wrap to as many rows as they need, and the document — not `.main`
-   — scrolls. No script and no disclosure state: the nav is always open
-   because it is always in the flow. */
+/* ── Narrow screens: the phone shell ───────────────────────────────────
+   The shell a phone gets — a 54 px header row, a painted tab bar and a More
+   sheet for the eleven sections — is styles/shell.css, which every rule here
+   defers to at this width. This block is what both widths share: the page
+   scrolls the document instead of `.main`, the six stat tiles reach one
+   column, and a long log keeps a scroll box that fits one screen. */
 @media (max-width: 760px) {
   .app {
     flex-direction: column;
     height: auto;
-    min-height: 100vh;
     /* A phone counts its URL bar in the viewport `100vh` measures, so the
        shell was taller than the screen and the last row of every page sat
        under the bar. `dvh` is the visible height; the line above is the
        fallback for a browser that has not got it. */
+    min-height: 100vh;
     min-height: 100dvh;
     overflow: visible;
   }
 
-  .sidebar {
-    width: auto;
-    flex: none;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px 12px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    padding: 12px 16px;
-  }
-
-  .brand { flex: 1 1 auto; padding: 0; }
-
-  /* The whole section list is well over a thousand pixels of 44 px pills: it
-     wraps onto as many rows as it needs rather than scroll sideways or shrink
-     under the target size. `flex-basis: 100%` puts the nav on its own row under
-     the brand. */
-  .nav {
-    flex: 1 1 100%;
-    flex-direction: row;
-    flex-wrap: wrap;
-    gap: 6px;
-    overflow: visible;
-  }
-
-  .nav-link { width: auto; flex: 1 1 auto; }
-
-  /* The status line is one row of the header now, not a foot pinned to the
-     bottom of a column that no longer has a bottom. */
-  .sidebar-foot {
-    margin-top: 0;
-    flex-direction: row;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px 12px;
-    border-top: 0;
-    padding-top: 0;
-  }
-
   .main { overflow: visible; }
-  .main-inner { padding: 18px 16px 50px; }
 
   /* Six stat cards are three rows of 170 px on a phone, and the note under each
      number — `12 MeshCore · 34 Meshtastic` — wrapped to two lines inside the
@@ -696,14 +666,11 @@ table.data .mono { font-family: var(--mono); }
   border-top: 1px solid var(--border);
 }
 
-/* The bar is cut to the page's wide 28 px gutters. Against the narrow gutters a
-   phone gets it hung 12 px past the screen and gave the slots page a sideways
-   scroll on every visit. This rule lives under the one above rather than in the
-   narrow-screen block with the rest of them: a media query adds no specificity,
-   so two rules for one class tie, and the later one in the file wins. */
-@media (max-width: 760px) {
-  .sticky-bar { margin: 4px -16px -50px; padding: 12px 16px 18px; }
-}
+/* The phone's version of the bar is styles/shell.css, loaded after this sheet,
+   because it is the shell that knows the tab bar's height and the page gutter
+   this bar has to cancel. Two copies of the rule was one too many: this file
+   kept the desk's 64 px bottom margin and hung the Apply button past its own
+   content edge. */
 
 .sticky-status { color: var(--muted); font-size: 12.5px; flex: 1 1 auto; min-width: 160px; }
 

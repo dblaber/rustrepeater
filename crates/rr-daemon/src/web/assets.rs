@@ -97,6 +97,11 @@ fn content_type(path: &str) -> &'static str {
     match ext.as_deref() {
         Some("html") | Some("htm") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
+        // The manifest is the browser's install document, not this crate's API
+        // JSON: an installed-PWA check reads the media type, so it goes out as
+        // its own type. Served `no-cache` like every fixed-name file, because a
+        // manifest whose icon list moved must never sit stale in a browser.
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
         Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("svg") => "image/svg+xml",
@@ -315,6 +320,84 @@ mod tests {
                 policy, "no-referrer",
                 "{what}: no-referrer makes tile.openstreetmap.org serve a blocked tile"
             );
+        }
+    }
+
+    /// The PWA half of the bundle. Three things can silently break an install
+    /// and none of them throws: a manifest that is served but is not valid JSON,
+    /// an icon path the manifest names and the bundle does not hold (the
+    /// browser's install check drops the app without a word), and an
+    /// `index.html` that never names the manifest. So this grades the files the
+    /// browser fetches, not the source tree: the manifest parses, every `src`
+    /// resolves through the same `serve` the browser calls, one icon is
+    /// maskable, and the shell's own HTML names the document.
+    #[test]
+    fn the_install_document_and_every_icon_it_names_are_in_the_bundle() {
+        let (_, body, ctype) =
+            serve("manifest.webmanifest").expect("manifest.webmanifest is not in the bundle");
+        assert_eq!(ctype, "application/manifest+json; charset=utf-8");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&body).expect("the manifest is not valid JSON");
+        assert_eq!(
+            doc["display"], "standalone",
+            "an installed window must open as itself"
+        );
+        assert_eq!(doc["start_url"], "/");
+        let icons = doc["icons"]
+            .as_array()
+            .expect("the manifest has no icons array");
+        assert!(!icons.is_empty(), "the manifest lists no icons");
+        let mut maskable = false;
+        for icon in icons {
+            let src = icon["src"].as_str().expect("an icon with no src");
+            assert!(
+                serve(src.trim_start_matches('/')).is_some(),
+                "the manifest names {src} but the bundle does not hold it"
+            );
+            maskable |= icon["purpose"] == "maskable";
+        }
+        assert!(
+            maskable,
+            "no maskable icon: Android crops a maskable frame to its own shape"
+        );
+
+        let (_, html, _) = index().expect("the shell is not in the bundle");
+        let html = String::from_utf8_lossy(&html);
+        assert!(
+            html.contains(r#"rel="manifest""#),
+            "index.html does not name the manifest, so no browser reads this document"
+        );
+        assert!(
+            html.contains("viewport-fit=cover"),
+            "index.html lets the shell lay out under the notch and past the safe areas"
+        );
+
+        // The worker is what turns a manifest into an installable app, and its
+        // type is part of the contract: a worker served as octet-stream is
+        // refused outright.
+        let (_, _, worker_type) = serve("sw.js").expect("the service worker is not in the bundle");
+        assert!(
+            worker_type.starts_with("text/javascript"),
+            "a worker served as {worker_type} is refused by the browser"
+        );
+    }
+
+    /// Both PWA files keep a fixed name, so a browser must revalidate them: a
+    /// cached manifest would hold an icon list this build no longer has, and a
+    /// cached worker would keep serving a page past the update that replaced it.
+    #[test]
+    fn the_pwa_files_are_revalidated_never_snapshotted() {
+        for path in ["manifest.webmanifest", "sw.js"] {
+            let res = respond(path);
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            let cache = res
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap_or_else(|| panic!("{path}: no Cache-Control"))
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(cache, "no-cache", "{path}");
         }
     }
 }

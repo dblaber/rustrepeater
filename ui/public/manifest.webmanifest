@@ -1,0 +1,27 @@
+{
+  "id": "/",
+  "name": "rustrepeater",
+  "short_name": "rustrepeater",
+  "description": "Live console for a Meshtastic / MeshCore LoRa repeater: RX and TX, slots, neighbours, the snoop feed and config — served from the daemon itself.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0B0F16",
+  "theme_color": "#0B0F16",
+  "lang": "en",
+  "dir": "auto",
+  "categories": ["utilities", "productivity"],
+  "prefer_related_applications": false,
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Live events", "short_name": "Events", "url": "/events" },
+    { "name": "Snoop feed", "short_name": "Snoop", "url": "/snoop" },
+    { "name": "Transmit", "short_name": "Transmit", "url": "/tx" },
+    { "name": "Scan for airs", "short_name": "Scan", "url": "/scan" }
+  ]
+}

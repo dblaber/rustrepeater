@@ -2,14 +2,26 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>rustrepeater</title>
     <meta name="description" content="rustrepeater — live view of a Meshtastic / MeshCore repeater: RX/TX, slots, neighbours and config." />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- Installed as an app: dark title bar, dark browser chrome, and the notch
+         area paintable (`viewport-fit=cover`, the sheet and tab bar pad
+         themselves by `env(safe-area-inset-*)`). The manifest is what Chrome,
+         Edge and Samsung read; these tags are what Safari's install path reads. -->
     <meta name="theme-color" content="#0B0F16" />
+    <meta name="application-name" content="rustrepeater" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="rustrepeater" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="format-detection" content="telephone=no" />
   </head>
   <body>
     <div id="root"></div>

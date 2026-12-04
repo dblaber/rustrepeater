@@ -1,0 +1,363 @@
+/* The mobile shell: one header row, one painted tab bar, one More sheet, and
+ * the install prompt. The base sheet (styles.css) owns the desktop shell; this
+ * one owns everything a phone needs, and main.tsx imports it **after**
+ * styles.css so its phone overrides win the cascade without `!important`.
+ *
+ * Shape, not decoration: a phone app has fixed chrome above and below one
+ * scroller between them. The tab bar is painted over the page and the shell
+ * reserves its real height — `--tabbar-h` — as bottom padding, so no page's
+ * last card can sit under the bar. The sheet is the ordinary bottom-sheet
+ * shape: scrim, grab handle, one scrolling body, the gesture bar's inset
+ * padded once at the very bottom.
+ */
+
+/* One height, one variable: every offset below reads the same number. `env()`
+ * is 0 on a desk and the gesture bar's height in an installed app. */
+:root {
+  --tabbar-h: calc(58px + env(safe-area-inset-bottom, 0px));
+  --header-h: 54px;
+}
+
+/* The platform's grey tap flash is not this design system's press feedback:
+ * every control here has its own `:active` scale, and a second grey rectangle
+ * over a tab that is already lit reads as a double press. */
+.tab,
+.nav-link,
+.sheet-link,
+.btn,
+.kind-chip,
+.page-help > summary {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* The sheet's own motion is entry, so reduced motion drops it to a cut while
+ * the states stay (the global rule in styles.css already stops the animations;
+ * this is here so a future change to that block cannot silently re-enable it). */
+@media (prefers-reduced-motion: reduce) {
+  .sheet, .sheet-scrim { animation: none; }
+}
+
+/* ── Desktop: none of this exists ─────────────────────────────────────── */
+
+.tabbar,
+.head-more,
+.head-dot,
+.sheet-gate {
+  display: none;
+}
+
+.sidebar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* ── Phone: header row over a painted tab bar ─────────────────────────── */
+
+@media (max-width: 760px) {
+  .sidebar {
+    /* A sticky header, not a wrapped rail: what is left of the sidebar above
+       the page is one 54 px row. */
+    position: sticky;
+    top: 0;
+    z-index: 15;
+    width: auto;
+    flex: none;
+    flex-direction: column;
+    gap: 0;
+    padding: env(safe-area-inset-top, 0px) 0 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    background: rgba(11, 15, 22, 0.92);
+    backdrop-filter: blur(10px);
+  }
+
+  .sidebar-top {
+    min-height: var(--header-h);
+    padding: 4px 10px 4px 12px;
+    gap: 10px;
+  }
+
+  .brand { flex: 1 1 auto; min-width: 0; padding: 0; gap: 9px; }
+  /* The wordmark's own line-height is set for a two-line lockup; in this row the
+     mark's 30 px sets the row's height and a `line-height: 1` name rides the
+     baseline a touch under the mark. One line, centred, no optical step. */
+  .brand .wordmark { line-height: 1; align-self: center; }
+  /* A 60 px logo in a 54 px row is the row's own height twice over: the mark is
+     a 30 px icon that matches the wordmark's cap height, not the login card's
+     60 px hero. */
+  .brand img { width: 30px; height: 30px; border-radius: 8px; }
+  .brand .wordmark b { font-size: 15.5px; }
+  /* The wordmark's "live console" is a desk label; the status dot says the same
+     thing in one glyph, and the row is 390 px wide. */
+  .brand .wordmark span { display: none; }
+
+  /* The status word sits before the menu button, so the row's right edge is one
+     44 px control and the word tucks against it — not the other way round with
+     the button floating mid-row. */
+  .head-dot { display: inline-flex; align-items: center; margin-left: auto; }
+  .head-dot + .head-more { margin-left: 8px; }
+  .head-more {
+    display: inline-flex;
+    color: var(--muted);
+    /* A bordered box on a header row reads as a form control; this is the
+       row's menu affordance and takes no border until pressed or hovered. */
+    border-color: transparent;
+    background: none;
+  }
+  .head-more:hover { border-color: var(--border-strong); background: var(--surface-2); }
+
+  /* Everything the rail held moved into the sheet: the sections, the run card
+     and the credential line. */
+  .sidebar .nav,
+  .sidebar .run-card,
+  .sidebar .sidebar-foot { display: none; }
+
+  /* The bar is painted, so the shell reserves its height and the page's own
+     bottom gutter is the bar's height plus air. */
+  .main-inner { padding: 14px 16px calc(var(--tabbar-h) + 28px); }
+
+  /* A page's own sticky action bar (Slots' Apply) rides *above* the tab bar and
+     cancels the padding this shell adds, or it hangs past the content edge.
+     styles.css's own phone rule is the copy that was wrong (it kept the desk
+     bottom margin), so this file — loaded later — states it once, correctly. */
+  .sticky-bar {
+    bottom: var(--tabbar-h);
+    /* The gutters are the page's 16 px, not the desk's 28, or the bar's content
+       sits 12 px right of every card above it. */
+    margin: 4px -16px calc(-1 * (var(--tabbar-h) + 28px));
+    padding: 12px 16px 18px;
+  }
+
+  .tabbar {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 20;
+    height: var(--tabbar-h);
+    padding: 0 max(4px, env(safe-area-inset-left, 0px)) env(safe-area-inset-bottom, 0px)
+      max(4px, env(safe-area-inset-right, 0px));
+    background: rgba(13, 19, 29, 0.94);
+    backdrop-filter: blur(10px);
+    border-top: 1px solid var(--border);
+    align-items: stretch;
+  }
+
+  .tab {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    min-height: 44px;
+    padding: 6px 2px 4px;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    color: var(--dim);
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: color 0.15s ease, transform 0.08s ease;
+  }
+  .tab svg { flex: none; }
+  .tab span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A lit tab is a word at full weight plus a rule above the glyph — the tint is
+     never the only signal, same rule as every other state here. */
+  .tab.active { color: var(--teal); }
+  .tab.active span { font-weight: 700; }
+  .tab:active { transform: scale(0.96); }
+
+  /* ── The sheet ──────────────────────────────────────────────────────── */
+
+  .sheet-gate {
+    display: flex;
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+
+  .sheet-scrim {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: rgba(5, 8, 13, 0.62);
+    cursor: pointer;
+    animation: sheet-fade 0.18s ease-out;
+  }
+
+  .sheet {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    max-height: 88vh;
+    max-height: 88dvh;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    border-top: 1px solid var(--border-strong);
+    border-radius: 20px 20px 0 0;
+    background: var(--surface);
+    box-shadow: 0 -18px 50px rgba(0, 0, 0, 0.5);
+    animation: sheet-in 0.22s ease-out;
+  }
+
+  @keyframes sheet-in { from { transform: translateY(28px); opacity: 0; } }
+  @keyframes sheet-fade { from { opacity: 0; } }
+
+  .sheet-grab {
+    flex: none;
+    width: 40px;
+    height: 4px;
+    margin: 8px auto 0;
+    border-radius: 99px;
+    background: var(--border-strong);
+  }
+
+  .sheet-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px 8px;
+  }
+  .sheet-head b { font-size: 16px; letter-spacing: -0.01em; }
+  .sheet-sub { display: block; margin-top: 1px; color: var(--dim); font-size: 11.5px; }
+
+  .sheet-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 0 14px 16px;
+  }
+
+  /* Two columns of section names: the list is the whole navigation, so it is
+     read grid-first, and every cell clears the 44 px target. */
+  .sheet-nav {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .sheet-link {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 46px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+  .sheet-link svg { flex: none; opacity: 0.85; }
+  .sheet-link:active { transform: scale(0.98); }
+  .sheet-link.active {
+    color: var(--teal);
+    border-color: rgba(70, 214, 192, 0.35);
+    background: var(--teal-soft);
+  }
+
+  .sheet-sep { height: 1px; margin: 4px 0; background: var(--border); }
+
+  /* The run card is the sidebar's own card, uncapped: in the sheet it is the
+     only place it exists, so it fills the width instead of a 132 px column. */
+  .sheet .run-card {
+    display: flex;
+    gap: 9px;
+    padding: 12px;
+    background: var(--surface-2);
+  }
+  .sheet .run-btn { font-size: 13px; }
+  .sheet .run-say { font-size: 12px; }
+
+  .sheet .install-row { display: flex; flex-direction: column; gap: 8px; }
+  .sheet .install-btn { justify-content: center; }
+  .sheet .install-say { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+  .sheet .install-say b { color: var(--text); }
+  .sheet .install-say code {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--surface-3);
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+
+  .sheet-foot { display: flex; flex-direction: column; gap: 6px; }
+  .sheet .btn { min-height: 44px; }
+
+  /* No page behind the sheet may scroll while it is up; the sheet's own list is
+     the only thing that moves under a finger. */
+  /* The page behind may not scroll under a finger. `overflow: hidden` is the
+     lock every desktop engine honours; iOS still lets a drag on the scrim
+     rubber-band, which `overscroll-behavior` on the scroll root contains. */
+  html:has(body.sheet-open),
+  body.sheet-open { overflow: hidden; overscroll-behavior: none; }
+  .sheet-body { touch-action: pan-y; }
+}
+
+/* A phone held sideways is still ≤760 px wide and only ~390 px tall: the sheet
+ * has to fit, and a wider list is what that height can afford. */
+@media (max-width: 760px) and (max-height: 520px) {
+  .sheet { max-height: 94dvh; }
+  .sheet-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* ── Phones: controls that were a row on a desk ───────────────────────────
+ * The page-level pickers (neighbours' rule/sort, metrics' window, the scan
+ * durations) are a flex row by design; at 390 px a row of them wraps into an
+ * orphan, so on a phone each becomes a full-width field or an evenly grown
+ * cluster — the same controls, just stated for the width they actually get. */
+
+@media (max-width: 760px) {
+  /* Neighbours: the two pickers are two fields with a caption each, so they
+     stack full width, in reading order, like a native form. */
+  .nodes-bar { gap: 12px; }
+  .nodes-bar .field,
+  .nodes-bar .nd-field-rule,
+  .nodes-bar .nd-field-sort {
+    flex: 1 1 100%;
+    max-width: none;
+    min-width: 0;
+  }
+
+  /* Metrics / noise windows: one row of equal segments instead of a wrapped
+     cluster with one button on a line of its own. */
+  .window-pick { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); width: 100%; }
+  .window-pick .btn { justify-content: center; padding-inline: 4px; }
+
+  /* The page head's control cluster owns a full width above the summary it was
+     sitting beside — a control that wraps under a sentence reads as a second
+     sentence. */
+  .page-head > div:last-child:not(:first-child) { flex: 1 1 100%; }
+  .page-head .page-help[open] { flex-basis: 100%; }
+
+  /* A section title is a rule between a heading and a hint. In 358 px the hint
+     wrapped under the heading and split both across two lines ("PRESET /
+     ACTIVITY", "0 PRESETS SHOWED / SOMETHING"); the heading takes the row and
+     the hint sits under it, one line, above its rule. */
+  .section-title { flex-wrap: wrap; row-gap: 2px; margin-bottom: 0; }
+  .section-title h2 { flex: 1 1 100%; }
+  .section-title .hist-label { order: 1; }
+  .section-title .rule { order: 2; flex: 1 1 100%; margin-top: 2px; }
+}

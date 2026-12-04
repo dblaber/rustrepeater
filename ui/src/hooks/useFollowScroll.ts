@@ -30,11 +30,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
  *
  * The scroller is resolved, not declared: the element in `ref` when it scrolls
  * itself, otherwise the nearest ancestor that does. A page-length feed like
- * `/snoop` has no scroll box of its own and is moved by the app shell's `.main`,
- * and the document never scrolls at all under `.app { height: 100vh; overflow:
- * hidden }` — tracking it reads as a view permanently at the top edge, which is a
- * `following` that can never leave true. The document is only the last resort for
- * a list with no scrollable ancestor.
+ * `/snoop` has no scroll box of its own. On a desk that ancestor is the shell's
+ * `.main` (`.app` clips at 100vh, so the document never scrolls); on a phone the
+ * shell scrolls the document instead, `.main` measures `overflow: visible` and
+ * the walk falls through to the scrolling element. Either way the hook reads
+ * what the layout does rather than being told, which is why the same call works
+ * in both shells.
  */
 export interface FollowScroll<T extends Element = HTMLElement> {
   /** Attach this to the scroll container (`ref={follow.ref}`). */

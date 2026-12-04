@@ -187,8 +187,36 @@
 .snoop-more { width: 100%; justify-content: center; margin-top: 12px; }
 
 @media (max-width: 700px) {
-  .snoop-bar .field,
-  .snoop-actions { max-width: none; flex: 1 1 100%; margin-left: 0; }
+  /* The filter card is a stack of four fields and two actions on a desk row; on
+     a phone it reached a full screen of stacked 44 px fields, which pushed the
+     first row of the feed under the fold. Two columns of fields, one full-width
+     action row: same controls, half the height. */
+  .snoop-bar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end;
+    gap: 10px 8px;
+  }
+  .snoop-bar .field {
+    max-width: none;
+    min-width: 0;
+    flex: none;
+  }
+  /* Row 2 pairs the keep limit with the decrypted-only toggle: two half-width
+     controls beat a full-width picker plus a full-width checkbox that each cost
+     a line of height for one value. */
+  .snoop-bar .field:nth-of-type(3) { grid-column: 1 / 2; }
+  .snoop-check { grid-column: 2 / 3; }
+  /* The toggle has no caption line above it, so its 44 px box would sit 20 px
+     higher than the select beside it — bottom-aligned in the grid row, the two
+     controls share one baseline. */
+  .snoop-check { align-self: end; }
+  .snoop-actions {
+    grid-column: 1 / -1;
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+  .snoop-actions .btn:first-child { flex: 1 1 auto; justify-content: center; }
   .srow-signal { margin-left: 0; }
 
   /* The decrypted preview is the row's content, not its chrome, and it is the

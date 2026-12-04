@@ -326,9 +326,9 @@ export function SnoopPage() {
   // well as pinning the edge.
   const newest = rows.length ? rows[0].seq : 0;
   // The feed has no scroll box of its own, so the hook resolves the one that moves
-  // it (the app shell's `.main`) from this element. Tracking the document instead
-  // would read as a view permanently at the top edge: `.app` clips at 100vh, so
-  // the document never scrolls and `following` could never leave true.
+  // it from this element: the shell's `.main` on a desk, the document on a phone
+  // (where the shell scrolls the page instead). Naming either here would freeze
+  // one of the two shells at the wrong edge.
   const follow = useFollowScroll<HTMLDivElement>({ edge: "top", newest });
   const missed = follow.following ? 0 : countUnseen(visible, follow.seen, true);
 

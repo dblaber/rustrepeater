@@ -72,9 +72,7 @@
   color: var(--red);
 }
 
-/* The sidebar becomes a header under 760 px and this card has no business
- * taking a whole row for its own: the nav is the row that matters there, and
- * the mode is still on every page's own head. */
-@media (max-width: 760px) {
-  .run-card { display: none; }
-}
+/* Under 760 px this card is the More sheet's, not a sidebar row: the shell
+ * hides the sidebar copy and the sheet shows it full width (styles/shell.css).
+ * A `display: none` here would take the sheet's copy with it — one card, two
+ * homes, and only one of them is on screen at a time. */

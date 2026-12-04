@@ -6,10 +6,57 @@ bundle directly, with no web server to run.
 
 ## Stack
 
-Vite + React + TypeScript, hand-rolled CSS design system (`src/styles.css`),
-`lucide-react` icons. No component kit, no router library — the shell is nine
-routes, in nav order (`/`, `/events`, `/snoop`, `/metrics`, `/nodes`, `/tx`,
-`/slots`, `/channels`, `/config`) over a hashless history API.
+Vite + React + TypeScript, hand-rolled CSS design system (`src/styles.css` for
+the desktop shell, `src/styles/shell.css` for the phone one), `lucide-react`
+icons. No component kit, no router library — eleven routes over a hashless
+history API, all defined in `src/nav.ts` so the sidebar, the phone tab bar and
+the More sheet cannot disagree about them.
+
+## Shell: desktop and phone
+
+Above 760 px the shell is the familiar 240 px sidebar beside a scrolling
+`.main`. At or below 760 px it becomes the **phone shape**: a 54 px sticky header
+row (mark, wordmark, one status dot, one `…` button) over the page, a painted
+bottom **tab bar** with four sections — Overview, Events, Snoop, Nodes — plus
+More, and a **More sheet** holding the other seven sections, `RunControls` and
+the credential line. `--tabbar-h` is reserved as the page's bottom padding, so
+no page's last card sits under the bar, and a route outside the four tabs lights
+More rather than no tab at all.
+
+## Installable app (PWA)
+
+`public/manifest.webmanifest` + `public/sw.js` + `src/pwa.ts` make it
+installable. `display: standalone`, icons generated from `favicon.svg` (192 and
+512 `any`, one 512 maskable), four shortcuts; the worker is registered after
+hydration and dev builds skip it.
+
+The worker **never touches `/api/*`**: a cached status document read as "now" is
+the one lie this UI forbids, so the API is always the network's. It is
+network-first on navigations, cache-first on hashed `/assets/*`,
+stale-while-revalidate on the named static files, and answers a readable 503 for
+a navigation with no shell. The daemon serves both PWA files `no-cache`, and the
+manifest as `application/manifest+json` (`crates/rr-daemon/src/web/assets.rs`,
+pinned by tests that parse the manifest and resolve every icon it names).
+
+**The install boundary is the browser's, not this page's.** Chromium offers
+`beforeinstallprompt` only on a **secure context**, so a dashboard opened from a
+LAN as `http://10.0.1.9:8099/` cannot be installed however complete the manifest
+is — put it behind `https` (a TLS proxy or the container's terminator) or open it
+on `localhost`. Safari has no prompt event at all: iOS is Share ▸ Add to Home
+Screen, mac Safari is File ▸ Add to Dock. The sheet says which case applies
+instead of rendering a button that does nothing.
+
+To exercise the PWA locally (installable, and the service worker registers):
+
+```sh
+cd ui && npm run build
+cd .. && cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml
+# http://localhost:8080/  — installable: Chrome menu ▸ Install rustrepeater
+```
+
+`npm run dev` deliberately does not register the worker: Vite serves modules one
+at a time, and a caching worker would pin a module graph the dev server did not
+write.
 
 ## Build
 

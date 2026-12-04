@@ -163,7 +163,10 @@ export function ConfigPage() {
             }
           >
             {eff.authenticated ? <Lock size={12} /> : <ShieldAlert size={12} />}
-            {eff.authenticated ? "credential required" : "open listener"}
+            {/* The listener, not this browser: an armed daemon answering this
+                page means the credential it wanted was accepted. The tooltip
+                names which, so a reader cannot mistake the chip for a refusal. */}
+            {eff.authenticated ? "listener keyed" : "open listener"}
           </span>
           {eff.fabric ? <span className="badge violet">fabric</span> : null}
         </div>
@@ -235,7 +238,7 @@ export function ConfigPage() {
       <Section title="Candidate editor" open={open.editor} onToggle={() => toggle("editor")}>
         <p className="n" style={{ marginTop: 0 }}>
           Paste candidate TOML to check or apply it. Applying rewrites the file on disk; the
-          running loop keeps what it armed until it is restarted (the sidebar's Run card switches
+          running loop keeps what it armed until it is restarted (the Run card switches
           mode; the Slots page offers the restart after a write).
         </p>
         <div className="notice" style={{ marginBottom: 12 }}>
