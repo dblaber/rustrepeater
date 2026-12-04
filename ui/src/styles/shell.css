@@ -53,6 +53,12 @@
   gap: 8px;
 }
 
+/* The sidebar's foot is a stack of full-width rows (`Forget credential`,
+ * `Install app`), so a button that is inline-width among full-width ones was
+ * the one that read as a stray. Same shape as the run buttons: full width,
+ * label left. */
+.sidebar-foot .btn { width: 100%; justify-content: flex-start; }
+
 /* ── Phone: header row over a painted tab bar ─────────────────────────── */
 
 @media (max-width: 760px) {
@@ -204,6 +210,8 @@
     flex-direction: column;
     max-height: 88vh;
     max-height: 88dvh;
+    /* The gesture bar's strip belongs to the sheet too: its last row is the
+       credential line, and it must not sit under the bar. */
     padding-bottom: env(safe-area-inset-bottom, 0px);
     border-top: 1px solid var(--border-strong);
     border-radius: 20px 20px 0 0;
@@ -238,6 +246,8 @@
   .sheet-body {
     flex: 1 1 auto;
     min-height: 0;
+    /* The only thing that scrolls while the sheet is up. `contain` keeps a
+       flick at the end of the list from rubber-banding the page behind it. */
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
