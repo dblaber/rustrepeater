@@ -180,6 +180,17 @@ function Shell() {
   // vanishes leaves a keyboard user with no cursor, and the opener is the one
   // place they know where it was.
   const openRef = useRef<HTMLElement | null>(null);
+  // Re-tapping the lit tab goes to the top of its own page — the one affordance
+  // every phone app has and this shell lacked: on a long feed the bar was a
+  // route switch only and the reader had to flick back up by hand. The
+  // scroller is asked for, not named: `.main` on a desk, the document on a
+  // phone, where the shell scrolls the page instead.
+  const topOfPage = useCallback(() => {
+    const main = document.querySelector(".main");
+    const scroller = main && main.scrollHeight > main.clientHeight ? main : null;
+    const how = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+    scroller ? scroller.scrollTo({ top: 0, behavior: how }) : window.scrollTo({ top: 0, behavior: how });
+  }, []);
   const openMore = useCallback((from: HTMLElement) => {
     openRef.current = from;
     setMore(true);
@@ -276,7 +287,7 @@ function Shell() {
               type="button"
               className={`tab${active ? " active" : ""}`}
               aria-current={active ? "page" : undefined}
-              onClick={() => navigate(to)}
+              onClick={() => (active ? topOfPage() : navigate(to))}
             >
               <item.icon size={22} aria-hidden="true" />
               <span>{item.short}</span>
