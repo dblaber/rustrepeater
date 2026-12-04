@@ -234,11 +234,18 @@
 
   .sheet-head {
     flex: none;
+    /* The head is not sticky, but the list below it is clipped at the head's
+       edge: without a rule there, a long list reads as cut by nothing in
+       particular. `z-index` keeps the row above the body's own border. */
+    position: relative;
+    z-index: 1;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     padding: 10px 14px 8px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
   }
   .sheet-head b { font-size: 16px; letter-spacing: -0.01em; }
   .sheet-sub { display: block; margin-top: 1px; color: var(--dim); font-size: 11.5px; }
