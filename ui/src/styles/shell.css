@@ -104,15 +104,19 @@
      the button floating mid-row. */
   .head-dot { display: inline-flex; align-items: center; margin-left: auto; }
   .head-dot + .head-more { margin-left: 8px; }
-  .head-more {
+  /* Three classes deep on purpose: `.btn.ghost` is the sheet's own border rule
+     and would otherwise win the tie by specificity, which it did — the header
+     button came out as a bordered box, a form control in a title bar. */
+  .btn.ghost.head-more {
     display: inline-flex;
     color: var(--muted);
-    /* A bordered box on a header row reads as a form control; this is the
-       row's menu affordance and takes no border until pressed or hovered. */
     border-color: transparent;
     background: none;
   }
-  .head-more:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  .btn.ghost.head-more:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
 
   /* Everything the rail held moved into the sheet: the sections, the run card
      and the credential line. */

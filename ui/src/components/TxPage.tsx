@@ -262,8 +262,13 @@ export function TxPage() {
             maxLength={200}
           />
           <span className="txp-count">
-            {formatNumber(text.length)} / 200 · over 200 is sent in parts ·{" "}
-            <span className="mono">⌘/Ctrl + Enter</span> sends
+            {formatNumber(text.length)} / 200 · over 200 is sent in parts
+            {/* The shortcut is a desk affordance and is written as one; a phone
+                has no chord, only the button under it — so the sentence names
+                the key it means rather than a Mac glyph nobody on a phone can
+                press. The key is the button; this only says which key. */}
+            {" · "}
+            <span className="mono">Ctrl/⌘ + Enter</span> sends
           </span>
         </label>
 
