@@ -151,11 +151,12 @@ impl NodeInfo {
             plan[slot].name,
             plan[slot].protocol
         );
-        let channel = cfg
-            .channel
-            .as_ref()
-            .context("[nodeinfo] is enabled but no [channel] is configured")?;
-        let psk = channel.psk()?;
+        // The frame leaves signed with whatever Meshtastic send channel this run
+        // would use for any other frame: the file's own `[channel]` when there is
+        // one, else firmware's LongFast when `[relay] default_channel` armed it.
+        // Same resolver the socket TX path uses, so an advert can never leave
+        // under a channel a send would refuse.
+        let (channel_name, psk, channel_hash) = crate::engine::mt_egress(cfg, None)?;
         let path = conf.key_path(cfg.state.path.as_deref());
         let (ident, created) = load_or_create_key(&path)?;
         if created {
@@ -183,8 +184,10 @@ impl NodeInfo {
             long_name: conf.long_name_for(cfg),
             short_name: conf.short_name_for(cfg),
             role: identity::role_number(cfg.mt_role()),
-            channel_hash: crypto::channel_hash(channel.name.as_bytes(), &psk),
-            channel_name: channel.name.clone(),
+            // The name and hash the *frame will carry*, resolved by the same
+            // function a socket send uses — not a second derivation here.
+            channel_hash,
+            channel_name,
             psk,
             slot,
             slot_name: plan[slot].name.clone(),
@@ -1112,17 +1115,32 @@ short_name = "ABCDEFGH""#,
             .to_string();
         assert!(err.contains("interval"), "{err}");
 
-        // No channel: an encrypted frame with no key and no hash is not a frame.
-        let no_channel = BASE.replace(
+        // No [channel] and no built-in LongFast to fall back on: there is
+        // nothing for the frame to be signed with, and the refusal names both
+        // ways out instead of claiming a frame cannot be encrypted at all.
+        let no_channel = (BASE.replace(
             "\n[channel]\nname = \"dmb\"\npsk_b64 = \"ZQdD5UUFw3CuuVWp0E4QpQ==\"",
             "",
-        ) + "\n[nodeinfo]\nenabled = true\nkey = \"/tmp/rr-ni-noch.key\"\n";
+        ) + "\n[relay]\ndefault_channel = false\n\n[nodeinfo]\nenabled = true\nkey = \"/tmp/rr-ni-noch.key\"\n");
         let err = toml::from_str::<Config>(&no_channel)
             .unwrap()
             .validate()
+            .map(|_| ())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("[channel]"), "{err}");
+        assert!(err.contains("default_channel = true"), "{err}");
+
+        // …and with `default_channel` left on (the default), firmware's own
+        // LongFast channel is a real egress: a node with no private channel still
+        // broadcasts its identity, which is what the flag is for.
+        let public_only = BASE.replace(
+            "\n[channel]\nname = \"dmb\"\npsk_b64 = \"ZQdD5UUFw3CuuVWp0E4QpQ==\"",
+            "",
+        ) + "\n[nodeinfo]\nenabled = true\nkey = \"/tmp/rr-ni-pub.key\"\n";
+        toml::from_str::<Config>(&public_only)
+            .unwrap()
+            .validate()
+            .expect("LongFast is an armed egress, so a file with no [channel] is legal");
 
         // A fabric must name the slot, or one identity is broadcast once per radio.
         let fabric = format!(

@@ -3406,12 +3406,18 @@ fn hex_head(frame: &[u8], n: usize) -> String {
 
 /// Resolve a Meshtastic TX request to `(name, key, on-air hash)`.
 ///
+/// `pub(crate)` because `[nodeinfo]` signs its advert through the same
+/// resolver: one place decides which channel a Meshtastic frame leaves on.
+///
 /// The configured `[channel]` is the default egress. `LongFast` names
 /// firmware's published public channel (PSK #1, hash `0x08`) when
 /// `[relay] default_channel` arms it. No other name can be honoured, and the
 /// refusal lists the names this run has: the alternative is a frame signed
 /// under a channel nobody chose.
-fn mt_egress(cfg: &Config, asked: Option<&str>) -> anyhow::Result<(String, Vec<u8>, u8)> {
+pub(crate) fn mt_egress(
+    cfg: &Config,
+    asked: Option<&str>,
+) -> anyhow::Result<(String, Vec<u8>, u8)> {
     use rr_meshtastic::crypto;
 
     let builtin = || -> (String, Vec<u8>, u8) {

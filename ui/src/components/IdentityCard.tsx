@@ -105,15 +105,15 @@ function describe(res: IdentityWriteResult): Outcome {
   const lines: string[] = [];
   // The path is the chips' job below, exactly as on /channels — a sentence that
   // quotes it too just makes the box longer.
-  lines.push(res.changed ? `${label} written.` : `${label} did not move — no write, no backup, no diff.`);
+  lines.push(res.changed ? `${label} written.` : `${label} already said this — nothing written.`);
   // The sentence the card must never leave out: a write is not a change on air.
   lines.push(
     res.restart_required
-      ? "restart_required — nothing is on air until the daemon restarts; this run keeps the schedule it armed with."
-      : "No restart needed: the run is already armed from exactly this text.",
+      ? "Takes effect at the next restart."
+      : "Already in effect — no restart needed.",
   );
   if (res.matches_running === false) {
-    lines.push("A restart was already pending: the file on disk is ahead of what this run armed.");
+    lines.push("A restart was already pending: the file is ahead of this run.");
   }
   if (res.note) lines.push(res.note);
   const planned = plannedLine(res);
@@ -133,9 +133,9 @@ function describe(res: IdentityWriteResult): Outcome {
  * schedule and is not one. Each cause is named, because "not armed" without a
  * reason is the same dead end as a blank cell. */
 function notArmedReason(monitor: boolean, fabric: boolean): string {
-  if (monitor) return "this is a monitor run: every transmit is refused, so the schedule never fires";
-  if (fabric) return "a fabric radio only carries a schedule whose slot belongs to that radio";
-  return "the engine armed no scheduler for this airframe on this run";
+  if (monitor) return "On in the file. Not armed: a monitor run never transmits.";
+  if (fabric) return "On in the file. Not armed: this radio in the fabric is not the one that slot schedules.";
+  return "On in the file. Not armed on this run.";
 }
 
 /** `0x78`, from the number the API answers (`120`). */
@@ -262,16 +262,15 @@ export function IdentityCard({
 
   return (
     <div className="card pad">
+      {/* One sentence: what the card is for. The mechanics belong in the
+          disclosure, where a reader who wants them can open it. */}
       <div className="ident-intro">
-        <b>What peers see this radio call itself.</b>{" "}
-        <span>Both are config — a change applies after restart.</span>
+        <span>The name this radio broadcasts, and when it says it next.</span>
         <details className="inline-help ident-help">
           <summary>How this works</summary>
           <p className="n">
-            Enabling a schedule writes the file and arms nothing until the daemon restarts: a
-            MeshCore advert timestamp must be strictly newer than the last one a peer saw. On-air
-            state comes from <code>GET /api/status</code>; the file's next state comes from the
-            write's own answer.
+            Both are config: enabling one edits the file and takes effect at the next restart. The
+            timers and node ids are this run&rsquo;s own.
           </p>
         </details>
       </div>
@@ -499,22 +498,18 @@ function Half({
             claim the config never made. With no table view there is nothing to
             say, so nothing is said. */}
         {name && fromDevice ? (
-          <div className="hist-label">from [device] name — this block sets no long_name</div>
+          <div className="hist-label">inherited from [device] name</div>
         ) : name && file ? (
-          <div className="hist-label">the name this block sets</div>
+          <div className="hist-label">set by this block</div>
         ) : null}
       </div>
 
       {!side ? (
         <p className="muted-note">
-          <code>GET /api/status</code> answered no <code>identity</code> block, so this run reports
-          the config only — the node id, the count and the timer are the engine’s to give.
+          This run reports the file only, so there is no node id or timer to show yet.
         </p>
       ) : enabled && !armed ? (
-        <p className="muted-note">
-          Enabled in the config, {notArmedReason(monitor, fabric)}. The schedule below is what the
-          file says, not what this run will do.
-        </p>
+        <p className="muted-note">{notArmedReason(monitor, fabric)}</p>
       ) : null}
 
       <div className="chips">
@@ -539,10 +534,9 @@ function Half({
                   ? "the table names no slot, so it uses the plan's own " +
                     (isMt ? "Meshtastic" : "MeshCore") +
                     " egress"
-                  : // A resolved slot with no provenance: the daemon named the air it
-                    // leaves on but not which config key decided it (the not-armed arm
-                    // of `identity` answers `slot_source: null`).
-                    "which config key resolved this slot was not reported"
+                  : // A resolved slot with no provenance: the run named the air
+                    // but not which config key chose it.
+                    "chosen by this run"
             }
           >
             slot <b>{slot}</b>
@@ -559,11 +553,11 @@ function Half({
               sent <b>{side.sent.toLocaleString()}</b>
               {/* A schedule that was never armed has sent 0 because nothing could
                   send, which is not the same fact as one that has run and sent 0. */}
-              <span className="ident-qual">{side.armed ? "across restarts" : "nothing armed"}</span>
+              <span className="ident-qual">{side.armed ? "this run" : "nothing armed"}</span>
             </>
           ) : (
             <>
-              sent <span className="ident-absent">not reported — no identity block</span>
+              sent <span className="ident-absent">not known yet</span>
             </>
           )}
         </span>
@@ -609,8 +603,8 @@ function Half({
             <span className="mono">{side?.key ?? file?.key}</span>
           ) : (
             // The daemon resolves this path even when nothing is armed, so an
-            // absent one means an older daemon, not a missing key file.
-            <span className="ident-absent">not reported by this run</span>
+            // absent one is a daemon that cannot answer, not a missing key file.
+            <span className="ident-absent">not known yet</span>
           )}
         </Line>
 
@@ -621,11 +615,11 @@ function Half({
                 {side || mtFile
                   ? // A view that knows about the channel said there is none.
                     <>
-                      no <code>[channel]</code> row is armed, so a nodeinfo has nothing to sign with
+                      no <code>[channel]</code> — add one on the Channels page
                     </>
                   : // Neither view exists (a daemon older than both), so the page has
                     // not been told either way and must not claim the row is missing.
-                    "not reported: this run serves no identity block and no [nodeinfo] view"}
+                    "not known yet"}
               </span>
             ) : (
               <>
@@ -648,12 +642,12 @@ function Half({
             {mcFile ? (
               <>
                 <span className="mono">{mcFile.type}</span>
-                <span className="ident-absent"> — MeshCore adverts carry a type, not a role</span>
+                <span className="ident-absent"> — MeshCore calls this a type, not a role</span>
               </>
             ) : (
               // `effective.mc_advertise` is an object on every daemon that knows the
               // table, so an absent one is an older daemon, not an absent block.
-              <span className="ident-absent">not reported by this run</span>
+              <span className="ident-absent">not known yet</span>
             )}
           </Line>
         )}
@@ -663,21 +657,17 @@ function Half({
             {mtFile ? (
               <>
                 <b>{mtFile.role.replace(/_/g, " ")}</b>
-                <span className="ident-absent">
-                  {" "}
-                  · number {mtFile.role_number}, published in the <code>User</code> and taken from{" "}
-                  <code>[relay] role</code>
-                </span>
+                <span className="ident-absent"> · role {mtFile.role_number}</span>
               </>
             ) : side?.role != null ? (
               // The engine answers the number even when the config view does not
               // carry the spelling, so show what there is instead of nothing.
               <>
-                <b>role number {side.role}</b>
-                <span className="ident-absent"> — this run serves no [nodeinfo] view to name it</span>
+                <b>role {side.role}</b>
+                <span className="ident-absent"> — the run reports the number, not the name</span>
               </>
             ) : (
-              <span className="ident-absent">not reported by this run</span>
+              <span className="ident-absent">not known yet</span>
             )}
           </Line>
         ) : null}
@@ -707,41 +697,37 @@ function Half({
 
 function nameAbsence(enabled: boolean, isMt: boolean): string {
   if (!enabled) return "off — no name is broadcast";
-  return isMt
-    ? "no name resolved: [device] name is empty and [nodeinfo] sets no long_name"
-    : "no name in [mc_advertise] — MeshCore would drop the advert";
+  return isMt ? "no name set" : "no name — MeshCore drops a nameless advert";
 }
 
 function slotAbsence(side: IdentitySide | null, enabled: boolean, armed: boolean, isMt: boolean): string {
-  const airframe = isMt ? "Meshtastic" : "MeshCore";
-  if (!side) return "not reported";
-  if (!enabled) return `off — nothing is scheduled on the plan's ${airframe} egress`;
-  if (!armed) return `not armed on this run, so the plan's ${airframe} egress was never resolved`;
-  // Armed with no slot: the run has a schedule but could not name the air it
-  // leaves on, which is not the same sentence as "not armed".
-  return `armed, but this run named no ${airframe} slot for it`;
+  if (!side) return "not known yet";
+  if (!enabled) return "off";
+  if (!armed) return "no slot until this run arms it";
+  return isMt ? "no Meshtastic slot in the plan" : "no MeshCore slot in the plan";
 }
 
 function nextAbsence(side: IdentitySide | null, enabled: boolean): string {
-  if (!side) return "not reported";
-  if (!enabled) return "off — nothing is scheduled";
-  if (!side.armed) return "not armed on this run";
-  return "no timer published";
+  if (!side) return "not known yet";
+  if (!enabled) return "off";
+  if (!side.armed) return "waits for a restart";
+  return "no timer yet";
 }
 
 function nodeIdAbsence(side: IdentitySide | null, enabled: boolean): string {
-  if (!side) return "the engine reported no identity block";
-  if (!enabled) return "off — no identity is armed";
-  if (!side.armed) return "unknown on this run: the key file is only opened by a scheduler";
-  return "the key file has not been opened yet";
+  if (!side) return "this daemon does not report one";
+  if (!enabled) return "off";
+  if (!side.armed) return "unknown until the next restart";
+  return "not read yet";
 }
 
 function publicKeyAbsence(side: IdentitySide | null, enabled: boolean, isMt: boolean): string {
-  if (!isMt) {
-    return "MeshCore sends no separate key field: the node id is the public key’s leading bytes and the key itself travels inside every advert";
-  }
-  if (!side) return "the engine reported no identity block";
-  if (!enabled) return "off — no identity is armed";
-  if (!side.armed) return "unknown on this run: the key file is only opened by a scheduler";
-  return "not published by this daemon";
+  // MeshCore has no place that holds a key separately: the node id *is* the
+  // key's first bytes. So this row is never a gap there, and a page that prints
+  // "absent" would be wrong about a node that is signing fine.
+  if (!isMt) return "carried by the id above";
+  if (!side) return "this daemon does not report one";
+  if (!enabled) return "off";
+  if (!side.armed) return "unknown until the next restart";
+  return "not published";
 }

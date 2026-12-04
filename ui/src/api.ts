@@ -528,10 +528,19 @@ export interface BusView {
   skipped?: BusSkips;
 }
 
+/** What this process is running, in the daemon's own words. The sidebar keys on
+ * this one field: `monitor`/`survey` two lines down are the older pair and can
+ * disagree with themselves while a scan is closing its window. */
+export type RunMode = "run" | "monitor" | "survey";
+
 export interface Status {
   version: string;
   radio: string;
+  /** Absent from a daemon older than it — a page must not read a missing mode
+   * as `run`. */
+  mode?: RunMode;
   monitor: boolean;
+  survey?: boolean;
   started: number;
   events: number;
   stats: Stats;

@@ -2776,6 +2776,12 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     // `next_epoch - Date.now()/1000`.
                     "now": crate::state::unix_now(),
                     "radio": shared.radio,
+                    // One string for the mode, beside the two flags that
+                    // already answered it. A page that reads `monitor` alone
+                    // cannot tell a relay run from a survey mid-switch; and a
+                    // field that is absent (not `false`) reads as "no answer"
+                    // in a dashboard that has to say what the run is doing.
+                    "mode": shared.mode_name(),
                     "monitor": shared.is_monitor(),
                     "survey": shared.is_survey(),
                     "started": shared.started,

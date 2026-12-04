@@ -2786,19 +2786,29 @@ impl Config {
                      advertised once per radio, which is a self-inflicted duplicate"
                 );
             }
-            // The frame has to be encrypted with *something*, and the TX egress is
-            // `[channel]` for every other Meshtastic send. Without it we would
-            // either invent a key or emit plaintext that no armed channel reads.
-            // This is the only check here that does not look at the key file:
-            // `validate` runs on every parse (and on the API's candidate check),
-            // so it stays a rule about the file's text. Key usability — a seed that
-            // will not decode, a node_id that disagrees with crc32(pubkey) — is a
-            // startup matter, like `mt_keyring`'s, and the engine warns about it.
+            // A nodeinfo is encrypted with the send channel's key, like every
+            // other Meshtastic frame: with no channel at all there is no header
+            // hash and nothing to sign with, so the frame could only be invented
+            // plaintext that no armed channel reads. This check does not read the
+            // key file — `validate` runs on every parse and on every API candidate
+            // — so it stays a rule about the file's text. Key *usability* is a
+            // startup matter, like `mt_keyring`'s: the engine warns about a seed
+            // that will not decode or a node_id that disagrees with crc32(pubkey).
             match &self.channel {
+                // No `[channel]` at all is a file with nothing for a Meshtastic
+                // frame to be signed *with*. It is still legitimate — firmware's
+                // own LongFast channel is armed for TX whenever
+                // `[relay] default_channel` is on, which is the default and is
+                // exactly how a node with no private channel broadcasts — so the
+                // rule is "a channel has to exist", not "the operator has to make
+                // one", and the message names the fix without contradicting
+                // itself about encryption.
+                None if self.relay.default_channel => {}
                 None => anyhow::bail!(
-                    "[nodeinfo] enabled but no [channel] is configured: nodeinfo is \
-                     encrypted like every other Meshtastic frame, and there would be no \
-                     channel hash for its header or key for its payload"
+                    "[nodeinfo] enabled but there is no Meshtastic channel to sign with: \
+                     the file has no [channel] and [relay] default_channel is false. Drop a \
+                     `[channel]` row in (rustrepeater passwd/the channels page) or leave \
+                     default_channel = true, which arms firmware's own LongFast channel"
                 ),
                 Some(ch) => {
                     ch.key()?;

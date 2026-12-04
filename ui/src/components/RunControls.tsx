@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { CircleStop, Loader2, Power, Radio, RotateCcw } from "lucide-react";
 import { RefreshCw } from "lucide-react";
-import { get, post, ApiError, type Status } from "../api";
+import { get, post, ApiError, type RunMode, type Status } from "../api";
 import { usePoll } from "../hooks/usePoll";
 import { useToken } from "../context/TokenContext";
 import "../styles/run.css";
@@ -42,10 +42,6 @@ interface Pending {
   from: string;
 }
 
-/** `Status` answers `monitor` (and, from the daemon that has it, `survey`); the
- *  survey flag is read off the same document the socket prints. */
-type Live = Status & { survey?: boolean };
-
 export function RunControls() {
   const { token } = useToken();
   const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status", token), 4000, [token]);
@@ -55,14 +51,14 @@ export function RunControls() {
   const [armed, setArmed] = useState(false);
   const [restartArmed, setRestartArmed] = useState(false);
 
-  const live = data as Live | null;
-  const mode: "run" | "monitor" | "survey" | null = !live
+  const live = data as Status | null;
+  // One field: the daemon names its own mode. The old page read `monitor` off
+  // the status document, which answers no such thing as a *mode* — a missing
+  // flag read as `false`, and every run claimed to be `run` (or, once `mode`
+  // was expected here, `null`, which disabled every button).
+  const mode: RunMode | null = !live
     ? null
-    : live.survey
-      ? "survey"
-      : live.monitor
-        ? "monitor"
-        : "run";
+    : live.mode ?? (live.survey ? "survey" : live.monitor ? "monitor" : "run");
 
   // A parked switch is not the switch: `/api/status` answers the old mode until
   // the loop has left and the new image has bound the socket. The pending state

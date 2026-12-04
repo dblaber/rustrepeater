@@ -22,4 +22,10 @@ ui/*.tsbuildinfo
 # Compose environment (RR_WEB_TOKEN). `.env.example` is the template; this file is
 # the one that holds the token, and compose reads it from the project directory.
 .env
+
+# A live bench config: it carries the operator's channel key and the admin password
+# hash, so it is gitignored like the example's own `*.local.toml`, and the state file
+# beside it holds heard traffic. Both live in `config/`, which nothing else tracks.
+config/*
+!config/.gitkeep
 rustrepeater-web.json

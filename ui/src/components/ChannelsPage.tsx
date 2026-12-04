@@ -363,10 +363,9 @@ export function ChannelsPage() {
               reads it back.
             </p>
             <p>
-              No endpoint serves a key value, in any encoding — so a generated key never enters
-              this browser at all, and a pasted one is sent once and dropped. Rename and remove
-              carry no key at all. Every action writes the config file and answers{" "}
-              <code>restart_required</code>.
+              A key goes in and is never read back — a generated one never enters this browser, and
+              a pasted one is sent once and dropped. Rename and remove carry no key at all. Every
+              action rewrites the config file; the run takes it at the next restart.
             </p>
           </>
         }

@@ -546,3 +546,19 @@ Verification: `tsc -b && vite build`, `cargo build -p rr-daemon --release`,
 `cargo clippy --workspace` clean, and every route captured in a real browser over
 CDP at 1440 px (`captureScreenshot`, not `--screenshot`, which races hydration and
 photographs a blank page).
+
+## Dashboard truth and copy — 2026-12-03 (after the UI pass)
+
+| Ask | Landing |
+|---|---|
+| Sidebar showed "Asking the daemon what it is doing…" and refused every mode button, on a run that was relaying | `status` never carried a *mode*: `RunControls` read `live.monitor`, got `undefined`, fell back to `null`. The socket's `status` now publishes **`mode`** (`server::mode_name()`: `run`/`monitor`/`survey`), `api.ts` types it as `RunMode`, and the sidebar reads that one field — the flags stay as the fallback for a daemon older than it |
+| `[nodeinfo]` refused with "no `[channel]` is configured … no key for its payload" although LongFast was armed | the refusal was wrong twice: a file with no `[channel]` is legal while `[relay] default_channel` arms firmware's own LongFast (the default), and its wording implied the broadcast could not be encrypted. `validate` now refuses only when *no* channel exists at all, names both fixes in words, and the test that pinned the old rule became two: refuse-with-flag-off, accept-with-flag-on |
+| `[nodeinfo]` derived its channel hash a second time, from `cfg.channel` directly | it goes through `engine::mt_egress` — the same resolver a socket send uses — so an advert can never leave under a channel a send would refuse, and `channel_name`/`channel_hash` are the frame's own |
+| Configured identity was "too wordy again" | intro cut from four clauses to one sentence (`The name this radio broadcasts, and when it says it next`); "Enabled in the config, the engine armed no scheduler…" → "On in the file. Not armed on this run."; the outcome notice no longer recites `restart_required` |
+| Transport jargon in cards | "MeshCore sends no separate key field: the node id is the public key's leading bytes and the key travels inside every advert" → **"carried by the id above"**; "published in the `User`" → `· role 0`; "older daemon" / "not reported by this run" / "serves no identity block" → "not known yet"; `/channels` and `/config` copy states the fact (*takes effect at the next restart*) instead of the field name `restart_required` |
+
+Verified: `cargo test -p rr-daemon` **505 passed**, `cargo clippy --workspace` clean,
+`tsc -b && vite build` green, the new strings present in the shipped bundle and the old
+jargon gone (`no separate key field` absent), and `GET /api/status` on the live hardware
+run answers `{"mode":"run","monitor":false,"survey":false}` beside real decoded LongFast
+frames (`dec portnum=70 route via …`, `GEM EDC 6`).
