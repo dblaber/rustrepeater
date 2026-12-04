@@ -2197,6 +2197,17 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   user explicitly asked for this.
 - Commit small, push to `origin` (https://git.app.da4.org/dmb/rustrepeater.git)
   after every verified milestone — the user asked for regular pushes.
+- **After every verified featureset, restart the bench daemon so the operator
+  sees the change**: kill every running `rustrepeater`/`rr-daemon` instance
+  (`pkill -f rustrepeater`), rebuild release (`cargo build --release -p
+  rr-daemon`), and relaunch with `setsid nohup ./target/release/rustrepeater
+  run config/bench-hw.toml` (bind is `0.0.0.0:8099`; log `/tmp/ui/hw.log`).
+  The running daemon is the *old* binary until it is restarted — a feature that
+  is merged but not running reads as "the change did not land". If the operator
+  needs a password, set a fresh one with
+  `./target/release/rustrepeater passwd config/bench-hw.toml --password <pw>`
+  (the old Argon2 hash is not invertible; restart again to apply it) and tell
+  the operator the new one.
 - Keep `cargo fmt --all` + `cargo clippy --workspace` warning-free.
 - Never gate a commit on `cargo test --workspace | tail` (or `| grep`): a pipeline
   reports the *last* command's status, so a compile error passes the `&&` and lands
