@@ -1540,7 +1540,13 @@ mod tests {
 
         // A url that names no host we can use answers no broker, because there is
         // none to name; the refusal is the whole value of that row.
-            .with_error("[mqtt] url has an unsupported scheme");
+        let junk = bus_view_off(
+            &mqtt("nope://broker:1883"),
+            &test_cfg("primary"),
+            false,
+            Air::Meshtastic,
+        )
+        .with_error("[mqtt] url has an unsupported scheme");
         assert_eq!(junk.broker, None, "{junk:?}");
         assert!(junk.configured && !junk.connected);
     }
@@ -1675,7 +1681,7 @@ cr = 5
         let (topic, bytes) = sealed
             .envelope_for(&heard)
             .expect("a frame this shape carries");
-        assert_eq!(topic, "rustrepeater/2/e/dmb/!f00d1a2b");
+        assert_eq!(topic, "shape/2/e/dmb/!f00d1a2b");
         assert_eq!(bytes[0], 0x0a, "field 1 (`packet`), length-delimited");
         assert!(
             bytes.windows(3).any(|w| w == b"dmb"),
@@ -1696,7 +1702,7 @@ cr = 5
         let (topic, _) = sealed
             .envelope_for(&deaf)
             .expect("the encrypted variant needs no key");
-        assert_eq!(topic, "rustrepeater/2/e/0x78/!f00d1a2b");
+        assert_eq!(topic, "shape/2/e/0x78/!f00d1a2b");
 
         // …and with `encryption` off, firmware publishes the decoded packet **or
         // nothing at all** (`MQTT.cpp` returns and logs "nothing, pkt not
@@ -1704,7 +1710,7 @@ cr = 5
         let open = fw(false, Some("!f00d1a2b"));
         assert_eq!(open.envelope_for(&deaf).err(), Some("not_decrypted"));
         let (topic, bytes) = open.envelope_for(&heard).expect("the decoded variant");
-        assert_eq!(topic, "rustrepeater/2/e/dmb/!f00d1a2b");
+        assert_eq!(topic, "shape/2/e/dmb/!f00d1a2b");
         assert!(
             !bytes.windows(raw.len()).any(|w| w == raw),
             "the ciphertext is not what went up: {bytes:02x?}"
@@ -1742,11 +1748,11 @@ cr = 5
         let mut weird = heard.clone();
         weird.channel = Some("default #1".into());
         let (topic, _) = sealed.envelope_for(&weird).expect("a hash is always safe");
-        assert_eq!(topic, "rustrepeater/2/e/0x78/!f00d1a2b");
+        assert_eq!(topic, "shape/2/e/0x78/!f00d1a2b");
         let mut blank = heard;
         blank.channel = Some("  ".into());
         let (topic, _) = sealed.envelope_for(&blank).expect("so is a blank one");
-        assert_eq!(topic, "rustrepeater/2/e/0x78/!f00d1a2b");
+        assert_eq!(topic, "shape/2/e/0x78/!f00d1a2b");
     }
 
     /// What one hearing becomes on the wire, in each format.
@@ -1780,16 +1786,17 @@ cr = 5
                 },
                 ..mqtt(&format!("127.0.0.1:{port}"))
             };
-            let mut ses = Session::new(
-                &cfg,
-                shared.clone(),
-                "primary",
-                false,
-                format!("127.0.0.1:{port}"),
-                Stop::default(),
-                Some("!f00d1a2b".into()),
+            let mut ses = Session::new(SessionArgs {
+                mqtt: &cfg,
+                cfg: &test_cfg("primary"),
+                shared: shared.clone(),
+                radio: "primary",
+                shared_bus: false,
+                broker: format!("127.0.0.1:{port}"),
+                stop: Stop::default(),
+                gateway: Some("!f00d1a2b".into()),
                 air,
-            )
+            })
             .expect("a session");
             let (mut writer, mut reader) = connect(
                 &mut ses,
@@ -1891,13 +1898,14 @@ cr = 5
             },
             ..mqtt("tcp://127.0.0.1:1883")
         };
-        let mut ses = Session::new(
-            &cfg,
-            shared.clone(),
-            "primary",
-            false,
-            "127.0.0.1:1883".into(),
-            Stop::default(),
+        let mut ses = Session::new(SessionArgs {
+            mqtt: &cfg,
+            cfg: &test_cfg("primary"),
+            shared: shared.clone(),
+            radio: "primary",
+            shared_bus: false,
+            broker: "127.0.0.1:1883".into(),
+            stop: Stop::default(),
             // A run whose file names no `[device] node_id`, `[mqtt] gateway_id` or
             // existing `[nodeinfo]` key: `start()` resolves that chain and hands
             // the answer here, and this is the `None` it hands.
@@ -2039,13 +2047,14 @@ cr = 5
             },
             ..mqtt(&format!("127.0.0.1:{port}"))
         };
-        let mut ses = Session::new(
-            &cfg,
+        let mut ses = Session::new(SessionArgs {
+            mqtt: &cfg,
+            cfg: &test_cfg("primary"),
             shared,
-            "primary",
-            false,
-            format!("127.0.0.1:{port}"),
-            stop.clone(),
+            radio: "primary",
+            shared_bus: false,
+            broker: format!("127.0.0.1:{port}"),
+            stop: stop.clone(),
             // JSON shape on purpose: this test is about the order of the goodbye,
             // and the JSON rows are the shape that publishes something for every
             // hearing, so a `2/e/` skip could not be mistaken for the ordering
