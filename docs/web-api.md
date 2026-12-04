@@ -652,7 +652,7 @@ protocol value a slot takes (`meshtastic`, `meshcore`).
 * **`starters` is the one-click half — but it lives on `/api/config/slots`,**
   never on this static table, because a starter is only valid *for the file it
   would rewrite*. `GET /api/config/slots` answers three entries (Meshtastic
-  LongFast, MeshCore US standard, both airs) already resolved to slot drafts,
+  LongFast, MeshCore US standard, Meshtastic + MeshCore) already resolved to slot drafts,
   plus `added`: what the file's own sections forced it to keep. A file arming
   `[mc_advertise]`/`[mc_relay]` sends MeshCore air, so the Meshtastic starter
   **keeps one MeshCore slot** instead of handing the validator an MC-less plan —
@@ -1759,7 +1759,7 @@ scan plan as drafts and applies them through two calls.
   nothing here retunes a live radio.
 * **Start from.** The page opens with one button per `GET
   /api/config/slots`'s `starters` — `Meshtastic LongFast`, `MeshCore US
-  standard`, `Both airs` — already resolved for *this* file, with `keeps 1
+  standard`, `Meshtastic + MeshCore` — already resolved for *this* file, with `keeps 1
   extra` shown when a section like `[mc_advertise]` forced another airframe in.
   A click replaces the drafts with those slots and does **not** write. Apply was
   never gated on Preview: the route validates and refuses, so a first-time

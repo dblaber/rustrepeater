@@ -530,10 +530,6 @@ export function MetricsPage() {
           ))}
         </div>
       </div>
-      <p className="n metrics-note">
-        Floor, inter-frame gaps and channel use, as the scan loop measured them — its own window,
-        printed by the panel.
-      </p>
 
       <NoisePanel
         data={noise.data}

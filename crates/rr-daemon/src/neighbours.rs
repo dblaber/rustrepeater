@@ -593,6 +593,54 @@ impl Direct {
     }
 }
 
+/// Which airframe's rows a read keeps — the second axis beside [`Direct`]
+/// (protocol × directness), and the same rule shape: one decision, several
+/// spellings, anything unrecognised is `None` so the route answers 400 rather
+/// than hand back the unfiltered table the caller did not ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Airframe {
+    /// Every row, both protocols.
+    #[default]
+    All,
+    /// `proto == meshtastic` only.
+    Meshtastic,
+    /// `proto == meshcore` only.
+    MeshCore,
+}
+
+impl Airframe {
+    /// Parse a query value: `mt`/`meshtastic` and `mc`/`meshcore` narrow to one
+    /// airframe, `0`/`all`/`""`/`both` keep both. Case-insensitive; anything else
+    /// is `None`.
+    pub fn from_query(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "all" | "both" | "false" | "no" => Some(Self::All),
+            "mt" | "meshtastic" => Some(Self::Meshtastic),
+            "mc" | "meshcore" => Some(Self::MeshCore),
+            _ => None,
+        }
+    }
+
+    /// The wire spelling of this filter, as `GET /api/nodes`'s `airframe` field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Meshtastic => "meshtastic",
+            Self::MeshCore => "meshcore",
+        }
+    }
+
+    /// Whether a row belongs to this airframe. Same single-decision rule as
+    /// [`Direct::matches`]: the API and the tests share this one predicate.
+    pub fn matches(self, r: &Neighbour) -> bool {
+        match self {
+            Self::All => true,
+            Self::Meshtastic => r.proto == PROTO_MT,
+            Self::MeshCore => r.proto == PROTO_MC,
+        }
+    }
+}
+
 /// What a packet announced about a node, from whichever decoder read it.
 ///
 /// It exists so this table does not have to know which of the crate's two `User`

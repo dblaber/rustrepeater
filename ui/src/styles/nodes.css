@@ -48,6 +48,8 @@
    would simply never match. */
 .nodes-bar .field { flex: 1 1 220px; min-width: 200px; }
 .nd-field-rule { flex-basis: 320px; max-width: 460px; }
+/* The airframe picker is three short words; it does not need the rule's room. */
+.nd-field-airframe { flex-basis: 170px; max-width: 220px; }
 .nd-field-sort { flex-basis: 180px; max-width: 240px; }
 
 /* `label.field` uppercases its own caption, and `text-transform` is inherited

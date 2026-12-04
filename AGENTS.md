@@ -87,7 +87,7 @@ factory-slot arithmetic (`hash(primary channel name) % slots` over
 region with no preset is never offered. **Region is view state only** — it is
 never written into a draft or the file, and a slot that matches no preset opens
 on `all regions`. (2) `GET /api/config/slots` carries `starters`: three one-click plans
-(Meshtastic LongFast, MeshCore US standard, both airs), each **resolved against
+(Meshtastic LongFast, MeshCore US standard, Meshtastic + MeshCore), each **resolved against
 the file being rewritten** — a file arming `[mc_advertise]`/`[mc_relay]` gets a
 MeshCore slot kept in every plan that would otherwise drop it (`added` says so),
 because the validator refuses MC-less plans on such a file and a first click used
@@ -738,7 +738,7 @@ the answer. Drafts never silently become the file: the draft is dropped on a
 successful write, because the file on disk is then the draft, and reloading
 re-reads the file. Above the slots sits **Start from**, one button per starting
 plan from `slots.starters` (`Meshtastic LongFast`, `MeshCore US standard`,
-`Both airs`); a click fills the drafts with that plan's slots through the same
+`Meshtastic + MeshCore`); a click fills the drafts with that plan's slots through the same
 `presetPatch` a picked preset uses, so the derived keys stay cleared and the
 daemon fills them in. There is deliberately no stored-plan/named-group surface:
 an operator asked for "an easy click", not a second noun to manage.

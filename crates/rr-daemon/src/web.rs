@@ -717,6 +717,10 @@ struct NodesQ {
     /// of them. Anything else is refused: a page that misspells the filter should
     /// find out now, not be handed the unfiltered list it did not ask for.
     direct_only: Option<String>,
+    /// `meshtastic`/`mt` or `meshcore`/`mc` narrows to one airframe; `all`,
+    /// `both` or absent keeps both. Same refuse-a-misspelling rule as
+    /// `direct_only`.
+    protocol: Option<String>,
 }
 
 /// `GET /api/nodes?n=&direct_only=` — the merged neighbour table: every node this
@@ -738,6 +742,19 @@ async fn nodes(State(api): State<Arc<Api>>, Query(q): Query<NodesQ>) -> Response
                 .into_response();
         }
         req["direct_only"] = json!(d);
+    }
+    if let Some(p) = &q.protocol {
+        if crate::neighbours::Airframe::from_query(p).is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": format!(
+                    "protocol wants meshtastic (or mt), meshcore (or mc), all or both; \
+                     got {p:?}"
+                )})),
+            )
+                .into_response();
+        }
+        req["protocol"] = json!(p);
     }
     reply(server::dispatch(&api.shared, req))
 }

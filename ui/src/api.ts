@@ -1596,6 +1596,9 @@ export interface NodeInfo extends Neighbour {
 /** `direct_only=`: which half of the table the daemon answers. */
 export type DirectRule = "all" | "direct" | "ever";
 
+/** `protocol=`: which airframe's rows the daemon answers. */
+export type AirframeRule = "all" | "meshtastic" | "meshcore";
+
 export interface NodesData {
   count: number;
   /** Rows the rule matched, before `n`. */
@@ -1604,6 +1607,13 @@ export interface NodesData {
   known: number;
   /** The daemon's own sentence for the rule it applied. */
   direct_rule: string;
+  /** Which airframe the rows were filtered to. */
+  airframe?: AirframeRule;
+  /** The airframe filter in the daemon's words. */
+  airframe_rule?: string;
+  /** The WHOLE table's split by airframe — never filtered, so a page can show
+   * the breakdown even when the rows below are narrowed to one protocol. */
+  by_airframe?: { meshtastic: number; meshcore: number };
   truncated: boolean;
   nodes: NodeInfo[];
   relays: RelayView[];
@@ -1615,8 +1625,12 @@ export async function getNodes(
   token: string | null,
   rule: DirectRule = "all",
   n = 500,
+  airframe: AirframeRule = "all",
 ): Promise<NodesData> {
-  return get<NodesData>(`/api/nodes?n=${n}&direct_only=${rule}`, token);
+  return get<NodesData>(
+    `/api/nodes?n=${n}&direct_only=${rule}&protocol=${airframe}`,
+    token,
+  );
 }
 
 /* ------------------------------------------------------------ packet viewer --- */

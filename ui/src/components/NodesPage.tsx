@@ -4,6 +4,7 @@ import { usePoll } from "../hooks/usePoll";
 import {
   getNodes,
   type Candidate,
+  type AirframeRule,
   type DirectRule,
   type NodeInfo,
   type PacketRef,
@@ -44,10 +45,20 @@ import "../styles/nodes.css";
 const SORT_KEY = "rustrepeater.nodes.sort";
 const DIRECT_KEY = "rustrepeater.nodes.direct";
 const RULE_KEY = "rustrepeater.nodes.rule";
+const AIRFRAME_KEY = "rustrepeater.nodes.airframe";
 const NO_NAME = "￿"; // sorts after every real name in the name order
 
 /** The `n=` we ask for; `truncated` in the answer says whether that cut. */
 const NODE_LIMIT = 500;
+
+/** The airframe axis beside the directness rule — the same shape: the daemon
+ *  applies it (`?protocol=`) and answers `airframe_rule` with the sentence it
+ *  used, so the page never filters rows itself. */
+const AIRFRAMES: Array<{ key: AirframeRule; label: string }> = [
+  { key: "all", label: "Both" },
+  { key: "meshtastic", label: "Meshtastic" },
+  { key: "meshcore", label: "MeshCore" },
+];
 
 /* ------------------------------------------------------------------ wording --- */
 
@@ -432,7 +443,12 @@ export function NodesPage() {
   const [viewer, setViewer] = useState<ViewerTarget | null>(null);
   const viewerFrom = useRef<HTMLElement | null>(null);
 
-  const data = usePoll(() => getNodes(token, rule, NODE_LIMIT), 5000, [token, rule]);
+  const [airframe, setAirframe] = useState<AirframeRule>(() =>
+    (["all", "meshtastic", "meshcore"] as const).some((k) => k === readStored(AIRFRAME_KEY, "all"))
+      ? (readStored(AIRFRAME_KEY, "all") as AirframeRule)
+      : "all",
+  );
+  const data = usePoll(() => getNodes(token, rule, NODE_LIMIT, airframe), 5000, [token, rule, airframe]);
   const d = data.data;
   const nodes = useMemo(() => d?.nodes ?? [], [d]);
 
@@ -447,6 +463,10 @@ export function NodesPage() {
   const pickRule = (next: DirectRule) => {
     store(RULE_KEY, next);
     setRule(next);
+  };
+  const pickAirframe = (next: AirframeRule) => {
+    store(AIRFRAME_KEY, next);
+    setAirframe(next);
   };
 
   // Escape belongs to the topmost surface. `PacketViewerDialog` attaches its own
@@ -562,6 +582,20 @@ export function NodesPage() {
 
       <div className="card pad">
         <div className="nodes-bar">
+          <label className="field nd-field-airframe">
+            <span>Airframe</span>
+            <select
+              value={airframe}
+              onChange={(ev) => pickAirframe(ev.target.value as AirframeRule)}
+              title="Narrow the table to one protocol — the daemon applies it and reports the whole table's split beside it"
+            >
+              {AIRFRAMES.map((a) => (
+                <option key={a.key} value={a.key}>
+                  {a.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <label className="field nd-field-rule">
             <span>Nodes</span>
             <select
@@ -603,6 +637,14 @@ export function NodesPage() {
                 >
                   {count(d.count)} of {count(d.total)} nodes, rule {shownRule.key}
                 </span>
+                {d.by_airframe ? (
+                  <span
+                    className="badge dim mono"
+                    title="the whole table split by airframe — this count never filters, whatever the dropdowns say"
+                  >
+                    table {formatNumber(d.by_airframe.meshtastic)} MT · {formatNumber(d.by_airframe.meshcore)} MC
+                  </span>
+                ) : null}
                 <span
                   className="badge dim mono"
                   title="known is the whole neighbour table this run has built, whatever rule the rows below were filtered by"
@@ -626,9 +668,16 @@ export function NodesPage() {
         </div>
 
         <p className="n nd-note">
-          Asking the daemon for <b>{shownRule.blurb}</b>. That filter is the daemon&rsquo;s, not
-          this page&rsquo;s: the route applies it and answers with these rows, so nothing is hidden
-          from the table by a test written in the browser.
+          Asking the daemon for <b>{shownRule.blurb}</b>
+          {airframe !== "all" ? (
+            <>
+              {" · "}
+              <b>{d?.airframe_rule ?? (airframe === "meshtastic" ? "Meshtastic rows only" : "MeshCore rows only")}</b>
+            </>
+          ) : null}
+          . Both filters are the daemon&rsquo;s, not this page&rsquo;s: the route applies them and
+          answers with these rows, so nothing is hidden from the table by a test written in the
+          browser.
         </p>
 
         {d?.truncated ? (

@@ -222,6 +222,16 @@ fn direct_rule(d: &crate::neighbours::Direct) -> &'static str {
     }
 }
 
+/// Which airframe's rows a `nodes` read kept, in the reader's words — the
+/// companion of [`direct_rule`] on the protocol axis.
+fn airframe_rule(a: Option<crate::neighbours::Airframe>) -> &'static str {
+    match a.unwrap_or_default() {
+        crate::neighbours::Airframe::All => "both airframes",
+        crate::neighbours::Airframe::Meshtastic => "Meshtastic rows only",
+        crate::neighbours::Airframe::MeshCore => "MeshCore rows only",
+    }
+}
+
 /// A snoop row that still exists, in the shape a neighbour row links to it.
 ///
 /// Deliberately tiny: it says which frame this is and whether it was readable,
@@ -2837,10 +2847,24 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 }
                 _ => crate::neighbours::Direct::All,
             };
+            // The second axis: which airframe's rows. Same rule shape as
+            // `direct_only` — an unrecognised spelling stays `None` and the HTTP
+            // layer answers 400 before dispatch (a companion-socket caller gets
+            // the unfiltered default, which is the shape it asked for).
+            let airframe = match req.get("protocol") {
+                Some(Value::String(s)) => crate::neighbours::Airframe::from_query(s),
+                Some(Value::Bool(_)) | Some(Value::Number(_)) => None,
+                _ => Some(crate::neighbours::Airframe::All),
+            };
             // Matched first, then cut to `n`: `total` and `truncated` answer
             // "how many rows does this rule match", and a count taken after the
             // `take` could only ever say the list was complete.
-            let matched: Vec<_> = all.iter().filter(|r| direct.matches(&r.base)).collect();
+            let matched: Vec<_> = all
+                .iter()
+                .filter(|r| {
+                    direct.matches(&r.base) && airframe.unwrap_or_default().matches(&r.base)
+                })
+                .collect();
             let rows: Vec<_> = matched.iter().take(n).copied().collect();
             let nodes: Vec<Value> = rows
                 .iter()
@@ -2888,6 +2912,15 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 "total": matched.len(),
                 "known": all.len(),
                 "direct_rule": direct_rule(&direct),
+                // The airframe the rows were filtered to, and the whole table's
+                // split by airframe — a breakdown the page can print without
+                // counting rows the `n` cap already cut.
+                "airframe": airframe.unwrap_or_default().as_str(),
+                "airframe_rule": airframe_rule(airframe),
+                "by_airframe": {
+                    "meshtastic": all.iter().filter(|r| r.base.proto == crate::neighbours::PROTO_MT).count(),
+                    "meshcore": all.iter().filter(|r| r.base.proto == crate::neighbours::PROTO_MC).count(),
+                },
                 "truncated": matched.len() > nodes.len(),
                 "nodes": nodes,
                 "relays": relays,
@@ -3713,6 +3746,73 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("no relay in front of it"));
+    }
+
+    /// The protocol axis beside `direct_only`: one airframe's rows, the whole
+    /// table's split by airframe reported whatever the filter is, and a
+    /// misspelling read by the REST layer's 400 (dispatch falls back to all).
+    #[test]
+    fn nodes_filters_by_airframe_and_breaks_the_table_down() {
+        let s = shared();
+        let node = |id: &str, proto: &str, ts: u64| crate::neighbours::Neighbour {
+            id: id.into(),
+            proto: proto.into(),
+            name: None,
+            kind: None,
+            heard: 1,
+            last_seen: ts,
+            rssi: None,
+            snr4: None,
+            lat: None,
+            lon: None,
+            hops: Some(0),
+            direct_seen: 1,
+        };
+        let row = |n| crate::neighbours::NodeRow::new(n, crate::neighbours::NodeExtra::default());
+        s.set_neighbours(vec![
+            row(node("mt:1", crate::neighbours::PROTO_MT, 300)),
+            row(node("mt:2", crate::neighbours::PROTO_MT, 200)),
+            row(node("mc:b", crate::neighbours::PROTO_MC, 250)),
+            row(node("mc:a", crate::neighbours::PROTO_MC, 100)),
+        ]);
+
+        // Unfiltered: everything, and the breakdown of the WHOLE table.
+        let v = dispatch(&s, json!({"cmd": "nodes", "n": 10}));
+        assert_eq!(v["data"]["total"], 4);
+        assert_eq!(v["data"]["airframe"], "all");
+        assert_eq!(v["data"]["by_airframe"]["meshtastic"], 2);
+        assert_eq!(v["data"]["by_airframe"]["meshcore"], 2);
+
+        // MeshCore only: the two MC rows, and the breakdown still describes the
+        // whole table — that is the point of reporting it unfiltered.
+        let v = dispatch(&s, json!({"cmd": "nodes", "protocol": "mc"}));
+        assert_eq!(v["data"]["total"], 2);
+        assert_eq!(v["data"]["airframe"], "meshcore");
+        assert_eq!(v["data"]["by_airframe"]["meshtastic"], 2);
+        assert_eq!(v["data"]["by_airframe"]["meshcore"], 2);
+        let ids: Vec<_> = v["data"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["mc:b", "mc:a"]);
+
+        // Both axes at once: direct ∩ Meshtastic.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "nodes", "protocol": "meshtastic", "direct_only": "1"}),
+        );
+        assert_eq!(v["data"]["total"], 2);
+        assert_eq!(
+            v["data"]["airframe_rule"].as_str().unwrap(),
+            "Meshtastic rows only"
+        );
+
+        // An unknown spelling dispatch treats as all (the REST layer 400s it
+        // before it gets here); the answer must still name the rule it applied.
+        let v = dispatch(&s, json!({"cmd": "nodes", "protocol": "zigbee"}));
+        assert_eq!(v["data"]["airframe"], "all");
     }
 
     #[test]

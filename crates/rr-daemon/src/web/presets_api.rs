@@ -64,8 +64,8 @@ fn starters() -> serde_json::Value {
             "presets": ["us-ca"]
         },
         {
-            "id": "both-airs",
-            "label": "Both airs (Meshtastic + MeshCore)",
+            "id": "both",
+            "label": "Meshtastic + MeshCore",
             "note": "The deployment shape this project runs: one radio scanning one Meshtastic slot and one MeshCore slot. Coverage is split between them; the derived table says by how much.",
             "protocol": "mixed",
             "presets": ["longfast-us", "us-ca"]

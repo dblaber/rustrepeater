@@ -18,6 +18,7 @@ import { SlotsPage } from "./components/SlotsPage";
 import { ChannelsPage } from "./components/ChannelsPage";
 import { ConfigPage } from "./components/ConfigPage";
 import { RunControls } from "./components/RunControls";
+import { SidebarMetrics } from "./components/SidebarMetrics";
 import { MoreSheet } from "./components/MoreSheet";
 import { InstallApp, ForgetCredential } from "./components/InstallApp";
 import { useMedia } from "./hooks/useMedia";
@@ -252,6 +253,7 @@ function Shell() {
           ))}
         </nav>
         {phone ? null : <RunControls />}
+        {phone ? null : <SidebarMetrics />}
         <div className="sidebar-foot">
           <div className="meta live-dot">
             <span className={`live-dot ${dotClass}`}><span className="pulse" /></span>

@@ -123,7 +123,8 @@ pub fn doc(claims: &[Credential]) -> Value {
             "description": "One row per node. A name is a **claim**: it is what the node published in a `NODEINFO_APP` packet or a MeshCore advert, and the signature is not verified here (AGENTS fact 19) — `name_source` says which packet said it, and `name_packet` links to that frame while this run still holds it. `relays[]` is every relay byte the air has carried, with the named nodes each byte could be: a Meshtastic `relay_node` is the LOW byte of a node number, a MeshCore path entry the LEADING byte, which is why `protocol` is part of every candidate match.",
             "parameters": [
                 {"name": "n", "in": "query", "schema": {"type": "integer", "default": 200}},
-                {"name": "direct_only", "in": "query", "schema": {"type": "string", "enum": ["0", "1", "ever"]}, "description": "`1` keeps rows whose LAST frame arrived with no relay in front of it; `ever` keeps rows heard at zero relays at some point; anything else is a 400 rather than the unfiltered list"}
+                {"name": "direct_only", "in": "query", "schema": {"type": "string", "enum": ["0", "1", "ever"]}, "description": "`1` keeps rows whose LAST frame arrived with no relay in front of it; `ever` keeps rows heard at zero relays at some point; anything else is a 400 rather than the unfiltered list"},
+                {"name": "protocol", "in": "query", "schema": {"type": "string", "enum": ["meshtastic", "mt", "meshcore", "mc", "all", "both"]}, "description": "narrows to one airframe; `all`/`both`/absent keeps both. A misspelling is a 400, not the unfiltered list"}
             ],
             "responses": ok(json!({
                 "type": "object",
@@ -132,6 +133,9 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "total": {"type": "integer", "description": "Rows that matched the filter, before `n`"},
                     "known": {"type": "integer", "description": "Every node in the table, filtered or not"},
                     "direct_rule": {"type": "string", "description": "Which `direct_only` this answer is, in words, so a subtitle cannot claim the wrong one"},
+                    "airframe": {"type": "string", "enum": ["all", "meshtastic", "meshcore"], "description": "Which airframe the rows were filtered to"},
+                    "airframe_rule": {"type": "string", "description": "The airframe filter in words"},
+                    "by_airframe": {"type": "object", "description": "The WHOLE table's split by airframe (never filtered), so a page can show a Meshtastic/MeshCore breakdown even when the rows are narrowed to one", "properties": {"meshtastic": {"type": "integer"}, "meshcore": {"type": "integer"}}},
                     "truncated": {"type": "boolean"},
                     "nodes": {"type": "array", "items": {"$ref": "#/components/schemas/Neighbour"}},
                     "relays": {"type": "array", "items": {"$ref": "#/components/schemas/RelayView"}},

@@ -223,7 +223,7 @@ export function SlotsPage() {
       const fromFile = d.slots.map((s) => ({ ...s.draft }));
       setFileDrafts(fromFile);
       // A "Use in a slot" click on /scan writes one draft here: the key is a
-      // request to seed the editor with that air, never a silent overwrite of a
+      // request to seed the editor with that preset, never a silent overwrite of a
       // plan the operator typed, so it wins once and is cleared.
       let seeded: SlotDraft[] | null = null;
       try {
@@ -867,8 +867,8 @@ function SlotCard({
             value={draft.protocol}
             onChange={(e) => onChange({ protocol: e.target.value })}
           >
-            <option value="meshtastic">meshtastic</option>
-            <option value="meshcore">meshcore</option>
+            <option value="meshtastic">Meshtastic</option>
+            <option value="meshcore">MeshCore</option>
           </select>
         </label>
       </div>
@@ -941,7 +941,7 @@ function SlotCard({
               {matched
                 ? matched.verified
                   ? matched.note
-                  : `${matched.note} This bench has not received this air — those numbers are cited, not measured here.`
+                  : `${matched.note} This bench has not received this preset — those numbers are cited, not measured here.`
                 : "Custom values. A preset fills frequency, bandwidth, SF and CR only — the preamble, sync word and LDRO follow the protocol and the SF, so choosing one cannot leave a MeshCore slot on Meshtastic’s sync word."}
             </p>
             {caveat ? (
@@ -1135,7 +1135,7 @@ function PerSlotDerived({ slots }: { slots: SlotView[] }) {
     <div className="table-wrap" style={{ marginTop: 12 }}>
       <table className="data">
         <thead>
-          <tr><th>Slot</th><th>Air</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Role</th></tr>
+          <tr><th>Slot</th><th>Protocol</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Role</th></tr>
         </thead>
         <tbody>
           {slots.map((s) => (
@@ -1156,7 +1156,7 @@ function PerSlotDerived({ slots }: { slots: SlotView[] }) {
                     {s.role_source === "relay" ? " · plan" : ""}
                   </>
                 ) : (
-                  // MeshCore answers no role, so the row says which air that is
+                  // MeshCore answers no role, so the row says which protocol that is
                   // rather than leaving a blank to be read as a missing value.
                   <span className="hist-label">none · MeshCore</span>
                 )}
