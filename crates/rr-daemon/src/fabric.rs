@@ -677,19 +677,37 @@ radio = "down"
         let mut roots = Vec::new();
         for s in &subs {
             assert!(s.fabric, "a derived config must know it is one of N");
-            ids.push(s.mqtt.client_id_for(&s.radio.name, s.fabric));
-            roots.push(s.mqtt.root_for(&s.radio.name, s.fabric));
+            ids.push(
+                s.mqtt
+                    .client_id_for(&s.radio.name, s.fabric, crate::config::Air::Meshcore),
+            );
+            roots.push(
+                s.mqtt
+                    .root_for(&s.radio.name, s.fabric, crate::config::Air::Meshcore, s),
+            );
         }
-        assert_eq!(ids, ["rustrepeater-up", "rustrepeater-down"]);
-        assert_eq!(roots, ["rustrepeater/up", "rustrepeater/down"]);
+        assert_eq!(
+            ids,
+            ["rustrepeater-up-mc-up", "rustrepeater-down-mc-down"],
+            "the airframe suffix and the radio level keep the sessions apart"
+        );
+        assert_eq!(
+            roots,
+            ["rustrepeater/meshcore/up", "rustrepeater/meshcore/down"]
+        );
         // The single-radio deployment — every config written before Phase 3 —
         // keeps one flat root and no suffix on an id that already names itself.
         let mut solo = subs[0].clone();
         solo.fabric = false;
-        assert_eq!(solo.mqtt.root_for(&solo.radio.name, false), "rustrepeater");
         assert_eq!(
-            solo.mqtt.client_id_for(&solo.radio.name, false),
-            "rustrepeater-up"
+            solo.mqtt
+                .root_for(&solo.radio.name, false, crate::config::Air::Meshcore, &solo),
+            "rustrepeater/meshcore"
+        );
+        assert_eq!(
+            solo.mqtt
+                .client_id_for(&solo.radio.name, false, crate::config::Air::Meshcore),
+            "rustrepeater-up-mc"
         );
     }
 
@@ -707,12 +725,18 @@ radio = "down"
         let mut bridge_off = cfg();
         bridge_off.bridge.enabled = false;
         let subs = bridge_off.per_radio();
-        let id = |c: &Config| c.mqtt.client_id_for(&c.radio.name, c.fabric);
-        let root = |c: &Config| c.mqtt.root_for(&c.radio.name, c.fabric);
+        let id = |c: &Config| {
+            c.mqtt
+                .client_id_for(&c.radio.name, c.fabric, crate::config::Air::Meshcore)
+        };
+        let root = |c: &Config| {
+            c.mqtt
+                .root_for(&c.radio.name, c.fabric, crate::config::Air::Meshcore, c)
+        };
         assert_ne!(id(&subs[0]), id(&subs[1]), "one id = a disconnect loop");
         assert_ne!(root(&subs[0]), root(&subs[1]), "one topic = one shared lie");
-        assert_eq!(root(&subs[1]), "rustrepeater/down");
-        assert_eq!(id(&subs[0]), "rustrepeater-up");
+        assert_eq!(root(&subs[1]), "rustrepeater/meshcore/down");
+        assert_eq!(id(&subs[0]), "rustrepeater-up-mc-up");
     }
 
     #[test]

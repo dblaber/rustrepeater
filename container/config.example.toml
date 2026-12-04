@@ -214,10 +214,17 @@ enabled = true
 # turn on: there is nothing behind it.
 url = "tcp://mqtt.patinhas.da4.org:1883"
 
-# First topic level(s). A radio's own rows land under `<root>/<radio>/…`, so two
-# runs on one broker do not overwrite each other's retained `status`.
-topic_root = "msh/rustrepeater/NY"
-
+# The bus is **per airframe**: one `[mqtt]` table, two sessions, two trees.
+# Meshtastic publishes firmware's shape — the binary `ServiceEnvelope` a stock
+# Meshtastic client, `meshmonitor` or `mesh_web_client` subscribes to — under
+# firmware's own root (`msh` by default, `Default.h:80`, gaining a region level
+# on a region change). MeshCore's reference tree ships no MQTT to follow, so its
+# rows are this project's own JSON, under their own root so they never land
+# where Meshtastic clients look. A radio's rows land under `<root>/<radio>/…`,
+# so two runs on one broker do not overwrite each other's retained `status`.
+#
+# The per-airframe slices (`[mqtt.meshtastic]`, `[mqtt.meshcore]`, each with its
+# own `[mqtt.<airframe>.air]` table carrying `topic_root` and `client_id`) are below.
 # Broker user. The password is not here and never will be — see password_env.
 username = "meshdev"
 
@@ -231,18 +238,12 @@ password_env = "RR_MQTT_PASSWORD"
 # guarantee on the bus than the operator configured.
 qos = 1
 
-# What goes on the bus. "firmware" is the binary ServiceEnvelope a stock
-# Meshtastic client, meshmonitor or mesh_web_client subscribes to, on
-# `<root>/2/e/<channel>/!<gateway>`; "json" is this project's own row set, which
-# `mosquitto_sub` can read and a Meshtastic app cannot. The two are never mixed
-# on one broker. `status`/`tx`/`metrics` are ours either way.
-format = "firmware"
-
 # Firmware's `encryption_enabled` — the app's "Send encrypted packets to MQTT".
-# On: every Meshtastic frame goes up as the ciphertext it arrived with, so the
-# bus carries the air whether or not we hold the key, and cannot carry a plaintext
-# we never had. Off: only frames we can decrypt publish, as decoded rows.
-encryption = true
+# On (the default): every Meshtastic frame goes up as the ciphertext it arrived
+# with, so the bus carries the air whether or not we hold the key, and cannot
+# carry a plaintext we never had. Off: only frames we can decrypt publish, as
+# decoded rows.
+# encryption = true
 
 # The node id the uplink topic's last level and ServiceEnvelope.gateway_id carry.
 # Order of resolution: this key, then `[device] node_id`, then the node number of
@@ -251,10 +252,10 @@ encryption = true
 #
 # But it has to come from *somewhere*, and as shipped this seed has none of the
 # three — `[nodeinfo]` is off (see above) and `[device] node_id` is commented out.
-# The consequence is specific and the daemon prints it at startup: with
-# `format = "firmware"` and no gateway id, the run publishes `status`, `tx` and
-# `metrics` and **no heard frames at all**, because there is no `2/e/…` topic to
-# put them on. So before expecting traffic on the bus, do one of:
+# The consequence is specific and the daemon prints it at startup: with no
+# gateway id the run publishes `status`, `tx` and `metrics` and **no heard frames
+# at all**, because there is no `2/e/…` topic to put them on. So before expecting
+# traffic on the bus, do one of:
 #
 #   gateway_id = "!f00d1a2b"      # publish as this gateway, explicitly
 #   [device] node_id = "0xf00d1a2b"
@@ -265,12 +266,18 @@ encryption = true
 # which of the two states a run is in.
 # gateway_id = "!f00d1a2b"
 
-# MQTT client identifier. Defaults to `rustrepeater-<radio>` because two runs
-# that connect under one identifier disconnect each other in a loop
-# (MQTT-3.1.4-2). Set it when this host has more than one deployment on one
-# broker; on a `[[radios]]` fabric it is ignored with a warning, because each
-# member needs its own.
+# Per-airframe MQTT client identifiers, one under each slice below. They default
+# to `rustrepeater-<radio>-<mt|mc>` because two runs that connect under one
+# identifier disconnect each other in a loop (MQTT-3.1.4-2). Set them when this
+# host has more than one deployment on one broker; on a `[[radios]]` fabric the
+# radio name is appended automatically, because each member needs its own.
 # client_id = "rustrepeater-ny-1"
+[mqtt.meshtastic.air]
+topic_root = "msh/rustrepeater/NY"
+
+[mqtt.meshcore.air]
+topic_root = "rustrepeater/meshcore"
+
 
 # State, the seen-cache tail and any identity key live in the writable volume —
 # the rootfs is read-only.

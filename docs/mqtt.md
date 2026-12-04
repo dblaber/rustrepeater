@@ -1,8 +1,13 @@
 # rustrepeater MQTT telemetry
 
 A second reader of the same views the dashboard reads, writing to a broker instead
-of a browser: `<root>/status` (retained, with a Last Will), `<root>/rx`, `<root>/tx`
-and `<root>/metrics`. Off unless `[mqtt] enabled` names a broker.
+of a browser: `<root>/status` (retained, with a Last Will), `<root>/rx` (the
+MeshCore session's JSON rows), `<root>/tx` and `<root>/metrics`. Off unless
+`[mqtt] enabled` names a broker. The bus is **per airframe**: one `[mqtt]` table,
+two publisher sessions, two topic trees — Meshtastic's is firmware's contract
+(a binary `ServiceEnvelope` under `msh/<region>/2/e/…`, what a stock Meshtastic
+client or meshmonitor subscribes to), MeshCore's is this project's own JSON rows
+under its own root, because the MeshCore reference tree ships no MQTT to follow.
 
 Three rules, all of them ones this project already lives by.
 
@@ -30,74 +35,69 @@ Three rules, all of them ones this project already lives by.
 [mqtt]
 enabled = true
 url = "mqtt://127.0.0.1:1883"      # or tcp://host:port, or a bare host:port
-topic_root = "rustrepeater"        # first level of every topic this run publishes
-# client_id = "rustrepeater-bench" # default: rustrepeater-<radio>
 # username = "rustrepeater"
 # password_env = "RR_MQTT_PASSWORD"
-format = "firmware"                # "firmware" (Meshtastic's own shape) or "json"
-encryption = true                  # firmware format: forward ciphertext as heard
-# gateway_id = "!aabbccdd"         # firmware format: who heard it; default [device] node_id
 qos = 0                            # 0 (fire and forget) or 1 (PUBACK)
 keepalive_s = 30
 status_interval_s = 30             # how often the retained status is refreshed
 metrics_interval_s = 60            # 0 turns the metrics topic off
-plaintext = false                  # decoded text stays in the daemon
+plaintext = false                  # decoded text stays in the daemon (MeshCore rows only)
+
+[mqtt.meshtastic.air]              # firmware's contract: `msh` by default,
+topic_root = "msh"                 # + a region level from the plan (msh/US/…)
+# client_id = "rustrepeater-bench-mt"
+[mqtt.meshtastic]
+encryption = true                  # heard frames go up as the ciphertext they arrived with
+# gateway_id = "!aabbccdd"         # who heard it; default [device] node_id
+
+[mqtt.meshcore.air]                # this project's own JSON rows, own tree:
+topic_root = "rustrepeater/meshcore"
+# client_id = "rustrepeater-bench-mc"
 ```
 
-Two formats, because two kinds of consumer ask for this feed. **`firmware`** (the
-default) puts the frames this radio hears on the bus in exactly the shape Meshtastic's
-own firmware does — the same topic levels, the same binary `ServiceEnvelope`, the same
-encrypted-as-heard payload — so `meshtastic --mqtt-address …` and MeshMonitor attach to
-a rustrepeater gateway and work. **`json`** is this project's own topic set: text
-payloads, every airframe including MeshCore, fields named for a dashboard. They differ
-in one more way than the encoding: `firmware` carries only what the program on the
-other end was written to parse, `json` carries everything this radio heard. Both are
-live in one daemon; a run picks one for its frame feed and always publishes its own
-`status`, `tx` and `metrics` rows as JSON, because no firmware consumer cares about a
-duty budget and a dashboard cannot read a `ServiceEnvelope`.
+There is no `format` key. The bus shape follows the airframe: Meshtastic always
+publishes firmware's binary `ServiceEnvelope` — the same topic levels, the same
+encrypted-as-heard payload — so `meshtastic --mqtt-address …` and MeshMonitor
+attach to a rustrepeater gateway and work; MeshCore always publishes this
+project's own JSON rows under its own root, because the MeshCore reference tree
+ships no MQTT to follow. Both sessions publish their own `status`, `tx` and
+`metrics` rows as JSON, because no firmware consumer cares about a duty budget
+and a dashboard cannot read a `ServiceEnvelope`. A session is only spawned for
+an air the plan actually scans: an air with no slot has no hearings to publish,
+and a second connection to the same broker for nothing is a second thing that
+can fail.
 
 `cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.mqtt.toml` is
-the template run; `mosquitto_sub -h 127.0.0.1 -t 'rustrepeater/#' -v` is how you
-watch it. A run that is configured to publish prints one line, before it dials — it
-names the topics and the promises, not a completed handshake (a broker that refuses
-then says so once per episode, see *Connecting*):
+the template run; `mosquitto_sub -h 127.0.0.1 -t '#' -v` is how you watch it (the
+two roots differ — `msh/…` and `rustrepeater/meshcore/…`). A run that is
+configured to publish prints **one line per session**, before it dials — each
+names the topics and the promises, not a completed handshake (a broker that
+refuses then says so once per episode, see *Connecting*):
 
 ```
-mqtt: publishing to 127.0.0.1:1883 as "rustrepeater-primary" — rustrepeater/status (retained), rustrepeater/rx, rustrepeater/tx, rustrepeater/metrics · qos 0 · plaintext off (decoded text stays in the daemon)
+mqtt[meshtastic]: publishing to 127.0.0.1:1883 as "rustrepeater-primary-mt" — msh/US/2/e/<channel>/!24680bdf as binary ServiceEnvelope, msh/US/status (retained), msh/US/tx, msh/US/metrics · qos 0 · as heard — every frame this daemon decoded goes up as the ciphertext it arrived with; one it could not open publishes nothing, as firmware does
+mqtt[meshcore]: publishing to 127.0.0.1:1883 as "rustrepeater-primary-mc" — rustrepeater/meshcore/rx, rustrepeater/meshcore/status (retained), rustrepeater/meshcore/tx, rustrepeater/meshcore/metrics · qos 0 · plaintext off (decoded text stays in the daemon)
 ```
 
-in `json` format, and in `firmware` format:
-
-```
-mqtt: publishing to mqtt.patinhas.example:1883 as "rustrepeater-primary" — msh/US/NY/2/e/<channel>/!24680bdf as binary ServiceEnvelope, msh/US/NY/status (retained), msh/US/NY/tx, msh/US/NY/metrics · qos 0 · as heard — every frame this daemon decoded goes up as the ciphertext it arrived with; one it could not open publishes nothing, as firmware does
-```
-
-Two more lines exist in `firmware` format, each printed only when it is true. A plan
-that also scans MeshCore says so, because a broker fed by this bench then receives one
-airframe and not two:
-
-```
-mqtt: format = "firmware" uplinks Meshtastic frames only; this plan also scans MeshCore, and those rows exist only in format = "json"
-```
-
-and a run with no gateway node id says the louder thing — that it will put **no heard
-frames** on the bus (see *Who is `gateway_id`*), rather than leaving a broker that looks
+One more line exists, printed only when it is true. A Meshtastic session with no
+gateway node id says the louder thing — that it will put **no heard frames** on
+the bus (see *Who is `gateway_id`*), rather than leaving a broker that looks
 idle:
 
 ```
-mqtt: format = "firmware" and no gateway node id — this run publishes its status, its transmits and its counters, and no heard frames. Set [mqtt] gateway_id or [device] node_id.
+mqtt[meshtastic] mqtt: firmware shape and no gateway node id — this run publishes its status, its transmits and its counters, and no heard frames. Set [mqtt.meshtastic] gateway_id or [device] node_id.
 ```
 
-and a config that cannot publish is refused rather than half-tried — and a refusal
-still leaves `/api/status`'s `mqtt` row naming the broker, client id and topic root
-the file asked for, because a row that says "this run wants a bus" next to an empty
-broker reads as "no broker was configured" to anyone looking for the key to fix
-(`docs/web-api.md`). A malformed `url` stops the run at config load, in
-`Config::validate`; an unset `password_env` is
-answered by `mqtt::start`, on the calling thread and before the thread exists, as
-`mqtt publisher disabled: …`. Either way it is a message the operator sees, not a
-publisher that silently never connects. A run with `[mqtt] enabled = false` prints
-nothing at all.
+A config that cannot publish is refused rather than half-tried — and a refusal
+still leaves `/api/status`'s `mqtt` rows (both of them) naming the broker, client
+id and topic root the file asked for, because a row that says "this run wants a
+bus" next to an empty broker reads as "no broker was configured" to anyone
+looking for the key to fix (`docs/web-api.md`). A malformed `url` stops the run
+at config load, in `Config::validate`; an unset `password_env` is answered by
+`mqtt::start`, on the calling thread and before the thread exists, as `mqtt
+publisher disabled: …`. Either way it is a message the operator sees, not a
+publisher that silently never connects. A run with `[mqtt] enabled = false`
+prints nothing at all.
 
 `Config::validate` refuses, rather than repairing (the one row below that is
 `mqtt::start`'s says so):
@@ -112,11 +112,11 @@ nothing at all.
 | `topic_root` empty, containing `+`/`#`, starting with `$`, or containing whitespace | a *published* topic may not contain a wildcard (those are subscription filters — the broker drops the message rather than the config), and `$SYS/…` is the broker's own namespace |
 | `status_interval_s = 0` | that topic is retained, so it has to be refreshed on a timer. `metrics_interval_s = 0` is fine: that one is not retained |
 | `password_env` naming an unset (or empty) variable | refused by `mqtt::start` at startup, not by `validate` — deliberately: `validate` runs on every candidate the API is handed, and a posted candidate is not this process's environment, so judging a variable name against it would refuse a file that is fine on the machine that boots it. Either way it is an error, not a silent downgrade to an anonymous connect — that failure would look like a wrong password, the last thing to suspect |
-| `format` anything but `firmware` or `json` | a typo like `"meshtastic-firmware"` would otherwise arm the *default* and put a shape on the broker the operator did not ask for. `meshtastic` is accepted as a spelling of `firmware`, because that is what the shape is called in the wild |
+| a top-level `topic_root`, `client_id`, `encryption`, `gateway_id` or `format` | the bus is per airframe: those keys live in `[mqtt.meshtastic]` / `[mqtt.meshcore]` now. `deny_unknown_fields` refuses them at load rather than silently ignoring a key an operator just moved |
+| `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | `gateway_id` that is not a node number | it is the last level of every `2/e/` topic and the `gateway_id` a client reads as a node, so it has to be a node number: `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42`. `!notanode` would list a node no client can resolve |
-| `encryption = false` with `format = "json"` | not a refusal, and worth knowing: `encryption` is the *firmware* uplink's variant switch. In `json` format the decoded text is `plaintext`'s decision, and the snoop row carries it either way |
 
-## The firmware frame shape (`format = "firmware"`)
+## The firmware frame shape (the Meshtastic session)
 
 Meshtastic's own MQTT client — the one in firmware, and the one `meshtastic --mqtt-address`,
 MeshMonitor and every `paho` subscriber in the wild are written against — puts a heard
@@ -132,7 +132,7 @@ msh/US/NY/2/e/dmb/!24680bdf
 
 | level | where it comes from | firmware |
 | --- | --- | --- |
-| `<root>` | `[mqtt] topic_root`, or `msh/US/` + the region from `[slot]`'s band when the root is unset | `MQTT.cpp:407` builds `cryptTopic = root + "/2/e/"` |
+| `<root>` | `[mqtt.meshtastic.air] topic_root` (`msh` by default), plus a region level — `msh/<region>` — when the root is the default and the plan's first Meshtastic air matches a preset row or `[mqtt] region` names one | `MQTT.cpp:407` builds `cryptTopic = root + "/2/e/"`, `MQTT.cpp:389-391` the region rewrite |
 | `2/e/` | fixed | the same literal; `2` is the protobuf-portable-service format version and `e` the encrypted variant |
 | `<channel-id>` | the armed channel's **name**, else the preset's display name, else `Custom` | `channels.getGlobalId(chIndex)`, or `"PKI"` for a PKC packet |
 | `<gateway-node-id>` | who heard it — see *Who is `gateway_id`* | `nodeDB->getNodeId()`, i.e. this gateway's own id, not the sender's |
@@ -161,8 +161,8 @@ The payload is `meshtastic.ServiceEnvelope`, hand-encoded in
 
 ### The encryption switch, which is not a "publish more" switch
 
-`[mqtt] encryption` is firmware's `Encryption Enabled` + `Send encrypted packets to
-mqtt` pair, and it chooses **which variant goes up**:
+`[mqtt.meshtastic] encryption` is firmware's `Encryption Enabled` + `Send encrypted
+packets to mqtt` pair, and it chooses **which variant goes up**:
 
 | `encryption` | what goes up | firmware |
 | --- | --- | --- |
@@ -188,8 +188,9 @@ would fill a client's `2/e/` subscription with envelopes its own PSK cannot open
    falls back to `0xhh` of the on-air channel hash. Firmware's `getGlobalId` returns a
    preset display name or `Custom` for an unnamed channel, so the two only diverge for a
    name that would break the topic.
-3. **MeshCore frames are not uplinked.** There is no `ServiceEnvelope` for them; those
-   rows exist only in `json` format. A run whose plan scans both airs says this at startup.
+3. **MeshCore frames never reach this tree.** There is no `ServiceEnvelope` for
+   them; they are the MeshCore session's JSON rows, under its own root, and a
+   session only uplinks its own airframe's hearings.
 4. **`status`, `tx`, `metrics` and the `gap` row stay this project's JSON** in either
    format. They are not mesh traffic, and a firmware consumer has no schema for a duty
    budget. `tx` is still, as ever, only on-air receipts (fact 39).
@@ -205,18 +206,18 @@ would fill a client's `2/e/` subscription with envelopes its own PSK cannot open
 
 ### A frame that cannot go up is counted
 
-Six reasons a `firmware`-shape frame stays in the daemon, each with a name, each
-incrementing a counter that is published in the `bus` block of the `<root>/metrics` row
-and answered by `GET /api/status`:
+Six reasons a frame stays in the Meshtastic session, each with a name, each
+incrementing a counter that is published in the `bus` block of that session's
+`<root>/metrics` row and answered by `GET /api/status`:
 
 | `skipped` key | the frame |
 | --- | --- |
-| `meshcore` | not Meshtastic air (only counted when the format is `firmware`) |
+| `meshcore` | not Meshtastic air — the MeshCore session publishes it as its own JSON row instead |
 | `no_gateway_id` | nothing to put in the topic's last level and `gateway_id` |
 | `no_channel_name` | the row carries neither a usable channel name nor a channel hash — a header we could not fully read |
 | `no_ciphertext` | `encryption = true` and no raw payload was kept for the row |
 | `not_decrypted` | `encryption = false` and the frame never opened |
-| `ring_wrap` | the snoop ring wrapped over unread rows. The `json` format publishes its `gap` row; the firmware format counts it instead, because `<root>/rx` is not a topic firmware publishes and putting a JSON row there would be our own format leaking into the shape that exists to be interchangeable |
+| `ring_wrap` | the snoop ring wrapped over unread rows. The MeshCore session publishes its `gap` row on `<root>/rx`; the Meshtastic session counts it instead, because `<root>/2/e/…` is not a topic firmware publishes a gap on and putting a JSON row there would be our own shape leaking into the contract that exists to be interchangeable |
 
 Without this the only symptom of a mis-armed channel is a broker that receives nothing,
 which is indistinguishable from a quiet band (fact 21).
@@ -226,8 +227,9 @@ which is indistinguishable from a quiet band (fact 21).
 The gateway level is a node id every client on the broker will list, so it is resolved,
 in order:
 
-1. `[mqtt] gateway_id` — `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42` all normalise to
-   `!aabbccdd`;
+1. `[mqtt.meshtastic] gateway_id` — `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42` all
+   normalise to `!aabbccdd`;
+
 2. `[device] node_id`, which is what firmware's `nodeDB` would answer;
 3. the node number that an **existing** `[nodeinfo]` key file implies
    (`nodeinfo::existing_node_num`, read-only — it never creates a key, because a
@@ -239,32 +241,40 @@ in order:
 
 ## The topic tree
 
-The frame feed is the only row whose shape depends on `format`. The other three are
-identical in both formats: they are this daemon's own account of itself, not mesh
-traffic, and a Meshtastic consumer has no schema for a duty budget.
+Each session owns one tree, and within a tree the frame feed is the only row whose
+shape differs between airframes — the Meshtastic session's frames are binary
+`ServiceEnvelope`s on `2/e/`, the MeshCore session's are JSON rows on `rx`. The
+`status`, `tx` and `metrics` rows are this daemon's own account of itself in both
+trees: not mesh traffic, and a Meshtastic consumer has no schema for a duty budget.
 
 | topic | retained | one message is |
 | --- | --- | --- |
-| `<root>/status` | **yes** | the run's whole account of itself, refreshed every `status_interval_s` and rewritten by the broker's Last Will if this process dies |
-| `<root>/rx` | no | **`json` format only** — one frame the PHY reported, decoded or not, both airframes. In `firmware` format the frames are on `<root>/2/e/<channel>/<node>` instead, as binary protobuf |
+| `<root>/status` | **yes** | the session's whole account of itself, refreshed every `status_interval_s` and rewritten by the broker's Last Will if this process dies |
+| `<root>/rx` | no | **MeshCore session only** — one frame the PHY reported, decoded or not. The Meshtastic session's frames are on `<root>/2/e/<channel>/<gateway>` instead, as binary protobuf |
 | `<root>/tx` | no | one transmit this radio put on the air |
-| `<root>/metrics` | no | the counter and gauge snapshot, every `metrics_interval_s`, plus the `bus` block that names the frames this format could not uplink |
+| `<root>/metrics` | no | the counter and gauge snapshot, every `metrics_interval_s`, plus the `bus` block that names the frames this session could not uplink |
 
-In a `[[radios]]` fabric every radio runs its own publisher and the radio name goes
-into both the topics and the client id (`Mqtt::root_for`, `Mqtt::client_id_for`):
-`rustrepeater/<radio>/rx`, `rustrepeater/<radio>/status`. That is not tidiness. Two
-radios under one root would fight over the **same retained `status` topic** — each
-one's `offline` erasing the other's `online` — and MQTT-3.1.4-2 makes two
-connections that share a client identifier disconnect each other in a loop. Whether
-this run is one of *N* publishers comes from `Config::fabric`, not from whether the
-bridge is enabled: a fabric with `[bridge] enabled = false` still runs N publishers
-on one broker, and they cannot share an id.
+In a `[[radios]]` fabric every radio runs both sessions and the radio name goes
+into every tree and every client id (`MqttAir::root_for`,
+`MqttAir::client_id_for`): `msh/US/<radio>/status`,
+`rustrepeater/meshcore/<radio>/rx`. That is not tidiness. Two radios under one root
+would fight over the **same retained `status` topic** — each one's `offline`
+erasing the other's `online` — and MQTT-3.1.4-2 makes two connections that share a
+client identifier disconnect each other in a loop. The two airframes get distinct
+ids for the same reason one radio does: `rustrepeater-<radio>-mt` and
+`rustrepeater-<radio>-mc`, because two connections that share an identifier
+disconnect each other in a loop. Whether this run is one of *N* publishers comes
+from `Config::fabric`, not from whether the bridge is enabled: a fabric with
+`[bridge] enabled = false` still runs 2N sessions on one broker, and they cannot
+share an id.
 
 Every JSON example below is the **field set** of a real capture — mosquitto 2.0.22 on
-loopback, `url = "127.0.0.1:18841"` (the bare `host:port` form), `topic_root =
-"rr-test"`, one `backend = "sim"` radio named `bench` on a two-slot plan, both identity
-broadcasts armed. The numbers are re-labelled to fit a `rustrepeater`-rooted example;
-the keys are the capture's, including which ones are absent.
+loopback, `url = "127.0.0.1:18841"` (the bare `host:port` form), the two roots as
+the example config names them, one `backend = "sim"` radio named `bench` on a
+two-slot plan, both identity broadcasts armed. Each session carries its own
+`airframe` and `client_id` now, so the two trees' rows can be told apart even
+when both land on one broker. The numbers are re-labelled to fit an example; the
+keys are the capture's, including which ones are absent.
 
 ## `<root>/status` — the retained record
 
@@ -274,7 +284,8 @@ or absolute**: `next_epoch` is a Unix second, never a countdown, exactly as
 held.
 
 ```json
-{"online":true,"ts":1764400000,"radio":"primary","client_id":"rustrepeater-primary",
+{"online":true,"ts":1764400000,"radio":"primary","airframe":"meshcore",
+ "client_id":"rustrepeater-primary-mc",
  "monitor":false,"survey":false,"uptime_s":3721,
  "rx":412,"mc_raw":18,"mc_dup":9,"mc_fwd":3,"dup":77,"skip":0,"relayed":26,
  "tx_err":0,"crc_err":31,"budget_drops":0,"slot_switches":1860,
@@ -319,7 +330,7 @@ held.
 
   `online: true` is never written there — that is the full document above.
 
-## `<root>/rx` — every frame the PHY reported
+## `<root>/rx` — every frame the PHY reported (MeshCore session)
 
 One message per row of the snoop ring, which is where "which slot heard it" and
 "was it readable" are *fields* rather than prose:
@@ -401,7 +412,8 @@ missed a burst of transmits is told so instead of finding a hole.
 
 ## `<root>/metrics` — counters and gauges
 
-Every `metrics_interval_s` (default 60; `0` turns the topic off):
+Every `metrics_interval_s` (default 60; `0` turns the topic off). The `bus` block
+names this session's shape and what it could not uplink:
 
 ```json
 {"ts":1764400060,"radio":"primary","uptime_s":3781,
@@ -444,7 +456,10 @@ Every `metrics_interval_s` (default 60; `0` turns the topic off):
 * The identity key's **path**. `/api/status` answers it, because a credential-gated
   loopback reader is the one fixing a permissions problem on that file; a broker on
   another host is not. `status` answers `key_configured` instead.
-* Decrypted message text or previews, unless `[mqtt] plaintext = true`.
+* Decrypted message text or previews, unless `[mqtt] plaintext = true` (which only
+  ever answers for the MeshCore session's JSON rows — firmware's envelope has no
+  field for decoded text, and the Meshtastic session carries ciphertext as heard
+  or the opened payload its `encryption` switch chooses).
 * The web credentials — the `[web] token` and the admin password, in any of its three
   forms (`admin_password_hash`, `admin_password_env`, `admin_password`). This module
   never reads either, and no payload, topic or error string carries a credential of any
@@ -480,21 +495,23 @@ record → DISCONNECT.
   that is almost always MQTT-3.1.4-2 — another run already connected under this
   `client_id` — and "broker closed the connection" alone sends an operator to check
   the network instead of the config.
-* **The publisher also reports its own state into `Shared`**, which is what
-  `GET /api/status`'s `mqtt` block answers: `configured`, `connected`, the broker and
-  client id, the `topic_root` including the level a fabric inserts, `qos`,
-  `plaintext`, `publishes`, and a `note` or `last_error` explaining a bus that is
-  silent. It is **pushed by this thread** at the changes it actually observes — the
-  CONNACK, a failed connect, the clean DISCONNECT — because nothing else can tell a
-  refused CONNACK from a firewalled port, and `[mqtt]` in the config file answers a
-  different question (what the file asks for) than the one an operator with an empty
-  dashboard is asking (`docs/web-api.md`, *What the bus reports about itself*). Two
-  details worth keeping: `publishes` lives in a `Shared` atomic rather than the row,
-  so it is still true while the row is being replaced mid-reconnect, and `last_error`
-  is kept **through** a successful reconnect, so a broker that flapped overnight is
-  still visible in the morning. No credential is representable in this view:
-  `broker` is a host and port the file carries, `client_id` is on every CONNECT, and
-  the error strings name return codes.
+* **Each session reports its own state into `Shared`**, which is what
+  `GET /api/status`'s `mqtt` rows answer — one per airframe, because one table
+  with two sessions cannot answer for both: `configured`, `connected`, the broker
+  and client id, the `topic_root` including the level a fabric inserts, `qos`,
+  `plaintext` (the MeshCore row only), `publishes`, and a `note` or `last_error`
+  explaining a bus that is silent. It is **pushed by that session's thread** at the
+  changes it actually observes — the CONNACK, a failed connect, the clean
+  DISCONNECT — because nothing else can tell a refused CONNACK from a firewalled
+  port, and `[mqtt]` in the config file answers a different question (what the
+  file asks for) than the one an operator with an empty dashboard is asking
+  (`docs/web-api.md`, *What the bus reports about itself*). Two details worth
+  keeping: `publishes` lives in a `Shared` atomic per airframe rather than the
+  row, so it is still true while the row is being replaced mid-reconnect, and
+  `last_error` is kept **through** a successful reconnect, so a broker that
+  flapped overnight is still visible in the morning. No credential is
+  representable in this view: `broker` is a host and port the file carries,
+  `client_id` is on every CONNECT, and the error strings name return codes.
 * **The loop is a poller, not an event consumer**: a 200 ms tick drains inbound
   packets (250 ms read timeout), sends PINGREQ every **half** keepalive while the
   session is up — half, so one lost PINGRESP does not end the session — then the new
@@ -525,8 +542,10 @@ record → DISCONNECT.
 
 ## Broker behaviour, measured against mosquitto 2.0.22
 
-* **Read the retained status with `mosquitto_sub -W 1 -v -t 'rustrepeater/status'`**
-  (exits on a timer) **or `-C 1`** (exits on the first message) — measured against this
+* **Read the retained status with `mosquitto_sub -W 1 -v -t '<root>/status'`** (or
+  `-C 1`, which exits on the first message) — for the two trees,
+  `rustrepeater/meshcore/status` and `msh/US/status` (or whatever roots the file
+  names). Measured against this
   host's broker: both print the retained document and leave it intact afterwards.
   **There is no `-1` in mosquitto_client 2.0.22**: `Error: Unknown option '-1'`, and
   that is the flag AGENTS.md fact 40 gives, so a command copied from there fails before
@@ -563,8 +582,9 @@ record → DISCONNECT.
 ## Verifying it
 
 ```sh
-mosquitto_sub -h 127.0.0.1 -p 1883 -v -t 'rustrepeater/#'      # everything
-mosquitto_sub -h 127.0.0.1 -p 1883 -W 1 -v -t 'rustrepeater/status'   # retained only
+mosquitto_sub -h 127.0.0.1 -p 1883 -v -t '#'                   # everything, both trees
+mosquitto_sub -h 127.0.0.1 -p 1883 -W 1 -v -t 'rustrepeater/meshcore/status'   # retained, one tree
+mosquitto_sub -h 127.0.0.1 -p 1883 -W 1 -v -t 'msh/+/status'                   # the other tree
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.mqtt.toml
 cargo run -p rr-cli -- ctl send "mqtt smoke"                   # one tx row, with chip
 ```

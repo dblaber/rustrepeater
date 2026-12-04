@@ -131,7 +131,15 @@ export function Dashboard() {
  * because an operator asking "why did it not repeat" needs to read the answer,
  * not infer it from a counter that stayed at zero.
  */
-function Policy({ effective, bus, now }: { effective: Effective | null; bus: BusView | undefined; now: number }) {
+function Policy({
+  effective,
+  bus,
+  now,
+}: {
+  effective: Effective | null;
+  bus: { meshtastic: BusView; meshcore: BusView } | undefined;
+  now: number;
+}) {
   if (!effective) return null;
   const relay = effective.mc_relay;
   const advert = effective.mc_advertise;
@@ -242,18 +250,11 @@ function Policy({ effective, bus, now }: { effective: Effective | null; bus: Bus
                 note={`radios ${effective.radios.join(", ")}`}
               />
             ) : null}
-            {bus ? (
-              <Fact
-                k="Message bus"
-                v={
-                  !bus.configured
-                    ? "publishes nothing"
-                    : bus.connected
-                      ? `publishing — ${formatNumber(bus.publishes)} frames`
-                      : "configured, not connected"
-                }
-                note={busNote(bus, now)}
-              />
+            {bus?.meshtastic ? (
+              <BusFact air="Bus — Meshtastic" bus={bus.meshtastic} now={now} />
+            ) : null}
+            {bus?.meshcore ? (
+              <BusFact air="Bus — MeshCore" bus={bus.meshcore} now={now} />
             ) : null}
             <Fact
               k="Reachable at"
@@ -317,6 +318,27 @@ function busNote(bus: BusView, now: number): string {
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+/** One bus row in the runtime-policy table. The bus is per airframe now — one
+ * `[mqtt]` table, two publisher sessions — so the overview answers the question
+ * twice instead of showing one row that cannot tell which airframe it described.
+ * A session whose table is not configured still gets its row: "publishes nothing"
+ * beside the airframe is the honest answer, and a missing row reads as a bug. */
+function BusFact({ air, bus, now }: { air: string; bus: BusView; now: number }) {
+  return (
+    <Fact
+      k={air}
+      v={
+        !bus.configured
+          ? "publishes nothing"
+          : bus.connected
+            ? `publishing — ${formatNumber(bus.publishes)} frames`
+            : "configured, not connected"
+      }
+      note={busNote(bus, now)}
+    />
+  );
 }
 
 /**

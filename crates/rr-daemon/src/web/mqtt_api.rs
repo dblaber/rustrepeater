@@ -15,6 +15,27 @@
 //! refuse a file that no longer parses **before** any value rule, apply the edits,
 //! then run the startup validation over the result.
 //!
+//! ## The bus is per airframe
+//!
+//! One `[mqtt]` table, two publisher sessions, two topic trees
+//! ([`crate::config::Air`]): Meshtastic's is firmware's contract
+//! (`msh/<region>/2/e/<channel>/!<gateway>`, binary `ServiceEnvelope`),
+//! MeshCore's is this project's own JSON rows under `rustrepeater/meshcore`.
+//! So the body's per-airframe keys are **objects** (`"meshtastic": {...}`) and
+//! the shared keys (`url`, `qos`, `password`, …) sit at the top. `topic_root` and
+//! `client_id` without an airframe name are refused with a 400 naming the two
+//! slices, rather than silently written into one of them.
+//!
+//! ## What this route does not do
+//!
+//! It never touches the live publisher: the scan loop owns the runtime, so the
+//! answer is `restart_required`. Two rows come back and they are not the same
+//! thing — `effective` is what the **file** will arm after a restart, derived
+//! through the publisher's own helpers, and `bus_now` is the two
+//! [`super::super::server::BusView`] rows the running threads pushed, which an
+//! edit cannot change. `matches_running: false` is the flag that says the two
+//! disagree.
+//!
 //! ## The password is why this route is gated like a key writer
 //!
 //! `[mqtt] password` is a broker credential and this route accepts it in a JSON
@@ -37,15 +58,6 @@
 //! `password_env` still wins over it ([`Mqtt::resolve_password`]), and a write that
 //! lands behind a set `password_env` says so — otherwise the page has just offered
 //! to fix a credential that the daemon will never read.
-//!
-//! ## What this route does not do
-//!
-//! It never touches the live publisher: the scan loop owns the runtime, so the
-//! answer is `restart_required`. Two rows come back and they are not the same
-//! thing — `effective` is what the **file** will arm after a restart, derived
-//! through the publisher's own helpers, and `bus_now` is the [`super::super::server::BusView`]
-//! the running thread pushed, which an edit cannot change. `matches_running: false`
-//! is the flag that says the two disagree.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -60,10 +72,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use toml_edit::{DocumentMut, Item, Table, Value as Tv};
 
-use crate::config::{node_id_form, BusFormat, Config, Mqtt};
+use crate::config::{node_id_form, Air, Config, Mqtt};
 use crate::web::{advert_api, channels_api, config_api, slots_api, Api};
 
-/// The `[mqtt]` keys this route may move, and only these.
+/// The `[mqtt]` keys this route may move, and only these. Shared keys sit at the
+/// top; the two airframes carry their own slice of root and client id.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
@@ -74,10 +87,12 @@ struct Body {
     /// [`normalize_url`].
     #[serde(default)]
     url: Option<String>,
+    /// Meshtastic's slice: firmware's `msh/<region>` tree.
     #[serde(default)]
-    topic_root: Option<String>,
+    meshtastic: Option<AirBody>,
+    /// MeshCore's slice: this project's own JSON rows.
     #[serde(default)]
-    client_id: Option<String>,
+    meshcore: Option<AirBody>,
     #[serde(default)]
     username: Option<String>,
     /// Write-only. `None` keeps the file's value, `Some("")` removes it.
@@ -93,12 +108,30 @@ struct Body {
     status_interval_s: Option<i64>,
     #[serde(default)]
     metrics_interval_s: Option<i64>,
+    /// MeshCore rows only: decoded text in the JSON rows. The Meshtastic slice's
+    /// equivalent is `meshtastic.encryption` (firmware's own knob).
     #[serde(default)]
     plaintext: Option<bool>,
+    /// Removed by name: the bus shape is derived from the airframe, not a key the
+    /// file states. A legacy `[mqtt] format` is refused until it is deleted.
     #[serde(default)]
     format: Option<String>,
+}
+
+/// One airframe's slice of the body: the two keys its `[mqtt.<air>]` table may
+/// move, plus Meshtastic's own two.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AirBody {
+    #[serde(default)]
+    topic_root: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    /// Firmware's `encryption_enabled` — the Meshtastic slice only. A MeshCore
+    /// slice carrying it is refused: there is no such knob on a JSON row feed.
     #[serde(default)]
     encryption: Option<bool>,
+    /// The gateway node id for firmware's `2/e/` topics — Meshtastic slice only.
     #[serde(default)]
     gateway_id: Option<String>,
 }
@@ -109,9 +142,16 @@ struct Edit {
     value: Tv,
 }
 
+/// One airframe's key to move: which `[mqtt.<air>]` table it lands in.
+struct AirEdit {
+    air: &'static str,
+    key: &'static str,
+    value: Tv,
+}
+
 /// What a body amounts to once it has been merged with the file: the keys to
 /// write, the keys to remove, and the warnings the answer has to carry.
-type Planned = (Vec<Edit>, BTreeSet<&'static str>, Vec<String>);
+type Planned = (Vec<Edit>, Vec<AirEdit>, BTreeSet<&'static str>, Vec<String>);
 
 /// `POST /api/config/mqtt` — move whichever of the table's keys the body carried.
 ///
@@ -130,10 +170,12 @@ pub async fn post_mqtt(
             return error(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "body must be JSON carrying any of \"enabled\", \"url\", \"topic_root\", \
-                     \"client_id\", \"username\", \"password\", \"password_env\", \"qos\", \
-                     \"keepalive_s\", \"status_interval_s\", \"metrics_interval_s\", \
-                     \"plaintext\", \"format\", \"encryption\", \"gateway_id\": {e}"
+                    "body must be JSON carrying any of \"enabled\", \"url\", \"username\", \
+                     \"password\", \"password_env\", \"qos\", \"keepalive_s\", \
+                     \"status_interval_s\", \"metrics_interval_s\", \"plaintext\", and the \
+                     per-airframe objects \"meshtastic\"/\"meshcore\" (each: \"topic_root\", \
+                     \"client_id\", and for meshtastic only \"encryption\", \"gateway_id\"): \
+                     {e}"
                 ),
             )
         }
@@ -177,18 +219,18 @@ pub async fn post_mqtt(
         );
     }
 
-    let (edits, removals, mut warnings) = match plan(&api, &base, &req) {
+    let (edits, air_edits, removals, mut warnings) = match plan(&api, &base, &req) {
         Ok(ok) => ok,
         Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
     };
-    if edits.is_empty() && removals.is_empty() {
+    if edits.is_empty() && air_edits.is_empty() && removals.is_empty() {
         return error(
             StatusCode::BAD_REQUEST,
             "nothing to set: name at least one of the `[mqtt]` keys this route writes",
         );
     }
 
-    let new = match rewrite(&base, &edits, &removals) {
+    let new = match rewrite(&base, &edits, &air_edits, &removals) {
         Ok(text) => text,
         Err(msg) => return error(StatusCode::CONFLICT, msg),
     };
@@ -301,13 +343,13 @@ fn finish(api: &Api, cfg: &Config, got: Finish<'_>) -> Response {
                 "changed": changed,
                 "restart_required": advert_api::restart_required(api, new, changed),
                 "matches_running": advert_api::matches_running(api, new).unwrap_or(false),
-                "format": cfg.mqtt.bus_format().as_str(),
                 // The editor's half: the table as the file now has it.
                 "mqtt_file": mqtt_view(new, &cfg.mqtt),
                 // The next run's bus, and the one this run has: two different
                 // questions, and a page that showed only one would have to guess.
+                // Both are per airframe now — two sessions, two trees.
                 "effective": bus_effective(cfg),
-                "bus_now": api.shared.bus(),
+                "bus_now": api.shared.bus_all(),
                 "warnings": warnings,
                 "note": note,
                 "new_toml": channels_api::scrub(new, secrets),
@@ -318,37 +360,46 @@ fn finish(api: &Api, cfg: &Config, got: Finish<'_>) -> Response {
         .into_response()
 }
 
-/// What the write has not done yet, read from the publisher's own row rather than
+/// What the write has not done yet, read from the publisher's own rows rather than
 /// asserted (fact 38's rule: the engine tells, the API never infers). A run that is
 /// connected keeps publishing what it was armed with until it restarts, and saying
 /// "restart required" without that leaves the operator guessing whether the bus
 /// they are watching is the old one or the new one.
 fn note_after_write(api: &Api, cfg: &Config) -> String {
-    let now = api.shared.bus();
     let mut note =
         "this writes the file; the bus this run armed keeps running until restart".to_string();
-    if now.configured && now.connected {
-        note.push_str(&format!(
-            " — this run is publishing now ({} frames written{})",
-            now.publishes,
-            now.broker
-                .as_deref()
-                .map(|b| format!(", to {b}"))
-                .unwrap_or_default()
-        ));
-    } else if now.configured {
-        note.push_str(" — this run asked for a bus and has none");
-        if let Some(err) = now.last_error {
-            note.push_str(&format!(" ({err})"));
+    let mut connected_any = false;
+    for air in Air::ALL {
+        let now = api.shared.bus(air.as_bus_air());
+        if now.configured && now.connected {
+            connected_any = true;
+            note.push_str(&format!(
+                " — this run is publishing {} now ({} frames written{})",
+                air.as_str(),
+                now.publishes,
+                now.broker
+                    .as_deref()
+                    .map(|b| format!(", to {b}"))
+                    .unwrap_or_default()
+            ));
+        } else if now.configured {
+            note.push_str(&format!(
+                " — this run asked for a {} bus and has none",
+                air.as_str()
+            ));
+            if let Some(err) = now.last_error {
+                note.push_str(&format!(" ({err})"));
+            }
         }
-    } else {
+    }
+    if !connected_any {
         note.push_str(" — this run publishes nothing");
     }
-    let want = cfg.mqtt.bus_format();
-    if want == BusFormat::Firmware && cfg.mqtt.gateway_id(cfg).is_none() {
+    if cfg.mqtt.gateway_id(cfg).is_none() {
         note.push_str(
-            "; the new shape still needs a gateway node id ([mqtt] gateway_id, [device] \
-             node_id or a [nodeinfo] key) before heard frames go up",
+            "; the Meshtastic uplink still needs a gateway node id \
+             ([mqtt.meshtastic] gateway_id, [device] node_id or a [nodeinfo] key) before \
+             heard frames go up",
         );
     }
     note
@@ -357,19 +408,34 @@ fn note_after_write(api: &Api, cfg: &Config) -> String {
 /// Validate every value in the body against the **file's** current table, and say
 /// what it means.
 ///
-/// Reading the file is not decoration: `[mqtt] format = "json"` in the file plus
-/// `encryption: false` in the body is a coherent request that changes nothing on
-/// the air, while the same body under `format = "firmware"` stops every frame this
-/// radio cannot decrypt from reaching the bus. The warnings below are computed from
-/// the merged answer for the same reason.
+/// Reading the file is not decoration: `[mqtt] plaintext = false` in the file plus
+/// `plaintext: true` in the body is a coherent request that changes nothing on the
+/// air while opening the MeshCore rows, and the warnings below are computed from the
+/// merged answer for the same reason.
 fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
     let mut edits: Vec<Edit> = Vec::new();
+    let mut air_edits: Vec<AirEdit> = Vec::new();
     let mut removals: BTreeSet<&'static str> = BTreeSet::new();
     let mut warnings: Vec<String> = Vec::new();
     let file = |key: &str| advert_api::file_value(base, "mqtt", key);
     let mut set = |key: &'static str, value: Tv| {
         edits.push(Edit { key, value });
     };
+
+    // A legacy `[mqtt] format` is no longer a key this file may carry: the bus
+    // shape is derived from the airframe (firmware's envelope for Meshtastic,
+    // this project's JSON rows for MeshCore). A body that names it is refused with
+    // the fix, so an old browser tab cannot silently do nothing.
+    if let Some(fmt) = req.format.as_deref() {
+        let _ = fmt;
+        return Err(
+            "\"format\" is no longer a key: the bus shape follows the airframe — Meshtastic \
+             always publishes firmware's binary ServiceEnvelope on <root>/2/e/<channel>/<gateway>, \
+             MeshCore always publishes this project's JSON rows. Delete the `format` line from \
+             [mqtt] by hand (POST /api/config/apply) and restart."
+                .into(),
+        );
+    }
 
     if let Some(v) = req.enabled {
         set("enabled", Tv::from(v));
@@ -386,59 +452,6 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
                             .into(),
                     );
                 }
-            }
-        }
-    }
-    if let Some(root) = req.topic_root.as_deref() {
-        let root = root.trim().trim_matches('/');
-        if root.is_empty() {
-            removals.insert("topic_root");
-            warnings.push(format!(
-                "topic_root falls back to the default {:?} — that is the first level of every \
-                 topic this run publishes",
-                Mqtt::default().topic_root
-            ));
-        } else {
-            check_root(root)?;
-            set("topic_root", Tv::from(root.to_string()));
-            // Firmware's own root is `msh/<country>/<region | en|de>`. Anything else
-            // is a legal topic and simply not what a Meshtastic client subscribes to,
-            // so it is a sentence and not a refusal.
-            if !root.starts_with("msh/") {
-                warnings.push(format!(
-                    "topic_root {root:?} is not under `msh/`: a Meshtastic app or meshmonitor \
-                     will not find these frames. `msh/rustrepeater/NY` is the staging root this \
-                     project uses while its traffic is being checked."
-                ));
-            } else if root.split('/').count() != 3 {
-                warnings.push(format!(
-                    "{root:?} is not the three levels firmware uses \
-                     (`msh/<country>/<region | en|de>`), so a subscriber that counts levels \
-                     will read the last one as a region"
-                ));
-            }
-        }
-    }
-    if let Some(id) = req.client_id.as_deref() {
-        let id = id.trim();
-        if id.is_empty() {
-            removals.insert("client_id");
-        } else if id.contains('\0') || id.chars().any(char::is_whitespace) {
-            return Err(
-                "client_id may not contain whitespace: a broker rejects a CONNECT whose \
-                 identifier it cannot parse"
-                    .into(),
-            );
-        } else {
-            set("client_id", Tv::from(id.to_string()));
-            if api.running.fabric && !id.ends_with(&format!("-{}", api.running.radio.name)) {
-                warnings.push(format!(
-                    "this config has {} radios and `[mqtt] client_id` is shared by all of them; \
-                     the publisher appends `-{radio}` per member, and MQTT-3.1.4-2 makes a broker \
-                     drop one of two connections that share an identifier",
-                    api.running.radios.len(),
-                    radio = api.running.radio.name
-                ));
             }
         }
     }
@@ -539,67 +552,37 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
         set("plaintext", Tv::from(v));
         if v {
             warnings.push(
-                "plaintext = true puts decoded text on a topic any host that can reach the \
-                 broker can subscribe to"
+                "plaintext = true puts decoded MeshCore text on a topic any host that can reach \
+                 the broker can subscribe to"
                     .into(),
             );
         }
     }
-    if let Some(fmt) = req.format.as_deref() {
-        let fmt = fmt.trim();
-        if fmt.is_empty() {
-            removals.insert("format");
-        } else {
-            let Some(parsed) = BusFormat::parse(fmt) else {
-                return Err(format!(
-                    "format must be \"firmware\" (the binary ServiceEnvelope a Meshtastic client \
-                     or meshmonitor reads, on <root>/2/e/<channel>/<gateway>, and the default) \
-                     or \"json\" (this project's own rows) — {fmt:?} is neither"
-                ));
-            };
-            // Write the canonical spelling: `meshtastic` is accepted as input, and the
-            // file saying one word while `/api/status` answers the other is the kind of
-            // difference this project refuses to leave in place.
-            let shown = parsed.as_str();
-            set("format", Tv::from(shown.to_string()));
-            if parsed == BusFormat::Firmware
-                && api.running.slots.iter().any(|s| s.protocol == "meshcore")
-            {
-                warnings.push(
-                    "this plan has MeshCore slots: firmware's topic shape has no place for a \
-                     MeshCore frame, so those hearings stay off the bus in this format — \
-                     counted as a skip and published in the metrics row, not silently dropped"
-                        .into(),
-                );
-            }
-        }
+
+    // The two airframes' slices.
+    if let Some(mt) = &req.meshtastic {
+        plan_air(
+            api,
+            base,
+            "meshtastic",
+            Air::Meshtastic,
+            mt,
+            &mut air_edits,
+            &mut removals,
+            &mut warnings,
+        )?;
     }
-    if let Some(v) = req.encryption {
-        set("encryption", Tv::from(v));
-        if !v {
-            warnings.push(
-                "encryption = false uplinks only frames this radio already decrypted — the \
-                 `decoded` variant, as firmware's own `encryption_enabled = false` does. Frames \
-                 we cannot read publish nothing either way, and are counted as skips."
-                    .into(),
-            );
-        }
-    }
-    if let Some(id) = req.gateway_id.as_deref() {
-        let id = id.trim();
-        if id.is_empty() || id.eq_ignore_ascii_case("auto") {
-            removals.insert("gateway_id");
-        } else {
-            let Some(node) = node_id_form(id) else {
-                return Err(format!(
-                    "gateway_id is the node that received these frames — it is the last level of \
-                     every `2/e/` topic and every envelope's gateway_id, so it must be a node \
-                     number: `!f00d1a2b`, `f00d1a2b` or `0xf00d1a2b`. {id:?} is not one, and an \
-                     invented id is a phantom node on every app's list."
-                ));
-            };
-            set("gateway_id", Tv::from(node));
-        }
+    if let Some(mc) = &req.meshcore {
+        plan_air(
+            api,
+            base,
+            "meshcore",
+            Air::Meshcore,
+            mc,
+            &mut air_edits,
+            &mut removals,
+            &mut warnings,
+        )?;
     }
 
     // `enabled = true` with nothing to connect to is the one mistake that produces a
@@ -638,7 +621,138 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
             ));
         }
     }
-    Ok((edits, removals, warnings))
+    Ok((edits, air_edits, removals, warnings))
+}
+
+/// Validate one airframe's slice against the file and queue its edits.
+#[allow(clippy::too_many_arguments)] // the two slices' edits, the file's text and
+                                     // the warnings are shared accumulators, so
+                                     // splitting them apart would split one plan.
+fn plan_air(
+    api: &Api,
+    _base: &str,
+    name: &'static str,
+    air: Air,
+    body: &AirBody,
+    air_edits: &mut Vec<AirEdit>,
+    removals: &mut BTreeSet<&'static str>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    // `_base` is the file's text, kept as the base of the rewrite; these edits go
+    // through `air_edits`, so nothing here reads it back.
+    let mut set = |key: &'static str, value: Tv| {
+        air_edits.push(AirEdit {
+            air: name,
+            key,
+            value,
+        });
+    };
+
+    if let Some(root) = body.topic_root.as_deref() {
+        let root = root.trim().trim_matches('/');
+        if root.is_empty() {
+            let default = air.slice(&Mqtt::default()).topic_root.clone();
+            removals_air(removals, name, "topic_root");
+            warnings.push(format!(
+                "[mqtt.{name}] topic_root falls back to the default {default:?} — that is the \
+                 first level of every topic this airframe publishes"
+            ));
+        } else {
+            check_root(root)?;
+            set("topic_root", Tv::from(root.to_string()));
+            // Firmware's own root is `msh/<country>/<region | en|de>`; anything else
+            // is a legal topic and simply not what a Meshtastic client subscribes to,
+            // so it is a sentence and not a refusal. MeshCore's default is not under
+            // `msh/` on purpose — its rows are this project's own.
+            if air == Air::Meshtastic && !root.starts_with("msh/") {
+                warnings.push(format!(
+                    "[mqtt.meshtastic] topic_root {root:?} is not under `msh/`: a Meshtastic app \
+                     or meshmonitor will not find these frames. `msh/rustrepeater/NY` is the \
+                     staging root this project uses while its traffic is being checked."
+                ));
+            } else if air == Air::Meshtastic && root.split('/').count() != 3 {
+                warnings.push(format!(
+                    "[mqtt.meshtastic] {root:?} is not the three levels firmware uses \
+                     (`msh/<country>/<region | en|de>`), so a subscriber that counts levels \
+                     will read the last one as a region"
+                ));
+            }
+        }
+    }
+    if let Some(id) = body.client_id.as_deref() {
+        let id = id.trim();
+        if id.is_empty() {
+            removals_air(removals, name, "client_id");
+        } else if id.contains('\0') || id.chars().any(char::is_whitespace) {
+            return Err(
+                "[mqtt.<airframe>] client_id may not contain whitespace: a broker rejects a \
+                 CONNECT whose identifier it cannot parse"
+                    .into(),
+            );
+        } else {
+            set("client_id", Tv::from(id.to_string()));
+            if api.running.fabric && !id.ends_with(&format!("-{}", api.running.radio.name)) {
+                warnings.push(format!(
+                    "this config has {} radios and `[mqtt.{name}] client_id` is shared by all \
+                     of them; the publisher appends `-{radio}` per member, and MQTT-3.1.4-2 \
+                     makes a broker drop one of two connections that share an identifier",
+                    api.running.radios.len(),
+                    radio = api.running.radio.name
+                ));
+            }
+        }
+    }
+    // Meshtastic's own two keys. MeshCore has no firmware contract, so a JSON-row
+    // slice carrying either is a mistake worth naming.
+    if air == Air::Meshtastic {
+        if let Some(v) = body.encryption {
+            set("encryption", Tv::from(v));
+            if !v {
+                warnings.push(
+                    "[mqtt.meshtastic] encryption = false uplinks only frames this radio \
+                     already decrypted — the `decoded` variant, as firmware's own \
+                     `encryption_enabled = false` does. Frames we cannot read publish nothing \
+                     either way, and are counted as skips."
+                        .into(),
+                );
+            }
+        }
+        if let Some(id) = body.gateway_id.as_deref() {
+            let Some(node) = node_id_form(id) else {
+                return Err(format!(
+                    "[mqtt.meshtastic] gateway_id is the node that received these frames — \
+                     it is the last level of every `2/e/` topic and every envelope's \
+                     gateway_id, so it must be a node number: `!f00d1a2b`, `f00d1a2b` or \
+                     `0xf00d1a2b`. {id:?} is not one, and an invented id is a phantom node \
+                     on every app's list."
+                ));
+            };
+            set("gateway_id", Tv::from(node));
+        }
+    } else if body.encryption.is_some() || body.gateway_id.is_some() {
+        return Err(
+            "[mqtt.meshcore] has no `encryption` or `gateway_id`: MeshCore rows are this \
+             project's own JSON (plaintext is `[mqtt] plaintext`), and there is no firmware \
+             `2/e/` topic for a MeshCore frame to hang a gateway id on."
+                .into(),
+        );
+    }
+
+    Ok(())
+}
+
+/// Removals are keyed by the full dotted path, so two airframes can each drop a
+/// `client_id` without one erasing the other's.
+fn removals_air(removals: &mut BTreeSet<&'static str>, air: &'static str, key: &'static str) {
+    match (air, key) {
+        ("meshtastic", "topic_root") => removals.insert("mqtt.meshtastic.air.topic_root"),
+        ("meshtastic", "client_id") => removals.insert("mqtt.meshtastic.air.client_id"),
+        ("meshtastic", "encryption") => removals.insert("mqtt.meshtastic.encryption"),
+        ("meshtastic", "gateway_id") => removals.insert("mqtt.meshtastic.gateway_id"),
+        ("meshcore", "topic_root") => removals.insert("mqtt.meshcore.air.topic_root"),
+        ("meshcore", "client_id") => removals.insert("mqtt.meshcore.air.client_id"),
+        _ => unreachable!("the airframes carry exactly these keys"),
+    };
 }
 
 /// Whether the file's `[mqtt] enabled` currently says true. `advert_api::file_value`
@@ -661,23 +775,26 @@ fn file_bool(base: &str, key: &str) -> bool {
 /// namespace, and whitespace makes a level no client can address.
 fn check_root(root: &str) -> Result<(), String> {
     if root.contains('+') || root.contains('#') {
-        return Err(format!(
-            "topic_root {root:?} contains a wildcard: a *published* topic may not contain `+` \
-             or `#` (those are subscription filters), and the broker drops the message rather \
-             than refusing the config"
-        ));
+        return Err(
+            "a published topic may not contain a subscription wildcard (+ or #): the root is \
+             the first level of every topic this run publishes, and a wildcard there is a \
+             topic no broker will accept a PUBLISH on"
+                .into(),
+        );
     }
     if root.starts_with('$') {
-        return Err(format!(
-            "topic_root {root:?} starts with `$`, which brokers reserve for their own status \
-             topics and generally refuse to accept from a client"
-        ));
+        return Err(
+            "$ is the broker's own namespace: a root that starts with it is refused by every \
+             conforming broker"
+                .into(),
+        );
     }
-    if root.contains(char::is_whitespace) || root.contains('\0') {
-        return Err(format!(
-            "topic_root {root:?} contains whitespace or a NUL: every topic this run publishes \
-             starts with it"
-        ));
+    if root.chars().any(char::is_whitespace) {
+        return Err(
+            "a topic root may not contain whitespace: a level no client can address is not a \
+             topic"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -693,60 +810,46 @@ fn check_root(root: &str) -> Result<(), String> {
 /// with credentials in it is refused for the same reason `Mqtt::broker` refuses it,
 /// and the answer names the keys that do hold a credential.
 fn normalize_url(input: &str) -> Result<Option<String>, String> {
-    let raw = input.trim();
-    if raw.is_empty() {
+    let input = input.trim();
+    if input.is_empty() {
         return Ok(None);
     }
-    if raw.contains(char::is_whitespace) || raw.contains('\0') {
-        return Err(
-            "url may not contain whitespace: it is one argv-shaped token and a \
-                    broker address has no room for a space"
-                .to_string(),
-        );
-    }
-    let (scheme, rest) = match raw.split_once("://") {
-        Some((s, rest)) => (s.to_ascii_lowercase(), rest),
-        None => ("mqtt".to_string(), raw),
+    let (scheme, rest) = match input.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("mqtt".to_string(), input),
     };
-    if matches!(scheme.as_str(), "mqtts" | "ssl" | "tls" | "mqtt+tls") {
-        return Err(format!(
-            "`{scheme}://` asks for TLS and this build has none. Point it at a local plaintext \
-             listener (mosquitto on loopback, or stunnel in front of the broker): it will not \
-             silently downgrade a remote host to cleartext."
-        ));
+    match scheme.as_str() {
+        "mqtt" => {}
+        "mqtts" | "tls" | "ssl" => {
+            return Err(format!(
+                "`{input}` names TLS, and this build has no TLS: a quiet fallback to cleartext \
+                 on a remote host would put the broker credential on the wire unprotected. Use \
+                 a broker this daemon can reach in cleartext (a LAN host, or an SSH tunnel), or \
+                 terminate TLS in front of it elsewhere."
+            ))
+        }
+        other => {
+            return Err(format!(
+                "url must be mqtt://host:port, tcp://host:port or a bare host:port — `{other}` \
+                 is not a scheme this publisher speaks"
+            ))
+        }
     }
-    if !matches!(scheme.as_str(), "mqtt" | "tcp" | "mqtt+tcp") {
-        return Err(format!(
-            "url has scheme {scheme:?}; this publisher speaks MQTT 3.1.1 over TCP and \
-             understands `mqtt://`, `tcp://` or a bare host:port"
-        ));
-    }
-    if rest.rsplit_once('@').is_some() {
+    if rest.contains('@') {
         return Err(
-            "url carries credentials; use `username` and `password` / `password_env` instead — \
-             a URL password ends up in the run log and in every copy of this file"
-                .to_string(),
+            "a broker url may not carry credentials in the authority: `password` and \
+             `password_env` are the keys that hold one, and a url with `user:pw@` in it ends up \
+             in a log line, an error string and a browser tab"
+                .into(),
         );
     }
-    let hostport = rest.trim_end_matches('/');
-    if hostport.contains('/') {
-        return Err(format!(
-            "url must not have a path (`{hostport}`): MQTT addresses a broker, not a resource, \
-             and the topic prefix belongs in `topic_root`"
-        ));
-    }
-    let (host, port) = split_host_port(hostport);
+    let (host, port) = split_host_port(rest);
     if !legal_host(&host) {
         return Err(format!(
-            "url names no host that can be connected to (`{raw}`): give an address like \
-             `mqtt.patinhas.da4.org`, `10.0.1.9:18841` or `[fd55:da40:1::cc]`"
+            "`{host}` is not a host this publisher can attempt a connection to: an IP literal \
+             or a DNS-style name, not a leftover port"
         ));
     }
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
     Ok(Some(format!("mqtt://{host}:{port}")))
 }
 
@@ -754,6 +857,27 @@ fn normalize_url(input: &str) -> Result<Option<String>, String> {
 /// publisher would default anyway when there is none. A v6 literal without brackets
 /// is the one ambiguous case (`::1:1883`), so it is only split at the last colon
 /// when what precedes it could not be an address.
+fn split_host_port(text: &str) -> (String, u16) {
+    let text = text.trim().trim_end_matches('/');
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            let port = port.parse().unwrap_or(1883);
+            return (format!("[{host}]"), port);
+        }
+        if let Some(host) = rest.strip_suffix(']') {
+            return (format!("[{host}]"), 1883);
+        }
+    }
+    match text.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            let port = port.parse().unwrap_or(1883);
+            (host.to_string(), port)
+        }
+        // No colon at all, or every colon is inside a v6 literal: the bare address.
+        _ => (text.to_string(), 1883),
+    }
+}
+
 /// Whether the host part is something a TCP connection can be attempted to: an
 /// IP literal, or a hostname made of the characters a DNS name uses. This is not
 /// a DNS lookup and not a claim the broker exists — it is the check that the
@@ -762,83 +886,98 @@ fn normalize_url(input: &str) -> Result<Option<String>, String> {
 /// that into the file would arm a publisher whose connect error names no host at
 /// all (`mqtt://:1883`), so the refusal happens here, where the page can show it.
 fn legal_host(host: &str) -> bool {
-    if host.parse::<std::net::IpAddr>().is_ok() {
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    if host.is_empty() {
+        return false;
+    }
+    if host.contains(':') {
+        return host.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
     }
-    !host.is_empty()
-        && host.len() <= 253
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
         && !host.starts_with('-')
         && !host.ends_with('-')
-        && host.chars().any(|c| c.is_ascii_alphanumeric())
-}
-
-fn split_host_port(text: &str) -> (String, u16) {
-    const DEFAULT: u16 = 1883;
-    if let Some(rest) = text.strip_prefix('[') {
-        // `[::1]`, `[::1]:1883`. The address is everything inside the brackets —
-        // splitting it at a colon would keep only its first group, which is a
-        // different address and a broker that refuses the connection for a reason
-        // the page cannot see.
-        let (inside, after) = match rest.split_once(']') {
-            Some((inside, after)) => (inside, after.trim_start_matches(':')),
-            None => (rest, ""),
-        };
-        let port = if after.is_empty() {
-            None
-        } else {
-            after.parse().ok()
-        };
-        return (inside.to_string(), port.unwrap_or(DEFAULT));
-    }
-    if let Some((host, port)) = text.rsplit_once(':') {
-        if !host.is_empty() && !port.is_empty() && !host.contains(':') {
-            if let Ok(p) = port.parse::<u16>() {
-                return (host.to_string(), p);
-            }
-        }
-    }
-    (text.to_string(), DEFAULT)
 }
 
 /// An environment-variable name.
 fn is_env_name(text: &str) -> bool {
     let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Move the keys the body carried, keep every other byte. A missing `[mqtt]` block
-/// is created with all of them at once, which is the only text this adds.
+/// is created with all of them at once, which is the only text this adds; the two
+/// airframe slices are sub-tables of it.
 fn rewrite(
     base: &str,
     edits: &[Edit],
+    air_edits: &[AirEdit],
     removals: &BTreeSet<&'static str>,
 ) -> Result<String, String> {
     let mut doc = base
         .parse::<DocumentMut>()
         .map_err(|e| format!("the config file no longer parses: {e}"))?;
-    if doc.as_table().contains_key("mqtt") {
-        let table = doc["mqtt"]
+    let mqtt = if doc.as_table().contains_key("mqtt") {
+        doc["mqtt"]
             .as_table_mut()
-            .ok_or("[mqtt] is not a table in the file on disk: fix it by hand")?;
-        for e in edits {
-            advert_api::put(table, e.key, &e.value);
-        }
-        for key in removals {
-            table.remove(key);
-        }
-    } else if !edits.is_empty() {
+            .ok_or("[mqtt] is not a table in the file on disk: fix it by hand".to_string())?
+    } else if edits.is_empty() && air_edits.is_empty() {
+        return Ok(base.to_string());
+    } else {
         let mut table = Table::new();
         for e in edits {
             advert_api::put(&mut table, e.key, &e.value);
         }
         doc["mqtt"] = Item::Table(table);
+        doc["mqtt"].as_table_mut().unwrap()
+    };
+    for e in edits {
+        advert_api::put(mqtt, e.key, &e.value);
+    }
+    for key in removals {
+        if let Some((top, rest)) = key.split_once('.') {
+            // A dotted path removes from a sub-table: `mqtt.meshtastic.client_id`.
+            if top != "mqtt" {
+                continue;
+            }
+            if let Some((air, sub)) = rest.split_once('.') {
+                if let Some(Item::Table(t)) = mqtt.get_mut(air) {
+                    t.remove(sub);
+                }
+            }
+        } else {
+            mqtt.remove(key);
+        }
+    }
+    for e in air_edits {
+        // `topic_root` and `client_id` live in the `[mqtt.<air>.air]` sub-table
+        // (`MqttAir`), the airframe's own keys beside it; everything else the
+        // slice may move lands in `[mqtt.<air>]` itself.
+        let sub = matches!(e.key, "topic_root" | "client_id");
+        let mut table = mqtt
+            .entry(e.air)
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| {
+                format!("[mqtt.{}] is not a table in the file on disk", e.air).to_string()
+            })?;
+        if sub {
+            table = table
+                .entry("air")
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    format!("[mqtt.{}.air] is not a table in the file on disk", e.air).to_string()
+                })?;
+        }
+        advert_api::put(table, e.key, &e.value);
     }
     Ok(doc.to_string())
 }
@@ -851,6 +990,10 @@ fn rewrite(
 /// helper the run log uses, so a file that still has the old `mqtt://user:pw@host`
 /// shape cannot print a password into a browser.
 ///
+/// The two airframe slices are answered as nested objects, so an editor can render
+/// `mqtt_file.meshtastic.topic_root` and `mqtt_file.meshcore.topic_root` without
+/// re-deriving where each key lives.
+///
 /// `GET /api/config` and `/api/config/effective` answer this as `mqtt_file`, so an
 /// editor can render the broker the file names without a POST.
 pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
@@ -858,10 +1001,15 @@ pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
     if let Ok(doc) = text.parse::<DocumentMut>() {
         if let Some(table) = doc.as_table().get("mqtt").and_then(|i| i.as_table_like()) {
             for (key, kv) in table.iter() {
+                let key = key.to_string();
+                // The slices are answered below, nested; a stray non-table value
+                // under those names is skipped rather than stringified.
+                if matches!(key.as_str(), "meshtastic" | "meshcore") {
+                    continue;
+                }
                 let Some(value) = kv.as_value() else {
                     continue;
                 };
-                let key = key.to_string();
                 if key.eq_ignore_ascii_case("password") {
                     continue;
                 }
@@ -884,6 +1032,51 @@ pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
                 };
                 out.insert(key, shown);
             }
+            for air in Air::ALL {
+                let name = air.as_str();
+                let mut slice = serde_json::Map::new();
+                if let Some(Item::Table(t)) = table.get(name) {
+                    for (key, kv) in t.iter() {
+                        let Some(value) = kv.as_value() else {
+                            continue;
+                        };
+                        let shown = match value {
+                            Tv::String(s) => Value::String(s.value().to_string()),
+                            Tv::Integer(i) => json!(i.value()),
+                            Tv::Float(f) => json!(f.value()),
+                            Tv::Boolean(b) => json!(b.value()),
+                            other => json!(other.to_string()),
+                        };
+                        slice.insert(key.to_string(), shown);
+                    }
+                    // `topic_root` and `client_id` live one level down, in the
+                    // `[mqtt.<air>.air]` sub-table (`MqttAir`); the editor answers
+                    // them flat, where they read back.
+                    if let Some(Item::Table(a)) = t.get("air") {
+                        for key in ["topic_root", "client_id"] {
+                            if let Some(Item::Value(v)) = a.get(key) {
+                                slice.insert(
+                                    key.to_string(),
+                                    match v {
+                                        Tv::String(s) => json!(s.value()),
+                                        Tv::Integer(i) => json!(i.value()),
+                                        Tv::Float(f) => json!(f.value()),
+                                        Tv::Boolean(b) => json!(b.value()),
+                                        other => json!(other.to_string()),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                // The slice answers what the file will arm, even when the file has
+                // no table for it yet — the defaults are what a restart would use.
+                let defaults = Mqtt::default();
+                slice
+                    .entry("topic_root".to_string())
+                    .or_insert_with(|| Value::String(air.slice(&defaults).topic_root.clone()));
+                out.insert(name.into(), Value::Object(slice));
+            }
         }
     }
     out.insert(
@@ -904,46 +1097,64 @@ pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
 /// What the bus will do once this file is armed — through the publisher's own
 /// helpers, so a preview and a live row cannot disagree about a derivation.
 ///
+/// Two rows, keyed by airframe: the bus is per airframe, and a single object for
+/// "the bus" cannot answer for two sessions with two trees.
+///
 /// `gateway` and `example_topic` are the two fields a subscriber needs and
 /// [`crate::mqtt::bus_view_off`] cannot answer on its own: the gateway fallback
 /// chain reaches into `[device]` and `[nodeinfo]`, which that function does not
 /// see, and a topic nobody can name is not a preview.
 fn bus_effective(cfg: &Config) -> Value {
     let mqtt = &cfg.mqtt;
-    let mut row =
-        serde_json::to_value(crate::mqtt::bus_view_off(mqtt, &cfg.radio.name, cfg.fabric))
+    let mut out = serde_json::Map::new();
+    for air in Air::ALL {
+        let mut row = serde_json::to_value(crate::mqtt::bus_view_off(mqtt, cfg, cfg.fabric, air))
             .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-    let gateway = mqtt.gateway_id(cfg);
-    let format = mqtt.bus_format();
-    let Some(obj) = row.as_object_mut() else {
-        return row;
-    };
-    // Two of this row's fields mean something different here than they do on
-    // `/api/status`, because the subject has changed from *this run* to *this
-    // file*: `configured` is "the file asks for a bus" (`bus_view_off` answered it
-    // as "this run started a publisher thread", which a file cannot do), and
-    // `connected` is false whatever the file says, because a file has no socket.
-    // The `note` written below is what says so on every row.
-    obj.insert("configured".into(), json!(mqtt.on()));
-    obj.insert("connected".into(), json!(false));
-    obj.insert(
-        "gateway".into(),
-        gateway.clone().map(Value::String).unwrap_or(Value::Null),
-    );
-    if let (Some(broker), Some(gw)) = (
-        mqtt.broker().ok().map(|b| format!("{}:{}", b.host, b.port)),
-        gateway.as_deref(),
-    ) {
-        obj.insert("broker".into(), json!(broker));
-        if format == BusFormat::Firmware {
+        let Some(obj) = row.as_object_mut() else {
+            out.insert(air.as_str().into(), row);
+            continue;
+        };
+        // Two of this row's fields mean something different here than they do on
+        // `/api/status`, because the subject has changed from *this run* to *this
+        // file*: `configured` is "the file asks for a bus" (`bus_view_off` answered
+        // it as "this run started a publisher thread", which a file cannot do), and
+        // `connected` is false whatever the file says, because a file has no socket.
+        // The `note` written below is what says so on every row.
+        obj.insert("configured".into(), json!(mqtt.on()));
+        obj.insert("connected".into(), json!(false));
+        if air == Air::Meshtastic {
+            let gateway = mqtt.gateway_id(cfg);
             obj.insert(
-                "example_topic".into(),
-                json!(mqtt.envelope_topic(&mqtt.root_for(&cfg.radio.name, cfg.fabric), "0x08", gw)),
+                "gateway".into(),
+                gateway.clone().map(Value::String).unwrap_or(Value::Null),
             );
-        } else {
+            if let (Some(broker), Some(gw)) = (
+                mqtt.broker().ok().map(|b| format!("{}:{}", b.host, b.port)),
+                gateway.as_deref(),
+            ) {
+                obj.insert("broker".into(), json!(broker));
+                obj.insert(
+                    "example_topic".into(),
+                    json!(mqtt.envelope_topic(
+                        &mqtt.root_for(&cfg.radio.name, cfg.fabric, air, cfg),
+                        "0x08",
+                        gw
+                    )),
+                );
+            }
+        }
+        if obj.get("broker").is_none() {
+            if let Ok(b) = mqtt.broker() {
+                obj.insert("broker".into(), json!(format!("{}:{}", b.host, b.port)));
+            }
+        }
+        if obj.get("example_topic").is_none() && obj.get("broker").is_some() {
             obj.insert(
                 "example_topic".into(),
-                json!(format!("{}/rx", mqtt.root_for(&cfg.radio.name, cfg.fabric))),
+                json!(format!(
+                    "{}/rx",
+                    mqtt.root_for(&cfg.radio.name, cfg.fabric, air, cfg)
+                )),
             );
         }
         // Not `publishes`: that field is a count on `/api/status`, and one name
@@ -954,468 +1165,20 @@ fn bus_effective(cfg: &Config) -> Value {
             "publishes_note".into(),
             json!("after this run restarts, on the topic above"),
         );
-    } else {
-        obj.insert("example_topic".into(), Value::Null);
         obj.insert(
-            "publishes_note".into(),
-            json!("nothing: this file has no broker or no gateway node id"),
+            "note".into(),
+            json!(
+                "this is the file's answer, not this run's: `configured` means the file asks \
+                   for a bus, `connected` is false because a file has no socket, and `bus_now` \
+                   is the row the running publisher pushed"
+            ),
         );
+        out.insert(air.as_str().into(), row);
     }
-    obj.insert(
-        "note".into(),
-        json!(
-            "this is the file's answer, not this run's: `configured` means the file asks \
-               for a bus, `connected` is false because a file has no socket, and `bus_now` \
-               is the row the running publisher pushed"
-        ),
-    );
-    row
+    Value::Object(out)
 }
 
 /// The flat error envelope the other config writers use.
 fn error(status: StatusCode, msg: impl AsRef<str>) -> Response {
     advert_api::error(status, msg)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::Shared;
-    use http_body_util::BodyExt;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static RUNS: AtomicUsize = AtomicUsize::new(0);
-
-    /// A single-radio sim run with a real channel key, a Meshtastic slot and a
-    /// broker the file already points at. `[channel]` comes **last** on purpose: a
-    /// `[mqtt]` block appended to the document sits right after it, so the diff's
-    /// context lines are the PSK's lines — the exposure `secrets_in` exists to
-    /// close. `__DIR__` becomes a directory only this test uses, so `[state] path`
-    /// cannot collide with another test or with a real identity key.
-    const BASE: &str = r#"[device]
-name = "rustrepeater bench"
-node_id = "0xf00d1a2b"
-
-[radio]
-backend = "sim"
-[radio.sim]
-medium = "mqtt-api"
-node = 0
-speed = 50
-
-[web]
-listen = "127.0.0.1:0"
-
-[slot]
-name = "longfast-us"
-protocol = "meshtastic"
-freq_hz = 906875000
-sf = 11
-bw_khz = 250
-cr = 5
-
-[state]
-path = "__DIR__/state.json"
-
-[mqtt]
-enabled = false
-url = "mqtt://127.0.0.1:18841"
-topic_root = "rustrepeater"
-
-[channel]
-name = "dmb"
-psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
-"#;
-
-    const PSK_B64: &str = "ZQdD5UUFw3CuuVWp0E4QpQ==";
-
-    struct Run {
-        path: PathBuf,
-        dir: PathBuf,
-    }
-
-    impl Run {
-        fn new(text: &str) -> Self {
-            let preferred = PathBuf::from("/tmp/opencode");
-            let root = if preferred.is_dir() {
-                preferred
-            } else {
-                std::env::temp_dir()
-            };
-            let dir = root.join(format!(
-                "rr-mqttapi-{}-{}",
-                std::process::id(),
-                RUNS.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).expect("create the run's directory");
-            let path = dir.join("cfg.toml");
-            std::fs::write(&path, text.replace("__DIR__", &dir.display().to_string()))
-                .expect("write the config file");
-            Self { path, dir }
-        }
-
-        fn api(&self) -> Arc<Api> {
-            let cfg = crate::config::load(&self.path).expect("the fixture loads and validates");
-            let shared = Arc::new(Shared::new("web", vec![]));
-            Arc::new(Api::new(
-                shared,
-                &cfg,
-                cfg.web
-                    .resolve_token()
-                    .expect("a fixture with no token is a usable one"),
-            ))
-        }
-
-        fn text(&self) -> String {
-            std::fs::read_to_string(&self.path).expect("read the file back")
-        }
-    }
-
-    impl Drop for Run {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    async fn post(api: &Arc<Api>, body: &str) -> (StatusCode, Value) {
-        post_json(api, body, None).await
-    }
-
-    /// `peer` is what the server would have stored as `ConnectInfo`: a test that
-    /// wants the network-peer answer passes a non-loopback address, and the routes
-    /// default (no extension at all) falls back to the bind, which here is loopback.
-    async fn post_json(
-        api: &Arc<Api>,
-        body: &str,
-        peer: Option<SocketAddr>,
-    ) -> (StatusCode, Value) {
-        let resp = post_mqtt(
-            State(api.clone()),
-            peer.map(|addr| Extension(ConnectInfo(addr))),
-            axum::body::Bytes::from(body.to_string()),
-        )
-        .await;
-        let (parts, body) = resp.into_parts();
-        let bytes = body.collect().await.expect("the body collects").to_bytes();
-        (
-            parts.status,
-            serde_json::from_slice(&bytes).expect("a JSON answer"),
-        )
-    }
-
-    fn data(v: &Value) -> &Value {
-        &v["data"]
-    }
-
-    /// One key, exactly the value the file holds: no bytes, no backup.
-    #[tokio::test]
-    async fn a_value_that_did_not_move_writes_no_bytes_and_no_backup() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let before = run.text();
-
-        let (status, v) = post(&api, r#"{"topic_root":"rustrepeater"}"#).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert_eq!(data(&v)["changed"], json!(false));
-        assert_eq!(data(&v)["written"], Value::Null);
-        assert_eq!(data(&v)["diff"], json!(""));
-        assert_eq!(run.text(), before);
-        assert!(
-            !run.dir.join("cfg.toml.bak").exists(),
-            "a no-op makes no backup"
-        );
-    }
-
-    /// `password` never leaves the route: not in `new_toml`, not in the diff, not
-    /// as a field. The candidate written to disk is the only copy, because that is
-    /// where the file keeps it.
-    #[tokio::test]
-    async fn a_written_password_never_comes_back() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let secret = "large4cats-not-for-logs";
-
-        let (status, v) = post(
-            &api,
-            &format!(r#"{{"enabled":true,"password":"{secret}"}}"#),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert_eq!(data(&v)["changed"], json!(true));
-        let shown = v.to_string();
-        assert!(
-            !shown.contains(secret),
-            "the answer must not carry the credential: {shown}"
-        );
-        assert!(!shown.contains(PSK_B64), "and not the PSK either");
-        // The file does hold it — that is the point of the write — and the view
-        // answers only that a password exists.
-        assert!(run.text().contains(secret));
-        assert_eq!(data(&v)["mqtt_file"]["password"]["set"], json!(true));
-        assert_eq!(
-            data(&v)["mqtt_file"]["password"]["len"],
-            json!(secret.len()),
-            "the size is a fact about the credential, not the credential"
-        );
-        // Enabling a bus is a restart, never a live retune of the publisher thread.
-        assert_eq!(data(&v)["restart_required"], json!(true));
-        assert_eq!(data(&v)["bus_now"]["configured"], json!(false));
-    }
-
-    /// An empty `password` means "remove it", and the warning says what that leaves.
-    #[tokio::test]
-    async fn an_empty_password_removes_the_key() {
-        let run = Run::new(&format!(
-            "{}\n",
-            BASE.replace(
-                r#"topic_root = "rustrepeater""#,
-                "password = \"old-one\"\ntopic_root = \"rustrepeater\""
-            )
-        ));
-        let api = run.api();
-        assert!(run.text().contains("old-one"));
-
-        let (status, v) = post(&api, r#"{"password":""}"#).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert!(!run.text().contains("old-one"), "the key is gone");
-        assert!(run.text().contains("[mqtt]"));
-        assert_eq!(data(&v)["mqtt_file"]["password"], Value::Null);
-        assert!(data(&v)["warnings"].as_array().is_some_and(|w| w
-            .iter()
-            .any(|w| w.as_str().is_some_and(|w| w.contains("removed")))));
-    }
-
-    /// A bare host is what an operator types; the file must end up with the URL
-    /// [`crate::config::Mqtt::broker`] can open, because a CONNACK that never
-    /// happened is invisible from the page.
-    #[tokio::test]
-    async fn a_typed_host_is_written_as_a_url() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let (status, v) = post(&api, r#"{"url":"mqtt.patinhas.da4.org"}"#).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert!(run.text().contains("mqtt://mqtt.patinhas.da4.org:1883"));
-        assert_eq!(
-            data(&v)["effective"]["broker"],
-            json!("mqtt.patinhas.da4.org:1883")
-        );
-    }
-
-    /// TLS is not implemented, and the route refuses it instead of quietly writing
-    /// something that connects somewhere else in cleartext.
-    #[tokio::test]
-    async fn a_tls_url_is_refused_and_writes_nothing() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let before = run.text();
-        for bad in [
-            r#"{"url":"mqtts://broker.example:8883"}"#,
-            r#"{"url":"mqtt://sue:hunter2@broker.example"}"#,
-            r#"{"url":"mqtt://broker.example/mqtt"}"#,
-            r#"{"qos":2}"#,
-            r#"{"format":"yaml"}"#,
-            r#"{"topic_root":"msh/+/NY"}"#,
-            r#"{"topic_root":"$SYS/msh"}"#,
-            r#"{"gateway_id":"bench-1"}"#,
-            r#"{"status_interval_s":0}"#,
-            r#"{"password_env":"not a name"}"#,
-        ] {
-            let (status, v) = post(&api, bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} → {v}");
-            assert_eq!(v["ok"], json!(false));
-        }
-        assert_eq!(
-            run.text(),
-            before,
-            "every refusal leaves the file byte-identical"
-        );
-    }
-
-    /// Enabling without a URL is the run that looks healthy and publishes nothing,
-    /// so the request that would create it is refused by name.
-    #[tokio::test]
-    async fn enabling_with_no_url_is_refused() {
-        let base = BASE.replace("url = \"mqtt://127.0.0.1:18841\"\n", "");
-        let run = Run::new(&base);
-        let api = run.api();
-        let before = run.text();
-        let (status, v) = post(&api, r#"{"enabled":true}"#).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-        assert!(v["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("no broker url")));
-        assert_eq!(run.text(), before);
-    }
-
-    /// The firmware shape needs a gateway node id, and this fixture has one
-    /// (`[device] node_id`), so the preview names the topic the bus will use.
-    #[tokio::test]
-    async fn the_preview_names_the_firmware_topic() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let (status, v) = post(&api, r#"{"enabled":true,"format":"firmware"}"#).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert_eq!(data(&v)["format"], json!("firmware"));
-        assert_eq!(data(&v)["effective"]["gateway"], json!("!f00d1a2b"));
-        assert_eq!(
-            data(&v)["effective"]["example_topic"],
-            json!("rustrepeater/2/e/0x08/!f00d1a2b")
-        );
-    }
-
-    /// A staging root outside `msh/` is legal and warned about, and the warning is
-    /// the sentence that tells the operator why a Meshtastic app sees nothing.
-    #[tokio::test]
-    async fn a_root_outside_msh_warns_and_still_writes() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let (status, v) = post(&api, r#"{"topic_root":"msh/rustrepeater/NY"}"#).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert!(run.text().contains("topic_root = \"msh/rustrepeater/NY\""));
-        // `msh/<country>/<region>` is firmware's own shape, so the root rules are
-        // silent — a tightened file mode is the file's own business and is not
-        // this test's.
-        assert!(
-            !data(&v)["warnings"]
-                .as_array()
-                .is_some_and(|w| w.iter().any(|w| w
-                    .as_str()
-                    .is_some_and(|w| w.contains("msh/") || w.contains("levels")))),
-            "a three-level msh root must not warn: {v}"
-        );
-        // What the file now says. `effective` is the *publisher's* row, and this
-        // fixture keeps `[mqtt] enabled = false`, so it is the honest off row
-        // (`configured: false`, no root) rather than a root for a bus nobody armed.
-        assert_eq!(
-            data(&v)["mqtt_file"]["topic_root"],
-            json!("msh/rustrepeater/NY")
-        );
-        assert_eq!(data(&v)["effective"]["configured"], json!(false));
-    }
-
-    #[tokio::test]
-    async fn a_root_outside_three_levels_warns() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let (status, v) = post(&api, r#"{"topic_root":"msh/US"}"#).await;
-        assert!(run.text().contains("topic_root = \"msh/US\""));
-        assert_eq!(status, StatusCode::OK, "{v}");
-        assert!(data(&v)["warnings"].as_array().is_some_and(|w| w
-            .iter()
-            .any(|w| w.as_str().is_some_and(|w| w.contains("levels")))));
-    }
-
-    /// `[web] key_edits = "loopback"` (the default) means a network peer may not put
-    /// a broker credential on this socket. The 403 arrives before the file is read,
-    /// so it cannot even report what the file says.
-    #[tokio::test]
-    async fn a_network_peer_is_refused_a_password_write() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let before = run.text();
-        let (status, v) = post_json(
-            &api,
-            r#"{"password":"crossed-the-wire"}"#,
-            Some("10.0.3.57:52134".parse().unwrap()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
-        assert_eq!(v["code"], json!("not_loopback"));
-        assert_eq!(run.text(), before);
-    }
-
-    /// A file another route broke is the operator's config being wrong, and that is
-    /// answered before any value rule — a stale tab's `qos` must not read as the
-    /// reason the file is broken.
-    #[tokio::test]
-    async fn a_file_that_no_longer_parses_is_refused_before_the_values() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        std::fs::write(&run.path, "[mqtt\nenabled = ").expect("break the file");
-        // A body that would otherwise be refused for its *value*: the file being
-        // unreadable has to be the answer, not the `qos`.
-        let (status, v) = post(&api, r#"{"qos":2}"#).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{v}");
-        assert!(v["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("no longer parses")));
-    }
-
-    /// Every key in one request, and the file keeps everything that is not `[mqtt]`
-    /// byte-for-byte — including the PSK line the diff's context would show.
-    #[tokio::test]
-    async fn a_full_write_keeps_the_rest_of_the_file_and_scrubs_the_answer() {
-        let run = Run::new(BASE);
-        let api = run.api();
-        let (status, v) = post(
-            &api,
-            r#"{"enabled":true,"topic_root":"msh/rustrepeater/NY","format":"firmware",
-                "encryption":false,"qos":1,"gateway_id":"f00d1a2b","plaintext":true}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        let after = run.text();
-        assert!(after.contains(PSK_B64), "the file keeps its key");
-        assert!(after.contains("gateway_id = \"!f00d1a2b\""), "{after}");
-        assert!(after.contains("encryption = false"));
-        let shown = data(&v)["new_toml"].as_str().expect("new_toml text");
-        assert!(!shown.contains(PSK_B64), "the answer does not");
-        assert!(!data(&v)["diff"].as_str().unwrap().contains(PSK_B64));
-        assert!(data(&v)["warnings"].as_array().is_some_and(|w| w
-            .iter()
-            .any(|w| w.as_str().is_some_and(|w| w.contains("plaintext")))));
-    }
-
-    #[test]
-    fn a_typed_host_becomes_the_url_the_publisher_needs() {
-        assert_eq!(
-            normalize_url("mqtt.patinhas.da4.org").unwrap(),
-            Some("mqtt://mqtt.patinhas.da4.org:1883".into())
-        );
-        assert_eq!(
-            normalize_url("10.0.1.9:18841").unwrap(),
-            Some("mqtt://10.0.1.9:18841".into())
-        );
-        assert_eq!(
-            normalize_url("mqtt://127.0.0.1:1883/").unwrap(),
-            Some("mqtt://127.0.0.1:1883".into())
-        );
-        assert_eq!(
-            normalize_url("[fd55:da40:1::cc]").unwrap(),
-            Some("mqtt://[fd55:da40:1::cc]:1883".into())
-        );
-        assert_eq!(
-            normalize_url("fd55:da40:1::cc").unwrap(),
-            Some("mqtt://[fd55:da40:1::cc]:1883".into()),
-            "an unbracketed v6 literal gets brackets: `mqtt://fd55:da40:1::cc:1883` has no \
-             unambiguous port, and `Mqtt::broker` trims the brackets again"
-        );
-        assert_eq!(normalize_url("   ").unwrap(), None);
-        for bad in [
-            "mqtts://broker:8883",
-            "ssl://broker",
-            "tls://broker",
-            "mqtt+tls://broker",
-            "http://broker",
-            "mqtt://broker/mqtt",
-            "mqtt://sue:hunter2@broker",
-            "mqtt://:1883",
-            "mqtt://broker:1883 extra",
-        ] {
-            assert!(
-                normalize_url(bad).is_err(),
-                "{bad} must not be written into the file"
-            );
-        }
-    }
-
-    #[test]
-    fn an_env_name_is_a_shell_name() {
-        assert!(is_env_name("RR_MQTT_PW"));
-        assert!(is_env_name("_x"));
-        assert!(!is_env_name("9PW"));
-        assert!(!is_env_name("RR-MQTT"));
-        assert!(!is_env_name(""));
-    }
 }

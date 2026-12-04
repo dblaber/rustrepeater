@@ -1,7 +1,7 @@
 # Telemetry to an MQTT broker, on top of a passive capture.
 #
 #   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.mqtt.toml
-#   mosquitto_sub -h 127.0.0.1 -t 'rustrepeater/#' -v
+#   mosquitto_sub -h 127.0.0.1 -t '#' -v        # both trees: msh/… and rustrepeater/meshcore/…
 #
 # The publisher is a READER of the same in-memory views the Web API and the
 # companion socket read (`crates/rr-daemon/src/mqtt.rs`); it never touches the
@@ -41,18 +41,54 @@ path = "mqtt-capture.hexl"
 
 # --- the broker ---------------------------------------------------------------
 #
-# Topics, all under `[mqtt] topic_root` (default `rustrepeater`):
+# The bus is **per airframe**: one table, two sessions, two trees.
 #
-#   rustrepeater/status    retained; `online` true/false, and the Last Will the
-#                          broker publishes if this process dies without
-#                          DISCONNECT
-#   rustrepeater/rx        one message per frame the PHY reported, decoded or not
-#   rustrepeater/tx        one per transmit this radio put on the air
-#   rustrepeater/metrics   counters and gauges, every `metrics_interval_s`
+# Meshtastic — firmware's contract, the tree a stock Meshtastic client or
+# `meshmonitor` already subscribes to. Root is `msh` by firmware's own default
+# (`Default.h:80`) and gains a region level from the plan (`MQTT.cpp:389-391`),
+# so a LongFast US run publishes under `msh/US/`:
 #
-# In a `[[radios]]` fabric each radio's publisher adds its own name:
-# `rustrepeater/<radio>/rx`, and a distinct client id, because MQTT-3.1.4-2 makes
-# two connections with one identifier a disconnect loop.
+#   msh/US/status      retained; `online` true/false, and the Last Will the
+#                      broker publishes if this process dies without DISCONNECT
+#   msh/US/2/e/...     one binary `ServiceEnvelope` per heard frame — the exact
+#                      bytes firmware itself publishes, channel + gateway named
+#   msh/US/tx          one per transmit this radio put on the air
+#   msh/US/metrics     counters and gauges, every `metrics_interval_s`
+#
+# MeshCore — this project's own JSON rows, because the MeshCore reference tree
+# ships no MQTT to follow. Its own tree, so its rows never land where
+# Meshtastic clients look:
+#
+#   rustrepeater/meshcore/status   retained, same shape as above
+#   rustrepeater/meshcore/rx       one JSON row per heard frame
+#   rustrepeater/meshcore/tx       one per transmit
+#   rustrepeater/meshcore/metrics  counters and gauges
+#
+# In a `[[radios]]` fabric each radio adds its own name to both trees
+# (`msh/US/<radio>/…`) and each session has its own client id, because
+# MQTT-3.1.4-2 makes two connections with one identifier a disconnect loop.
+
+# The remaining knobs are plain `[mqtt]` keys, shown commented so their defaults
+# stay visible:
+#
+# A broker that needs a password: name the variable, never write the secret here.
+# A named variable that is unset is a startup error, not an anonymous connect —
+# the failure looks like a wrong password, which is the last thing to suspect.
+# username = "rustrepeater"
+# password_env = "RR_MQTT_PASSWORD"
+#
+# QoS 2 is refused by `validate`: four packets per message to deliver telemetry
+# that is superseded by the next frame seconds later.
+# qos = 0
+# keepalive_s = 30
+# status_interval_s = 30
+# metrics_interval_s = 60
+#
+# Decrypted payloads stay OFF the bus by default. Everything else in an `rx`
+# message — slot, channel hash, length, RSSI, SNR, sender — is already on the air
+# in the clear; the text is the part an armed key bought. Setting this true puts
+# readable channel contents on another network, so it is a decision, not a default.
+# plaintext = false
 [mqtt]
 enabled = true
 url = "mqtt://127.0.0.1:1883"
@@ -62,24 +98,18 @@ url = "mqtt://127.0.0.1:1883"
 # or a broker-side loopback listener in front and point this at that. Credentials
 # in the URL are refused for the same kind of reason — a URL gets quoted in error
 # lines, so use `username` and `password_env`.
-topic_root = "rustrepeater"
-# client_id = "rustrepeater-bench"
 
-# A broker that needs a password: name the variable, never write the secret here.
-# A named variable that is unset is a startup error, not an anonymous connect —
-# the failure looks like a wrong password, which is the last thing to suspect.
-# username = "rustrepeater"
-# password_env = "RR_MQTT_PASSWORD"
+# Meshtastic's slice. `gateway_id` defaults to the node number this run
+# transmits as; the uplink topic and every envelope carry it.
+[mqtt.meshtastic]
+# encryption = true    # firmware's default: heard frames go up as the
+#                      # ciphertext they arrived with
+# gateway_id = "!f00d1a2b"
+[mqtt.meshtastic.air]
+topic_root = "msh"
+# client_id = "rustrepeater-bench-mt"
 
-# QoS 2 is refused by `validate`: four packets per message to deliver telemetry
-# that is superseded by the next frame seconds later.
-qos = 0
-keepalive_s = 30
-status_interval_s = 30
-metrics_interval_s = 60
-
-# Decrypted payloads stay OFF the bus by default. Everything else in an `rx`
-# message — slot, channel hash, length, RSSI, SNR, sender — is already on the air
-# in the clear; the text is the part an armed key bought. Setting this true puts
-# readable channel contents on another network, so it is a decision, not a default.
-plaintext = false
+# MeshCore's slice: JSON rows under its own tree.
+[mqtt.meshcore.air]
+topic_root = "rustrepeater/meshcore"
+# client_id = "rustrepeater-bench-mc"

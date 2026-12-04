@@ -453,6 +453,65 @@ impl Web {
     }
 }
 
+/// One airframe's slice of the `[mqtt]` table. The bus is **per airframe**, not
+/// per file: a Meshtastic gateway's topic tree (`msh/<region>/2/e/…`) is a
+/// contract firmware's clients subscribe to, and putting MeshCore hearings in
+/// it would lie about who sent them — so each airframe gets its own root, its
+/// own client id and its own publisher session, and the two never share a
+/// topic. The Meshtastic slice follows the official firmware's own defaults
+/// (`Default.h:80` `default_mqtt_root "msh"`, `MQTT.cpp:389-391` a region
+/// change rewrites the root to `msh/<region>`, `MQTT.cpp:407` `2/e/`); the
+/// MeshCore slice has **no firmware to follow** — the MeshCore reference tree
+/// ships no MQTT at all — so its defaults are this project's own, and the bus
+/// shape is the JSON rows only, because MeshCore has no envelope a stock
+/// client could read.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct MqttAir {
+    /// First topic level(s). Meshtastic defaults to `msh` (with `region` set,
+    /// `msh/<region>` — firmware's own shape); MeshCore to `rustrepeater/meshcore`.
+    pub topic_root: String,
+    /// MQTT client identifier. Defaults to `rustrepeater-<radio>-mt` /
+    /// `rustrepeater-<radio>-mc`, because two connections that share an
+    /// identifier disconnect each other in a loop (MQTT-3.1.4-2).
+    pub client_id: Option<String>,
+}
+
+impl MqttAir {
+    /// The client identifier for one run. `shared_bus` is the fabric case: N
+    /// engines, one broker, and an identifier each. `suffix` is the airframe's
+    /// own (`mt`/`mc`), so the two sessions of one radio never collide.
+    pub fn client_id_for(&self, radio: &str, shared_bus: bool, suffix: &str) -> String {
+        let base = self
+            .client_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("rustrepeater-{radio}-{suffix}"));
+        if shared_bus
+            && !base.ends_with(&format!("-{radio}"))
+            && !base.ends_with(&format!("-{suffix}-{radio}"))
+        {
+            format!("{base}-{radio}")
+        } else {
+            base
+        }
+    }
+
+    /// `<root>/<radio>` for a fabric, `<root>` for the single-radio run that is
+    /// the normal deployment. Two radios under one root would fight over the
+    /// **same retained `status` topic** — each one's `offline` erasing the
+    /// other's `online` — and a topic that lies about the fleet is worse than
+    /// one more level in the name.
+    pub fn root_for(&self, radio: &str, shared_bus: bool) -> String {
+        let root = self.topic_root.trim_matches('/');
+        if shared_bus {
+            format!("{root}/{radio}")
+        } else {
+            root.to_string()
+        }
+    }
+}
+
 /// Telemetry to an MQTT broker (`[mqtt]`). Off unless `enabled` **and** `url`.
 ///
 /// The publisher is a **reader**, exactly like the HTTP API: it walks the same
@@ -478,12 +537,19 @@ pub struct Mqtt {
     /// has no TLS, and a quiet fallback to cleartext on a remote host is worse
     /// than the refusal.
     pub url: Option<String>,
-    /// First topic level(s): `rustrepeater` → `rustrepeater/<radio>/rx`.
-    pub topic_root: String,
-    /// MQTT client identifier. Defaults to `rustrepeater-<radio>`, because two
-    /// runs that connect under one identifier disconnect each other in a loop
-    /// (MQTT-3.1.4-2), which on a fabric would be a self-inflicted outage.
-    pub client_id: Option<String>,
+    /// Meshtastic's slice of the bus: its own topic root, client id and
+    /// firmware shape (`[mqtt.meshtastic]`).
+    pub meshtastic: MqttMeshtastic,
+    /// MeshCore's slice of the bus: its own topic root, client id and JSON rows
+    /// (`[mqtt.meshcore]`). MeshCore ships no MQTT of its own, so there are no
+    /// firmware defaults to follow here — the defaults are this project's.
+    pub meshcore: MqttMeshcore,
+    /// The Meshtastic region the topic root follows, when it is not named by
+    /// hand. Firmware rewrites its root to `msh/<region>` on a region change
+    /// (`MQTT.cpp:389-391`), and this is the same rule: the root is derived
+    /// from the plan's first Meshtastic slot's region when the slot states one,
+    /// and `msh` plain otherwise. Set it to name the tree explicitly.
+    pub region: Option<String>,
     pub username: Option<String>,
     /// Broker password. A **secret**: redacted by `GET /api/config`, and a file
     /// carrying one is written `0600`.
@@ -508,32 +574,134 @@ pub struct Mqtt {
     pub status_interval_s: u64,
     /// How often the counter snapshot is published. `0` turns that topic off.
     pub metrics_interval_s: u64,
-    /// Include decrypted payload text in `rx` messages. See the struct docs.
-    /// Only the `json` format reads this: the firmware format's equivalent is
-    /// `encryption`, because that is the knob firmware itself exposes.
+    /// Include decrypted payload text in the MeshCore JSON rows. The
+    /// Meshtastic slice has its own equivalent — `encryption`, because that is
+    /// the knob firmware itself exposes (`MQTT.cpp:789-802`).
     pub plaintext: bool,
-    /// What goes on the bus.
-    ///
-    /// `"firmware"` (the default) is what a Meshtastic gateway publishes: a
-    /// binary `ServiceEnvelope` protobuf on
-    /// `<topic_root>/2/e/<channel name>/!<gateway node id>`, the only shape a
-    /// stock Meshtastic client, `meshmonitor` or `mesh_web_client` subscribes
-    /// to (`MQTT.cpp:815`). `"json"` is this project's own row set
-    /// (`<root>/<radio>/rx`, human-readable, MeshCore included) — useful to
-    /// `mosquitto_sub`, unreadable by a Meshtastic app.
-    ///
-    /// The two shapes are not mixed on one broker: a consumer that sees both
-    /// cannot tell which is authoritative. `status`/`tx`/`metrics` stay
-    /// ours in either format (`docs/mqtt.md`).
-    pub format: String,
+}
+
+impl Default for Mqtt {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            meshtastic: MqttMeshtastic::default(),
+            meshcore: MqttMeshcore::default(),
+            region: None,
+            username: None,
+            password: None,
+            password_env: None,
+            qos: 0,
+            keepalive_s: 30,
+            status_interval_s: 30,
+            metrics_interval_s: 60,
+            plaintext: false,
+        }
+    }
+}
+
+/// Which wire shape an airframe's session writes.
+///
+/// The bus is per airframe, so the shape follows the airframe: Meshtastic has
+/// firmware's contract to honour — a binary `ServiceEnvelope` on
+/// `<root>/2/e/<channel>/!<gateway>` (`MQTT.cpp:407,815`), the only shape a
+/// stock Meshtastic client, `meshmonitor` or `mesh_web_client` subscribes to —
+/// and MeshCore has no firmware shape to follow (the reference tree ships no
+/// MQTT at all), so its rows are this project's own JSON. `format` is no
+/// longer a key the file states: it is derived, and one broker gets one shape
+/// per airframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusFormat {
+    /// A binary `ServiceEnvelope` protobuf per heard Meshtastic frame, on
+    /// `<root>/2/e/<channel name>/!<gateway>` — what firmware publishes and the
+    /// only shape a stock Meshtastic client or `meshmonitor` subscribes to.
+    Firmware,
+    /// This project's own JSON rows (`<root>/rx` and friends).
+    Json,
+}
+
+impl BusFormat {
+    /// The airframe's shape. `meshtastic` → [`BusFormat::Firmware`], everything
+    /// else → [`BusFormat::Json`].
+    #[allow(dead_code)]
+    pub fn for_protocol(protocol: &str) -> Self {
+        if protocol.eq_ignore_ascii_case("meshtastic") {
+            Self::Firmware
+        } else {
+            Self::Json
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Firmware => "firmware",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// Which airframe a publisher session belongs to. The bus is **per airframe**:
+/// one `[mqtt]` table, two sessions, two topic trees — Meshtastic's is
+/// firmware's contract (`msh/<region>/2/e/…`), MeshCore's is this project's
+/// own JSON rows, because the MeshCore reference tree ships no MQTT to follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Air {
+    Meshtastic,
+    Meshcore,
+}
+
+impl Air {
+    /// The config slice this session reads its root and client id from.
+    pub fn slice<'a>(&self, mqtt: &'a Mqtt) -> &'a MqttAir {
+        match self {
+            Self::Meshtastic => &mqtt.meshtastic.air,
+            Self::Meshcore => &mqtt.meshcore.air,
+        }
+    }
+
+    /// The session's client-id suffix, so one radio's two sessions never share
+    /// an identifier (MQTT-3.1.4-2).
+    pub fn suffix(&self) -> &'static str {
+        match self {
+            Self::Meshtastic => "mt",
+            Self::Meshcore => "mc",
+        }
+    }
+
+    /// The airframe name as the bus view and docs spell it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Meshtastic => "meshtastic",
+            Self::Meshcore => "meshcore",
+        }
+    }
+
+    /// The wire shape this session writes: firmware's envelope for Meshtastic,
+    /// this project's JSON rows for MeshCore.
+    pub fn format(&self) -> BusFormat {
+        match self {
+            Self::Meshtastic => BusFormat::Firmware,
+            Self::Meshcore => BusFormat::Json,
+        }
+    }
+
+    /// Both airframes, the order the sessions start in.
+    pub const ALL: [Self; 2] = [Self::Meshtastic, Self::Meshcore];
+}
+
+/// Meshtastic's slice of `[mqtt]`: the tree firmware's own clients subscribe
+/// to, and the keys that belong to that contract alone.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MqttMeshtastic {
+    /// The shared root and client id.
+    pub air: MqttAir,
     /// Firmware's `encryption_enabled`, which the app labels **"Send encrypted
-    /// packets to MQTT"** (`MQTT.cpp:789-802`).
-    ///
-    /// On: every Meshtastic frame this radio hears goes up as the ciphertext it
-    /// arrived with, so the bus carries the air whether or not we hold the key
-    /// — and cannot carry a plaintext we never had. Off: the `decoded`
-    /// variant goes up instead, and a frame this daemon cannot decrypt publishes
-    /// **nothing**, exactly as firmware does.
+    /// packets to MQTT"** (`MQTT.cpp:789-802`). Default true, as firmware's
+    /// own default is: every Meshtastic frame this radio hears goes up as the
+    /// ciphertext it arrived with, so the bus carries the air whether or not we
+    /// hold the key — and cannot carry a plaintext we never had. False: the
+    /// `decoded` variant goes up instead, and a frame this daemon cannot
+    /// decrypt publishes **nothing**, exactly as firmware does.
     pub encryption: bool,
     /// The node id the uplink topic and `ServiceEnvelope.gateway_id` carry:
     /// `!f00d1a2b` or bare hex. Defaults to the identity this run transmits as
@@ -543,61 +711,42 @@ pub struct Mqtt {
     pub gateway_id: Option<String>,
 }
 
-impl Default for Mqtt {
+impl Default for MqttMeshtastic {
     fn default() -> Self {
         Self {
-            enabled: false,
-            url: None,
-            topic_root: "rustrepeater".into(),
-            client_id: None,
-            username: None,
-            password: None,
-            password_env: None,
-            qos: 0,
-            keepalive_s: 30,
-            status_interval_s: 30,
-            metrics_interval_s: 60,
-            plaintext: false,
-            format: default_mqtt_format(),
+            air: MqttAir {
+                // `Default.h:80` — `#define default_mqtt_root "msh"`.
+                topic_root: "msh".into(),
+                client_id: None,
+            },
+            // Firmware's default is on (`MQTT.cpp:169`).
             encryption: true,
             gateway_id: None,
         }
     }
 }
 
-/// Which wire shape `[mqtt] format` asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BusFormat {
-    /// A binary `ServiceEnvelope` protobuf per heard Meshtastic frame, on
-    /// `<root>/2/e/<channel name>/!<gateway>` — what firmware publishes and the
-    /// only shape a stock Meshtastic client or `meshmonitor` subscribes to.
-    Firmware,
-    /// This project's own JSON rows (`<root>/<radio>/rx` and friends).
-    Json,
+/// MeshCore's slice of `[mqtt]`: this project's own JSON rows, because the
+/// MeshCore reference tree ships no MQTT to follow.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MqttMeshcore {
+    /// The shared root and client id.
+    pub air: MqttAir,
 }
 
-impl BusFormat {
-    /// The two spellings this build implements. Anything else is a typo, and a
-    /// publisher that quietly picked one would put the operator's traffic in a
-    /// shape nobody asked for, so [`Config::validate`] refuses it instead.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "firmware" | "meshtastic" => Some(Self::Firmware),
-            "json" => Some(Self::Json),
-            _ => None,
+impl Default for MqttMeshcore {
+    fn default() -> Self {
+        Self {
+            air: MqttAir {
+                // Not firmware's `msh` on purpose: MeshCore has no firmware
+                // shape, and putting its rows under `msh/` would put them
+                // where Meshtastic clients look.
+                topic_root: "rustrepeater/meshcore".into(),
+                client_id: None,
+            },
         }
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Firmware => "firmware",
-            Self::Json => "json",
-        }
-    }
-}
-
-fn default_mqtt_format() -> String {
-    BusFormat::Firmware.as_str().to_string()
 }
 
 /// The `!<8 hex>` form of a node id typed any of the ways an operator types it:
@@ -646,18 +795,86 @@ fn url_for_log(raw: &str) -> String {
 }
 
 impl Mqtt {
-    /// The parsed `[mqtt] format`. An unrecognised spelling falls back to
-    /// firmware's shape because [`Config::validate`] has already refused a file
-    /// that says anything else, and a hand-built `Mqtt` in a test should not
-    /// have to care — `validate` is what keeps the file honest.
-    pub fn bus_format(&self) -> BusFormat {
-        BusFormat::parse(&self.format).unwrap_or(BusFormat::Firmware)
+    /// The bus shape of one airframe's session. It is **derived from the
+    /// airframe**, not a key the file states: Meshtastic is firmware's contract
+    /// (`BusFormat::Firmware`), MeshCore has no firmware shape to follow and
+    /// gets this project's JSON rows. A file that still carries `[mqtt] format`
+    /// is refused by [`Config::validate`] with a pointer, not silently ignored.
+    #[allow(dead_code)]
+    pub fn bus_format(&self, protocol: &str) -> BusFormat {
+        BusFormat::for_protocol(protocol)
+    }
+
+    /// Whether this run has a Meshtastic slot — the air the `msh/` tree is for.
+    pub fn has_meshtastic(&self, cfg: &Config) -> bool {
+        cfg.scan_plan()
+            .iter()
+            .any(|s| s.protocol.eq_ignore_ascii_case("meshtastic"))
+    }
+
+    /// Whether this run has a MeshCore slot — the air the JSON rows are for.
+    pub fn has_meshcore(&self, cfg: &Config) -> bool {
+        cfg.scan_plan()
+            .iter()
+            .any(|s| s.protocol.eq_ignore_ascii_case("meshcore"))
+    }
+
+    /// The Meshtastic region the topic root follows: `[mqtt] region` when the
+    /// file names one, else the region of the plan's first Meshtastic air that
+    /// matches a firmware preset row, else `None` (plain `msh`).
+    ///
+    /// Firmware rewrites its own root to `msh/<region>` on a region change
+    /// (`MQTT.cpp:389-391`), and this is the same rule with the same source of
+    /// truth: a slot whose `(freq, sf, bw, cr)` matches a preset row carries
+    /// that row's region. A slot matching no row is not guessed at — an
+    /// invented region is a phantom tree.
+    pub fn meshtastic_region(&self, cfg: &Config) -> Option<String> {
+        if let Some(r) = self
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(r.to_string());
+        }
+        let plan = cfg.scan_plan();
+        let slot = plan
+            .iter()
+            .find(|s| s.protocol.eq_ignore_ascii_case("meshtastic"))
+            .copied()?;
+        rr_meshtastic::presets::ALL
+            .iter()
+            .find(|p| {
+                p.freq_hz == slot.freq_hz
+                    && p.sf == slot.sf
+                    && p.bw_khz == slot.bw_khz
+                    && p.cr == slot.cr
+            })
+            .map(|p| p.region.to_string())
+    }
+
+    /// The Meshtastic session's topic root: `msh/<region>` when a region is
+    /// known, else plain `msh` — firmware's own default root
+    /// (`Default.h:80`) and the shape a region change writes (`MQTT.cpp:389-391`).
+    /// An explicit `[mqtt.meshtastic.air] topic_root` wins over both, because
+    /// naming the tree by hand is the operator overriding the derivation.
+    pub fn meshtastic_root(&self, cfg: &Config) -> String {
+        let explicit = self.meshtastic.air.topic_root.trim_matches('/').to_string();
+        // The default root is `msh`; anything else is a root the operator named,
+        // and a named root is not rewritten by a region.
+        if explicit != "msh" {
+            return explicit;
+        }
+        match self.meshtastic_region(cfg) {
+            Some(region) => format!("msh/{region}"),
+            None => "msh".to_string(),
+        }
     }
 
     /// The `!<8 hex>` this run reports as its own identity on the bus: the
     /// gateway segment of every `2/e/` topic and the `gateway_id` of every
-    /// envelope. Order: `[mqtt] gateway_id`, then `[device] node_id`, then the
-    /// node number an **existing** `[nodeinfo]` key implies.
+    /// envelope. Order: `[mqtt.meshtastic] gateway_id`, then `[device] node_id`,
+    /// then the node number an **existing** `[nodeinfo]` key implies.
     ///
     /// `None` means this run has no Meshtastic node number at all, and then the
     /// firmware format publishes nothing on `2/e/` rather than inventing one: a
@@ -667,6 +884,7 @@ impl Mqtt {
     /// must not be the thing that writes a private key.
     pub fn gateway_id(&self, cfg: &Config) -> Option<String> {
         let explicit = self
+            .meshtastic
             .gateway_id
             .as_deref()
             .map(str::trim)
@@ -748,9 +966,8 @@ impl Mqtt {
         let host_port = host_port.trim_end_matches('/');
         if host_port.contains('/') {
             anyhow::bail!(
-                "[mqtt] url {shown:?} has a path; the topic prefix belongs in [mqtt] topic_root \
-                 ({:?})",
-                self.topic_root
+                "[mqtt] url {shown:?} has a path; the topic prefix belongs in the airframe's \
+                 `[mqtt.meshtastic.air] topic_root` / `[mqtt.meshcore.air] topic_root`"
             );
         }
         // `::1:1883` is ambiguous, so the port is only taken from the last colon
@@ -786,32 +1003,42 @@ impl Mqtt {
         Ok(self.password.clone().filter(|p| !p.is_empty()))
     }
 
-    /// The client identifier for one run. `shared_bus` is the fabric case: N
-    /// engines, one broker, and an identifier each.
-    pub fn client_id_for(&self, radio: &str, shared_bus: bool) -> String {
-        let base = self
-            .client_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("rustrepeater-{radio}"));
-        if shared_bus && !base.ends_with(&format!("-{radio}")) {
-            format!("{base}-{radio}")
-        } else {
-            base
-        }
+    /// The airframe's slice of the table: root + client id for the Meshtastic
+    /// session, the same shape for the MeshCore one.
+    pub fn slice(&self, air: Air) -> &MqttAir {
+        air.slice(self)
     }
 
-    /// `<root>/<radio>` for a fabric, `<root>` for the single-radio run that is
-    /// the normal deployment. Two radios under one root would fight over the
-    /// **same retained `status` topic** — each one's `offline` erasing the
-    /// other's `online` — and a topic that lies about the fleet is worse than
-    /// one more level in the name.
-    pub fn root_for(&self, radio: &str, shared_bus: bool) -> String {
-        let root = self.topic_root.trim_matches('/');
-        if shared_bus {
-            format!("{root}/{radio}")
-        } else {
-            root.to_string()
+    /// The client identifier of one airframe's session. `shared_bus` is the
+    /// fabric case: N engines, one broker, and an identifier each — the
+    /// airframe suffix (`mt`/`mc`) is part of both sessions' identity, so the
+    /// two never collide on one radio either.
+    pub fn client_id_for(&self, radio: &str, shared_bus: bool, air: Air) -> String {
+        self.slice(air)
+            .client_id_for(radio, shared_bus, air.suffix())
+    }
+
+    /// The topic root of one airframe's session: `<root>/<radio>` for a fabric,
+    /// `<root>` for the single-radio run that is the normal deployment. Two
+    /// radios under one root would fight over the **same retained `status`
+    /// topic** — each one's `offline` erasing the other's `online` — and a
+    /// topic that lies about the fleet is worse than one more level in the name.
+    ///
+    /// `cfg` is the file being published from: the Meshtastic root is derived
+    /// through [`Mqtt::meshtastic_root`] (region from the plan's first Meshtastic
+    /// slot, or an explicitly named root), the MeshCore root is the raw table
+    /// value with the radio level added.
+    pub fn root_for(&self, radio: &str, shared_bus: bool, air: Air, cfg: &Config) -> String {
+        match air {
+            Air::Meshtastic => {
+                let root = self.meshtastic_root(cfg);
+                if shared_bus {
+                    format!("{root}/{radio}")
+                } else {
+                    root
+                }
+            }
+            Air::Meshcore => self.meshcore.air.root_for(radio, shared_bus),
         }
     }
 }
@@ -2841,23 +3068,17 @@ impl Config {
                     self.mqtt.qos
                 );
             }
-            // The bus shape is a switch with two positions, and a typo that
-            // quietly fell through to the other one would put this run's traffic
-            // in a format no consumer on the broker is subscribed to.
-            if BusFormat::parse(&self.mqtt.format).is_none() {
-                anyhow::bail!(
-                    "[mqtt] format = {:?} is not a bus shape this build writes: use \
-                     \"firmware\" (the binary ServiceEnvelope a Meshtastic client or \
-                     meshmonitor reads, which is also the default) or \"json\" (this \
-                     project's own rows, readable by mosquitto_sub)",
-                    self.mqtt.format
-                );
-            }
+            // The bus shape is derived from the airframe, not stated: the file
+            // has no `format` key any more, and a file that still carries one
+            // is refused here rather than silently ignored — `deny_unknown_fields`
+            // on `Mqtt` would refuse it at parse, but the message has to name
+            // the key and where its meaning went.
             // The gateway segment is the last level of every `2/e/` topic and the
             // `gateway_id` of every envelope, so a malformed one is a phantom node
             // on every app's node list. Refused here rather than at the first frame.
             if let Some(gw) = self
                 .mqtt
+                .meshtastic
                 .gateway_id
                 .as_deref()
                 .map(str::trim)
@@ -2865,38 +3086,63 @@ impl Config {
             {
                 if node_id_form(gw).is_none() {
                     anyhow::bail!(
-                        "[mqtt] gateway_id = {gw:?} is not a Meshtastic node number: write it as \
-                         `!f00d1a2b` (or bare hex), or drop the key and let the daemon use the \
-                         node number this run already transmits as",
+                        "[mqtt.meshtastic] gateway_id = {gw:?} is not a Meshtastic node number: \
+                         write it as `!f00d1a2b` (or bare hex), or drop the key and let the \
+                         daemon use the node number this run already transmits as",
                     );
                 }
             }
             // Topic names with a wildcard or a `$` prefix are not this run's
             // name to take: a `+` in a root would make every published topic an
             // illegal one (a broker drops those, so the operator sees nothing),
-            // and `$SYS/...` is the broker's own namespace.
-            let root = self.mqtt.topic_root.trim_matches('/');
-            if root.is_empty() {
-                anyhow::bail!(
-                    "[mqtt] topic_root is empty: it is the first level of every topic this run \
-                     publishes (\"rustrepeater\" is the default)"
-                );
+            // and `$SYS/...` is the broker's own namespace. Both slices are
+            // checked, because each is the first level of its own tree.
+            for (key, root) in [
+                (
+                    "[mqtt.meshtastic.air]",
+                    &self.mqtt.meshtastic.air.topic_root,
+                ),
+                ("[mqtt.meshcore.air]", &self.mqtt.meshcore.air.topic_root),
+            ] {
+                let root = root.trim_matches('/');
+                if root.is_empty() {
+                    anyhow::bail!(
+                        "{key} topic_root is empty: it is the first level of every topic that \
+                         airframe publishes"
+                    );
+                }
+                if root.contains('+') || root.contains('#') {
+                    anyhow::bail!(
+                        "{key} topic_root {root:?} contains a wildcard: a *published* topic may \
+                         not contain `+` or `#` (those are subscription filters), and the broker \
+                         rejects the message rather than the config"
+                    );
+                }
+                if root.starts_with('$') {
+                    anyhow::bail!(
+                        "{key} topic_root {root:?} starts with `$`, which brokers reserve for \
+                         their own status topics and generally refuse to accept from a client"
+                    );
+                }
+                if root.contains(char::is_whitespace) || root.contains('\0') {
+                    anyhow::bail!("{key} topic_root {root:?} contains whitespace or a NUL");
+                }
             }
-            if root.contains('+') || root.contains('#') {
-                anyhow::bail!(
-                    "[mqtt] topic_root {root:?} contains a wildcard: a *published* topic may \
-                     not contain `+` or `#` (those are subscription filters), and the broker \
-                     rejects the message rather than the config"
-                );
-            }
-            if root.starts_with('$') {
-                anyhow::bail!(
-                    "[mqtt] topic_root {root:?} starts with `$`, which brokers reserve for \
-                     their own status topics and generally refuse to accept from a client"
-                );
-            }
-            if root.contains(char::is_whitespace) || root.contains('\0') {
-                anyhow::bail!("[mqtt] topic_root {root:?} contains whitespace or a NUL");
+            if let Some(region) = self
+                .mqtt
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // The region is a topic level (`msh/<region>`) and a firmware
+                // region code, so anything a level cannot carry is refused.
+                if region.contains('/') || region.contains('+') || region.contains('#') {
+                    anyhow::bail!(
+                        "[mqtt] region {region:?} is not a single topic level: it becomes \
+                         `msh/<region>`, so it may not contain `/`, `+` or `#`"
+                    );
+                }
             }
             if self.mqtt.status_interval_s == 0 {
                 anyhow::bail!(
@@ -3502,9 +3748,20 @@ cr = 5
             "a `[[radios]]`-less config with `[mqtt]` is valid and not a fabric: {:?}",
             solo.validate().err()
         );
-        assert_eq!(solo.mqtt.topic_root, "rustrepeater");
-        assert_eq!(solo.mqtt.root_for("up", false), "rustrepeater");
-        assert_eq!(solo.mqtt.client_id_for("up", false), "rustrepeater-up");
+        assert_eq!(
+            solo.mqtt.meshcore.air.topic_root, "rustrepeater/meshcore",
+            "the MeshCore slice keeps this project's own root; Meshtastic's is \
+             firmware's `msh`"
+        );
+        assert_eq!(
+            solo.mqtt.root_for("up", false, Air::Meshcore, &solo),
+            "rustrepeater/meshcore"
+        );
+        assert_eq!(
+            solo.mqtt.client_id_for("up", false, Air::Meshcore),
+            "rustrepeater-up-mc",
+            "the airframe suffix keeps the two sessions' identifiers apart"
+        );
 
         let mut doc = DOWN.to_string();
         doc.push_str(
@@ -3531,18 +3788,31 @@ url = "mqtt://127.0.0.1:1883"
         );
         assert_eq!(up.radio.name, "up");
         assert_eq!(down.radio.name, "down");
-        // What `mqtt::start` asks for: a fabric member is a shared bus.
-        assert_eq!(up.mqtt.root_for("up", up.fabric), "rustrepeater/up");
-        assert_eq!(down.mqtt.root_for("down", down.fabric), "rustrepeater/down");
+        // What `mqtt::start` asks for: a fabric member is a shared bus, and the
+        // bus is per airframe — two slices per member, each with its own level.
         assert_eq!(
-            down.mqtt.client_id_for("down", down.fabric),
-            "rustrepeater-down"
+            up.mqtt.root_for("up", up.fabric, Air::Meshcore, up),
+            "rustrepeater/meshcore/up"
+        );
+        assert_eq!(
+            down.mqtt.root_for("down", down.fabric, Air::Meshcore, down),
+            "rustrepeater/meshcore/down"
+        );
+        assert_eq!(
+            down.mqtt.client_id_for("down", down.fabric, Air::Meshcore),
+            "rustrepeater-down-mc-down",
+            "a fabric id carries the airframe suffix and the radio level"
         );
         assert_ne!(
-            up.mqtt.client_id_for("up", up.fabric),
-            down.mqtt.client_id_for("down", down.fabric),
+            up.mqtt.client_id_for("up", up.fabric, Air::Meshcore),
+            down.mqtt.client_id_for("down", down.fabric, Air::Meshcore),
             "two connections on one broker sharing an identifier is the broker \
              dropping one of them in a loop, not two publishers"
+        );
+        assert_ne!(
+            up.mqtt.client_id_for("up", up.fabric, Air::Meshtastic),
+            up.mqtt.client_id_for("up", up.fabric, Air::Meshcore),
+            "one radio's two sessions must not share an identifier either"
         );
     }
 

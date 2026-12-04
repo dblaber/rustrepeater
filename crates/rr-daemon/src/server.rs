@@ -1621,6 +1621,39 @@ pub struct IdentitySide {
 /// carries, `client_id` is what every CONNECT on that bus already says, and
 /// `last_error` is built from connect/CONNACK failures whose messages name the
 /// return code and never a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BusAir {
+    Meshtastic,
+    Meshcore,
+}
+
+impl BusAir {
+    pub const ALL: [Self; 2] = [Self::Meshtastic, Self::Meshcore];
+}
+
+impl From<BusAir> for crate::config::Air {
+    fn from(air: BusAir) -> Self {
+        match air {
+            BusAir::Meshtastic => Self::Meshtastic,
+            BusAir::Meshcore => Self::Meshcore,
+        }
+    }
+}
+
+impl From<crate::config::Air> for BusAir {
+    fn from(air: crate::config::Air) -> Self {
+        match air {
+            crate::config::Air::Meshtastic => Self::Meshtastic,
+            crate::config::Air::Meshcore => Self::Meshcore,
+        }
+    }
+}
+
+/// Which airframe a [`BusView`] describes. The bus is per airframe — one
+/// `[mqtt]` table, two publisher sessions, two topic trees — so a row for "the
+/// run's bus" cannot answer for both, and the API answers one object per
+/// airframe keyed by this name instead.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BusView {
     /// Whether this run asked for a bus at all: `[mqtt] enabled` with a URL.
@@ -1899,9 +1932,12 @@ pub struct Shared {
     relays: Mutex<Vec<crate::neighbours::RelayView>>,
     /// Which identities this run broadcasts (`[nodeinfo]`, `[mc_advertise]`).
     identity: Mutex<IdentityView>,
-    /// What the MQTT publisher last said about its own connection.
-    bus: Mutex<BusView>,
-    bus_publishes: AtomicU64,
+    /// What each airframe's MQTT publisher last said about its own connection.
+    /// The bus is per airframe: one `[mqtt]` table, two sessions, two rows.
+    bus_mt: Mutex<BusView>,
+    bus_mc: Mutex<BusView>,
+    bus_publishes_mt: AtomicU64,
+    bus_publishes_mc: AtomicU64,
     duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
     /// The TX-capable channel rows the scan loop armed at startup, for the
@@ -2548,28 +2584,58 @@ impl Shared {
             .clone()
     }
 
-    /// Record what the publisher thread just observed. Written by that thread at
-    /// each state change it actually sees — and once by the scan loop for the
-    /// cases where there is no thread at all (`[mqtt]` absent, or a
-    /// `password_env` that names an unset variable). A reader never infers it.
-    pub fn set_bus(&self, view: BusView) {
-        *self.bus.lock().unwrap_or_else(|p| p.into_inner()) = view;
+    /// Record what one airframe's publisher thread just observed. Written by
+    /// that thread at each state change it actually sees — and once by the scan
+    /// loop for the cases where there is no thread at all (`[mqtt]` absent, a
+    /// `password_env` that names an unset variable, or a plan with no slot of
+    /// that airframe). A reader never infers it. The bus is per airframe, so
+    /// the two sessions write two rows and never one.
+    pub fn set_bus(&self, air: BusAir, view: BusView) {
+        let slot = self.bus_slot(air);
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = view;
     }
 
-    /// The bus state, with `publishes` filled from the counter rather than the
-    /// stored row: the publisher writes a row when its *connection* changes and
-    /// bumps a counter on every PUBLISH, so a row read here is current about the
-    /// socket as of the last change and exact about the count.
-    pub fn bus(&self) -> BusView {
-        let mut view = self.bus.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        view.publishes = self.bus_publishes.load(Ordering::Relaxed);
+    /// One airframe's bus state, with `publishes` filled from the per-airframe
+    /// counter rather than the stored row: the publisher writes a row when its
+    /// *connection* changes and bumps a counter on every PUBLISH, so a row read
+    /// here is current about the socket as of the last change and exact about
+    /// the count.
+    pub fn bus(&self, air: BusAir) -> BusView {
+        let mut view = self
+            .bus_slot(air)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        view.publishes = self.bus_publishes(air).load(Ordering::Relaxed);
         view
+    }
+
+    /// Both airframes' rows, in the fixed order the API serves them.
+    pub fn bus_all(&self) -> BTreeMap<BusAir, BusView> {
+        BusAir::ALL
+            .into_iter()
+            .map(|air| (air, self.bus(air)))
+            .collect()
     }
 
     /// One more PUBLISH written. Called on the publisher's own thread on the
     /// success path only — a publish that failed is not a publish.
-    pub fn note_bus_publish(&self) {
-        self.bus_publishes.fetch_add(1, Ordering::Relaxed);
+    pub fn note_bus_publish(&self, air: BusAir) {
+        self.bus_publishes(air).fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn bus_slot(&self, air: BusAir) -> &Mutex<BusView> {
+        match air {
+            BusAir::Meshtastic => &self.bus_mt,
+            BusAir::Meshcore => &self.bus_mc,
+        }
+    }
+
+    fn bus_publishes(&self, air: BusAir) -> &AtomicU64 {
+        match air {
+            BusAir::Meshtastic => &self.bus_publishes_mt,
+            BusAir::Meshcore => &self.bus_publishes_mc,
+        }
     }
 
     pub fn set_neighbours(&self, rows: Vec<crate::neighbours::NodeRow>) {
@@ -2799,7 +2865,9 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "stats": shared.stats(),
                     "slots": shared.slots(),
                     "identity": shared.identity(),
-                    "mqtt": shared.bus(),
+                    // One object per airframe: the bus is per airframe, so a
+                    // single "mqtt" row cannot answer for two trees.
+                    "mqtt": shared.bus_all(),
                     "duty": {
                         "used_ms": duty_used_ms,
                         "budget_ms": duty_budget_ms,
@@ -3316,70 +3384,110 @@ mod tests {
         // row the only answer to "why is the bus empty" is a log grep.
         let s = shared();
         let v = dispatch(&s, json!({"cmd": "status"}));
-        assert_eq!(v["data"]["mqtt"]["configured"], false);
-        assert_eq!(v["data"]["mqtt"]["connected"], false);
-        assert_eq!(
-            v["data"]["mqtt"]["note"],
-            "this run has not reported its bus state yet"
-        );
-        assert!(
-            v["data"]["mqtt"].get("broker").is_none(),
-            "nothing to name before a connection: {}",
-            v["data"]["mqtt"]
-        );
-        // And no format either: a run with no `[mqtt]` table deserialises to the
-        // same defaults as one that asks for the firmware shape, so a row that
-        // claimed a format would report a configuration that was never made.
-        for field in ["format", "encryption", "gateway"] {
-            assert!(
-                v["data"]["mqtt"].get(field).is_none(),
-                "`{field}` belongs to a run that configured a bus: {}",
-                v["data"]["mqtt"]
+        // The bus is per airframe: two rows, one per session.
+        for air in ["meshtastic", "meshcore"] {
+            assert_eq!(v["data"]["mqtt"][air]["configured"], false);
+            assert_eq!(v["data"]["mqtt"][air]["connected"], false);
+            assert_eq!(
+                v["data"]["mqtt"][air]["note"],
+                "this run has not reported its bus state yet"
             );
+            assert!(
+                v["data"]["mqtt"][air].get("broker").is_none(),
+                "nothing to name before a connection: {}",
+                v["data"]["mqtt"][air]
+            );
+            // And no format either: a run with no `[mqtt]` table deserialises to
+            // the same defaults as one that asks for the firmware shape, so a row
+            // that claimed a format would report a configuration that was never
+            // made.
+            for field in ["format", "encryption", "gateway"] {
+                assert!(
+                    v["data"]["mqtt"][air].get(field).is_none(),
+                    "`{field}` belongs to a run that configured a bus: {}",
+                    v["data"]["mqtt"][air]
+                );
+            }
         }
 
         // A row pushed by the publisher, and a publish count that comes from the
         // counter rather than the stored row — the connection row is written on
-        // state changes, the count on every PUBLISH.
-        s.set_bus(BusView {
-            configured: true,
-            connected: true,
-            broker: Some("127.0.0.1:1883".into()),
-            client_id: Some("rustrepeater-primary".into()),
-            topic_root: Some("rustrepeater/primary".into()),
-            qos: 1,
-            plaintext: false,
-            since_epoch: Some(1_700_000_000),
-            publishes: 0,
-            note: None,
-            skipped: None,
-            // The firmware shape's own three fields: a row that says a publisher is
-            // connected has to say what it is putting on the wire.
-            format: Some("firmware".into()),
-            encryption: Some(true),
-            gateway: Some("!f00d1a2b".into()),
-            last_error: Some(
-                "broker refused the connection: bad user name or password (code 4)".into(),
-            ),
-        });
-        s.note_bus_publish();
-        s.note_bus_publish();
+        // state changes, the count on every PUBLISH. One row per airframe.
+        s.set_bus(
+            BusAir::Meshtastic,
+            BusView {
+                configured: true,
+                connected: true,
+                broker: Some("127.0.0.1:1883".into()),
+                client_id: Some("rustrepeater-primary-mt".into()),
+                topic_root: Some("msh".into()),
+                qos: 1,
+                plaintext: false,
+                since_epoch: Some(1_700_000_000),
+                publishes: 0,
+                note: None,
+                skipped: None,
+                // The firmware shape's own three fields: a row that says a
+                // publisher is connected has to say what it is putting on the wire.
+                format: Some("firmware".into()),
+                encryption: Some(true),
+                gateway: Some("!f00d1a2b".into()),
+                last_error: Some(
+                    "broker refused the connection: bad user name or password (code 4)".into(),
+                ),
+            },
+        );
+        s.set_bus(
+            BusAir::Meshcore,
+            BusView {
+                configured: true,
+                connected: true,
+                broker: Some("127.0.0.1:1883".into()),
+                client_id: Some("rustrepeater-primary-mc".into()),
+                topic_root: Some("rustrepeater/meshcore".into()),
+                qos: 1,
+                plaintext: false,
+                since_epoch: Some(1_700_000_000),
+                publishes: 0,
+                note: None,
+                skipped: None,
+                format: Some("json".into()),
+                encryption: None,
+                gateway: None,
+                last_error: None,
+            },
+        );
+        s.note_bus_publish(BusAir::Meshtastic);
+        s.note_bus_publish(BusAir::Meshtastic);
+        s.note_bus_publish(BusAir::Meshcore);
         let v = dispatch(&s, json!({"cmd": "status"}));
-        assert_eq!(v["data"]["mqtt"]["connected"], true);
-        assert_eq!(v["data"]["mqtt"]["publishes"], 2);
-        assert_eq!(v["data"]["mqtt"]["topic_root"], "rustrepeater/primary");
-        assert_eq!(v["data"]["mqtt"]["qos"], 1);
-        assert_eq!(v["data"]["mqtt"]["plaintext"], false);
-        assert_eq!(v["data"]["mqtt"]["format"], "firmware");
-        assert_eq!(v["data"]["mqtt"]["encryption"], true);
-        assert_eq!(v["data"]["mqtt"]["gateway"], "!f00d1a2b");
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["connected"], true);
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["publishes"], 2);
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["topic_root"], "msh");
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["qos"], 1);
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["plaintext"], false);
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["format"], "firmware");
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["encryption"], true);
+        assert_eq!(v["data"]["mqtt"]["meshtastic"]["gateway"], "!f00d1a2b");
         assert!(
-            v["data"]["mqtt"]["last_error"]
+            v["data"]["mqtt"]["meshtastic"]["last_error"]
                 .as_str()
                 .unwrap()
                 .contains("code 4"),
             "a refusal kept through the reconnect is the point: {}",
-            v["data"]["mqtt"]["last_error"]
+            v["data"]["mqtt"]["meshtastic"]["last_error"]
+        );
+        assert_eq!(v["data"]["mqtt"]["meshcore"]["connected"], true);
+        assert_eq!(v["data"]["mqtt"]["meshcore"]["publishes"], 1);
+        assert_eq!(
+            v["data"]["mqtt"]["meshcore"]["topic_root"],
+            "rustrepeater/meshcore"
+        );
+        assert_eq!(v["data"]["mqtt"]["meshcore"]["format"], "json");
+        assert!(
+            v["data"]["mqtt"]["meshcore"].get("encryption").is_none(),
+            "the JSON shape has no encryption knob: {}",
+            v["data"]["mqtt"]["meshcore"]
         );
     }
 

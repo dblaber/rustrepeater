@@ -579,7 +579,7 @@ curl -s -X POST localhost:8080/api/config/adverts -H 'content-type: application/
 curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":14400}'
 docker compose --profile sim up --build      # lab profile: no device access, web on 127.0.0.1:8081
 docker compose --profile radio up --build    # the real radio: needs ./config/config.toml + RR_WEB_TOKEN
-mosquitto_sub -h 127.0.0.1 -p 1883 -v -t 'rustrepeater/#'   # what the daemon is publishing
+mosquitto_sub -h 127.0.0.1 -p 1883 -v -t '#'   # both trees: msh/… and rustrepeater/meshcore/…
                        # (1883 is the MQTT default; this bench has no broker there —
                        #  the captures were taken against `mosquitto -p 18841 -v`)
 BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh   # live bus/API/stop checks (needs a broker)

@@ -143,7 +143,7 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | Route | What it answers |
 | --- | --- |
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
-| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `mqtt` (what its publisher says about its own connection), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
+| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=&direct_only=` | every node this run knows, newest-first: the name and kind its own frames carried, whether we hear it direct or through a relay, its position where it published one, and the relay bytes heard on the air with what they resolve to |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
@@ -382,14 +382,22 @@ arms it. The MQTT `status` topic carries the same view with `key` replaced by
 
 ### What the bus reports about itself — `mqtt`
 
-`GET /api/status` also answers `server::BusView`: this run's MQTT publisher
-describing **its own** connection. It is here for one reason — `[mqtt]` in
+`GET /api/status` also answers **two** `server::BusView` rows, one per airframe:
+`mqtt` is `{meshtastic, meshcore}`. The bus is one `[mqtt]` table but two publisher
+sessions — Meshtastic's is firmware's contract (a binary `ServiceEnvelope` under
+`msh/<region>/2/e/…`, what a stock Meshtastic client or meshmonitor subscribes to),
+MeshCore's is this project's own JSON rows under its own root, because the MeshCore
+reference tree ships no MQTT to follow — so one row for "the bus" cannot answer for
+both: a Meshtastic session refused at CONNACK and a healthy MeshCore session are two
+different facts, and a single row would have to pick one. Each row describes
+**its own** session's connection. It is here for one reason — `[mqtt]` in
 `GET /api/config` and rows arriving on the bus are two different statements, and
-neither one tells you the other. The publisher runs on its own thread and is the only
-thing that knows whether the CONNACK was accepted, what a refusal's return code was,
-and how many PUBLISHes have actually been written, so it pushes a row at each change
-it observes and this endpoint only reads it. Nothing derives bus state from the
-config, because a reader cannot tell a refused CONNACK from a firewalled port.
+neither one tells you the other. Each publisher runs on its own thread and is the
+only thing that knows whether the CONNACK was accepted, what a refusal's return code
+was, and how many PUBLISHes have actually been written, so each pushes its row at
+each change it observes and this endpoint only reads it. Nothing derives bus state
+from the config, because a reader cannot tell a refused CONNACK from a firewalled
+port.
 
 | field | meaning |
 | --- | --- |
@@ -398,9 +406,9 @@ config, because a reader cannot tell a refused CONNACK from a firewalled port.
 | `broker`, `client_id` | the `host:port` being written to and the identifier our CONNECT sends, so a reader can tell whether it is looking at the same broker, and can spot two runs sharing one identifier — which is what MQTT-3.1.4-2 makes evict each other, and the usual cause of a bus that shows nothing |
 | `topic_root` | includes the per-radio level a `[[radios]]` fabric inserts, because that level is decided at start and is not written in the file |
 | `qos`, `plaintext` | what rows are sent at, and whether decoded message text goes out. `plaintext` is the one field here that changes what leaves the building, so it is stated rather than implicit |
-| `format` | `"firmware"` or `"json"` — which shape the frames this radio hears take (`docs/mqtt.md`). Absent when the run never asked for a bus, so a run with no `[mqtt]` cannot look like it armed a format |
-| `encryption` | the firmware uplink's variant switch: ciphertext as heard, or the opened payload. Same absence rule as `format` |
-| `gateway` | the node id every heard frame is uplinked under — resolved from `[mqtt] gateway_id`, `[device] node_id` or an existing `[nodeinfo]` key. **Absent means this run uplinks no heard frames**, which is the thing `note` also says; a `null` here would be read as "no gateway configured" about a file that configured one |
+| `format` | `"firmware"` or `"json"` — which shape **this session's** frames take (`docs/mqtt.md`); the Meshtastic session is always `firmware`, the MeshCore session always `json`, because neither airframe has a shape to choose. Absent when the run never asked for a bus, so a run with no `[mqtt]` cannot look like it armed a format |
+| `encryption` | the firmware uplink's variant switch: ciphertext as heard, or the opened payload. **Meshtastic row only** — the JSON rows have no such switch, so the MeshCore row answers no `encryption` at all. Same absence rule as `format` |
+| `gateway` | the node id the Meshtastic session uplinks heard frames under — resolved from `[mqtt.meshtastic] gateway_id`, `[device] node_id` or an existing `[nodeinfo]` key. **Absent on the Meshtastic row means that session uplinks no heard frames**, which is the thing `note` also says; a `null` there would be read as "no gateway configured" about a file that configured one. The MeshCore row has no gateway level: its rows hang under the session's own root |
 | `skipped` | frames this format could not uplink, by reason (`meshcore`, `no_gateway_id`, `no_channel_name`, `no_ciphertext`, `not_decrypted`, `ring_wrap`). **Sparse**: a reason that has not happened is absent, not `0`, and the whole block is absent for a run that never started a publisher — a row of zeros would claim a run that decided nothing. Only the publisher counts them, because only it decides |
 | `since_epoch` | the Unix second the **current** connection began; subtract `now` for an uptime. Reset by a reconnect, because an uptime spanning two sockets is not an uptime |
 | `publishes` | PUBLISHes this run has written, held in an atomic on `Shared` so it survives the row being replaced mid-reconnect. It is not a rate, and it says nothing about what the broker forwarded to anyone else |
@@ -419,11 +427,12 @@ print "no broker is configured" about a file that names `mqtt://10.0.1.9:1883`, 
 sends the operator to the wrong key. `connected` and `since_epoch` stay `false` and
 absent in that row, because no thread was ever here to see a CONNACK.
 
-The dashboard reads this block on the overview's **Runtime policy** row
-(`ui/src/components/Dashboard.tsx`), which is where the other "what is this run
-actually doing" facts live — no separate card, and no claim the row has not been
-given: with no `mqtt` block at all the row is not rendered at all, and it never
-names a broker, an uptime or a frame count it was not told.
+The dashboard reads these rows on the overview's **Runtime policy** table
+(`ui/src/components/Dashboard.tsx`), one row per airframe — no separate card, and
+no claim either row has not been given: with no `mqtt` block at all neither row is
+rendered, and a row never names a broker, an uptime or a frame count it was not
+told. The `/config` page's message-bus card renders both sessions' live state the
+same way, one strip per session.
 
 No credential can appear in this block. `broker` is a host and port the config file
 already carries, `client_id` is in every CONNECT on that bus, and `last_error` is
@@ -432,16 +441,19 @@ password`) rather than a secret. `password_env` is a variable *name*, and it is
 redacted on `GET /api/config`; its value is read by exactly one place in this
 codebase — the CONNECT packet — and never stored in a view.
 
-All four answers were read off one `backend = "sim"` run against mosquitto 2.0.22:
-connected (`connected: true`, `publishes` climbing, no `note` — a bus that works has
-nothing to explain), broker down (`configured: true`, `connected: false`,
-`last_error` naming the refusal, `note: "disconnected — retrying in 8 s"` with the
-countdown moving), the broker up again (`connected: true` **and** the earlier
-`last_error` still there), no `[mqtt]` table at all (`configured: false` with the
-sentence naming the key), and a start refused before a socket opened (`configured:
-true`, the unset variable named, the file's broker named, no uptime). All five were
-read off a `backend = "sim"` run against mosquitto 2.0.22, and
-`tools/mqtt-smoke/run.sh` grades every one of them.
+All five answers were read off one `backend = "sim"` run against mosquitto 2.0.22 —
+now per session, so the readings above hold for both rows: connected
+(`connected: true`, `publishes` climbing, no `note` — a bus that works has nothing
+to explain), broker down (`configured: true`, `connected: false`, `last_error`
+naming the refusal, `note: "disconnected — retrying in 8 s"` with the countdown
+moving), the broker up again (`connected: true` **and** the earlier `last_error`
+still there), no `[mqtt]` table at all (`configured: false` with the sentence
+naming the key), and a start refused before a socket opened (`configured: true`,
+the unset variable named, the file's broker named, no uptime). A plan with no slot
+of one airframe gets that session's row as `configured: false` with the sentence
+*the plan has no \<airframe\> slot, so this airframe publishes nothing* — a session
+is only spawned for an air the plan actually scans. `tools/mqtt-smoke/run.sh`
+grades every one of them.
 
 ## Write endpoints
 
@@ -499,8 +511,9 @@ curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application
 
 # The broker this host publishes to (see *The message bus*). No `action`: a key
 # the body omits keeps the file's value, which is how a password stays alone.
+# The per-airframe keys live in the `meshtastic`/`meshcore` objects.
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
-     -d '{"enabled":true,"url":"mqtt://10.0.1.9:1883","topic_root":"msh/US/NY"}' \
+     -d '{"enabled":true,"url":"mqtt://10.0.1.9:1883","meshtastic":{"topic_root":"msh/US/NY"}}' \
      | jq '.data | {changed, restart_required, effective}'
 ```
 
@@ -982,14 +995,19 @@ and a Meshtastic one must carry a fresh packet id or a peer's dupe cache eats it
 
 ```sh
 curl -s localhost:8080/api/config/effective | jq '.data.mqtt_file'
+# The Meshtastic slice only — the two sessions' per-airframe keys live here:
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
-     -d '{"format":"json"}' | jq '.data | {changed, restart_required, diff, note}'
+     -d '{"meshtastic":{"topic_root":"msh/US/NY"}}' | jq '.data | {changed, restart_required, diff, note}'
 ```
 
-Four keys move here — `enabled`, `url`, `topic_root`, `format` — plus the three
-that shape what leaves the host (`encryption`, `plaintext`, `qos`) and the timing
-(`keepalive_s`, `status_interval_s`, `metrics_interval_s`), the `client_id`, the
-`username`, an optional `gateway_id`, and a `password`.
+The shared keys move here — `enabled`, `url`, `username`, `password`,
+`password_env`, `plaintext` (the MeshCore rows only: firmware's envelope has no
+field for decoded text), `qos`, `keepalive_s`, `status_interval_s`,
+`metrics_interval_s` — and the bus is **per airframe**, so `topic_root`,
+`client_id`, plus Meshtastic's own `encryption` and `gateway_id`, move inside the
+`meshtastic` and `meshcore` objects. A top-level `topic_root` or `client_id` is a
+`400` that names the two slices. There is no `format` key any more: the bus shape
+follows the airframe, and a body that still names it is refused with the fix.
 
 **There is no `action`, and a key the body omits is a key the file keeps.** That is
 the whole shape of the route: `password` absent means the file's own password stays
@@ -1000,11 +1018,10 @@ a credential.
 
 **Everything the file does not state stays unstated.** The rewrite touches only
 keys the request carries, so posting back what `GET /api/config/effective` answered
-does not turn the build's defaults into operator-written keys. `format` and
-`encryption` are the exception in the *form*, not the file: a picker and a switch
-must display one thing, so they show `firmware` and `true` and the field is tagged
-`not in the file` — and the tag is what stops an untouched Save from claiming a key
-nobody wrote.
+does not turn the build's defaults into operator-written keys. `encryption` is the
+exception in the *form*, not the file: a switch must display one thing, so it shows
+`true` and the field is tagged `not in the file` — and the tag is what stops an
+untouched Save from claiming a key nobody wrote.
 
 **A refusal quotes the file's own address, never its credential.** Each rule exists
 because a mistake here costs an operator the bus with no explanation:
@@ -1013,8 +1030,9 @@ because a mistake here costs an operator the bus with no explanation:
 | --- | --- |
 | `mqtts://`, `ssl://`, `tls://`, `mqtt+tls://` | this build has no TLS, and it will not silently downgrade to plaintext on the way to a broker that wanted TLS |
 | a URL with `user:pass@`, or a URL path | a password in a URL is echoed in the startup line and in any error naming it; a broker address has no path |
-| `qos` other than `0` or `1`, an unknown `format`, `status_interval_s = 0` | a broker that refuses the CONNECT says nothing useful about why; startup says it instead |
+| `qos` other than `0` or `1`, a `format` key, `status_interval_s = 0` | a broker that refuses the CONNECT says nothing useful about why; startup says it instead |
 | empty / `+` / `#` / `$`-prefixed `topic_root` | those are not topic levels — one of them is a wildcard, one is reserved for the broker |
+| `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | a `gateway_id` that is not a node number | it is the last level of every uplink topic; a typo silently drops every frame into a topic nobody subscribes to |
 
 **`[web] key_edits` does gate this route**, unlike the two identity routes, because
@@ -1030,14 +1048,18 @@ for the same reason `channels_file` exists: the route writes and answers
 is absent here, not filled in with a default — rewrites `url` to
 `mqtt://host:port`, drops a literal `password` key and always appends `password` as
 `{set, len}` or `null`, and answers `unparseable: true` for a URL it cannot read.
-`password_env` stays visible: it holds the *name* of a variable, which is the thing
-an operator needs in order to export it.
+The two airframe slices answer as nested objects (`mqtt_file.meshtastic`,
+`mqtt_file.meshcore`), each carrying the keys the file states plus
+`topic_root` defaulting to what a restart would arm; `password_env` stays visible:
+it holds the *name* of a variable, which is the thing an operator needs in order to
+export it.
 
-The reply carries `effective` — the file's table re-read after the write, with the
-derivation the form cannot do: `broker` as `host:port`, the `example_topic` a heard
-frame would go to in this format, and a `publishes_note` saying what `publishes`
-means here (this subject has never opened a socket, so it is a sentence, never a
-count). `bus_now` is the **run's** row unchanged — proof the write did not touch it.
+The reply carries `effective` — per airframe, the file's table re-read after the
+write, with the derivation the form cannot do: `broker` as `host:port`, and on the
+Meshtastic row the `example_topic` a heard frame would go to and a `gateway`
+resolved through the fallback chain. `bus_now` is the **run's** two rows unchanged —
+proof the write did not touch them — and `note` is one sentence per session about
+what the run is still publishing.
 
 ## `GET /api/events` — the live stream
 

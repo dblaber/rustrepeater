@@ -161,7 +161,20 @@ export type BusSkips = Record<string, number>;
  *
  * A read side with no secret: `url` is the parsed `mqtt://host:port` (or
  * `{unparseable: true}`, which is a refusal waiting at startup), never the
- * file's text, and `password` is only ever a presence and a length. */
+ * file's text, and `password` is only ever a presence and a length.
+ *
+ * The bus is per airframe, so the two slices are nested objects with the same
+ * shape the write body takes: `topic_root` and `client_id` for both, plus
+ * Meshtastic's own `encryption` and `gateway_id`. */
+export interface MqttAirSlice {
+  topic_root?: string;
+  client_id?: string;
+  /** Meshtastic only. */
+  encryption?: boolean;
+  /** Meshtastic only — the node id the `2/e/` topics end with. */
+  gateway_id?: string;
+}
+
 export interface MqttFile {
   enabled?: boolean;
   url?: string | { unparseable: boolean };
@@ -170,17 +183,19 @@ export interface MqttFile {
   username?: string;
   password?: { set: boolean; len: number } | null;
   password_env?: string;
-  client_id?: string;
-  topic_root?: string;
-  format?: string;
-  encryption?: boolean;
-  gateway_id?: string;
   qos?: number;
   keepalive_s?: number;
   status_interval_s?: number;
   metrics_interval_s?: number;
+  /** MeshCore rows only: decoded text in the JSON rows. */
   plaintext?: boolean;
+  meshtastic?: MqttAirSlice;
+  meshcore?: MqttAirSlice;
 }
+
+
+/** Both airframes' file slices, the order the daemon serves them. */
+export type MqttFileAir = { meshtastic: MqttAirSlice; meshcore: MqttAirSlice };
 
 /** A row about the bus. `/api/status`'s `mqtt` describes the **run**; the two
  * previews from `POST /api/config/mqtt` describe **the file**, where
@@ -239,21 +254,35 @@ export interface BusNow {
 
 /** The `[mqtt]` values the page sends. Every key is optional: a field that is
  * absent keeps the file's value, which is how a password already in the file
- * stays alone. `password: ""` removes it. */
+ * stays alone. `password: ""` removes it.
+ *
+ * The bus is per airframe: `topic_root`/`client_id`/`encryption`/`gateway_id`
+ * live in the `meshtastic`/`meshcore` objects, not at the top — a top-level
+ * one is a 400 that names the two slices. */
 export interface MqttWrite {
   enabled?: boolean;
   url?: string;
-  client_id?: string;
-  topic_root?: string;
-  gateway_id?: string | null;
-  format?: BusFormat;
-  encryption?: boolean;
+  username?: string;
+  /** Write-only. `""` removes the stored credential. */
+  password?: string;
+  password_env?: string;
   qos?: number;
   keepalive_s?: number;
   status_interval_s?: number;
   metrics_interval_s?: number;
+  /** MeshCore rows only: decoded text in the JSON rows. */
   plaintext?: boolean;
-  password?: string;
+  meshtastic?: MqttAirWrite;
+  meshcore?: MqttAirWrite;
+}
+
+export interface MqttAirWrite {
+  topic_root?: string;
+  client_id?: string;
+  /** Meshtastic only. */
+  encryption?: boolean;
+  /** Meshtastic only; `""` removes the override. */
+  gateway_id?: string;
 }
 
 /** What `POST /api/config/mqtt` did. */
@@ -270,10 +299,11 @@ export interface MqttWriteResult {
    * resolve, a file that differs from the run. Absent when there is nothing to
    * add to what the other fields already say. */
   note?: string;
-  /** The run's row — unchanged, because the write does not touch it. */
-  bus_now?: BusNow;
+  /** The run's two rows — unchanged, because the write does not touch them. */
+  bus_now?: { meshtastic: BusNow; meshcore: BusNow };
   mqtt_file: MqttFile;
-  effective: BusNow;
+  /** What the file will arm once a restart picks it up, per airframe. */
+  effective: { meshtastic: BusNow; meshcore: BusNow };
 }
 
 export interface Effective {
@@ -528,6 +558,11 @@ export interface BusView {
   skipped?: BusSkips;
 }
 
+/** The two airframes the bus carries one session each. Named here so the pages
+ * that render per-airframe rows cannot disagree about the pair. */
+export const BUS_AIRS = ["meshtastic", "meshcore"] as const;
+export type BusAirName = (typeof BUS_AIRS)[number];
+
 /** What this process is running, in the daemon's own words. The sidebar keys on
  * this one field: `monitor`/`survey` two lines down are the older pair and can
  * disagree with themselves while a scan is closing its window. */
@@ -548,10 +583,12 @@ export interface Status {
   /** The two scheduled identity frames this run puts on air. Optional because a
    * daemon older than the block omits it; absent is not "both are off". */
   identity?: IdentityView;
-  /** The bus publisher's self-report. Optional for the same reason: a daemon
+  /** The bus publisher's self-report, **per airframe**: the bus is one table
+   * but two sessions and two topic trees, so one row for "the bus" cannot
+   * answer for both. Optional for the same reason `mqtt` used to be: a daemon
    * older than it answers nothing, and "no `[mqtt]`" is not something the page
    * may infer from a field that was never sent. */
-  mqtt?: BusView;
+  mqtt?: { meshtastic: BusView; meshcore: BusView };
   duty: { used_ms: number; budget_ms: number };
   /** Unix second the daemon stamped this answer. A countdown measured against a
    * clock the daemon never saw drifts with the browser: `identity.next_epoch`

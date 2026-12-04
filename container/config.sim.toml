@@ -117,9 +117,6 @@ enabled = true
 # key because there is nothing behind it.
 url = "tcp://mqtt.patinhas.da4.org:1883"
 
-# Its own branch, for the reason above.
-topic_root = "msh/rustrepeater/NY-sim"
-
 # Broker user; the password is never in this file.
 username = "meshdev"
 
@@ -129,17 +126,23 @@ password_env = "RR_MQTT_PASSWORD"
 # 0 = fire and forget, 1 = PUBACK; 2 is refused (no four-way handshake here).
 qos = 1
 
-# "firmware" = the binary ServiceEnvelope a Meshtastic app subscribes to; "json" =
-# this project's own rows, which mosquitto_sub reads. Never both on one broker.
-format = "firmware"
-
-# Firmware's "Send encrypted packets to MQTT": on, heard Meshtastic frames go up
-# as ciphertext; off, only frames we can decrypt go up, as decoded rows.
-encryption = true
+# Firmware's "Send encrypted packets to MQTT": on (the default), heard Meshtastic
+# frames go up as ciphertext; off, only frames we can decrypt go up, as decoded
+# rows.
+# encryption = true
 
 # Resolves to `[device] node_id` above (0xDEADBEEF) — a lab placeholder, which is
 # exactly why the topic root above is a `-sim` branch.
 # gateway_id = "!deadbeef"
+# Its own branches, for the reason above. The bus is per airframe: Meshtastic's
+# tree carries firmware's envelope shape, MeshCore's carries this project's own
+# JSON rows.
+[mqtt.meshtastic.air]
+topic_root = "msh/rustrepeater/NY-sim"
+
+[mqtt.meshcore.air]
+topic_root = "rustrepeater/meshcore-sim"
+
 
 [server]
 port = 7799

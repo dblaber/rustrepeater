@@ -234,11 +234,6 @@ export function ConfigPage() {
       </Section>
 
       <Section title="Message bus" open={open.bus} onToggle={() => toggle("bus")}>
-        <p className="n" style={{ marginTop: 0 }}>
-          The broker this host publishes to, as the <b>file</b> has it, beside what the <b>run</b>
-          reports. Writing it rewrites <code>[mqtt]</code> on disk and takes effect at the next
-          restart — no HTTP request retunes a live publisher.
-        </p>
         <MqttPanel matchesRunning={data.matches_running} onWritten={refresh} />
       </Section>
 

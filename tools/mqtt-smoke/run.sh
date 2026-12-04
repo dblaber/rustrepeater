@@ -176,13 +176,17 @@ listen = "127.0.0.1:$web_port"
 [mqtt]
 enabled = true
 url = "mqtt://$BROKER"
-topic_root = "$root"
-client_id = "rustrepeater-smoke-$$"
-qos = 1
 status_interval_s = 5
 metrics_interval_s = 5
-EOF
 
+[mqtt.meshtastic.air]
+topic_root = "$root/msh"
+client_id = "rustrepeater-smoke-mt-$$"
+
+[mqtt.meshcore.air]
+topic_root = "$root/mc"
+client_id = "rustrepeater-smoke-mc-$$"
+EOF
 mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$root/#" >"$tmp/bus.log" 2>&1 &
 sub=$!
 sleep 1
@@ -235,7 +239,7 @@ done
 sleep 2
 kill "$sub" 2>/dev/null || true
 sub=''
-mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$root/status" -W 2 >"$tmp/retained.log" 2>&1 || true
+mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$root/mc/status" -W 2 >"$tmp/retained.log" 2>&1 || true
 cp "$tmp/smoke.toml" "$tmp/written.toml"
 
 # --------------------------------------------------------------------------
@@ -266,6 +270,14 @@ sf = 11
 bw_khz = 250
 cr = 5
 
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+
 [state]
 path = "$tmp/sigstate.json"
 
@@ -278,12 +290,18 @@ listen = "127.0.0.1:$web_port"
 [mqtt]
 enabled = true
 url = "mqtt://$BROKER"
-topic_root = "$stop_root"
-client_id = "rustrepeater-smoke-stop-$$"
 status_interval_s = 2
+
+[mqtt.meshtastic.air]
+topic_root = "$stop_root/msh"
+client_id = "rustrepeater-smoke-stop-mt-$$"
+
+[mqtt.meshcore.air]
+topic_root = "$stop_root/mc"
+client_id = "rustrepeater-smoke-stop-mc-$$"
 EOF
 
-mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$stop_root/status" >"$tmp/sig_bus.log" 2>&1 &
+mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$stop_root/mc/status" >"$tmp/sig_bus.log" 2>&1 &
 sub=$!
 sleep 0.5
 "$bin" run "$tmp/sig.toml" >"$tmp/sig.log" 2>&1 &
@@ -314,7 +332,7 @@ wait "$daemon" 2>/dev/null || true
 sleep 1
 kill "$sub" 2>/dev/null || true
 sub=''
-mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$stop_root/status" -W 2 >"$tmp/sig_retained.log" 2>&1 || true
+mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$stop_root/mc/status" -W 2 >"$tmp/sig_retained.log" 2>&1 || true
 
 # And the loud version: two signals, and the run must leave now. Its own state path and
 # topic root keep it from being confused with the cooperative run above, and its own
@@ -324,8 +342,11 @@ mosquitto_sub -h "$broker_host" -p "$broker_port" -v -t "$stop_root/status" -W 2
 # verdict would be about the poll, not the hatch.
 sed -e 's|sigstate.json|sigforce-state.json|' \
 	-e 's|^\[slot\]|[slot]\ndwell_ms = 4000|' \
-	-e "s|topic_root = \"$stop_root\"|topic_root = \"$stop_root-force\"|" \
-	-e "s|client_id = \"rustrepeater-smoke-stop-$$\"|client_id = \"rustrepeater-smoke-force-$$\"|" \
+	-e 's|^\[\[slots\]\]|[[slots]]\ndwell_ms = 4000|' \
+	-e "s|topic_root = \"$stop_root/msh\"|topic_root = \"$stop_root-force/msh\"|" \
+	-e "s|topic_root = \"$stop_root/mc\"|topic_root = \"$stop_root-force/mc\"|" \
+	-e "s|client_id = \"rustrepeater-smoke-stop-mt-\$\$\"|client_id = \"rustrepeater-smoke-force-mt-\$\$\"|" \
+	-e "s|client_id = \"rustrepeater-smoke-stop-mc-\$\$\"|client_id = \"rustrepeater-smoke-force-mc-\$\$\"|" \
 	"$tmp/sig.toml" >"$tmp/sig_force.toml"
 "$bin" run "$tmp/sig_force.toml" >"$tmp/sig_force.log" 2>&1 &
 daemon=$!
@@ -391,6 +412,14 @@ sf = 11
 bw_khz = 250
 cr = 5
 
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+
 [server]
 port = $ctl_port
 
@@ -427,8 +456,12 @@ bus_view() { # $1 = toml, $2 = where to write /api/status
 bus_toml "$tmp/dead.toml" "[mqtt]
 enabled = true
 url = \"mqtt://127.0.0.1:$dead_port\"
-topic_root = \"$root-dead\"
-client_id = \"rustrepeater-smoke-dead-$$\""
+
+[mqtt.meshtastic.air]
+topic_root = \"$root-msh\"
+
+[mqtt.meshcore.air]
+topic_root = \"$root-mc\""
 bus_toml "$tmp/nobus.toml" ""
 # A start that is refused before a socket opens: the file wants a bus, names a
 # broker, and names a `password_env` that is not in the environment, so no
@@ -438,18 +471,21 @@ bus_toml "$tmp/nobus.toml" ""
 bus_toml "$tmp/nostart.toml" "[mqtt]
 enabled = true
 url = \"mqtt://$BROKER\"
-topic_root = \"$root-nostart\"
-client_id = \"rustrepeater-smoke-nostart-$$\"
-password_env = \"RR_SMOKE_PW_UNSET\""
+password_env = \"RR_SMOKE_PW_UNSET\"
+
+[mqtt.meshtastic.air]
+topic_root = \"$root-msh\"
+
+[mqtt.meshcore.air]
+topic_root = \"$root-mc\""
 bus_view "$tmp/dead.toml" "$tmp/bus_dead.json"
 bus_view "$tmp/nobus.toml" "$tmp/bus_nobus.json"
 bus_view "$tmp/nostart.toml" "$tmp/bus_nostart.json"
 
-python3 - "$tmp" "$root" "$web_port" "$BROKER" "rustrepeater-smoke-nostart-$$" <<'PY'
+python3 - "$tmp" "$root" "$web_port" "$BROKER" <<'PY'
 import json, os, re, sys
 
-tmp, root, web = sys.argv[1], sys.argv[2], sys.argv[3]
-broker, nostart_id = sys.argv[4], sys.argv[5]
+tmp, root, web, broker = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 reads = lambda n: open(f"{tmp}/{n}", encoding="utf-8", errors="replace").read()
 
 fails = 0
@@ -465,7 +501,7 @@ def check(name, ok, detail=""):
 bus = reads("bus.log")
 rows = {}
 for line in bus.splitlines():
-    m = re.match(rf"^{re.escape(root)}/([a-z]+) (.*)$", line)
+    m = re.match(rf"^{re.escape(root)}/mc/([a-z]+) (.*)$", line)
     if not m:
         continue
     rows.setdefault(m.group(1), []).append(m.group(2))
@@ -511,8 +547,8 @@ check("status and metrics are both on the bus",
       bool(rows.get("status")) and bool(rows.get("metrics")),
       f"{len(rows.get('status', []))} status, {len(rows.get('metrics', []))} metrics")
 metrics = [json.loads(r) for r in rows.get("metrics", [])]
-check("a metrics row carries counters, a gauge, per-slot rows and the identity",
-      bool(metrics) and all({"counters", "gauge", "slots", "identity"} <= set(m) for m in metrics),
+check("a metrics row carries counters, a gauge, per-slot rows, the identity and the bus block",
+      bool(metrics) and all({"counters", "gauge", "slots", "identity", "bus"} <= set(m) for m in metrics),
       f"{len(metrics)} sample(s), keys={sorted(metrics[0]) if metrics else '-'}")
 counters = [m["counters"] for m in metrics]
 check("counters on the bus are since-start totals, never deltas",
@@ -607,24 +643,34 @@ check("the second signal leaves by dying of the signal, which a cooperative stop
 # The bus describing itself. `[mqtt]` in the config file answers what the file asks
 # for; this block answers whether rows are actually flowing, in the publisher's own
 # words — which is the only way a page can show "the file wants a bus and has none".
-bview = status2.get("mqtt") or {}
+# The bus is per airframe, so the view is keyed by airframe and both trees get a row.
+allviews = status2.get("mqtt") or {}
+bview = allviews.get("meshcore") or {}
+mtview = allviews.get("meshtastic") or {}
 check("/api/status answers the bus the publisher reported (not the config file)",
       bview.get("configured") is True and bview.get("connected") is True, json.dumps(bview))
+check("both airframes answer their own bus row",
+      mtview.get("configured") is True and mtview.get("connected") is True, json.dumps(mtview))
 check("the bus view names this run's root and never the credential fields",
-      bview.get("topic_root") == root
+      bview.get("topic_root") == f"{root}/mc"
+      and mtview.get("topic_root") == f"{root}/msh"
       and not ({"password", "password_env", "token", "key"} & set(bview)),
       f"topic_root={bview.get('topic_root')} keys={sorted(bview)}")
 # The counter is ours, so it is the thing most likely to be wrong: it must be at
 # least what the same subscriber had already been shown at the instant it was read.
+# The subscriber above logs the whole `$root/#`, which is BOTH trees now, so its
+# count is the sum — compare it against the two rows' publishes added together,
+# the same instant's worth of writes.
 fwd = int(reads("bus_rows_at_status").strip() or 0)
 check("what we count as written is at least what the subscriber had been shown",
-      isinstance(bview.get("publishes"), int) and bview["publishes"] >= fwd > 0,
-      f"publishes={bview.get('publishes')}, forwarded by then={fwd}")
+      isinstance(bview.get("publishes"), int) and isinstance(mtview.get("publishes"), int)
+      and bview["publishes"] + mtview["publishes"] >= fwd > 0,
+      f"publishes mc={bview.get('publishes')} mt={mtview.get('publishes')}, forwarded by then={fwd}")
 
 # The two silent states, each read from a run of its own: `connected: false` alone
 # is not actionable, so the sentence is the thing under test.
-dead_view = json.loads(reads("bus_dead.json"))["data"].get("mqtt") or {}
-nobus_view = json.loads(reads("bus_nobus.json"))["data"].get("mqtt") or {}
+dead_view = (json.loads(reads("bus_dead.json"))["data"].get("mqtt") or {}).get("meshcore") or {}
+nobus_view = (json.loads(reads("bus_nobus.json"))["data"].get("mqtt") or {}).get("meshcore") or {}
 check("a broker that refuses us says so, and keeps retrying",
       dead_view.get("configured") is True and dead_view.get("connected") is False
       and bool(dead_view.get("last_error")) and "retrying" in (dead_view.get("note") or ""),
@@ -638,21 +684,22 @@ check("a run with no [mqtt] says the file never asked, rather than a bare false"
 # attempted. The identity the file named has to be in the row for the same reason:
 # a page that prints "no broker is configured" about a file that names
 # mqtt://10.0.1.9:1883 sends the operator to the wrong key.
-nostart_view = json.loads(reads("bus_nostart.json"))["data"].get("mqtt") or {}
+nostart_views = json.loads(reads("bus_nostart.json"))["data"].get("mqtt") or {}
+nostart_view = nostart_views.get("meshtastic") or {}
 check("a start refused before a socket opened names why, and claims no connect",
       nostart_view.get("configured") is True and nostart_view.get("connected") is False
       and nostart_view.get("publishes") == 0 and "since_epoch" not in nostart_view
       and "password_env" in (nostart_view.get("last_error") or "")
       and "did not start" in (nostart_view.get("note") or ""),
       f"last_error={nostart_view.get('last_error')!r} note={nostart_view.get('note')!r}")
-check("a refused start still names the broker, identifier and root the file asked for",
+check("a refused start still names the broker and root the file asked for",
       nostart_view.get("broker") == broker
-      and nostart_view.get("client_id") == nostart_id
-      and nostart_view.get("topic_root") == f"{root}-nostart",
-      f"broker={nostart_view.get('broker')} client_id={nostart_view.get('client_id')} "
+      and nostart_view.get("topic_root") == f"{root}-msh",
+      f"broker={nostart_view.get('broker')} "
       f"topic_root={nostart_view.get('topic_root')}")
 check("a run whose publisher never started put nothing on the bus",
-      f"{root}-nostart" not in bus, f"root={root}-nostart")
+      f"{root}-msh" not in bus and f"{root}-mc" not in bus,
+      f"roots={root}-msh {root}-mc")
 
 bus_all = bus + reads("bus_dead.json") + reads("bus_nobus.json") + reads("bus_nostart.json")
 leaks = [w for w in ("AQIDBAUGBwgJCgsMDQ4PEA==", "psk", "token", f"{tmp}/keys") if w in bus_all]
