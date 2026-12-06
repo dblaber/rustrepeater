@@ -3,9 +3,10 @@
  * Two palettes, one token contract. The dark set below is the original and the
  * light set is `[data-theme="light"]` further down; every page stylesheet reads
  * the same token names, so a theme is a token swap and never a second sheet per
- * page. `initTheme()` in `theme.ts` writes the attribute on `<html>` **before**
- * first paint (an inline script in index.html, so there is no flash) and the
- * in-page picker in `components/ThemePicker.tsx` is the only writer after that.
+ * page. `public/theme-init.js` sets the attribute on `<html>` **before** first
+ * paint (a blocking file, so `script-src 'self'` needs no allowance and there is
+ * no flash); `theme.ts` is the only writer after load, and the picker
+ * (`components/ThemePicker.tsx`) is its only control.
  *
  * Derived values are tokens too, not literals: an accent used as a *border* or
  * as *ink on a soft tint* needs a different value on a pale surface, and that is

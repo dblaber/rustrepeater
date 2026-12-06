@@ -613,8 +613,9 @@ scan loop. `docs/web-api.md` is the endpoint reference.
 ## The UI
 
 `ui/` is the dashboard — Vite + React + TypeScript, hand-rolled CSS design system
-(`ui/src/styles.css` for the tokens and the shared primitives; each page's own rules
-live in `ui/src/styles/<page>.css`, imported by the component that owns them),
+(`ui/src/styles.css` for the tokens — **both palettes** — and the shared
+primitives; each page's own rules live in `ui/src/styles/<page>.css`, imported by
+the component that owns them),
 lucide-react icons, no component kit, no router library
 (ten routes over the history API, in nav order: `/` `/events` `/snoop` `/metrics`
 `/nodes` `/map` `/tx` `/slots` `/channels` `/config`). The one non-local asset is
