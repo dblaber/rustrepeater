@@ -2020,7 +2020,7 @@ built around, in one line each:
 - **Packet viewer.** `viewer.rs` re-reads a stored frame by its snoop cursor and
   renders the protocol truth: MeshCore group text as fields + MAC status +
   plaintext + the flood path with each relay byte resolved against the neighbour
-  store, Meshtastic as header + PKCS7 strip + `PortNum`-named decode + the
+  store, Meshtastic as header + `PortNum`-named decode + the
   0xDE/0xC0 `RouteDiscovery` route. `GET /api/snoop/packet/<seq>` (and
   `latest`) is the only new write-free surface; it **never decrypts** (the keys
   are the scan loop's) and an evicted cursor is a `404` that says so. `/snoop`
@@ -2269,6 +2269,15 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   SetModulation/SetPacket/sync encodings, register errata, failure→cause
   table. Read it before touching `rr-ch341`/`rr-sx1262`/`rr-radio`; update
   it when you learn something new (probe it in `rr-spike` first).
+- `docs/protocol-adherence.md` (committed, 2026-12-06): the audit of our
+  Meshtastic and MeshCore codecs against `references/firmware` and
+  `references/meshcore`, cited line-by-line to those checkouts, with a
+  prioritised gap/effort table. Read it before changing a codec constant, a
+  relay gate, or a TX frame size — and note its *Verified correct* list, which
+  is the part that saves re-auditing. It also corrects three claims our own
+  comments made about upstream (no PKCS#7 in firmware's CTR path; firmware's
+  default signature policy is COMPATIBLE, not STRICT; the TRACE hash gap is a
+  false dupe, not a false recompute).
 - `tools/mc-advert-oracle/` (committed, our own C): compiles the ed25519 from
   `references/meshcore/lib/ed25519` at build time (nothing vendored) and asks the
   question our Rust tests cannot — does *MeshCore's* verifier accept the advert
