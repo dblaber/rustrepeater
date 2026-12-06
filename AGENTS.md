@@ -639,7 +639,7 @@ JSON 404. `ui/dist` and `ui/node_modules` are build artifacts — never committe
 a missing `ui/dist` yields a placeholder page (API unaffected).
 
 ```sh
-cd ui && npm ci && npm run build   # tsc -b && vite build → ui/dist/
+cd ui && npm ci && npm run check:tokens && npm run build   # tokens, then tsc -b && vite build → ui/dist/
 cd ui && npm run dev               # Vite on 5173, /api proxied to the daemon
 ```
 

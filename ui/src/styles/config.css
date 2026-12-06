@@ -73,7 +73,6 @@
 }
 
 .section-toggle:hover { background: var(--hover); }
-.section-toggle:active { transform: none; }
 
 .section-name {
   flex: 1;

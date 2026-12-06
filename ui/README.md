@@ -1,7 +1,7 @@
 # rustrepeater UI
 
-The dashboard that rides on the daemon's HTTP API: a dark navy / teal / amber
-SPA served by the daemon itself — `cargo run -p rr-daemon` serves the built
+The dashboard that rides on the daemon's HTTP API: a dark/light teal-amber SPA
+served by the daemon itself — `cargo run -p rr-daemon` serves the built
 bundle directly, with no web server to run.
 
 ## Stack

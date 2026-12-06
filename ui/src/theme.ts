@@ -70,10 +70,9 @@ function paint(): void {
   root.dataset.theme = current;
   root.style.colorScheme = current;
   // The bar tint. `index.html` ships two media-tagged metas so the bar is right
-  // before this bundle runs; after it, the page has a resolved theme and 
-  // one value is enough, so the media-tagged pair is replaced rather than
-  // duplicated. An installed window or a phone address bar then matches the
-  // page rather than the OS.
+  // before this bundle runs; after it the page has one resolved theme, so the
+  // media-tagged pair is replaced rather than duplicated. An installed window or
+  // a phone address bar then matches the page rather than the OS.
   for (const meta of Array.from(document.querySelectorAll('meta[name="theme-color"]'))) {
     meta.remove();
   }

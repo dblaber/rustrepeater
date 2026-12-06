@@ -494,7 +494,7 @@ export function MqttPanel({
               />
               <span className="mqtt-key-note">
                 {!dirty && !known.status_interval_s ? "not in file · " : null}
-                seconds · retained row + LWT
+                seconds · retained row + last will
               </span>
             </label>
 

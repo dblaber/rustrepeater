@@ -53,9 +53,17 @@ interface ApplyOk { written: string; backup: string; restart_required: boolean; 
 
 function pct(n: number): string { return `${n.toFixed(1)}%`; }
 
+/**
+ * One collapsible block on the page. The whole header row is the toggle — a
+ * 48 px target — and `aria-expanded` is what carries the state, so a reader on
+ * a screen reader knows what a sighted reader learns from the chevron.
+ *
+ * Two classes rather than inline styles: the sheet's single-word classes are
+ * global and a page's own stylesheet owns its own layout (`styles/config.css`).
+ */
 function Section({ title, open, onToggle, children }: { title: string; open: boolean; onToggle: () => void; children: React.ReactNode }) {
   return (
-    <div className="card pad config-section">
+    <div className="card config-section">
       <button type="button" className="section-toggle" onClick={onToggle} aria-expanded={open}>
         <span className="section-name">{title}</span>
         {open ? <ChevronUp size={15} color="var(--dim)" /> : <ChevronDown size={15} color="var(--dim)" />}
