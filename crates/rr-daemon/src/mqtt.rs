@@ -363,10 +363,10 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
 /// publisher thread was ever here to observe a CONNACK.
 pub(crate) fn bus_view_off(mqtt: &Mqtt, cfg: &Config, fabric: bool, air: Air) -> BusView {
     if !mqtt.enabled {
-        return BusView::off("[mqtt] is absent or has enabled = false: this run publishes nothing");
+        return BusView::off("[mqtt] absent or enabled = false");
     }
     if mqtt.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
-        return BusView::off("[mqtt] is enabled but names no broker url");
+        return BusView::off("[mqtt] enabled, no broker url to publish to");
     }
     BusView {
         broker: mqtt.broker().ok().map(|b| format!("{}:{}", b.host, b.port)),

@@ -168,12 +168,12 @@ function whole(text: string): number | undefined {
 /** A skip reason in words an operator can act on. The daemon's keys are exact; an
  * unknown one prints as itself rather than being renamed by guesswork. */
 const SKIP_NOTES: Record<string, string> = {
-  meshcore: "a MeshCore frame has no Meshtastic envelope to put it in",
-  no_gateway_id: "no gateway node id, so there is no topic to publish under",
-  no_channel_name: "a frame on a channel with no name this side can resolve",
-  no_ciphertext: "an encrypted frame whose bytes this run did not keep",
-  not_decrypted: "a frame this daemon could not open — firmware publishes none of those either",
-  ring_wrap: "frames the snoop ring dropped before the publisher read them",
+  meshcore: "no Meshtastic envelope to carry it",
+  no_gateway_id: "no gateway id, so no topic",
+  no_channel_name: "no channel name to resolve",
+  no_ciphertext: "ciphertext not kept",
+  not_decrypted: "frame could not be opened",
+  ring_wrap: "ring wrapped before the read",
 };
 
 /** The one notice every write ends in: a sentence per fact, so nothing about what
@@ -188,16 +188,10 @@ interface Outcome {
 
 function describe(res: MqttWriteResult): Outcome {
   const lines: string[] = [];
-  lines.push(res.changed ? "[mqtt] written." : "[mqtt] did not move — no write, no backup, no diff.");
-  // `restart_required` and `matches_running` in this reply are about the text just
-  // written, not about a state that already held: `matches_running: false` after a
-  // successful write is the same fact as `restart_required: true`, so saying both
-  // would be saying it twice — and saying it as "already pending" would be wrong.
-  lines.push(
-    res.restart_required
-      ? "restart_required — the bus this run started with keeps publishing until the daemon restarts."
-      : "No restart needed: the run is already armed from exactly this text.",
-  );
+  lines.push(res.changed ? "[mqtt] written." : "[mqtt] unchanged.");
+  // Why one clause and not three: `restart_required` already means exactly what
+  // it says, and a write that changed nothing is not a write with a footnote.
+  lines.push(res.restart_required ? "restart_required — the running bus keeps publishing." : "No restart needed.");
   if (res.note) lines.push(res.note);
   const chips: string[] = [];
   if (res.written) chips.push(`wrote ${res.written}`);
@@ -359,7 +353,7 @@ export function MqttPanel({
       const lines = [err.message ?? "the write failed"];
       if (err.code === "not_loopback") {
         lines.push(
-          "This route can write a broker password, so it is gated by [web] key_edits: reach the dashboard through ssh -L 8080:127.0.0.1:8080 <host>, or set key_edits = \"any\" knowing a password typed over cleartext is readable on the path.",
+          "Gated by [web] key_edits: use ssh -L 8080:127.0.0.1:8080 <host>, or set key_edits = \"any\" (password readable over cleartext).",
         );
       }
       lines.push("Nothing was written.");
@@ -402,7 +396,7 @@ export function MqttPanel({
           <Info size={16} />
           <span>
             {effective
-              ? "This daemon's GET /api/config/effective answers no mqtt_file, so there is nothing to edit here — the bus state above is all it can honestly say."
+              ? "No mqtt_file from this daemon — the strip above is all it can say."
               : "Reading the config file's [mqtt] table from GET /api/config/effective…"}
           </span>
         </div>
@@ -410,9 +404,7 @@ export function MqttPanel({
         <div className="notice">
           <Info size={16} />
           <span>
-            This daemon was not started from a file it can read back, so there is no{" "}
-            <b>[mqtt]</b> table to edit here. Everything above is what the <b>run</b> is doing,
-            which no restart will change.
+            No readable config file, so no <b>[mqtt]</b> table to edit. Above is the run.
           </span>
         </div>
       ) : (
@@ -426,7 +418,7 @@ export function MqttPanel({
             <span>
               <b>Publish to a broker</b>
               {!dirty && !known.enabled ? <em className="mqtt-unstated">not in file</em> : null}
-              <i>{draft.enabled ? "enabled = true" : "nothing leaves this host"}</i>
+              <i>{draft.enabled ? "publishes on restart" : "nothing leaves this host"}</i>
             </span>
           </label>
 
@@ -445,14 +437,12 @@ export function MqttPanel({
               />
               {unparseable ? (
                 <span className="mqtt-key-note warn">
-                  the file's URL cannot be parsed, so it is not shown. Credentials never go in
-                  the URL — a URL password ends up in the run log. <code>mqtts://</code> is
-                  refused too: this build has no TLS.
+                  not shown — unparseable. No password in the URL. No TLS.
                 </span>
               ) : (
                 <span className="mqtt-key-note">
                   {!dirty && !known.url ? "not in file · " : null}
-                  address only — credentials go below.
+                  no password in the URL
                 </span>
               )}
             </label>
@@ -470,7 +460,7 @@ export function MqttPanel({
               />
               <span className="mqtt-key-note">
                 {!dirty && !known.qos ? "not in file · " : null}
-                0 or 1.
+                0 or 1
               </span>
             </label>
 
@@ -487,7 +477,7 @@ export function MqttPanel({
               />
               <span className="mqtt-key-note">
                 {!dirty && !known.keepalive_s ? "not in file · " : null}
-                seconds between session pings.
+                seconds
               </span>
             </label>
 
@@ -504,7 +494,7 @@ export function MqttPanel({
               />
               <span className="mqtt-key-note">
                 {!dirty && !known.status_interval_s ? "not in file · " : null}
-                seconds; the retained row and its Last Will.
+                seconds · retained row + LWT
               </span>
             </label>
 
@@ -521,7 +511,7 @@ export function MqttPanel({
               />
               <span className="mqtt-key-note">
                 {!dirty && !known.metrics_interval_s ? "not in file · " : null}
-                seconds; 0 publishes no metrics row.
+                seconds · 0 = off
               </span>
             </label>
 
@@ -534,7 +524,7 @@ export function MqttPanel({
               <span>
                 <b>Publish decoded text</b>
                 {!dirty && !known.plaintext ? <em className="mqtt-unstated">not in file</em> : null}
-                <i>MeshCore rows only — the one switch that sends cleartext</i>
+                <i>MeshCore rows only</i>
               </span>
             </label>
           </div>
@@ -544,8 +534,7 @@ export function MqttPanel({
             <div className="mqtt-air-head">
               <b>Meshtastic</b>
               <span className="mqtt-air-sub">
-                firmware's shape — a stock Meshtastic client or meshmonitor subscribes to{" "}
-                <code>root/2/e/…</code>
+                firmware envelope · <code>root/2/e/…</code>
               </span>
             </div>
             <div className="mqtt-grid">
@@ -562,8 +551,7 @@ export function MqttPanel({
                 />
                 <span className="mqtt-key-note">
                   {!dirty && !knownMt.topic_root ? "not in file · " : null}
-                  official clients use <code>msh/&lt;country&gt;/&lt;region&gt;</code>; plain{" "}
-                  <code>msh</code> gains the region from the scan plan.
+                  plain <code>msh</code> takes the region from the scan plan
                 </span>
               </label>
 
@@ -580,7 +568,7 @@ export function MqttPanel({
                 />
                 <span className="mqtt-key-note">
                   {!dirty && !knownMt.client_id ? "not in file · " : null}
-                  one broker connection per id; a fabric appends the radio name.
+                  a fabric appends the radio name
                 </span>
               </label>
 
@@ -597,8 +585,7 @@ export function MqttPanel({
                 />
                 <span className="mqtt-key-note">
                   {!dirty && !knownMt.gateway_id ? "not in file · " : null}
-                  blank: resolved from <code>[device]</code> or <code>[nodeinfo]</code>. Without
-                  one, heard frames do not go up.
+                  blank = derived from <code>[device]</code>/<code>[nodeinfo]</code>
                 </span>
               </label>
 
@@ -613,11 +600,7 @@ export function MqttPanel({
                   {!dirty && !knownMt.encryption ? (
                     <em className="mqtt-unstated">not in file</em>
                   ) : null}
-                  <i>
-                    {draftMt.encryption
-                      ? "ciphertext goes up as it arrived"
-                      : "only frames this daemon can open"}
-                  </i>
+                  <i>{draftMt.encryption ? "ciphertext as heard" : "decrypted only"}</i>
                 </span>
               </label>
             </div>
@@ -628,7 +611,7 @@ export function MqttPanel({
             <div className="mqtt-air-head">
               <b>MeshCore</b>
               <span className="mqtt-air-sub">
-                this daemon's own JSON rows — the MeshCore tree ships no MQTT to follow
+                JSON rows · <code>rustrepeater/meshcore</code>
               </span>
             </div>
             <div className="mqtt-grid">
@@ -645,7 +628,7 @@ export function MqttPanel({
                 />
                 <span className="mqtt-key-note">
                   {!dirty && !knownMc.topic_root ? "not in file · " : null}
-                  its own tree, so its rows never land where Meshtastic clients look.
+                  its own tree, never <code>msh</code>
                 </span>
               </label>
 
@@ -662,7 +645,7 @@ export function MqttPanel({
                 />
                 <span className="mqtt-key-note">
                   {!dirty && !knownMc.client_id ? "not in file · " : null}
-                  one broker connection per id; a fabric appends the radio name.
+                  a fabric appends the radio name
                 </span>
               </label>
             </div>
@@ -683,15 +666,15 @@ export function MqttPanel({
                 // Blank whether or not the file holds one: no endpoint serves a
                 // password, so this field cannot show a value it does not have.
                 value={password}
-                placeholder={pwStated ? "already set — type to replace" : pwEnv ? "set via environment" : "not set"}
+                placeholder={pwStated ? "type to replace" : pwEnv ? "from env" : "not set"}
                 onChange={(e) => setPassword(e.target.value)}
               />
               <span className="mqtt-key-note">
                 {pwEnv
-                  ? `password_env = ${pwEnv} wins over a password written here.`
+                  ? `password_env = ${pwEnv} wins`
                   : pwStated
-                    ? `${file?.password?.len ?? 0} bytes in the file; never shown, never sent back.`
-                    : "no password in the file."}
+                    ? `${file?.password?.len ?? 0} bytes · never read back`
+                    : null}
               </span>
             </label>
             <div className="mqtt-pw-side">
@@ -705,8 +688,7 @@ export function MqttPanel({
                 <div className="notice warn" role="status">
                   <AlertTriangle size={16} />
                   <span>
-                    The next write removes <b>[mqtt] password</b>; a broker that needs one will
-                    refuse the connection after the restart.{" "}
+                    Removes <b>[mqtt] password</b> — the broker may refuse after restart.{" "}
                     <button type="button" className="btn sm ghost" onClick={() => setClearPassword(false)}>
                       Keep it
                     </button>
@@ -718,7 +700,7 @@ export function MqttPanel({
 
           <div className="mqtt-foot">
             <span className="mqtt-sub">
-              {matchesRunning === false ? "file differs from the run — restart pending" : "file matches the run"}
+              {matchesRunning === false ? "restart pending" : "file matches run"}
             </span>
             <div className="mqtt-foot-group">
               {dirty ? (
@@ -739,9 +721,7 @@ export function MqttPanel({
           </div>
 
           {nothingToSend && dirty ? (
-            <span className="mqtt-key-note">
-              Nothing to send: every field matches the file; a blank number keeps the file's value.
-            </span>
+            <span className="mqtt-key-note">Nothing to send · blank = keep file value</span>
           ) : null}
 
           {outcome ? (
@@ -778,22 +758,15 @@ export function MqttPanel({
             <summary>About this card</summary>
             <div className="page-help-body">
               <p>
-                <b>Run</b> above is what each airframe's publisher thread reported: broker,
-                client id, frames written to the broker's socket (not acknowledged unless QoS 1)
-                and the last failure it recovered from. <b>Save</b> below rewrites <code>[mqtt]</code>{" "}
-                in the config file — the running publishers keep their connections until the
-                daemon restarts.
+                <b>Save</b> rewrites <code>[mqtt]</code> in the config file; running publishers
+                keep their connections until restart.
               </p>
               <p>
-                One table, two sessions: Meshtastic publishes firmware's binary envelope under
-                its own root, MeshCore this daemon's JSON rows under its own. A key the file
-                does not state is tagged <code>not in file</code> and left blank: only fields
-                whose text moved are sent, so an untouched field keeps the file's own value.
-                The broker password is written here and never read back.
+                Fields tagged <code>not in file</code> stay blank, and only what you changed is
+                sent. The broker password is written here, never read back.
               </p>
             </div>
           </details>
-          <span className="mqtt-route mono">POST /api/config/mqtt</span>
         </>
       )}
     </div>
@@ -820,7 +793,7 @@ function BusLive({
             <Radio size={12} /> bus
           </span>
           <span className="mqtt-key-note">
-            this daemon answers no <code>mqtt</code> row, so nothing here is claimed about a bus.
+            no <code>mqtt</code> row from this daemon
           </span>
         </div>
       </div>
@@ -832,7 +805,7 @@ function BusLive({
         <span className="badge dim">
           <Radio size={12} /> bus
         </span>
-        <span className="mqtt-key-note">one publisher per airframe; the file below edits both.</span>
+        <span className="mqtt-key-note">one publisher per airframe</span>
       </div>
       <BusLiveRow air="Meshtastic" view={live.meshtastic} now={now} />
       <BusLiveRow air="MeshCore" view={live.meshcore} now={now} />
@@ -859,32 +832,42 @@ function BusLiveRow({
       <div className="mqtt-live-head">
         <span className="badge dim">{air}</span>
         <span className={`badge ${badge}`}>{badgeText}</span>
-        <span className="mqtt-topic">{view.topic_root ? `${view.topic_root}/…` : "no topic root"}</span>
-        {view.format ? <span className="badge dim">{view.format}</span> : null}
-        {view.encryption !== undefined ? (
-          <span className="badge dim">{view.encryption ? "encrypted as heard" : "decrypted only"}</span>
+        {/* A session the table does not configure has answered everything the
+            operator can ask about it in the badge and the note: printing
+            `no broker`, `no client id`, `qos 0` and `0 written` beside it is
+            four facts that all say the same nothing. */}
+        {view.configured ? (
+          <>
+            <span className="mqtt-topic">{view.topic_root ? `${view.topic_root}/…` : "no topic root"}</span>
+            {view.format ? <span className="badge dim">{view.format}</span> : null}
+            {view.encryption !== undefined ? (
+              <span className="badge dim">{view.encryption ? "encrypted as heard" : "decrypted only"}</span>
+            ) : null}
+            {view.plaintext ? <span className="badge amber">decoded text</span> : null}
+          </>
         ) : null}
-        {view.plaintext ? <span className="badge amber">decoded text</span> : null}
       </div>
-      <div className="chips">
-        <span className="chip">{view.broker ?? "no broker resolved"}</span>
-        <span className="chip">{view.client_id ?? "no client id"}</span>
-        <span className="chip">qos {view.qos}</span>
-        <span className="chip" title="written to the broker's socket, not acknowledged unless qos = 1">
-          {view.publishes} written to the broker
-        </span>
-        {view.gateway ? (
-          <span className="chip mono">{view.gateway}</span>
-        ) : view.format === "firmware" ? (
-          <span className="chip">no gateway node id</span>
-        ) : null}
-        {since !== null ? <span className="chip">{since} s on this socket</span> : null}
-      </div>
+      {view.configured ? (
+        <div className="chips">
+          <span className="chip">{view.broker ?? "no broker"}</span>
+          <span className="chip">{view.client_id ?? "no client id"}</span>
+          <span className="chip">qos {view.qos}</span>
+          <span className="chip" title="not acknowledged unless qos = 1">
+            {view.publishes} written
+          </span>
+          {view.gateway ? (
+            <span className="chip mono">{view.gateway}</span>
+          ) : view.format === "firmware" ? (
+            <span className="chip">no gateway node id</span>
+          ) : null}
+          {since !== null ? <span className="chip">{since} s up</span> : null}
+        </div>
+      ) : null}
       {view.note ? <p className="n">{view.note}</p> : null}
-      {view.last_error ? <p className="n">last failure: {view.last_error}</p> : null}
+      {view.last_error ? <p className="n">last error: {view.last_error}</p> : null}
       {skips.length ? (
         <div className="mqtt-skips">
-          <span className="mqtt-sub">this shape could not carry</span>
+          <span className="mqtt-sub">skipped</span>
           <div className="chips">
             {skips.map(([reason, n]) => (
               <span key={reason} className="chip" title={SKIP_NOTES[reason] ?? undefined}>

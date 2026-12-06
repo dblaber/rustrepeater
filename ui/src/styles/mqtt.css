@@ -67,7 +67,7 @@
 .mqtt-air-live + .mqtt-air-live {
   margin-top: 12px;
   padding-top: 12px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
 }
 
 
@@ -241,6 +241,11 @@
    is a form that quietly rewrites the file on the next Save. */
 .mqtt-unstated {
   display: inline-block;
+  /* In a flex column a block child stretches to the whole width, which made the
+     one-word tag paint as a rounded box the width of the input under it — i.e.
+     a field that looked filled with "not in file". It is a tag, so it sizes to
+     the word. */
+  align-self: flex-start;
   flex: none;
   padding: 1px 7px;
   border: 1px solid var(--border);
@@ -330,12 +335,6 @@
 
 .mqtt-chips {
   margin-top: 8px;
-}
-
-/* The route, in one dim mono line — the disclosure carries the words. */
-.mqtt-route {
-  color: var(--dim);
-  font-size: 11px;
 }
 
 .mqtt-help > .n {
