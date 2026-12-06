@@ -271,71 +271,43 @@ function Policy({
 }
 
 /**
- * The bus row's second line: the sentence that names *which* of the three states
- * this is, in the daemon's words where it has any.
+ * The bus row's second line: one short line assembled only from what the run
+ * answered, so a refused start names no client id and an open socket names no
+ * error it did not have.
  *
- * Three things this deliberately does not smooth over. `publishes` is described
- * the way the server describes it — frames whose write to the broker's socket
- * succeeded, not frames the broker acknowledged — because a bare number beside
- * "publishing" is read as delivered. `last_error` is printed **while connected**
- * for the same reason the daemon keeps it: the connected state says the retry
- * worked, and only the error says what it worked around. And `plaintext` is
- * named wherever it is set, because it is the one field here that changes what
- * leaves the host.
+ * Which broker, how long the socket has been up (or the failure that ended it),
+ * how many frames this session wrote — and `text on the bus` only where that
+ * switch is on. Nothing else earns a clause.
  */
 function busNote(bus: BusView, now: number): string {
-  if (!bus.configured) return bus.note ?? "the run has not reported its bus state yet";
-  // Assembled from whatever the run answered, because the three states do not
-  // carry the same fields: a publisher that never started names the broker the file
-  // resolved but no client id or topic root (a fabric decides those when it starts a
-  // thread), and a URL that named no host names nothing at all. Interpolating
-  // placeholders for those would invent an identity for a run that has none.
-  const where = bus.broker
-    ? [
-        bus.broker,
-        bus.client_id ? `as ${bus.client_id}` : null,
-        bus.topic_root ? `→ ${bus.topic_root}/` : null,
-        `QoS ${bus.qos}`,
-      ]
-        .filter(Boolean)
-        .join(" ")
-    : "no broker address was resolved";
-  const text = bus.plaintext ? " · decoded text goes on the bus" : "";
-  if (bus.connected) {
-    const up = bus.since_epoch
-      ? `this socket up ${uptime(bus.since_epoch, now)}`
-      : "no connect has been recorded";
-    const frames = `${formatNumber(bus.publishes)} frames written to the broker since this run started — written, not acknowledged`;
-    const err = bus.last_error
-      ? ` · last failure this run recovered from: ${bus.last_error}`
-      : "";
-    return `${where} · ${up} · ${frames}${text}${err}`;
-  }
+  if (!bus.configured) return bus.note ?? "no bus state reported yet";
+  const err = bus.last_error ? `last error: ${bus.last_error}` : null;
+  // An open socket reports its age; a closed one reports why it closed. Those
+  // are different questions and only one is ever askable at a time.
+  const state = bus.connected
+    ? bus.since_epoch
+      ? `up ${uptime(bus.since_epoch, now)}`
+      : null
+    : err;
   return [
-    `${where}${text}`,
-    bus.last_error ?? "no connect has reported a reason",
-    bus.note,
+    bus.broker ?? "no broker",
+    state,
+    bus.connected && err ? err : null,
+    bus.connected ? `${formatNumber(bus.publishes)} frames` : null,
+    bus.plaintext ? "text on the bus" : null,
   ]
     .filter(Boolean)
     .join(" · ");
 }
 
-/** One bus row in the runtime-policy table. The bus is per airframe now — one
- * `[mqtt]` table, two publisher sessions — so the overview answers the question
- * twice instead of showing one row that cannot tell which airframe it described.
- * A session whose table is not configured still gets its row: "publishes nothing"
- * beside the airframe is the honest answer, and a missing row reads as a bug. */
+/** One bus row in the runtime-policy table. The bus is per airframe — one
+ * `[mqtt]` table, two publisher sessions — so the overview answers twice
+ * instead of showing one row that cannot say which airframe it described. */
 function BusFact({ air, bus, now }: { air: string; bus: BusView; now: number }) {
   return (
     <Fact
       k={air}
-      v={
-        !bus.configured
-          ? "publishes nothing"
-          : bus.connected
-            ? `publishing — ${formatNumber(bus.publishes)} frames`
-            : "configured, not connected"
-      }
+      v={!bus.configured ? "off" : bus.connected ? "publishing" : "not connected"}
       note={busNote(bus, now)}
     />
   );
