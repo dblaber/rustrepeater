@@ -25,6 +25,16 @@ None of this is in git — `.gitignore` excludes `config/*` and the identity key
   (fact 23). Grab them with:
   `python3 -c "import json;d=json.load(open('config/bench-hw.state.json'));print(d['advert'],d['nodeinfo'])"`
   immediately before the cutover.
+
+Timestamps at capture time (2026-12-06 12:16 EST): `advert.last_ts =
+1796575222` (11:40:22 EST, sent=33), `advert.next_epoch = 1796582422`
+(13:40:22 EST — the 2 h timer); nodeinfo carries no `last_ts` yet (sent=17).
+If the new host starts before 13:40 EST, its first advert must carry a
+**strictly newer** timestamp than 1796575222 or peers drop it as a replay
+(fact 23). Restoring `bench-hw.state.json` on the new host makes the daemon
+enforce that itself; without it, the new host advertises from `now` — also
+newer, so safe, just without the neighbours/survey history.
+
 - **The radio chip itself.** Its SRAM survives a soft reset (fact 18) but
   nothing here can prove a clean handoff; the new host's first act after
   bring-up should be `rr-spike` (expect 6× `[PASS]`) — that also rewrites the
