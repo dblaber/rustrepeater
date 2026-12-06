@@ -2295,7 +2295,9 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   (the old Argon2 hash is not invertible; restart again to apply it) and tell
   the operator the new one.
 - **The sidebar is not a control panel.** It carries exactly three things: the
-  nav, the run card (mode badge + the mode switch) and the live metrics strip.
+  nav, the run card (mode badge + the mode switch) and the live metrics strip,
+  plus the browser facts that end with the session — the **Auto/Dark/Light**
+  theme picker and **Logout** in the foot.
   Destructive run actions (Stop daemon) belong to the pages that own a run —
   Overview and Config — behind `RunControls destructive`, and a browser
   credential belongs where a session ends (the foot's **Logout**), not in
