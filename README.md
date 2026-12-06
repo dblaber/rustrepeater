@@ -10,6 +10,8 @@ included), a companion socket, an MQTT publisher, and a container image.
 - Low-level radio behaviour (read before touching the driver):
   [docs/low-level-radio.md](docs/low-level-radio.md)
 - Session guidance for AI assistants: [AGENTS.md](AGENTS.md)
+- Install (docker compose, radio or lab profile):
+  [container/README.md](container/README.md)
 
 ## Status
 
@@ -711,15 +713,42 @@ Protocol: MQTT 3.1.1 over cleartext TCP, QoS 0 or 1 (`[mqtt] qos`), no new
 dependency (the codec is
 `mqtt_proto.rs`, std only). Reference: [`docs/mqtt.md`](docs/mqtt.md).
 
-### Container
+### Install (docker compose)
 
-`docker compose --profile sim up --build` runs the lab profile with no device
-access; `--profile radio` is the same image with the CH341 granted by device
-*type* (`device_cgroup_rules`, not by host path) and the config bind-mounted.
-The dashboard is the only port anything outside the container can reach.
-**The image has never been built or run here** — this host's docker daemon was
-not reachable — so [`docs/containerization.md`](docs/containerization.md) says
-which claims are derived from reading the tree and which were observed.
+The deployment shape is **one container**, and there are two profiles of the
+same image:
+
+```sh
+# No radio, no RF — the lab profile (rr-sim emits nothing):
+docker compose --profile sim up -d --build
+#   dashboard: http://127.0.0.1:8081/   token: sim-dev-token-not-a-secret
+
+# The real thing — a CH341/MeshToad granted to the container as exactly ONE
+# USB device node, config bind-mounted, state in a named volume:
+sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+mkdir -p config && cp container/config.example.toml config/config.toml
+$EDITOR config/config.toml        # channel PSK, slot plan, what to publish
+{ printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env
+chmod 0600 .env
+eval "$(container/radio-node.sh)"  # RR_RADIO_NODE=/dev/bus/usb/BBB/DDD
+docker compose --profile radio up -d --build
+#   dashboard: http://127.0.0.1:8081/   token: your RR_WEB_TOKEN
+```
+
+The device grant is re-resolved after every replug
+(`eval "$(container/radio-node.sh)" && docker compose --profile radio up -d
+--force-recreate`) — the container keeps the node it was created with, the
+kernel hands out a new one. `RR_WEB_BIND=0.0.0.0` publishes to the LAN (read
+the security notes first: a token authenticates, it does not encrypt).
+
+The command-by-command runbook is [`container/README.md`](container/README.md);
+the design, the measurements and what is verified vs inferred is
+[`docs/containerization.md`](docs/containerization.md). The image builds for
+any architecture the base images publish (amd64 + arm64 verified against the
+registry); **no container has been built or run on this host yet** — its
+docker daemon was unreachable — so that document labels which claims are
+observed and which are derived from reading the tree.
 
 ## Development
 

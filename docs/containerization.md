@@ -361,6 +361,42 @@ docker run --rm --entrypoint /usr/local/bin/rr-cli rustrepeater:local --help
 No BuildKit-only syntax is used (no `# syntax=` line, no heredocs, no
 `--mount=type=cache`), because this host's docker has no buildx plugin.
 
+## Architecture: x86-64 and ARM
+
+The Dockerfile pins no platform, so a build resolves the base images for the
+host's architecture. All three bases publish **linux/arm64** manifests —
+queried from the registry's own tag API on 2026-12-06, the same check that
+verified the tags exist above:
+
+```console
+$ curl -s https://hub.docker.com/v2/repositories/library/rust/tags/1.99.1-slim-bookworm \
+    | jq -c '.images[] | select(.os=="linux") | {architecture, variant}'
+{"architecture":"amd64","variant":null}
+{"architecture":"ppc64le","variant":null}
+{"architecture":"386","variant":null}
+{"architecture":"arm","variant":"v7"}
+{"architecture":"arm64","variant":"v8"}
+$ curl -s https://hub.docker.com/v2/repositories/library/node/tags/26-bookworm-slim \
+    | jq -c '.images[] | select(.os=="linux") | {architecture, variant}'
+{"architecture":"amd64","variant":null}
+{"architecture":"arm64","variant":null}
+{"architecture":"ppc64le","variant":null}
+$ curl -s https://hub.docker.com/v2/repositories/library/debian/tags/bookworm-slim \
+    | jq -c '.images[] | select(.os=="linux") | {architecture, variant}'
+{"architecture":"amd64","variant":null}
+{"architecture":"arm","variant":"v7"}
+{"architecture":"arm64","variant":"v8"}
+{"architecture":"ppc64le","variant":null}
+{"architecture":"386","variant":null}
+```
+
+What that establishes: the build is *schedulable* on an aarch64 host — no
+x86-only step, no `--platform` pin, and nothing in the dependency graph needs
+an x86 assembler. What it does not establish: that a container has ever run on
+either architecture. The first `docker compose up` on the ARM machine is the
+verification, and the ldd assertion in the runtime stage is the first thing it
+grades.
+
 **No dependency-cache layer, on purpose.** A `cargo fetch` layer would need one
 `COPY` line per crate manifest (a glob like `COPY crates/*/Cargo.toml crates/`
 flattens the directory structure and breaks path deps), and a workspace that

@@ -14,6 +14,39 @@ The design, the measurements and the honest verification status are in
 [`docs/containerization.md`](../docs/containerization.md). This file is only the
 sequence of commands.
 
+## Install — the short version
+
+```sh
+# 0. docker + compose plugin on the host (any arch: the image is multi-arch,
+#    amd64 + arm64 manifests verified against the registry)
+
+# 1. name the adapter once (udev rule, §1 below)
+sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# 2. seed the config (§3 below) — the secrets you add are yours, never committed
+mkdir -p config && cp container/config.example.toml config/config.toml
+$EDITOR config/config.toml
+
+# 3. a web credential (§2 below) — .env is read by compose, kept out of the image
+{ printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env
+chmod 0600 .env
+
+# 4. resolve the radio's device node and build+run (§3 below)
+eval "$(container/radio-node.sh)"
+docker compose --profile radio up -d --build
+
+# 5. check it (§5 below)
+docker compose logs | head -40
+curl -s -H "Authorization: Bearer $RR_WEB_TOKEN" localhost:8081/api/status | jq '.data | {now, identity}'
+```
+
+Dashboard: `http://127.0.0.1:8081/` (LAN: `RR_WEB_BIND=0.0.0.0`, see the
+security notes in §2). No radio on this machine? `docker compose --profile sim
+up -d --build` — same dashboard, simulated air, no RF.
+
+The rest of this file is each step in full, with the failure modes.
+
 ---
 
 ## 1. Name the adapter (once per host)
