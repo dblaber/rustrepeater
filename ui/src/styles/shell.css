@@ -74,7 +74,7 @@
     padding: env(safe-area-inset-top, 0px) 0 0;
     border-right: 0;
     border-bottom: 1px solid var(--border);
-    background: rgba(11, 15, 22, 0.92);
+    background: var(--chrome-bg);
     backdrop-filter: blur(10px);
   }
 
@@ -155,7 +155,7 @@
     height: var(--tabbar-h);
     padding: 0 max(4px, env(safe-area-inset-left, 0px)) env(safe-area-inset-bottom, 0px)
       max(4px, env(safe-area-inset-right, 0px));
-    background: rgba(13, 19, 29, 0.94);
+    background: var(--chrome-bg-2);
     backdrop-filter: blur(10px);
     border-top: 1px solid var(--border);
     align-items: stretch;
@@ -206,7 +206,7 @@
     margin: 0;
     padding: 0;
     border: 0;
-    background: rgba(5, 8, 13, 0.62);
+    background: var(--scrim-soft);
     cursor: pointer;
     animation: sheet-fade 0.18s ease-out;
   }
@@ -223,7 +223,7 @@
     border-top: 1px solid var(--border-strong);
     border-radius: 20px 20px 0 0;
     background: var(--surface);
-    box-shadow: 0 -18px 50px rgba(0, 0, 0, 0.5);
+    box-shadow: var(--shadow-up);
     animation: sheet-in 0.22s ease-out;
   }
 
@@ -298,7 +298,7 @@
   .sheet-link:active { transform: scale(0.98); }
   .sheet-link.active {
     color: var(--teal);
-    border-color: rgba(70, 214, 192, 0.35);
+    border-color: var(--accent-line);
     background: var(--teal-soft);
   }
 

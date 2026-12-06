@@ -1,4 +1,15 @@
-/* rustrepeater dashboard — dark navy / teal / amber, matching the logo tile. */
+/* rustrepeater dashboard — dark navy / teal / amber, matching the logo tile.
+ *
+ * Two palettes, one token contract. The dark set below is the original and the
+ * light set is `[data-theme="light"]` further down; every page stylesheet reads
+ * the same token names, so a theme is a token swap and never a second sheet per
+ * page. `initTheme()` in `theme.ts` writes the attribute on `<html>` **before**
+ * first paint (an inline script in index.html, so there is no flash) and the
+ * in-page picker in `components/ThemePicker.tsx` is the only writer after that.
+ *
+ * Derived values are tokens too, not literals: an accent used as a *border* or
+ * as *ink on a soft tint* needs a different value on a pale surface, and that is
+ * exactly the set a literal audit found unreadable when the theme flips. */
 
 :root {
   color-scheme: dark;
@@ -6,25 +17,142 @@
   --surface: #131a26;
   --surface-2: #182130;
   --surface-3: #1d2634;
+  --sidebar-bg: #0e141f;
+  --well: #0d131d;
   --border: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
+  --line: var(--border);
+  --hover: rgba(255, 255, 255, 0.045);
+  --chrome-bg: rgba(11, 15, 22, 0.9);
+  --chrome-bg-2: rgba(13, 19, 29, 0.94);
+  --scrim: rgba(5, 8, 13, 0.78);
+  --scrim-soft: rgba(5, 8, 13, 0.62);
   --text: #e6ebf5;
-  --muted: #8a94a8;
-  --dim: #5d6a80;
+  /* Both greys were measured, not chosen: the old pair (`#8a94a8` / `#5d6a80`)
+     put `--dim` at 3.2 : 1 and the sidebar's 10 px labels at 3.4 : 1 — below
+     AA, on text that is read like any other. Raised to clear 4.5 : 1 on every
+     surface including a `--surface-2` row hover (`--dim` 4.8 : 1 there, 6.6 :
+     1 on a card), while `--muted` stays the brighter of the two so the
+     hierarchy this design leans on still reads. */
+  --muted: #9aa6bc;
+  --dim: #8a96ac;
+  --log-ink: #cdd6e6;
   --teal: #46d6c0;
   --teal-soft: rgba(70, 214, 192, 0.14);
+  --accent-line: rgba(70, 214, 192, 0.4);
+  --accent-line-soft: rgba(70, 214, 192, 0.28);
+  --accent-rule: rgba(70, 214, 192, 0.55);
+  --accent-glow: rgba(70, 214, 192, 0.9);
+  --accent-spark: rgba(70, 214, 192, 0.4);
+  --accent-tint-row: rgba(70, 214, 192, 0.045);
+  --selection: rgba(70, 214, 192, 0.28);
+  --on-accent: #04231c;
   --amber: #f0b429;
   --amber-soft: rgba(240, 180, 41, 0.14);
+  --warn-line: rgba(240, 180, 41, 0.4);
+  --warn-ink: #f3dca8;
   --red: #ff6b6b;
   --red-soft: rgba(255, 107, 107, 0.13);
+  --danger-line: rgba(255, 107, 107, 0.45);
+  --danger-rule: rgba(255, 107, 107, 0.55);
+  --danger-glow: rgba(255, 107, 107, 0.6);
+  --on-danger: #2b0707;
+  --ok-ink: #b8f0e3;
+  --ok-ink-dim: rgba(184, 240, 227, 0.7);
+  --err-ink: #f6c3c3;
+  --err-ink-dim: rgba(246, 195, 195, 0.7);
+  --diff-add-ink: #7cf0d8;
+  --diff-del-ink: #ff9b9b;
   --blue: #6cb4ff;
+  --blue-soft: rgba(108, 180, 255, 0.12);
+  --blue-line: rgba(108, 180, 255, 0.35);
+  --blue-rule: rgba(108, 180, 255, 0.55);
   --violet: #c79bff;
+  --violet-soft: rgba(199, 155, 255, 0.12);
+  --violet-line: rgba(199, 155, 255, 0.35);
+  --map-mt: #2dd4bf;
+  --map-mc: #8b5cf6;
+  --shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  --shadow-up: 0 -18px 50px rgba(0, 0, 0, 0.5);
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --radius: 16px;
   --radius-sm: 10px;
-  --shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
   --sidebar-w: 240px;
+}
+
+/* ── Light ────────────────────────────────────────────────────────────────
+   The same roles on a pale surface. Accent hues darken because they are used
+   as text and rules, not fills; the soft tints keep their alpha; the ink
+   colours on those tints (`--ok-ink` and friends) invert from pastel to a
+   dark shade, which is the pair a literal audit found unreadable when it
+   flipped by hand. `color-scheme: light` is what makes the OS paint the
+   select popup, the scrollbar and the caret light. */
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-2: #eef1f6;
+  --surface-3: #e4e9f1;
+  --sidebar-bg: #ffffff;
+  --well: #ffffff;
+  --border: rgba(11, 15, 22, 0.12);
+  --border-strong: rgba(11, 15, 22, 0.22);
+  --hover: rgba(11, 15, 22, 0.05);
+  --chrome-bg: rgba(255, 255, 255, 0.92);
+  --chrome-bg-2: rgba(255, 255, 255, 0.94);
+  --scrim: rgba(15, 23, 42, 0.35);
+  --scrim-soft: rgba(15, 23, 42, 0.3);
+  --text: #131a26;
+  --muted: #4d5a70;
+  /* AA for the 9.5-11 px chrome labels this token is used for: 6.4:1 on `--bg`
+     and 5.4:1 on `--surface-2`, while still reading dimmer than `--muted`. */
+  --dim: #57627c;
+  --log-ink: #33405a;
+  /* Darkened until it clears AA as *text* on `--surface-2` (5.2:1) and on
+     `--surface-3` (4.8:1): this token is used for words — the active nav row,
+     the picker's chosen option, a receipt's caption — not only for fills, and
+     the 4.5:1 pair `#0f7f70` was 4.3:1 on the tinted cards. */
+  --teal: #0c7164;
+  --teal-soft: rgba(12, 113, 100, 0.12);
+  --accent-line: rgba(12, 113, 100, 0.4);
+  --accent-line-soft: rgba(12, 113, 100, 0.3);
+  --accent-rule: rgba(12, 113, 100, 0.55);
+  --accent-glow: rgba(12, 113, 100, 0.45);
+  --accent-spark: rgba(12, 113, 100, 0.55);
+  --accent-tint-row: rgba(12, 113, 100, 0.07);
+  --selection: rgba(12, 113, 100, 0.22);
+  --on-accent: #f2fffb;
+  /* Same rule: the warning accent is read as a word ("MONITORING", "amber"
+     values), so it clears 4.8:1 on `--surface-3` and 6.8:1 on `--surface`. */
+  --amber: #8a5c00;
+  --amber-soft: rgba(138, 92, 0, 0.14);
+  --warn-line: rgba(138, 92, 0, 0.4);
+  --warn-ink: #6c4a04;
+  --red: #b3261e;
+  --red-soft: rgba(179, 38, 30, 0.1);
+  --danger-line: rgba(179, 38, 30, 0.45);
+  --danger-rule: rgba(179, 38, 30, 0.55);
+  --danger-glow: rgba(179, 38, 30, 0.35);
+  --on-danger: #fff5f5;
+  --ok-ink: #0d5c50;
+  --ok-ink-dim: rgba(13, 92, 80, 0.75);
+  --err-ink: #8f1d1d;
+  --err-ink-dim: rgba(143, 29, 29, 0.75);
+  --diff-add-ink: #0a6b5c;
+  --diff-del-ink: #a02525;
+  --blue: #1d5fbf;
+  --blue-soft: rgba(29, 95, 191, 0.12);
+  --blue-line: rgba(29, 95, 191, 0.4);
+  --blue-rule: rgba(29, 95, 191, 0.55);
+  --violet: #6d3fbe;
+  --violet-soft: rgba(109, 63, 190, 0.12);
+  --violet-line: rgba(109, 63, 190, 0.4);
+  --map-mt: #0c7164;
+  --map-mc: #6d3fbe;
+  --shadow: 0 12px 40px rgba(15, 23, 42, 0.12);
+  --shadow-up: 0 -18px 50px rgba(15, 23, 42, 0.14);
 }
 
 * { box-sizing: border-box; }
@@ -41,7 +169,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-::selection { background: rgba(70, 214, 192, 0.28); }
+::selection { background: var(--selection); }
 
 *:focus-visible {
   outline: 2px solid var(--teal);
@@ -65,7 +193,7 @@ input:focus-visible {
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
-  background: #0e141f;
+  background: var(--sidebar-bg);
   padding: 14px 14px 10px;
   gap: 12px;
 }
@@ -104,11 +232,11 @@ input:focus-visible {
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
   cursor: pointer; background: none; font-family: inherit; text-align: left; width: 100%;
 }
-.nav-link:hover { background: rgba(255,255,255,0.045); color: var(--text); }
+.nav-link:hover { background: var(--hover); color: var(--text); }
 .nav-link.active {
   background: var(--teal-soft);
   color: var(--teal);
-  border-color: rgba(70, 214, 192, 0.28);
+  border-color: var(--accent-line-soft);
 }
 .nav-link .kbd { margin-left: auto; color: var(--dim); font-family: var(--mono); font-size: 10px; letter-spacing: 0.05em; }
 .nav-section { margin-top: 14px; color: var(--dim); font-size: 10px; letter-spacing: 0.18em; text-transform: uppercase; padding: 0 12px 6px; }
@@ -120,9 +248,9 @@ input:focus-visible {
 .sidebar-foot .meta { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--dim); padding: 0 6px; }
 .live-dot { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .live-dot .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
-.live-dot.live .pulse { background: var(--teal); box-shadow: 0 0 10px rgba(70,214,192,0.9); animation: pulse 1.6s ease-in-out infinite; }
+.live-dot.live .pulse { background: var(--teal); box-shadow: 0 0 10px var(--accent-glow); animation: pulse 1.6s ease-in-out infinite; }
 .live-dot.live { color: var(--teal); }
-.live-dot.offline .pulse { background: var(--red); box-shadow: 0 0 10px rgba(255,107,107,0.6); }
+.live-dot.offline .pulse { background: var(--red); box-shadow: 0 0 10px var(--danger-glow); }
 .live-dot.offline { color: var(--red); }
 @keyframes pulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.45); opacity: 0.55; } }
 .sidebar-foot .version { color: var(--dim); font-family: var(--mono); font-size: 10.5px; padding: 0 6px; }
@@ -240,11 +368,11 @@ input:focus-visible {
   border: 1px solid var(--border-strong); color: var(--text);
   background: var(--surface-2);
 }
-.badge.teal { color: var(--teal); border-color: rgba(70,214,192,0.35); background: var(--teal-soft); }
-.badge.amber { color: var(--amber); border-color: rgba(240,180,41,0.35); background: var(--amber-soft); }
-.badge.red { color: var(--red); border-color: rgba(255,107,107,0.35); background: var(--red-soft); }
-.badge.blue { color: var(--blue); border-color: rgba(108,180,255,0.35); background: rgba(108,180,255,0.12); }
-.badge.violet { color: var(--violet); border-color: rgba(199,155,255,0.35); background: rgba(199,155,255,0.12); }
+.badge.teal { color: var(--teal); border-color: var(--accent-line); background: var(--teal-soft); }
+.badge.amber { color: var(--amber); border-color: var(--warn-line); background: var(--amber-soft); }
+.badge.red { color: var(--red); border-color: var(--danger-line); background: var(--red-soft); }
+.badge.blue { color: var(--blue); border-color: var(--blue-line); background: var(--blue-soft); }
+.badge.violet { color: var(--violet); border-color: var(--violet-line); background: var(--violet-soft); }
 .badge.dim { color: var(--muted); }
 
 /* A badge that quotes TOML syntax must not be uppercased: `[[slots]]` is a
@@ -290,7 +418,7 @@ input:focus-visible {
 .rx-dot { display: inline-flex; align-items: center; gap: 7px; color: var(--dim); font-size: 11px; font-weight: 600; letter-spacing: 0.06em; }
 .rx-dot .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); }
 .rx-dot.on { color: var(--teal); }
-.rx-dot.on .pulse { background: var(--teal); box-shadow: 0 0 12px rgba(70,214,192,0.95); animation: pulse 1.4s ease-in-out infinite; }
+.rx-dot.on .pulse { background: var(--teal); box-shadow: 0 0 12px var(--accent-glow); animation: pulse 1.4s ease-in-out infinite; }
 .freq { font-family: var(--mono); color: var(--text); font-size: 13px; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -337,8 +465,8 @@ input:focus-visible {
 .btn:hover { filter: brightness(1.25); }
 .btn:active { transform: scale(0.96); }
 .btn:disabled { opacity: 0.42; cursor: not-allowed; filter: none; transform: none; }
-.btn.primary { background: var(--teal); border-color: var(--teal); color: #04231c; font-weight: 700; }
-.btn.danger { background: var(--red); border-color: var(--red); color: #2b0707; font-weight: 700; }
+.btn.primary { background: var(--teal); border-color: var(--teal); color: var(--on-accent); font-weight: 700; }
+.btn.danger { background: var(--red); border-color: var(--red); color: var(--on-danger); font-weight: 700; }
 .btn.ghost { background: transparent; border-color: var(--border); color: var(--muted); }
 .btn.ghost:hover { color: var(--text); }
 .btn.sm { padding: 6px 12px; min-height: 44px; font-size: 12px; border-radius: 8px; }
@@ -346,7 +474,7 @@ input:focus-visible {
 /* An engaged toggle — live follow today. The label and aria-pressed carry the
    state; this only marks it at a glance, in the same tint `.snoop-state.live`
    uses. */
-.btn.on { border-color: rgba(70, 214, 192, 0.35); color: var(--teal); }
+.btn.on { border-color: var(--accent-line); color: var(--teal); }
 /* A count inside a button: the number is metadata about the action, so it stays
    mono and quiet instead of competing with the label. */
 .btn .cnt {
@@ -357,11 +485,12 @@ input:focus-visible {
 /* Every picker in this dashboard is one field with one look, and a native
    `<select>` is a light UA control until it is told otherwise — the neighbours
    table's two pickers were painting themselves the platform's grey while every
-   input around them was `#0d131d`. `color-scheme: dark` on `:root` is what makes
-   the OS-painted option list dark too; this is only the closed control. */
+   input around them was `--well`. `color-scheme` on `:root` and on
+   `[data-theme="light"]` is what paints the OS option list to match; this is
+   only the closed control. */
 select {
   font-family: var(--mono); font-size: 13px; color: var(--text);
-  background: #0d131d; border: 1px solid var(--border-strong); border-radius: 10px;
+  background: var(--well); border: 1px solid var(--border-strong); border-radius: 10px;
   padding: 10px 12px; min-height: 44px; width: 100%;
   outline: none; transition: border-color 0.15s ease;
 }
@@ -370,7 +499,7 @@ select:disabled { color: var(--dim); }
 
 .input, .textarea, select.input {
   width: 100%; font-family: var(--mono); font-size: 13px; color: var(--text);
-  background: #0d131d; border: 1px solid var(--border-strong); border-radius: 10px;
+  background: var(--well); border: 1px solid var(--border-strong); border-radius: 10px;
   padding: 10px 12px; min-height: 44px; outline: none; transition: border-color 0.15s ease;
 }
 .input:focus, .textarea:focus { border-color: var(--teal); }
@@ -384,9 +513,9 @@ label.field { display: flex; flex-direction: column; gap: 6px; color: var(--mute
   padding: 12px 16px; font-size: 13px; display: flex; gap: 10px; align-items: flex-start;
   background: var(--surface-2); color: var(--muted);
 }
-.notice.ok { border-color: rgba(70,214,192,0.4); background: var(--teal-soft); color: #b8f0e3; }
-.notice.warn { border-color: rgba(240,180,41,0.4); background: var(--amber-soft); color: #f3dca8; }
-.notice.err { border-color: rgba(255,107,107,0.45); background: var(--red-soft); color: #f6c3c3; }
+.notice.ok { border-color: var(--accent-line); background: var(--teal-soft); color: var(--ok-ink); }
+.notice.warn { border-color: var(--warn-line); background: var(--amber-soft); color: var(--warn-ink); }
+.notice.err { border-color: var(--danger-line); background: var(--red-soft); color: var(--err-ink); }
 
 /* ── Event console ─────────────────────────────────────────────────────── */
 
@@ -400,26 +529,26 @@ label.field { display: flex; flex-direction: column; gap: 6px; color: var(--mute
   padding: 7px 12px; min-height: 44px; color: var(--muted); transition: all 0.12s ease;
 }
 .kind-chip:hover { color: var(--text); border-color: var(--border-strong); }
-.kind-chip.on { color: var(--teal); border-color: rgba(70,214,192,0.45); background: var(--teal-soft); }
+.kind-chip.on { color: var(--teal); border-color: var(--accent-line); background: var(--teal-soft); }
 .kind-chip .n { color: var(--dim); font-size: 10px; }
 .kind-chip.on .n { color: var(--teal); opacity: 0.8; }
 
 .event-list {
-  background: #0d131d; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--well); border: 1px solid var(--border); border-radius: var(--radius);
   flex: 1 1 0; min-height: 240px; overflow-y: auto;
   font-family: var(--mono); font-size: 12.5px; line-height: 1.7;
   padding: 8px 0;
 }
 .event-row { display: flex; gap: 12px; padding: 1px 14px; border-left: 2px solid transparent; }
-.event-row:hover { background: rgba(255,255,255,0.03); }
+.event-row:hover { background: var(--hover); }
 .event-row .t { color: var(--dim); flex: none; font-size: 11px; padding-top: 1px; }
 .event-row .k { flex: none; width: 118px; color: var(--dim); text-transform: lowercase; letter-spacing: 0.04em; }
-.event-row .line { color: #cdd6e6; white-space: pre-wrap; word-break: break-word; }
-.kind-rx-mt .k, .event-row.rx-mt { border-left-color: rgba(108,180,255,0.55); }
+.event-row .line { color: var(--log-ink); white-space: pre-wrap; word-break: break-word; }
+.kind-rx-mt .k, .event-row.rx-mt { border-left-color: var(--blue-rule); }
 .kind-rx-mt .k { color: var(--blue); }
-.kind-tx .k, .kind-tx-mt .k, .kind-tx-mc .k, .event-row.tx { border-left-color: rgba(70,214,192,0.55); }
+.kind-tx .k, .kind-tx-mt .k, .kind-tx-mc .k, .event-row.tx { border-left-color: var(--accent-rule); }
 .kind-tx .k, .kind-tx-mt .k, .kind-tx-mc .k { color: var(--teal); }
-.kind-tx-refused .k, .kind-tx-err .k, .kind-mc-adv-err .k, .kind-nodeinfo-err .k, .event-row.err { border-left-color: rgba(255,107,107,0.55); }
+.kind-tx-refused .k, .kind-tx-err .k, .kind-mc-adv-err .k, .kind-nodeinfo-err .k, .event-row.err { border-left-color: var(--danger-rule); }
 .kind-tx-refused .k, .kind-tx-err .k, .kind-mc-adv-err .k, .kind-nodeinfo-err .k { color: var(--red); }
 /* The two identity broadcasts share a colour: both are this node announcing
  * itself, and neither is traffic from somewhere else. */
@@ -446,7 +575,7 @@ table.data th {
 }
 table.data td { padding: 12px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
 table.data tr:last-child td { border-bottom: none; }
-table.data tbody tr:hover { background: rgba(255,255,255,0.025); }
+table.data tbody tr:hover { background: var(--hover); }
 
 /* A fact table is read, never clicked: the row hover that marks a navigable row
    would lie about it, and the label column is a label, not a column header. */
@@ -492,7 +621,7 @@ table.data .mono { font-family: var(--mono); }
 .auth-gate {
   position: fixed; inset: 0; z-index: 50;
   display: flex; align-items: center; justify-content: center;
-  background: rgba(5, 8, 13, 0.78); backdrop-filter: blur(6px);
+  background: var(--scrim); backdrop-filter: blur(6px);
   padding: 20px;
 }
 .auth-card {
@@ -664,14 +793,14 @@ table.data .mono { font-family: var(--mono); }
   background: transparent; color: var(--muted); font-size: 13.5px; font-weight: 600;
   cursor: pointer; transition: color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
 }
-.add-slot:hover { color: var(--teal); border-color: rgba(70,214,192,0.5); }
+.add-slot:hover { color: var(--teal); border-color: var(--accent-line); }
 .add-slot:active { transform: scale(0.97); }
 
 .sticky-bar {
   position: sticky; bottom: 0; z-index: 5;
   display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
   margin: 4px -28px -64px; padding: 12px 28px 20px;
-  background: rgba(11, 15, 22, 0.88); backdrop-filter: blur(8px);
+  background: var(--chrome-bg); backdrop-filter: blur(8px);
   border-top: 1px solid var(--border);
 }
 
@@ -687,14 +816,14 @@ table.data .mono { font-family: var(--mono); }
 
 .diff {
   margin: 12px 0 0; max-height: 56vh; overflow: auto;
-  background: #0d131d; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--well); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 14px; font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
   white-space: pre-wrap; word-break: break-word;
 }
-.diff-add { color: #7cf0d8; background: rgba(70,214,192,0.10); display: block; }
-.diff-del { color: #ff9b9b; background: rgba(255,107,107,0.10); display: block; }
+.diff-add { color: var(--diff-add-ink); background: var(--teal-soft); display: block; }
+.diff-del { color: var(--diff-del-ink); background: var(--red-soft); display: block; }
 .diff-hunk { color: var(--dim); font-weight: 700; display: block; }
-.diff-ctx { color: #b8c2d4; display: block; }
+.diff-ctx { color: var(--log-ink); display: block; }
 
 /* ── Channels: an editable table, keys still write-only ─────────────── */
 
@@ -717,7 +846,7 @@ table.data tbody tr.pending { background: var(--surface-2); }
 /* The second click on a destructive action. The tint groups the panel; the
    consequences are sentences and the button says which row it deletes, so no
    state here is carried by colour alone. */
-.confirm-panel { border-color: rgba(255, 107, 107, 0.45); }
+.confirm-panel { border-color: var(--danger-line); }
 .confirm-list { margin: 12px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
 .confirm-list li::marker { color: var(--dim); }
 

@@ -98,7 +98,7 @@
 }
 
 .mp-key-mc {
-  color: #8b5cf6;
+  color: var(--map-mc);
   background: currentColor;
 }
 
@@ -122,7 +122,7 @@
 /* The tiles are somebody else's artwork; their attribution stays legible on a
  * dark surface without restyling their controls wholesale. */
 .mp-map .leaflet-control-attribution {
-  background: rgb(12 15 18 / 72%);
+  background: var(--chrome-bg);
   color: var(--dim);
 }
 

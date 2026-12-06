@@ -10,7 +10,7 @@
 /* The active window is a pressed button (`aria-pressed`) plus a border and a
    tint — state is never carried by colour alone. */
 .window-pick .btn.on {
-  border-color: rgba(70, 214, 192, 0.45);
+  border-color: var(--accent-line);
   background: var(--teal-soft);
   color: var(--teal);
 }

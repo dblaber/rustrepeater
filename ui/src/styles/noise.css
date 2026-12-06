@@ -434,7 +434,7 @@
 .noise-spark-b {
   flex: 1 1 0;
   min-width: 2px;
-  background: rgba(70, 214, 192, 0.4);
+  background: var(--accent-spark);
   border-radius: 1px 1px 0 0;
 }
 .noise-spark-b.no {

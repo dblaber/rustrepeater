@@ -10,6 +10,7 @@ import { useNow } from "../hooks/useNow";
 import { clock, formatNumber, latLon, relative, rssiDba, snrDba } from "../format";
 import { PacketViewerDialog, type ViewerTarget } from "./PacketViewerDialog";
 import { PageTitle } from "./PageTitle";
+import { useResolvedTheme } from "../theme";
 import "../styles/map.css";
 
 /**
@@ -166,11 +167,23 @@ export function MapPage() {
     tileLayer.current = layer;
   }, [tiles]);
 
-  // The markers. Rebuilt whenever the rows change; a few hundred circle markers
-  // are cheaper to rebuild than to diff, and the viewport is not touched here.
+  // The markers. Rebuilt whenever the rows — or the theme — change; a few
+  // hundred circle markers are cheaper to rebuild than to diff, and the viewport
+  // is not touched here.
+  //
+  // Leaflet draws in SVG and its `color`/`fillColor` options take a **literal**
+  // colour, not `var(--token)` (a `var()` string is parsed by CSSOM on an
+  // element, not by the canvas/SVG attribute Leaflet writes). So the two tokens
+  // are read off the document once per rebuild: the palette stays the single
+  // source, and a theme flip after mount re-reads it instead of leaving one
+  // theme's markers on the other theme's tiles.
+  const theme = useResolvedTheme();
   useEffect(() => {
     const group = marks.current;
     if (!group) return;
+    const cs = getComputedStyle(document.documentElement);
+    const mt = cs.getPropertyValue("--map-mt").trim() || "#2dd4bf";
+    const mc = cs.getPropertyValue("--map-mc").trim() || "#8b5cf6";
     group.clearLayers();
     for (const p of plotted) {
       const direct = p.n.direct === true;
@@ -180,9 +193,9 @@ export function MapPage() {
         // Colour carries the airframe; **direct** is carried by the shape — a
         // filled disc versus a hollow ring — so it survives greyscale, as every
         // other surface in this dashboard does.
-        color: isMc ? "#8b5cf6" : "#2dd4bf",
+        color: isMc ? mc : mt,
         weight: 2,
-        fillColor: isMc ? "#8b5cf6" : "#2dd4bf",
+        fillColor: isMc ? mc : mt,
         fillOpacity: direct ? 0.9 : 0.15,
         opacity: direct ? 1 : 0.8,
         dashArray: direct ? undefined : "3 3",
@@ -191,7 +204,7 @@ export function MapPage() {
       marker.on("click", () => setSelected(p.n.id));
       marker.addTo(group);
     }
-  }, [plotted]);
+  }, [plotted, theme]);
 
   // Fit once, and again when the rule changes or the operator asks.
   useEffect(() => {

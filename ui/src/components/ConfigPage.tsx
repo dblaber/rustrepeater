@@ -55,12 +55,12 @@ function pct(n: number): string { return `${n.toFixed(1)}%`; }
 
 function Section({ title, open, onToggle, children }: { title: string; open: boolean; onToggle: () => void; children: React.ReactNode }) {
   return (
-    <div className="card pad" style={{ padding: 0 }}>
-      <button type="button" onClick={onToggle} style={{ width: "100%", background: "none", border: "none", color: "var(--text)", cursor: "pointer", display: "flex", alignItems: "center", gap: 10, padding: "14px 18px", textAlign: "left" }}>
-        <span style={{ flex: 1, fontSize: 12, letterSpacing: "0.14em", textTransform: "uppercase", color: "var(--muted)", fontWeight: 700 }}>{title}</span>
+    <div className="card pad config-section">
+      <button type="button" className="section-toggle" onClick={onToggle} aria-expanded={open}>
+        <span className="section-name">{title}</span>
         {open ? <ChevronUp size={15} color="var(--dim)" /> : <ChevronDown size={15} color="var(--dim)" />}
       </button>
-      {open ? <div style={{ padding: "0 18px 16px" }}>{children}</div> : null}
+      {open ? <div className="section-body">{children}</div> : null}
     </div>
   );
 }
@@ -289,7 +289,7 @@ export function ConfigPage() {
 
         <details style={{ marginTop: 14 }}>
           <summary style={{ color: "var(--dim)", cursor: "pointer", fontSize: 12 }}>Show the redacted file as served</summary>
-          <pre style={{ background: "#0d131d", border: "1px solid var(--border)", borderRadius: 10, padding: 12, overflowX: "auto", fontSize: 11.5, color: "var(--muted)", marginTop: 10 }}>
+          <pre className="cfg-pre">
             {JSON.stringify(data?.config, null, 2)}
           </pre>
         </details>

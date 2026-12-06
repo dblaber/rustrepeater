@@ -58,12 +58,46 @@ cd .. && cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.
 at a time, and a caching worker would pin a module graph the dev server did not
 write.
 
+## Theme: dark, light, auto
+
+One preference per browser, stored in `localStorage` `rustrepeater.theme`:
+`auto` (default — follow the OS), `dark`, `light`. The control lives in the
+sidebar foot (`ThemePicker compact`: three words, always visible) and in the
+More sheet on a phone (the full card, which also prints what `auto` resolved
+to *now*). Nothing about it touches the daemon: the theme is the browser's, so
+it never appears in `/api/*` and is not part of the config file.
+
+Two halves, one attribute. `public/theme-init.js` is a blocking `<head>`
+script that sets `<html data-theme>` before the first paint — it has to be
+before the bundle, because a deferred module would paint the dark palette for
+one frame on a light machine, which is the flash a light theme exists to
+avoid. It is a file rather than an inline block because the daemon's CSP is
+`script-src 'self'`; an inline script would need a hash recomputed on every
+edit and would fail closed to a dark flash. `src/theme.ts` then owns every
+change (`setTheme`), the `color-scheme` the browser's own scrollbars and form
+controls follow, and the `theme-color` bar tint.
+
+A theme is a **token swap**, not a second stylesheet: `src/styles.css` defines
+the same token names in `:root` (dark) and `[data-theme="light"]`, and each
+page sheet reads only `var(--token)`. `npm run check:tokens` fails on a raw hex
+outside the palette block, so a page cannot quietly keep one theme's colour.
+Two exceptions are documented in place: Leaflet writes SVG attributes, not CSS,
+so `/map`'s marker colours are read off the document per rebuild and re-read on
+a theme change; and the service worker's offline 503 plus `build.rs`'s
+"UI not built" page follow `prefers-color-scheme` because neither can read the
+stored preference — they say so rather than pretend.
+
+The light values are measured, not eyeballed: an AA sweep over every rendered
+text node on all eleven routes moved `--teal`, `--amber` and `--dim` darker
+until they cleared 4.5:1 on the tinted cards.
+
 ## Build
 
 ```sh
 cd ui
 npm ci
-npm run build     # tsc -b && vite build → ui/dist/
+npm run check:tokens  # no raw colours outside src/styles.css
+npm run build         # tsc -b && vite build → ui/dist/
 ```
 
 `ui/dist` and `ui/node_modules` are build artifacts and are never committed.

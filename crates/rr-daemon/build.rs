@@ -39,18 +39,27 @@ const PLACEHOLDER: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>rustrepeater</title>
 <style>
-  :root { color-scheme: dark; }
+  /* The placeholder follows the OS, not a stored preference: there is no bundle
+     here to read one, and no operator to have chosen. The app's own two
+     palettes, hand-copied — the page must render when the app that would have
+     read the sheet is exactly what is missing. */
+  :root { color-scheme: dark; --bg: #0B0F16; --card: #131A26; --ink: #DCE3EE;
+          --muted: #8A94A8; --accent: #46D6C0; --line: rgba(255,255,255,.09); }
+  @media (prefers-color-scheme: light) {
+    :root { color-scheme: light; --bg: #F4F6FA; --card: #FFFFFF; --ink: #131A26;
+            --muted: #4D5A70; --accent: #0F7F70; --line: rgba(11,15,22,.12); }
+  }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center;
-         background: #0B0F16; color: #DCE3EE;
+         background: var(--bg); color: var(--ink);
          font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
   .card { max-width: 34rem; text-align: center; padding: 2rem 2.5rem;
-          border: 1px solid rgba(255,255,255,.09); border-radius: 16px; background: #131A26; }
+          border: 1px solid var(--line); border-radius: 16px; background: var(--card); }
   h1 { font-size: 1.4rem; margin: 0 0 .6rem; letter-spacing: .02em; }
-  h1 .dot { color: #46D6C0; }
+  h1 .dot { color: var(--accent); }
   code { font-family: ui-monospace, Menlo, Consolas, monospace; background: rgba(70,214,192,.14);
-         color: #46D6C0; padding: .1em .45em; border-radius: 5px; font-size: .92em; }
-  p { color: #8A94A8; margin: .4rem 0 1.4rem; }
-  .hint { color: #DCE3EE; font-size: .9rem; }
+         color: var(--accent); padding: .1em .45em; border-radius: 5px; font-size: .92em; }
+  p { color: var(--muted); margin: .4rem 0 1.4rem; }
+  .hint { color: var(--ink); font-size: .9rem; }
 </style>
 </head>
 <body>

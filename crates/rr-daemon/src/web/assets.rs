@@ -382,12 +382,67 @@ mod tests {
         );
     }
 
+    /// The theme's pre-paint half. The bundle cannot paint the first frame —
+    /// a module is deferred, so a light machine would flash the dark palette
+    /// for one frame, which is the one thing a light theme owes an operator not
+    /// to do. `public/theme-init.js` is that frame's whole answer, and it only
+    /// works while three things stay true: it is in the blocking `<head>`, it
+    /// reads the same storage key `ui/src/theme.ts` writes, and the document
+    /// declares both schemes so the UA's own controls follow.
+    ///
+    /// This is a source-level check on purpose. The failure it prevents is
+    /// silent in a browser (a deferred script is deferred whether or not it is
+    /// the right one), and the symptom is the flash, not an error.
+    #[test]
+    fn the_pre_paint_theme_script_is_blocking_and_reads_the_same_key() {
+        let (_, body, ctype) = serve("theme-init.js").expect("theme-init.js is not in the bundle");
+        assert_eq!(ctype, "text/javascript; charset=utf-8");
+        let script = String::from_utf8_lossy(&body);
+        assert!(
+            script.contains("rustrepeater.theme"),
+            "the pre-paint script reads another key than ui/src/theme.ts stores"
+        );
+        assert!(
+            script.contains("prefers-color-scheme: light"),
+            "the pre-paint script asks the OS nothing"
+        );
+        assert!(
+            script.contains("data-theme"),
+            "the pre-paint script sets no attribute, so the palette never moves"
+        );
+
+        let (_, html, _) = index().expect("the shell is not in the bundle");
+        let html = String::from_utf8_lossy(&html);
+        let head = html
+            .split_once("</head>")
+            .map(|(h, _)| h)
+            .expect("index.html has no </head>");
+        // Blocking, or it is not pre-paint: `defer`/`async`/`type="module"`
+        // each move the first paint before the script runs, which is the whole
+        // bug this test exists to catch.
+        let at = head
+            .find(r#"<script src="/theme-init.js"></script>"#)
+            .expect("index.html does not load theme-init.js");
+        assert!(
+            !head[at..].split('>').next().unwrap_or("").contains("defer")
+                && !head[at..].split('>').next().unwrap_or("").contains("async"),
+            "theme-init.js is deferred or async: the first frame paints the wrong palette"
+        );
+        assert!(
+            html.contains(r#"content="dark light""#),
+            "a single-scheme declaration pins the OS controls to one theme"
+        );
+    }
+
     /// Both PWA files keep a fixed name, so a browser must revalidate them: a
     /// cached manifest would hold an icon list this build no longer has, and a
     /// cached worker would keep serving a page past the update that replaced it.
     #[test]
     fn the_pwa_files_are_revalidated_never_snapshotted() {
-        for path in ["manifest.webmanifest", "sw.js"] {
+        // `theme-init.js` is in `index.html`'s blocking path and is the half of
+        // the theme that must not flash; a cached-stale copy would flash the
+        // other palette on the next cold load.
+        for path in ["manifest.webmanifest", "sw.js", "theme-init.js"] {
             let res = respond(path);
             assert_eq!(res.status(), StatusCode::OK, "{path}");
             let cache = res

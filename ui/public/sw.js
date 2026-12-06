@@ -23,7 +23,7 @@
  * cache, and the page is re-fetched on the next navigation anyway.
  */
 
-const VERSION = "rr-shell-v2";
+const VERSION = "rr-shell-v3";
 const SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -35,6 +35,9 @@ const SHELL = [
   "/icon-512.png",
   "/icon-maskable-512.png",
   "/logo.svg",
+  // The pre-paint theme script is in the document's critical path, so a shell
+  // that did not cache it would come back from a cache miss on every cold load.
+  "/theme-init.js",
 ];
 
 self.addEventListener("install", (event) => {
@@ -58,21 +61,32 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-/** A tiny 503 with a body a person can read, for a navigation with no shell. */
+/** A tiny 503 with a body a person can read, for a navigation with no shell.
+ *
+ * Its palette follows the **OS**, not the operator's stored preference: a
+ * service worker cannot read a page's `localStorage`, so this shell does not
+ * know the override and must not pretend to. In the default state (`auto`) the
+ * two are the same query, so the common case is exact; a page pinned to the
+ * other theme differs for one screen whose own text says the daemon is gone. */
 function offlineShell() {
   return new Response(
     "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-      "<title>rustrepeater</title><body style=\"background:#0B0F16;color:#DCE3EE;font:16px/1.6 -apple-system,Segoe UI,Roboto,sans-serif;" +
-      "display:grid;place-items:center;height:100vh;margin:0\"><p style=\"max-width:36ch;text-align:center;color:#8A94A8\">" +
-      "This is <b style=\"color:#E6EBF5\">rustrepeater</b>, installed as an app. Its daemon is not answering — " +
-      "start it and reload, or drop the app.</p></body>",
+      "<title>rustrepeater</title><style>" +
+      ":root{color-scheme:dark;--bg:#0b0f16;--text:#e6ebf5;--muted:#8a94a8}" +
+      "@media (prefers-color-scheme: light){" +
+      ":root{color-scheme:light;--bg:#f4f6fa;--text:#131a26;--muted:#4d5a70}}" +
+      "body{background:var(--bg);color:var(--text);font:16px/1.6 -apple-system,Segoe UI,Roboto,sans-serif;" +
+      "display:grid;place-items:center;height:100vh;margin:0}" +
+      "p{max-width:36ch;text-align:center;color:var(--muted)}b{color:var(--text)}" +
+      "</style><body><p>This is <b>rustrepeater</b>, installed as an app, and its daemon is not " +
+      "answering. Start the daemon and reload, or drop the app.</p></body>",
     { status: 503, headers: { "Content-Type": "text/html; charset=utf-8" } },
   );
 }
 
 /** True for one of this app's own static files, the ones the shell rules cover. */
 function isShellAsset(url) {
-  return /\/(?:manifest\.webmanifest|favicon\.svg|favicon-\d+\.png|apple-touch-icon\.png|icon-\d+\.png|icon-maskable-\d+\.png|logo\.svg)$/.test(
+  return /\/(?:manifest\.webmanifest|theme-init\.js|favicon\.svg|favicon-\d+\.png|apple-touch-icon\.png|icon-\d+\.png|icon-maskable-\d+\.png|logo\.svg)$/.test(
     url.pathname,
   );
 }

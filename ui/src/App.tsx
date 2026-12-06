@@ -19,6 +19,7 @@ import { ChannelsPage } from "./components/ChannelsPage";
 import { ConfigPage } from "./components/ConfigPage";
 import { RunControls } from "./components/RunControls";
 import { SidebarMetrics } from "./components/SidebarMetrics";
+import { ThemePicker } from "./components/ThemePicker";
 import { MoreSheet } from "./components/MoreSheet";
 import { InstallApp, Logout } from "./components/InstallApp";
 import { useMedia } from "./hooks/useMedia";
@@ -262,6 +263,10 @@ function Shell() {
           {/* The credential kind is not printed here: the gate and this sidebar's
               own Forget button are the places that say what is held, and a
               second copy in the footer was the redundant one. */}
+          {/* The theme is a property of *this browser*, so it belongs beside
+              Logout in the foot and not in the sidebar's constant chrome. Three
+              words, one row; the tooltip carries which one is in effect. */}
+          <ThemePicker compact />
           {/* The install control sits *above* the credential line: forgetting a
               credential is a re-entry, install is a one-time action, and the
               two never read as one stack. */}

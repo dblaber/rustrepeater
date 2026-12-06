@@ -564,3 +564,21 @@ Verified: `cargo test -p rr-daemon` **505 passed**, `cargo clippy --workspace` c
 jargon gone (`no separate key field` absent), and `GET /api/status` on the live hardware
 run answers `{"mode":"run","monitor":false,"survey":false}` beside real decoded LongFast
 frames (`dec portnum=70 route via …`, `GEM EDC 6`).
+
+## Message-bus copy and the theme split — 2026-12-06
+
+The operator's two asks this round, and what each one had to respect.
+
+| Ask | Landing |
+|---|---|
+| **The message-bus section is too wordy — and "slop", not "slot"** | Every sentence in `/config`'s bus card was cut to the fact it carried: the live strip no longer explains itself (`one publisher` / `no bus` / `not connected` and one short note), a session the file does not configure now shows **only** its badge and its note instead of `no broker` + `no client id` + `qos 0` + `0 written` (four ways of saying nothing), every field hint is <= 6 words ("seconds", "0 = off", "no password in the URL", "blank = derived"), the write outcome is one clause (`[mqtt] written.` / `restart_required — the running bus keeps publishing.`), and `About this card` is two sentences instead of two paragraphs. The `POST /api/config/mqtt` route line is gone (the API reference keeps it) and `mqtt-route` with it. The daemon's own `bus_view_off` sentences were also shortened (`[mqtt] absent or enabled = false`, `[mqtt] enabled, no broker url to publish to`), with the test that pinned the old wording updated to match. |
+| **A light mode plus an automatic one (dark/light by the browser's own preference)** | `ui/src/styles.css` is now two palettes over one token contract (`:root` dark, `[data-theme="light"]`), with the derived roles a literal audit found missing as real tokens (`--well`, `--sidebar-bg`, `--hover`, `--chrome-bg[-2]`, `--scrim [-soft]`, `--accent-*`, `--on-accent`, `--ok-ink`/`--warn-ink`/`--err-ink` + dims, `--log-ink`, `--diff-*-ink`, `--blue-*`, `--violet-*`, `--map-mt`/`--map-mc`, `--shadow-up`, and a `--line` alias the tree referenced but never defined). Every page sheet was migrated onto those tokens and `npm run check:tokens` fails on a raw hex outside the palette block. Three-way control: **Auto / Dark / Light** per browser, `rustrepeater.theme` in `localStorage`, sidebar foot + More sheet; `public/theme-init.js` sets `data-theme` before first paint (blocking `<head>` script, `script-src 'self'` needs no allowance for a file), `src/theme.ts` owns every change after load incl. `color-scheme` and the `theme-color` bar. The AA sweep over all eleven routes (every text node vs. its nearest opaque background, both themes) moved `--teal`/`--amber` darker to clear 4.5:1 on the tinted cards — and in the **dark** palette raised `--muted`/`--dim` from 5.3/3.2:1 to 6.6/4.8:1 on `--surface-2` (6.2 on `--bg`), because the dimmest chrome labels were below AA and a literal audit did not catch it. |
+
+Verified: `cargo test --workspace` 495 in `rr-daemon` + the rest green, `cargo clippy
+--workspace` clean, `npm run build` green, `npm run check:tokens` green (and red on a
+planted hex), the live hardware run restarted on the new binary, and CDP screenshots of
+`/`, `/events`, `/snoop`, `/scan`, `/metrics`, `/nodes`, `/map`, `/tx`, `/slots`,
+`/channels`, `/config` in both themes (1440x900 and 390x844, sheet open). Auto was
+verified both ways: with the OS media override set to dark the page resolved `dark`;
+switching the emulated OS to light flipped the open page without a reload and the
+picker still reported `Auto` pressed.

@@ -811,7 +811,8 @@ picker filters by, derived from the rows). `starters` is **not** served here: it
 lives on `GET /api/config/slots` because a starter is only valid for a file. The
 presets-side tests still pin that every preset id a starter could name exists.
 
-Design rules (see `ui/src/styles.css`): dark surfaces only — no gradients, no
+Design rules (see `ui/src/styles.css`): **two palettes, one token contract** —
+`--x` in `:root` (dark) and `[data-theme="light"]`; no gradients, no
 border+shadow pairs; body copy stays within 65 `ch` (`.n`, `.notice`,
 `.page-head .sub`, `.page-foot`); two type families max (sans + mono); emphasis
 is weight, never italic; one accent (`--teal`); state is never carried by color
@@ -825,6 +826,70 @@ single-word classes are global**, so a local element must not borrow one — the
 histogram gave an empty bucket `.empty` and inherited the padded "nothing here"
 placeholder block, which measured 88 px inside a 44 px strip and drew over the
 caption. Empty buckets are `.none` now.
+
+**Light, dark and auto landed 2026-12-06 (operator ask).** The dashboard had one
+palette ("dark surfaces only"); it now has a light one beside it, and three
+preferences — **Auto** (default: follow the OS), **Dark**, **Light** — stored per
+browser in `localStorage` `rustrepeater.theme`. The rule that made it cheap is that
+**a theme is a token swap**: `styles.css` gained the derived-role tokens a literal
+audit said were missing (`--well`, `--sidebar-bg`, `--hover`, `--chrome-bg`,
+`--chrome-bg-2`, `--scrim`, `--scrim-soft`, `--accent-line`, `--accent-rule`,
+`--accent-glow`, `--accent-spark`, `--accent-tint-row`, `--accent-line-soft`,
+`--selection`, `--on-accent`, `--warn-line`, `--danger-line`, `--danger-rule`,
+`--danger-glow`, `--on-danger`, `--ok-ink`/`--ok-ink-dim`, `--warn-ink`,
+`--err-ink`/`--err-ink-dim`, `--diff-add-ink`, `--diff-del-ink`, `--log-ink`,
+`--blue-line`/`--blue-rule`/`--blue-soft`, `--violet-line`/`--violet-soft`,
+`--map-mt`, `--map-mc`, `--shadow-up`), every page sheet was rewritten onto it
+(`npm run check:tokens` in `ui/scripts/check-colors.mjs` fails the build tree on a
+raw hex outside the palette block), and the light values were then *measured*, not
+eyeballed: an AA sweep over every rendered text node on all eleven routes in both
+themes found `--teal` at 4.3:1 and `--amber` at 4.1:1 on the tinted cards and
+`--dim` at 4.0:1 in the 9.5–11 px chrome labels, so those three tokens moved to
+`#0c7164` / `#8a5c00` / `#57627c` (5.2 / 4.8 / 5.4:1 on `--surface-2`). The same
+sweep then ran on the dark palette and moved its greys too — `--muted`
+`#8a94a8 → #9aa6bc`, `--dim` `#5d6a80 → #8a96ac` — because the 9.5–11 px chrome
+labels `--dim` paints were 3.2:1 on a card and 3.4:1 in the sidebar, i.e. below AA
+on text a literal audit never saw in a rendered page. Rule to keep: **contrast is
+measured on the rendered page in both themes, not inferred from a token table**.
+
+Three halves that must not drift apart, and one that cannot be merged:
+- **Pre-paint**: `ui/public/theme-init.js`, a *blocking* classic script in `<head>`
+  (`index.html`), writes the attribute before `<body>` exists. Without it a light
+  machine paints the dark palette until the deferred module graph arrives — the
+  exact flash a light theme exists to avoid. It is a file and not an inline block
+  because the CSP is `script-src 'self'`; an inline block would need a `sha256-`
+  hash recomputed on every edit, and a stale one fails closed to a dark flash.
+  `web/assets.rs` pins the contract (a test asserts the file is in the bundle, that
+  it names the same `rustrepeater.theme` key and the same `prefers-color-scheme`
+  query, that `<head>` loads it *without* `defer`/`async`, and that the document
+  declares `content="dark light"`), and it is `no-cache` like the other fixed-name
+  shell files.
+- **Runtime**: `ui/src/theme.ts` — the storage key's owner, `setTheme`/`initTheme`,
+  and one writer of `documentElement.dataset.theme` + `.style.colorScheme`. It
+  replaces `index.html`'s two media-tagged `theme-color` metas with the single
+  resolved one (a script cannot edit a media-tagged meta, and an installed window
+  must not keep a navy bar over a white page). A pinned choice ignores an OS flip;
+  only `auto` repaints. The OS answer is a live `matchMedia` subscription, not a
+  stylesheet, because a media query cannot be *switched off* by an explicit choice.
+- **Control**: `components/ThemePicker.tsx` (`ui/src/styles/theme.css`) — three
+  segmented buttons with `aria-pressed`, chosen state carried by word + weight +
+  rule, never tint alone; the sidebar's copy is the compact three words in its foot
+  (beside Logout/Install — browser facts live where the session ends), and the More
+  sheet carries the full card with the resolved answer printed in words.
+- **The one thing that cannot follow a token**: Leaflet writes SVG attributes, not
+  CSS, so `MapPage`'s `circleMarker` colours are read off the document
+  (`getPropertyValue("--map-mt"/"--map-mc")`) once per rebuild and the marker
+  effect depends on `useResolvedTheme()`, so a flip after mount re-reads instead of
+  leaving one theme's markers on the other theme's tiles.
+- Worker and no-build fallbacks follow the **OS**, not the operator's preference:
+  a service worker cannot read a page's `localStorage`, so `sw.js`'s offline 503
+  and `build.rs`'s placeholder page use `@media (prefers-color-scheme: light)`
+  and say so rather than pretending to know the override.
+- `theme-color`/`color-scheme`: two media-tagged `theme-color` metas for the
+  pre-bundle frame, `color-scheme: dark light` so the UA's own controls follow, and
+  the manifest's splash stays one dark value (a PWA has exactly one, and a second
+  manifest is the only way to move it — not worth a second document for one
+  splash screen).
 
 Two more conventions this round settled, both learned from the operator reading the
 real screen at 900 px:

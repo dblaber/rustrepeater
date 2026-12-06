@@ -157,7 +157,7 @@
 /* Pressed (`aria-pressed`) plus a border and a tint: the word is the state. */
 .sc-chip.on {
   color: var(--teal);
-  border-color: rgba(70, 214, 192, 0.45);
+  border-color: var(--accent-line);
   background: var(--teal-soft);
 }
 
@@ -247,7 +247,7 @@
    also carries the words `air decoded`, and the default order puts these rows
    first. A bar on the first cell rather than a border, so it never pairs with
    the row hover's background as a second box would. */
-.sc-air td { background: rgba(70, 214, 192, 0.045); }
+.sc-air td { background: var(--accent-tint-row); }
 .sc-air td:first-child { box-shadow: inset 3px 0 0 var(--teal); }
 
 /* ── the cap ─────────────────────────────────────────────────────────────── */
@@ -322,7 +322,7 @@
 }
 
 .scan-pick .btn.on {
-  border-color: rgba(70, 214, 192, 0.45);
+  border-color: var(--accent-line);
   background: var(--teal-soft);
   color: var(--teal);
 }

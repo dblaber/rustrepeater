@@ -13,7 +13,7 @@
   /* A modal over a long list: the reader should still see that the feed is
      behind this, and the dialog scrolls inside itself so a wide hex dump never
      pushes the close button out of reach. */
-  background: rgba(5, 8, 13, 0.78);
+  background: var(--scrim);
   backdrop-filter: blur(6px);
   padding: 24px 16px;
   overflow: hidden;

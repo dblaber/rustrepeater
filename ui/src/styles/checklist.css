@@ -94,7 +94,7 @@
 }
 
 .fr-row:hover {
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--hover);
 }
 
 .fr-row:active {
@@ -118,7 +118,7 @@
 
 .fr-step.done .fr-n {
   color: var(--teal);
-  border-color: rgba(70, 214, 192, 0.45);
+  border-color: var(--accent-line);
   background: var(--teal-soft);
 }
 

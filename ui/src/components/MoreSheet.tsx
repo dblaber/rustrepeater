@@ -4,6 +4,7 @@ import type { Route } from "../router";
 import { NAV } from "../nav";
 import { RunControls } from "./RunControls";
 import { InstallApp, Logout } from "./InstallApp";
+import { ThemePicker } from "./ThemePicker";
 import { useToken } from "../context/TokenContext";
 import { useMedia } from "../hooks/useMedia";
 
@@ -97,6 +98,10 @@ export function MoreSheet({
           </nav>
 
           {phone ? <RunControls onQueued={onClose} destructive /> : null}
+          <div className="sheet-sep" role="presentation" />
+          {/* The theme belongs to this browser, like the credential: both are
+              session facts and both live where the session can end. */}
+          <ThemePicker onPicked={onClose} />
           <div className="sheet-sep" role="presentation" />
           <InstallApp variant="sheet" />
           <div className="sheet-foot">

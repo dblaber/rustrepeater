@@ -60,7 +60,7 @@
   text-transform: uppercase;
 }
 
-.snoop-state.live { color: var(--teal); border-color: rgba(70, 214, 192, 0.35); }
+.snoop-state.live { color: var(--teal); border-color: var(--accent-line); }
 
 .snoop-dot {
   width: 9px;
@@ -240,7 +240,7 @@
 .snoop-open { cursor: pointer; }
 
 .snoop-open:hover,
-.snoop-open:focus-visible { background: rgba(255, 255, 255, 0.035); }
+.snoop-open:focus-visible { background: var(--hover); }
 
 .snoop-cta {
   margin-left: auto;
