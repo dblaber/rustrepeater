@@ -3603,6 +3603,91 @@ fn advert_copied_by(f: &rr_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String>
         .collect()
 }
 
+/// Relay a **direct-routed TRACE** through this radio (audit gap 28).
+///
+/// The one direct frame MeshCore forwards: `Mesh::onRecvPacket` handles it
+/// before the general direct path (`mc:src/Mesh.cpp:42-68`), and only when our
+/// hash is in the trace's collected path — the test `relay_trace` makes. `own`
+/// is our identity's path prefix, the value `[mc_relay] path_hash` derives,
+/// because a trace names its hops by public-key prefix (fact 29).
+///
+/// The delay is upstream's own: `getDirectRetransmitDelay` in every shipped
+/// build is `airtime × direct_tx_delay_factor` rolled over `nextInt(0, 5t+1)`
+/// (`mc:examples/simple_repeater/MyMesh.cpp:551-554`), the grid shape
+/// `forward_delay` already draws for floods.
+#[allow(clippy::too_many_arguments)]
+fn mc_trace_relay(
+    cfg: &Config,
+    run: &mut Run,
+    slot: usize,
+    snr4: Option<i8>,
+    f: &rr_meshcore::Frame<'_>,
+    frame: &[u8],
+    own: &[u8; 3],
+    sink: Option<&server::Shared>,
+) {
+    // `NotOurs` is the normal case — every node a trace crossed hears it — so it
+    // is not an error and gets no counter. A full path is different: the trace
+    // could be joined and cannot be, which is worth counting.
+    let copy = match rr_meshcore::relay::relay_trace(frame, own, snr4) {
+        rr_meshcore::relay::TraceRelay::Reforward(bytes) => bytes,
+        rr_meshcore::relay::TraceRelay::PathFull => {
+            run.stats.mc_fwd_drop += 1;
+            emit(sink, "tx-mc", "    mc trace skip: path full".to_string());
+            return;
+        }
+        rr_meshcore::relay::TraceRelay::NotOurs | rr_meshcore::relay::TraceRelay::TooShort => {
+            return
+        }
+    };
+    let now = Instant::now();
+    let mut sent = 0u32;
+    for eg in cfg.mc_egress_slots(slot) {
+        let spec = cfg.slot_radio_spec(cfg.scan_plan()[eg]);
+        let airtime = airtime_of(&spec, copy.len());
+        if !run.budgets.try_consume(eg, airtime, now) {
+            run.stats.budget_drops += 1;
+            continue;
+        }
+        let delay = cfg
+            .mc_relay
+            .forward_delay(airtime, cfg.relay.backoff_ms.unwrap_or(200));
+        run.queue.push(TxItem {
+            priority: Priority::Relay,
+            frame: copy.clone(),
+            airtime,
+            not_before: now + delay,
+            slot: eg,
+            mt_from: None,
+            mt_id: None,
+            snr4,
+            // No hop field to compare, and `mt_from` is None, so a Meshtastic
+            // upgrade can never match it.
+            hops: None,
+            redraw: false,
+        });
+        sent += 1;
+        run.stats.mc_fwd += 1;
+        emit(
+            sink,
+            "tx-mc",
+            format!(
+                "    mc trace {} -> slot {} len={} hops={} stamp={} delay={:?} airtime={:?}",
+                f.type_name(),
+                cfg.scan_plan()[eg].name,
+                copy.len(),
+                f.path_hops() + 1,
+                fmt_path_hash(own),
+                delay,
+                airtime
+            ),
+        );
+    }
+    if sent == 0 {
+        run.stats.mc_fwd_drop += 1;
+    }
+}
+
 fn handle_mc(ev: RxEv, run: &mut Run) {
     let RxEv {
         cfg,
@@ -3866,7 +3951,20 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             note_frame_cursor(run, &mc_id(key), seq, None, mc_pos);
         }
     }
-    if monitor || !cfg.mc_relay.enabled || !f.is_flood() {
+    if monitor || !cfg.mc_relay.enabled {
+        return;
+    }
+    // A **direct**-routed TRACE is the one direct frame MeshCore forwards
+    // (`mc:src/Mesh.cpp:42-68`): our hash in its collected path means the trace
+    // runs through us, and a repeater appends the level it heard. Every other
+    // direct frame still stops here — the flood gate below is the only forward
+    // path they have (gap 28).
+    if !f.is_flood() {
+        // Copied out, not borrowed: the array is `Copy`, and holding a borrow of
+        // `run` across the call would collide with the `&mut` it needs.
+        if let Some(own) = run.own_path_hash {
+            mc_trace_relay(cfg, run, slot, snr4, &f, frame, &own, sink);
+        }
         return;
     }
     // Opt-in flood forwarding: never past max_hops, never a path that already

@@ -972,6 +972,101 @@ pub mod relay {
         append_path(raw, f.path_hash_size as usize, own)
     }
 
+    /// What a repeater's copy of a **direct-routed TRACE** carries
+    /// (`mc:src/Mesh.cpp:42-68`, audit gap 28).
+    ///
+    /// This is not the flood stamp. A TRACE appends an **SNR, not a hash**
+    /// (`:61` — "append SNR (Not hash!)"), because a trace's `path` is the level
+    /// list its destination reads back, not an identity list. It is also not
+    /// `sendDirect`'s layout (`:698-706` appends to the *payload* and zeroes
+    /// `path_len`): that is the originator's job. A relay appends to `path[]` in
+    /// place, keeping the `path_len` slot and moving only its count.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TraceRelay {
+        /// Our copy, ready to transmit.
+        Reforward(Vec<u8>),
+        /// Our hash is not in the collected path: the trace does not run through
+        /// us, and a repeater that answers anyway invents a hop.
+        NotOurs,
+        /// Parsed, but too short for `trace_tag | auth_code | flags`.
+        TooShort,
+        /// The collected path is already at `MAX_PATH_SIZE` (64, `Packet.h:49`).
+        /// Upstream's guard is `path_len < MAX_PATH_SIZE` (`:43`) — a full array
+        /// is a trace we cannot join, never one we truncate.
+        PathFull,
+    }
+
+    impl<'a> Frame<'a> {
+        /// Whether a direct-routed TRACE's collected `path` already names us —
+        /// the test upstream makes with `self_id.isHashMatch(path,
+        /// getPathHashSize())` (`mc:src/Mesh.cpp:58` compares the entry against
+        /// our public key's prefix, which is `own`).
+        fn trace_names_me(&self, own: &[u8]) -> bool {
+            let entry = self.path_hash_size as usize;
+            own.len() >= entry
+                && self.path.len().is_multiple_of(entry)
+                && self.path.chunks(entry).any(|e| e == &own[..entry])
+        }
+    }
+
+    /// Relay a direct-routed TRACE the way a MeshCore repeater does
+    /// (`mc:src/Mesh.cpp:42-68`): if our hash sits in the collected path, append
+    /// the quarter-dB SNR this frame arrived with and return the copy.
+    ///
+    /// `own` is our path hash — the same public-key prefix `[mc_relay]
+    /// path_hash` derives — and `snr4` is the measured level in quarter-dB,
+    /// the encoding `pkt->getSNR()*4` produces (`Packet.h:92`). An
+    /// **unmeasurable** level returns [`TraceRelay::NotOurs`]: there is no byte
+    /// to append, and writing a fabricated one would put a level on the
+    /// destination's trace that nobody measured.
+    ///
+    /// The transmit delay is the caller's. Upstream asks
+    /// `getDirectRetransmitDelay`, whose base returns **0** but whose shipped
+    /// builds override as `airtime × direct_tx_delay_factor` rolled over
+    /// `nextInt(0, 5t+1)` (`mc:examples/simple_repeater/MyMesh.cpp:551-554`).
+    pub fn relay_trace(raw: &[u8], own: &[u8], snr4: Option<i8>) -> TraceRelay {
+        let Some(f) = Frame::parse(raw) else {
+            return TraceRelay::NotOurs;
+        };
+        // Upstream only reaches the TRACE arm for `isRouteDirect()`, and
+        // `sendFlood` refuses TRACE outright (`mc:src/Mesh.cpp:638-641`), so a
+        // flood TRACE is not ours to relay.
+        if f.payload_type() != crate::PT_TRACE || !f.is_direct() {
+            return TraceRelay::NotOurs;
+        }
+        // trace_tag(4) | auth_code(4) | flags(1), then the levels.
+        if f.payload.len() < 9 {
+            return TraceRelay::TooShort;
+        }
+        if !f.trace_names_me(own) {
+            return TraceRelay::NotOurs;
+        }
+        let Some(q4) = snr4 else {
+            return TraceRelay::NotOurs;
+        };
+        // 63 entries is the last count a 6-bit field can spell (`path_len & 63`),
+        // and the array is 64 bytes — so the limit to hold is
+        // `path_hops() + 1 > 63`, not the array's length. Wrapping the count
+        // instead writes `path_len` 0x40, which a peer reads as size 2 / count 0:
+        // a trace that silently loses every hop.
+        if f.path_hops() + 1 > 63 || f.path.len() + 1 > MAX_PATH_BYTES {
+            return TraceRelay::PathFull;
+        }
+        let mut out = Vec::with_capacity(raw.len() + 1);
+        out.push(f.header);
+        if let Some(t) = f.transport {
+            out.extend_from_slice(&t[0].to_le_bytes());
+            out.extend_from_slice(&t[1].to_le_bytes());
+        }
+        // `path[path_len++] = (int8_t)(getSNR()*4)`: appended after the entries
+        // already there, with the hash_size bits kept and only the count moved.
+        out.push(((f.path_hash_size - 1) << 6) | (f.path_hops() as u8 + 1));
+        out.extend_from_slice(f.path);
+        out.push(q4 as u8);
+        out.extend_from_slice(f.payload);
+        TraceRelay::Reforward(out)
+    }
+
     /// MeshCore node ids are a prefix of the advertiser's public key
     /// (`Identity::copyHashTo`: "hash is just prefix of pub_key"); clients
     /// show six hex digits, so that is what we display.
