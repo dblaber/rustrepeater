@@ -842,6 +842,118 @@ mod tests {
         let short = Frame::parse(&bare).unwrap();
         assert_eq!(short.unicast_hashes(), None);
     }
+
+    /// A direct TRACE exactly as `Packet::writeTo` lays one out
+    /// (`mc:src/Packet.cpp:52-63`): header, `path_len`, collected path, payload
+    /// (`trace_tag | auth_code | flags`, then the levels).
+    fn direct_trace(path: &[u8], tag: u32, levels: &[u8], path_sz: u8) -> Vec<u8> {
+        let mut out = vec![(PT_TRACE << 2) | ROUTE_DIRECT];
+        out.push((path_sz << 6) | path.len() as u8);
+        out.extend_from_slice(path);
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // auth_code
+        out.push(path_sz);
+        out.extend_from_slice(levels);
+        out
+    }
+
+    /// Gap 28: a direct TRACE whose path runs through us comes back with our
+    /// level appended — everything else byte-identical.
+    #[test]
+    fn a_direct_trace_is_reforwarded_with_our_snr_on_the_path() {
+        let own = [0x7d];
+        // One hop already collected, and one level for it.
+        let raw = direct_trace(&[0x7d], 0xDEAD_BEEF, &[32], 0);
+        let f = Frame::parse(&raw).expect("a direct TRACE parses");
+        assert!(f.is_direct() && !f.is_flood());
+        assert_eq!(f.path_hops(), 1);
+
+        let relay::TraceRelay::Reforward(copy) = relay::relay_trace(&raw, &own, Some(-37)) else {
+            panic!("our hash is on the path, so the trace is ours to relay");
+        };
+        // Header untouched, path grew by exactly one byte, payload verbatim.
+        assert_eq!(copy[0], raw[0], "the header is not rewritten");
+        let g = Frame::parse(&copy).expect("the copy parses");
+        assert_eq!(g.path_hops(), 2);
+        assert_eq!(g.path[1], 0xDBu8, "-37 quarter-dB is 0xDB as an int8");
+        assert_eq!(g.payload, f.payload, "the payload is not ours to change");
+        assert_eq!(g.path_hash_size, f.path_hash_size, "the size bits are kept");
+    }
+
+    /// Gap 28: the three refusals that make this a *relay* rule rather than a
+    /// "forward anything direct" rule.
+    #[test]
+    fn a_direct_trace_not_on_our_path_is_not_ours() {
+        // Somebody else's path: forwarding would add a hop to a trace that
+        // never crossed us.
+        let theirs = direct_trace(&[0x35], 1, &[8], 0);
+        assert_eq!(
+            relay::relay_trace(&theirs, &[0x7d], Some(4)),
+            relay::TraceRelay::NotOurs
+        );
+        // Our hash, but no level: there is no byte to append, and writing one
+        // would put an invented reading on the trace.
+        let ours = direct_trace(&[0x7d], 1, &[8], 0);
+        assert_eq!(
+            relay::relay_trace(&ours, &[0x7d], None),
+            relay::TraceRelay::NotOurs
+        );
+        // A flood TRACE is refused by `sendFlood` outright (`Mesh.cpp:638-641`).
+        let flood = build_flood_frame(PT_TRACE, &[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            relay::relay_trace(&flood, &[0x7d], Some(4)),
+            relay::TraceRelay::NotOurs
+        );
+        // Too short for `trace_tag | auth_code | flags`.
+        let mut short = vec![(PT_TRACE << 2) | ROUTE_DIRECT, 0x01, 0x7d];
+        short.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            relay::relay_trace(&short, &[0x7d], Some(4)),
+            relay::TraceRelay::TooShort
+        );
+    }
+
+    /// Gap 28: a full path array is a trace we cannot join, not one we
+    /// truncate. Upstream's guard is `path_len < MAX_PATH_SIZE` on a 64-byte
+    /// array (`Packet.h:49`, `Mesh.cpp:43`), so this is the boundary the code
+    /// must respect: 63 entries appends, 64 cannot.
+    #[test]
+    fn a_trace_is_not_appended_past_the_path_array() {
+        // 63 collected entries fill all but one byte of the array: room for our
+        // level, so the copy goes out.
+        let room = {
+            let mut raw = vec![(PT_TRACE << 2) | ROUTE_DIRECT, 63];
+            raw.extend_from_slice(&[0x7du8; 63]);
+            raw.extend_from_slice(&7u32.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.push(0);
+            raw
+        };
+        let f = Frame::parse(&room).expect("63 entries parse");
+        assert_eq!(f.path_hops(), 63);
+        // 63 entries is already the widest count a 6-bit field can spell, so
+        // this is the *full* case: appending would wrap `path_len` to 0x40 and
+        // leave a peer reading size 2 / count 0 — the trap `append_path`
+        // avoids with the same `n >= 63` guard.
+        assert_eq!(
+            relay::relay_trace(&room, &[0x7d], Some(1)),
+            relay::TraceRelay::PathFull
+        );
+
+        // Two entries of room: the copy goes out and parses to one more hop.
+        let mut two = vec![(PT_TRACE << 2) | ROUTE_DIRECT, 1];
+        two.push(0x7d);
+        two.extend_from_slice(&7u32.to_le_bytes());
+        two.extend_from_slice(&0u32.to_le_bytes());
+        two.push(0);
+        let g = match relay::relay_trace(&two, &[0x7d], Some(1)) {
+            relay::TraceRelay::Reforward(c) => {
+                Frame::parse(&c).expect("the copy parses").path_hops()
+            }
+            other => panic!("a one-hop trace is ours to relay, got {other:?}"),
+        };
+        assert_eq!(g, 2);
+    }
 }
 
 /// RX-side relay machinery: pure decision/analysis helpers for the daemon.

@@ -5793,6 +5793,7 @@ mod tests {
         let tag = "rr-same-slot";
         let key = dir.join(format!("{tag}.key"));
         let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&state);
         // A seed we know, so the expected stamp is known before the run starts.
@@ -5802,7 +5803,6 @@ mod tests {
         )
         .expect("write the identity");
         let key_s = key.to_string_lossy().into_owned();
-        let state_s = state.to_string_lossy().into_owned();
         let (keys, created) = advertise::load_or_create_keys(&key).expect("load the identity");
         assert!(!created, "a seed file we wrote is loaded, not replaced");
 
@@ -5941,6 +5941,7 @@ path = "{state_s}"
         let tag = "rr-identity-view";
         let key = dir.join(format!("{tag}.key"));
         let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&state);
         std::fs::write(
@@ -5949,7 +5950,6 @@ path = "{state_s}"
         )
         .expect("write the identity");
         let key_s = key.to_string_lossy().into_owned();
-        let state_s = state.to_string_lossy().into_owned();
 
         let cfg: Config = toml::from_str(&format!(
             r#"
@@ -7035,8 +7035,8 @@ precision_bits = 32
         let tag = "position-state-sim";
         let dir = std::env::temp_dir();
         let state = dir.join(format!("{tag}.json"));
-        let _ = std::fs::remove_file(&state);
         let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
 
         let cfg: Config = toml::from_str(&format!(
             r#"
@@ -8288,6 +8288,137 @@ path = "{state_s}"
         run.join()
             .expect("the scan loop")
             .expect("the scan loop ran cleanly to the stop request");
+        std::fs::remove_file(&state).ok();
+    }
+
+    /// Gap 28 through the **scan loop**: a direct TRACE whose collected path
+    /// names us arrives on the simulated board and leaves with our level
+    /// appended — where before it was dropped at the flood-only gate and the
+    /// trace died at this door.
+    #[test]
+    fn the_scan_loop_reforwards_a_direct_trace_that_names_us() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-trace-direct";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let key_s = key.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        std::fs::write(
+            &key,
+            rr_meshcore::identity::format_seed_file(&[7u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        let (keys, _) = advertise::load_or_create_keys(&key).expect("load the identity");
+        // The hash a peer sees is our public-key prefix — the same byte
+        // `path_hash = "auto"` derives, so the trace can name us.
+        let own = keys.path_hash();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-trace-mc"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 4000
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+adverts = false
+
+# `path_hash = "auto"` derives from this identity, so the validator requires it
+# (fact 29). One advert reaches the sim air; this test ignores it.
+[mc_advertise]
+enabled = true
+name = "sim trace bench"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        // The `[mc_advertise]` row puts one advert on the air; waiting for it
+        // keeps our injected frame from landing while the board is deaf in TX.
+        assert!(
+            until(
+                &mut || air.aired(0).iter().any(|f| rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT))
+            ),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        // A direct TRACE carrying our hash in its one collected entry, with one
+        // level for that hop. `Packet::writeTo` order in `direct_trace`.
+        let mut trace = vec![(rr_meshcore::PT_TRACE << 2) | 0x02u8, 0x01, own[0]];
+        trace.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // trace_tag
+        trace.extend_from_slice(&0u32.to_le_bytes()); // auth_code
+        trace.push(0); // flags: path_sz 0
+        trace.push(40); // the level already collected
+        assert!(air.inject_as(0, &trace, MC_AIRFRAME), "node 0 is not open");
+
+        let aired = until(|| {
+            air.aired(0).iter().any(|f| {
+                rr_meshcore::Frame::parse(f).is_some_and(|p| {
+                    p.payload_type() == rr_meshcore::PT_TRACE && p.is_direct() && p.path_hops() == 2
+                })
+            })
+        });
+        let copies: Vec<_> = air
+            .aired(0)
+            .into_iter()
+            .filter(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_TRACE)
+            })
+            .collect();
+        assert!(
+            aired,
+            "no direct trace was reforwarded; every airing was {:?}",
+            air.aired(0)
+                .iter()
+                .map(|f| f.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        // Our level is on the path, and it is the sentinel-free byte we measured
+        // nothing for — so the exact value is whatever the run heard, which this
+        // test cannot predict. Only its presence is ours to assert.
+        let copy = rr_meshcore::Frame::parse(&copies[0]).expect("the copy parses");
+        assert_eq!(copy.path.len(), 2, "one entry gained, nothing else");
+        assert_eq!(copy.path[0], own[0], "the hop that named us survives");
+
+        stop.request();
+        run.join().expect("the scan loop").expect("clean stop");
         std::fs::remove_file(&state).ok();
     }
 }
