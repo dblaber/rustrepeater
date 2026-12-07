@@ -43,12 +43,13 @@ impl SeenCache {
 
     /// As [`Self::check_and_record`], with an explicit wall-clock stamp so
     /// persisted state survives process restarts.
-
+    ///
     /// A `ttl` of zero never expires a row: while the ring holds the `(from,
     /// id)` it is a dupe, which is firmware's behaviour (see the module doc).
     pub fn check_and_record_unix(&mut self, from: u32, id: u32, now: Instant, unix: u64) -> bool {
         for e in &self.ring {
-            if e.from == from && e.id == id
+            if e.from == from
+                && e.id == id
                 && (self.ttl.is_zero() || now.duration_since(e.at) <= self.ttl)
             {
                 return false;

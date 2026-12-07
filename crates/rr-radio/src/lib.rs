@@ -429,6 +429,16 @@ pub struct TxReport {
     pub irq_after: u16,
 }
 
+/// One LoRa frame's byte ceiling. Firmware caps a whole frame at
+/// `MAX_LORA_PAYLOAD_LEN` 255 (`fw:src/mesh/RadioInterface.h:21`, enforced at
+/// `fw:src/mesh/Router.cpp:1305` and re-clamped at the radio in
+/// `fw:src/mesh/RadioInterface.cpp:1598`), and MeshCore's `MAX_TRANS_UNIT` is
+/// the same 255 (`mc:src/MeshCore.h:23`). The SX1262 length byte is a `u8`: a
+/// longer frame wrapped mod 256 and put a truncated lie on air — a frame whose
+/// header describes a different packet, with the duty budget charged for the
+/// wrong airtime. `tx_frame` refuses it instead, before touching the radio.
+pub const MAX_FRAME_LEN: usize = 255;
+
 pub fn tx_frame(
     radio: &mut Radio,
     irq_pin: Pin,
@@ -436,6 +446,15 @@ pub fn tx_frame(
     frame: &[u8],
     airtime: Duration,
 ) -> Result<TxReport> {
+    // The ceiling first, before any command reaches the chip: a frame over 255
+    // bytes must never become a wrapped `set_payload_len` (see the constant).
+    if frame.len() > MAX_FRAME_LEN {
+        anyhow::bail!(
+            "frame of {} bytes exceeds the {}-byte LoRa ceiling (MAX_LORA_PAYLOAD_LEN)",
+            frame.len(),
+            MAX_FRAME_LEN
+        );
+    }
     // Leave RX first, every time, before touching any TX setting. SetTx is only
     // valid from STBY_RC/STBY_XOSC (§1.3: mode bits), and this clone reports no
     // TxDone to tell us the burst never happened (§1.3-16) — a caller that was

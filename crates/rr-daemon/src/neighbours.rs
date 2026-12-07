@@ -941,20 +941,31 @@ impl Store {
         let id = mc_id(key);
         let fresh = self.get(&id).is_none();
         let r = self.touch(&id, PROTO_MC, now);
-        r.base.kind = Some(rr_meshcore::relay::adv_type_name(a.adv_type).to_string());
-        // A name is a claim (fact 19/23): the signature is not verified here, so
-        // this is "what this node announced", and `name_source` says as much.
-        let mut claim = NameClaim::from(a);
-        claim.source = NAME_SOURCE_MC_ADVERT;
-        apply_name(&mut r.base, &mut r.extra, claim);
-        // The coordinates an advert carries under `ADV_LATLON` are **not** written
-        // here: [`Store::note_position`] is the one writer of a position, because
-        // the snoop cursor the advert arrived in — which is what makes the map's
-        // "open that advert" link — does not exist yet at this point in the RX
-        // path. The engine calls it right after the row is pushed.
-        // Strictly newer is the only interesting direction: a peer drops a
-        // re-advert that is not (fact 23), so an older one is not news.
-        if r.extra.advert_ts.is_none_or(|t| a.timestamp >= t) {
+        // Gap 22 — an advert's *claims* are gated together on its timestamp, the
+        // way upstream gates them (`mc:src/helpers/BaseChatMesh.cpp:133-136`:
+        // `timestamp <= last_advert_timestamp` returns before the name, type and
+        // latlon are copied, calling an equal-or-older advert a possible replay
+        // attack). The previous shape wrote `kind` and the name first and only
+        // then compared timestamps, so a replay of an old advert renamed a node
+        // back to its old name while printing a newer `advert_ts` beside it — the
+        // row claiming both that it was current and the stale text.
+        //
+        // Strictly newer, not `>=`: MeshCore requires a re-advert to be newer
+        // because a node never re-sends an identical one (fact 23), so an equal
+        // stamp is a copy, not an update.
+        //
+        // What is *not* gated is what this radio measured for itself — the hear
+        // counters, RSSI/SNR, hop count, `last_seen` — those are our hearing, not
+        // the peer's claim, and a replayed frame is still a frame we heard.
+        let current = r.extra.advert_ts.is_none_or(|t| a.timestamp > t);
+        if current {
+            r.base.kind = Some(rr_meshcore::relay::adv_type_name(a.adv_type).to_string());
+            // A name is a claim (fact 19/23): the signature is not verified here,
+            // so this is "what this node announced", and `name_source` says as
+            // much.
+            let mut claim = NameClaim::from(a);
+            claim.source = NAME_SOURCE_MC_ADVERT;
+            apply_name(&mut r.base, &mut r.extra, claim);
             r.extra.advert_ts = Some(a.timestamp);
         }
         note_signal(r, rssi, snr4);
@@ -1601,6 +1612,18 @@ mod tests {
         }
     }
 
+    /// As [`advert`], with the advert's own timestamp. A test that gives one
+    /// node *more than one* advert needs these to increase: a MeshCore node never
+    /// re-sends an identical advert, so an equal-or-older stamp is a replay and
+    /// its claims are dropped (gap 22). A fixture that wants a second advert to
+    /// be believed has to ask for one that is actually newer.
+    fn advert_at(name: &str, adv_type: u8, timestamp: u32) -> rr_meshcore::relay::Advert {
+        rr_meshcore::relay::Advert {
+            timestamp,
+            ..advert(name, adv_type)
+        }
+    }
+
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())
             .step_by(2)
@@ -1879,10 +1902,13 @@ mod tests {
         assert_eq!(row.base.name.as_deref(), Some("Bench"));
         assert_eq!(row.extra.short_name.as_deref(), Some("BCH2"));
 
-        // MeshCore side: an advert with no name must not clear one either.
+        // MeshCore side: an advert with no name must not clear one either. The
+        // stamps increase, because that is the only way a second advert from one
+        // node is a real re-advert rather than a replay (gap 22) — a fixture that
+        // reused one timestamp would be testing the replay gate, not the name.
         store.note_mc_advert(
             "b40142",
-            &advert("Corruptedstack Rep", 2),
+            &advert_at("Corruptedstack Rep", 2, 1_000),
             Some(-71),
             Some(28),
             Some(0),
@@ -1890,7 +1916,7 @@ mod tests {
         );
         store.note_mc_advert(
             "b40142",
-            &advert("   ", 2),
+            &advert_at("   ", 2, 1_001),
             Some(-70),
             Some(28),
             Some(0),
@@ -1902,7 +1928,7 @@ mod tests {
         );
         store.note_mc_advert(
             "b40142",
-            &advert("New Name", 2),
+            &advert_at("New Name", 2, 1_002),
             Some(-70),
             Some(28),
             Some(0),
@@ -1912,6 +1938,33 @@ mod tests {
             store.get("mc:b40142").unwrap().name.as_deref(),
             Some("New Name"),
             "a node that renames itself has said so"
+        );
+        // …and a *replay* of the old advert does not rename it back (gap 22).
+        // Upstream calls that a possible replay attack and returns before it
+        // touches the name (`mc:src/helpers/BaseChatMesh.cpp:133-136`).
+        store.note_mc_advert(
+            "b40142",
+            &advert_at("Corruptedstack Rep", 2, 1_001),
+            Some(-60),
+            Some(30),
+            Some(0),
+            400,
+        );
+        let row = store.get("mc:b40142").unwrap();
+        assert_eq!(
+            row.name.as_deref(),
+            Some("New Name"),
+            "an older advert's claims are dropped, not applied then rolled back"
+        );
+        assert_eq!(
+            row.rssi,
+            Some(-60),
+            "what we measured for ourselves is kept"
+        );
+        assert_eq!(
+            row_of(&store, "b40142").unwrap().extra.advert_ts,
+            Some(1_002),
+            "the stamp stays the newest one we believed"
         );
     }
 

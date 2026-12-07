@@ -2825,14 +2825,20 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         // these bytes, so a gateway that holds no key can still uplink the air
         // it hears, and cannot leak a plaintext it never had.
         heard_bytes = Some(ct.to_vec());
+        // `encrypt_channel` is the CTR keystream, so it answers both ways:
+        // here it is the opened **`Data` message**, and `data_decode` then
+        // splits it into the port number and that port's own payload. Both
+        // are kept, because they are two different things to two different
+        // consumers: the MQTT uplink carries the payload the way firmware's
+        // `decoded_payload` does, and the packet viewer needs the whole
+        // `Data` to read `portnum`, `want_ack` and `source` from it.
+        //
+        // `data_decode` is also the shape check on *both* paths below, which
+        // is load-bearing even for the hash-matched one: the channel hash is
+        // one byte, so a stranger's key collides on it 1 time in 256, and the
+        // only thing between that collision and a "decoded" claim is whether
+        // the keystream XOR produced a plausible `Data`.
         let open = |k: &crate::config::MtKey| {
-            // `encrypt_channel` is the CTR keystream, so it answers both ways:
-            // here it is the opened **`Data` message**, and `data_decode` then
-            // splits it into the port number and that port's own payload. Both
-            // are kept, because they are two different things to two different
-            // consumers: the MQTT uplink carries the payload the way firmware's
-            // `decoded_payload` does, and the packet viewer needs the whole
-            // `Data` to read `portnum`, `want_ack` and `source` from it.
             let data = encrypt_channel(&k.psk, h.from, h.id, ct);
             data_decode(&data).map(|(portnum, payload)| (portnum, payload, data))
         };

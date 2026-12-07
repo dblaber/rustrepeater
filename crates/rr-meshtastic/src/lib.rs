@@ -228,7 +228,7 @@ pub mod meshtastic {
                             | (hop_start << 5);
                         let mut f = [0u8; 16];
                         f[0..4].copy_from_slice(&BROADCAST.to_le_bytes());
-                        f[4..8].copy_from_slice(&0xDE_AD_BEEFu32.to_le_bytes());
+                        f[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
                         f[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
                         f[12] = flags;
                         f[13] = 0x52;
@@ -468,8 +468,18 @@ pub mod meshtastic {
 
         /// Minimal `mesh.proto.Data` decoder for decryption validation:
         /// reads top-level varint/bytes fields; returns `Some((portnum,
-        /// payload))` when field 1 (portnum) parses, `None` when the buffer
-        /// is not a plausible Data message (wrong key check).
+        /// payload))` when field 1 (portnum) parses to a **non-zero** value,
+        /// `None` when the buffer is not a plausible Data message (wrong key
+        /// check).
+        ///
+        /// The zero is part of the key check, not a nicety (gap 16). proto3
+        /// does not serialise a default-valued scalar, so a real frame never
+        /// carries `portnum = 0` on the wire — `UNKNOWN_APP` is 0 precisely so
+        /// it is the *absent* case (`fw:src/mesh/generated/meshtastic/portnums.pb.h:30`,
+        /// "This must be 0, because it is documented in IMeshService.aidl to be
+        /// so"). A buffer that decodes to `0x08 0x00` is therefore garbage that
+        /// happened to look like a tag, and calling it a successful open would
+        /// report a frame this key did not open as decoded text.
         pub fn data_decode(buf: &[u8]) -> Option<(u32, Vec<u8>)> {
             let mut portnum = None;
             let mut payload = Vec::new();
@@ -504,7 +514,8 @@ pub mod meshtastic {
                     _ => return None,
                 }
             }
-            portnum.map(|p| (p, payload))
+            // Gap 16: `Some((0, _))` is not an open. See the doc above.
+            portnum.filter(|p| *p != 0).map(|p| (p, payload))
         }
 
         fn varint(mut b: &[u8]) -> Option<(u64, usize)> {
@@ -655,6 +666,23 @@ pub mod meshtastic {
                 let enc = data_packet(1, b"hello");
                 assert_eq!(data_decode(&enc), Some((1, b"hello".to_vec())));
                 assert_eq!(data_decode(&[0xFF, 0xFF, 0xFF]), None);
+            }
+
+            /// Gap 16. `UNKNOWN_APP` is 0 so that proto3 omits it, which means a
+            /// wire `Data` that spells `portnum = 0` explicitly is not a frame —
+            /// it is random bytes that happened to start with a plausible tag.
+            /// That is exactly what a wrong key's keystream produces 1 time in
+            /// 256, and calling it a decode would put a plaintext on the snoop
+            /// feed that nobody encrypted.
+            #[test]
+            fn an_explicit_portnum_zero_is_not_a_decode() {
+                assert_eq!(data_decode(&[0x08, 0x00]), None);
+                // …and the same field with a real port number still parses, so
+                // this is the zero being refused, not the tag.
+                assert_eq!(data_decode(&[0x08, 0x01]), Some((1, Vec::new())));
+                // `portnum` absent entirely is not a decode either: there is no
+                // port to name, and no shape evidence to claim a key opened it.
+                assert_eq!(data_decode(&[0x12, 0x02, b'h', b'i']), None);
             }
 
             #[test]
