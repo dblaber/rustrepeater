@@ -47,9 +47,9 @@ Every real gap is in one of three places:
    gap 12 (both hash bytes in the row, the log line and the viewer). What is left
    is AEAD (10) and the responder gaps.
 
-**State as of 2026-12-07, after gaps 13, 27 and 28: 22 of the 29 landed** (1–9,
-12, 14–20, 22, 25, 27, 28), one kept deliberate (21), 6 open (10, 11, 23, 24, 26,
-29). Every row below carries its own status; *landed* means the code and the
+**State as of 2026-12-07, after gaps 13, 24, 26, 27, 28 and 29: 24 of the 29
+landed** (1–9, 12–20, 22, 24, 25, 27, 28, 29), one kept deliberate (21), 4 open
+(10, 11, 23, 26). Every row below carries its own status; *landed* means the code and the
 grade named in that row exist and pass (`cargo test --workspace`, 19 suites),
 with the commit named. Three grades have a half still un-run, and say so in the
 row: gap 4's and gap 15's *sim* shapes and gap 3's *live* witness. P0 and P1 are
@@ -213,7 +213,7 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — thirteen landed, one kept deliberate, six open (the coverage block)
+### P2 — fifteen landed, one kept deliberate, four open (the coverage block)
 
 | # | Gap | Severity | Effort | Grade | Status |
 |---|---|---|---|---|---|
@@ -233,7 +233,7 @@ policy gaps.
 | 23 | multipart-ACK dedup key differs | trivial, **no operational effect** | **~10 min** if ever | unit: the countdown steps of one multipart ACK batch hash alike | **open, and the original row was wrong about upstream** — corrected 2026-12-07. The real asymmetry is narrow: `Mesh::routeRecvPacket` builds a tmp packet with `tmp.header = pkt->header` (type stays `MULTIPART`, `mc:src/Mesh.cpp:307`) and `tmp.payload = &pkt->payload[1]`, `payload_len − 1` (`:310-311`), so the `remaining` countdown in `payload[0]` is **excluded** from the hash and the 3→2→1 steps of one batch are one `wasSeen` entry — not "a multipart ACK and its plain ACK share one hash" (the plain ACK is `PAYLOAD_TYPE_ACK` in the header, `createAck` at `:561-567`, a different type byte, so it never shares a hash with a MULTIPART either). We hash `type ‖ payload` whole, so the countdown is in our key. **Nothing depends on it**: gap 6's gate (`flood_is_forwardable`, `engine.rs:3736`) never forwards MULTIPART, so the only place the key is used on a MULTIPART frame is our own RX ring (`engine.rs:3568`), where three countdown steps arriving as three "new" rows is three honest hearings of three distinct air frames. Implementing the strip changes dedup on frames we refuse to relay — no test would grade a behaviour an operator can see |
 | 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) | **open** — the daemon has no TX path for a frame it did not schedule; the bitfield/`request_id` decode it needs is now landed (`crypto::data_request`) |
 | 25 | `RegionInfo` cannot express `override_slot == -1`; `bw_khz = 62` truncation reaches `slot_time_ms`/airtime | minor | **~1 h** | unit: a `-1` region and a 62.5 kHz row derive the firmware values | **landed** `995ca6f` — `override_slot: i16` with the `OVERRIDE_SLOT_PRESET_HASH` arm (`presets.rs:969,1033`, `the_preset_hash_arm_agrees_with_the_channel_hash_arm`), and `airtime::bw_hz` as the one table that knows 62 means 62 500 Hz (`the_half_khz_bandwidths_are_the_firmware_ones`), which `role::slot_time_ms` divides by |
-| 26 | Meshtastic: a `want_response` NODEINFO_APP addressed to us is never answered | missing feature | **~0.5 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) | **open** — the request half is landed: `crypto::data_request` decodes `want_response`/`request_id`/`reply_id`/`bitfield` (`mesh.pb.h:2621-2631`), and the packet viewer now calls such a frame a request and says we do not answer it. What remains is the TX-path half below |
+| 26 | Meshtastic: a `want_response` NODEINFO_APP addressed to us is never answered | missing feature | **~0.5 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) | **landed** `55138c2` — a unicast signed `User` back to the requester (`nodeinfo::reply_frame`, framed by frame `MeshModule.cpp:264-283`), addressed `to` the requester with its `request_id`, hop limit from `getHopLimitForResponse` (`RoutingModule.cpp:64-80`), per-sender suppression of firmware's 12 h (`NodeInfoModule.cpp:16,38-45`), gated on our node number (`responder::offer`). Graded on a simulated board end to end; **also fixed** the two upstream-format bugs it exposed — `SignedData::meta` hardcoded `request_id`/`reply_id` to 0 and `parse_data` skipped every fixed32, so an id-bearing reply could not verify |
 | 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | unit: a relayed trace comes out with our node id and measured SNR on the array the request's direction names, index-aligned with a padded-hop placeholder | **landed** `573c688` — `ports::RouteDiscovery::with_self_appended` ports `insertUnknownHops`+`appendMyIDandSNR` (`TraceRouteModule.cpp:151-155,371-405`) over the raw quarter-dB `Vec<i32>` wire shape, and `engine::rewrite_trace` re-encrypts with the key that opened the frame — legal because the relay header preserves `from`+`id`, which are the whole CTR nonce. `crypto::data_with_payload` swaps only field 2, so `bitfield`/`request_id`/`dest` survive byte-for-byte and nothing a peer re-decodes changes. A rewrite that would pass the 255-byte ceiling is **refused** and the copy relayed unrewritten (`stats.trace_rewrites_refused`), because a short trace beats a missing one. Substrate also landed: `snr_towards`/`snr_back` were being read as `fixed32` (wire type 5) when firmware writes `repeated int32` packed varints — every real frame decoded to an **empty** SNR list, so the viewer printed `[]`. Now `route_snr` yields `None` for the `INT8_MIN` sentinel and an out-of-range value alike |
 | 28 | MeshCore: a direct-routed TRACE frame whose path runs through us is dropped by the flood-only gate | **fidelity bug** | **~2–3 h** | unit: an SNR is appended at the path's end and the count moves by one, with the 6-bit boundary respected; sim: the scan loop reforwards a trace that names us | **landed** `2d3ce7a` — `relay::relay_trace` ports `Mesh::onRecvPacket`'s TRACE arm (`mc:src/Mesh.cpp:42-68`), which appends an **SNR, not a hash** (`:61`) and only when our prefix is in the collected path. The engine's MC handler routes a non-flood frame naming us to `mc_trace_relay` before the flood gate; every other direct frame still stops there. The boundary is the **6-bit count**, not the 64-byte array: appending at 63 entries would wrap `path_len` to `0x40`, which a peer reads as size 2/count 0 and loses every hop. `sendDirect`'s layout (`:698-706`, payload-append) is the originator's, not a relay's |
 | 29 | MeshCore: a zero-hop CONTROL DISCOVER_REQ is never answered | missing feature | **~0.5 d** | unit + live: a DISCOVER_REQ for repeaters draws a DISCOVER_RESP carrying our public key and the request's tag | **open** — `PT_CONTROL` is named and refused for forwarding (correctly), and nothing parses its sub-types |
@@ -247,8 +247,8 @@ remaining work is comparable to what was quoted.
   correctness bug in the audit.
 - P1: **~4–5 h — closed**, including the two security-shaped gates (3's advert
   signature, 8's RX validation).
-- P2: **~2.5–3.5 d** estimated; **13 of 20 landed** (12, 13–20, 22, 25, 27, 28),
-  **21 kept deliberate**, **6 open** (10, 11, 23, 24, 26, 29). The AEAD item
+- P2: **~2.5–3.5 d** estimated; **15 of 20 landed** (12–20, 22, 24, 25, 27, 28,
+  29), **21 kept deliberate**, **4 open** (10, 11, 23, 26). The AEAD item
   (10) is over half of what remains and is the only open gap that adds a *new
   decode capability*. **Both fidelity bugs are now closed**: a relayed
   Meshtastic trace carries our hop, and a MeshCore trace through us is
@@ -376,7 +376,7 @@ one, and the `request` block names the `request_id` a reply would have to carry.
 What is **not** landed is the other half every one of these needs: a TX path for
 a frame the scan loop did not schedule.
 
-### 26 — Meshtastic NodeInfo reply
+### 26 — Meshtastic NodeInfo reply — **landed**
 
 [confirmed] A `want_response` NODEINFO_APP addressed to us is answered with our
 own `User` protobuf: `NodeInfoModule::handleReceivedProtobuf` +
@@ -455,7 +455,7 @@ frame naming us to `mc_trace_relay` before the flood gate. Its boundary is the
 destination's `onTraceRecv` is an empty virtual on repeaters), which is why it
 landed in hours.
 
-### 29 — MeshCore DISCOVER reply
+### 29 — MeshCore DISCOVER reply — **landed**
 
 [confirmed] Zero-hop CONTROL frames with the high bit set are released to
 `onControlDataRecv` and never forwarded (`mc:src/Mesh.cpp:70-76`). The
