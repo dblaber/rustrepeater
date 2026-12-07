@@ -45,13 +45,14 @@ Every real gap is in one of three places:
    `RESPONSE`/`TXT` addressing half of it landed: a unicast now names both of its
    nodes' hash bytes in the row, the log line and the viewer.
 
-**State as of 2026-12-07: 19 of the 29 landed** (1–9, 12, 14–20, 22, 25), one kept
-deliberate (21), 9 open (10, 11, 13, 23, 24, 26–29). Every row below carries its own
-status; *landed* means the code and the grade named in that row exist and pass
-(`cargo test --workspace`, 19 suites), with the commit named. Three grades have
-a half still un-run, and say so in the row: gap 4's and gap 15's *sim* shapes
-and gap 3's *live* witness. P0 and P1 are closed; the remaining ~5–6 days of
-effort is almost all decode coverage and the responder gaps (24, 26–29).
+**State as of 2026-12-07, after gaps 27 and 28: 21 of the 29 landed** (1–9, 12,
+14–20, 22, 25, 27, 28), one kept deliberate (21), 7 open (10, 11, 13, 23, 24, 26,
+29). Every row below carries its own status; *landed* means the code and the
+grade named in that row exist and pass (`cargo test --workspace`, 19 suites),
+with the commit named. Three grades have a half still un-run, and say so in the
+row: gap 4's and gap 15's *sim* shapes and gap 3's *live* witness. P0 and P1 are
+closed; the remaining ~4½–5½ days of effort is almost all decode coverage and
+the responder gaps (24, 26, 29) — both fidelity bugs are closed.
 
 Nothing found contradicts a verified-hardware fact in AGENTS.md. **Three** of our
 own statements about upstream were wrong and are listed in
@@ -210,7 +211,7 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — ten landed, one kept deliberate, nine open (the coverage block)
+### P2 — twelve landed, one kept deliberate, seven open (the coverage block)
 
 | # | Gap | Severity | Effort | Grade | Status |
 |---|---|---|---|---|---|
@@ -231,8 +232,8 @@ policy gaps.
 | 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) | **open** — the daemon has no TX path for a frame it did not schedule; the bitfield/`request_id` decode it needs is now landed (`crypto::data_request`) |
 | 25 | `RegionInfo` cannot express `override_slot == -1`; `bw_khz = 62` truncation reaches `slot_time_ms`/airtime | minor | **~1 h** | unit: a `-1` region and a 62.5 kHz row derive the firmware values | **landed** `995ca6f` — `override_slot: i16` with the `OVERRIDE_SLOT_PRESET_HASH` arm (`presets.rs:969,1033`, `the_preset_hash_arm_agrees_with_the_channel_hash_arm`), and `airtime::bw_hz` as the one table that knows 62 means 62 500 Hz (`the_half_khz_bandwidths_are_the_firmware_ones`), which `role::slot_time_ms` divides by |
 | 26 | Meshtastic: a `want_response` NODEINFO_APP addressed to us is never answered | missing feature | **~0.5 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) | **open** — the request half is landed: `crypto::data_request` decodes `want_response`/`request_id`/`reply_id`/`bitfield` (`mesh.pb.h:2621-2631`), and the packet viewer now calls such a frame a request and says we do not answer it. What remains is the TX-path half below |
-| 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | unit: a relayed trace comes out with our node id and measured SNR on the array the request's direction names, index-aligned with a padded-hop placeholder | **landed** `@trace` — `ports::RouteDiscovery::with_self_appended` ports `insertUnknownHops`+`appendMyIDandSNR` (`TraceRouteModule.cpp:151-155,371-405`) over the raw quarter-dB `Vec<i32>` wire shape, and `engine::rewrite_trace` re-encrypts with the key that opened the frame — legal because the relay header preserves `from`+`id`, which are the whole CTR nonce. `crypto::data_with_payload` swaps only field 2, so `bitfield`/`request_id`/`dest` survive byte-for-byte and nothing a peer re-decodes changes. A rewrite that would pass the 255-byte ceiling is **refused** and the copy relayed unrewritten (`stats.trace_rewrites_refused`), because a short trace beats a missing one. Substrate also landed: `snr_towards`/`snr_back` were being read as `fixed32` (wire type 5) when firmware writes `repeated int32` packed varints — every real frame decoded to an **empty** SNR list, so the viewer printed `[]`. Now `route_snr` yields `None` for the `INT8_MIN` sentinel and an out-of-range value alike |
-| 28 | MeshCore: a direct-routed TRACE frame whose path runs through us is dropped by the flood-only gate | **fidelity bug** | **~2–3 h** | sim: a TRACE with our hash in its path is retransmitted with our SNR appended | **open** — the forward gate is `f.is_flood()` plus gap 6's type list; a direct-routed frame still stops here |
+| 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | unit: a relayed trace comes out with our node id and measured SNR on the array the request's direction names, index-aligned with a padded-hop placeholder | **landed** `573c688` — `ports::RouteDiscovery::with_self_appended` ports `insertUnknownHops`+`appendMyIDandSNR` (`TraceRouteModule.cpp:151-155,371-405`) over the raw quarter-dB `Vec<i32>` wire shape, and `engine::rewrite_trace` re-encrypts with the key that opened the frame — legal because the relay header preserves `from`+`id`, which are the whole CTR nonce. `crypto::data_with_payload` swaps only field 2, so `bitfield`/`request_id`/`dest` survive byte-for-byte and nothing a peer re-decodes changes. A rewrite that would pass the 255-byte ceiling is **refused** and the copy relayed unrewritten (`stats.trace_rewrites_refused`), because a short trace beats a missing one. Substrate also landed: `snr_towards`/`snr_back` were being read as `fixed32` (wire type 5) when firmware writes `repeated int32` packed varints — every real frame decoded to an **empty** SNR list, so the viewer printed `[]`. Now `route_snr` yields `None` for the `INT8_MIN` sentinel and an out-of-range value alike |
+| 28 | MeshCore: a direct-routed TRACE frame whose path runs through us is dropped by the flood-only gate | **fidelity bug** | **~2–3 h** | unit: an SNR is appended at the path's end and the count moves by one, with the 6-bit boundary respected; sim: the scan loop reforwards a trace that names us | **landed** `2d3ce7a` — `relay::relay_trace` ports `Mesh::onRecvPacket`'s TRACE arm (`mc:src/Mesh.cpp:42-68`), which appends an **SNR, not a hash** (`:61`) and only when our prefix is in the collected path. The engine's MC handler routes a non-flood frame naming us to `mc_trace_relay` before the flood gate; every other direct frame still stops there. The boundary is the **6-bit count**, not the 64-byte array: appending at 63 entries would wrap `path_len` to `0x40`, which a peer reads as size 2/count 0 and loses every hop. `sendDirect`'s layout (`:698-706`, payload-append) is the originator's, not a relay's |
 | 29 | MeshCore: a zero-hop CONTROL DISCOVER_REQ is never answered | missing feature | **~0.5 d** | unit + live: a DISCOVER_REQ for repeaters draws a DISCOVER_RESP carrying our public key and the request's tag | **open** — `PT_CONTROL` is named and refused for forwarding (correctly), and nothing parses its sub-types |
 
 ### Totals
@@ -244,14 +245,15 @@ remaining work is comparable to what was quoted.
   correctness bug in the audit.
 - P1: **~4–5 h — closed**, including the two security-shaped gates (3's advert
   signature, 8's RX validation).
-- P2: **~2.5–3.5 d** estimated; **10 of 20 landed** (12, 14–20, 22, 25), **21 kept
-  deliberate**, **9 open** (10, 11, 13, 23, 24, 26–29). The AEAD item (10) is over
-  half of what remains and is the only open gap that adds a *new decode
-  capability*. The two fidelity bugs (27, 28) are the ones a repeater operator
-  notices first: wrong behaviour in traffic we already relay, not missing
-  features.
-- Beyond the tables: the responder surface (24, 26, 27, 28, 29) is **~2–3 d**
-  and is where a repeater stops being passive — see
+- P2: **~2.5–3.5 d** estimated; **12 of 20 landed** (12, 14–20, 22, 25, 27, 28),
+  **21 kept deliberate**, **7 open** (10, 11, 13, 23, 24, 26, 29). The AEAD item
+  (10) is over half of what remains and is the only open gap that adds a *new
+  decode capability*. **Both fidelity bugs are now closed**: a relayed
+  Meshtastic trace carries our hop, and a MeshCore trace through us is
+  reforwarded with our level instead of dying at our door.
+- Beyond the tables: the responder surface (24, 26, 29) is **~2–3 d** and is
+  where a repeater stops being passive — 27 and 28 needed no responder at all,
+  only a rewrite of the copy each already relayed — see
   [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29).
 
 **Three half-grades stand between "landed" and "proven"**, each named in its
@@ -431,11 +433,25 @@ reply to generate, only the relay. `sendDirect` puts the SNR list *in the
 payload* for TRACE (`mc:src/Mesh.cpp:698-706`) and `sendFlood` refuses TRACE
 outright (`:638-641`).
 
-Our MC gate is flood-only (`crates/rr-daemon/src/engine.rs:3038`), so **a
-TRACE whose path runs through us is dropped and the trace dies at our door**.
-The fix: in the MC relay path, a direct-routed TRACE with our hash in its path
-gets our SNR appended to its payload path list and is retransmitted on the
-same delay grid (contention already modelled for GRP_TXT forwards). ~2–3 h.
+**Landed `2d3ce7a`.** Before it our MC gate was flood-only, so **a TRACE whose
+path ran through us was dropped and the trace died at our door**. Two shapes
+that are easy to conflate, and the difference is the whole fix:
+
+- **A relay appends to `path[]`**, not the payload: `pkt->path[pkt->path_len++]
+  = (int8_t)(getSNR()*4)` (`mc:src/Mesh.cpp:61` — "append SNR (Not hash!)").
+  `sendDirect`'s payload-append (`:698-706`, which zeroes `path_len`) is the
+  *originator's* layout, so copying it from there would corrupt the frame.
+- **The gate is `isHashMatch(path, getPathHashSize())`** (`:58`), not
+  `wasSeen` — a trace that never named us is every node's normal case.
+
+`relay::relay_trace` ports that arm as a pure function (`TraceRelay`:
+`Reforward`/`NotOurs`/`TooShort`/`PathFull`), and the engine sends a non-flood
+frame naming us to `mc_trace_relay` before the flood gate. Its boundary is the
+**6-bit count**, not the array's 64 bytes: appending at 63 entries wraps
+`path_len` to `0x40`, which a peer reads as size 2/count 0 and loses every hop
+— the test at the boundary caught exactly that. No reply path was needed (the
+destination's `onTraceRecv` is an empty virtual on repeaters), which is why it
+landed in hours.
 
 ### 29 — MeshCore DISCOVER reply
 
@@ -460,7 +476,9 @@ same bitfield decode and the same `Data`/`Routing` encoder work as gap 26,
 which is why they are priced together. If `[nodeinfo]` is meant to be *identity
 we advertise* rather than *an address we answer*, the honest cheaper move is to
 say so in the `[nodeinfo]` docs and not build the module — but then gaps 26
-and 27 stay unbuilt too, because they are the same "we are addressable" fact.
+and 26 stay unbuilt too, because they are the same "we are addressable" fact.
+27 and 28 needed no responder — each is a rewrite of a copy already queued for
+relay — which is why they closed ahead of them.
 
 ## Verified correct — do not re-audit
 
