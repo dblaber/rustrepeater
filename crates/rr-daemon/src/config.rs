@@ -1399,6 +1399,20 @@ pub struct McRelay {
     /// old 200 ms against a ~390 ms frame — is the worst offset available: it
     /// straddles two slots, so it collides with any repeater that picked either.
     pub contention: bool,
+    /// The transport codes (region scopes) this daemon can resolve, as
+    /// `[high, low]` pairs. Firmware's rule is `MyMesh::allowPacketForward`
+    /// (`mc:examples/simple_repeater/MyMesh.cpp:436-442`): a **transport**
+    /// flood is relayed only when its codes match a region this node knows —
+    /// "unknown transport code, or wildcard not allowed for FLOOD packet" is
+    /// refused, because a repeater that forwards a scope it cannot verify is
+    /// relaying traffic its region never licensed.
+    ///
+    /// Empty (the default) means **no** transport flood is forwarded: our own
+    /// TX never adds codes either, so a deployment on a plain shared-channel
+    /// mesh — which is what every MeshCore net this bench has measured is —
+    /// behaves exactly as before. Set it when the operator's repeater serves a
+    /// region that does use transport scoping.
+    pub transport_codes: Vec<[u16; 2]>,
 }
 
 impl Default for McRelay {
@@ -1411,11 +1425,31 @@ impl Default for McRelay {
             path_hash: None,
             forward_delay_ms: None,
             contention: false,
+            transport_codes: Vec::new(),
         }
     }
 }
 
 impl McRelay {
+    /// Whether a **transport-scoped** flood may be relayed
+    /// (`MyMesh::allowPacketForward`, `mc:examples/simple_repeater/MyMesh.cpp:436-442`).
+    ///
+    /// Firmware's answer has two halves and both are refusal: a frame whose
+    /// codes are not in the node's own region table is dropped ("unknown
+    /// transport code"), and a plain flood is dropped when the wildcard region
+    /// denies flooding. Our version is the same rule with one table: only a code
+    /// pair the operator listed is relayable, and a frame carrying **no** codes
+    /// (a plain `ROUTE_FLOOD`) keeps the old path untouched.
+    pub fn transport_allowed(&self, codes: Option<[u16; 2]>) -> bool {
+        match codes {
+            // No transport codes: a plain flood, which firmware relays freely.
+            None => true,
+            // Codes we cannot resolve: dropped, exactly as firmware drops an
+            // unknown transport code. An empty table is therefore "no scoped
+            // flood is relayed", which is the safe default — never the opposite.
+            Some(want) => self.transport_codes.contains(&want),
+        }
+    }
     /// Whether [`Self::path_hash`] asks for the `[mc_advertise]` identity
     /// instead of naming bytes. Checked before [`Self::parsed_path_hash`]
     /// because "auto" is not hex and so parses as `None`.
@@ -4893,5 +4927,34 @@ cr = 5
         .expect("parses");
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("start_hz"), "{err}");
+    }
+    /// Gap 11: a transport-scoped flood is relayed only for a code pair this
+    /// node can resolve. Firmware's rule is `allowPacketForward`
+    /// (`simple_repeater/MyMesh.cpp:436-442`) and both halves are refusal of
+    /// what it cannot verify — so the default (an empty table) drops every
+    /// scoped frame while leaving plain floods alone.
+    #[test]
+    fn a_transport_flood_is_relayed_only_for_a_known_scope() {
+        let mut r = McRelay::default();
+        // A plain flood carries no codes: unchanged, exactly as before.
+        assert!(r.transport_allowed(None));
+        // A scoped frame with nothing to resolve it against is dropped.
+        assert!(
+            !r.transport_allowed(Some([0x1234, 0x5678])),
+            "an unresolvable transport code is not forwarded"
+        );
+        // Declare the scope and the same frame becomes relayable.
+        r.transport_codes = vec![[0x1234, 0x5678]];
+        assert!(r.transport_allowed(Some([0x1234, 0x5678])));
+        assert!(
+            !r.transport_allowed(Some([0x1234, 0x9999])),
+            "the pair is the unit — half a match is not a scope"
+        );
+        // And a different scope is still refused, so one table entry does not
+        // silently admit every region on the mesh.
+        assert!(!r.transport_allowed(Some([0x00AB, 0x0000])));
+        // The wildcard region (all zeroes) is not a scope `findMatch` resolves
+        // for a flood, so it must not match a declared pair either.
+        assert!(!r.transport_allowed(Some([0x0000, 0x0000])));
     }
 }

@@ -447,6 +447,24 @@ pub fn build_flood_frame(payload_type: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A **transport-scoped** flood: the same payload, with `[high][low][high][low]`
+/// after the header and route nibble `ROUTE_TRANSPORT_FLOOD`
+/// (`Mesh::sendFlood(packet, transport_codes, …)`, `mc:src/Mesh.cpp:664-677`).
+///
+/// Its purpose here is to be *refused* by a repeater that does not know the
+/// region: firmware drops an unresolvable scope at the source
+/// (`allowPacketForward`, `simple_repeater/MyMesh.cpp:440-442`), and a frame
+/// this builder produces must reach exactly that gate.
+pub fn build_transport_flood_frame(payload_type: u8, codes: [u16; 2], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + payload.len());
+    out.push((payload_type << 2) | ROUTE_TRANSPORT_FLOOD);
+    out.extend_from_slice(&codes[0].to_le_bytes());
+    out.extend_from_slice(&codes[1].to_le_bytes());
+    out.push(0x00); // path_len: no entries
+    out.extend_from_slice(payload);
+    out
+}
+
 /// A **zero-hop DIRECT** frame: what `Mesh::sendZeroHop` builds
 /// (`mc:src/Mesh.cpp:717-726` — "path_len of zero means Zero Hop"). The only
 /// frame type this daemon originates whose route is not a flood, because its

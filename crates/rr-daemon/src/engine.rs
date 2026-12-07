@@ -4258,6 +4258,23 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         run.stats.mc_fwd_drop += 1;
         emit(sink, "tx-mc", format!("    mc fwd skip: {why}"));
     };
+    // Gap 11: a transport-scoped flood is relayed only when its codes are ones
+    // this node can resolve (`MyMesh::allowPacketForward`,
+    // `simple_repeater/MyMesh.cpp:436-442`). Firmware's reason is exact — a
+    // repeater forwarding a scope it cannot verify is relaying traffic its
+    // region never licensed — and the refusal is the whole rule: an unknown
+    // code, or the wildcard on a flood, is dropped at the source, not
+    // re-broadcast "just in case".
+    if !rl.transport_allowed(f.transport) {
+        skip(
+            &format!(
+                "transport codes {:?} are not in [mc_relay] transport_codes",
+                f.transport
+            ),
+            run,
+        );
+        return;
+    }
     let Some(own) = run.own_path_hash else {
         // Without our own hash there is nothing to stamp the copy with, and a
         // verbatim copy is the one thing that *causes* storms: every repeater
@@ -9225,5 +9242,131 @@ path = "{state_s}"
         let _ = run.join();
         let _ = std::fs::remove_file(&state);
         let _ = std::fs::remove_file(&key_path);
+    }
+    /// Gap 11 on air: a transport-scoped group text heard by a repeater whose
+    /// `[mc_relay] transport_codes` does not name that scope is **not**
+    /// forwarded, while the same payload on a plain flood is. The pair of
+    /// assertions is the point — a gate that refuses everything would pass the
+    /// first alone.
+    #[test]
+    fn a_scoped_meshcore_flood_is_not_forwarded_when_the_scope_is_unknown() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-mc-scope";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        std::fs::write(
+            &key,
+            rr_meshcore::identity::format_seed_file(&[0x51u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&key).unwrap().permissions();
+            p.set_mode(0o600);
+            std::fs::set_permissions(&key, p).unwrap();
+        }
+        let key_s = key.to_string_lossy().into_owned();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-scope"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+adverts = false
+
+[mc_advertise]
+enabled = true
+name = "scope bench"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let secret: Vec<u8> = (0..16u8).collect();
+        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "scoped", 0);
+
+        // 1. A scoped flood: not forwarded, because the file names no scope.
+        let scoped = rr_meshcore::build_transport_flood_frame(
+            rr_meshcore::PT_GRP_TXT,
+            [0x1234, 0x5678],
+            &rr_meshcore::channel::build_group_txt(&secret, "peer", "scoped", 0),
+        );
+        assert!(air.inject_as(0, &scoped, MC_AIRFRAME), "node 0 is not open");
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            grp_fwds(&air).is_empty(),
+            "a transport-scoped flood was forwarded without a known scope"
+        );
+
+        // 2. A plain flood of that air IS forwarded — so the gate refused the
+        //    scope, not the traffic. A *different* text is required: the packet
+        //    hash is `sha256(type‖payload)` with the path and codes excluded, so
+        //    re-offering the same payload is a dupe by design (fact 20).
+        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "unscoped", 0);
+        let plain = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+        assert!(air.inject_as(0, &plain, MC_AIRFRAME), "node 0 is not open");
+        assert!(
+            until(|| !grp_fwds(&air).is_empty()),
+            "an unscoped flood should still be forwarded"
+        );
+        assert_eq!(grp_fwds(&air).len(), 1, "exactly one copy");
+
+        stop.request();
+        let _ = run.join();
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key);
+    }
+
+    /// Group-text copies this board put on the air — the same shape
+    /// [`grp_copies`] looks for, counted only, which is all this test needs.
+    fn grp_fwds(air: &rr_sim::Medium) -> Vec<Vec<u8>> {
+        air.aired(0)
+            .into_iter()
+            .filter(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_GRP_TXT)
+            })
+            .collect()
     }
 }
