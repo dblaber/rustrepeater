@@ -8,6 +8,7 @@ description = "Meshtastic 2.x air-frame codec: radio header, rebroadcast verdict
 [dependencies]
 rr-core.workspace = true
 aes.workspace = true
+ccm.workspace = true
 base64.workspace = true
 ctr.workspace = true
 curve25519-dalek.workspace = true

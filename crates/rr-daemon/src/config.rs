@@ -1652,6 +1652,13 @@ pub struct Channel {
     /// `Cw==` is #11). A short index is expanded exactly like firmware does —
     /// that key ships in every firmware binary, so it is not a secret.
     pub psk_b64: String,
+    /// `meshtastic_channelSettings.use_aead`: this channel is AES-CCM rather
+    /// than AES-CTR (gap 10, `fw:src/mesh/Channels.cpp:57`). It is not a
+    /// preference: a peer that says AEAD and we treat as CTR produce different
+    /// hashes *and* different ciphers, so the field is what the operator got
+    /// from the peer, not a choice this daemon makes for them.
+    #[serde(default)]
+    pub use_aead: bool,
 }
 
 /// What `[channel] psk_b64` actually means, after firmware's own rules.
@@ -1717,6 +1724,11 @@ pub struct MtKey {
     /// What we did to the bytes we were given (expanded from an index, or
     /// zero-padded), so the banner can say it instead of implying it.
     pub note: Option<&'static str>,
+    /// `use_aead`: this channel is AES-CCM, not AES-CTR (gap 10). The flag
+    /// changes exactly two things — the hash it answers (`^0xAE`,
+    /// `Channels.cpp:57`) and the cipher the frame body uses — so an operator
+    /// with an AEAD channel is not asked to re-derive either.
+    pub use_aead: bool,
 }
 
 impl MtKey {
@@ -2805,13 +2817,21 @@ impl Config {
         let mut keys = Vec::new();
         if let Some(c) = &self.channel {
             let psk = c.key()?;
+            // Gap 10: an AEAD channel answers `hash ^ 0xAE`, so an operator
+            // with `use_aead = true` never has to know that rule.
+            let hash = if c.use_aead {
+                crypto::channel_hash_aead(c.name.as_bytes(), &psk.key)
+            } else {
+                crypto::channel_hash(c.name.as_bytes(), &psk.key)
+            };
             keys.push(MtKey {
-                hash: crypto::channel_hash(c.name.as_bytes(), &psk.key),
+                hash,
                 name: c.name.clone(),
                 psk: psk.key,
                 index: psk.index,
                 builtin: false,
                 note: psk.note,
+                use_aead: c.use_aead,
             });
         }
         if self.relay.default_channel {
@@ -2825,6 +2845,9 @@ impl Config {
                     index: Some(crypto::DEFAULT_PSK_INDEX),
                     builtin: true,
                     note: Some("firmware's published default key"),
+                    // The published default is a CTR channel: firmware only
+                    // sets `use_aead` on a channel the operator configured.
+                    use_aead: false,
                 });
             }
         }
@@ -4956,5 +4979,71 @@ cr = 5
         // The wildcard region (all zeroes) is not a scope `findMatch` resolves
         // for a flood, so it must not match a declared pair either.
         assert!(!r.transport_allowed(Some([0x0000, 0x0000])));
+    }
+    /// Gap 10's arm/open pair, offline: a `[channel] use_aead = true` row
+    /// answers the **AEAD** hash (`^0xAE`), and a frame built under that
+    /// channel's own key decrypts — while a frame sealed for another
+    /// address does not, because the AAD covers both ends.
+    #[test]
+    fn an_aead_channel_row_arms_the_aead_hash_and_opens_its_own_frames() {
+        use rr_meshtastic::crypto;
+        let dir = std::env::temp_dir();
+        let _ = dir;
+        let cfg = parse(
+            r#"
+[channel]
+name = "dmb"
+psk_b64 = "EREREREREREREREREREREQ=="
+use_aead = true
+"#,
+        );
+        let keys = cfg.mt_keyring().expect("a keyring");
+        let row = keys.iter().find(|k| k.name == "dmb").expect("the row");
+        let ctr = crypto::channel_hash(b"dmb", &row.psk);
+        assert_eq!(
+            row.hash,
+            ctr ^ crypto::AEAD_XOR,
+            "a use_aead row answers the differentiated hash"
+        );
+        assert!(row.use_aead);
+
+        // Seal a `Data` for one destination …
+        let data = {
+            let mut v = vec![0x08, 0x04];
+            v.extend_from_slice(&[0x12, 0x03, b's', b'i', b'm']);
+            v
+        };
+        let body =
+            crypto::encrypt_channel_aead(&row.psk, 0x11, 0x22, 0x33, &data).expect("16-byte key");
+        assert_eq!(
+            crypto::decrypt_channel_aead(&row.psk, 0x11, 0x22, 0x33, &body),
+            Some(data.clone()),
+            "the address the frame was sealed for opens it"
+        );
+        // … and the *same* frame re-read with another destination must not:
+        // the AAD is what makes that difference, and it is the whole reason
+        // `to` is in this branch at all.
+        assert!(crypto::decrypt_channel_aead(&row.psk, 0x11, 0x99, 0x33, &body).is_none());
+    }
+
+    /// The other half: a row that is **not** AEAD keeps the CTR path, so
+    /// turning one channel's flag on never changes any other row's bytes.
+    #[test]
+    fn a_ctr_row_is_unchanged_by_a_neighbours_aead_flag() {
+        let cfg = parse(
+            r#"
+[channel]
+name = "dmb"
+psk_b64 = "EREREREREREREREREREREQ=="
+"#,
+        );
+        let keys = cfg.mt_keyring().expect("a keyring");
+        let row = keys.iter().find(|k| k.name == "dmb").expect("the row");
+        assert!(!row.use_aead, "the default is CTR");
+        assert_eq!(
+            row.hash,
+            rr_meshtastic::crypto::channel_hash(b"dmb", &row.psk),
+            "no differentiation without the flag"
+        );
     }
 }

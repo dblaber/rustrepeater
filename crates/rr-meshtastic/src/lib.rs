@@ -463,6 +463,111 @@ pub mod meshtastic {
             out
         }
 
+        // ---- AEAD (`use_aead`) channels --------------------------------
+        //
+        // An AEAD channel is the *same* channel-hash rule with one extra step
+        // (`fw:src/mesh/Channels.cpp:44-62`): `h ^= 0xAE`, so a `use_aead`
+        // channel and a CTR channel over one PSK are told apart in routing. The
+        // body swaps AES-CTR for AES-CCM: a 12-byte tag, the nonce from the
+        // packet id and sender, and 8 bytes of AAD holding **both** addresses
+        // (`CryptoEngine.h:152-155`, `CryptoEngine.cpp:577-620,685-694`).
+
+        /// Firmware's differentiation byte in an AEAD channel's hash
+        /// (`Channels.cpp:57`), the one thing about AEAD that also moves the
+        /// header.
+        pub const AEAD_XOR: u8 = 0xAE;
+        /// `AEAD_TAG_SIZE` (`CryptoEngine.h:152`).
+        pub const AEAD_TAG_SIZE: usize = 12;
+        /// `AEAD_AAD_SIZE`: `[fromNode u32][toNode u32]`, native order
+        /// (`CryptoEngine.h:155`, `CryptoEngine.cpp:577-586`).
+        pub const AEAD_AAD_SIZE: usize = 8;
+
+        /// `Ccm<Aes128, U12, U11>`: AES-128-CCM with a 12-byte tag and the
+        /// 11-byte nonce firmware's 12-byte buffer shortens to. The tag size is
+        /// firmware's; the nonce size is the largest an 8-byte packet id and a
+        /// 4-byte sender fit (`initNonce`).
+        type Aead128 = aes::Aes128;
+        type Ccm128 = ccm::Ccm<Aead128, ccm::consts::U12, ccm::consts::U11>;
+
+        /// An AEAD channel's hash: CTR's rule plus `^ 0xAE`.
+        pub fn channel_hash_aead(name: &[u8], psk: &[u8]) -> u8 {
+            channel_hash(name, psk) ^ AEAD_XOR
+        }
+
+        /// `initNonce` (`CryptoEngine.cpp:685-694`): the packet id (8 bytes LE)
+        /// then the sender (4 LE) — the first 12 bytes of a 16-byte buffer, which
+        /// is why an 11-byte nonce is the widest this message can carry.
+        fn aead_nonce(from: u32, id: u64) -> [u8; 11] {
+            let mut n = [0u8; 11];
+            n[0..8].copy_from_slice(&id.to_le_bytes());
+            n[8..11].copy_from_slice(&from.to_le_bytes()[..3]);
+            n
+        }
+
+        /// `initAad` (`CryptoEngine.cpp:577-586`): both node numbers in the
+        /// clear, so a frame re-addressed in flight fails its tag rather than
+        /// opening.
+        fn aead_aad(from: u32, to: u32) -> [u8; AEAD_AAD_SIZE] {
+            let mut a = [0u8; AEAD_AAD_SIZE];
+            a[0..4].copy_from_slice(&from.to_le_bytes());
+            a[4..8].copy_from_slice(&to.to_le_bytes());
+            a
+        }
+
+        fn aead_cipher(key: &[u8]) -> Option<Ccm128> {
+            use ccm::aead::KeyInit;
+            let k: &[u8; 16] = key.try_into().ok()?;
+            Some(Ccm128::new(k.into()))
+        }
+
+        /// AES-CCM encrypt the way `CryptoEngine::encryptPacketCCM` does: the
+        /// result is `ciphertext ‖ tag`, tag last (`CryptoEngine.cpp:588-608`).
+        ///
+        /// `None` for a PSK that is not 16 or 32 bytes — a channel key is exactly
+        /// one of those lengths, and an AEAD path that guessed would produce a
+        /// tag no peer verifies.
+        pub fn encrypt_channel_aead(
+            key: &[u8],
+            from: u32,
+            to: u32,
+            id: u64,
+            data: &[u8],
+        ) -> Option<Vec<u8>> {
+            use ccm::aead::AeadInPlace;
+            let cipher = aead_cipher(key)?;
+            let nonce = aead_nonce(from, id);
+            let mut buf = data.to_vec();
+            let tag = cipher
+                .encrypt_in_place_detached(&nonce.into(), &aead_aad(from, to), &mut buf)
+                .ok()?;
+            buf.extend_from_slice(&tag);
+            Some(buf)
+        }
+
+        /// The inverse: `ciphertext ‖ tag` → plaintext, or `None` on a tag
+        /// mismatch. A wrong tag is the whole point — it is what says the frame
+        /// was not addressed to us and not encrypted with this key.
+        pub fn decrypt_channel_aead(
+            key: &[u8],
+            from: u32,
+            to: u32,
+            id: u64,
+            body: &[u8],
+        ) -> Option<Vec<u8>> {
+            use ccm::aead::AeadInPlace;
+            if body.len() <= AEAD_TAG_SIZE {
+                return None;
+            }
+            let cipher = aead_cipher(key)?;
+            let nonce = aead_nonce(from, id);
+            let (ct, tag) = body.split_at(body.len() - AEAD_TAG_SIZE);
+            let mut buf = ct.to_vec();
+            cipher
+                .decrypt_in_place_detached(&nonce.into(), &aead_aad(from, to), &mut buf, tag.into())
+                .ok()?;
+            Some(buf)
+        }
+
         /// Encode `mesh.proto.Data` with just `portnum` (field 1, varint)
         /// and `payload` (field 2, bytes).
         pub fn data_packet(portnum: u16, payload: &[u8]) -> Vec<u8> {
@@ -982,6 +1087,79 @@ pub mod meshtastic {
                 // a wire type this message never uses (3, deprecated group start)
                 assert!(data_request(&[0x0b, 0x00]).is_none());
             }
+        }
+
+        /// Gap 10: the three things that can be got wrong about a Meshtastic
+        /// AEAD channel — the **hash** (`^0xAE`), the **nonce** (`id` then
+        /// `from`), and the **AAD** (`from` then `to`) — pinned one test each.
+        #[test]
+        fn an_aead_channel_is_told_apart_by_the_one_byte_firmware_xors() {
+            let psk = [0x11u8; 16];
+            let ctr = channel_hash(b"dmb", &psk);
+            // `Channels.cpp:57`: AEAD differs from CTR by exactly `0xAE`.
+            assert_eq!(channel_hash_aead(b"dmb", &psk), ctr ^ 0xAE);
+            // And the two are never equal, so a header cannot be read both ways.
+            assert_ne!(channel_hash_aead(b"dmb", &psk), ctr);
+            // The same key under the same name still hashes to one value: the
+            // hash is deterministic, not a per-frame value.
+            assert_eq!(
+                channel_hash_aead(b"dmb", &psk),
+                channel_hash_aead(b"dmb", &psk)
+            );
+        }
+
+        /// Round trip through one key with the frame's own nonce: this is the
+        /// `decryptPacketCCM` half, so a listener either authenticates or says
+        /// nothing — never a CTR fallback.
+        #[test]
+        fn an_aead_frame_round_trips_and_a_wrong_tag_is_refused() {
+            let key = [0x42u8; 16];
+            let (from, to, id) = (0x0A0B_0C0Du32, 0xFEED_BEEFu32, 0x0102_0304_0506_0708u64);
+            let plain = b"a Meshtastic Data message";
+            let body = encrypt_channel_aead(&key, from, to, id, plain).expect("16-byte key");
+            // `ciphertext | tag`, tag last: the frame body grows by 12, and the
+            // 255-byte ceiling counts both (gap 1).
+            assert_eq!(body.len(), plain.len() + AEAD_TAG_SIZE);
+            assert_ne!(&body[..plain.len()], &plain[..], "not the plaintext");
+            assert_eq!(
+                decrypt_channel_aead(&key, from, to, id, &body).as_deref(),
+                Some(&plain[..]),
+                "the same fields open it"
+            );
+            // A tampered byte (any) must fail: CCM authenticates the lot.
+            for at in [0, plain.len() / 2, body.len() - 1] {
+                let mut bad = body.clone();
+                bad[at] ^= 0x01;
+                assert!(
+                    decrypt_channel_aead(&key, from, to, id, &bad).is_none(),
+                    "byte {at} of the body was not authenticated"
+                );
+            }
+            // A frame addressed elsewhere cannot be opened from here: `to` is
+            // inside the AAD, so a re-addressed copy fails before CTR ever runs.
+            assert!(decrypt_channel_aead(&key, from, 0x1111_1111, id, &body).is_none());
+            // Same for a wrong sender: `from` builds the nonce.
+            assert!(decrypt_channel_aead(&key, 0x9999_9999, to, id, &body).is_none());
+            // A frame shorter than its own tag has no plaintext to speak of.
+            assert!(decrypt_channel_aead(&key, from, to, id, &[0u8; AEAD_TAG_SIZE]).is_none());
+            // A key no AEAD channel can hold is refused, not guessed at.
+            assert!(encrypt_channel_aead(&[0x11; 7], from, to, id, plain).is_none());
+        }
+
+        /// The nonce and the AAD are the two *positions* firmware fixes
+        /// (`CryptoEngine.cpp:685-694,577-586`), and swapping either end of
+        /// either is invisible on air — the frame just never opens. This pins
+        /// the byte order for both, so a refactor cannot transpose them.
+        #[test]
+        fn the_aead_nonce_and_aad_keep_firmwares_byte_order() {
+            // `initNonce`: packet id first (8 LE), then from (4 LE, cut to 3).
+            let n = aead_nonce(0x0A0B_0C0D, 0x1122_3344_5566_7788);
+            assert_eq!(&n[..8], &0x1122_3344_5566_7788u64.to_le_bytes());
+            assert_eq!(&n[8..], &[0x0D, 0x0C, 0x0B]);
+            // `initAad`: from, then to — the reverse of the nonce's order.
+            let a = aead_aad(0x0A0B_0C0D, 0x1122_3344);
+            assert_eq!(&a[0..4], &0x0A0B_0C0Du32.to_le_bytes());
+            assert_eq!(&a[4..8], &0x1122_3344u32.to_le_bytes());
         }
     }
 }

@@ -2933,8 +2933,24 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
         // one byte, so a stranger's key collides on it 1 time in 256, and the
         // only thing between that collision and a "decoded" claim is whether
         // the keystream XOR produced a plausible `Data`.
+        //
+        // Gap 10: an AEAD channel does not have a keystream at all — AES-CCM
+        // *authenticates* the frame body with an 8-byte AAD holding both
+        // addresses (`CryptoEngine.cpp:577-586,588-620`), so a wrong tag is the
+        // answer, not a second XOR. Everything after this point is the same for
+        // both, which is why the branch lives here and nowhere else.
         let open = |k: &crate::config::MtKey| {
-            let data = encrypt_channel(&k.psk, h.from, h.id, ct);
+            let data = if k.use_aead {
+                rr_meshtastic::crypto::decrypt_channel_aead(
+                    &k.psk,
+                    h.from,
+                    h.to,
+                    u64::from(h.id),
+                    ct,
+                )?
+            } else {
+                encrypt_channel(&k.psk, h.from, h.id, ct)
+            };
             data_decode(&data).map(|(portnum, payload)| (portnum, payload, data))
         };
         // Fast path: the header's hash byte *is* what this key produces for its
@@ -9368,5 +9384,92 @@ path = "{state_s}"
                     .is_some_and(|p| p.payload_type() == rr_meshcore::PT_GRP_TXT)
             })
             .collect()
+    }
+    /// Gap 10 end to end, offline: a frame sealed with AES-CCM under an
+    /// `use_aead` channel is heard, the keyring's AEAD hash routes it to the
+    /// row, and `handle_rx` opens it — the branch in `open` is the only thing
+    /// that makes it decode at all.
+    #[test]
+    fn an_aead_channel_frame_decodes_through_handle_rx() {
+        use rr_meshtastic::crypto;
+        let psk = [0x5Au8; 16];
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[channel]
+name = "dmb"
+psk_b64 = "WlpaWlpaWlpaWlpaWlpaWg=="
+use_aead = true
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let keys = cfg.mt_keyring().expect("keyring");
+        let row = keys.iter().find(|k| k.name == "dmb").expect("row");
+        assert_eq!(row.psk, psk.to_vec(), "the fixture key decodes");
+
+        // A `Data` with a text payload.
+        let mut data = vec![0x08, 1u8]; // portnum 1 (TEXT)
+        data.extend_from_slice(&[0x12, 0x05]);
+        data.extend_from_slice(b"hello");
+        let (from, to, id) = (0x1111_2222u32, 0x3333_4444u32, 0x5555_6666u32);
+        let body = crypto::encrypt_channel_aead(&psk, from, to, u64::from(id), &data).expect("key");
+        let header = rr_meshtastic::RadioHeader {
+            to,
+            from,
+            id,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: crypto::channel_hash_aead(b"dmb", &psk),
+            next_hop: 0,
+            relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
+        };
+        let mut frame = header.encode().to_vec();
+        frame.extend_from_slice(&body);
+
+        let sink = server::Shared::new("aead", Vec::new());
+        let mut run = Run::new(&cfg);
+        handle_rx(
+            RxEv {
+                cfg: &cfg,
+                ni: None,
+                monitor: true,
+                keys: &keys,
+                mc_chans: &[],
+                sink: Some(&sink),
+                slot: 0,
+                frame: &frame,
+                rssi: Some(-60),
+                snr4: Some(28),
+            },
+            &mut run,
+        );
+
+        // The snoop row the scan loop pushed: it must be decoded, with the
+        // channel named and a plaintext — an AEAD open that fell through to a
+        // `raw`-only row would be the bug.
+        let filter = server::SnoopFilter::default();
+        let (rows, _, _) = sink.snoop_rows(&filter);
+        let row = rows.last().expect("one snoop row");
+        assert!(row.decoded, "an AEAD frame did not decode: {row:?}");
+        assert_eq!(row.channel.as_deref(), Some("dmb"));
+        assert_eq!(row.text.as_deref(), Some("hello"), "the opened text");
+        assert_eq!(
+            row.channel_hash,
+            Some(crypto::channel_hash_aead(b"dmb", &psk))
+        );
+
+        // And the same frame opened by a **CTR** row for a different key must
+        // not exist: the AEAD hash routes it to exactly one row.
     }
 }

@@ -26,6 +26,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 tracing = "0.1"
 aes = "0.8"
+ccm = "0.5"
 ctr = "0.9"
 sha2 = "0.10"
 hmac = "0.12"
