@@ -530,6 +530,16 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
             "note": "the node id is the leading bytes of the advertised public key (fact 19); \
                      the name is what that node calls itself",
         });
+    } else if let Some(framing) = &e.mc_framing {
+        // Gap 13: a payload this daemon *frames* but does not open. The framing
+        // is what `Mesh::onRecvPacket` reads before any secret is touched, so it
+        // is served as-is and the caveat says the rest stays sealed.
+        out["content"] = json!({"kind": "meshcore_framing", "framing": framing});
+        caveats.push(
+            "this is the frame's cleartext header, which Mesh::onRecvPacket reads before any \
+             secret is used; the payload behind it still needs a key this daemon does not hold"
+                .to_string(),
+        );
     } else if let Some(text) = e.text.as_deref() {
         out["content"] = json!({"kind": "text", "text": text});
     } else if let Some(buf) = plain.filter(|_| e.decoded) {

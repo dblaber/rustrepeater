@@ -869,6 +869,14 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "path": {"type": "string", "description": "MeshCore flood path as hex"},
                     "mc_dest_hash": {"type": "integer", "description": "MeshCore unicast only (`REQ`/`RESPONSE`/`TXT_MSG`/`PATH`): the destination hash at `payload[0]`, in the clear ahead of the MAC and encrypted data. A **hash**, not a node id — a node's is the leading byte(s) of its public key, so naming it needs that node's identity, which a listener with no pairing does not hold. Absent for every other frame type"},
                     "mc_src_hash": {"type": "integer", "description": "The sender hash at `payload[1]` of the same four MeshCore frame types; same caveat as `mc_dest_hash`"},
+                    "mc_framing": {
+                        "type": "object",
+                        "description": "Audit gap 13: the cleartext header of the MeshCore types this daemon frames but does not open — `ACK` (the CRC it confirms), `MULTIPART` (packed remaining/inner nibbles, plus the CRC of a sub-typed ACK), `CONTROL` (sub-type and whether the high bit asks for release), `TRACE` (tag, auth code, path size, level count) and `GRP_DATA` (channel byte and sealed length) — or `too_short` when the payload is shorter than its own type's header. These are the fields `Mesh::onRecvPacket` reads **before** a secret is touched (`mc:src/Mesh.cpp:116-330`), so they are public air: nothing here opens a ciphertext. Absent for every other type, and absent when the payload is too short for one",
+                        "properties": {
+                            "type": {"enum": ["ack", "multipart", "control", "trace", "group_data", "too_short"]},
+                        },
+                        "required": ["type"],
+                    },
                     "hops": {"type": "integer", "description": "MeshCore: flood-path hop count. Meshtastic: the header's remaining `hop_limit`."},
                     "hop_start": {"type": "integer", "description": "Meshtastic only: the header's `hop_start`, the limit the frame began with. `hops` counts down and this does not, so `hop_start - hops` is how many relays it has crossed"},
                     "route": {"type": "string", "description": "MeshCore route flags"},
@@ -1499,6 +1507,12 @@ mod tests {
             id: Some("1234".into()),
             mc_dest_hash: Some(0x4d),
             mc_src_hash: Some(0x7d),
+            mc_framing: Some(crate::server::McFramingView::Trace {
+                trace_tag: 1,
+                auth_code: 2,
+                path_sz: 1,
+                snr_levels: 2,
+            }),
             portnum: Some(1),
             packet: Some("TXT".into()),
             preview: Some("x".into()),

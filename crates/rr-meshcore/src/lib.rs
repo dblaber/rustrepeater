@@ -123,6 +123,44 @@ pub struct Frame<'a> {
     pub payload: &'a [u8],
 }
 
+/// The cleartext header of one MeshCore payload type, as [`Frame::framing`]
+/// reads it. Every variant holds only fields `Mesh::onRecvPacket` reads
+/// **before** a secret is touched, which is why a passive listener produces one
+/// with no key at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McFraming {
+    /// `ACK`: the CRC it confirms (`mc:src/Mesh.cpp:117-120`).
+    Ack { crc: u32 },
+    /// `MULTIPART`: the packed byte's two nibbles, and — for a multipart ACK —
+    /// the CRC it repeats (`:301-313`).
+    Multipart {
+        remaining: u8,
+        inner: u8,
+        ack_crc: Option<u32>,
+    },
+    /// `CONTROL`: the sub-type and whether the high bit asks for release
+    /// (`:70-76`). The sub-type stays a number: this module names payload
+    /// types, not control frames.
+    Control { sub: u8, wants_release: bool },
+    /// `TRACE`: the three header fields, then how many level bytes follow
+    /// (`:44-56`).
+    Trace {
+        trace_tag: u32,
+        auth_code: u32,
+        path_sz: usize,
+        snr_levels: usize,
+    },
+    /// `GRP_DATA`: the channel byte it is sealed against, and the length after
+    /// it that this daemon cannot open.
+    GroupData { channel_hash: u8, sealed_len: usize },
+    /// The payload is shorter than the type's own header demands: no field is
+    /// invented, because upstream logs "incomplete" and drops the frame at the
+    /// same point.
+    TooShort { needs: usize },
+    /// A type whose cleartext this module does not frame.
+    NotFramed,
+}
+
 impl<'a> Frame<'a> {
     /// Parse an on-air blob as written by `Packet::writeTo`.
     pub fn parse(raw: &'a [u8]) -> Option<Self> {
@@ -245,6 +283,93 @@ impl<'a> Frame<'a> {
     }
     pub fn type_name(&self) -> &'static str {
         type_name(self.payload_type())
+    }
+
+    /// The cleartext header every MeshCore payload type carries, framed the way
+    /// `Mesh::onRecvPacket`'s switch reads it (`mc:src/Mesh.cpp:116-330`),
+    /// for the five types gap 13 lists as `type_name`-only.
+    ///
+    /// This is **framing, not decoding**: every field returned is bytes the
+    /// switch reads before any secret is used, so a passive listener can read
+    /// them with no key — the same standing as `unicast_hashes`' two bytes.
+    /// Anything past that point (a MAC-verified plaintext, an Ed25519-verified
+    /// advert) is *not* part of this, because reading it needs a secret or a
+    /// contact this daemon does not hold.
+    pub fn framing(&self) -> McFraming {
+        let p = self.payload;
+        match self.payload_type() {
+            // `uint32_t ack_crc` then nothing (`:117-120`): the CRC the ACK is
+            // confirming. Upstream refuses one shorter than four bytes as
+            // "incomplete ACK packet" rather than reading a partial value.
+            PT_ACK => match p.get(..4).and_then(|b| b.try_into().ok()) {
+                Some(crc) => McFraming::Ack {
+                    crc: u32::from_le_bytes(crc),
+                },
+                None => McFraming::TooShort { needs: 4 },
+            },
+            // `payload[0]` packs two nibbles: the count of packets still to come
+            // and the type they carry (`:301-303`). A multipart ACK (`type`
+            // 0x03) carries the CRC of the ACK it repeats (`:305-313`); every
+            // other sub-type is `FUTURE` upstream and stays unknown here.
+            PT_MULTIPART => match p.first() {
+                None => McFraming::TooShort { needs: 1 },
+                Some(&b) => {
+                    let remaining = b >> 4;
+                    let inner = b & 0x0F;
+                    McFraming::Multipart {
+                        remaining,
+                        inner,
+                        // `:305` reads 4 bytes after the packed byte, and only
+                        // for a sub-typed ACK of at least 5 bytes total.
+                        ack_crc: (inner == PT_ACK)
+                            .then(|| p.get(1..5))
+                            .flatten()
+                            .and_then(|b| b.try_into().ok())
+                            .map(u32::from_le_bytes),
+                    }
+                }
+            },
+            // CONTROL's sub-type byte with the high bit set is the one shape
+            // upstream releases to `onControlDataRecv` (`:70-76`); without the
+            // bit it is not a control frame this daemon can name.
+            PT_CONTROL => match p.first() {
+                None => McFraming::TooShort { needs: 1 },
+                Some(&b) => McFraming::Control {
+                    sub: b & 0x7F,
+                    // `(payload[0] & 0x80) != 0`: zero-hop control only.
+                    wants_release: b & 0x80 != 0,
+                },
+            },
+            // `trace_tag | auth_code | flags`, then the collected levels
+            // (`:44-56`). Same three fields gap 28's relay reads, named once.
+            PT_TRACE => match (
+                p.get(..4).and_then(|b| b.try_into().ok()),
+                p.get(4..8).and_then(|b| b.try_into().ok()),
+                p.get(8),
+            ) {
+                (Some(tag), Some(auth), Some(&flags)) => McFraming::Trace {
+                    trace_tag: u32::from_le_bytes(tag),
+                    auth_code: u32::from_le_bytes(auth),
+                    path_sz: (flags & 0x03) as usize,
+                    snr_levels: p.len().saturating_sub(9),
+                },
+                _ => McFraming::TooShort { needs: 9 },
+            },
+            // GRP_DATA shares GRP_TXT's `channel_hash` lead byte (`:213-216`),
+            // which is the whole difference gap 13 asks for: GRP_DATA is framed
+            // but never decrypted, because its payload is a different type whose
+            // plaintext this build has no decoder for.
+            PT_GRP_DATA => match p.first() {
+                None => McFraming::TooShort { needs: 1 },
+                Some(&ch) => McFraming::GroupData {
+                    channel_hash: ch,
+                    // The MAC and ciphertext this frame cannot open without the
+                    // secret, stated as a length so a viewer need not imply it.
+                    sealed_len: p.len() - 1,
+                },
+            },
+            _ => McFraming::NotFramed,
+        }
     }
 }
 
@@ -953,6 +1078,110 @@ mod tests {
             other => panic!("a one-hop trace is ours to relay, got {other:?}"),
         };
         assert_eq!(g, 2);
+    }
+
+    /// Gap 13: the five payload types this module named but never framed. Each
+    /// fixture is `Packet::writeTo` order — header, `path_len`, payload — and
+    /// each answer is checked against the switch arm `Mesh::onRecvPacket` uses
+    /// (`mc:src/Mesh.cpp:116-330`), never against our own reader.
+    fn framed(pt: u8, payload: &[u8]) -> McFraming {
+        let mut raw = vec![(pt << 2) | ROUTE_FLOOD, 0x00];
+        raw.extend_from_slice(payload);
+        Frame::parse(&raw).expect("a well-formed frame").framing()
+    }
+
+    #[test]
+    fn an_ack_frames_the_crc_it_confirms() {
+        assert_eq!(
+            framed(PT_ACK, &0xDEAD_BEEFu32.to_le_bytes()),
+            McFraming::Ack { crc: 0xDEAD_BEEF },
+            "`memcpy(&ack_crc, ...)`, LE on the wire"
+        );
+        // Upstream refuses a shorter one as "incomplete ACK packet"
+        // (`Mesh.cpp:117-120`) instead of reading a partial value.
+        assert_eq!(
+            framed(PT_ACK, &[0x01, 0x02, 0x03]),
+            McFraming::TooShort { needs: 4 }
+        );
+    }
+
+    #[test]
+    fn a_multipart_frames_both_nibbles_and_its_inner_ack() {
+        // 0x23: two remaining, type ACK — then the CRC it repeats.
+        let mut p = vec![0x23u8];
+        p.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(
+            framed(PT_MULTIPART, &p),
+            McFraming::Multipart {
+                remaining: 2,
+                inner: PT_ACK,
+                ack_crc: Some(7),
+            }
+        );
+        // A sub-type other than ACK carries no CRC to read: `:305` guards the
+        // read on `type == PAYLOAD_TYPE_ACK`, and `PT_REQ` is 0x00 — a nibble
+        // the packed byte can spell while carrying no CRC.
+        assert_eq!(
+            framed(PT_MULTIPART, &[0x20 | PT_REQ]),
+            McFraming::Multipart {
+                remaining: 2,
+                inner: PT_REQ,
+                ack_crc: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_control_frames_its_sub_type_and_release_bit() {
+        assert_eq!(
+            framed(PT_CONTROL, &[0x89]),
+            McFraming::Control {
+                sub: 9,
+                wants_release: true
+            },
+            "high bit set: a zero-hop control released to onControlDataRecv"
+        );
+        assert_eq!(
+            framed(PT_CONTROL, &[0x09]),
+            McFraming::Control {
+                sub: 9,
+                wants_release: false
+            },
+            "the bit without the sub-type: not a frame that asks for release"
+        );
+    }
+
+    #[test]
+    fn a_trace_frames_its_header_and_level_count() {
+        let mut p = 0xAABB_CCDdu32.to_le_bytes().to_vec();
+        p.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        p.push(0x02); // flags: path_sz 2, upper bits reserved
+        p.extend_from_slice(&[-37i8 as u8, 40]); // two collected levels
+        assert_eq!(
+            framed(PT_TRACE, &p),
+            McFraming::Trace {
+                trace_tag: 0xAABB_CCDD,
+                auth_code: 0x1122_3344,
+                path_sz: 2,
+                snr_levels: 2,
+            }
+        );
+        // Short by one byte of the nine a trace needs.
+        assert_eq!(framed(PT_TRACE, &p[..8]), McFraming::TooShort { needs: 9 });
+    }
+
+    #[test]
+    fn group_data_frames_its_channel_and_stays_sealed() {
+        assert_eq!(
+            framed(PT_GRP_DATA, &[0x0B, 1, 2, 3, 4]),
+            McFraming::GroupData {
+                channel_hash: 0x0B,
+                sealed_len: 4,
+            },
+            "framed, never opened: a type this build has no decoder for"
+        );
+        // A type nothing frames says so rather than guessing a shape.
+        assert_eq!(framed(PT_ADVERT, &[0u8; 100]), McFraming::NotFramed);
     }
 }
 

@@ -3740,6 +3740,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     sn.hops = Some(f.path_hops() as u8);
     sn.path = Some(hex::encode(f.path));
     sn.packet = Some(f.type_name().to_string());
+    // Gap 13: the cleartext header of the five types that used to carry only
+    // their name. Read here because this is where `f` is in hand — the row is
+    // what a reader gets back, and a viewer given only the fields cannot recover
+    // a byte it was never handed.
+    sn.mc_framing = server::McFramingView::of(f.framing());
     sn.kind = match pt {
         rr_meshcore::PT_GRP_TXT | rr_meshcore::PT_TXT_MSG => "text",
         rr_meshcore::PT_ADVERT => "advert",

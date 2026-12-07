@@ -15,6 +15,80 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Gap 13's framing as the API serves it: a tagged object per payload type,
+/// built by [`From<rr_meshcore::McFraming>`] so the codec stays free of serde
+/// and the wire shape is decided in exactly one place.
+///
+/// Every field is public air — the header `Mesh::onRecvPacket` reads before any
+/// secret — which is why this is served rather than held back.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum McFramingView {
+    /// `ACK`: the CRC it confirms.
+    Ack { crc: u32 },
+    /// `MULTIPART`: packed nibbles, and the CRC of a sub-typed ACK.
+    Multipart {
+        remaining: u8,
+        inner: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ack_crc: Option<u32>,
+    },
+    /// `CONTROL`: its sub-type byte, and whether the high bit asks for release.
+    Control { sub: u8, wants_release: bool },
+    /// `TRACE`: tag, auth code, path size, and how many levels follow.
+    Trace {
+        trace_tag: u32,
+        auth_code: u32,
+        path_sz: usize,
+        snr_levels: usize,
+    },
+    /// `GRP_DATA`: the channel byte, and the sealed length this build cannot open.
+    GroupData { channel_hash: u8, sealed_len: usize },
+    /// A payload too short for its own type's header.
+    TooShort { needs: usize },
+}
+
+impl McFramingView {
+    /// `None` for a payload type this module frames nothing of — the row's field
+    /// is an `Option` for exactly that, rather than an invented variant.
+    pub fn of(f: rr_meshcore::McFraming) -> Option<Self> {
+        use rr_meshcore::McFraming as F;
+        Some(match f {
+            F::Ack { crc } => McFramingView::Ack { crc },
+            F::Multipart {
+                remaining,
+                inner,
+                ack_crc,
+            } => McFramingView::Multipart {
+                remaining,
+                inner,
+                ack_crc,
+            },
+            F::Control { sub, wants_release } => McFramingView::Control { sub, wants_release },
+            F::Trace {
+                trace_tag,
+                auth_code,
+                path_sz,
+                snr_levels,
+            } => McFramingView::Trace {
+                trace_tag,
+                auth_code,
+                path_sz,
+                snr_levels,
+            },
+            F::GroupData {
+                channel_hash,
+                sealed_len,
+            } => McFramingView::GroupData {
+                channel_hash,
+                sealed_len,
+            },
+            F::TooShort { needs } => McFramingView::TooShort { needs },
+            F::NotFramed => return None,
+        })
+    }
+}
+
 pub const LOG_CAP: usize = 200;
 
 /// How many heard frames the snoop ring keeps for a reconnecting reader.
@@ -305,6 +379,16 @@ pub struct SnoopEntry {
     pub mc_dest_hash: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mc_src_hash: Option<u8>,
+    /// Gap 13's framing for the five MeshCore types past their type byte: the
+    /// cleartext header `Mesh::onRecvPacket` reads before any secret is touched
+    /// ([`rr_meshcore::McFraming`]). Absent on every other row, and absent for a
+    /// type this daemon does not frame — the count is small and explicit rather
+    /// than a guessed shape.
+    ///
+    /// Every field in it is public air. Nothing here opens a ciphertext, which
+    /// is why it is served rather than held back like [`SnoopEntry::raw`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mc_framing: Option<McFramingView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portnum: Option<u32>,
     /// Firmware's exact packet/frame type label: a Meshtastic `PortNum` enum
