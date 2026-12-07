@@ -64,6 +64,53 @@ pub fn type_name(pt: u8) -> &'static str {
     }
 }
 
+/// `MAX_PACKET_PAYLOAD` (`mc:src/MeshCore.h:20`): the payload ceiling a frame
+/// may carry; `Frame::parse` refuses anything larger.
+pub const MAX_PACKET_PAYLOAD: usize = 184;
+
+/// `MAX_PATH_SIZE` (`mc:src/MeshCore.h:22`): the path-byte ceiling
+/// `Packet::writePath` and `Dispatcher::tryParsePacket` enforce.
+pub const MAX_PATH_BYTES: usize = 64;
+
+/// Does a repeater flood-forward this payload type?
+///
+/// Read off `Mesh::onRecvPacket` (`mc:src/Mesh.cpp:116-330`): the switch arms
+/// that reach `routeRecvPacket` are the forwarded set; everything else is
+/// released locally and never goes back on air.
+///
+/// Forwarded: `ACK` (0x03), `PATH` (0x08), `REQ` (0x00), `RESPONSE` (0x01),
+/// `TXT_MSG` (0x02), `ANON_REQ` (0x07), `GRP_TXT` (0x05), `GRP_DATA` (0x06),
+/// `ADVERT` (0x04) — and `ADVERT` only past its Ed25519 signature check
+/// (`mc:src/Mesh.cpp:263-288`; see [`crate::relay::advert_signature_ok`]).
+///
+/// Refused:
+/// - `CONTROL` (0x0B): zero-hop direct CONTROL is handled and released, never
+///   forwarded (`mc:src/Mesh.cpp:70-76`); a flood-routed CONTROL falls into
+///   the `default:` arm (`:326-330`).
+/// - `TRACE` (0x09): `Mesh::sendFlood` refuses it outright
+///   (`mc:src/Mesh.cpp:638-641,665-668`); relaying a direct TRACE is a
+///   separate SNR-appending path (`:42-67`), not a flood.
+/// - `RAW_CUSTOM` (0x0F): the direct-route arm's `routeRecvPacket` is
+///   commented out — "don't flood route these (yet)" (`mc:src/Mesh.cpp:292-299`).
+/// - `MULTIPART` (0x0A): the flood arm never sets `action`
+///   (`mc:src/Mesh.cpp:300-325`); only the direct arm forwards a multipart ACK.
+/// - `0x0C..0x0E` and `0x10..0xFF`: undefined/reserved — the `default:` arm,
+///   "Don't flood route unknown packet types!" (`mc:src/Mesh.cpp:326-330`).
+pub fn flood_is_forwardable(payload_type: u8) -> bool {
+    matches!(
+        payload_type,
+        PT_REQ
+            | PT_RESPONSE
+            | PT_TXT_MSG
+            | PT_ACK
+            | PT_ADVERT
+            | PT_GRP_TXT
+            | PT_GRP_DATA
+            | PT_ANON_REQ
+            | PT_PATH
+    )
+}
+
 /// Parsed view of one on-air packet blob (borrows the RX buffer).
 #[derive(Debug, Clone, Copy)]
 pub struct Frame<'a> {
@@ -91,15 +138,27 @@ impl<'a> Frame<'a> {
         } else {
             None
         };
+        // `Dispatcher::tryParsePacket` rejects `getPayloadVer() > PAYLOAD_VER_1`
+        // (`mc:src/Dispatcher.cpp:153-156`): PAYLOAD_VER_1 is 0, so only ver 0
+        // is a packet any node accepts (Packet.h:34-37 marks 2..4 FUTURE).
+        if header >> 6 != 0 {
+            return None;
+        }
         let path_len = *rest.get(i)?;
         i += 1;
         let count = (path_len & 63) as usize;
         let hash_size = (path_len >> 6) + 1;
+        if hash_size == 4 {
+            return None; // path mode 3: "Reserved for future" (Packet::isValidPathLen)
+        }
         let blen = count.checked_mul(hash_size as usize)?;
+        if blen > MAX_PATH_BYTES {
+            return None;
+        }
         let path = rest.get(i..i + blen)?;
         i += blen;
         let payload = rest.get(i..)?;
-        if payload.is_empty() {
+        if payload.is_empty() || payload.len() > MAX_PACKET_PAYLOAD {
             return None;
         }
         Some(Self {
@@ -130,6 +189,27 @@ impl<'a> Frame<'a> {
         self.path.len() / self.path_hash_size as usize
     }
 
+    /// The on-air `path_len` byte, re-encoded from the parsed fields:
+    /// `(hash_size - 1) << 6 | count`. It is what `Packet::calculatePacketHash`
+    /// folds into a `TRACE` hash (`mc:src/Packet.cpp:45-47`), so a caller
+    /// holding a parsed frame can reach the upstream digest without keeping the
+    /// raw header around.
+    pub fn path_len_byte(&self) -> u8 {
+        // `parse` guarantees a whole number of entries and a hash size of 1..=4.
+        let count = self.path.len() / self.path_hash_size as usize;
+        (((self.path_hash_size - 1) as usize) << 6 | count) as u8
+    }
+
+    /// This frame's dedup key exactly as upstream computes it:
+    /// [`packet_hash_with_path_len`], which is `packet_hash` for every type but
+    /// `TRACE`. Four places in the daemon need it — the RX seen-ring, the snoop
+    /// row, the bridge's ingress ledger, and the pre-record of our own transmit
+    /// — and they must agree, because a key that differs between them makes a
+    /// node repeat a frame it has already forwarded.
+    pub fn dedup_hash(&self) -> [u8; 8] {
+        packet_hash_with_path_len(self.payload_type(), self.path_len_byte(), self.payload)
+    }
+
     /// The flood path as the entries MeshCore actually appended, each
     /// `path_hash_size` bytes: `Mesh::routeRecvPacket` writes
     /// `self_id.copyHashTo(&path[n * hash_size], hash_size)`, and a peer
@@ -152,11 +232,41 @@ fn has_transport_codes(header: u8) -> bool {
 }
 
 /// Dedup/seen-ring key: `sha256(payload_type || payload)[..8]`
-/// (`Packet::calculatePacketHash`; TRACE packets also hash `path_len`,
-/// which we accept as a rare false-recompute case).
+/// (`Packet::calculatePacketHash`, `mc:src/Packet.cpp:41-50`). Path, header,
+/// transport codes and timestamps are *not* hashed — with one exception:
+/// `TRACE` also hashes `path_len` (`Packet.cpp:45-47`), because the outbound
+/// and return legs of one trace carry different collected paths and must hash
+/// differently (audit gap 7; the old comment here called that a rare
+/// false-recompute case — it is a false-*negative*, we suppress the return leg
+/// as a dupe of the outbound one). Use [`packet_hash_with_path_len`] for that;
+/// this function keeps the plain type||payload form every other type needs.
 pub fn packet_hash(payload_type: u8, payload: &[u8]) -> [u8; 8] {
+    hash_with_trace_path_len(payload_type, None, payload)
+}
+
+/// [`packet_hash`] for a heard TRACE, folding in the on-air `path_len` byte
+/// the way `Packet::calculatePacketHash` does: `sha256(type || path_len(u16 LE)
+/// || payload)[..8]` for TRACE, and exactly [`packet_hash`]'s digest for every
+/// other type. `path_len` is the frame's path byte (`(size-1)<<6 | count`);
+/// upstream hashes the whole `uint16_t` field (`sha.update(&path_len,
+/// sizeof(path_len))`, `Packet.cpp:46`), whose high byte is always zero for a
+/// heard frame (`Packet::readFrom` fills it from one byte).
+pub fn packet_hash_with_path_len(payload_type: u8, path_len: u8, payload: &[u8]) -> [u8; 8] {
+    hash_with_trace_path_len(payload_type, Some(path_len), payload)
+}
+
+fn hash_with_trace_path_len(
+    payload_type: u8,
+    trace_path_len: Option<u8>,
+    payload: &[u8],
+) -> [u8; 8] {
     let mut h = Sha256::new();
     h.update([payload_type]);
+    if payload_type == PT_TRACE {
+        if let Some(pl) = trace_path_len {
+            h.update([pl, 0]); // sizeof(uint16_t), little-endian; high byte zero on air
+        }
+    }
     h.update(payload);
     let d = h.finalize();
     let mut out = [0u8; 8];
@@ -514,15 +624,136 @@ mod tests {
     }
 
     #[test]
-    fn parses_direct_route_and_ver2() {
-        // ver=1(01)<<6 | GRP_TXT(5)<<2 | DIRECT(2) => 0x40|0x14|0x02 = 0x56.
-        let raw = [0x56, 0x00, 0xAA, 0xBB];
+    fn parses_direct_route() {
+        // GRP_TXT(5)<<2 | DIRECT(2) => 0x14|0x02 = 0x16, payload ver 0.
+        // (This test used to carry a ver-1 header, 0x56: `Dispatcher::
+        // tryParsePacket` rejects every version above PAYLOAD_VER_1, so a ver-1
+        // frame is not one any node accepts — see `rejects_unsupported_*`.)
+        let raw = [0x16, 0x00, 0xAA, 0xBB];
         let f = Frame::parse(&raw).unwrap();
         assert!(!f.is_flood());
         assert!(f.is_direct());
-        assert_eq!(f.payload_ver(), 1);
+        assert_eq!(f.payload_ver(), 0);
         assert_eq!(f.type_name(), "GRP_TXT");
         assert_eq!(f.payload, &[0xAA, 0xBB]);
+    }
+
+    /// Gap 8, fixture per refused shape (`Dispatcher::tryParsePacket`,
+    /// `mc:src/Dispatcher.cpp:153-184`): an unsupported payload version, a
+    /// reserved path mode, and an over-long payload each parse to `None`.
+    #[test]
+    fn rejects_unsupported_payload_version() {
+        // ver 1..3: PAYLOAD_VER_2..4 are FUTURE (Packet.h:35-37); only ver 0
+        // passes `getPayloadVer() > PAYLOAD_VER_1`.
+        for ver in 1u8..=3 {
+            let raw = [(ver << 6) | (PT_GRP_TXT << 2) | ROUTE_DIRECT, 0x00, 0xAA];
+            assert!(
+                Frame::parse(&raw).is_none(),
+                "payload ver {ver} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_path_mode() {
+        // path_len upper bits 11 => hash_size 4, "Reserved for future"
+        // (Dispatcher.cpp:166-170; Packet.cpp:13-19). Count is irrelevant.
+        for count in [0u8, 1, 63] {
+            let raw = [
+                (PT_ADVERT << 2) | ROUTE_FLOOD,
+                (3 << 6) | count,
+                0xAA,
+                0xBB,
+                0xCC,
+                0xDD,
+            ];
+            assert!(
+                Frame::parse(&raw).is_none(),
+                "path mode 3 (count {count}) must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_payload_over_max_packet_payload() {
+        // MAX_PACKET_PAYLOAD 184 (MeshCore.h:20); 185 is "packet payload too
+        // big" (Dispatcher.cpp:180-184). The ceiling itself still parses.
+        let mut raw = vec![(PT_GRP_TXT << 2) | ROUTE_FLOOD, 0x00];
+        raw.extend(std::iter::repeat_n(0x5Au8, MAX_PACKET_PAYLOAD));
+        assert!(
+            Frame::parse(&raw).is_some(),
+            "184 bytes is the ceiling, inclusive"
+        );
+        raw.push(0x5A);
+        assert!(Frame::parse(&raw).is_none(), "185 bytes must not parse");
+    }
+
+    /// Gap 6: the forwarded set is exactly what `Mesh::onRecvPacket`'s switch
+    /// arms reach `routeRecvPacket` with; every refused type is named, and so
+    /// is the reserved space around them.
+    #[test]
+    fn flood_gate_forwards_exactly_the_upstream_set() {
+        let forwarded = [
+            (PT_REQ, "REQ"),
+            (PT_RESPONSE, "RESPONSE"),
+            (PT_TXT_MSG, "TXT_MSG"),
+            (PT_ACK, "ACK"),
+            (PT_ADVERT, "ADVERT"),
+            (PT_GRP_TXT, "GRP_TXT"),
+            (PT_GRP_DATA, "GRP_DATA"),
+            (PT_ANON_REQ, "ANON_REQ"),
+            (PT_PATH, "PATH"),
+        ];
+        for (pt, name) in forwarded {
+            assert!(flood_is_forwardable(pt), "{name} must be forwarded");
+        }
+        let refused = [
+            (PT_TRACE, "TRACE"),
+            (PT_MULTIPART, "MULTIPART"),
+            (PT_CONTROL, "CONTROL"),
+            (PT_RAW_CUSTOM, "RAW_CUSTOM"),
+        ];
+        for (pt, name) in refused {
+            assert!(!flood_is_forwardable(pt), "{name} must be refused");
+        }
+        // Everything else in the 4-bit type nibble is reserved: the `default:`
+        // arm ("Don't flood route unknown packet types!", Mesh.cpp:326-330).
+        for pt in [0x0Cu8, 0x0D, 0x0E, 0x10, 0x42, 0xFF] {
+            assert!(
+                !flood_is_forwardable(pt),
+                "reserved {pt:#04x} must be refused"
+            );
+        }
+    }
+
+    /// Gap 7: one trace's outbound and return legs carry different collected
+    /// paths, so their `path_len` differs — and with it the hash. The plain
+    /// [`packet_hash`] ignores `path_len` for every non-TRACE type.
+    #[test]
+    fn trace_hash_distinguishes_outbound_from_return() {
+        // A trace payload: tag(4) || auth(4) || flags(1), as createTrace writes.
+        let payload = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
+        let outbound = packet_hash_with_path_len(PT_TRACE, 0x01, &payload); // one hop in
+        let return_leg = packet_hash_with_path_len(PT_TRACE, 0x02, &payload); // two hops back
+        assert_ne!(
+            outbound, return_leg,
+            "the legs of one trace must hash apart"
+        );
+        // Byte order pinned: sha256(type || path_len u16 LE || payload)[..8].
+        let mut h = Sha256::new();
+        h.update([PT_TRACE]);
+        h.update([0x01u8, 0x00]);
+        h.update(payload);
+        assert_eq!(outbound, <[u8; 8]>::try_from(&h.finalize()[..8]).unwrap());
+        // Non-TRACE types ignore path_len entirely (Packet.cpp:45-47).
+        for pt in [PT_GRP_TXT, PT_ADVERT, PT_ACK] {
+            assert_eq!(
+                packet_hash_with_path_len(pt, 0x01, &payload),
+                packet_hash(pt, &payload),
+                "{} hash is path_len-blind",
+                type_name(pt)
+            );
+        }
     }
 
     #[test]
@@ -555,6 +786,14 @@ pub mod relay {
     /// Packet-hash dedup ring with a TTL: `check_and_record` returns true
     /// for a first (or TTL-expired) sighting. Keyed on
     /// [`packet_hash`] (sha256(type||payload)[..8]).
+    ///
+    /// `ttl_s == 0` means **no expiry**: upstream's `wasSeen`/`markSeen`
+    /// (`mc:src/Mesh.cpp:58-59,94-95,102-103,123-124`; the ring is
+    /// `helpers/SimpleMeshTables.h`, 160 entries, no timestamp field at all)
+    /// only forgets a hash when the ring wraps and evicts it. Zero is
+    /// therefore the faithful default — do not re-add an unconditional
+    /// expiry. A non-zero `ttl_s` is an operator choice and is honoured
+    /// exactly; capacity eviction always applies either way.
     pub struct SeenRing {
         ring: VecDeque<([u8; 8], u64)>,
         cap: usize,
@@ -571,10 +810,9 @@ pub mod relay {
         }
 
         pub fn check_and_record(&mut self, hash: [u8; 8], unix_now: u64) -> bool {
-            let seen = self
-                .ring
-                .iter()
-                .any(|(h, at)| *h == hash && unix_now.saturating_sub(*at) <= self.ttl_s);
+            let seen = self.ring.iter().any(|(h, at)| {
+                *h == hash && (self.ttl_s == 0 || unix_now.saturating_sub(*at) <= self.ttl_s)
+            });
             if seen {
                 return false;
             }
@@ -607,9 +845,10 @@ pub mod relay {
         path.chunks_exact(path_hash_size).any(|h| h == own)
     }
 
-    /// `MAX_PATH_SIZE`: MeshCore refuses to forward once the path bytes would
-    /// exceed this (`Mesh::routeRecvPacket`).
-    pub const MAX_PATH_BYTES: usize = 64;
+    /// `MAX_PATH_SIZE` (`mc:src/MeshCore.h:22`): MeshCore refuses to forward
+    /// once the path bytes would exceed this (`Mesh::routeRecvPacket`). The
+    /// constant lives at the crate root because `Frame::parse` enforces it too.
+    pub use crate::MAX_PATH_BYTES;
 
     /// A relay's copy of a flood frame: `raw` with **our hash appended to the
     /// flood path and the hop count bumped**, exactly as
@@ -719,9 +958,13 @@ pub mod relay {
         pub lon: Option<i32>,
     }
 
-    /// Parse a whole `PAYLOAD_TYPE_ADVERT` payload. The signature is **not**
-    /// verified (Ed25519 verify is out of scope for a passive repeater), so
-    /// name and position are claims, not proof.
+    /// Parse a whole `PAYLOAD_TYPE_ADVERT` payload. Parsing is parsing: the
+    /// signature is **not** checked here, so name and position are claims, not
+    /// proof. The forward/no-forward question — does this payload carry a
+    /// signature its own public key accepts — is [`advert_signature_ok`],
+    /// which is what MeshCore itself answers before it stores or repeats an
+    /// advert (`Mesh::onRecvPacket` verifies, then calls `onAdvertRecv` *and*
+    /// `routeRecvPacket`).
     pub fn parse_advert(payload: &[u8]) -> Option<Advert> {
         if payload.len() < ADVERT_DATA_OFF {
             return None; // MeshCore: "incomplete advertisement packet"
@@ -740,6 +983,36 @@ pub mod relay {
             lat: d.lat,
             lon: d.lon,
         })
+    }
+
+    /// Does this ADVERT payload carry a signature its own public key accepts?
+    ///
+    /// The question MeshCore answers before it repeats an advert:
+    /// `Mesh::onRecvPacket` builds `message = pub_key || ts || app_data`
+    /// (`mc:src/Mesh.cpp:274-280`), verifies it with the sender's own key, and
+    /// only on success calls `onAdvertRecv` *and* `routeRecvPacket`
+    /// (`:282-285`); a forged signature is logged and dropped (`:286-288`).
+    /// A `false` here means "do not put this on air".
+    ///
+    /// Total: a short payload, an unparseable app_data, or a bad signature all
+    /// answer `false`. The signed buffer is `pub_key || ts || app_data` with
+    /// app_data clamped to `MAX_ADVERT_DATA_SIZE` — exactly the bytes
+    /// [`parse_advert`] reads, and exactly what `Mesh::createAdvert` signed
+    /// (`mc:src/Mesh.cpp:427-435`), so a genuine advert verifies; the live
+    /// Corruptedstack capture is the fixture that pins it. (Upstream verifies
+    /// over the raw app_data bytes even if they do not parse as AdvertData;
+    /// this gate is at least as strict, and a real advert always parses — a
+    /// name is mandatory upstream — so the extra refusal cannot drop one.)
+    pub fn advert_signature_ok(payload: &[u8]) -> bool {
+        let Some(a) = parse_advert(payload) else {
+            return false;
+        };
+        // SIGNATURE_SIZE: the fixed 64-byte field between ts and app_data.
+        let Some(sig) = payload.get(ADVERT_SIG_OFF..ADVERT_SIG_OFF + 64) else {
+            return false;
+        };
+        let end = (ADVERT_DATA_OFF + MAX_ADVERT_DATA_SIZE).min(payload.len());
+        crate::identity::verify(&a.pubkey, a.timestamp, &payload[ADVERT_DATA_OFF..end], sig)
     }
 
     pub const ADV_TYPE_CHAT: u8 = 1;
@@ -1023,9 +1296,12 @@ pub mod relay {
             full.extend_from_slice(&[0x99u8; 63]);
             full.extend_from_slice(b"x");
             assert!(forward_for_relay(&full, &own).is_none());
-            // MAX_PATH_SIZE: 4-byte hashes fill 64 bytes at 16 entries.
-            let mut wide = vec![(PT_GRP_TXT << 2) | ROUTE_FLOOD, (3 << 6) | 16];
-            wide.extend_from_slice(&[0x99u8; 64]);
+            // MAX_PATH_SIZE: 3-byte hashes (mode 2) at 22 entries = 66 bytes.
+            // (It used to be a 4-byte-hash fixture, (3<<6)|16 — mode 3, which
+            // `Frame::parse` now refuses outright, so the cap below was no
+            // longer the thing under test.)
+            let mut wide = vec![(PT_GRP_TXT << 2) | ROUTE_FLOOD, (2 << 6) | 22];
+            wide.extend_from_slice(&[0x99u8; 66]);
             wide.extend_from_slice(b"x");
             assert!(forward_for_relay(&wide, &own).is_none());
         }
@@ -1070,6 +1346,92 @@ pub mod relay {
             assert_eq!(a.lat, Some(123_456_789));
             assert_eq!(a.lon, Some(-98_765_432));
             assert!(parse_advert_data(&[0x11, 1, 2, 3]).is_none()); // latlon truncated
+        }
+
+        /// The live Corruptedstack Rep advert *payload* (frame header stripped)
+        /// — the same capture `a_repeater_stamps_its_own_public_key_prefix`
+        /// above and `crate::identity`'s `verifies_a_real_meshcore_advert_signature`
+        /// use. Real firmware output, not ours.
+        const LIVE_ADVERT_PAYLOAD: &str = "b40142eeddfc48b5cc5f55407c10fa060224\
+             5ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae\
+             921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717\
+             b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f7\
+             2727570746564737461636b20526570";
+
+        /// Gap 3: the gate the daemon must run before it repeats an advert.
+        /// A genuine captured advert passes; any tampering, truncation or
+        /// zero signature fails — `false` means "do not put this on air".
+        #[test]
+        fn advert_signature_gate_accepts_genuine_and_refuses_forged() {
+            let payload = unhex(LIVE_ADVERT_PAYLOAD);
+            assert!(advert_signature_ok(&payload), "the live advert must verify");
+
+            let mut bad_sig = payload.clone();
+            bad_sig[ADVERT_SIG_OFF] ^= 0x01;
+            assert!(
+                !advert_signature_ok(&bad_sig),
+                "one signature bit must fail"
+            );
+
+            let mut bad_data = payload.clone();
+            let last = bad_data.len() - 1; // the name's final byte, "p"
+            bad_data[last] ^= 0x01;
+            assert!(
+                !advert_signature_ok(&bad_data),
+                "one app_data bit must fail"
+            );
+
+            assert!(
+                !advert_signature_ok(&payload[..ADVERT_DATA_OFF - 1]),
+                "truncated"
+            );
+            assert!(!advert_signature_ok(&[]), "empty");
+            // The zero-signature fixture `build_advert` makes is not an advert.
+            let unsigned = build_advert([0x42; 32], 1_795_600_000, &[0x82, b'r']);
+            assert!(!advert_signature_ok(&unsigned), "zero signature must fail");
+        }
+
+        #[test]
+        fn advert_signature_gate_accepts_our_own_signed_advert() {
+            let keys = crate::identity::Keys::from_seed([7u8; 32]);
+            let data = crate::identity::advert_data("rustrepeater", true).unwrap();
+            let blob = keys.advert(1_795_600_000, &data);
+            assert!(advert_signature_ok(&blob), "our signed advert must verify");
+        }
+
+        /// Gap 18: `ttl_s = 0` is upstream's timestamp-less ring — a hash stays
+        /// a dupe until eviction, however far the clock runs. A non-zero TTL is
+        /// still honoured, and the capacity cap still applies at zero.
+        #[test]
+        fn seen_ring_zero_ttl_never_expires_but_still_evicts() {
+            let mut never = SeenRing::new(4, 0);
+            let h = [9u8; 8];
+            assert!(never.check_and_record(h, 1_000));
+            assert!(
+                !never.check_and_record(h, 1_000 + 10_000),
+                "ttl 0: a dupe an hour later is still a dupe"
+            );
+            assert!(!never.check_and_record(h, u64::MAX), "and at any stamp");
+
+            let mut windowed = SeenRing::new(4, 600);
+            assert!(windowed.check_and_record(h, 1_000));
+            assert!(!windowed.check_and_record(h, 1_300), "inside the window");
+            assert!(
+                windowed.check_and_record(h, 1_000 + 10_000),
+                "a 600 s TTL still expires"
+            );
+
+            let mut small = SeenRing::new(2, 0);
+            assert!(small.check_and_record([1u8; 8], 0));
+            assert!(small.check_and_record([2u8; 8], 1));
+            assert!(
+                small.check_and_record([3u8; 8], 2),
+                "cap 2: first row evicted"
+            );
+            assert!(
+                small.check_and_record([1u8; 8], 3),
+                "zero TTL is not an infinite table"
+            );
         }
     }
 }

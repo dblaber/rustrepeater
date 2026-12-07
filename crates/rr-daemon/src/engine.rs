@@ -3453,7 +3453,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     }
     // Packet-hash seen-ring = upstream `_tables->wasSeen(pkt)`: suppress
     // repeat hearings (flood propagation, re-heard bursts).
-    let hash = rr_meshcore::packet_hash(f.payload_type(), f.payload);
+    let hash = f.dedup_hash();
     let fresh = run.mc_seen.check_and_record(hash, unix_now());
     if !fresh {
         run.stats.mc_dup += 1;
@@ -3607,12 +3607,39 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         skip("path_hash unset (a copy must carry our hash)", run);
         return;
     };
-    if f.path_hops() >= rl.max_hops {
-        skip("max_hops", run);
+    // Upstream's switch on payload type comes before any routing decision:
+    // `Mesh::onRecvPacket` reaches `routeRecvPacket` only from the REQ,
+    // RESPONSE, TXT_MSG, ACK, ADVERT, GRP_TXT, GRP_DATA, ANON_REQ and PATH
+    // arms, and `default:` swallows the rest (`mc:src/Mesh.cpp:116-330`). TRACE
+    // is refused earlier still, by `sendFlood` (`:638-641`), and MULTIPART's
+    // flood arm never sets an action (`:300-325`). Carrying a
+    // CONTROL/MULTIPART/RAW_CUSTOM/reserved flood onward is traffic no MeshCore
+    // node will accept, so we would be relaying it for nobody (gap 6).
+    if !rr_meshcore::flood_is_forwardable(pt) {
+        skip(
+            &format!("{} ({pt:#04X}) upstream refuses", f.type_name()),
+            run,
+        );
         return;
     }
+    // The config answer goes before the crypto: a run that has said it will not
+    // forward adverts should not pay an ed25519 verify for one.
     if pt == rr_meshcore::PT_ADVERT && !rl.adverts {
         skip("advert (mc_relay.adverts=false)", run);
+        return;
+    }
+    // An advert is the one MeshCore frame whose sender is checkable, and
+    // `Mesh::onRecvPacket` Ed25519-verifies it *before* it stores the contact
+    // **or** forwards the packet (`mc:src/Mesh.cpp:263-288`). A verbatim copy of
+    // a forged advert is the one lie this radio can amplify: every real node
+    // drops it, so we alone would carry it to hop N (gap 3). One verify per
+    // advert per hop is a budget MeshCore itself already pays.
+    if pt == rr_meshcore::PT_ADVERT && !rr_meshcore::relay::advert_signature_ok(f.payload) {
+        skip("advert (signature does not verify)", run);
+        return;
+    }
+    if f.path_hops() >= rl.max_hops {
+        skip("max_hops", run);
         return;
     }
     if flood_would_loop(f.path, f.path_hash_size as usize, &own) {
@@ -3698,7 +3725,7 @@ pub(crate) fn ingress_frame(
             radio,
             slot,
             proto: Proto::MeshCore,
-            key: rr_meshcore::packet_hash(f.payload_type(), f.payload),
+            key: f.dedup_hash(),
             channel_hash: f.payload.first().copied(),
             hop_limit: None,
             mt_ids: None,
@@ -3935,10 +3962,7 @@ fn emit_frame(
     c.tx_ms += airtime.as_millis() as u64;
     if meshcore {
         if let Some(f) = rr_meshcore::Frame::parse(frame) {
-            run.mc_seen.check_and_record(
-                rr_meshcore::packet_hash(f.payload_type(), f.payload),
-                unix_now(),
-            );
+            run.mc_seen.check_and_record(f.dedup_hash(), unix_now());
         }
     }
     Ok((
