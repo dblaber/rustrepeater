@@ -145,7 +145,7 @@
 
 .ident-actions {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   flex-wrap: wrap;
   gap: 12px;
   margin-top: auto;
@@ -211,7 +211,12 @@
 
 /* The on-demand transmit row: one button plus its own answer, inline with the
    file-write controls because both live in the same half's action line. It
-   never renders a colour-only state — the sentence is the state. */
+   never renders a colour-only state — the sentence is the state.
+
+   The answer sits on **its own line** (`flex-basis: 100%`), never beside the
+   button: when a long confirmation wrapped into the same flex line as the
+   button, the whole action row re-flowed and Send now dropped to a second
+   line — a click that changed the layout it was clicked from. */
 .ident-send {
   display: flex;
   align-items: center;
@@ -221,9 +226,9 @@
 }
 
 .ident-send .ident-send-msg {
+  flex-basis: 100%;
   font-size: 12px;
   line-height: 1.45;
-  max-width: 46ch;
   text-transform: none;
   letter-spacing: 0;
 }

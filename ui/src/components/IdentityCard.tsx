@@ -422,13 +422,13 @@ function SendNow({
     setBusy(true);
     setMsg(null);
     try {
-      const res = await postAdvert(token, protocol);
-      // The daemon's `note` is already a full clause ("the scan loop sends it
-      // between dwells …"), so the protocol goes in a label before an em dash
-      // — a full stop before it made one sentence out of two, the second half
-      // lowercased ("Queued for meshtastic. the scan loop …").
+      await postAdvert(token, protocol);
+      // One phrase, and nothing after it: the operator asked for the queue
+      // confirmation, not the daemon's explanation of when the loop picks the
+      // request up. The API still answers `note` for scripts that read the
+      // body; the page does not paint it.
       const label = protocol === "meshcore" ? "MeshCore advert" : "Meshtastic nodeinfo";
-      setMsg({ kind: "ok", text: `${label} queued — ${res.note}` });
+      setMsg({ kind: "ok", text: `${label} queued` });
       reload();
     } catch (e) {
       const text = e instanceof ApiError ? e.message : (e as Error).message;
