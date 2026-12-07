@@ -553,17 +553,19 @@ MeshCore (cited against `references/meshcore`):
 
 ## Corrections to our own docs
 
-Three statements in the tree are wrong about upstream. None changes behaviour;
-all three will mislead the next session, so fix them with whatever edit lands
-nearby.
+Three statements in the tree were wrong about upstream. None changed behaviour;
+all three would have misled the next session. **All three are now applied**
+(verified 2026-12-07 by grepping for the old wording, not by trusting this
+list), and are kept here because the firmware citations are the reason.
 
-1. **AGENTS.md, *Code map***: "`viewer.rs` … Meshtastic as header + **PKCS7
+1. **AGENTS.md, *Code map*** — *applied*: "`viewer.rs` … Meshtastic as header + **PKCS7
    strip**". There is no PKCS#7 anywhere in firmware's CTR path
    ([confirmed](#detail--meshtastic): `grep -i pkcs references/firmware/src` is
    empty). The payload is a bare protobuf `Data`.
 2. **`crates/rr-daemon/src/nodeinfo.rs:3-8`, `config.rs:1051-1053`,
-   `rr-meshtastic/src/identity.rs:5-16`**: "the default STRICT policy … drops an
-   unsigned nodeinfo". [confirmed] Firmware's default is
+   `rr-meshtastic/src/identity.rs:5-16`** — *applied 2026-12-07* to the first two;
+   the third named the policy correctly and was left alone: "the default STRICT
+   policy … drops an unsigned nodeinfo". [confirmed] Firmware's default is
    `PACKET_SIGNATURE_POLICY_COMPATIBLE` = 0, whose own header comment reads
    *"This is the default: firmware before 2.8 strips signatures when relaying"*
    (`fw:src/mesh/generated/meshtastic/config.pb.h:414-420`), and unsigned
@@ -571,7 +573,7 @@ nearby.
    778-790`). Signing is still the right call — it is what makes a first-contact
    nodeinfo verifiable at all (`fw:src/mesh/Router.cpp:684-700`) — but the
    reason is that, not a default that would otherwise drop us.
-3. **`crates/rr-meshcore/src/lib.rs:153-155`**: calls the missing `path_len` in
+3. **`crates/rr-meshcore/src/lib.rs:153-155`** — *applied*: calls the missing `path_len` in
    the TRACE hash "a rare false-recompute case". It is not false-positive, it is
    a false-*negative*: the return leg of a trace differs from the outbound leg
    only in `path_len`, so we suppress it as a dupe (gap 7).

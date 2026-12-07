@@ -2317,15 +2317,23 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   SetModulation/SetPacket/sync encodings, register errata, failure→cause
   table. Read it before touching `rr-ch341`/`rr-sx1262`/`rr-radio`; update
   it when you learn something new (probe it in `rr-spike` first).
-- `docs/protocol-adherence.md` (committed, 2026-12-06): the audit of our
-  Meshtastic and MeshCore codecs against `references/firmware` and
-  `references/meshcore`, cited line-by-line to those checkouts, with a
-  prioritised gap/effort table. Read it before changing a codec constant, a
-  relay gate, or a TX frame size — and note its *Verified correct* list, which
-  is the part that saves re-auditing. It also corrects three claims our own
+- `docs/protocol-adherence.md` (committed, 2026-12-06, statuses updated
+  2026-12-07): the audit of our Meshtastic and MeshCore codecs against
+  `references/firmware` and `references/meshcore`, cited line-by-line to those
+  checkouts. Every one of its 29 gaps carries a **Status** column: **18 landed,
+  1 kept deliberate (21), 10 open**, with the commit named for each landed one.
+  P0 and P1 are closed. Read it before changing a codec constant, a relay gate,
+  or a TX frame size — and note its *Verified correct* list, which is the part
+  that saves re-auditing. What is left is almost all decode coverage: AEAD
+  channels (10), the MeshCore payload framings (11–13), the two traceroute
+  fidelity bugs (27, 28) and the responders (24, 26, 29). Three landed gaps have
+  a *half*-grade un-run and say so in the row (4's and 15's sim shapes, 3's live
+  witness) — do not claim those proven. It also corrects three claims our own
   comments made about upstream (no PKCS#7 in firmware's CTR path; firmware's
   default signature policy is COMPATIBLE, not STRICT; the TRACE hash gap is a
-  false dupe, not a false recompute).
+  false dupe, not a false recompute) — all three now applied in the code, and a
+  fourth, the audit's own gap-5 clause, which read firmware's RX-edge
+  `hop_start == 0` nulling as a TX stamp rule.
 - `tools/mc-advert-oracle/` (committed, our own C): compiles the ed25519 from
   `references/meshcore/lib/ed25519` at build time (nothing vendored) and asks the
   question our Rust tests cannot — does *MeshCore's* verifier accept the advert
