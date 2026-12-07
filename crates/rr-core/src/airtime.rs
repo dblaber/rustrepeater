@@ -253,7 +253,7 @@ mod tests {
     /// (`bwCodeToKHz`) lists exactly these, and the whole-kHz rows are their own
     /// values — so this is the table the integer spelling is a lossy alias for.
     #[test]
-    fn the_half_kHz_bandwidths_are_the_firmware_ones() {
+    fn the_half_khz_bandwidths_are_the_firmware_ones() {
         for (spelling, real) in [
             (7, 7_800.0),
             (10, 10_400.0),
