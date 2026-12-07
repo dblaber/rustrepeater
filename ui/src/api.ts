@@ -733,6 +733,14 @@ export interface SnoopEntry {
   text?: string;
   name?: string;
   path?: string;
+  /** MeshCore unicast only (`REQ`/`RESPONSE`/`TXT_MSG`/`PATH`): the two
+   * addressing bytes the payload carries in the clear before its MAC and
+   * encrypted data. They are **hashes**, each a node's public-key prefix, so
+   * they name a peer only against an identity the daemon has seen; a repeat of
+   * the same byte across two frames is the only claim a passive listener can
+   * make. Absent for every other frame type. */
+  mc_dest_hash?: number;
+  mc_src_hash?: number;
   /** Airframe-specific, so it is labelled where it is read, never assumed:
    * Meshtastic — the header's remaining ttl budget (`hop_limit`); the packet
    * has travelled `hop_start - hops` relays from its origin.

@@ -200,6 +200,30 @@ impl<'a> Frame<'a> {
         (((self.path_hash_size - 1) as usize) << 6 | count) as u8
     }
 
+    /// The two addressing bytes a unicast-style payload carries in the clear,
+    /// for the four types that start with them: `REQ`, `RESPONSE`, `TXT_MSG`,
+    /// `PATH` (`Mesh::onRecvPacket` reads `payload[0]` as `dest_hash` and
+    /// `payload[1]` as `src_hash` before the MAC+encrypted data,
+    /// `mc:src/Mesh.cpp:133-136,197-200`). `None` for every other type, and for
+    /// one too short to carry both.
+    ///
+    /// These are **`copyHashTo` hashes, not node ids**: `Identity::isHashMatch`
+    /// compares a destination byte against a contact's public-key prefix, so a
+    /// peer is only nameable by matching it against the contacts the listener
+    /// happens to hold. `ANON_REQ` is deliberately absent — its second field is
+    /// the sender's full 32-byte public key (`mc:src/Mesh.cpp:199-201`), an
+    /// identity rather than a hash, and belongs to a different accessor.
+    pub fn unicast_hashes(&self) -> Option<(u8, u8)> {
+        if !matches!(
+            self.payload_type(),
+            PT_REQ | PT_RESPONSE | PT_TXT_MSG | PT_PATH
+        ) {
+            return None;
+        }
+        let mut p = self.payload.iter().copied();
+        Some((p.next()?, p.next()?))
+    }
+
     /// This frame's dedup key exactly as upstream computes it:
     /// [`packet_hash_with_path_len`], which is `packet_hash` for every type but
     /// `TRACE`. Four places in the daemon need it — the RX seen-ring, the snoop
@@ -772,6 +796,51 @@ mod tests {
         h.update([0x01]);
         let want = h.finalize();
         assert_eq!(&packet_hash(PT_ADVERT, &[0x01])[..2], &want[..2]);
+    }
+
+    /// Gap 12: a unicast's two addressing bytes sit at a fixed offset in the
+    /// payload, ahead of the MAC and encrypted data, and a passive listener can
+    /// read them. `Mesh::onRecvPacket` takes `payload[0]` as `dest_hash` and
+    /// `payload[1]` as `src_hash` (`mc:src/Mesh.cpp:133-136`), so an accessor
+    /// that guessed the offset would name the wrong pair of nodes on every
+    /// frame — and a frame that carries neither must not yield an invented one.
+    #[test]
+    fn a_unicast_names_its_destination_and_sender_and_nothing_else_does() {
+        // dest 0x4d, src 0x7d, then 2 bytes of MAC and a short ciphertext.
+        let body = [0x4d, 0x7d, 0xaa, 0xbb, 0xcc, 0xdd];
+        for pt in [PT_REQ, PT_RESPONSE, PT_TXT_MSG, PT_PATH] {
+            let raw = build_flood_frame(pt, &body);
+            let f = Frame::parse(&raw).expect("a parseable unicast");
+            assert_eq!(
+                f.unicast_hashes(),
+                Some((0x4d, 0x7d)),
+                "{} carries the pair at payload[0..2]",
+                type_name(pt)
+            );
+        }
+        // The types whose payload does not begin with a hash pair answer `None`,
+        // rather than reading a group's channel byte or an advert's pubkey prefix
+        // as an address.
+        for (pt, body) in [
+            (PT_GRP_TXT, [0x11u8, 0x00, 0x00, 0x7d, 0x4d].as_slice()),
+            (PT_ADVERT, [0x7du8, 0x99, 0x4d, 0x00].as_slice()),
+            (PT_ACK, [0x4du8, 0x7d].as_slice()),
+            (PT_TRACE, [0x4du8, 0x7d, 0x00].as_slice()),
+        ] {
+            let raw = build_flood_frame(pt, body);
+            let f = Frame::parse(&raw).expect("a parseable frame");
+            assert_eq!(
+                f.unicast_hashes(),
+                None,
+                "{} has no hash pair",
+                type_name(pt)
+            );
+        }
+        // A unicast too short to carry both is no answer at all: half a pair is
+        // not a destination and a sender.
+        let bare = build_flood_frame(PT_TXT_MSG, &[0x4d]);
+        let short = Frame::parse(&bare).unwrap();
+        assert_eq!(short.unicast_hashes(), None);
     }
 }
 

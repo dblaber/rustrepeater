@@ -393,12 +393,17 @@ fn waypoint_json(w: &ports::Waypoint) -> Value {
 /// even when nothing else can be.
 fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     let mut caveats: Vec<String> = Vec::new();
-    let kind = match e.kind.as_str() {
-        "advert" => "advert (an identity announcement)",
-        "text" => "group text",
-        "ack" => "ack",
-        "pulse" => "peer pulse",
-        other => other,
+    // `kind` is one of three documented values, so the two kinds of MeshCore
+    // text — a group broadcast and a direct unicast — are separated by the
+    // frame's own type name, which the row carries as `packet`. Calling a
+    // `TXT_MSG` a group text is exactly the confusion gap 12 is about.
+    let kind = match (e.kind.as_str(), e.packet.as_deref()) {
+        ("advert", _) => "advert (an identity announcement)",
+        ("text", Some("TXT")) => "direct text (encrypted to one node)",
+        ("text", _) => "group text",
+        ("ack", _) => "ack",
+        ("pulse", _) => "peer pulse",
+        (other, _) => other,
     };
     let mut summary = format!("MeshCore {kind}");
     if let Some(n) = &e.name {
@@ -445,7 +450,22 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         "hops": e.hops,
         "path": path,
         "from": e.from,
+        "mc_dest_hash": e.mc_dest_hash.map(|h| format!("0x{h:02x}")),
+        "mc_src_hash": e.mc_src_hash.map(|h| format!("0x{h:02x}")),
     });
+    // A unicast's two addressing bytes are read off the wire, not resolved:
+    // `Mesh::onRecvPacket` compares `dest_hash` with `self_id.isHashMatch` and
+    // looks the sender up by `src_hash` in **its own** contacts
+    // (`mc:src/Mesh.cpp:147,150`), and this daemon holds no contacts — it is a
+    // passive listener with no pairing. So the honest statement is the byte and
+    // what kind of thing it is, the same rule as `path_note` below.
+    if e.mc_dest_hash.is_some() || e.mc_src_hash.is_some() {
+        out["address"]["unicast_note"] = json!(
+            "a MeshCore unicast carries dest_hash and src_hash in the clear, one byte each \
+             (Mesh::onRecvPacket); each is a node's public-key prefix, so naming it needs that \
+             node's identity, which this daemon does not hold"
+        );
+    }
     if !path.is_empty() {
         out["path"] = json!(path);
         out["path_note"] = json!(
@@ -888,6 +908,48 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("public-key prefix"));
+    }
+
+    /// Gap 12's rendering half. Two things a viewer must not get wrong about a
+    /// MeshCore text: which kind it is — `kind` is one of three documented
+    /// buckets, so a unicast `TXT` and a `GRP_TXT` broadcast both arrive as
+    /// `"text"` and only `packet` separates them — and that the two addressing
+    /// bytes are hashes rather than addresses. A page that printed
+    /// `From: 0x7d` would be claiming an address the wire does not carry.
+    #[test]
+    fn a_direct_text_is_not_called_a_group_text_and_its_hashes_are_labelled() {
+        let mut direct = SnoopEntry::new("meshcore", "meshcore-us", 44);
+        direct.kind = "text".into();
+        direct.packet = Some("TXT".into());
+        direct.mc_dest_hash = Some(0x4d);
+        direct.mc_src_hash = Some(0x7d);
+        let v = view(&direct, None);
+        let s = v["summary"].as_str().unwrap();
+        assert!(s.contains("direct text"), "{s}");
+        assert!(
+            !s.contains("group text"),
+            "a unicast is not a broadcast: {s}"
+        );
+        assert_eq!(v["address"]["mc_dest_hash"], "0x4d");
+        assert_eq!(v["address"]["mc_src_hash"], "0x7d");
+        assert!(
+            v["address"]["unicast_note"]
+                .as_str()
+                .unwrap()
+                .contains("public-key prefix"),
+            "the bytes are labelled as hashes: {v}"
+        );
+
+        // The broadcast keeps its name and carries no addressing at all.
+        let mut group = SnoopEntry::new("meshcore", "meshcore-us", 44);
+        group.kind = "text".into();
+        group.packet = Some("GRP_TXT".into());
+        let g = view(&group, None);
+        assert!(g["summary"].as_str().unwrap().contains("group text"));
+        assert!(
+            g["address"]["unicast_note"].is_null(),
+            "a broadcast invents no peers: {g}"
+        );
     }
 
     /// The MeshCore case that is neither "we read it" nor "we have no key": the

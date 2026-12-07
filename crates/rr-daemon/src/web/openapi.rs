@@ -867,6 +867,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "text": {"type": "string", "description": "The real plaintext, only where the payload is text (a text port, or a MeshCore group text whose MAC verified); never a lossy rendering of a binary payload"},
                     "name": {"type": "string", "description": "MeshCore advert's claimed name, or a Meshtastic NODEINFO_APP long name: a claim, not a verified identity"},
                     "path": {"type": "string", "description": "MeshCore flood path as hex"},
+                    "mc_dest_hash": {"type": "integer", "description": "MeshCore unicast only (`REQ`/`RESPONSE`/`TXT_MSG`/`PATH`): the destination hash at `payload[0]`, in the clear ahead of the MAC and encrypted data. A **hash**, not a node id — a node's is the leading byte(s) of its public key, so naming it needs that node's identity, which a listener with no pairing does not hold. Absent for every other frame type"},
+                    "mc_src_hash": {"type": "integer", "description": "The sender hash at `payload[1]` of the same four MeshCore frame types; same caveat as `mc_dest_hash`"},
                     "hops": {"type": "integer"},
                     "route": {"type": "string", "description": "MeshCore route flags"},
                     "rssi": {"type": "integer", "description": "dBm"},
@@ -1437,6 +1439,68 @@ mod tests {
             }
         }
         assert!(text.contains("restart_required"));
+    }
+
+    /// The snoop schema is hand-written, so nothing but this test stops it
+    /// describing a row the daemon no longer answers. `SnoopEntry` skips every
+    /// optional key when it is `None`, so a row built from `Default` serialises
+    /// to exactly the keys that are always present — the schema's `required`
+    /// list — and a row with every optional key set is the whole `properties`
+    /// set. A field that gains a name in the struct and not in the document
+    /// fails here rather than in a client.
+    #[test]
+    fn the_snoop_schema_names_every_field_the_row_serialises() {
+        use crate::server::SnoopEntry;
+        let d = doc(&[]);
+        let schema = &d["components"]["schemas"]["SnoopEntry"];
+        let keys = |v: &Value| -> Vec<String> {
+            let mut k: Vec<String> = v
+                .as_object()
+                .expect("a row serialises to an object")
+                .keys()
+                .cloned()
+                .collect();
+            k.sort();
+            k
+        };
+        let always = keys(&serde_json::to_value(SnoopEntry::default()).unwrap());
+        let mut required: Vec<String> = schema["required"]
+            .as_array()
+            .expect("a required list")
+            .iter()
+            .map(|r| r.as_str().unwrap().to_string())
+            .collect();
+        required.sort();
+        assert_eq!(
+            always, required,
+            "`required` must be exactly the keys a row cannot omit"
+        );
+
+        let mut e = SnoopEntry::new("meshcore", "mc", 44);
+        e.channel = Some("dmb".into());
+        e.channel_hash = Some(0x11);
+        e.from = Some("7d1b09".into());
+        e.to = Some("4d".into());
+        e.id = Some("1234".into());
+        e.mc_dest_hash = Some(0x4d);
+        e.mc_src_hash = Some(0x7d);
+        e.portnum = Some(1);
+        e.packet = Some("TXT".into());
+        e.preview = Some("x".into());
+        e.text = Some("x".into());
+        e.name = Some("x".into());
+        e.path = Some("b4".into());
+        e.hops = Some(1);
+        e.route = Some("flood".into());
+        e.rssi = Some(-60);
+        e.snr = Some(8.0);
+        e.tried_default = true;
+        for k in keys(&serde_json::to_value(&e).unwrap()) {
+            assert!(
+                schema["properties"].get(&k).is_some(),
+                "`{k}` is served by /api/snoop but named by no schema"
+            );
+        }
     }
 
     #[test]

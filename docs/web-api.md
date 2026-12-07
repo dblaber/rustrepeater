@@ -1118,7 +1118,7 @@ One row, as the receiver built it:
 | --- | --- |
 | `seq`, `ts` | the snoop cursor (1-based, its own — *not* `LogEvent::seq`) and the unix second |
 | `protocol`, `slot` | which airframe parsed it and **which slot in the plan heard it** — the source the page leads with |
-| `kind` | the semantic bucket: Meshtastic `text` \| `position` \| `nodeinfo` \| `routing` \| `telemetry` \| `traceroute` \| `waypoint` \| `admin` \| `packet`; MeshCore `text` \| `advert` \| `frame`. What the port/frame *is*, not whether a channel opened it — a `POSITION_APP` is `position` whether or not a key decrypted it |
+| `kind` | the semantic bucket: Meshtastic `text` \| `position` \| `nodeinfo` \| `routing` \| `telemetry` \| `traceroute` \| `waypoint` \| `admin` \| `packet`; MeshCore `text` \| `advert` \| `frame`. What the port/frame *is*, not whether a channel opened it — a `POSITION_APP` is `position` whether or not a key decrypted it. It is a **bucket**, so MeshCore's two kinds of text — a `GRP_TXT` broadcast and a `TXT_MSG` direct message — are both `text` and only `packet` separates them |
 | `packet` | firmware's exact type label: a Meshtastic `PortNum` enum name (`TEXT_MESSAGE_APP`, `POSITION_APP`, `TELEMETRY_APP`, …) or a MeshCore `Frame::type_name()` (`GRP_TXT`, `ADVERT`, …). Absent when the frame could not be decoded far enough to know |
 | `preview` | one line of human-readable content, and never binary: the text of a text port, coordinates for a position, a name for a nodeinfo, `acknowledgement`/`error: …` for routing, or an explicit `TELEMETRY_APP · 24 B — payload not decoded by this daemon`. Absent when there is nothing honest to say |
 | `decoded` | an armed channel opened it (plaintext follows); an advert is deliberately *not* `decoded` — its payload was read, not decrypted. A decoded non-text port (position, telemetry) still has `decoded: true` because a key opened the frame, but no `text` |
@@ -1127,6 +1127,7 @@ One row, as the receiver built it:
 | `from`, `to`, `id`, `portnum` | Meshtastic addressing, when the header parsed |
 | `name` | MeshCore advert's claimed name, or a Meshtastic `NODEINFO_APP` long name. A claim — the signature is not verified here |
 | `path`, `hops`, `route` | MeshCore flood path as hex, its count, and the route flags |
+| `mc_dest_hash`, `mc_src_hash` | MeshCore **unicast** only — `REQ`, `RESPONSE`, `TXT_MSG`, `PATH` — whose payload begins `dest_hash(1) ‖ src_hash(1)` in the clear, ahead of the MAC and encrypted data (`Mesh::onRecvPacket`, `mc:src/Mesh.cpp:130-137`; MeshCore's own logger prints the same pair as `[src -> dest]`, `mc:src/Dispatcher.cpp:231-233`). They are **hashes, not node ids**: a node's is the leading byte(s) of its public key, so a peer can only be named against an identity this daemon holds, and a repeater with no pairing holds none. Absent for every other frame type — a group text's first byte is a *channel* hash, and reading it as a destination would invent a peer on every frame |
 | `text` | the real plaintext, only where the payload *is* text (a text port, or a MeshCore group text whose MAC verified). Never a lossy rendering of a binary payload |
 | `rssi`, `snr` | the chip's own measurement, **absent** when `GetPacketStatus` failed — a failed read is never stored as 0 dBm |
 | `tried_default` | `true` when no armed key opened the frame **and** the airframe's published default key did not either (see *The published default keys*). Absent/false otherwise, so a row that was simply never eligible does not read as a refusal |
@@ -1181,15 +1182,15 @@ no amount of asking this endpoint again changes that.
 
 The reply is the snoop row verbatim (`seq`, `ts`, `slot`, `protocol`, `kind`,
 `packet`, `preview`, `decoded`, `dup`, `rssi`, `snr`, `channel`, `channel_hash`,
-`from`/`to`/`id`, `portnum`, `text` where the payload is really text, `len`,
-`raw_hex`, `plain_hex`, `tried_default`)
+`from`/`to`/`id`, `portnum`, `mc_dest_hash`/`mc_src_hash`, `text` where the payload
+is really text, `len`, `raw_hex`, `plain_hex`, `tried_default`)
 plus one `view` object:
 
 | `view` field | meaning |
 | --- | --- |
 | `summary` | one line that reads as English: `Meshtastic position update from 433A9874 to the broadcast address on default #1 (hash 0x08), 6 relay(s) in`, `MeshCore advert (an identity announcement), 1 relay(s) in (0xb4) — a repeat hearing of a frame already seen` |
 | `reason` | **present only when nothing opened the frame**, and every branch names the key that was tried and the hash the air carried — "encrypted" alone sends an operator hunting for a setting they already changed. `tried_default` says whether the published default key was tried too |
-| `address` | the header: `from`, `to`, `broadcast`, `hop_start`/`hop_limit`, `relays_in` on Meshtastic; `hops`, `path[]`, `route` on MeshCore. The header is public air, so an unreadable frame still gets its full addressing |
+| `address` | the header: `from`, `to`, `broadcast`, `hop_start`/`hop_limit`, `relays_in` on Meshtastic; `hops`, `path[]`, `route` on MeshCore, plus `mc_dest_hash`/`mc_src_hash` and a `unicast_note` on the four unicast types. The header is public air, so an unreadable frame still gets its full addressing |
 | `port` | Meshtastic only: `{number, name, known, carries}` — `3` becomes `POSITION_APP` with a cited note about what that port carries, from `rr_meshtastic::ports`; an unknown port stays `number: 67, known: false` with no invented name |
 | `content` | what it carries, as a tagged object: `kind: "text"` + the string, `"position"` + `{lat, lon, altitude_m, precision_bits, location_source, time}`, `"nodeinfo"` + the claimed `nodeinfo` (`long_name`, `short_name`, `hw_model` and `role` each as `{raw, name}`), `"routing"` (an `error_reason`, a route request/reply, or `{kind: "ack"}` — an empty `Routing` *is* firmware's success ack), `"route_discovery"` + `{route[], snr_towards[], route_back[], snr_back[]}` with node ids as `!aabbccdd`, `"waypoint"`, `"advert"` + the claimed `name`/`node_id`, or `"undecoded"` + a length when the port parsed but this build names no decoder for it. **Absent, not empty**, when nothing opened the frame |
 | `path[]`, `path_note` | MeshCore flood path, one hex byte per relay — `"0xb4"`. They are shown **as bytes**: a byte is a relaying node's public-key prefix (fact 29), so it resolves to a node only against an identity this daemon has seen, and that resolution is `/api/nodes`'s `relays[].candidates[]`, not this endpoint's guess. `path_note` says so in the reply |

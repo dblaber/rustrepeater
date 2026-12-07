@@ -3503,9 +3503,25 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     .into();
     if pt == rr_meshcore::PT_GRP_TXT {
         sn.channel_hash = f.payload.first().copied();
-    } else if pt == rr_meshcore::PT_TXT_MSG {
+    } else if let Some((dest, src)) = f.unicast_hashes() {
+        // The two addressing bytes of a REQ/RESPONSE/TXT_MSG/PATH, which are in
+        // the clear ahead of the MAC+encrypted data (`Mesh::onRecvPacket`,
+        // `mc:src/Mesh.cpp:133-136`). Naming them is the whole of what a
+        // repeater without contacts can say about a peer-to-peer exchange —
+        // audit gap 12 — so they go on the row *and* the log line, because a
+        // capture read from a log has no API to consult.
+        sn.mc_dest_hash = Some(dest);
+        sn.mc_src_hash = Some(src);
+        let verb = match pt {
+            rr_meshcore::PT_PATH => "a return path to",
+            rr_meshcore::PT_RESPONSE => "a reply to",
+            rr_meshcore::PT_TXT_MSG => "a direct text to",
+            _ => "a request to",
+        };
+        // Short, because this string is a feed row's face; the packet viewer
+        // carries the full caveat (`address.unicast_note`).
         sn.preview = Some(format!(
-            "TXT · {} B — direct text message, not decrypted by this daemon",
+            "{verb} 0x{dest:02x} from 0x{src:02x}, {} B encrypted",
             f.payload.len()
         ));
     } else if pt != rr_meshcore::PT_ADVERT {
@@ -3575,11 +3591,18 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         }
         return;
     }
+    // A unicast's addressing bytes belong on the line too: a capture read out of
+    // a log has no API to consult, and "REQ to 0x4d from 0x7d" is the whole of
+    // what a repeater without contacts can say about the exchange (gap 12).
+    let addrs = f
+        .unicast_hashes()
+        .map(|(d, s)| format!(" to=0x{d:02x} from=0x{s:02x}"))
+        .unwrap_or_default();
     emit(
         sink,
         "rx-mc",
         format!(
-            "  mc {} {route} hops={} ver={} len={} rssi={} snr={} slot {on}",
+            "  mc {} {route} hops={} ver={} len={} rssi={} snr={} slot {on}{addrs}",
             f.type_name(),
             f.path_hops(),
             f.payload_ver(),
@@ -6054,6 +6077,138 @@ path = "/tmp/opencode/captured.hexl"
             .iter()
             .map(|e| e.line.clone())
             .collect()
+    }
+
+    /// The same hand-off, but keeping the sink so the snoop ring can be graded
+    /// beside the log lines. A row's fields and its log line are two renderings
+    /// of one hearing, and a test that read only one would let the other drift.
+    fn hear_row<'a>(
+        cfg: &'a Config,
+        slot: usize,
+        frame: &'a [u8],
+        run: &mut Run,
+    ) -> (Vec<String>, Vec<server::SnoopEntry>) {
+        let sink = std::sync::Arc::new(server::Shared::new("test", Vec::new()));
+        let before = sink.event_count();
+        handle_rx(
+            RxEv {
+                cfg,
+                monitor: true,
+                keys: &[],
+                mc_chans: &[],
+                sink: Some(&sink),
+                slot,
+                frame,
+                rssi: None,
+                snr4: None,
+            },
+            run,
+        );
+        let lines = sink
+            .log_tail((sink.event_count() - before) as usize)
+            .iter()
+            .map(|e| e.line.clone())
+            .collect();
+        let rows = sink
+            .snoop_rows(&server::SnoopFilter {
+                n: 16,
+                ..Default::default()
+            })
+            .0;
+        (lines, rows)
+    }
+
+    /// One MeshCore preset, so a frame handed to `slot 0` goes down the MC path.
+    fn mc_cfg() -> Config {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    /// Gap 12: a peer-to-peer exchange is not invisible to a repeater. A
+    /// `TXT_MSG`/`REQ`/`RESPONSE`/`PATH` carries its destination and sender
+    /// hashes in the clear (`Mesh::onRecvPacket`, `mc:src/Mesh.cpp:133-136`),
+    /// and both renderings of the hearing must say so: the ring row (what the
+    /// dashboard and `/api/snoop` serve) and the log line (what an offline
+    /// capture has). Before this, a unicast arrived as a bare
+    /// "TXT_MSG · n B — this daemon does not decode this frame type", which
+    /// reads as a dead end when the frame in fact names both of its nodes.
+    #[test]
+    fn a_meshcore_unicast_reports_both_addresses_without_naming_a_node() {
+        let cfg = mc_cfg();
+        let mut run = Run::new(&cfg);
+        // dest 0x4d, src 0x7d, then MAC + ciphertext. Nothing is armed, so the
+        // payload stays shut — the addressing is the only fact available.
+        let frame = rr_meshcore::build_flood_frame(
+            rr_meshcore::PT_TXT_MSG,
+            &[0x4d, 0x7d, 0xaa, 0xbb, 0xcc],
+        );
+        let (lines, rows) = hear_row(&cfg, 0, &frame, &mut run);
+
+        assert_eq!(rows.len(), 1, "the hearing is one row: {rows:?}");
+        let r = &rows[0];
+        assert_eq!(r.mc_dest_hash, Some(0x4d), "the destination byte: {r:?}");
+        assert_eq!(r.mc_src_hash, Some(0x7d), "the sender byte: {r:?}");
+        assert!(!r.decoded, "no key was armed, so nothing was read");
+        let prev = r.preview.as_deref().unwrap_or_default();
+        assert!(prev.contains("0x4d") && prev.contains("0x7d"), "{prev:?}");
+        assert!(
+            prev.contains("direct text"),
+            "a TXT_MSG is a unicast, not a group broadcast: {prev:?}"
+        );
+        assert_eq!(r.packet.as_deref(), Some("TXT"), "the codec's own name");
+        assert!(
+            !prev.contains("does not decode"),
+            "the row must not claim ignorance about the addressing it just gave: {prev:?}"
+        );
+        // And the log line carries the same pair, because a log-only capture has
+        // no API to consult.
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("mc TXT") && l.contains("to=0x4d") && l.contains("from=0x7d")),
+            "the rx-mc line names both hashes: {lines:?}"
+        );
+    }
+
+    /// The other half: a group text has no addressing to report, and must not be
+    /// given any. A `GRP_TXT` payload opens with the channel hash byte, which is
+    /// not a destination — reading it as one would invent a peer on every frame.
+    #[test]
+    fn a_meshcore_group_text_invents_no_addresses() {
+        let cfg = mc_cfg();
+        let mut run = Run::new(&cfg);
+        let frame =
+            rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &[0x11, 0x00, 0x7d, 0x4d]);
+        let (lines, rows) = hear_row(&cfg, 0, &frame, &mut run);
+        let r = rows.first().expect("the group text is a row");
+        assert_eq!(
+            r.mc_dest_hash, None,
+            "its first byte is a channel hash: {r:?}"
+        );
+        assert_eq!(r.mc_src_hash, None);
+        assert_eq!(
+            r.channel_hash,
+            Some(0x11),
+            "and it is filed as the channel: {r:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("to=0x")),
+            "no addressing on a broadcast's line: {lines:?}"
+        );
     }
 
     /// Gap 14, graded: overhearing a copy with **more** hops left replaces the

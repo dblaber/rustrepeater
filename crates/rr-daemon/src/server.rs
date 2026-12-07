@@ -294,6 +294,17 @@ pub struct SnoopEntry {
     pub to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// A MeshCore unicast (`REQ`/`RESPONSE`/`TXT_MSG`/`PATH`) names its
+    /// destination and its sender with one byte each, in the clear, at
+    /// `payload[0]`/`payload[1]` (`Mesh::onRecvPacket`,
+    /// `mc:src/Mesh.cpp:133-136`). They are **hashes, not node ids**: a peer's
+    /// hash is the leading byte(s) of its public key, so the most a passive
+    /// listener can honestly say is that two frames carry the same one. Held
+    /// per-frame, never promoted to a node row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mc_dest_hash: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mc_src_hash: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portnum: Option<u32>,
     /// Firmware's exact packet/frame type label: a Meshtastic `PortNum` enum

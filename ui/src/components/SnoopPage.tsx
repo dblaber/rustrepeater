@@ -76,6 +76,17 @@ function hashHex(b: number): string {
   return `0x${b.toString(16).padStart(2, "0")}`;
 }
 
+/** The two addressing bytes a MeshCore unicast carries in the clear, formatted
+ * the way the daemon spells them, or `null` for any frame that has none. They
+ * are **hashes** — a node's public-key prefix — so the word is part of the
+ * label: `From 0x7d` would claim an address the wire does not carry. */
+function unicast(e: SnoopEntry): string | null {
+  if (e.mc_dest_hash === undefined && e.mc_src_hash === undefined) return null;
+  return `${e.mc_dest_hash === undefined ? "??" : hashHex(e.mc_dest_hash)} ← ${
+    e.mc_src_hash === undefined ? "??" : hashHex(e.mc_src_hash)
+  }`;
+}
+
 /** Why a row has no text. Both airframes answer this differently, and the
  * sentence has to be the one that airframe can honestly say: a Meshtastic frame
  * names its channel by a hash no key alone predicts, a MeshCore group text says
@@ -96,6 +107,10 @@ function whyNotText(e: SnoopEntry): string {
   }
   if (e.protocol === "meshcore" && e.kind === "text") {
     if (e.channel) return `channel ${e.channel} matched but the MAC check failed`;
+    // A unicast's payload begins with its two addressing hashes, not a channel
+    // byte, so the group-text sentence below would name a hash that is not one.
+    const addrs = unicast(e);
+    if (addrs) return `direct text to ${addrs} — encrypted to one node, not a group broadcast`;
     return e.channel_hash === undefined
       ? "group text with no channel hash byte"
       : `group text on channel ${hashHex(e.channel_hash)} — no armed MeshCore channel opens it${also}`;
@@ -151,6 +166,9 @@ function origin(e: SnoopEntry): string {
       : e.hops === 0
         ? "no relays yet"
         : `${e.hops} relay${e.hops === 1 ? "" : "s"}`;
+  const addrs = unicast(e);
+  if (addrs)
+    return `unicast ${addrs} (hashes, not addresses) · ${e.route ?? "flood"} · ${path} · ${relays}`;
   return `group traffic · ${e.route ?? "flood"} · ${path} · ${relays}`;
 }
 

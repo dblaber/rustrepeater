@@ -193,14 +193,25 @@ export function PacketViewerDialog({ target, onClose }: Props) {
  */
 function Where({ row, now }: { row: PacketDetail; now: number }) {
   const hash = row.channel_hash === undefined ? null : `0x${row.channel_hash.toString(16).padStart(2, "0")}`;
+  // A MeshCore unicast's addressing bytes, formatted the way the daemon spells
+  // them. They are hashes, not ids, so the word "hash" is part of the value —
+  // a row that read `From: 0x4d` would be claiming an address the wire does not
+  // carry.
+  const hx = (v?: number) => (v === undefined ? null : `0x${v.toString(16).padStart(2, "0")}`);
+  const unicast =
+    row.mc_dest_hash !== undefined || row.mc_src_hash !== undefined
+      ? `${hx(row.mc_dest_hash) ?? "??"} ← ${hx(row.mc_src_hash) ?? "??"}`
+      : null;
   const who =
     row.protocol === "meshtastic"
       ? `${row.from ?? "no sender address"} → ${row.to ?? "?"}`
       : row.protocol === "meshcore" && row.kind === "advert"
         ? `node ${row.id ?? "??"}`
-        : row.protocol === "meshcore"
-          ? "MeshCore group frame — no sender identity in this frame type"
-          : (row.from ?? row.id ?? "no sender address");
+        : row.protocol === "meshcore" && unicast
+          ? `unicast ${unicast} (hashes, not addresses)`
+          : row.protocol === "meshcore"
+            ? "MeshCore group frame — no sender identity in this frame type"
+            : (row.from ?? row.id ?? "no sender address");
   // Position as the wire counts it. A Meshtastic header counts `hop_limit`
   // down from `hop_start`, so the row's `hops` is the *remaining* ttl budget
   // and the pair says "remaining of start" — the same `hop=<limit>/<start>`

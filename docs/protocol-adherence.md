@@ -40,11 +40,13 @@ Every real gap is in one of three places:
    reach, never correctness. This is where nearly all of the audit has since
    landed.
 3. **Decode coverage** — frames we hear and can name but not frame (MeshCore
-   `CONTROL`/`TRACE`/`PATH` hashes; Meshtastic AEAD channels we cannot open at
-   all). **Still open**, and now the largest remaining block.
+   `CONTROL`/`TRACE`/`GRP_DATA` payloads; Meshtastic AEAD channels we cannot open
+   at all). **Still open**, and now the largest remaining block. The `PATH`/`REQ`/
+   `RESPONSE`/`TXT` addressing half of it landed: a unicast now names both of its
+   nodes' hash bytes in the row, the log line and the viewer.
 
-**State as of 2026-12-07: 18 of the 29 landed** (1–9, 14–20, 22, 25), one kept
-deliberate (21), 10 open (10–13, 23, 24, 26–29). Every row below carries its own
+**State as of 2026-12-07: 19 of the 29 landed** (1–9, 12, 14–20, 22, 25), one kept
+deliberate (21), 9 open (10, 11, 13, 23, 24, 26–29). Every row below carries its own
 status; *landed* means the code and the grade named in that row exist and pass
 (`cargo test --workspace`, 19 suites), with the commit named. Three grades have
 a half still un-run, and say so in the row: gap 4's and gap 15's *sim* shapes
@@ -206,14 +208,14 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — nine landed, one kept deliberate, ten open (the coverage block)
+### P2 — ten landed, one kept deliberate, nine open (the coverage block)
 
 | # | Gap | Severity | Effort | Grade | Status |
 |---|---|---|---|---|---|
 | 10 | Meshtastic AEAD (`use_aead`, AES-CCM) channels: no support, and the hash differentiation is unknown to us | **major** (for decode coverage) | **1–2 d** | vector: a ciphertext + tag produced by firmware's `encryptPacketCCM` decrypts; an AEAD channel's hash (`^0xAE`) arms and opens; a wrong tag is rejected with no CTR fallback | **open** — nothing in the tree mentions AEAD/CCM. Over half the remaining effort in this document, and the only gap that adds a *new decode capability* |
 | 11 | MeshCore transport codes (region scope) parsed and then ignored; our own TX is un-scoped | **major** | **~4 h** | unit: a scoped flood we cannot resolve is not forwarded; a `transport_codes` option round-trips into the TX frame | **open** — `Frame::transport` is parsed (`rr-meshcore/src/lib.rs:119`) and read by nothing in the daemon: the relay gate never consults it |
-| 12 | MeshCore: REQ/RESPONSE/TXT_MSG/PATH `dest_hash`/`src_hash` never printed | minor→high value | **~1.5 h** | unit: the two hash bytes of a captured unicast are named in the snoop row and viewer | **open** — no `src_hash`/`dest_hash` field exists anywhere in the daemon or the codec |
-| 13 | MeshCore: `ACK` / `CONTROL` / `MULTIPART` / `TRACE` / `GRP_DATA` payload framing undecoded | minor | **~3 h** | per-type unit test on a hand-built fixture; unknown sub-types stay a number, not a guess | **open** — the types are *named* (`pt_name`) and the forward rules for them are enforced (gap 6), but no payload is parsed past the type byte |
+| 12 | MeshCore: REQ/RESPONSE/TXT_MSG/PATH `dest_hash`/`src_hash` never printed | minor→high value | **~1.5 h** | unit: the two hash bytes of a captured unicast are named in the snoop row and viewer | **landed** 2026-12-07 — `Frame::unicast_hashes()` (`rr-meshcore/src/lib.rs:216`) reads the pair at the offsets `Mesh::onRecvPacket` uses; `SnoopEntry::mc_dest_hash`/`mc_src_hash` carry it, `handle_mc` fills it and puts `to=… from=…` on the `rx-mc` line, and the viewer answers an `address` block with a `unicast_note` saying the bytes are public-key prefixes. Graded by `a_unicast_names_its_destination_and_sender_and_nothing_else_does` (the four types yield the pair; `GRP_TXT`/`ADVERT`/`ACK`/`TRACE` yield `None`, and a one-byte unicast yields no half-pair), `a_meshcore_unicast_reports_both_addresses_without_naming_a_node` (row *and* log line from one hearing), `a_meshcore_group_text_invents_no_addresses`, `a_direct_text_is_not_called_a_group_text_and_its_hashes_are_labelled`. **Naming a peer stays open by construction**: resolution needs that node's identity, which a listener with no pairing does not hold — the same limit AGENTS fact 19 records for advert names |
+| 13 | MeshCore: `ACK` / `CONTROL` / `MULTIPART` / `TRACE` / `GRP_DATA` payload framing undecoded | minor | **~3 h** | per-type unit test on a hand-built fixture; unknown sub-types stay a number, not a guess | **open** — the types are *named* (`type_name`) and the forward rules for them are enforced (gap 6), and gap 12 added the four unicast types' addressing, but no payload is parsed past the type byte on these five |
 | 14 | Hop-limit **upgrade** replacement | minor | **~2 h** | sim: a second copy heard with more hops left replaces the queued item | **landed** `42b02d0` — `Dedup::note` returns `upgraded`, the loop's upgrade branch is `engine.rs:3039`, graded by `a_copy_with_more_hops_left_replaces_the_queued_relay` (a better copy pulls ours and queues instead; an equal one does not) and `dedup::tests::an_upgrade_beats_the_best_copy_ever_seen`. Driven through `Run`/`hear`, not `rr-sim` |
 | 15 | Queued relays never re-backed-off | minor | **~2 h** | sim: two queued relays leave on the re-rolled grid, not bunched | **landed** `09c46f3` — `redraw_delay_ms` + `reschedule_front`, the engine's re-backoff line at `engine.rs:3361`. Graded at the function level (`an_overdue_relay_gets_a_fresh_draw_of_its_own_window`, `a_relay_still_waiting_keeps_what_it_owes`) and at the empty-queue edge (`an_empty_queue_has_no_relay_to_retime`, `engine.rs:6382`). **The two-relay sim shape is open**: no test observes two queued relays leaving on different draws |
 | 16 | `portnum == 0` counted as a successful open | minor | **~15 min** | unit: `data_decode` → `None` for portnum 0 | **landed** `bf37fc1` — `an_explicit_portnum_zero_is_not_a_decode`, which also pins that an absent `portnum` is not a decode either |
@@ -240,8 +242,8 @@ remaining work is comparable to what was quoted.
   correctness bug in the audit.
 - P1: **~4–5 h — closed**, including the two security-shaped gates (3's advert
   signature, 8's RX validation).
-- P2: **~2.5–3.5 d** estimated; **9 of 20 landed** (14–20, 22, 25), **21 kept
-  deliberate**, **10 open** (10–13, 23, 24, 26–29). The AEAD item (10) is over
+- P2: **~2.5–3.5 d** estimated; **10 of 20 landed** (12, 14–20, 22, 25), **21 kept
+  deliberate**, **9 open** (10, 11, 13, 23, 24, 26–29). The AEAD item (10) is over
   half of what remains and is the only open gap that adds a *new decode
   capability*. The two fidelity bugs (27, 28) are the ones a repeater operator
   notices first: wrong behaviour in traffic we already relay, not missing
@@ -323,11 +325,14 @@ Gaps 1, 3, 6, 7, 8, 11, 12, 13, 18, 21, 22, 23, 28, 29 above.
   fixes: a forward gate (needs a small known-code table), and an optional
   `transport_codes` for our own TX so a net that runs
   `flood.max.unscoped = 0` does not silently kill our adverts at hop 1.
-- **Gap 12/13 framing, ready to implement.** `REQ`/`RESPONSE`/`TXT_MSG`/`PATH`
-  payloads are `dest_hash(1) ‖ src_hash(1) ‖ mac(2) ‖ ciphertext` — the two hash
-  bytes are in the clear and firmware's own logger prints `[src -> dest]` for
-  exactly these types (`mc:src/Dispatcher.cpp:231-235`, framing at
-  `mc:src/Mesh.cpp:139-142`). `ACK` is a 4-byte LE `ack_crc`
+- **Gap 12 landed; gap 13 framing, ready to implement.** The
+  `REQ`/`RESPONSE`/`TXT_MSG`/`PATH` pair — `dest_hash(1) ‖ src_hash(1) ‖ mac(2) ‖
+  ciphertext`, both hash bytes in the clear — is read by `Frame::unicast_hashes`
+  and rendered in the row, the log line and the viewer. Firmware's own logger
+  prints `[src -> dest]` for exactly these types (`mc:src/Dispatcher.cpp:231-235`,
+  framing at `mc:src/Mesh.cpp:130-137`), the same pair the accessor returns as
+  `(dest, src)`. What is left of this list is the other five: `ACK` is a 4-byte LE
+  `ack_crc`
   (`mc:src/Mesh.cpp:120-131`). `MULTIPART` is
   `payload[0] = (remaining << 4) | inner_type` (`mc:src/Mesh.cpp:302-303`).
   `TRACE` is `tag(4 LE) ‖ auth_code(4 LE) ‖ flags(1)` where `flags & 0x03` is
