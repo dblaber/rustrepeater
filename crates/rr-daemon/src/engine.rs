@@ -3399,6 +3399,323 @@ fn queue_mt_relay(
                 snr4.map(rr_meshtastic::snr_db),
                 slot_ms,
                 &mut roll,
+            Duration::from_millis(ms)
+        }
+    };
+    run.queue.push(TxItem {
+        priority: Priority::Relay,
+        frame: out,
+        airtime,
+        not_before: now + delay,
+        slot,
+        mt_from: Some(h.from),
+        mt_id: Some(h.id),
+        snr4,
+        // The hop limit **this queued frame carries** — `relay` is the header we
+        // just rewrote, so this is the heard copy's limit minus the decrement we
+        // applied, which is exactly the number firmware compares on an upgrade
+        // (`fw:src/mesh/MeshPacketQueue.cpp:133-134` compares the queued packet's
+        // own `hop_limit`, `fw:src/mesh/NextHopRouter.cpp:67`). Recording the
+        // heard limit instead would make a plain re-hearing of the copy we
+        // already queued look like an upgrade and re-relay it (gap 14).
+        hops: Some(relay.hop_limit),
+        // Queued on the role model's contention window unless the file pinned
+        // `[relay] backoff_ms`, so it is re-drawn exactly as firmware re-times
+        // a queued relay (a pinned delay stays pinned — `TxItem::redraw`).
+        redraw: cfg.relay.backoff_ms.is_none(),
+    });
+    emit(
+        sink,
+        "tx-mt",
+        format!(
+            "    {label} queued slot={} hop={}->{} airtime={airtime:?} delay={delay:?} role={}{}",
+            slot_def.name,
+            h.hop_limit,
+            h.hop_limit - 1,
+            slot_role,
+            // Named on the same line as the queue it belongs to: a rewrite whose
+            // only trace were a counter would read as "the payload went out
+            // unchanged", which is exactly the bug gap 27 fixed.
+            trace_note.map_or(String::new(), |n| format!(" — {n}")),
+        ),
+    );
+}
+
+/// Which contention window a queued relay is re-drawn on. Three facts, each from
+/// a different place: the **egress slot's** grid (the queued item's own slot, not
+/// the one that just transmitted — a two-slot plan re-times a relay waiting on
+/// the other air), that slot's **role** (`Slot::role`, so one radio can play
+/// different parts on two airs), and the **SNR the frame arrived with**, which
+/// firmware reads back out of the queued packet (`p->rx_snr`) rather than from
+/// the last frame heard.
+fn redraw_window(
+    cfg: &Config,
+    mt_role: rr_meshtastic::role::Role,
+    slot: usize,
+    snr4: Option<i8>,
+) -> (rr_meshtastic::role::Role, f32, Option<f32>) {
+    let egress = &cfg.scan_plan()[slot];
+    (
+        egress.role(mt_role),
+        rr_meshtastic::slot_time_ms(egress.sf, egress.bw_khz),
+        snr4.map(rr_meshtastic::snr_db),
+    )
+}
+
+/// Re-draw the front relay's backoff because the radio could not send it when
+/// it was due (fact: firmware's `setTransmitDelay`,
+/// `fw:src/mesh/RadioLibInterface.cpp:710-735`).
+///
+/// A firmware radio calls that after **every** transmit (`:586`), after every
+/// receive (`:619`), and whenever a delay timer expires while the radio is busy
+/// (`:651` — "currently Rx/Tx-ing: reset random delay"). Each call reads
+/// `txQueue.getFront()` and gives that one packet a fresh draw of the delay it
+/// was originally given, clamped to `2 * worst`. Our loop had none of it: a
+/// relay whose deadline passed while the radio was talking left on its stale
+/// instant, one poll tick after the transmit that blocked it. With
+/// `role = client` — the default — firmware spreads a slot's copies over the
+/// late window (`2*CW_MAX + 2^CW` slot times, ~0.7–12 s at SF11/250) precisely
+/// so several repeaters do not answer the same frame together; firing them
+/// back-to-back is what that window exists to prevent, and it is what the
+/// airtime contention the role model prices goes unmeasured by.
+///
+/// The item's own `snr4` drives the draw, because firmware reads the SNR back
+/// out of the *queued* packet (`p->rx_snr`) rather than the last frame heard;
+/// a queued item with no measured SNR takes the unweighted path, as it did on
+/// the way in. Only `TxItem::redraw` items move — a MeshCore forward or a
+/// pinned `[relay] backoff_ms` keeps the delay that was computed for it.
+///
+/// Returns the new deadline when the front relay was moved.
+fn redraw_front_relay(
+    cfg: &Config,
+    run: &mut Run,
+    sink: Option<&server::Shared>,
+) -> Option<Instant> {
+    // Copied out first: `reschedule_front` needs the queue mutably, and the
+    // fields below describe the item it is about to move.
+    let (redraw, mt_id, snr4, not_before, slot) = {
+        let f = run.queue.front()?;
+        (f.redraw, f.mt_id, f.snr4, f.not_before, f.slot)
+    };
+    if !redraw {
+        return None;
+    }
+    let (role, slot_ms, snr) = redraw_window(cfg, run.mt_role, slot, snr4);
+    let at = Instant::now();
+    // Firmware's unsigned `tx_after - now`: a packet already overdue contributes
+    // nothing, so the fresh draw starts from `now`.
+    let remaining = not_before.saturating_duration_since(at).as_millis() as u64;
+    let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
+    let ms = rr_meshtastic::redraw_delay_ms(role, snr, slot_ms, remaining, &mut roll);
+    let at_new = at + Duration::from_millis(ms);
+    let old = run.queue.reschedule_front(at_new)?;
+    // Firmware logs the move too (`"Move queued packet to late rebroadcast
+    // window %ums from now"`, `RadioLibInterface.cpp:789`). Without a line the
+    // only evidence that a queued relay still exists is a counter nobody is
+    // watching, and a re-timed relay reads exactly like a dropped one.
+    emit(
+        sink,
+        "tx-mt",
+        format!(
+            "    re-backoff slot {} id={:08X} late={:?} -> +{ms} ms ({} window re-drawn)",
+            cfg.scan_plan()[slot].name,
+            mt_id.unwrap_or(0),
+            at.saturating_duration_since(old),
+            role.name(),
+        ),
+    );
+    Some(at_new)
+}
+
+/// The traceroute context for a relay, or `None` when there is nothing to
+/// rewrite. Two facts must hold together: the frame must have **opened** (no
+/// key, no cleartext — and cleartext is what a rewrite edits, so a relay holding
+/// only ciphertext has nothing to append to), and its `portnum` must be
+/// `TRACEROUTE_APP`. A frame failing either is relayed byte-verbatim, exactly as
+/// before gap 27.
+///
+/// Deliberately **not** checking for an identity, though [`rewrite_trace`] needs
+/// one: it already refuses with `no [device] node_id to stamp`, and a second
+/// guard here would answer that question twice — two places to drift apart
+/// about one rule.
+///
+/// Yields the key that opened the frame (the same key re-encrypts the rewritten
+/// payload; the CTR nonce keys on `from`+`id`, both preserved by the relay
+/// header, so the far side sees one keystream) and the opened `Data`.
+pub(crate) fn trace_open<'a>(
+    opened: Option<(&'a crate::config::MtKey, &'a [u8])>,
+    decoded_port: Option<u32>,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let (key, data) = opened?;
+    (decoded_port == Some(PORT_TRACEROUTE)).then_some((key.psk.as_slice(), data))
+}
+
+/// `meshtastic_PortNum_TRACEROUTE_APP` (`fw:src/mesh/generated/meshtastic/portnums.pb.h:145`),
+/// named once so the relay gate and the codec cannot drift apart.
+pub(crate) const PORT_TRACEROUTE: u32 = 70;
+
+/// Rewrite a TRACEROUTE_APP payload the way every firmware repeater does before
+/// retransmitting (audit gap 27). Returns the new **ciphertext** (header
+/// excluded — the caller owns the header) and a one-line description to log.
+///
+/// Four things this is not:
+///
+/// - **Not a decision.** Whether to relay was answered earlier
+///   (`rebroadcast_verdict`); this only rewrites the copy that verdict queued.
+/// - **Not a signature.** A traceroute is never signed — every hop rewrites it,
+///   so a first-hop signature cannot verify (`fw:src/mesh/Router.cpp:732-734`).
+/// - **Not tolerant of a grown frame.** The result is refused (an `Err` the
+///   caller relays *around*) when it would pass the LoRa ceiling, because a
+///   frame the radio cannot send carries no trace at all.
+/// - **Not read off the relayed bytes.** `h` is the header **as heard**:
+///   firmware's `insertUnknownHops` reads `hop_start`/`hop_limit` off the
+///   received packet (`getHopsAway(p)`, `TraceRouteModule.cpp:371-395`), which
+///   the relay's own decrement has not yet touched.
+fn rewrite_trace(
+    h: &RadioHeader,
+    snr4: Option<i8>,
+    my_id: Option<u32>,
+    key: &[u8],
+    opened: &[u8],
+) -> Result<(Vec<u8>, String), String> {
+    use rr_meshtastic::crypto as mtc;
+    use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery, hops_away};
+    // No identity, no entry to append — firmware always has a node number, a
+    // bench with no `[device] node_id` has none. Writing 0 would claim a hop
+    // that is not a node; `NODENUM_BROADCAST` is reserved for "unknown hop",
+    // not for "no opinion" (`MeshTypes.h:12`).
+    let Some(my) = my_id else {
+        return Err("no [device] node_id to stamp".into());
+    };
+    let bits = mtc::data_request(opened).ok_or("payload did not parse as a Data message")?;
+    if bits.portnum != PORT_TRACEROUTE {
+        return Err(format!("port {} is not TRACEROUTE_APP", bits.portnum));
+    }
+    let (_, payload) = mtc::data_decode(opened).ok_or("payload did not parse as a Data message")?;
+    let mut rd =
+        decode_route_discovery(&payload).ok_or("payload did not parse as a RouteDiscovery")?;
+    // Direction is firmware's `!request_id`: a *response* fills `route_back`.
+    let towards = bits.request_id.unwrap_or(0) == 0;
+    // `hops_taken` needs `hop_start` set — and once the bitfield is present the
+    // sender provably filled it even when it reads 0 (`NodeDB.cpp:3754-3768`).
+    let hops = hops_away(h.hop_start, h.hop_limit, bits.bitfield.is_some());
+    let list_before = if towards {
+        rd.route.len()
+    } else {
+        rd.route_back.len()
+    };
+    rd = rd.with_self_appended(my, snr4, towards, hops);
+    let list_after = if towards {
+        rd.route.len()
+    } else {
+        rd.route_back.len()
+    };
+    let data = mtc::data_with_payload(opened, &encode_route_discovery(&rd))
+        .ok_or("could not rebuild the Data message around the new payload")?;
+    let ct = mtc::encrypt_channel(key, h.from, h.id, &data);
+    let total = HEADER_LEN + ct.len();
+    if total > rr_radio::MAX_FRAME_LEN {
+        return Err(format!(
+            "rewritten frame {total} B exceeds the {}-byte LoRa ceiling",
+            rr_radio::MAX_FRAME_LEN
+        ));
+    }
+    Ok((
+        ct,
+        format!(
+            "trace {}={list_before}->{list_after} snr={}",
+            if towards { "route" } else { "route_back" },
+            snr4.map_or_else(
+                || "unknown".to_string(),
+                |s| format!("{:.2} dB", f32::from(s) / 4.0)
+            ),
+        ),
+    ))
+}
+
+/// Build and queue the relay copy of a Meshtastic frame: the header rewrite,
+/// the duty gate, and the role-derived delay. One function because there are
+/// two callers — a fresh packet, and an originator retransmit whose queued copy
+/// firmware could not find in the TX queue (`fw:src/mesh/FloodingRouter.cpp:50-57`,
+/// gap 9). `label` is what the log line calls this transmit.
+#[allow(clippy::too_many_arguments)] // the copy needs the heard frame, the slot it
+                                     // arrived on (for its physical params and its role) and the sink to report to;
+                                     // `slot_def`/`slot_role` are derived from `slot` here rather than passed, so a
+                                     // caller cannot hand over a role that disagrees with the slot.
+fn queue_mt_relay(
+    cfg: &Config,
+    run: &mut Run,
+    slot: usize,
+    snr4: Option<i8>,
+    h: &RadioHeader,
+    frame: &[u8],
+    sink: Option<&server::Shared>,
+    label: &str,
+    trace: Option<Result<(Vec<u8>, String), String>>,
+) {
+    let slot_def = &cfg.scan_plan()[slot];
+    let slot_role = slot_def.role(run.mt_role);
+    let now = Instant::now();
+    let mut out = frame.to_vec();
+    // The traceroute rewrite comes **before** the header copy: firmware alters
+    // the payload and then hands the packet to the router, which owns the header
+    // (`alterReceivedProtobuf` → `perhapsRebroadcast`, `fw:src/mesh/Router.cpp:1643`).
+    // The other order would leave the payload describing a route while the
+    // header still carried the heard hop bytes.
+    let mut trace_note = None;
+    match trace {
+        // No traceroute to alter: the frame is relayed exactly as heard.
+        None => {}
+        Some(Ok((payload, note))) => {
+            out.truncate(HEADER_LEN);
+            out.extend_from_slice(&payload);
+            trace_note = Some(note);
+        }
+        // The rewrite would push the frame past the LoRa ceiling. Relaying it
+        // unrewritten is the honest answer: a trace missing one hop is a real
+        // (if incomplete) trace, while a frame the radio refuses is no trace.
+        Some(Err(why)) => {
+            run.stats.trace_rewrites_refused += 1;
+            trace_note = Some(format!("trace not rewritten: {why}"));
+        }
+    }
+    let relay = RadioHeader {
+        hop_limit: h.hop_limit - 1,
+        // Firmware stamps its own last byte on *every* send, relays included
+        // (`fw:src/mesh/FloodingRouter.cpp:21-22`). With no `[device] node_id`
+        // there is no "ours" to stamp, so the byte is cleared rather than left
+        // holding the previous relay's value — a stale byte makes our transmit
+        // look like somebody else's (gap 5).
+        relay_node: run.my_id.map_or(0, |id| id as u8),
+        next_hop: 0,
+        // Everything else travels verbatim — including `want_ack` and
+        // `via_mqtt` now that the header decodes them (gap 4): a frame a
+        // gateway injected over MQTT must still look injected downstream, or
+        // `config.lora.ignore_mqtt` has nothing to drop on.
+        ..*h
+    };
+    out[..HEADER_LEN].copy_from_slice(&relay.encode());
+    let spec = cfg.slot_radio_spec(slot_def);
+    let airtime = airtime_of(&spec, out.len());
+    if !run.budgets.try_consume(slot, airtime, now) {
+        run.stats.budget_drops += 1;
+        return;
+    }
+    // The relay delay: a fixed pin (lab escape hatch), or the role
+    // model — firmware's `getTxDelayMsecWeighted` with the SNR this
+    // frame arrived with. A frame without a measured SNR (offline
+    // replay, a failed GetPacketStatus read) takes the unweighted
+    // path: utilization 0, CW_MIN, `random(0, 2^CW_MIN) * slotTime`.
+    let delay = match cfg.relay.backoff_ms {
+        Some(ms) => Duration::from_millis(ms),
+        None => {
+            let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
+            let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
+            let ms = rr_meshtastic::tx_delay_ms(
+                slot_role,
+                snr4.map(rr_meshtastic::snr_db),
+                slot_ms,
+                &mut roll,
             );
             Duration::from_millis(ms)
         }
@@ -6656,6 +6973,57 @@ cr = 5
         assert!(
             (fast_ms - rr_meshtastic::slot_time_ms(7, 62)).abs() < 0.01,
             "{fast_ms} is not the SF7/62.5k slot time"
+            fast.end < slow.end && fast.start < slow.start,
+            "the test's premise: fast {fast:?} vs slow {slow:?}"
+        );
+        assert_eq!(snr, Some(8.0), "the item's own SNR, quarter-dB decoded");
+        let (_, slow_ms, none) = redraw_window(&cfg, rr_meshtastic::Role::Client, 0, None);
+            (slow_ms - rr_meshtastic::slot_time_ms(11, 250)).abs() < 0.01,
+            "{slow_ms} is not the SF11/250 slot time"
+        assert_eq!(none, None, "an unmeasured SNR stays the unweighted path");
+            slow_ms > 2.0 * fast_ms,
+            "the two grids are not interchangeable: {slow_ms} vs {fast_ms}"
+
+        for _ in 0..20 {
+            let now = Instant::now();
+            let mut run = Run::new(&cfg);
+            run.queue
+                .push(relay_item(1, now, true, Some((snr * 4.0) as i8)));
+            let moved = redraw_front_relay(&cfg, &mut run, None).expect("the relay moves");
+            let got = u64::try_from(moved.saturating_duration_since(now).as_millis()).unwrap();
+            assert!(
+                fast.contains(&got),
+                "{got} ms is outside the SF7/62.5k window {fast:?}; \
+                 the slow grid would put it in {slow:?}"
+            );
+        }
+        // The other slot on the same plan pays its own floor.
+        for _ in 0..20 {
+            let now = Instant::now();
+            let mut run = Run::new(&cfg);
+            run.queue
+                .push(relay_item(0, now, true, Some((snr * 4.0) as i8)));
+            let moved = redraw_front_relay(&cfg, &mut run, None).expect("the relay moves");
+            let got = u64::try_from(moved.saturating_duration_since(now).as_millis()).unwrap();
+            assert!(
+                slow.contains(&got),
+                "{got} ms is outside the SF11/250 window {slow:?}"
+            );
+        }
+    }
+
+    /// The same claim read off the resolver itself, where the roll cannot blur
+    /// it: the grid is the **egress slot's** SF and bandwidth, and the SNR is the
+    /// queued item's own.
+    #[test]
+    fn the_redraw_window_reads_the_egress_slot_and_the_items_snr() {
+        let cfg: Config = toml::from_str(SLOW_AND_FAST).expect("parses");
+        cfg.validate().expect("validates");
+        let (role, fast_ms, snr) = redraw_window(&cfg, rr_meshtastic::Role::Client, 1, Some(32));
+        assert_eq!(role, rr_meshtastic::Role::Client, "no slot role: plan-wide");
+        assert!(
+            (fast_ms - rr_meshtastic::slot_time_ms(7, 62)).abs() < 0.01,
+            "{fast_ms} is not the SF7/62.5k slot time"
         );
         assert_eq!(snr, Some(8.0), "the item's own SNR, quarter-dB decoded");
         let (_, slow_ms, none) = redraw_window(&cfg, rr_meshtastic::Role::Client, 0, None);
@@ -7952,17 +8320,12 @@ cr = 5
         std::fs::remove_file(&state).ok();
     }
 
-    /// The wire shape a traceroute arrives in: `Data{portnum: 70, payload:
-    /// RouteDiscovery}`, sealed with `key` for `from`/`id` exactly as the peer's
-    /// own AES-CTR would seal it.
-    fn trace_data(rd: &[u8]) -> Vec<u8> {
-        rr_meshtastic::crypto::data_packet(PORT_TRACEROUTE as u16, rd)
-    }
-
     /// Gap 27, end to end on the bytes: a peer's TRACEROUTE_APP request relayed
     /// through this node must come out carrying **our** node number and the SNR
     /// we measured — the one hop, of every hop a trace crosses, that used to be
     /// invisible because we copied the ciphertext verbatim.
+    /// Gap 27 driven through the **scan loop**, not just the codec: a peer's
+    /// TRACEROUTE_APP request lands on a simulated board, `handle_rx` decides to
     #[test]
     fn a_relayed_traceroute_leaves_with_our_node_number_appended() {
         use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
@@ -7971,6 +8334,8 @@ cr = 5
         let (from, id) = (0x4089_3FB6u32, 0x1234_ABCDu32);
         // The peer's own RouteDiscovery: two nodes already on the route and one
         // SNR for it — 49/4 = 12.25 dB, the shape `TraceRouteModule.cpp:190` prints.
+        let dir = std::env::temp_dir();
+        let tag = "rr-trace-relay";
         let peer = rr_meshtastic::ports::RouteDiscovery {
             route: vec![0xAAAA_AAAA, 0xBBBB_BBBB],
             snr_towards: vec![49],
@@ -8045,5 +8410,8 @@ cr = 5
             Some(-9.25)
         );
         assert!(rd.route_back.is_empty(), "a request fills `route`");
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
     }
 }
