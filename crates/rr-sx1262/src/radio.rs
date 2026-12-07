@@ -71,16 +71,19 @@ pub struct LoRaParams {
 
 impl LoRaParams {
     /// LoRa symbol time in microseconds.
+    ///
+    /// `rr_core::airtime::bw_hz`, not `bw_khz * 1000`: the field is the integer
+    /// kHz *spelling*, and the bandwidth the chip spreads with is 62.5 kHz for
+    /// the value 62 — `bw_byte`'s own table below, and firmware's `bwCodeToKHz`
+    /// at `fw:src/mesh/MeshRadio.h:166-167`. The 0.8 % this was off by only
+    /// matters near a threshold, which is precisely what LDRO's 16 ms line is.
     pub fn symbol_us(&self) -> u64 {
-        (1_000_000u64 << self.sf) / (self.bw_khz as u64 * 1000)
+        rr_core::airtime::symbol_us(self.sf, self.bw_khz)
     }
 
     /// LDRO: long data rate optimization, required when symbols are >= 16 ms.
     pub fn ldro_auto(&self) -> bool {
-        // symbol time us = 1e6 * 2^sf / (bw_hz)
-        let bw_hz = self.bw_khz * 1000;
-        let sym_us = (1_000_000u64 << self.sf) / bw_hz as u64;
-        sym_us >= 16_000
+        self.symbol_us() >= 16_000
     }
 }
 

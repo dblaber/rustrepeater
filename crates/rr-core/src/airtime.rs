@@ -3,6 +3,47 @@
 
 use std::time::Instant;
 
+/// The channel bandwidth in hertz a `bw_khz` spelling programs.
+///
+/// `bw_khz` is **integer** kHz across the whole config surface — a slot, a
+/// preset row, a survey arm — because the config file and the API both carry
+/// integers. The radio's bandwidth byte is not: `rr_sx1262::bw_byte` maps the
+/// value `62` to code `0x03`, which is **62.5 kHz**, and Meshtastic's own
+/// `bwCodeToKHz` agrees (`fw:src/mesh/MeshRadio.h:166-167`: `62 -> 62.5f`).
+/// So `62 * 1000` is not the bandwidth on air — it is 0.8 % wide of it, and
+/// every symbol time, airtime, dwell and rebroadcast slot time derived from it
+/// runs 0.8 % off the real number (SF7: 2064 µs computed against 2048 µs
+/// actual). The chip is programmed correctly either way, so this is the
+/// daemon's *model* drifting from its own air, not the air drifting.
+///
+/// The values with a sub-kHz tail are the whole set: the SX126x channel
+/// rasters put them at 7.8, 10.4, 15.6, 20.8, 31.25, 41.7 and 62.5 kHz —
+/// `MeshRadio.h:154-172` lists exactly these seven, and the whole-kHz ones
+/// (125, 250, 500) are their own values. One table holds the datasheet so the
+/// rest of the tree can keep the integer spelling.
+pub fn bw_hz(bw_khz: u32) -> f64 {
+    1000.0
+        * match bw_khz {
+            7 => 7.8,
+            10 => 10.4,
+            15 => 15.6,
+            20 => 20.8,
+            31 => 31.25,
+            41 => 41.7,
+            62 => 62.5,
+            other => other as f64,
+        }
+}
+
+/// Symbol time in microseconds for an SF and a `bw_khz` spelling: the number
+/// the 16 ms LDRO threshold, the CAD probe window, the dwell policy and the
+/// role-derived rebroadcast slot time are all compared against. Rounded integer
+/// µs — the value is compared with constants and printed, never accumulated.
+pub fn symbol_us(sf: u8, bw_khz: u32) -> u64 {
+    let us = 1_000_000.0_f64 * (1u64 << sf) as f64 / bw_hz(bw_khz);
+    us.round() as u64
+}
+
 /// Modem settings that determine time-on-air for one frame.
 #[derive(Debug, Clone, Copy)]
 pub struct AirtimeParams {
@@ -28,8 +69,8 @@ pub fn airtime_ms(payload_len: usize, p: &AirtimeParams) -> f64 {
         ldro,
         explicit_header,
     } = p;
-    let bw_hz = bw_khz as f64 * 1000.0;
-    let ts = 1_000.0 * (1u64 << sf) as f64 / bw_hz; // symbol time, ms
+    let bw = bw_hz(bw_khz);
+    let ts = 1_000.0 * (1u64 << sf) as f64 / bw; // symbol time, ms
     let de = f64::from(u8::from(ldro));
     // The +28 constant covers the 5-byte explicit-mode physical header
     // (20 bits + 5*CR + 3 always); implicit mode drops those 20 bits.
@@ -205,6 +246,53 @@ mod tests {
             },
         );
         assert!((350.0..500.0).contains(&t), "{t} ms");
+    }
+
+    /// The datasheet bandwidths, spelled as `bw_khz` cannot be. These seven are
+    /// the complete set with a sub-kHz tail — `fw:src/mesh/MeshRadio.h:154-172`
+    /// (`bwCodeToKHz`) lists exactly these, and the whole-kHz rows are their own
+    /// values — so this is the table the integer spelling is a lossy alias for.
+    #[test]
+    fn the_half_kHz_bandwidths_are_the_firmware_ones() {
+        for (spelling, real) in [
+            (7, 7_800.0),
+            (10, 10_400.0),
+            (15, 15_600.0),
+            (20, 20_800.0),
+            (31, 31_250.0),
+            (41, 41_700.0),
+            (62, 62_500.0),
+        ] {
+            assert!(
+                (bw_hz(spelling) - real).abs() < 1e-9,
+                "{spelling} -> {}",
+                bw_hz(spelling)
+            );
+        }
+        // Whole-kHz rows are themselves; an unrecognised value is passed through
+        // rather than guessed at, because nothing in this tree programs one.
+        assert_eq!(bw_hz(125), 125_000.0);
+        assert_eq!(bw_hz(250), 250_000.0);
+        assert_eq!(bw_hz(500), 500_000.0);
+        assert_eq!(bw_hz(300), 300_000.0);
+    }
+
+    /// The number this gap was about: MeshCore's live SF7/62.5k net has **2048
+    /// µs** symbols. The integer spelling used to give 2064 µs — 0.8 % off, and
+    /// every dwell, airtime and rebroadcast slot time built on it off with it.
+    /// The 16 ms LDRO line is the load-bearing comparison: a boundary sample
+    /// computed from the wrong bandwidth can fall on the wrong side of it.
+    #[test]
+    fn symbol_time_uses_the_bandwidth_on_air() {
+        assert_eq!(symbol_us(7, 62), 2048, "SF7/62.5k is 2^7/62500 s");
+        assert_eq!(symbol_us(11, 62), 32_768, "SF11/62.5k, not 33032");
+        assert_eq!(symbol_us(11, 250), 8192, "a whole-kHz row is unchanged");
+        assert_eq!(symbol_us(12, 62), 65_536);
+        // SF11/62.5k clears the 16 ms LDRO threshold either way; SF8/62.5k sits
+        // at 8.2 ms real against 8.3 truncated — both below, so the threshold
+        // answer is stable at this SF, which is the point of pinning it.
+        assert!(symbol_us(11, 62) >= 16_000);
+        assert!(symbol_us(8, 62) < 16_000);
     }
 
     #[test]

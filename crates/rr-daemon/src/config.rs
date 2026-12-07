@@ -2164,13 +2164,11 @@ impl Slot {
     }
 }
 
-/// Symbol time in microseconds for a slot's SF/BW — the same formula as
-/// `rr_sx1262::LoRaParams::symbol_us`, kept here so the dwell policy and the
-/// TX path agree on the LDRO threshold without dragging a LoRaParams type into
-/// the config layer.
-pub fn symbol_us(sf: u8, bw_khz: u32) -> u64 {
-    (1_000_000u64 << sf) / (bw_khz as u64 * 1000)
-}
+/// The dwell policy's and CAD planner's symbol time is `rr_core`'s — one
+/// formula for the whole tree, bandwidth correction included (`bw_khz` is the
+/// integer kHz spelling; 62 spreads at 62.5 kHz, and the local copy of this
+/// formula used to make every CAD visit 0.8 % optimistic on a MeshCore slot).
+pub use rr_core::airtime::symbol_us;
 
 /// The payload size the dwell policy assumes — 128 bytes. Real Meshtastic
 /// payloads cap out well below that; MeshCore group texts and adverts sit
@@ -4493,12 +4491,15 @@ cr = 5
     }
 
     #[test]
-    fn symbol_time_matches_the_sx1262_formula() {
-        // 2^sf / bw_hz — the same numbers `rr_sx1262::LoRaParams::symbol_us`
-        // uses, so the dwell policy and the TX path agree on the 16 ms LDRO line.
+    fn symbol_time_is_the_bandwidth_on_air() {
+        // `rr_core::airtime::symbol_us` — the one formula the dwell policy, the
+        // CAD planner and the TX path share, so the 16 ms LDRO line means the
+        // same thing in all three. SF7/62.5k is 2048 µs there, not the 2064 the
+        // integer `bw_khz * 1000` produced: the value 62 programs a 62.5 kHz
+        // bandwidth (`fw:src/mesh/MeshRadio.h:166-167`).
         assert_eq!(symbol_us(11, 250), 8192);
-        assert_eq!(symbol_us(7, 62), 2064);
-        assert_eq!(symbol_us(11, 62), 33032);
+        assert_eq!(symbol_us(7, 62), 2048);
+        assert_eq!(symbol_us(11, 62), 32_768);
     }
 
     #[test]

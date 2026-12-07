@@ -123,10 +123,21 @@ pub struct RegionInfo {
     /// slot — what it is.
     pub spacing_mhz: f64,
     pub padding_mhz: f64,
-    /// `RDEF`'s last field: 0 = the slot is `hash(primary channel name) % slots`,
-    /// \>0 = a fixed 1-based slot. Only `EU_N_868` does this, and it is the
-    /// reason that band's two presets share one channel.
-    pub override_slot: u32,
+    /// `RDEF`'s last field, firmware's `int16_t overrideSlot`
+    /// (`fw:src/mesh/MeshRadio.h:66`) — three arms, not two
+    /// (`fw:src/mesh/RadioInterface.cpp:1425-1431`):
+    /// `0` = `hash(primary channel name) % slots`
+    /// (`OVERRIDE_SLOT_DEFAULT_CHANNEL_HASH`),
+    /// `-1` = `hash(preset display name) % slots`
+    /// (`OVERRIDE_SLOT_PRESET_HASH`, `MeshRadio.h:19-20`),
+    /// `>0` = a fixed 1-based slot.
+    ///
+    /// A signed type because the middle arm is negative; a `u32` here could not
+    /// hold `-1`, so a row transcribed from a future firmware `RDEF` would have
+    /// silently become a huge slot number rather than the preset hash. No row
+    /// in this checkout uses it — pinned by `no_shipped_region_needs_preset_hash`
+    /// — which is why this is fidelity of the model and not a live bug.
+    pub override_slot: i16,
     /// Duty cycle, percent (`RDEF`'s fourth field; 100 = unrestricted). The
     /// reason an EU net moves up the SFs instead of to another channel.
     pub duty_percent: f64,
@@ -921,18 +932,45 @@ mod tests {
     /// The factory channel of a preset in a band, in Hz: slot index, then
     /// `RadioInterface.cpp:1441`'s centre. Returned with the slot count so a
     /// label can state "slot N/M" from the same arithmetic.
+    ///
+    /// `name` is the string the slot hash eats — the preset's display name,
+    /// which is what firmware hashes for a factory node (see
+    /// [`factory_slot`] for why the two hash arms agree there).
     fn factory_channel(region: &str, bw_khz: u32, name: &str) -> (u32, u32, f64) {
         let b = band(region);
         let n = slot_count(b, bw_khz);
         let width = b.spacing_mhz + 2.0 * b.padding_mhz + bw_khz_real(bw_khz) / 1000.0;
-        let slot = if b.override_slot > 0 {
-            b.override_slot - 1
-        } else {
-            djb2(name) % n
-        };
+        let slot = factory_slot(b, n, name);
         let mhz =
             b.start_mhz + bw_khz_real(bw_khz) / 2000.0 + b.padding_mhz + f64::from(slot) * width;
         (slot, n, mhz)
+    }
+
+    /// `RadioInterface.cpp:1425-1431`, all three arms: an explicit 1-based slot
+    /// wins, else the preset-name hash, else the channel-name hash.
+    ///
+    /// The last two are **the same arithmetic on the same string** for anything
+    /// this table can express. Firmware hashes `channels.getName(primary)` for
+    /// the `0` arm, and `getName` returns the *preset display name* whenever the
+    /// primary channel is unnamed (`fw:src/mesh/Channels.cpp:434-449`) — which is
+    /// exactly a factory node, and the only node shape a preset row describes.
+    /// The arms part company only for an operator who renamed their primary
+    /// channel, and then the frequency depends on a string no preset table has.
+    /// So this arm is here so a `-1` row transcribed from a future `RDEF` means
+    /// what firmware means, not because it moves a number today;
+    /// `the_preset_hash_arm_agrees_with_the_channel_hash_arm` pins that it does
+    /// not, which is what keeps the equivalence from being an assumption.
+    fn factory_slot(b: &RegionInfo, n: u32, name: &str) -> u32 {
+        // The modulo guard is firmware's own (`RadioInterface.cpp:1406-1411`):
+        // a degenerate band answers 0 slots, and `% 0` is a crash there.
+        if n == 0 {
+            return 0;
+        }
+        if b.override_slot > 0 {
+            (b.override_slot - 1) as u32
+        } else {
+            djb2(name) % n
+        }
     }
 
     /// The model is only worth trusting for the rows it was not written from.
@@ -974,7 +1012,87 @@ mod tests {
         assert_eq!((slot + 1, n), (1, 3));
         assert!((mhz - 869.4417).abs() < 1e-3, "{mhz}");
     }
+    /// The `-1` arm must be *representable and inert*, not speculative.
+    ///
+    /// A row transcribed from a future `RDEF(..., -1)` now parses and derives
+    /// the preset-name hash instead of a nonsensical slot number, and for a
+    /// factory node that is the same slot the `0` arm already picks — because
+    /// firmware's `getName()` hands back the preset display name for an unnamed
+    /// primary channel (`fw:src/mesh/Channels.cpp:434-449`). If this ever fails,
+    /// the two arms have stopped agreeing and every `-1` row's frequency is a
+    /// guess.
+    #[test]
+    fn the_preset_hash_arm_agrees_with_the_channel_hash_arm() {
+        for p in ALL {
+            let base = band(p.region);
+            let n = slot_count(base, p.bw_khz);
 
+            let mut channel_hash = *base;
+            channel_hash.override_slot = 0; // OVERRIDE_SLOT_DEFAULT_CHANNEL_HASH
+            let mut preset_hash = *base;
+            preset_hash.override_slot = -1; // OVERRIDE_SLOT_PRESET_HASH
+
+            assert_eq!(
+                factory_slot(&channel_hash, n, p.firmware_name),
+                factory_slot(&preset_hash, n, p.firmware_name),
+                "{}: the two hash arms disagree for a factory node",
+                p.id
+            );
+        }
+        // And `-1` is genuinely a third arm, not a silent no-op: a band whose
+        // slot count actually varies the hash proves the hash ran, and a fixed
+        // override still beats both.
+        let us = band("US");
+        let n = slot_count(us, 250);
+        assert_eq!(n, 104, "US/250 has 104 slots, so the hash is not constant");
+        assert_ne!(
+            factory_slot(&us, n, "LongFast"),
+            factory_slot(&us, n, "ShortFast"),
+            "the hash must depend on the name it was given"
+        );
+        let mut fixed = *us;
+        fixed.override_slot = 7;
+        assert_eq!(factory_slot(&fixed, n, "whatever"), 6, "1-based to 0-based");
+        // Firmware guards `% 0` on a degenerate band (`RadioInterface.cpp:1406`);
+        // so must we, or a bad row panics instead of answering.
+        assert_eq!(factory_slot(&us, 0, "LongFast"), 0);
+    }
+
+    /// No region in this firmware checkout uses the preset-hash arm: every
+    /// `RDEF` ends in `0` or a positive slot (`RadioInterface.cpp:120-359`,
+    /// `EU_N_868` = 1, the 2.4/70cm bands 13–137). Pinned so that if firmware
+    /// adds a `-1` row, the diff that transcribes it is a deliberate act and
+    /// this test says which row changed — rather than the model quietly moving
+    /// a preset's frequency.
+    #[test]
+    fn no_shipped_region_needs_preset_hash() {
+        let preset_hash_rows: Vec<_> = REGIONS
+            .iter()
+            .filter(|r| r.override_slot == -1)
+            .map(|r| r.code)
+            .collect();
+        assert!(
+            preset_hash_rows.is_empty(),
+            "regions now using OVERRIDE_SLOT_PRESET_HASH: {preset_hash_rows:?} — \
+             verify each against RadioInterface.cpp's regions[] before accepting"
+        );
+        // The fixed-slot rows firmware does ship, so this test is checking
+        // something and not just an empty filter.
+        let fixed: Vec<_> = REGIONS
+            .iter()
+            .filter(|r| r.override_slot > 0)
+            .map(|r| (r.code, r.override_slot))
+            .collect();
+        assert_eq!(fixed, vec![("EU_N_868", 1)]);
+        for r in REGIONS {
+            assert!(
+                r.override_slot >= 0,
+                "{}: unexpected negative override_slot {}",
+                r.code,
+                r.override_slot
+            );
+        }
+    }
     /// Every row's frequency is the model's answer for its own region, bandwidth
     /// and firmware name. This is the test that keeps the table honest as
     /// firmware moves band edges or renames a preset: a row that drifts is a

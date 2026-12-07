@@ -81,7 +81,12 @@ pub fn snr_db(snr4: i8) -> f32 {
 /// MAC processing).
 pub fn slot_time_ms(sf: u8, bw_khz: u32) -> f32 {
     let sum_propagation_turnaround_mac = 0.2 + 0.4 + 7.0;
-    let symbol_ms = (1u32 << sf) as f32 / bw_khz as f32;
+    // Firmware's `bw` is the bandwidth in MHz (`RadioInterface.cpp:1486`,
+    // `pow_of_2(sf) / bw`), and it comes from `bwCodeToKHz`, so a 62 kHz
+    // *spelling* is 0.0625 MHz there — not 0.062. `rr_core::airtime::bw_hz` is
+    // the one table that knows this; dividing by the integer spelling instead
+    // makes the whole rebroadcast grid 0.8 % coarse on a 62.5 kHz air.
+    let symbol_ms = (1u32 << sf) as f32 / (rr_core::airtime::bw_hz(bw_khz) / 1000.0) as f32;
     // Sub-GHz SX126x: `max(2.25, cadSymbols + 0.5)` = 4.5.
     (4.5_f32) * symbol_ms + sum_propagation_turnaround_mac
 }
@@ -178,9 +183,12 @@ mod tests {
 
     #[test]
     fn slot_time_sf7() {
-        // 4.5 * 128/62 + 7.6 (SF7/BW62k) — 9.29 + 7.6
+        // 4.5 * 128/62.5 + 7.6 — the bandwidth, not the `bw_khz` spelling. The
+        // truncated 62 gave 16.90 ms; on air a 62 kHz row spreads at 62.5 kHz
+        // (`fw:src/mesh/MeshRadio.h:166-167`), so the rebroadcast grid's slot is
+        // 16.82 ms and firmware picks its random delay inside that.
         let ms = slot_time_ms(7, 62);
-        assert!((ms - (4.5 * 128.0 / 62.0 + 7.6)).abs() < 0.01, "{ms}");
+        assert!((ms - (4.5 * 128.0 / 62.5 + 7.6)).abs() < 0.01, "{ms}");
     }
 
     #[test]

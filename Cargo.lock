@@ -893,6 +893,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "rand_core 0.6.4",
+ "rr-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -943,6 +944,7 @@ dependencies = [
 name = "rr-sx1262"
 version = "0.1.0"
 dependencies = [
+ "rr-core",
  "thiserror",
 ]
 

@@ -6,4 +6,8 @@ license.workspace = true
 description = "SX1261/SX1262/SX1268 LoRa radio driver over an abstract bus (SPI + out-of-band CS/RESET/BUSY)"
 
 [dependencies]
+# Symbol time / LDRO threshold come from rr-core's bandwidth table: the integer
+# `bw_khz` spelling (62) is not the bandwidth on air (62.5 kHz), and one table
+# has to hold that fact for the whole tree. rr-core is dependency-free math.
+rr-core.workspace = true
 thiserror.workspace = true
