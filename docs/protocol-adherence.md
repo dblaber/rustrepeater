@@ -39,14 +39,16 @@ Every real gap is in one of three places:
    node drops, and dropped things firmware forwards. Cost was airtime and
    reach, never correctness. This is where nearly all of the audit has since
    landed.
-3. **Decode coverage** — frames we hear and can name but not frame (MeshCore
-   `CONTROL`/`TRACE`/`GRP_DATA` payloads; Meshtastic AEAD channels we cannot open
-   at all). **Still open**, and now the largest remaining block. The `PATH`/`REQ`/
-   `RESPONSE`/`TXT` addressing half of it landed: a unicast now names both of its
-   nodes' hash bytes in the row, the log line and the viewer.
+3. **Decode coverage** — frames we hear and can name but not open (Meshtastic
+   AEAD channels we cannot decode at all; a `GRP_DATA` whose plaintext this build
+   has no decoder for). **Nearly closed:** the MeshCore header half landed with
+   gap 13 (a `CONTROL`/`TRACE`/`GRP_DATA`/`ACK`/`MULTIPART` frame now shows its
+   cleartext header) and the `PATH`/`REQ`/`RESPONSE`/`TXT` addressing half with
+   gap 12 (both hash bytes in the row, the log line and the viewer). What is left
+   is AEAD (10) and the responder gaps.
 
-**State as of 2026-12-07, after gaps 27 and 28: 21 of the 29 landed** (1–9, 12,
-14–20, 22, 25, 27, 28), one kept deliberate (21), 7 open (10, 11, 13, 23, 24, 26,
+**State as of 2026-12-07, after gaps 13, 27 and 28: 22 of the 29 landed** (1–9,
+12, 14–20, 22, 25, 27, 28), one kept deliberate (21), 6 open (10, 11, 23, 24, 26,
 29). Every row below carries its own status; *landed* means the code and the
 grade named in that row exist and pass (`cargo test --workspace`, 19 suites),
 with the commit named. Three grades have a half still un-run, and say so in the
@@ -211,14 +213,14 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — twelve landed, one kept deliberate, seven open (the coverage block)
+### P2 — thirteen landed, one kept deliberate, six open (the coverage block)
 
 | # | Gap | Severity | Effort | Grade | Status |
 |---|---|---|---|---|---|
 | 10 | Meshtastic AEAD (`use_aead`, AES-CCM) channels: no support, and the hash differentiation is unknown to us | **major** (for decode coverage) | **1–2 d** | vector: a ciphertext + tag produced by firmware's `encryptPacketCCM` decrypts; an AEAD channel's hash (`^0xAE`) arms and opens; a wrong tag is rejected with no CTR fallback | **open** — nothing in the tree mentions AEAD/CCM. Over half the remaining effort in this document, and the only gap that adds a *new decode capability* |
 | 11 | MeshCore transport codes (region scope) parsed and then ignored; our own TX is un-scoped | **major** | **~4 h** | unit: a scoped flood we cannot resolve is not forwarded; a `transport_codes` option round-trips into the TX frame | **open** — `Frame::transport` is parsed (`rr-meshcore/src/lib.rs:119`) and read by nothing in the daemon: the relay gate never consults it |
 | 12 | MeshCore: REQ/RESPONSE/TXT_MSG/PATH `dest_hash`/`src_hash` never printed | minor→high value | **~1.5 h** | unit: the two hash bytes of a captured unicast are named in the snoop row and viewer | **landed** 2026-12-07 — `Frame::unicast_hashes()` (`rr-meshcore/src/lib.rs:216`) reads the pair at the offsets `Mesh::onRecvPacket` uses; `SnoopEntry::mc_dest_hash`/`mc_src_hash` carry it, `handle_mc` fills it and puts `to=… from=…` on the `rx-mc` line, and the viewer answers an `address` block with a `unicast_note` saying the bytes are public-key prefixes. Graded by `a_unicast_names_its_destination_and_sender_and_nothing_else_does` (the four types yield the pair; `GRP_TXT`/`ADVERT`/`ACK`/`TRACE` yield `None`, and a one-byte unicast yields no half-pair), `a_meshcore_unicast_reports_both_addresses_without_naming_a_node` (row *and* log line from one hearing), `a_meshcore_group_text_invents_no_addresses`, `a_direct_text_is_not_called_a_group_text_and_its_hashes_are_labelled`. **Naming a peer stays open by construction**: resolution needs that node's identity, which a listener with no pairing does not hold — the same limit AGENTS fact 19 records for advert names |
-| 13 | MeshCore: `ACK` / `CONTROL` / `MULTIPART` / `TRACE` / `GRP_DATA` payload framing undecoded | minor | **~3 h** | per-type unit test on a hand-built fixture; unknown sub-types stay a number, not a guess | **open** — the types are *named* (`type_name`) and the forward rules for them are enforced (gap 6), and gap 12 added the four unicast types' addressing, but no payload is parsed past the type byte on these five |
+| 13 | MeshCore: `ACK` / `CONTROL` / `MULTIPART` / `TRACE` / `GRP_DATA` payload framing undecoded | minor | **~3 h** | per-type unit test on a hand-built fixture; a sub-type stays a number, not a guess | **landed** `7825a4d` — `Frame::framing` returns the cleartext header `Mesh::onRecvPacket` reads before any secret (`mc:src/Mesh.cpp:116-330`): `ACK`'s confirmed CRC (refused under 4 B), `MULTIPART`'s two packed nibbles plus a sub-typed ACK's CRC, `CONTROL`'s sub-type with its release bit, `TRACE`'s tag/auth/`path_sz`/level count, `GRP_DATA`'s channel byte and sealed length. **Framing, not decoding** — `CONTROL`'s sub-type stays a number (this module names payload types, not control frames), `GRP_DATA` is never opened, and `NotFramed` yields no field rather than an invented one. Served as `mc_framing` on the snoop row and rendered by the viewer as content with a caveat saying what stays sealed (`3dc4d25`) |
 | 14 | Hop-limit **upgrade** replacement | minor | **~2 h** | sim: a second copy heard with more hops left replaces the queued item | **landed** `42b02d0` — `Dedup::note` returns `upgraded`, the loop's upgrade branch is `engine.rs:3039`, graded by `a_copy_with_more_hops_left_replaces_the_queued_relay` (a better copy pulls ours and queues instead; an equal one does not) and `dedup::tests::an_upgrade_beats_the_best_copy_ever_seen`. Driven through `Run`/`hear`, not `rr-sim` |
 | 15 | Queued relays never re-backed-off | minor | **~2 h** | sim: two queued relays leave on the re-rolled grid, not bunched | **landed** `09c46f3` — `redraw_delay_ms` + `reschedule_front`, the engine's re-backoff line at `engine.rs:3361`. Graded at the function level (`an_overdue_relay_gets_a_fresh_draw_of_its_own_window`, `a_relay_still_waiting_keeps_what_it_owes`) and at the empty-queue edge (`an_empty_queue_has_no_relay_to_retime`, `engine.rs:6382`). **The two-relay sim shape is open**: no test observes two queued relays leaving on different draws |
 | 16 | `portnum == 0` counted as a successful open | minor | **~15 min** | unit: `data_decode` → `None` for portnum 0 | **landed** `bf37fc1` — `an_explicit_portnum_zero_is_not_a_decode`, which also pins that an absent `portnum` is not a decode either |
@@ -245,8 +247,8 @@ remaining work is comparable to what was quoted.
   correctness bug in the audit.
 - P1: **~4–5 h — closed**, including the two security-shaped gates (3's advert
   signature, 8's RX validation).
-- P2: **~2.5–3.5 d** estimated; **12 of 20 landed** (12, 14–20, 22, 25, 27, 28),
-  **21 kept deliberate**, **7 open** (10, 11, 13, 23, 24, 26, 29). The AEAD item
+- P2: **~2.5–3.5 d** estimated; **13 of 20 landed** (12, 13–20, 22, 25, 27, 28),
+  **21 kept deliberate**, **6 open** (10, 11, 23, 24, 26, 29). The AEAD item
   (10) is over half of what remains and is the only open gap that adds a *new
   decode capability*. **Both fidelity bugs are now closed**: a relayed
   Meshtastic trace carries our hop, and a MeshCore trace through us is
