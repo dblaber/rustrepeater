@@ -25,6 +25,15 @@ use rr_sx1262::ops::*;
 /// Size of the SX1262 packet RAM.
 const BUF_LEN: usize = 512;
 
+/// The frame-byte ceiling of this air: firmware caps a whole LoRa frame at
+/// `MAX_LORA_PAYLOAD_LEN` 255 (`fw:src/mesh/RadioInterface.h:21`, enforced at
+/// `fw:src/mesh/Router.cpp:1305`), MeshCore's `MAX_TRANS_UNIT` is the same 255
+/// (`mc:src/MeshCore.h:23`), and the chip's own length byte is a `u8` — so a
+/// frame longer than this cannot exist on air. The harness's inject hook
+/// refuses one instead of delivering it: a parked frame's length would wrap in
+/// the `as u8` of `GetRxBufferStatus` and hand the reader a truncated lie.
+pub(crate) const MAX_FRAME_LEN: usize = 255;
+
 /// Deterministic, plausible signal metrics for a delivered frame: strong enough
 /// for any SF we run (the bench hears this net at SNR 5..12 dB) and nowhere near
 /// the impossible SNR that flags a stale-buffer phantom (fact 18).

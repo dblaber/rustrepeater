@@ -172,6 +172,11 @@ impl Medium {
     /// that races a scan loop's dwell timing fails for the wrong reason: parking
     /// the frame makes "did it reach the engine, the bridge and the far radio"
     /// the only question being asked.
+    ///
+    /// A frame over `chip::MAX_FRAME_LEN` 255 bytes is refused (`false`), the
+    /// same ceiling every TX path enforces: the chip's length byte is a `u8`, so
+    /// a longer frame cannot exist on this air — and delivering it anyway would
+    /// wrap `GetRxBufferStatus`'s `as u8` and hand the reader a truncated lie.
     pub fn inject(&self, node: usize, frame: &[u8]) -> bool {
         self.inject_speed(node, frame, 0.0)
     }
@@ -182,6 +187,9 @@ impl Medium {
     /// armed with at the inject moment would be undeliverable and
     /// undetectable by the slot the fixture is actually shaped for.
     pub fn inject_as(&self, node: usize, frame: &[u8], airframe: Airframe) -> bool {
+        if frame.len() > chip::MAX_FRAME_LEN {
+            return false;
+        }
         let mut nodes = self.lock();
         match nodes.get_mut(node) {
             Some(n) => {
@@ -197,6 +205,9 @@ impl Medium {
     /// harness that opened the board without one and still wants the fixture to
     /// land in the same millisecond as the rest of the run.
     pub fn inject_speed(&self, node: usize, frame: &[u8], speed: f64) -> bool {
+        if frame.len() > chip::MAX_FRAME_LEN {
+            return false;
+        }
         let mut nodes = self.lock();
         match nodes.get_mut(node) {
             Some(n) => {
@@ -781,5 +792,37 @@ mod tests {
         tx(&mut a, &[0x33; 12]);
         assert!(wait_rx_done(&mut b, 60).is_none());
         assert_eq!(medium("net-b").rx_count(0), 0);
+    }
+
+    /// The inject hook obeys the same 255-byte ceiling every TX path enforces
+    /// (`chip::MAX_FRAME_LEN`): the chip's length byte is a `u8`, so a longer
+    /// frame cannot exist on this air. Before the refusal, a >255 park was
+    /// delivered and `GetRxBufferStatus`'s `as u8` silently truncated it into a
+    /// plausible-looking lie.
+    #[test]
+    fn a_parked_frame_over_the_255_ceiling_is_refused() {
+        let p = airframe(0x24B4);
+        let mut b = radio("inject-ceiling", 0, 20.0, &p);
+        let air = medium("inject-ceiling");
+        rx(&mut b);
+
+        let frame = vec![0xCDu8; 256];
+        assert!(
+            !air.inject(0, &frame),
+            "a 256-byte frame must be refused, not delivered truncated"
+        );
+        assert_eq!(air.rx_count(0), 0, "the refusal parks nothing");
+        assert!(wait_rx_done(&mut b, 60).is_none());
+
+        let frame = vec![0xCDu8; 255];
+        assert!(
+            air.inject(0, &frame),
+            "255 bytes is the ceiling, not over it"
+        );
+        assert!(
+            wait_rx_done(&mut b, 2_000).is_some(),
+            "the 255-byte frame must still arrive"
+        );
+        assert_eq!(air.received(0), vec![frame]);
     }
 }

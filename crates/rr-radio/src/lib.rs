@@ -610,6 +610,67 @@ mod tests {
         );
     }
 
+    /// The 255-byte frame ceiling (audit gap 1, docs/protocol-adherence.md):
+    /// `frame.len() as u8` wrapped a longer frame's length byte mod 256 and put
+    /// a truncated lie on air — a header describing a different packet, with
+    /// the duty budget charged for the wrong airtime. Firmware caps the whole
+    /// frame at `MAX_LORA_PAYLOAD_LEN` 255 (`fw:src/mesh/RadioInterface.h:21`);
+    /// the guard must fire before any command reaches the chip.
+    #[test]
+    fn tx_frame_refuses_a_frame_over_the_255_byte_ceiling() {
+        let spec = sim_spec("ceiling", 0);
+        let mut radio = open_radio(&spec).expect("sim board");
+        let pins = Pins::default();
+        let air = rr_sim::medium("ceiling");
+
+        let frame = vec![0xABu8; 256];
+        let msg = match tx_frame(
+            &mut radio,
+            pins.irq,
+            pins.rxen,
+            &frame,
+            airtime_of(&spec, frame.len()),
+        ) {
+            Ok(_) => panic!("a 256-byte frame must be refused, not wrapped"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg.contains("256"),
+            "the error names the frame length: {msg}"
+        );
+        assert!(msg.contains("255"), "the error names the ceiling: {msg}");
+        assert!(
+            air.aired(0).is_empty(),
+            "the refused frame must never reach the chip: {} frame(s) aired",
+            air.aired(0).len()
+        );
+    }
+
+    /// The guard is a ceiling, not a ban: 255 bytes — firmware's
+    /// `MAX_LORA_PAYLOAD_LEN` — still flies, byte-exact. The sim's length byte
+    /// is a `u8` because the wire format is a `u8`, so the chip can never be
+    /// told more than 255; the driver's cast was the only wrap, and this is the
+    /// frame that must survive it intact.
+    #[test]
+    fn tx_frame_passes_exactly_at_the_255_byte_ceiling() {
+        let spec = sim_spec("ceiling-pass", 0);
+        let mut radio = open_radio(&spec).expect("sim board");
+        let pins = Pins::default();
+        let air = rr_sim::medium("ceiling-pass");
+
+        let frame: Vec<u8> = (0..255u32).map(|i| i as u8).collect();
+        assert_eq!(frame.len(), MAX_FRAME_LEN);
+        tx_frame(
+            &mut radio,
+            pins.irq,
+            pins.rxen,
+            &frame,
+            airtime_of(&spec, frame.len()),
+        )
+        .expect("255 bytes is the ceiling, not over it");
+        assert_eq!(air.aired(0), vec![frame]);
+    }
+
     /// The `GetRssiInst` round trip: the driver's decode against the model's
     /// encoding, and the three cases the scan loop has to tell apart.
     ///
