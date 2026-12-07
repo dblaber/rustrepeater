@@ -1,0 +1,321 @@
+//! Answering a Meshtastic `NODEINFO_APP` request addressed to us (audit gap 26).
+//!
+//! Firmware's identity is *addressable*: a node that sends
+//! `want_response` nodeinfo to us gets our `User` back, unicast, carrying the
+//! request's packet id (`fw:src/modules/NodeInfoModule.cpp:143-200`, framework
+//! `setReplyTo` at `MeshModule.cpp:264-283`). A repeater that never answers is
+//! a node other nodes cannot reach by name — the mirror image of gap 29's
+//! MeshCore half.
+//!
+//! Three of firmware's rules are the whole design, and each one is a way this
+//! could do harm rather than a nicety:
+//!
+//! 1. **Only an answer, never an unsolicited unicast.** The gate is the
+//!    request's own bits — `want_response`, `portnum == NODEINFO_APP`,
+//!    addressed to *our* node number — so a node that did not ask gets nothing.
+//! 2. **Per-sender suppression for 12 h** (`NodeInfoReplySuppressSeconds`,
+//!    `NodeInfoModule.cpp:16,38-45`). A net where several nodes answer one
+//!    request must not answer it forever: the requester hears one reply and the
+//!    rest stay quiet until it asks again.
+//! 3. **A floor under our own egress.** Firmware skips the reply when the
+//!    channel is above 40 % utilisation (`:156-163`); on a repeater whose job
+//!    is relaying, an answer is not worth a channel that is already full.
+//!
+//! This module only *decides and frames*. The scan loop owns the radio, so a
+//! reply leaves through the same parked-request queue an advert does — the
+//! engine calls [`Decision::reply`] between dwells.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use rr_meshtastic::crypto::DataBits;
+use rr_meshtastic::identity::PORTNUM_NODEINFO_APP;
+
+/// How many senders the suppression table keeps before it forgets the expired
+/// ones. A busy net is bounded by `REPLY_SUPPRESS_S` anyway; this only stops the
+/// table growing without a ceiling between prunes.
+const SUPPRESS_CAP: usize = 4096;
+
+/// `NodeInfoReplySuppressSeconds`: firmware's 12 h, kept in seconds because the
+/// state it caps is measured in wall-clock seconds.
+pub const REPLY_SUPPRESS_S: u64 = 12 * 60 * 60;
+
+/// What a nodeinfo request asks, as far as a reply is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    /// The requester's packet id: `setReplyTo` copies it into the answer's
+    /// `request_id`, which is how the requester pairs an answer with its own
+    /// request when several nodes answer.
+    pub packet_id: u32,
+    /// The requester's node number — where the answer is addressed.
+    pub from: u32,
+    /// Channel index the request arrived on (`setReplyTo` keeps the same
+    /// channel; a reply on another air is a stranger's frame).
+    pub channel: u8,
+    /// `want_response` on the request. False means it wants nothing back.
+    pub want_response: bool,
+}
+
+impl Request {
+    /// Read a request out of a decoded `Data` message.
+    ///
+    /// Returns the request, or the [`Refusal`] that says why this is not one.
+    ///
+    /// Firmware's own gate is `want_response && portnum == NODEINFO_APP`
+    /// (`NodeInfoModule.cpp:147-151`), and it does **not** answer a request with
+    /// no `request_id`: `setReplyTo` fills the reply's `request_id` from the
+    /// request's packet id, so a request that carries none cannot be paired with
+    /// an answer. Everything else on this port is an unrequested identity — a
+    /// node that answered it would be the storm shape.
+    pub fn read(portnum: u32, bits: &DataBits) -> Result<Self, Refusal> {
+        if portnum != PORTNUM_NODEINFO_APP {
+            return Err(Refusal::NotANodeInfo);
+        }
+        if !bits.want_response {
+            return Err(Refusal::NotRequested);
+        }
+        let Some(packet_id) = bits.request_id else {
+            return Err(Refusal::NoRequestId);
+        };
+        Ok(Self {
+            packet_id,
+            from: 0, // filled by the caller from the header
+            channel: 0,
+            want_response: true,
+        })
+    }
+}
+
+/// Why a request drew no reply. Every variant is a reason, not an error: the
+/// gate is meant to be quiet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not `NODEINFO_APP`: somebody else's payload on our port is not an ask.
+    NotANodeInfo,
+    /// A nodeinfo that asks for nothing back: an announcement, not a request.
+    NotRequested,
+    /// The request carried no `request_id`, so no answer can be paired to it.
+    NoRequestId,
+    /// The request was not addressed to us: a broadcast, or another node.
+    NotForUs,
+    /// Already answered this sender inside [`REPLY_SUPPRESS_S`].
+    Suppressed,
+    /// Our identity table is off (`[nodeinfo] enabled = false`).
+    NotArmed,
+}
+
+/// Firmware's per-sender suppression table, and the only state this needs.
+///
+/// Keyed by node number, because that is how firmware keys it
+/// (`lastNodeInfoSeen.find(sender)`, `NodeInfoModule.cpp:39`): a node that asks
+/// twice inside 12 h gets silence from us and an answer from everybody else.
+#[derive(Debug, Default)]
+pub struct Suppression {
+    /// Seconds on a monotonic counter, not wall clock: a clock jump must not
+    /// re-open a window firmware means to hold.
+    seen: BTreeMap<u32, u64>,
+    /// When this run started, for [`Suppression::now_s`].
+    started: Option<Instant>,
+}
+
+impl Suppression {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seconds since the first request, which is the clock the window is
+    /// measured in. Firmware uses uptime for the same reason
+    /// (`Time::getUptimeSecs`, `:40-41`).
+    fn now_s(&mut self) -> u64 {
+        let started = *self.started.get_or_insert_with(Instant::now);
+        started.elapsed().as_secs()
+    }
+
+    /// Whether this sender may be answered, recording the answer if so.
+    ///
+    /// One call, so the check and the record cannot diverge: a second caller
+    /// reading a stale map is how a suppression window leaks.
+    pub fn allow(&mut self, sender: u32) -> bool {
+        let now = self.now_s();
+        match self.seen.get(&sender) {
+            Some(&at) if now.saturating_sub(at) < REPLY_SUPPRESS_S => false,
+            _ => {
+                self.seen.insert(sender, now);
+                true
+            }
+        }
+    }
+
+    /// Forget senders older than the window. Called when the table grows, so a
+    /// long-lived run on a busy net does not keep every node it ever heard.
+    pub fn prune(&mut self) {
+        let now = self.now_s();
+        self.seen
+            .retain(|_, &mut at| now.saturating_sub(at) < REPLY_SUPPRESS_S);
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+}
+
+/// `getHopLimitForResponse` (`fw:src/modules/RoutingModule.cpp:64-80`), ported
+/// whole because every branch is a different path back:
+///
+/// * `hop_start == 0` → **0**: the requester asked for a local-only frame, so
+///   the answer travels the same way (a 0 here is a fact, not an unset field).
+/// * more hops used than the configured limit → `hopsUsed`: answer as deep as
+///   the request came, because the return path is at least that long.
+/// * otherwise `hopsUsed + 2`, capped at the configured limit: firmware allows
+///   two hops of margin because "the way back may be different".
+pub fn hop_limit_for_response(hop_start: u8, hop_limit: u8, configured: u8) -> u8 {
+    let hops_used = hop_start.saturating_sub(hop_limit);
+    if hop_start == 0 {
+        return 0;
+    }
+    if hops_used > configured {
+        return hops_used;
+    }
+    if hops_used + 2 < configured {
+        return hops_used + 2;
+    }
+    configured
+}
+
+/// The engine's half of gap 26: decide, frame, and park the answer for the next
+/// dwell. Returns why it did not answer, if it didn't.
+///
+/// `slot` is the air the request arrived on. A unicast answer is useless on any
+/// other air, so the reply leaves on that slot or not at all.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offer(
+    cfg: &crate::config::Config,
+    run: &mut crate::engine::Run,
+    slot: usize,
+    bits: &DataBits,
+    portnum: u32,
+    to: u32,
+    from: u32,
+    hop_start: u8,
+    hop_limit: u8,
+    ni: &mut crate::nodeinfo::NodeInfo,
+) -> Option<Refusal> {
+    let mut req = Request::read(portnum, bits).ok()?;
+    req.from = from;
+    // `to` is the header's destination word: a request aimed at another node is
+    // not ours, however reachable we are.
+    let me = run.my_id?;
+    if to != me {
+        return Some(Refusal::NotForUs);
+    }
+    // Firmware's per-sender window, checked before anything is signed: a node
+    // that already has our identity must not make us send it again.
+    if !run.ni_suppress.allow(req.from) {
+        return Some(Refusal::Suppressed);
+    }
+    // A long-lived run on a busy net would keep every sender it ever heard: the
+    // window is 12 h, so forgetting older ones is the only thing that bounds it.
+    if run.ni_suppress.len() > SUPPRESS_CAP {
+        run.ni_suppress.prune();
+    }
+    let hop = hop_limit_for_response(hop_start, hop_limit, crate::nodeinfo::HOP_LIMIT);
+    // A builder that refuses its own frame is a *defect* in this path, not a
+    // quiet "not armed": every reason `reply_frame` can raise is a bug here.
+    let frame = match ni.reply_frame(req.from, req.packet_id, hop) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("nodeinfo reply not transmitted: {e:#}");
+            return Some(Refusal::NotArmed);
+        }
+    };
+    // Parked, never transmitted here: the scan loop owns the radio, and a reply
+    // queued from inside the RX path leaves on its next dwell like a relay.
+    let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
+    let airtime = rr_radio::airtime_of(&spec, frame.len());
+    run.queue.push(rr_core::queue::TxItem {
+        priority: rr_core::queue::Priority::Direct,
+        frame,
+        airtime,
+        not_before: Instant::now(),
+        slot,
+        mt_from: None,
+        mt_id: None,
+        snr4: None,
+        // The answer's own hop depth, so a later dupe of it can be found the way
+        // a relay's can (the queue's `mt_from`/`mt_id` pair stays empty: this is
+        // not a Meshtastic relay we eavesdropped).
+        hops: Some(hop),
+        redraw: false,
+    });
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits(want: bool, request_id: Option<u32>) -> DataBits {
+        DataBits {
+            portnum: PORTNUM_NODEINFO_APP,
+            want_response: want,
+            request_id,
+            ..DataBits::default()
+        }
+    }
+
+    /// The gate: only a nodeinfo request that asks for an answer is one. A
+    /// nodeinfo that asks for nothing, and a payload on another port, are not.
+    #[test]
+    fn only_a_want_response_nodeinfo_is_a_request() {
+        assert_eq!(
+            Request::read(PORTNUM_NODEINFO_APP, &bits(true, Some(42))).map(|r| r.packet_id),
+            Ok(42)
+        );
+        assert_eq!(
+            Request::read(PORTNUM_NODEINFO_APP, &bits(false, Some(42))),
+            Err(Refusal::NotRequested),
+            "an announcement asks for nothing, so there is nothing to answer"
+        );
+        assert_eq!(
+            Request::read(1, &bits(true, Some(42))),
+            Err(Refusal::NotANodeInfo)
+        );
+        // A request with no id cannot be paired with its answer.
+        assert_eq!(
+            Request::read(PORTNUM_NODEINFO_APP, &bits(true, None)),
+            Err(Refusal::NoRequestId)
+        );
+    }
+
+    /// `getHopLimitForResponse`, all three branches (`RoutingModule.cpp:64-80`).
+    /// The first is the one that matters most: a request that asked for a
+    /// local-only frame gets a local-only answer, and a `0` there is a decision.
+    #[test]
+    fn the_response_hop_limit_is_firmware_arithmetic() {
+        // `hop_start == 0`: the request wanted a direct path, so do we.
+        assert_eq!(hop_limit_for_response(0, 0, 3), 0);
+        // More hops used than the configured limit: answer as deep as it came.
+        assert_eq!(hop_limit_for_response(7, 3, 3), 4);
+        // Otherwise +2 of margin for the way back, capped.
+        assert_eq!(hop_limit_for_response(1, 0, 7), 3);
+        assert_eq!(hop_limit_for_response(0, 0, 0), 0);
+        // Two hops used, a limit of 3: `hopsUsed + 2 == 4` is not `< 3`, so the
+        // cap answers — firmware's `else if` is strict on the comparison.
+        assert_eq!(hop_limit_for_response(2, 0, 3), 3);
+    }
+
+    /// Firmware's 12 h per-sender window: the second request inside it draws
+    /// silence, and a different sender is independent of the first.
+    #[test]
+    fn a_sender_is_answered_once_per_window() {
+        let mut sup = Suppression::new();
+        assert!(sup.allow(0xDEAD_BEEF));
+        assert!(
+            !sup.allow(0xDEAD_BEEF),
+            "the same sender inside the window is silence"
+        );
+        assert_eq!(sup.len(), 1, "one sender, one entry");
+        assert!(sup.allow(0x2222_2222), "a different sender is independent");
+        assert_eq!(sup.len(), 2);
+    }
+}

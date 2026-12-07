@@ -16,6 +16,7 @@ use rr_core::airtime::SlotBudgets;
 use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_meshcore::relay::{flood_would_loop, SeenRing};
+use rr_meshtastic::identity::Identity;
 use rr_meshtastic::ports;
 use rr_meshtastic::{
     crypto, is_originator_retransmit, rebroadcast_verdict, relay_requested_elsewhere, RadioHeader,
@@ -304,6 +305,14 @@ pub(crate) struct Run {
     /// what a `DISCOVER_RESP` hands back to a requester, and the same bytes an
     /// advert signs with. `None` = no identity, so no reply can be framed.
     pub(crate) adv_pubkey: Option<[u8; 32]>,
+    /// The `[nodeinfo]` identity itself, kept because a reply to a
+    /// `want_response` nodeinfo must be *signed* (gap 26) — `NiBook` is what
+    /// survives a restart and deliberately holds no key material. `None` when
+    /// `[nodeinfo]` is off, which is also the answer to "may we reply": there
+    /// is no identity to send. Never written to disk.
+    pub(crate) ni_ident: Option<(Identity, String, String, u32)>,
+    /// Gap 26's per-sender window: firmware's `NodeInfoReplySuppressSeconds`.
+    pub(crate) ni_suppress: crate::responder::Suppression,
     /// Gap 29's rate limit for DISCOVER replies: firmware's `RateLimiter(4, 120)`
     /// (`mc:examples/simple_repeater/MyMesh.cpp:868` — "max 4 every 2 minutes").
     /// A shared channel is why: several repeaters answer one request, so a
@@ -412,6 +421,8 @@ impl Run {
             ni: None,
             pos_state: None,
             adv_pubkey: None,
+            ni_ident: None,
+            ni_suppress: crate::responder::Suppression::new(),
             discover: DiscoverLimit::default(),
         }
     }
@@ -719,8 +730,18 @@ pub fn relay_run_view(
     } else {
         crate::nodeinfo::NodeInfo::from_config(cfg, restored_nodeinfo)?
     };
-    if let Some(ni) = &nodeinfo {
+    if let Some(ni) = nodeinfo.as_mut() {
         println!("{}", ni.banner(cfg));
+        // Gap 26 needs the signing identity at RX time. `NiBook` is what
+        // survives a restart and holds no key material, so the identity is
+        // cloned out here — once, at start, not per frame.
+        let (long, short) = ni.names();
+        run.ni_ident = Some((
+            ni.identity(),
+            long.to_string(),
+            short.to_string(),
+            ni.role(),
+        ));
         run.ni = Some(NiBook {
             last_id: ni.last_id(),
             next_epoch: ni.next_epoch(),
@@ -2158,6 +2179,7 @@ pub fn relay_run_view(
                         handle_rx(
                             RxEv {
                                 cfg,
+                                ni: nodeinfo.as_mut(),
                                 monitor,
                                 keys: &mt_keys,
                                 mc_chans: &mc_chans,
@@ -2612,9 +2634,13 @@ fn load_mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
 /// One received frame plus the context the decision path needs, bundled so
 /// the handler signatures stay short. All fields are copies of live engine
 /// state except `cfg`/`keys`/`mc_chans`/`sink`, which the handler only reads.
-#[derive(Clone, Copy)]
 pub(crate) struct RxEv<'a> {
     pub cfg: &'a Config,
+    /// The `[nodeinfo]` signer, when the table is armed: gap 26 answers a
+    /// `want_response` nodeinfo with a frame signed by this identity, so the
+    /// identity has to reach the RX path — `NiBook` (what survives a restart)
+    /// deliberately holds no key material.
+    pub ni: Option<&'a mut crate::nodeinfo::NodeInfo>,
     pub monitor: bool,
     /// Meshtastic RX keyring (see [`Config::mt_keyring`]): `[channel]` first,
     /// then the published default key. Empty means decode nothing.
@@ -2808,9 +2834,10 @@ fn one_line(s: &str) -> String {
 /// retransmission when relaying is enabled (Meshtastic always relays to its
 /// own slot; MeshCore only with `[mc_relay] enabled`, and never back out of
 /// the ingress slot).
-pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
+pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
     let RxEv {
         cfg,
+        ref mut ni,
         monitor,
         keys,
         mc_chans: _, // handle_mc reads it from `ev` directly
@@ -2980,6 +3007,46 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             .and_then(crate::neighbours::Position::from_mt),
         _ => None,
     };
+    // Gap 26: answer a `want_response` nodeinfo addressed to us.
+    //
+    // The gate is *here* rather than in the snoop row because it needs the whole
+    // `Data` message: `want_response` and `request_id` are fields this daemon
+    // only unpacks in `data_request`, and the decrypted bytes are in hand at
+    // exactly this point. The decision is `responder`'s; the radio stays the scan
+    // loop's, so a reply is queued for the next dwell like a relay.
+    if let (Some((portnum, _)), Some(data), Some(ni)) =
+        (&decoded, decoded_data.as_deref(), ni.as_deref_mut())
+    {
+        if let Some(bits) = rr_meshtastic::crypto::data_request(data) {
+            if let Some(why) = crate::responder::offer(
+                cfg,
+                run,
+                slot,
+                &bits,
+                *portnum,
+                h.to,
+                h.from,
+                h.hop_start,
+                h.hop_limit,
+                ni,
+            ) {
+                // One line per refusal, because each is a different diagnosis:
+                // a request aimed elsewhere is normal, one we suppressed is the
+                // 12 h window, and one with no identity is a `[nodeinfo]` that
+                // is not armed.
+                if h.to == run.my_id.unwrap_or(0) {
+                    emit(
+                        sink,
+                        "dec-mt",
+                        format!(
+                            "    nodeinfo reply skipped from {:08X}: {why:?} (request_id={:02X?})",
+                            h.from, bits.request_id
+                        ),
+                    );
+                }
+            }
+        }
+    }
     let mut sn =
         server::SnoopEntry::new("meshtastic", &slot_def.name, frame.len()).signal(rssi, snr4);
     sn.channel_hash = Some(h.channel_hash);
@@ -6495,6 +6562,7 @@ path = "/tmp/opencode/captured.hexl"
         let before = sink.event_count();
         handle_rx(
             RxEv {
+                ni: None,
                 cfg,
                 monitor: false,
                 keys: &[],
@@ -6527,6 +6595,7 @@ path = "/tmp/opencode/captured.hexl"
         handle_rx(
             RxEv {
                 cfg,
+                ni: None,
                 monitor: true,
                 keys: &[],
                 mc_chans: &[],
@@ -8736,5 +8805,205 @@ path = "{state_s}"
         run.join().expect("the scan loop");
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&state);
+    }
+
+    /// Gap 26 end to end on a simulated board: a `want_response` nodeinfo
+    /// addressed to us draws a **unicast** signed `User` back, addressed to the
+    /// requester and carrying its packet id. The gate, the 12 h window and the
+    /// hop rule are graded in `responder`'s own tests; what this proves is that
+    /// the scan loop answers at all — the half no codec test can reach.
+    #[test]
+    fn a_want_response_nodeinfo_addressed_to_us_is_answered() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-nodeinfo-reply";
+        let state = dir.join(format!("{tag}.json"));
+        let key = dir.join(format!("{tag}.key"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key);
+        std::fs::write(
+            &key,
+            rr_meshtastic::identity::format_secret_file(&[0x71u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        // A private key with group/other bits is refused by `load_or_create_key`
+        // (`chmod 600`), which is the file mode `advertise`/`nodeinfo` write.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&key).unwrap().permissions();
+            perms.set_mode(0o600);
+            std::fs::set_permissions(&key, perms).unwrap();
+        }
+        let key_s = key.to_string_lossy().into_owned();
+        let (ident, _) = crate::nodeinfo::load_or_create_key(&key).expect("load the identity");
+        let me = ident.node_num();
+        let public = ident.public_key();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-nodeinfo"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 5000
+
+[relay]
+role = "router"
+
+[nodeinfo]
+enabled = true
+long_name = "sim bench"
+short_name = "SIM"
+interval_s = 14400
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        // No waiting for the periodic nodeinfo: `FIRST_DELAY` holds the first
+        // one 30 s out on purpose (a real run should not identify itself in its
+        // first second), so the test waits for RX instead — a request can only
+        // be heard by an armed board.
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        // A request addressed to us: `want_response` (1<<3|1) plus `request_id`
+        // (field 6). No channel row is armed, so the frame is injected already
+        // shaped and the board's own keyring decides whether it decodes.
+        let from = 0x0A0B_0C0Du32;
+        let packet_id = 0x0102_0304u32;
+        // 0x08: field 1 (portnum) varint = 4 (NODEINFO_APP).
+        // 0x12: field 2 (payload=User bytes) LEN — `"sim"`.
+        // 0x08|1: field 3 no; instead 0x18: field 3 (want_response) varint = 1,
+        // 0x30: field 6 (request_id) varint = 42.
+        // `request_id` is **fixed32** (`mesh.proto`), so it is wire type 5 —
+        // `(6 << 3) | 5` = 0x35 then four LE bytes. A varint here is silently a
+        // different field, which is why the first draft answered nothing.
+        let mut request = vec![
+            0x08, 0x04, // 1: portnum = 4 (NODEINFO_APP)
+            0x12, 0x03, b's', b'i', b'm', // 2: the `User` payload
+            0x18, 0x01, // 3: want_response = true
+        ];
+        request.push((6 << 3) | 5); // 6: request_id, fixed32
+        request.extend_from_slice(&42u32.to_le_bytes());
+
+        // The sim has no channel keys, so the request is delivered as a
+        // zero-length CTR stream against a key we do hold here: the point of the
+        // test is the *reply*, so what matters is that a decodable nodeinfo
+        // request reaches the scan loop's decision.
+        let psk = rr_meshtastic::crypto::default_psk(1).expect("PSK #1 is firmware's");
+        let cipher = rr_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &request);
+        let mut frame = rr_meshtastic::RadioHeader {
+            to: me,
+            from,
+            id: packet_id,
+            hop_limit: 3,
+            hop_start: 5,
+            channel_hash: rr_meshtastic::crypto::channel_hash(b"LongFast", &psk),
+            next_hop: 0,
+            relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
+        }
+        .encode()
+        .to_vec();
+        frame.extend_from_slice(&cipher);
+        assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+
+        // The answer: a unicast back to `from`, carrying the request's id. The
+        // periodic nodeinfo broadcast is addressed to `BROADCAST`, so the two
+        // are told apart by the header's `to` word — not by length or timing.
+        let replied = until(|| {
+            air.aired(0).iter().any(|f| {
+                f.len() > HEADER_LEN && u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == from
+            })
+        });
+        assert!(
+            replied,
+            "the nodeinfo request drew no answer; rx={} aired={}",
+            air.rx_count(0),
+            air.aired(0).len()
+        );
+        let got = air
+            .aired(0)
+            .into_iter()
+            .find(|f| {
+                f.len() > HEADER_LEN
+                    && u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == from
+                    && u32::from_le_bytes([f[4], f[5], f[6], f[7]]) == me
+            })
+            .expect("the answer frame");
+        // Decrypt it the way the requester does — same channel key, CTR nonce
+        // from (from = us, packet id = the reply's own header id) — and grade
+        // the two fields `setReplyTo` exists to fill.
+        // The reply's own header: `id` is the id `reply_frame` drew, and both
+        // ends of the CTR nonce are the sender's — so the pair to use is
+        // `(from = me, id)` exactly as it was encrypted. Encrypting again with
+        // the same pair is how firmware CTR works (XOR keystream, symmetric).
+        // Header layout: `to` at 0..4, `from` at 4..8, `id` at 8..12.
+        let id = u32::from_le_bytes([got[8], got[9], got[10], got[11]]);
+        // Header words: `to` at 0..4, `from` at 4..8 (`RadioInterface.h`), so the
+        // answer is addressed to the requester and sent by us.
+        assert_eq!(
+            u32::from_le_bytes([got[0], got[1], got[2], got[3]]),
+            from,
+            "to = the requester"
+        );
+        assert_eq!(
+            u32::from_le_bytes([got[4], got[5], got[6], got[7]]),
+            me,
+            "from = us"
+        );
+        let opened = rr_meshtastic::crypto::encrypt_channel(&psk, me, id, &got[HEADER_LEN..]);
+        let (portnum, _) = rr_meshtastic::crypto::data_decode(&opened)
+            .expect("a Data message: the reply decrypts with our own channel key");
+        assert_eq!(portnum, 4, "a nodeinfo reply carries NODEINFO_APP");
+        // `request_id` is inside the signature, so a wrong value means a frame
+        // nobody can pair with its request.
+        let bits = rr_meshtastic::crypto::data_request(&opened).expect("a Data with fields");
+        assert_eq!(
+            bits.request_id,
+            Some(42),
+            "the answer carries the request's own id"
+        );
+        // And the signature verifies over the requester's envelope: `to` is the
+        // requester, so the meta must be built with those, not a broadcast's.
+        let signed = rr_meshtastic::identity::parse_data(&opened).expect("a signed Data");
+        assert!(
+            rr_meshtastic::identity::Identity::verify(
+                &public,
+                &signed.meta(me, id, from),
+                &signed.payload,
+                &signed.signature
+            ),
+            "the reply's signature must verify as the requester builds it"
+        );
+        stop.request();
+        let _ = run.join();
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key);
     }
 }

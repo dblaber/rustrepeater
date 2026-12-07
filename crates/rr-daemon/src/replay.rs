@@ -141,6 +141,9 @@ impl Session {
         let before = self.sink.event_count();
         engine::handle_rx(
             engine::RxEv {
+                // Offline replay has no radio and schedules nothing: a nodeinfo
+                // reply is a TX decision, so replay never has one to make.
+                ni: None,
                 cfg: &self.cfg,
                 monitor: self.monitor,
                 keys: &self.keys,

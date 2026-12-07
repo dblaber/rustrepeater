@@ -27,6 +27,7 @@ mod nodeinfo;
 mod passwd;
 mod position;
 mod replay;
+mod responder;
 mod restart;
 mod server;
 mod signals;

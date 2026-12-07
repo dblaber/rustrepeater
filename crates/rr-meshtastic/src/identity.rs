@@ -533,6 +533,68 @@ pub fn signed_nodeinfo(
         to,
     }
 }
+
+/// The `Data` for a **NodeInfo reply**, unicast to the node that asked
+/// (`NodeInfoModule::allocReply` → framework `setReplyTo`,
+/// `fw:src/mesh/MeshModule.cpp:264-283`).
+///
+/// Differs from [`signed_nodeinfo`] in exactly the fields `setReplyTo` sets:
+/// `to` is the requester's `from` (not the broadcast id), and
+/// `decoded.request_id` is the **request's** packet id, which is what lets the
+/// requester match our answer to its own request. Firmware leaves `reply_id` at
+/// 0 — `request_id` is the pairing key — and keeps `want_response` clear
+/// because an answer asks nothing back.
+///
+/// The signature covers these envelope words (`mesh.proto` `SigningMeta`), so a
+/// reply is signed under any policy that signs nodeinfo at all (`Router.cpp`,
+/// the `setReplyTo` caller) — a unicast is PKI-excluded and carries the key
+/// peers will use.
+#[allow(clippy::too_many_arguments)]
+pub fn signed_nodeinfo_reply(
+    me: &Identity,
+    packet_id: u32,
+    to: u32,
+    request_id: u32,
+    profile: &UserProfile<'_>,
+) -> Broadcast {
+    let from = me.node_num();
+    let user = user_payload(&me.node_id(), profile, &me.public_key());
+    // `ok_to_mqtt` stays false, exactly as in the broadcast: a reply is not the
+    // daemon's identity on the bus, and only the operator's own table decides
+    // that (none does).
+    let meta = SigningMeta {
+        from,
+        packet_id,
+        to,
+        portnum: PORTNUM_NODEINFO_APP,
+        request_id,
+        reply_id: 0,
+        emoji: 0,
+        want_response: false,
+        bitfield: Some(0),
+    };
+    let signature = me.sign(&meta, &user);
+
+    let mut data = Vec::with_capacity(user.len() + SIGNATURE_LEN + 20);
+    field_varint(&mut data, 1, PORTNUM_NODEINFO_APP);
+    field_bytes(&mut data, 2, &user);
+    // `request_id` (field 6) is `proto3 optional` in `Data`, so a reply carries
+    // it explicitly — a zero would be indistinguishable from an answer to a
+    // packet id of 0.
+    // `mesh.proto.Data.request_id` is `fixed32` (wire type 5). Writing it as a
+    // varint leaves it unread by every conforming decoder, including ours.
+    field_fixed32(&mut data, 6, request_id);
+    field_varint_present(&mut data, 9, 0);
+    field_bytes(&mut data, 10, &signature);
+
+    Broadcast {
+        data,
+        from,
+        packet_id,
+        to,
+    }
+}
+
 /// Build the signed `Data` for a **position** broadcast — the payload
 /// `PositionModule::allocPositionPacket` returns, signed the way firmware signs
 /// one.
@@ -607,6 +669,13 @@ pub struct SignedData {
     pub payload: Vec<u8>,
     /// `Data.want_response`.
     pub want_response: bool,
+    /// `Data.request_id`: the packet id being answered, `0` unless this is a
+    /// reply. Covered by the signature, so a receiver that drops it accepts a
+    /// reply it cannot verify and rejects every real one.
+    pub request_id: u32,
+    /// `Data.reply_id`: 0 for a reply (`request_id` is the pairing key), set on
+    /// a retransmission of one.
+    pub reply_id: u32,
     /// `Data.bitfield`: `None` when the field is absent, which is a different
     /// signed buffer from an explicit zero (see [`SigningMeta::flags`]).
     pub bitfield: Option<u32>,
@@ -624,8 +693,8 @@ impl SignedData {
             packet_id,
             to,
             portnum: self.portnum,
-            request_id: 0,
-            reply_id: 0,
+            request_id: self.request_id,
+            reply_id: self.reply_id,
             emoji: 0,
             want_response: self.want_response,
             bitfield: self.bitfield,
@@ -654,6 +723,8 @@ pub fn parse_data(buf: &[u8]) -> Option<SignedData> {
         portnum: 0,
         payload: Vec::new(),
         want_response: false,
+        request_id: 0,
+        reply_id: 0,
         bitfield: None,
         signature: [0u8; SIGNATURE_LEN],
     };
@@ -670,6 +741,10 @@ pub fn parse_data(buf: &[u8]) -> Option<SignedData> {
                 match field {
                     1 => out.portnum = value as u32,
                     3 => out.want_response = value != 0,
+                    // Fields 4 and 6 are the two ids a signed reply carries;
+                    // `setReplyTo` writes the request's id into 6.
+                    4 => out.reply_id = value as u32,
+                    6 => out.request_id = value as u32,
                     9 => out.bitfield = Some(value as u32),
                     _ => {}
                 }
@@ -691,7 +766,18 @@ pub fn parse_data(buf: &[u8]) -> Option<SignedData> {
                 }
                 i = end;
             }
-            5 => i += 4,
+            // Wire type 5: fixed32. `Data.request_id`/`reply_id` live here, and a
+            // reply whose ids were skipped decodes to zeros — a signature over
+            // the real id then fails against the zeros we read back.
+            5 => {
+                let v = u32::from_le_bytes(buf.get(i..i + 4)?.try_into().ok()?);
+                i += 4;
+                match field {
+                    6 => out.request_id = v,
+                    7 => out.reply_id = v,
+                    _ => {}
+                }
+            }
             1 => i += 8,
             _ => return None,
         }
@@ -750,6 +836,16 @@ fn field_varint_present(out: &mut Vec<u8>, number: u32, value: u32) {
     // (varint), spelled out in the shift below rather than as `| 0`.
     out.extend(varint(u64::from(number << 3)));
     out.extend(varint(u64::from(value)));
+}
+
+/// Protobuf: a **fixed32** field (wire type 5), written even at zero.
+///
+/// `Data.request_id` / `Data.reply_id` are `fixed32` in `mesh.proto`, not
+/// varint: a reply that spelled one as a varint would leave the field the peer
+/// matches on unread, which is exactly how a correct answer stays unanswered.
+fn field_fixed32(out: &mut Vec<u8>, number: u32, value: u32) {
+    out.extend(varint(u64::from((number << 3) | 5)));
+    out.extend_from_slice(&value.to_le_bytes());
 }
 
 /// Protobuf: a `true` bool. A false one is absent, which is proto3 for these.
@@ -1487,5 +1583,62 @@ mod tests {
             }
         }
         None
+    }
+    /// The reply is verifiable by the node that asked, and only when the
+    /// envelope matches: `request_id` is inside the signature, so a verifier
+    /// that zeroes it rejects every real reply (the bug this test caught in our
+    /// own `SignedData::meta`).
+    #[test]
+    fn a_nodeinfo_reply_verifies_over_its_requests_id() {
+        let me = Identity::from_secret([0x11u8; SECRET_LEN]);
+        let profile = UserProfile {
+            long_name: "bench",
+            short_name: "BCH",
+            role: 0,
+            hw_model: crate::identity::HW_MODEL_UNSET,
+        };
+        let requester = 0xDEAD_BEEFu32;
+        let request_id = 0x0BAD_F00Du32;
+        let bc = signed_nodeinfo_reply(&me, 4242, requester, request_id, &profile);
+
+        let parised = parse_data(&bc.data).expect("a signed Data");
+        assert_eq!(parised.portnum, PORTNUM_NODEINFO_APP);
+        assert!(!parised.want_response, "an answer asks nothing back");
+        assert_eq!(parised.request_id, request_id, "the answered packet's id");
+        assert_eq!(bc.to, requester, "`setReplyTo`: to = requester's from");
+        assert_eq!(bc.from, me.node_num());
+
+        // The receiver builds the meta from the header + this Data, so this is
+        // the exact verifier firmware runs.
+        let meta = parised.meta(bc.from, bc.packet_id, bc.to);
+        assert_eq!(meta.request_id, request_id, "the signature covers the id");
+        assert!(Identity::verify(
+            &me.public_key(),
+            &meta,
+            &parised.payload,
+            &parised.signature
+        ));
+        // A verifier that dropped `request_id` — the zero it used to hardcode —
+        // would reject it. That is the bug this test exists for.
+        let mut wrong = meta;
+        wrong.request_id = 0;
+        assert!(
+            !Identity::verify(
+                &me.public_key(),
+                &wrong,
+                &parised.payload,
+                &parised.signature
+            ),
+            "zeroing request_id must not verify: the id is signed"
+        );
+        // And the signature is over the requester's address, not a broadcast's.
+        let mut rebroadcast = meta;
+        rebroadcast.to = crate::BROADCAST;
+        assert!(!Identity::verify(
+            &me.public_key(),
+            &rebroadcast,
+            &parised.payload,
+            &parised.signature
+        ));
     }
 }

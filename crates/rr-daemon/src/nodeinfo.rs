@@ -221,6 +221,14 @@ impl NodeInfo {
         self.ident.node_id()
     }
 
+    /// The signing identity itself (it is `Clone` and holds the private key in
+    /// memory only). Cloned once at start so the scan loop can answer a nodeinfo
+    /// request later — `NiBook` keeps counters and never key material, and this
+    /// scheduler is consumed into it.
+    pub fn identity(&self) -> identity::Identity {
+        self.ident.clone()
+    }
+
     /// The header's `from`. Not a choice: it is `crc32(public_key)`.
     pub fn node_num(&self) -> u32 {
         self.ident.node_num()
@@ -382,6 +390,61 @@ impl NodeInfo {
         })
     }
 
+    /// Answer a `want_response` nodeinfo addressed to us (gap 26): a **unicast**
+    /// signed `User` built the way `setReplyTo` shapes a reply
+    /// (`fw:src/mesh/MeshModule.cpp:264-283`).
+    ///
+    /// Two departures from [`NodeInfo::plan_frame`], both firmware's:
+    /// `to` is the requester's node number (not the broadcast id) and
+    /// `request_id` is *its* packet id, which is what lets the sender pair the
+    /// answer with the request it made. `hop_limit` comes from
+    /// `getHopLimitForResponse`, passed in by the caller: a reply crosses the
+    /// same depth as the request that asked for it, capped the way firmware caps
+    /// it. This does not touch the broadcast schedule — a reply is not our
+    /// announcement, and a peer must not think we re-advertised.
+    pub fn reply_frame(&mut self, to_from: u32, request_id: u32, hop_limit: u8) -> Result<Vec<u8>> {
+        // A fresh id every time, on the same monotonic rule `plan_frame` uses: a
+        // reused packet id is a frame the requester has already seen and will
+        // drop (firmware's `wasSeen`), so an answer that reuses one is silence
+        // wearing a reply's clothes.
+        let id = next_id(self.last_id);
+        self.last_id = id;
+        let profile = UserProfile {
+            long_name: &self.long_name,
+            short_name: &self.short_name,
+            role: self.role,
+            hw_model: identity::HW_MODEL_UNSET,
+        };
+        let bc = rr_meshtastic::identity::signed_nodeinfo_reply(
+            &self.ident,
+            id,
+            to_from,
+            request_id,
+            &profile,
+        );
+        let header = RadioHeader {
+            to: bc.to,
+            from: bc.from,
+            id: bc.packet_id,
+            hop_limit,
+            hop_start: hop_limit,
+            // `setReplyTo` keeps the channel the request came in on, and this
+            // daemon has exactly one: the reply must be readable on the air the
+            // requester is tuned to.
+            channel_hash: self.channel_hash,
+            next_hop: 0,
+            relay_node: self.node_num() as u8,
+            // An answer asks nothing back: no ack, and no MQTT relay.
+            want_ack: false,
+            via_mqtt: false,
+        };
+        let cipher = crypto::encrypt_channel(&self.psk, header.from, header.id, &bc.data);
+        let mut frame = header.encode().to_vec();
+        frame.extend_from_slice(&cipher);
+        self.check_reply(&frame, &bc.data)?;
+        Ok(frame)
+    }
+
     /// Count a frame that really reached the air. The *schedule* is advanced by
     /// [`NodeInfo::plan_frame`] instead, so a failed transmit cannot loop.
     pub fn note_sent(&mut self) {
@@ -392,14 +455,26 @@ impl NodeInfo {
     /// Read our own finished packet back exactly the way the scan loop reads
     /// someone else's, and insist it is a signed nodeinfo from this identity.
     fn check(&self, frame: &[u8], signed_data: &[u8]) -> Result<()> {
-        check_frame(&self.ident, frame, &self.psk, signed_data)
+        check_frame(&self.ident, frame, &self.psk, signed_data, true)
+    }
+
+    /// The reply's verifier: same signature and key checks, without the
+    /// broadcast assertion a **unicast** answer must fail by design.
+    fn check_reply(&self, frame: &[u8], signed_data: &[u8]) -> Result<()> {
+        check_frame(&self.ident, frame, &self.psk, signed_data, false)
     }
 }
 
 /// Read a finished packet back the way a peer does and insist it is a signed
 /// nodeinfo from `ident`. Kept free of [`NodeInfo`] so a test can hand it bytes
 /// that a mis-wired header would produce.
-fn check_frame(ident: &Identity, frame: &[u8], psk: &[u8], signed_data: &[u8]) -> Result<()> {
+fn check_frame(
+    ident: &Identity,
+    frame: &[u8],
+    psk: &[u8],
+    signed_data: &[u8],
+    broadcast: bool,
+) -> Result<()> {
     let header = RadioHeader::decode(frame).context("nodeinfo: built an unparsable frame")?;
     anyhow::ensure!(
         header.from == ident.node_num(),
@@ -412,10 +487,19 @@ fn check_frame(ident: &Identity, frame: &[u8], psk: &[u8], signed_data: &[u8]) -
         header.id != 0,
         "nodeinfo: packet id 0 is not a valid identity broadcast (firmware ignores it)"
     );
-    anyhow::ensure!(
-        header.is_broadcast(),
-        "nodeinfo: an identity broadcast must go to the broadcast address"
-    );
+    // A periodic identity is a broadcast; a **reply** is a unicast, so only the
+    // broadcast shape is asserted here (`setReplyTo` addresses an answer).
+    if broadcast {
+        anyhow::ensure!(
+            header.is_broadcast(),
+            "nodeinfo: an identity broadcast must go to the broadcast address"
+        );
+    } else {
+        anyhow::ensure!(
+            !header.is_broadcast() && header.to != 0,
+            "nodeinfo: a reply must be addressed to one node, not broadcast"
+        );
+    }
     // CTR is symmetric, so this is exactly how we decrypt a peer's frame.
     let plain = crypto::encrypt_channel(psk, header.from, header.id, &frame[HEADER_LEN..]);
     anyhow::ensure!(
@@ -978,8 +1062,8 @@ short_name = "RPT""#,
             f.extend_from_slice(&cipher);
             f
         };
-        assert!(check_frame(&ident, &build(ident.node_num()), &psk, &bc.data).is_ok());
-        let err = check_frame(&ident, &build(ident.node_num() ^ 1), &psk, &bc.data)
+        assert!(check_frame(&ident, &build(ident.node_num()), &psk, &bc.data, true).is_ok());
+        let err = check_frame(&ident, &build(ident.node_num() ^ 1), &psk, &bc.data, true)
             .unwrap_err()
             .to_string();
         assert!(err.contains("is not this identity's node"), "{err}");
