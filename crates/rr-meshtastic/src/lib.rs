@@ -542,6 +542,125 @@ pub mod meshtastic {
             portnum.filter(|p| *p != 0).map(|p| (p, payload))
         }
 
+        /// What a `Data` message says about **answering**: the request's own
+        /// fields. [`data_decode`] returns only `(portnum, payload)` because
+        /// that is all a decryption check needs, and nothing else survives that
+        /// tuple — which is why audit gaps 24/26 read *"the daemon has no TX
+        /// path for a frame it did not schedule"*: the request's
+        /// `want_response` and `request_id` never reached a decision.
+        ///
+        /// Field numbers and wire types are `meshtastic_Data_FIELDLIST`
+        /// (`fw:src/mesh/generated/meshtastic/mesh.pb.h:2621-2631`): `portnum`
+        /// 1 varint, `payload` 2 bytes, `want_response` 3 bool, `dest` 4,
+        /// `source` 5, `request_id` 6, `reply_id` 7 fixed32, `bitfield` 9
+        /// varint (`OPTIONAL`, so absent unless set).
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct DataBits {
+            /// `portnum` as sent. **0 means absent**, which is the same fact
+            /// gap 16 is about — proto3 omits a default scalar, so a real frame
+            /// never spells `portnum = 0`.
+            pub portnum: u32,
+            /// Field 3. Absent is `false`: proto3 does not serialise a default.
+            pub want_response: bool,
+            /// Field 4, the in-message destination. A broadcast is
+            /// `0xFFFFFFFF`; note this is *not* the LoRa header's `to`, which
+            /// the header codec already decoded.
+            pub dest: Option<u32>,
+            /// Field 5, the in-message sender. `setReplyTo` builds `to` from
+            /// the *header's* `from`, not this
+            /// (`fw:src/mesh/MeshModule.cpp:264-283`), so a caller must not
+            /// confuse the two.
+            pub source: Option<u32>,
+            /// Field 6. The id this message asks to be answered — and, in a
+            /// reply, the id of the request being answered. `setReplyTo` sets
+            /// it on every reply (`MeshModule.cpp:277`).
+            pub request_id: Option<u32>,
+            /// Field 7.
+            pub reply_id: Option<u32>,
+            /// Field 9: bit 0 `ok_to_mqtt`, bit 1 mirrors `want_response`, bit
+            /// 2 `is_automation` (`mesh.pb.h:1134-1138`). Self-reported, so
+            /// advisory — which is firmware's own word for it.
+            pub bitfield: Option<u8>,
+        }
+
+        /// Read [`DataBits`] out of an opened `Data` message. `None` means the
+        /// buffer is not a `Data` message at all — an unterminated tag, a
+        /// truncated length, a field running past the buffer — the same "this
+        /// key did not open it" verdict [`data_decode`] gives.
+        ///
+        /// Two asymmetries with [`data_decode`], both deliberate:
+        ///
+        /// - **`portnum` is not required here.** A `want_response` frame whose
+        ///   port we cannot name is still a request somebody made, and "no
+        ///   module wants to answer" is firmware's own answer to that — one NAK
+        ///   code for every failure, so a remote cannot probe which PSKs are
+        ///   good (`fw:src/mesh/MeshModule.cpp:224-236`). A caller needing a
+        ///   *decode* uses [`data_decode`]; one needing the *request* uses this.
+        /// - **The fixed32 fields are read only from wire type 5.** A varint
+        ///   with one of those field numbers is a different (wrong) encoding,
+        ///   and it is exactly what a wrong key's keystream produces by
+        ///   accident; trusting it would invent a `request_id`.
+        pub fn data_request(buf: &[u8]) -> Option<DataBits> {
+            let mut out = DataBits::default();
+            let mut i = 0;
+            while i < buf.len() {
+                let tag = buf[i];
+                i += 1;
+                let field = tag >> 3;
+                match tag & 7 {
+                    0 => {
+                        let (v, n) = varint(&buf[i..])?;
+                        i += n;
+                        match field {
+                            1 => out.portnum = u32::try_from(v).ok()?,
+                            3 => out.want_response = v != 0,
+                            9 => out.bitfield = Some(u8::try_from(v).ok()?),
+                            // A 64-bit value in a u32 field is a garbage
+                            // message, not a wide value: refuse rather than
+                            // truncate into a decision. (The value itself is
+                            // dropped here — these fields are read from wire
+                            // type 5 below, never from a varint.)
+                            4..=7 if v > u64::from(u32::MAX) => return None,
+                            4..=7 => {}
+                            _ => {}
+                        }
+                    }
+                    1 => {
+                        if i + 8 > buf.len() {
+                            return None;
+                        }
+                        i += 8;
+                    }
+                    2 => {
+                        let (l, n) = varint(&buf[i..])?;
+                        let l = usize::try_from(l).ok()?;
+                        i += n;
+                        let end = i.checked_add(l)?;
+                        if end > buf.len() {
+                            return None;
+                        }
+                        i = end;
+                    }
+                    5 => {
+                        if i + 4 > buf.len() {
+                            return None;
+                        }
+                        let v = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap());
+                        i += 4;
+                        match field {
+                            4 => out.dest = Some(v),
+                            5 => out.source = Some(v),
+                            6 => out.request_id = Some(v),
+                            7 => out.reply_id = Some(v),
+                            _ => {}
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+
         fn varint(mut b: &[u8]) -> Option<(u64, usize)> {
             let mut v: u64 = 0;
             for (k, &byte) in b.iter().enumerate().take(10) {
@@ -715,6 +834,65 @@ pub mod meshtastic {
                     data_packet(1, b"hi"),
                     vec![0x08, 0x01, 0x12, 0x02, b'h', b'i']
                 );
+            }
+
+            /// The `want_response` family's prerequisite, graded at the byte
+            /// level: a reply is built from `request_id`, so a parser that
+            /// invented one would send a frame answering a request nobody made.
+            #[test]
+            fn a_requests_fields_come_from_the_wire_not_from_a_guess() {
+                // `Data{portnum: 4, want_response: true, dest: ff…, source:
+                // 40893FB6, request_id: 1234ABCD}` — nanopb's own encoding of
+                // `mesh.pb.h:2621-2631`.
+                let mut b = vec![0x08, 0x04, 0x18, 0x01, 0x25];
+                b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                b.push(0x2d);
+                b.extend_from_slice(&0x4089_3FB6u32.to_le_bytes());
+                b.push(0x35);
+                b.extend_from_slice(&0x1234_ABCDu32.to_le_bytes());
+                let d = data_request(&b).unwrap();
+                assert_eq!(d.portnum, 4);
+                assert!(d.want_response);
+                assert_eq!(d.dest, Some(0xFFFF_FFFF));
+                assert_eq!(d.source, Some(0x4089_3FB6));
+                assert_eq!(d.request_id, Some(0x1234_ABCD));
+                assert_eq!(d.reply_id, None, "absent, not zero");
+                assert_eq!(d.bitfield, None, "field 9 is OPTIONAL");
+            }
+
+            /// proto3 writes neither a false bool nor a zero scalar, so the
+            /// overwhelmingly common frame carries neither field. An accessor
+            /// that defaulted `want_response` to true would make every text
+            /// message look like a request.
+            #[test]
+            fn an_ordinary_packet_has_no_request_to_answer() {
+                let d = data_request(&data_packet(1, b"hi")).unwrap();
+                assert!(!d.want_response);
+                assert_eq!(d.request_id, None);
+                assert_eq!(d.portnum, 1);
+            }
+
+            /// Gap 16 is `data_decode`'s; this accessor has the looser contract
+            /// on purpose (a `want_response` frame whose port we cannot name is
+            /// still a request), but it must still refuse garbage — and the
+            /// garbage worth refusing is the kind a wrong key's keystream
+            /// produces: a varint wearing a fixed32's field number, and a
+            /// length that runs past the buffer.
+            #[test]
+            fn a_buffer_that_is_not_a_data_message_is_refused() {
+                // truncated tag
+                assert!(data_request(&[0x08]).is_none());
+                // payload length past the end
+                assert!(data_request(&[0x12, 0x09, b'h']).is_none());
+                // `request_id` spelled as a varint (wire type 0), not a fixed32:
+                // the number is real but the encoding is wrong, so it is not
+                // trusted into a reply id.
+                assert_eq!(data_request(&[0x30, 0x05]).unwrap().request_id, None);
+                // `bitfield` wider than one byte is a garbage message, not a
+                // wide value.
+                assert!(data_request(&[0x48, 0x80, 0x80, 0x01]).is_none());
+                // a wire type this message never uses (3, deprecated group start)
+                assert!(data_request(&[0x0b, 0x00]).is_none());
             }
         }
     }

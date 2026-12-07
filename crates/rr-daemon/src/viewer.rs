@@ -138,6 +138,10 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         reason = Some(why_not_readable(e));
     }
 
+    // The request fields come from the same opened `Data` the port decoder read,
+    // so one decode serves both the summary and the `request` block below.
+    let req = plain.and_then(rr_meshtastic::crypto::data_request);
+
     // --- the summary: one line that says what this frame is -----------------
     let port_name = portnum.map(ports::portnum);
     // Read in this order on purpose: what we *opened* beats what the header
@@ -185,6 +189,10 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
             hs.saturating_sub(e.hops.unwrap_or(hs))
         ));
     }
+    if req.is_some_and(|d| d.want_response) {
+        // The word the row was missing: this is not a report, it is a question.
+        summary.push_str(" — the sender asked for a reply");
+    }
     if e.dup {
         summary.push_str(" — a repeat hearing of a frame already seen");
     }
@@ -214,6 +222,38 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
             "hop_start": e.hop_start,
             "relays_in": e.hop_start.map(|s| s.saturating_sub(e.hops.unwrap_or(s))),
         });
+    }
+    // --- is this frame asking for an answer? --------------------------------
+    // The request's own fields live in the opened `Data`, not the header, so
+    // this is only readable on a frame a key opened. Until now a
+    // `want_response` NODEINFO_APP addressed to this node printed as an
+    // ordinary packet, hiding the one thing the operator could act on: it is a
+    // *request*, and this daemon relays it and does not answer (audit gaps
+    // 24/26 — "no TX path for a frame the scan loop did not schedule"). Said
+    // plainly rather than left as a field nobody reads.
+    if let Some(d) = req {
+        if d.want_response || d.request_id.is_some() || d.reply_id.is_some() {
+            out["request"] = json!({
+                "want_response": d.want_response,
+                "request_id": d.request_id.map(|v| format!("{v:08X}")),
+                "reply_id": d.reply_id.map(|v| format!("{v:08X}")),
+                "in_message_dest": d.dest.map(|v| format!("{v:08X}")),
+                "in_message_source": d.source.map(|v| format!("{v:08X}")),
+                "bitfield": d.bitfield,
+                "note": format!(
+                    "a node's module answers these with `setReplyTo` \
+                     (fw:src/mesh/MeshModule.cpp:264-283): `to` = the requester, same \
+                     channel, `request_id` = the request's id. This daemon relays the frame \
+                     and does not answer — it has no TX path for a frame its scan loop did \
+                     not schedule.{}",
+                    if d.bitfield.is_some_and(|b| b & 0x04 != 0) {
+                        " The sender marked it automation (bit 2, self-reported)."
+                    } else {
+                        ""
+                    }
+                ),
+            });
+        }
     }
     if let Some(c) = content {
         out["content"] = c;
@@ -622,6 +662,55 @@ mod tests {
         let mut v = vec![0x08, 0x01, 0x12, text.len() as u8];
         v.extend_from_slice(text.as_bytes());
         v
+    }
+
+    /// A `Data` shaped like a **request**: `NODEINFO_APP` with
+    /// `want_response` set and the `setReplyTo` fields filled in, built the way
+    /// nanopb writes it — `portnum` 1 varint, `want_response` 3 varint,
+    /// `dest`/`source`/`request_id` 4/5/6 as fixed32 (`mesh.pb.h:2621-2631`).
+    fn data_request(portnum: u32, req_id: u32) -> Vec<u8> {
+        let mut v = vec![0x08, portnum as u8, 0x18, 0x01];
+        v.push(0x25);
+        v.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        v.push(0x2d);
+        v.extend_from_slice(&0x4089_3FB6u32.to_le_bytes());
+        v.push(0x35);
+        v.extend_from_slice(&req_id.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn a_frame_asking_for_an_answer_says_so_and_names_the_id_to_answer_with() {
+        let mut e = mt();
+        e.kind = "nodeinfo".into();
+        let v = view(&e, Some(&data_request(4, 0x1234_ABCD)));
+        assert_eq!(v["request"]["want_response"], true);
+        // The id a reply must carry, in the same 8-hex form as the addresses.
+        assert_eq!(v["request"]["request_id"], "1234ABCD");
+        assert_eq!(v["request"]["in_message_source"], "40893FB6");
+        assert!(
+            v["summary"].as_str().unwrap().contains("asked for a reply"),
+            "{}",
+            v["summary"]
+        );
+        // The gap is stated, not hidden: relaying is not answering.
+        assert!(v["request"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("does not answer"));
+    }
+
+    #[test]
+    fn a_frame_that_asks_for_nothing_gets_no_request_block() {
+        // The absent case is the common one — proto3 never writes a false — and
+        // an empty block on every text message would be noise read as a second
+        // answer.
+        let v = view(&mt(), Some(&data_text("ping")));
+        assert!(
+            v["request"].is_null(),
+            "a plain text packet is not a request: {v}"
+        );
+        assert!(!v["summary"].as_str().unwrap().contains("asked for a reply"));
     }
 
     #[test]

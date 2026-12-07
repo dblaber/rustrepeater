@@ -869,7 +869,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "path": {"type": "string", "description": "MeshCore flood path as hex"},
                     "mc_dest_hash": {"type": "integer", "description": "MeshCore unicast only (`REQ`/`RESPONSE`/`TXT_MSG`/`PATH`): the destination hash at `payload[0]`, in the clear ahead of the MAC and encrypted data. A **hash**, not a node id — a node's is the leading byte(s) of its public key, so naming it needs that node's identity, which a listener with no pairing does not hold. Absent for every other frame type"},
                     "mc_src_hash": {"type": "integer", "description": "The sender hash at `payload[1]` of the same four MeshCore frame types; same caveat as `mc_dest_hash`"},
-                    "hops": {"type": "integer"},
+                    "hops": {"type": "integer", "description": "MeshCore: flood-path hop count. Meshtastic: the header's remaining `hop_limit`."},
+                    "hop_start": {"type": "integer", "description": "Meshtastic only: the header's `hop_start`, the limit the frame began with. `hops` counts down and this does not, so `hop_start - hops` is how many relays it has crossed"},
                     "route": {"type": "string", "description": "MeshCore route flags"},
                     "rssi": {"type": "integer", "description": "dBm"},
                     "snr": {"type": "number", "description": "dB"}
@@ -1476,25 +1477,43 @@ mod tests {
             "`required` must be exactly the keys a row cannot omit"
         );
 
-        let mut e = SnoopEntry::new("meshcore", "mc", 44);
-        e.channel = Some("dmb".into());
-        e.channel_hash = Some(0x11);
-        e.from = Some("7d1b09".into());
-        e.to = Some("4d".into());
-        e.id = Some("1234".into());
-        e.mc_dest_hash = Some(0x4d);
-        e.mc_src_hash = Some(0x7d);
-        e.portnum = Some(1);
-        e.packet = Some("TXT".into());
-        e.preview = Some("x".into());
-        e.text = Some("x".into());
-        e.name = Some("x".into());
-        e.path = Some("b4".into());
-        e.hops = Some(1);
-        e.route = Some("flood".into());
-        e.rssi = Some(-60);
-        e.snr = Some(8.0);
-        e.tried_default = true;
+        // Built as an exhaustive literal, not with setters: a field added to
+        // `SnoopEntry` then fails to *compile* here instead of being quietly
+        // absent from the fixture (which is how `hop_start` slipped through the
+        // first version of this test). The three byte vectors are
+        // `skip_serializing`, so their values do not matter to the assertion.
+        let e = SnoopEntry {
+            seq: 7,
+            ts: 1_700_000_000,
+            protocol: "meshcore".into(),
+            slot: "mc".into(),
+            kind: "text".into(),
+            decoded: true,
+            dup: false,
+            tried_default: true,
+            len: 44,
+            channel: Some("dmb".into()),
+            channel_hash: Some(0x11),
+            from: Some("7d1b09".into()),
+            to: Some("4d".into()),
+            id: Some("1234".into()),
+            mc_dest_hash: Some(0x4d),
+            mc_src_hash: Some(0x7d),
+            portnum: Some(1),
+            packet: Some("TXT".into()),
+            preview: Some("x".into()),
+            text: Some("x".into()),
+            name: Some("x".into()),
+            path: Some("b4".into()),
+            hops: Some(3),
+            hop_start: Some(7),
+            raw: Some(vec![0x11]),
+            decoded_payload: Some(vec![0x22]),
+            decoded_data: Some(vec![0x33]),
+            route: Some("flood".into()),
+            rssi: Some(-60),
+            snr: Some(8.0),
+        };
         for k in keys(&serde_json::to_value(&e).unwrap()) {
             assert!(
                 schema["properties"].get(&k).is_some(),
