@@ -313,6 +313,9 @@ pub(crate) struct Run {
     pub(crate) ni_ident: Option<(Identity, String, String, u32)>,
     /// Gap 26's per-sender window: firmware's `NodeInfoReplySuppressSeconds`.
     pub(crate) ni_suppress: crate::responder::Suppression,
+    /// The last packet id a **reply we originated** used, so a trace or a
+    /// nodeinfo answer never reuses one (a reused id is dropped as a dupe).
+    pub(crate) last_reply_id: u32,
     /// Gap 29's rate limit for DISCOVER replies: firmware's `RateLimiter(4, 120)`
     /// (`mc:examples/simple_repeater/MyMesh.cpp:868` — "max 4 every 2 minutes").
     /// A shared channel is why: several repeaters answer one request, so a
@@ -423,6 +426,7 @@ impl Run {
             adv_pubkey: None,
             ni_ident: None,
             ni_suppress: crate::responder::Suppression::new(),
+            last_reply_id: 0,
             discover: DiscoverLimit::default(),
         }
     }
@@ -3018,7 +3022,42 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
         (&decoded, decoded_data.as_deref(), ni.as_deref_mut())
     {
         if let Some(bits) = rr_meshtastic::crypto::data_request(data) {
-            if let Some(why) = crate::responder::offer(
+            // The trace half: a `TRACEROUTE_APP` request addressed to us is
+            // answered, not relayed — a relay appends its hop and passes the
+            // frame on (gaps 27/28), which a target cannot do. Answered first,
+            // because a trace request is also a frame we could relay.
+            if *portnum == crate::engine::PORT_TRACEROUTE {
+                if let (Some((key, opened)), Some(rd_payload)) = (
+                    opened_key.zip(decoded_data.as_deref()),
+                    decoded_bytes.as_deref(),
+                ) {
+                    // `decoded_bytes` is the port's own payload (the
+                    // `RouteDiscovery`); `opened` is the whole `Data`, which is
+                    // what a rewrite rebuilds around.
+                    if crate::responder::offer_trace(
+                        cfg,
+                        run,
+                        slot,
+                        &h,
+                        key.psk.as_slice(),
+                        opened,
+                        rd_payload,
+                        snr4,
+                        &bits,
+                    )
+                    .is_some()
+                    {
+                        emit(
+                            sink,
+                            "tx-mt",
+                            format!(
+                                "    trace reply -> {:08X} request_id={:08?} slot {}",
+                                h.from, bits.request_id, slot_def.name
+                            ),
+                        );
+                    }
+                }
+            } else if let Some(why) = crate::responder::offer(
                 cfg,
                 run,
                 slot,
@@ -9005,5 +9044,186 @@ path = "{state_s}"
         let _ = run.join();
         let _ = std::fs::remove_file(&state);
         let _ = std::fs::remove_file(&key);
+    }
+    /// Gap 26's trace half, end to end on a simulated board: a
+    /// `TRACEROUTE_APP` **request** addressed to us is answered, where a relay
+    /// would only have appended its hop and passed the frame on. The answer is
+    /// the request walked backwards (graded in `ports`), addressed to the
+    /// requester — so the header's `to` is the thing to check, not the length.
+    #[test]
+    fn a_trace_request_addressed_to_us_is_answered() {
+        use rr_meshtastic::ports::{encode_route_discovery, RouteDiscovery};
+
+        let dir = std::env::temp_dir();
+        let tag = "rr-trace-reply";
+        let state = dir.join(format!("{tag}.json"));
+        let key_path = dir.join(format!("{tag}.key"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key_path);
+        std::fs::write(
+            &key_path,
+            rr_meshtastic::identity::format_secret_file(&[0x72u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&key_path).unwrap().permissions();
+            p.set_mode(0o600);
+            std::fs::set_permissions(&key_path, p).unwrap();
+        }
+        let key_s = key_path.to_string_lossy().into_owned();
+        let (ident, _) = crate::nodeinfo::load_or_create_key(&key_path).expect("load");
+        let me = ident.node_num();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-trace"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 5000
+
+[relay]
+role = "router"
+
+[nodeinfo]
+enabled = true
+long_name = "sim trace"
+short_name = "TRC"
+interval_s = 14400
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        // A trace **request**: `request_id` absent (0), two hops already seen.
+        let psk = rr_meshtastic::crypto::default_psk(1).expect("PSK #1");
+        let rd = RouteDiscovery {
+            route: vec![0x0000_000B, 0x0000_000C],
+            snr_towards: vec![16, -8],
+            route_back: Vec::new(),
+            snr_back: Vec::new(),
+        };
+        // Field 1 varint 70 (TRACEROUTE_APP), field 2 the RouteDiscovery.
+        // `data_request` needs the portnum field to be a varint, and `data_decode`
+        // reads the same bytes — so this must be one self-consistent `Data`, and
+        // the whole of it is what gets encrypted.
+        let mut data = vec![0x08, 70];
+        let body = encode_route_discovery(&rd);
+        data.push(0x12);
+        let mut n = body.len();
+        loop {
+            let b = u8::try_from(n & 0x7f).unwrap();
+            n >>= 7;
+            data.push(if n == 0 { b } else { b | 0x80 });
+            if n == 0 {
+                break;
+            }
+        }
+        data.extend_from_slice(&body);
+
+        let from = 0x0B0C_0D0E;
+        let packet_id = 0x0F0E_0D0C;
+        let cipher = rr_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &data);
+        let mut frame = rr_meshtastic::RadioHeader {
+            to: me,
+            from,
+            id: packet_id,
+            hop_limit: 2,
+            hop_start: 4,
+            channel_hash: rr_meshtastic::crypto::channel_hash(b"LongFast", &psk),
+            next_hop: 0,
+            relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
+        }
+        .encode()
+        .to_vec();
+        frame.extend_from_slice(&cipher);
+        assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+
+        let replied = until(|| {
+            air.aired(0).iter().any(|f| {
+                f.len() > HEADER_LEN
+                    && u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == from
+                    && u32::from_le_bytes([f[4], f[5], f[6], f[7]]) == me
+            })
+        });
+        assert!(
+            replied,
+            "the trace request drew no answer; rx={} aired={}",
+            air.rx_count(0),
+            air.aired(0).len()
+        );
+        let got = air
+            .aired(0)
+            .into_iter()
+            .find(|f| {
+                u32::from_le_bytes([f[0], f[1], f[2], f[3]]) == from
+                    && u32::from_le_bytes([f[4], f[5], f[6], f[7]]) == me
+            })
+            .expect("the answer frame");
+        // Decrypt it as the client does: our key, nonce from (me, id).
+        let id = u32::from_le_bytes([got[8], got[9], got[10], got[11]]);
+        let opened = rr_meshtastic::crypto::encrypt_channel(&psk, me, id, &got[HEADER_LEN..]);
+        let bits = rr_meshtastic::crypto::data_request(&opened).expect("a Data");
+        // The direction lives in the lists (a request's `request_id` is 0, so
+        // there is no id to echo): the request's hops become the way back.
+        let (_, payload) = rr_meshtastic::crypto::data_decode(&opened).expect("decrypted");
+        let reply = rr_meshtastic::ports::decode_route_discovery(&payload)
+            .expect("the answer carries a RouteDiscovery");
+        assert_eq!(
+            reply.route_back.first().copied().map(u32::to_le_bytes),
+            rd.route.first().copied().map(u32::to_le_bytes),
+            "the request's first hop is the reply's first hop back: got {:?}",
+            reply.route_back
+        );
+        assert_eq!(
+            reply.route_back.last(),
+            Some(&me),
+            "our id closes the return path: {reply:?}"
+        );
+        let _ = bits;
+        // Levels parallel the hops: one entry per hop back, and the last is
+        // the level the request reached us at (quarter-dB) — the number a client
+        // renders beside our id. It is measured here, so it must not be the
+        // `INT8_MIN` "unknown" sentinel.
+        assert_eq!(reply.snr_back.len(), reply.route_back.len());
+        assert_ne!(
+            reply.snr_back.last(),
+            Some(&i32::from(i8::MIN)),
+            "a measured level is not the unknown sentinel"
+        );
+        stop.request();
+        let _ = run.join();
+        let _ = std::fs::remove_file(&state);
+        let _ = std::fs::remove_file(&key_path);
     }
 }

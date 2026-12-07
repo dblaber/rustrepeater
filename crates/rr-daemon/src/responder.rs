@@ -250,6 +250,90 @@ pub(crate) fn offer(
     None
 }
 
+/// Answer a Meshtastic `TRACEROUTE_APP` **request** addressed to us — the trace
+/// half of gap 26, and the counterpart to the relay rewrite gaps 27/28 landed.
+///
+/// A relay appends its hop and passes the frame on; a **target** must answer,
+/// because a trace nobody answers leaves the client with an incomplete route and
+/// no second level list. The answer is [`rr_meshtastic::ports::trace_route_reply`]
+/// — the request walked backwards — turned into a `Data` message on the same
+/// channel and queued on the air it arrived on, exactly like the nodeinfo reply.
+///
+/// Returns `None` when there is nothing to answer with (no identity, no key, an
+/// unparsable payload) — a trace request heard without a key is still relayed as
+/// ciphertext, which is the whole of what a repeater without that key can do.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offer_trace(
+    cfg: &crate::config::Config,
+    run: &mut crate::engine::Run,
+    slot: usize,
+    h: &rr_meshtastic::RadioHeader,
+    psk: &[u8],
+    opened: &[u8],
+    payload: &[u8],
+    snr4: Option<i8>,
+    bits: &DataBits,
+) -> Option<()> {
+    use rr_meshtastic::crypto as mtc;
+    use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+    // A **request** is `request_id == 0`; a reply is not. Only the request is
+    // answered — answering a reply is a second hop nobody asked for.
+    if bits.request_id.unwrap_or(0) != 0 {
+        return None;
+    }
+    let me = run.my_id?;
+    // Addressed to us (never a broadcast): a trace aimed elsewhere is relayed,
+    // not answered.
+    if h.to != me {
+        return None;
+    }
+    let rd = decode_route_discovery(payload)?;
+    // A fresh id from the same monotonic counter the identity frames use: a
+    // reused packet id is a frame the client's dupe table drops.
+    let id = crate::nodeinfo::next_id(run.last_reply_id);
+    run.last_reply_id = id;
+    let reply = rr_meshtastic::ports::trace_route_reply(&rd, me, snr4);
+    // Rebuild the `Data` message around the new payload — the same two helpers
+    // the relay rewrite uses, so a target's answer and a repeater's rewrite are
+    // the same shape on the wire.
+    let data = mtc::data_with_payload(opened, &encode_route_discovery(&reply))?;
+    let header = rr_meshtastic::RadioHeader {
+        to: h.from,
+        from: me,
+        // A fresh packet id: firmware answers a trace with a new one, and a
+        // reused id is a frame the client's dupe table drops.
+        id,
+        hop_limit: h.hop_start.max(1),
+        hop_start: h.hop_start.max(1),
+        channel_hash: h.channel_hash,
+        next_hop: 0,
+        relay_node: me as u8,
+        want_ack: false,
+        via_mqtt: false,
+    };
+    let ct = mtc::encrypt_channel(psk, header.from, header.id, &data);
+    let mut frame = header.encode().to_vec();
+    frame.extend_from_slice(&ct);
+    if frame.len() > rr_radio::MAX_FRAME_LEN {
+        return None;
+    }
+    let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
+    let airtime = rr_radio::airtime_of(&spec, frame.len());
+    run.queue.push(rr_core::queue::TxItem {
+        priority: rr_core::queue::Priority::Direct,
+        frame,
+        airtime,
+        not_before: Instant::now(),
+        slot,
+        mt_from: None,
+        mt_id: None,
+        snr4,
+        hops: Some(h.hop_start),
+        redraw: false,
+    });
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

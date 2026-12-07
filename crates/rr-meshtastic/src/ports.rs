@@ -565,6 +565,45 @@ pub fn encode_route_discovery(r: &RouteDiscovery) -> Vec<u8> {
     out
 }
 
+/// Answer a `TRACE_ROUTE` request addressed to us: the **reply half** of a
+/// traceroute, which firmware sends from the target, not from a relay
+/// (`TraceRouteModule::alterReceivedProtobuf`, `TraceRouteModule.cpp:133-154`,
+/// with `request_id` non-zero on the way back).
+///
+/// A request has `request_id == 0` and its hops in `route`; the answer echoes
+/// back along that list — `route` becomes `route_back` — carries the same
+/// levels the request gathered, and the target's own level is the one extra
+/// entry on each side. Direction is the only thing that changes: the reply is
+/// the request's `route` measured backwards, which is why a client renders two
+/// lists from one exchange.
+///
+/// `our_id` is our node number, appended to `route` for the client to see; the
+/// caller's measured level is `snr4` in quarter-dB, the unit
+/// `TraceRouteModule::appendMyIDAndSNR` writes (`:415-440`).
+pub fn trace_route_reply(req: &RouteDiscovery, our_id: u32, snr4: Option<i8>) -> RouteDiscovery {
+    // `int8` level, the sentinel `INT8_MIN` when nothing was measured: firmware
+    // writes `-128` and `insertUnknownHops` reads it back as "unknown". A reply
+    // that invented 0 dB would claim a strong hop that was never heard.
+    let level = snr4.map_or(i32::from(i8::MIN), i32::from);
+    let mut route_back = req.route.clone();
+    route_back.push(our_id);
+    // Level list parallels the node list: one entry per hop already crossed,
+    // plus ours. The request's own levels were measured towards us, so they are
+    // the return path's.
+    let mut snr_back = req.snr_towards.clone();
+    snr_back.push(level);
+    RouteDiscovery {
+        // The request's `route` becomes the reply's `route_back`, and its
+        // `route_back` (empty on a request) becomes the reply's `route` once
+        // reversed — firmware reverses nothing, it relies on a fresh walk, so an
+        // empty `route` is what a first reply carries.
+        route: req.route_back.clone(),
+        snr_towards: req.snr_back.clone(),
+        route_back,
+        snr_back,
+    }
+}
+
 fn push_varint(dst: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7f) as u8;
@@ -1376,5 +1415,47 @@ mod tests {
         let u = decode_user(payload).expect("the User inside it");
         assert_eq!(u.long_name.as_deref(), Some("dmb bot"));
         assert_eq!(u.hw_model, None, "proto3 elides UNSET, so it is absent");
+    }
+    /// Gap 26 (the trace half): a target's answer is the request measured
+    /// **backwards** — the request's `route` becomes the reply's `route_back`,
+    /// with our id and our own level appended, while the request's own (empty)
+    /// `route_back` becomes the reply's `route`.
+    ///
+    /// A wrong direction is invisible on air (the frame is well-formed either
+    /// way) and shows up only as a client that renders a route inside out, so
+    /// this pins both lists and both level lists.
+    #[test]
+    fn a_trace_reply_is_the_request_walked_backwards() {
+        // A request that crossed B and C on its way to us, with their levels.
+        let request = RouteDiscovery {
+            route: vec![0xB, 0xC],
+            snr_towards: vec![16, -8],
+            route_back: Vec::new(),
+            snr_back: Vec::new(),
+        };
+        let ours = 0xAAAA;
+        let reply = trace_route_reply(&request, ours, Some(28));
+
+        assert_eq!(reply.route_back, vec![0xB, 0xC, ours], "the return path");
+        assert_eq!(reply.snr_back, vec![16, -8, 28], "levels, then ours");
+        assert!(reply.route.is_empty(), "the request carried none");
+        assert!(reply.snr_towards.is_empty());
+
+        // A request that already carried a `route_back` (a second answer for the
+        // same exchange) hands it forward as the reply's `route`.
+        let again = RouteDiscovery {
+            route_back: vec![0xD],
+            snr_back: vec![4],
+            ..request.clone()
+        };
+        let reply = trace_route_reply(&again, ours, Some(-12));
+        assert_eq!(reply.route, vec![0xD]);
+        assert_eq!(reply.snr_towards, vec![4]);
+        assert_eq!(reply.route_back, vec![0xB, 0xC, ours]);
+
+        // No measured level is `INT8_MIN`, never 0 dB: a `0` claims a hop that
+        // was never heard, which reads as a strong link.
+        let unmeasured = trace_route_reply(&request, ours, None);
+        assert_eq!(unmeasured.snr_back.last(), Some(&i32::from(i8::MIN)));
     }
 }
