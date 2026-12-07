@@ -334,9 +334,9 @@ pub fn open_radio(spec: &RadioSpec) -> Result<Radio> {
     // only asserted by enter_rx (§1.3-15).
     bus.gpio_dir(pins.rxen, true)
         .and_then(|()| bus.gpio_write(pins.rxen, false))
-        .map_err(|e| anyhow::anyhow!("rxen: {e}"))?;
-    let mut radio: Radio = Sx1262::new(bus, pins.cs, pins.reset, pins.busy)
-        .map_err(|e| anyhow::anyhow!("radio init: {e}"))?;
+        .map_err(|e| keep(e, "rxen"))?;
+    let mut radio: Radio =
+        Sx1262::new(bus, pins.cs, pins.reset, pins.busy).map_err(|e| keep(e, "radio init"))?;
     radio.sf_bias = std::env::var("RR_SF_BIAS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -411,13 +411,21 @@ fn radio_pkt_cycle(r: &mut Radio) -> Result<()> {
     Ok(())
 }
 
+/// Wrap a transport error **keeping its source**: `anyhow!("{e}")` flattens
+/// the error into a string and the chain a caller walks to ask "was the
+/// adapter unplugged?" (AGENTS fact 48) no longer contains it. `.context()`
+/// renders the same message and keeps the cause.
+fn keep<E: std::error::Error + Send + Sync + 'static>(e: E, msg: &'static str) -> anyhow::Error {
+    anyhow::Error::new(e).context(msg)
+}
+
 /// Enter RX with the FEM switched to the RX port (RXEN high).
 pub fn enter_rx(radio: &mut Radio, rxen: Pin, timeout_ms: u32) -> Result<()> {
     radio
         .bus()
         .gpio_write(rxen, true)
-        .map_err(|e| anyhow::anyhow!("rxen rx: {e}"))?;
-    radio.set_rx(timeout_ms).map_err(|e| anyhow::anyhow!("{e}"))
+        .map_err(|e| keep(e, "rxen rx"))?;
+    radio.set_rx(timeout_ms).map_err(|e| keep(e, "set rx"))
 }
 
 /// What a transmit actually did at the chip, as far as this clone lets us see.
@@ -464,25 +472,23 @@ pub fn tx_frame(
     // TxDone to tell us the burst never happened (§1.3-16) — a caller that was
     // sitting in RX would get `Ok(())` for a frame that never left the chip.
     // RadioLib does the same (`setMode(RF_MODE_STANDBY)` before configuring TX).
-    radio
-        .standby_rc()
-        .map_err(|e| anyhow::anyhow!("tx standby: {e}"))?;
+    radio.standby_rc().map_err(|e| keep(e, "tx standby"))?;
     // TX burst, byte-exact vs the meshtasticd wire trace (§1.3-15).
     radio
         .raw_cmd(0x08, &[0x02, 0x01, 0x00, 0x01, 0, 0, 0, 0]) // SetIRQ: TxDone|Timeout
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| keep(e, "set irq"))?;
     radio
         .set_buffer_base(0x00, 0x00)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| keep(e, "set buffer base"))?;
     radio
         .set_payload_len(frame.len() as u8)
-        .map_err(|e| anyhow::anyhow!("pkt len: {e}"))?;
+        .map_err(|e| keep(e, "pkt len"))?;
     radio
         .write_buffer(0x00, frame)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| keep(e, "write buffer"))?;
     radio
         .raw_cmd(0x02, &[0x43, 0xFF]) // ClearIRQ, RadioLib mask
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| keep(e, "clear irq"))?;
     let _ = radio.read_register(0x0889, 2); // PA ramp read (RadioLib)
     let _ = radio.get_status();
     radio.raw_cmd(0x11, &[0x00, 0x00]).ok();
@@ -493,15 +499,13 @@ pub fn tx_frame(
     radio
         .bus()
         .gpio_write(rxen_pin, false)
-        .map_err(|e| anyhow::anyhow!("rxen tx: {e}"))?;
+        .map_err(|e| keep(e, "rxen tx"))?;
     let guard_ms = (airtime.as_millis() as u32) + 500;
     // One last look before SetTx: if the chip is not in standby here, SetTx is
     // about to be refused and we are about to log a frame that never flew. This
     // read is reliable — the chip is still in standby (reads in TX are not).
-    let status_before = radio
-        .get_status()
-        .map_err(|e| anyhow::anyhow!("tx status: {e}"))?;
-    radio.set_tx_md().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let status_before = radio.get_status().map_err(|e| keep(e, "tx status"))?;
+    radio.set_tx_md().map_err(|e| keep(e, "set tx"))?;
     // Poll DIO1 over USB while in TX mode (SPI reads are invalid there).
     let deadline = Instant::now() + Duration::from_millis(guard_ms as u64 + 200);
     while Instant::now() < deadline {
@@ -515,9 +519,9 @@ pub fn tx_frame(
     radio
         .bus()
         .gpio_write(rxen_pin, true)
-        .map_err(|e| anyhow::anyhow!("rxen rx: {e}"))?;
-    radio.standby_rc().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let irq = radio.irq_status().map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| keep(e, "rxen rx"))?;
+    radio.standby_rc().map_err(|e| keep(e, "standby"))?;
+    let irq = radio.irq_status().map_err(|e| keep(e, "get irq"))?;
     radio.clear_irq(IRQ_ALL).ok();
     // Restore RX expectation (RadioLib re-arms max length for RX).
     radio.set_payload_len(0xFF).ok();
