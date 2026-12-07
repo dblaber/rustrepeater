@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import {
   ApiError,
+  postAdvert,
   postAdvertWrite,
   postNodeInfoWrite,
   type AdvertWrite,
@@ -24,7 +25,7 @@ import {
   type NodeInfoWrite,
 } from "../api";
 import { useToken } from "../context/TokenContext";
-import { countdown, period } from "../format";
+import { countdown, period, relative } from "../format";
 import "../styles/identity.css";
 
 /**
@@ -286,6 +287,8 @@ export function IdentityCard({
           fabric={fabric}
           now={now}
           busy={busy === "mc_advertise"}
+          token={token}
+          reload={reload}
           onEnable={mcHasName ? () => writeAdverts({ action: "enable" }) : openNamePanel}
           onDisable={() => writeAdverts({ action: "disable" })}
           enableLabel={mcHasName ? "Enable adverts" : "Enable adverts…"}
@@ -347,6 +350,8 @@ export function IdentityCard({
           fabric={fabric}
           now={now}
           busy={busy === "nodeinfo"}
+          token={token}
+          reload={reload}
           onEnable={() => writeNodeInfo({ action: "enable" })}
           onDisable={() => writeNodeInfo({ action: "disable" })}
           enableLabel="Enable broadcasts"
@@ -390,6 +395,73 @@ export function IdentityCard({
   );
 }
 
+/** "Send now": the one control that is not a file write.
+ *
+ * `POST /api/advert` parks a request the scan loop picks up between dwells, so
+ * the answer is `queued` — it can never be "sent" from the browser thread, and a
+ * page that claimed otherwise would be describing a transmit it did not watch.
+ * The button is disabled per airframe the run has armed: an unarmed side would
+ * be refused at the door, so the page says which halves can actually go.
+ */
+function SendNow({
+  token,
+  protocol,
+  disabled,
+  why,
+  reload,
+}: {
+  token: string | null;
+  protocol: "meshcore" | "meshtastic";
+  disabled: boolean;
+  why: string;
+  reload: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const send = useCallback(async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await postAdvert(token, protocol);
+      // The daemon's `note` is already a full clause ("the scan loop sends it
+      // between dwells …"), so the protocol goes in a label before an em dash
+      // — a full stop before it made one sentence out of two, the second half
+      // lowercased ("Queued for meshtastic. the scan loop …").
+      const label = protocol === "meshcore" ? "MeshCore advert" : "Meshtastic nodeinfo";
+      setMsg({ kind: "ok", text: `${label} queued — ${res.note}` });
+      reload();
+    } catch (e) {
+      const text = e instanceof ApiError ? e.message : (e as Error).message;
+      setMsg({ kind: "err", text });
+    } finally {
+      setBusy(false);
+    }
+  }, [token, protocol, reload]);
+
+  return (
+    <div className="ident-send">
+      <button
+        type="button"
+        className="btn sm"
+        onClick={send}
+        disabled={disabled || busy}
+        title={disabled ? why : `Ask the daemon to transmit the ${protocol === "meshcore" ? "MeshCore advert" : "Meshtastic nodeinfo"} on its next dwell`}
+      >
+        <Send size={13} />
+        {busy ? "Queuing…" : "Send now"}
+      </button>
+      {msg ? (
+        // A sentence, not a chip label: `.hist-label` uppercases its text and
+        // this message must read as prose. The two tints are named by class so
+        // neither carries the fact alone — the words do.
+        <span className={msg.kind === "ok" ? "ident-send-msg ok" : "ident-send-msg err"}>
+          {msg.text}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 /* ── one airframe's half ──────────────────────────────────────────────────── */
 
 function Half({
@@ -406,6 +478,8 @@ function Half({
   onDisable,
   enableLabel,
   enableHint,
+  token,
+  reload,
   panel,
 }: {
   title: string;
@@ -421,6 +495,8 @@ function Half({
   onDisable: () => void;
   enableLabel: string;
   enableHint: string;
+  token: string | null;
+  reload: () => void;
   panel?: ReactNode;
 }) {
   // Which airframe this half is, from the prop the caller set — not from which
@@ -550,7 +626,7 @@ function Half({
         <span className="chip">
           {side ? (
             <>
-              sent <b>{side.sent.toLocaleString()}</b>
+              sent <b>{side.sent.toLocaleString()}</b>{" "}
               {/* A schedule that was never armed has sent 0 because nothing could
                   send, which is not the same fact as one that has run and sent 0. */}
               <span className="ident-qual">{side.armed ? "this run" : "nothing armed"}</span>
@@ -558,6 +634,22 @@ function Half({
           ) : (
             <>
               sent <span className="ident-absent">not known yet</span>
+            </>
+          )}
+        </span>
+        <span className="chip">
+          {/* The other end of the same schedule: a "sent 40 min ago / next in
+              5 h 51 m" pair is two reads of one clock. `last_epoch` is null
+              before the first frame and after a restart — the schedule, not a
+              wall-clock stamp, is what persisted, so pretending otherwise would
+              invent a send that has no record. */}
+          {side?.last_epoch ? (
+            <>
+              last sent <b>{relative(side.last_epoch, now)}</b>
+            </>
+          ) : (
+            <>
+              last sent <span className="ident-absent">{side?.armed ? "nothing yet this run" : "—"}</span>
             </>
           )}
         </span>
@@ -686,6 +778,22 @@ function Half({
               <Send size={13} /> {busy ? "Writing…" : enableLabel}
             </button>
           )}
+          {/* The one control that transmits now rather than arming a file: it
+              only exists for an armed frame, and it queues (never sends) from
+              the browser's point of view (see SendNow). */}
+          {enabled ? (
+            <SendNow
+              token={token}
+              protocol={airframe === "meshcore" ? "meshcore" : "meshtastic"}
+              disabled={!armed || monitor}
+              why={
+                monitor
+                  ? "a monitor run never transmits — switch to relaying first"
+                  : "not armed in this run (for example, this radio's slots belong to another board in a fabric)"
+              }
+              reload={reload}
+            />
+          ) : null}
           <span className="hist-label">writes the file · restart to arm it</span>
         </div>
       )}

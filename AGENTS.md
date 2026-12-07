@@ -285,6 +285,36 @@ row from the table itself (`bus_view_off`), and `last_error` survives a reconnec
 because *why* is the operator's question. No field can carry a credential — the
 table's only secret is the **name** of an env var (fact 42).
 
+**A fixed position is a broadcast with its own timer, and the two airframes do not
+carry it the same way (2026-12-05).** `[position]`
+(`lat`/`lon`/`alt_m`/`interval_s`/`precision_bits`/`slot`) is armed **off** unless
+the file says; `POST /api/config/position` (`web/advert_api.rs`, `Target::Position`)
+is its write path and answers `restart_required` like every other config write.
+What rides the air is `position.rs`'s concern, and it is not one frame: Meshtastic
+sends a separate signed `POSITION_APP` (port 3) with a **new packet id each time**
+(`NodeDB` dedups ids, so a restart must not re-use one — persisted in `[state]` as
+`position: {sent,last_id,next_epoch}`), while **MeshCore has no position packet at
+all** — the pair lives inside the signed advert's `app_data`
+(`createSelfAdvert(name, lat, lon)`, deg×1e6, no altitude field), which is why
+`advertise.rs::from_config` reads `cfg.position.lat_lon_e6()` when the table is on.
+Two firmware facts are not optional: a **stationary** position is raised to
+`default_position_stationary_broadcast_secs` (**21 960 s** = 6 h + one dedup tick),
+so `FixedPosition::effective_interval_s` is the number that goes on air and the
+file's smaller value is kept rather than refused; and `precision_bits` above **15**
+is refused on a publicly-decryptable channel
+(`MAX_POSITION_PRECISION_PUBLIC_KEY`) — per channel, not the whole run. Two bugs
+took a debug session each, the same shape: the `Ok` arm of the position TX never
+wrote `run.pos_state`, so `flush_state` saved `sent: 0` beside a real burst and the
+*same* packet id survived to be re-sent after a restart; and the boot push passed
+`position: None`, so the dashboard's card stayed absent until the first frame a run
+happened to send — the position-less `push_identity` was deleted rather than kept
+as a trap (facts 38's rule, one scheduler over). **`POST /api/advert`** is the
+on-demand sibling of those timers (`protocol: "meshcore"|"meshtastic"|"both"`,
+parked as a `Shared` request; 409 `monitor`/`survey`/`not_armed`), and
+`IdentitySide.last_epoch` is what lets `/` print `last sent 12 s ago` beside
+`next in 3 h 59 min` — a `null` stamp after a restart is honest, because only the
+schedule persists and a run that has not sent says so instead of guessing.
+
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
 started:** first finding — CAD appeared absent (fact 13; **retracted
@@ -549,6 +579,8 @@ cargo run -p rr-cli -- mc-advert --name "bench" --verify-only          # build+v
 cargo run -p rr-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
 cargo run -p rr-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
 cargo run -p rr-cli -- ctl status | packets | nodes | send | shutdown   # daemon socket
+cargo run -p rr-cli -- ctl advert --protocol meshcore|meshtastic|both   # parked, sent between dwells
+                       # spellings are the full words (`bad_protocol` refuses `mc`/`mt`); `ctl --port N` when [server] port is not 7791
 cargo run -p rr-cli -- ctl scan-start --minutes 20 | scan-stop   # stop relaying, walk [survey], come back
 cargo run -p rr-cli -- <cmd> --help                               # all flags
 cargo run -p rr-cli -- devices              # radios present + how to pick one
@@ -574,6 +606,9 @@ curl -s localhost:8080/api/config/slots | jq '.data.starters'      # one-click p
 curl -s 'localhost:8080/api/snoop?n=20' | jq '.data | {cursor, retained, heard}'   # every heard frame, as fields
 curl -s 'localhost:8080/api/metrics?minutes=180' | jq '.data.summary'   # per-minute deltas of the same counters
 curl -s localhost:8080/openapi.json | jq '.paths | keys'  # the contract (a test keeps it true)
+curl -s localhost:8080/api/status | jq '.data.identity.position'   # lat/lon/alt, both airframes' scales, next_epoch
+curl -s -X POST localhost:8080/api/advert -H 'content-type: application/json' -d '{"protocol":"both"}'   # one now
+curl -s -X POST localhost:8080/api/config/position -H 'content-type: application/json' -d '{"lat":48.8584,"lon":2.2945,"alt_m":35}'   # writes the file
 curl -s localhost:8080/api/status | jq '.data | {now, identity}'   # who this radio transmits as, and the clock its next_epoch counts down against
 curl -s -X POST localhost:8080/api/config/adverts -H 'content-type: application/json' -d '{"action":"disable"}'   # writes enabled=false, answers restart_required (refused if path_hash = "auto")
 curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":14400}'
@@ -2156,6 +2191,13 @@ built around, in one line each:
   /`note_failed`, monotonic `last_ts` persisted so a restart cannot re-advertise
   inside the interval), `nodeinfo.rs` (`[nodeinfo]`: the signed Meshtastic identity,
   `plan_frame` → `emit_frame`, same persistence; the key decides the node number),
+  `position.rs` (`[position]`: the fixed-position broadcast — `FixedPosition::
+  effective_interval_s` applies firmware's 21 960 s stationary raise instead of
+  refusing the file's smaller number; `plan_frame` builds a **signed** Meshtastic
+  `POSITION_APP` through `rr_meshtastic::position`, `precision_bits` is clamped to
+  15 on a publicly-decryptable channel, and the MeshCore half is not a frame at all:
+  `lat_lon_e6()` reaches the advert's `app_data` only; `due`/`note_sent`/`last_id`
+  ride `[state]` as `position:` so a restart neither re-sends an id nor reuses one),
   `mqtt.rs` (the publisher thread: a *reader* of `Shared`, reconnecting with
   exponential backoff, `ON_AIR_KINDS`/`is_on_air` = the receipts the engine pushes,
   `chip_receipt` lifting `mode`/`irq` out of a line without inventing them,
@@ -2167,9 +2209,15 @@ built around, in one line each:
   ways this client stops), `mqtt_proto.rs` (MQTT 3.1.1
   codec, std only: CONNECT/CONNACK/PUBLISH/PINGREQ/DISCONNECT, remaining-length
   varint both ways, UTF-8 validated on decode; QoS 2, `Receive Maximum` and shared
-  subscriptions are deliberately absent), `web/advert_api.rs` (both identity toggles:
-  `plan()` resolves a slot name once for preview and rewrite, `identity_view` is the
-  bus-free shape the routes answer, interval/name/slot rules),
+  subscriptions are deliberately absent), `web/advert_api.rs` (**three** tables
+  behind one writer: the two identity toggles and `[position]` — `Target` is the
+  enum (`McAdvertise`/`NodeInfo`/`Position`), so `min_interval`/`default_interval`/
+  `label` carry each table's own floor and a position's floor names the stationary
+  dedup tick rather than channel filler; `plan()` resolves a slot name once for
+  preview and rewrite, `identity_view` is the bus-free shape the routes answer),
+  `POST /api/advert` is not a table write at all: it parks a `Shared` request
+  (`both`/`meshcore`/`meshtastic`, `bad_protocol` for `mc`/`mt`), and the engine's
+  loop-top hook takes the next iteration — that is the whole "send one now" story,
   `replay.rs` resolves `path_hash="auto"` from an existing identity
   (read-only; `Run::set_own_path_hash`),
   `per_radio()` = one derived Config per radio: `[server] port + n`,

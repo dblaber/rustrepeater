@@ -120,6 +120,15 @@ pub const ROUTES: &[(&str, Method)] = &[
     // neither serves a key, because `key` in those tables is a path.
     ("/api/config/adverts", Method::POST),
     ("/api/config/nodeinfo", Method::POST),
+    // A fixed position: the coordinates an operator typed in, published as a
+    // Meshtastic POSITION_APP frame on firmware's own stationary interval, and
+    // folded into the signed MeshCore advert. Same write path and same gate as
+    // the two broadcasts above.
+    ("/api/config/position", Method::POST),
+    // Send an identity advert NOW instead of on its timer. A parked request, not
+    // a live retune: the scan loop owns the radio, and the frame has to leave
+    // through `emit_frame` or it never reaches the air (fact 32).
+    ("/api/advert", Method::POST),
     // The bus: `[mqtt]`'s scalars, including the broker password, which is why
     // this route is peer-gated like the channel writer. No endpoint here serves
     // a credential — the file is the only place the password lands.
@@ -369,6 +378,8 @@ pub fn router(api: Arc<Api>) -> Router {
         // transmit path (see `web/advert_api.rs`).
         .route("/config/adverts", post(advert_api::post_adverts))
         .route("/config/nodeinfo", post(advert_api::post_nodeinfo))
+        .route("/config/position", post(advert_api::post_position))
+        .route("/advert", post(advert))
         .route("/config/mqtt", post(mqtt_api::post_mqtt))
         .route_layer(auth);
     Router::new()
@@ -795,6 +806,40 @@ async fn send(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response 
 /// state (Ctrl-C does not; see AGENTS "Commands").
 async fn shutdown(State(api): State<Arc<Api>>) -> Response {
     reply(server::dispatch(&api.shared, json!({"cmd": "shutdown"})))
+}
+
+/// `POST /api/advert` — send an identity advert now instead of on its timer.
+///
+/// Parked, not executed: `dispatch("advert")` sets the same kind of one-shot
+/// request `send` and `shutdown` use, because the scan loop owns the radio and
+/// only `emit_frame` reaches the air (fact 32). The body may name `protocol`
+/// (`meshcore` | `meshtastic` | `both`, default `both`); the loop refuses an
+/// airframe this run never armed rather than pretending it queued a frame.
+async fn advert(State(api): State<Arc<Api>>, body: Bytes) -> Response {
+    let mut cmd = json!({"cmd": "advert"});
+    if body.is_empty() {
+        // No body is a real request ("send whatever this run has armed"), so it
+        // is not a 400.
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(v) => {
+                if let Some(p) = v.get("protocol") {
+                    cmd["protocol"] = p.clone();
+                }
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": format!(
+                        "advert wants JSON with an optional protocol \
+                         (meshcore | meshtastic | both): {e}"
+                    )})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    reply(server::dispatch(&api.shared, cmd))
 }
 
 /// `POST /api/restart` — parks the request like `send` and `shutdown`: the

@@ -32,6 +32,9 @@ pub struct StateFile {
     /// `[nodeinfo]` schedule, present only when announcing is on.
     #[serde(default)]
     pub nodeinfo: Option<NodeInfoState>,
+    /// `[position]` schedule, present only when a fixed position is published.
+    #[serde(default)]
+    pub position: Option<PositionState>,
     /// `[survey]` rows, present once a survey run has visited anything. The
     /// survey accumulates across bounded restarts, so the rows ride the same
     /// file the rest of the loop's books ride.
@@ -51,6 +54,19 @@ pub struct AdvertState {
     pub last_ts: u32,
     pub next_epoch: u64,
     pub sent: u64,
+}
+
+/// What `[position]` has to remember between runs.
+///
+/// The fields are [`NodeInfoState`]'s for the same reason: firmware dedups a
+/// position by packet id, so the last one we sent must not be re-used after a
+/// restart, and `next_epoch` keeps the interval we already promised the net — a
+/// crash-loop must not turn a 6.1 h stationary cadence into a flood.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PositionState {
+    pub sent: u64,
+    pub last_id: u32,
+    pub next_epoch: u64,
 }
 
 /// What `[nodeinfo]` has to remember between runs.
@@ -145,6 +161,11 @@ mod tests {
                 sent: 2,
                 last_id: 0x1234_5678,
                 next_epoch: 1_795_603_600,
+            }),
+            position: Some(PositionState {
+                sent: 3,
+                last_id: 0x0a0b_0c0d,
+                next_epoch: 1_795_611_960,
             }),
             survey: None,
             // The merged rows and the relay bytes ride beside the legacy array,
@@ -259,6 +280,7 @@ mod tests {
                 neighbours: vec![],
                 advert: None,
                 nodeinfo: None,
+                position: None,
                 survey: None,
                 store: crate::neighbours::StoreState {
                     nodes: vec![crate::neighbours::NodeRow::new(

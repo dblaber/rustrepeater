@@ -86,6 +86,9 @@ pub enum Target {
     McAdvertise,
     /// `[nodeinfo]` — signed Meshtastic `NODEINFO_APP` broadcasts.
     NodeInfo,
+    /// `[position]` — a fixed position, broadcast as Meshtastic `POSITION_APP`
+    /// and folded into the MeshCore advert.
+    Position,
 }
 
 impl Target {
@@ -95,6 +98,7 @@ impl Target {
         match self {
             Self::McAdvertise => "mc_advertise",
             Self::NodeInfo => "nodeinfo",
+            Self::Position => "position",
         }
     }
 
@@ -104,6 +108,10 @@ impl Target {
         match self {
             Self::McAdvertise => "/api/config/nodeinfo",
             Self::NodeInfo => "/api/config/adverts",
+            // The position's two neighbours are the identity broadcasts; the
+            // only route it shares a table with is neither, so name the other
+            // two so a mixed-up client learns where each field belongs.
+            Self::Position => "/api/config/adverts | /api/config/nodeinfo",
         }
     }
 
@@ -111,6 +119,12 @@ impl Target {
         match self {
             Self::McAdvertise => ADVERT_MIN_INTERVAL_S,
             Self::NodeInfo => NODEINFO_MIN_INTERVAL_S,
+            // A fixed position never moves, and firmware raises its effective
+            // interval to the stationary floor (`PositionModule.cpp:589-598`).
+            // Refusing anything under that would refuse the floor itself, so
+            // the minimum this route accepts is 1 and the number the file
+            // states is lifted to the floor by `effective_interval_s`.
+            Self::Position => 1,
         }
     }
 
@@ -120,6 +134,8 @@ impl Target {
         match self {
             Self::McAdvertise => 7200,
             Self::NodeInfo => 14_400,
+            // `default_broadcast_interval_secs` on a client (Default.h:20).
+            Self::Position => 3600,
         }
     }
 
@@ -128,6 +144,7 @@ impl Target {
         match self {
             Self::McAdvertise => "[mc_advertise]",
             Self::NodeInfo => "[nodeinfo]",
+            Self::Position => "[position]",
         }
     }
 
@@ -137,6 +154,9 @@ impl Target {
         match self {
             Self::McAdvertise => "meshcore",
             Self::NodeInfo => "meshtastic",
+            // The position's frame is Meshtastic air; its MeshCore half is the
+            // advert, so this is the protocol whose slot carries the timer.
+            Self::Position => "meshtastic",
         }
     }
 
@@ -146,6 +166,9 @@ impl Target {
         match self {
             Self::McAdvertise => "`enabled`, `interval_s`, `name`, `slot`, `key`",
             Self::NodeInfo => "`enabled`, `interval_s`, `long_name`, `short_name`, `slot`, `key`",
+            Self::Position => {
+                "`enabled`, `lat`, `lon`, `alt_m`, `interval_s`, `precision_bits`, `slot`"
+            }
         }
     }
 }
@@ -224,6 +247,16 @@ struct Body {
     slot: Option<String>,
     #[serde(default)]
     key: Option<String>,
+    // `[position]`'s own fields. Kept in the one body shape so a client that
+    // hands them to the wrong route reads a sentence, not serde's list.
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default)]
+    alt_m: Option<i32>,
+    #[serde(default)]
+    precision_bits: Option<u32>,
 }
 
 /// A refusal that has a status of its own.
@@ -244,6 +277,17 @@ pub async fn post_adverts(State(api): State<Arc<Api>>, body: axum::body::Bytes) 
 /// Meshtastic nodeinfo broadcast.
 pub async fn post_nodeinfo(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
     apply_toggle(&api, Target::NodeInfo, body)
+}
+
+/// `POST /api/config/position` — the fixed position.
+///
+/// `set` writes whichever of `lat`, `lon`, `alt_m`, `interval_s`,
+/// `precision_bits` and `slot` the body named; `enable`/`disable` move
+/// `enabled` and nothing else. This route is the one an operator uses from the
+/// dashboard's Position card, and it is deliberately not gated by
+/// `[web] key_edits`: a coordinate is not a secret, and the table holds no key.
+pub async fn post_position(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
+    apply_toggle(&api, Target::Position, body)
 }
 
 /// The whole route, for both tables.
@@ -473,6 +517,17 @@ fn note_after_write(api: &Api, target: Target, action: Action) -> String {
     let side = match target {
         Target::McAdvertise => api.shared.identity().meshcore,
         Target::NodeInfo => api.shared.identity().meshtastic,
+        // A position has no "armed" boolean of its own in the identity view the
+        // way an advert does (it is a schedule in `[position]`, not an identity),
+        // so a `disable` of it never claims a running schedule is untouched —
+        // the row's own `sent`/`next_epoch` answer that.
+        Target::Position => {
+            return format!(
+                "this writes the file; a fixed position is broadcast on its own timer, so \
+                 restart to {}",
+                action.verb()
+            )
+        }
     };
     if !side.armed {
         return format!(
@@ -597,6 +652,12 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
             ("short_name", req.short_name.is_some()),
             ("slot", req.slot.is_some()),
             ("key", req.key.is_some()),
+            // The position fields are `set`-only for the same reason: enabling a
+            // schedule and moving its coordinates in one request is two intents.
+            ("lat", req.lat.is_some()),
+            ("lon", req.lon.is_some()),
+            ("alt_m", req.alt_m.is_some()),
+            ("precision_bits", req.precision_bits.is_some()),
         ] {
             if present {
                 extra.push(name);
@@ -619,15 +680,36 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
             Some("`long_name`/`short_name`")
         }
         Target::NodeInfo if req.name.is_some() => Some("`name`"),
+        // The identity tables have no place a coordinate goes in this daemon —
+        // MeshCore's advert takes its lat/lon from `[position]`, not from
+        // `[mc_advertise]`, and Meshtastic's position timer is its own table.
+        Target::McAdvertise | Target::NodeInfo
+            if req.lat.is_some()
+                || req.lon.is_some()
+                || req.alt_m.is_some()
+                || req.precision_bits.is_some() =>
+        {
+            Some("`lat`/`lon`/`alt_m`/`precision_bits`")
+        }
         _ => None,
     };
     if let Some(field) = wrong {
-        return Err(Refusal::Bad(format!(
-            "{field} is not a {} key: MeshCore advert names are `name`, Meshtastic names are \
-             `long_name`/`short_name`. Use {}",
-            target.label(),
-            target.other_route()
-        )));
+        let position = field.contains("lat");
+        return Err(Refusal::Bad(if position {
+            format!(
+                "{field} are not {} keys: a fixed position lives in [position] and is written \
+                 by POST /api/config/position, which is also where this daemon's MeshCore \
+                 advert takes its lat/lon from; the identity tables only name a node",
+                target.label()
+            )
+        } else {
+            format!(
+                "{field} is not a {} key: MeshCore advert names are `name`, Meshtastic names are \
+                 `long_name`/`short_name`. Use {}",
+                target.label(),
+                target.other_route()
+            )
+        }));
     }
 
     let mut edits = Vec::new();
@@ -645,15 +727,29 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
     }
     if let Some(secs) = req.interval_s {
         if !(target.min_interval()..=MAX_INTERVAL_S).contains(&secs) {
+            // The *why* differs per table: an identity frame below its floor is
+            // congestion, a position below 6.1 h is deduped away. A shared
+            // sentence would tell a position operator about channel filler they
+            // are not producing.
+            let why = match target {
+                Target::Position => format!(
+                    "a fixed position below {} s (6 h + one dedup tick) is raised to that \
+                     floor, because every receiver drops a repeated stationary position",
+                    crate::config::POSITION_STATIONARY_FLOOR_S,
+                ),
+                _ => format!(
+                    "a signed identity frame more often than once in {} s is channel \
+                     filler, not coverage",
+                    target.min_interval()
+                ),
+            };
             return Err(Refusal::Bad(format!(
-                "{} interval_s must be between {} and {} s (got {secs}); {} s is the default. A \
-                 signed identity frame more often than once in {} s is channel filler, not \
-                 coverage",
+                "{} interval_s must be between {} and {} s (got {secs}); {} s is the default. {}",
                 target.label(),
                 target.min_interval(),
                 MAX_INTERVAL_S,
                 target.default_interval(),
-                target.min_interval(),
+                why,
             )));
         }
         edits.push(Edit {
@@ -723,6 +819,69 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
             key: "key",
             value: Tv::from(key),
             shown: key.to_string(),
+        });
+    }
+    // The position's four numeric keys. A `set` that names a coordinate without
+    // its pair is refused here: the pair is one value, and half of one is not a
+    // place any more than a lat without a lon is.
+    match (req.lat, req.lon) {
+        (Some(lat), Some(lon)) => {
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                return Err(Refusal::Bad(format!(
+                    "lat/lon {lat},{lon} are outside -90..90 / -180..180 degrees"
+                )));
+            }
+            // `0,0` is firmware's all-zero "no position" and open water in the
+            // Gulf of Guinea — a marker there would look like a real place.
+            if lat == 0.0 && lon == 0.0 {
+                return Err(Refusal::Bad(
+                    "lat/lon are both 0, firmware's all-zero \"no position\" — put in the \
+                     real coordinates or disable the table"
+                        .into(),
+                ));
+            }
+            edits.push(Edit {
+                key: "lat",
+                value: Tv::from(lat),
+                shown: format!("{lat}"),
+            });
+            edits.push(Edit {
+                key: "lon",
+                value: Tv::from(lon),
+                shown: format!("{lon}"),
+            });
+        }
+        // Half a pair is not a place, and a `set` that moved one without the
+        // other would leave the file unable to say where this radio is.
+        (Some(_), None) => {
+            return Err(Refusal::Bad(
+                "`lat` came without `lon`: both are required together (and vice versa)".into(),
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(Refusal::Bad(
+                "`lon` came without `lat`: both are required together (and vice versa)".into(),
+            ))
+        }
+        (None, None) => {}
+    }
+    if let Some(alt) = req.alt_m {
+        edits.push(Edit {
+            key: "alt_m",
+            value: Tv::from(i64::from(alt)),
+            shown: alt.to_string(),
+        });
+    }
+    if let Some(bits) = req.precision_bits {
+        if !(1..=32).contains(&bits) {
+            return Err(Refusal::Bad(format!(
+                "precision_bits {bits} is outside 1..=32 (32 = exact, 15 = the public-channel cap)"
+            )));
+        }
+        edits.push(Edit {
+            key: "precision_bits",
+            value: Tv::from(i64::from(bits)),
+            shown: bits.to_string(),
         });
     }
     if action == Action::Set && edits.is_empty() {
@@ -1078,6 +1237,13 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
             }
             Target::NodeInfo => {
                 post_nodeinfo(
+                    State(api.clone()),
+                    axum::body::Bytes::from(body.to_string()),
+                )
+                .await
+            }
+            Target::Position => {
+                post_position(
                     State(api.clone()),
                     axum::body::Bytes::from(body.to_string()),
                 )

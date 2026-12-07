@@ -111,6 +111,9 @@ pub struct NodeInfo {
     next_epoch_at: Option<u64>,
     last_id: u32,
     sent: u64,
+    /// Unix second the last broadcast actually left (set by `note_sent`'s
+    /// caller on the `Ok` arm). `None` until the first one goes out.
+    last_epoch: Option<u64>,
     now_epoch: u64,
 }
 
@@ -197,6 +200,10 @@ impl NodeInfo {
             next_epoch_at: (rest.next_epoch > now_epoch).then_some(rest.next_epoch),
             last_id: rest.last_id,
             sent: rest.sent,
+            // The state file keeps the schedule, not a wall-clock last-send
+            // stamp: a restart 2 h into a 4 h interval has no honest "last
+            // sent" to report, so the row goes absent until a frame leaves.
+            last_epoch: None,
             now_epoch,
         }))
     }
@@ -246,6 +253,11 @@ impl NodeInfo {
 
     pub fn last_id(&self) -> u32 {
         self.last_id
+    }
+
+    /// Unix second the last broadcast went out, or `None` before the first.
+    pub fn last_epoch(&self) -> Option<u64> {
+        self.last_epoch
     }
 
     /// Unix second the next broadcast is due, for `ctl status`, the API and the
@@ -357,6 +369,7 @@ impl NodeInfo {
     /// [`NodeInfo::plan_frame`] instead, so a failed transmit cannot loop.
     pub fn note_sent(&mut self) {
         self.sent += 1;
+        self.last_epoch = Some(crate::state::unix_now());
     }
 
     /// Read our own finished packet back exactly the way the scan loop reads
@@ -441,7 +454,7 @@ fn warn_about_node_id(cfg: &Config, ident: &Identity) {
 /// random and forced forward, which is strictly stronger for our purpose (it
 /// cannot go backwards inside a peer's dedup window) and keeps moving across a
 /// restart because the last one is persisted.
-fn next_id(last: u32) -> u32 {
+pub(crate) fn next_id(last: u32) -> u32 {
     let mut raw = [0u8; 4];
     rand_core::OsRng.fill_bytes(&mut raw);
     let id = u32::from_le_bytes(raw);

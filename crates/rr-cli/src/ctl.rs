@@ -26,6 +26,8 @@ usage: rr-cli ctl <cmd> [flags]
                            A run whose file has no [survey] refuses — the
                            dashboard's Start a scan writes one, the CLI does not
     scan-stop              close the scan window now; relaying resumes
+    advert                 send the identity frame now, not on its timer
+                           [--protocol meshcore|meshtastic|both; default both]
   --port <n>              companion socket port               (default: 7789)
   --minutes <n>           scan-start window, 1-1440 minutes";
 
@@ -200,6 +202,16 @@ pub fn run() -> Result<()> {
             }
             req
         }
+        // The on-demand identity broadcast: the same parked request the
+        // dashboard's "Send advert now" posts, so a CLI and a page cannot ask
+        // the loop for two different things.
+        "advert" => {
+            let mut req = json!({"cmd": "advert"});
+            if let Some(p) = a.flag("--protocol") {
+                req["protocol"] = json!(p);
+            }
+            req
+        }
         "restart" => json!({"cmd": "restart"}),
         "shutdown" => json!({"cmd": "shutdown"}),
         // The same parked request the dashboard parks (`POST /api/scan/start`),
@@ -218,7 +230,7 @@ pub fn run() -> Result<()> {
         other => {
             anyhow::bail!(
                 "unknown command {other:?} \
-                 (status|packets|nodes|send|restart|shutdown|scan-start|scan-stop)\n{USAGE}"
+                 (status|packets|nodes|send|advert|restart|shutdown|scan-start|scan-stop)\n{USAGE}"
             )
         }
     };

@@ -25,6 +25,7 @@ mod mqtt_proto;
 mod neighbours;
 mod nodeinfo;
 mod passwd;
+mod position;
 mod replay;
 mod restart;
 mod server;

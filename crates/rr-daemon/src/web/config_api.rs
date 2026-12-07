@@ -494,6 +494,31 @@ pub fn summary(cfg: &Config) -> Value {
                 })
             }),
         },
+        // The fixed position, as the file states it and as the run derives it.
+        // `lat`/`lon` are degrees (what a page plots); nothing here carries a
+        // secret, so the table is served in full. The two airframes' scales are
+        // called out separately because they are different numbers.
+        "position": {
+            "enabled": cfg.position.enabled,
+            "lat": cfg.position.lat,
+            "lon": cfg.position.lon,
+            "alt_m": cfg.position.alt_m,
+            "interval_s": cfg.position.interval_s,
+            // The value that actually goes on air after firmware's stationary
+            // raise (`PositionModule.cpp:589-598`).
+            "effective_interval_s": cfg.position.effective_interval_s(),
+            "interval_floor_s": crate::config::POSITION_STATIONARY_FLOOR_S,
+            "precision_bits": cfg.position.precision_bits,
+            "precision_min_s": 1u32,
+            "slot": cfg.position.slot,
+            "slot_resolved": cfg
+                .position
+                .slot_of(cfg)
+                .map(|i| cfg.scan_plan()[i].name.clone()),
+            "fixed": true,
+            "meshcore_note": "a MeshCore advert carries lat/lon inside its signed app_data \
+                              and has no altitude field",
+        },
         // The bridge is inert without a second radio; claiming it is on for a
         // one-radio config would tell the operator something that is not true.
         "bridge": {

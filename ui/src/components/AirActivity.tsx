@@ -122,7 +122,7 @@ export function AirActivity() {
             className={`air-led tx${lit(totals.lastTx) ? " hot" : ""}`}
             title={
               streaming
-                ? `tx, mc-adv, nodeinfo — the frame left this radio (a decision to repeat is not yet that). ${litNote}`
+                ? `tx, mc-adv, nodeinfo, position — the frame left this radio (a decision to repeat is not yet that). ${litNote}`
                 : `${link}: no transmits reaching the page`
             }
           >

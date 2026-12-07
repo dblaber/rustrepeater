@@ -3,6 +3,7 @@ import { StatCard } from "./StatCard";
 import { SlotCard } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
 import { IdentityCard } from "./IdentityCard";
+import { PositionCard } from "./PositionCard";
 import { FirstRun } from "./FirstRun";
 import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
@@ -115,6 +116,25 @@ export function Dashboard() {
           refreshConfig();
         }}
       />
+
+      {/* Only when the run publishes one: a card for an off table would be a
+          control whose whole content is "off", and the identity card already
+          says when its frames are scheduled. */}
+      {data.identity?.position ? (
+        <>
+          <Row label="Fixed position" hint="where this radio says it is, and how often" />
+          <PositionCard
+            position={data.identity.position}
+            effective={effective}
+            monitor={data.monitor}
+            now={clock}
+            reload={() => {
+              refresh();
+              refreshConfig();
+            }}
+          />
+        </>
+      ) : null}
 
       <Policy effective={effective} bus={data.mqtt} now={clock} />
     </>

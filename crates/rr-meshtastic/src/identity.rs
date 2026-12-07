@@ -68,6 +68,15 @@ pub const FLAG_WANT_RESPONSE: u8 = 0x01;
 pub const FLAG_HAS_BITFIELD: u8 = 0x02;
 /// `meshtastic_PortNum_NODEINFO_APP`.
 pub const PORTNUM_NODEINFO_APP: u32 = 4;
+
+/// `meshtastic_PortNum_POSITION_APP = 3`
+/// (`references/firmware/src/mesh/generated/meshtastic/portnums.pb.h:43`).
+///
+/// Defined beside the nodeinfo port because both are the port a signed
+/// self-broadcast travels in, and one shared constant is what stops
+/// [`crate::position`] and this signer disagreeing about which number a frame
+/// carries.
+pub const PORTNUM_POSITION_APP: u32 = 3;
 /// `meshtastic_HardwareModel` we publish. UNSET is what firmware itself sends
 /// when it has no board model to claim, and proto3 elides a zero enum, so a peer
 /// simply shows the node as unknown hardware — honest for a CH341 on a PC, which
@@ -514,6 +523,62 @@ pub fn signed_nodeinfo(
     // `bitfield` is `proto3 optional` and `has_bitfield` is true, so an explicit
     // zero goes on the wire — and the signature's flags byte says it is there,
     // which is precisely what distinguishes that from omitting the field.
+    field_varint_present(&mut data, 9, bitfield);
+    field_bytes(&mut data, 10, &signature);
+
+    Broadcast {
+        data,
+        from,
+        packet_id,
+        to,
+    }
+}
+/// Build the signed `Data` for a **position** broadcast — the payload
+/// `PositionModule::allocPositionPacket` returns, signed the way firmware signs
+/// one.
+///
+/// Position is unlike nodeinfo in one way that matters:
+/// `Router::perhapsEncode` signs position packets **even when unicast**
+/// (`references/firmware/src/mesh/Router.cpp:1247-1253`), because a position is
+/// PKI-excluded and a signature is its only authentication. So this always
+/// attaches a signature, and the signature covers the position payload plus the
+/// envelope words, exactly as [`signed_nodeinfo`] does — the reason a wrong
+/// frame here is dropped by `checkXeddsaReceivePolicy` rather than decoded.
+///
+/// `payload` is the `mesh.proto.Position` bytes from
+/// [`crate::position::encode_truncated`], not a `Data` envelope: this function
+/// wraps it the way firmware wraps a port-specific payload into `Data`.
+pub fn signed_position(
+    me: &Identity,
+    packet_id: u32,
+    to: u32,
+    payload: &[u8],
+    want_response: bool,
+    ok_to_mqtt: bool,
+) -> Broadcast {
+    let from = me.node_num();
+    // `Router.h`: ok_to_mqtt bit 0, want_response bit 1 — the same pair
+    // `signed_nodeinfo` uses, and the same meaning.
+    let bitfield = u32::from(ok_to_mqtt) | (u32::from(want_response) << 1);
+    let meta = SigningMeta {
+        from,
+        packet_id,
+        to,
+        portnum: crate::position::PORTNUM_POSITION_APP,
+        request_id: 0,
+        reply_id: 0,
+        emoji: 0,
+        want_response,
+        bitfield: Some(bitfield),
+    };
+    let signature = me.sign(&meta, payload);
+
+    let mut data = Vec::with_capacity(payload.len() + SIGNATURE_LEN + 16);
+    field_varint(&mut data, 1, crate::position::PORTNUM_POSITION_APP);
+    field_bytes(&mut data, 2, payload);
+    if want_response {
+        field_bool(&mut data, 3);
+    }
     field_varint_present(&mut data, 9, bitfield);
     field_bytes(&mut data, 10, &signature);
 

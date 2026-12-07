@@ -31,11 +31,21 @@ use crate::args::{self, Proto, RADIO_FLAGS};
 use crate::echo;
 
 const VALUELESS: &[&str] = &["--debug-hex", "--no-echo", "--chat", "--verify-only"];
-const WITH_VALUE: &[&str] = &["--name", "--key", "--timestamp", "--echo-seconds"];
+const WITH_VALUE: &[&str] = &[
+    "--name",
+    "--key",
+    "--timestamp",
+    "--echo-seconds",
+    "--lat",
+    "--lon",
+];
 
 const USAGE: &str = "\
 usage: rr-cli mc-advert [flags]
   --name <name>      node name to advertise       (default: rustrepeater)
+  --lat <deg> --lon <deg>
+                     the coordinates an advert may carry; MeshCore has no
+                     altitude field, so there is none to pass
   --key <path>       seed file; created (0600) if missing, keep it private
   --chat             advertise as a chat node instead of a repeater
   --timestamp <unix> advert timestamp            (default: now; must strictly
@@ -71,7 +81,22 @@ pub fn run() -> Result<()> {
             .as_secs() as u32,
     };
 
-    let data = identity::advert_data(&name, repeater)
+    // MeshCore's advert app_data can carry lat/lon (`AdvertDataHelpers.h:29-30`),
+    // in degrees * 1e6. The pair is optional and only written when both arrive:
+    // half a coordinate is not a place.
+    let latlon = match (a.flag("--lat"), a.flag("--lon")) {
+        (None, None) => None,
+        (Some(lat), Some(lon)) => {
+            let lat: f64 = lat.parse().context("--lat must be degrees")?;
+            let lon: f64 = lon.parse().context("--lon must be degrees")?;
+            if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                anyhow::bail!("--lat/--lon are outside -90..90 / -180..180 degrees");
+            }
+            Some(((lat * 1e6).round() as i32, (lon * 1e6).round() as i32))
+        }
+        _ => anyhow::bail!("--lat and --lon go together: give both, or neither"),
+    };
+    let data = identity::advert_data_at(&name, repeater, latlon)
         .with_context(|| format!("{name:?} has no usable name characters for an advert"))?;
     let blob = keys.advert(ts, &data);
     let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_ADVERT, &blob);

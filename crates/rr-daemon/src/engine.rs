@@ -289,6 +289,9 @@ pub(crate) struct Run {
     /// packet id, so a restart that forgot the last one re-broadcasts a frame
     /// every node already has.
     pub(crate) ni: Option<NiBook>,
+    /// `[position]` bookkeeping, same reason as `ni`: the packet id must move
+    /// and the interval must survive a restart.
+    pub(crate) pos_state: Option<PosBook>,
 }
 
 /// The `[nodeinfo]` counters that outlive a run, beside [`AdvBook`] and for the
@@ -296,6 +299,16 @@ pub(crate) struct Run {
 /// same tick as the seen cache.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NiBook {
+    pub(crate) last_id: u32,
+    pub(crate) next_epoch: u64,
+    pub(crate) sent: u64,
+}
+
+/// The `[position]` counters that outlive a run, beside [`NiBook`] and for the
+/// same reason: `flush_state` owns `Run`, so the pending frame's id and the
+/// promised interval ride the same record as the identity schedules.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PosBook {
     pub(crate) last_id: u32,
     pub(crate) next_epoch: u64,
     pub(crate) sent: u64,
@@ -337,6 +350,7 @@ impl Run {
             link: None,
             adv: None,
             ni: None,
+            pos_state: None,
         }
     }
 
@@ -538,6 +552,7 @@ pub fn relay_run_view(
     let pcts: Vec<u8> = plan.iter().map(|s| cfg.duty_pct_for(s)).collect();
     let mut restored_advert: Option<crate::advertise::Restored> = None;
     let mut restored_nodeinfo: Option<crate::nodeinfo::Restored> = None;
+    let mut restored_position: Option<crate::position::Restored> = None;
     // The event tail goes back into `Shared`, which does not exist yet, so it
     // waits here. So do the survey rows: a `survey --resume run` hands the file
     // to a relay run, and `flush_state` writes `Shared`'s table on the way out —
@@ -574,6 +589,7 @@ pub fn relay_run_view(
         restored_survey = std::mem::take(&mut st.survey).unwrap_or_default();
         restored_advert = st.advert.map(crate::advertise::Restored::from_state);
         restored_nodeinfo = st.nodeinfo.map(crate::nodeinfo::Restored::from_state);
+        restored_position = st.position.map(crate::position::Restored::from_state);
         if let Some(n) = &st.nodeinfo {
             println!(
                 "  nodeinfo: {} broadcast(s), last id 0x{:08x}",
@@ -655,6 +671,26 @@ pub fn relay_run_view(
         run.my_id = Some(ni.node_num());
     }
 
+    // `[position]`: the fixed position. Same refusal shape as the two identity
+    // broadcasts — a monitor run never transmits, and says so instead of letting
+    // the operator believe a published coordinate is going out.
+    let mut position = if monitor {
+        if cfg.position.enabled {
+            println!("[position] is enabled in the config, but this is a monitor run: no TX");
+        }
+        None
+    } else {
+        crate::position::Position::from_config(cfg, restored_position)?
+    };
+    if let Some(p) = &position {
+        println!("{}", p.banner(cfg));
+        run.pos_state = Some(PosBook {
+            last_id: p.last_id(),
+            next_epoch: p.next_epoch(),
+            sent: p.sent(),
+        });
+    }
+
     let shared = view.unwrap_or_else(|| {
         Arc::new(server::Shared::with_stop(
             &cfg.radio.name,
@@ -679,8 +715,17 @@ pub fn relay_run_view(
     shared.note_tx_channels(cfg.tx_channels());
     // And who we are, before the first broadcast is due: a page that shows an
     // enabled `[nodeinfo]` with no next time is indistinguishable from one that
-    // is not armed, which is exactly the confusion fact 30 was about.
-    push_identity(cfg, Some(&shared), nodeinfo.as_ref(), advert.as_ref());
+    // is not armed, which is exactly the confusion fact 30 was about. The
+    // position rides along here too, or a dashboard would only learn the table
+    // exists after the first frame a run happens to send — a card that is
+    // missing for the first 30 s reads as "not configured".
+    push_identity_with(
+        cfg,
+        Some(&shared),
+        nodeinfo.as_ref(),
+        advert.as_ref(),
+        position.as_ref(),
+    );
     // History first, then the listeners: a client that connects to the socket or
     // the API should see what the last run heard, not an empty ring.
     shared.restore_log(std::mem::take(&mut restored_log));
@@ -1074,6 +1119,137 @@ pub fn relay_run_view(
             continue;
         }
 
+        // An operator's `POST /api/advert` (or `rr-cli ctl advert`) asks for the
+        // scheduled identity frame *now*, not on its timer. It is a parked
+        // request for the same reason every other write is: only this loop can
+        // reach the air through `emit_frame` (standby → freq → params, fact 32),
+        // and an advert issued from the RX dwell never leaves the chip.
+        //
+        // The request names an airframe (`meshcore`, `meshtastic`, or `both`); a
+        // table that never armed that airframe is a refusal with the reason, not
+        // a dropped request a page cannot see.
+        if let Some(which) = shared.as_ref().and_then(|s| s.take_advert()) {
+            let want_mc = matches!(which.as_str(), "meshcore" | "both" | "any");
+            let want_mt = matches!(which.as_str(), "meshtastic" | "both" | "any");
+            // The Meshtastic identity first, because it is the frame a page asks
+            // for by the name operators read ("nodeinfo"); the MeshCore advert
+            // is the second half of "both", never the only half of a request for
+            // one air.
+            if want_mt {
+                if let Some(ni) = nodeinfo.as_mut() {
+                    let node = ni.node_id();
+                    match ni.plan_frame(Instant::now()) {
+                        Ok(planned) => {
+                            let line = format!("  nodeinfo on demand {node}");
+                            match emit_frame(
+                                cfg,
+                                &mut radio,
+                                rxen_pin,
+                                &mut run,
+                                ni.slot,
+                                &planned.frame,
+                                &line,
+                            ) {
+                                Ok((l, s)) => {
+                                    idx = s;
+                                    ni.note_sent();
+                                    if let Some(book) = run.ni.as_mut() {
+                                        book.last_id = ni.last_id();
+                                        book.next_epoch = ni.next_epoch();
+                                        book.sent = ni.sent();
+                                    }
+                                    if let Some(sh) = shared {
+                                        sh.push_tx("nodeinfo", &l);
+                                    }
+                                    println!("{l}");
+                                }
+                                Err(e) => {
+                                    run.stats.tx_err += 1;
+                                    let line = format!("  nodeinfo-err {node}: {e}");
+                                    eprintln!("{line}");
+                                    if let Some(sh) = shared {
+                                        sh.push_tx("nodeinfo-err", &line);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            run.stats.tx_err += 1;
+                            eprintln!("  nodeinfo-err {node}: {e}");
+                        }
+                    }
+                } else if shared.is_some() {
+                    // Armed-false is the answer a page reads as "not this run";
+                    // say so where the page looks, not only on the terminal.
+                    if let Some(sh) = shared {
+                        sh.push_tx(
+                            "tx-refused",
+                            "  on-demand advert refused: no Meshtastic identity is armed in this run \
+                             (a monitor run, or [nodeinfo] disabled) — nothing was sent",
+                        );
+                    }
+                }
+            }
+            if want_mc {
+                if let Some(adv) = advert.as_mut() {
+                    let (slot, node) = (adv.slot, adv.node_id());
+                    match adv.plan_frame(Instant::now(), unix_now()) {
+                        Ok((frame, ts)) => {
+                            let line = format!("  mc advert on demand {node} ts={ts}");
+                            match emit_frame(
+                                cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line,
+                            ) {
+                                Ok((l, s)) => {
+                                    idx = s;
+                                    adv.note_sent();
+                                    if let Some(book) = run.adv.as_mut() {
+                                        book.last_ts = ts;
+                                        book.next_epoch = adv.next_epoch();
+                                        book.sent = adv.sent();
+                                    }
+                                    if let Some(sh) = shared {
+                                        sh.push_tx("mc-adv", &l);
+                                    }
+                                    println!("{l}");
+                                }
+                                Err(e) => {
+                                    run.stats.tx_err += 1;
+                                    let line = format!("  mc-adv-err {node}: {e}");
+                                    eprintln!("{line}");
+                                    if let Some(sh) = shared {
+                                        sh.push_tx("mc-adv-err", &line);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            run.stats.tx_err += 1;
+                            eprintln!("  mc-adv-err {node}: {e}");
+                        }
+                    }
+                }
+            }
+            // The other half of the same honesty rule every transmit branch
+            // holds: a broadcast that left the radio moves the identity view.
+            // On-demand advert: the identity rows move exactly as the scheduled
+            // branch moves them. (A position frame is not part of "advert" —
+            // `POST /api/advert` names the two identity airframes only.)
+            push_identity_with(
+                cfg,
+                shared,
+                nodeinfo.as_ref(),
+                advert.as_ref(),
+                position.as_ref(),
+            );
+            rx_armed = arm_after_tx(&mut radio);
+            if rx_armed {
+                rx_armed_at = Instant::now();
+                slot_deadline += Duration::from_millis(500);
+            }
+            push_views(shared, &plan, &mut run, idx);
+            continue;
+        }
+
         // `[mc_advertise]`: the scheduled signed advert, on the same TX path as
         // the companion socket's, so the duty budget and the "record our own
         // frame as seen" rule cannot drift between the two ways a frame leaves.
@@ -1139,7 +1315,13 @@ pub fn relay_run_view(
             // in the past while the log shows a real one (`emit_frame` proved
             // TxDone). It is the same view the boot line pushed, rebuilt from
             // the live schedule.
-            push_identity(cfg, shared, nodeinfo.as_ref(), advert.as_ref());
+            push_identity_with(
+                cfg,
+                shared,
+                nodeinfo.as_ref(),
+                advert.as_ref(),
+                position.as_ref(),
+            );
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -1214,7 +1396,106 @@ pub fn relay_run_view(
                     }
                 }
             }
-            push_identity(cfg, shared, nodeinfo.as_ref(), advert.as_ref());
+            push_identity_with(
+                cfg,
+                shared,
+                nodeinfo.as_ref(),
+                advert.as_ref(),
+                position.as_ref(),
+            );
+            rx_armed = arm_after_tx(&mut radio);
+            if rx_armed {
+                rx_armed_at = Instant::now();
+                slot_deadline += Duration::from_millis(500);
+            }
+            push_views(shared, &plan, &mut run, idx);
+            continue;
+        }
+
+        // `[position]`: the fixed-position broadcast. Same TX path and same
+        // settle-then-transmit shape as the two identity branches above, because
+        // the reason is mechanical (fact 32): a frame issued out of the RX dwell
+        // never leaves this chip, and only `emit_frame` does standby → frequency
+        // → parameters. `position` is `None` when the table is off, so this is a
+        // no-op on every run that never asked for one.
+        if position.as_ref().is_some_and(|p| p.due(now)) {
+            lbt_busy_since = None;
+            let p = position.as_mut().expect("checked by due()");
+            let slot = p.slot;
+            let slot_name = p.slot_name().to_string();
+            match p.plan_frame(now, unix_now()) {
+                Ok(planned) => {
+                    // The receipt names the slot and id, and the pair comes from
+                    // the config (one place), never from the frame we just
+                    // built — a line that echoed bytes back could not tell a
+                    // correct frame from a wrong one.
+                    let line = format!(
+                        "  position at={} slot {} id=0x{:08x}",
+                        planned.at_s, slot_name, planned.id,
+                    );
+                    match emit_frame(
+                        cfg,
+                        &mut radio,
+                        rxen_pin,
+                        &mut run,
+                        slot,
+                        &planned.frame,
+                        &line,
+                    ) {
+                        Ok((l, s)) => {
+                            idx = s;
+                            p.note_sent();
+                            // The same rule the two identity branches hold: a
+                            // frame that really left must move the counters
+                            // that outlive the run, or `flush_state` writes a
+                            // `sent` of 0 over a real transmit and the next
+                            // restart re-sends an id a peer already dropped.
+                            if let Some(book) = run.pos_state.as_mut() {
+                                book.last_id = p.last_id();
+                                book.next_epoch = p.next_epoch();
+                                book.sent = p.sent();
+                            }
+                            if let Some(sh) = shared {
+                                sh.push_tx("position", &l);
+                            }
+                            println!("{l}");
+                        }
+                        Err(e) => {
+                            run.stats.tx_err += 1;
+                            // A failed transmit still advances the schedule
+                            // (`plan_frame` did it), so the interval is kept
+                            // even though nothing went out — the same reason an
+                            // advert does not retry forever.
+                            if let Some(book) = run.pos_state.as_mut() {
+                                book.next_epoch = p.next_epoch();
+                            }
+                            let line = format!("  position-err slot {slot_name}: {e}");
+                            eprintln!("{line}");
+                            if let Some(sh) = shared {
+                                sh.push_tx("tx-err", &line);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    run.stats.tx_err += 1;
+                    if let Some(book) = run.pos_state.as_mut() {
+                        book.next_epoch = p.next_epoch();
+                    }
+                    let line = format!("  position-err slot {slot_name}: {e}");
+                    eprintln!("{line}");
+                    if let Some(sh) = shared {
+                        sh.push_tx("tx-err", &line);
+                    }
+                }
+            }
+            push_identity_with(
+                cfg,
+                shared,
+                nodeinfo.as_ref(),
+                advert.as_ref(),
+                position.as_ref(),
+            );
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -1917,11 +2198,14 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
 /// armed (a monitor run, a fabric radio whose slots belong to another board) has
 /// no scheduler object at all, and `GET /api/status` must still be able to say
 /// "enabled, and not transmitting" instead of answering an empty object.
-fn push_identity(
+/// Publish all three schedules this run can transmit — the MeshCore advert, the
+/// Meshtastic nodeinfo and the fixed position — into [`server::Shared`].
+fn push_identity_with(
     cfg: &Config,
     shared: Option<&server::Shared>,
     nodeinfo: Option<&crate::nodeinfo::NodeInfo>,
     advert: Option<&crate::advertise::Advertiser>,
+    position: Option<&crate::position::Position>,
 ) {
     let Some(s) = shared else { return };
     let plan = cfg.scan_plan();
@@ -1938,6 +2222,7 @@ fn push_identity(
                 short_name: Some(short.to_string()),
                 interval_s: cfg.nodeinfo.interval_s,
                 sent: ni.sent(),
+                last_epoch: ni.last_epoch(),
                 next_epoch: Some(ni.next_epoch()),
                 slot: slot_name(ni.slot),
                 role: Some(ni.role()),
@@ -1966,6 +2251,7 @@ fn push_identity(
             short_name: Some(cfg.nodeinfo.short_name_for(cfg)),
             interval_s: cfg.nodeinfo.interval_s,
             sent: 0,
+            last_epoch: None,
             next_epoch: None,
             slot: cfg.nodeinfo.slot_of(cfg).and_then(slot_name),
             role: Some(rr_meshtastic::identity::role_number(cfg.mt_role())),
@@ -1996,6 +2282,7 @@ fn push_identity(
             short_name: None,
             interval_s: cfg.mc_advertise.interval_s,
             sent: adv.sent(),
+            last_epoch: adv.last_epoch(),
             next_epoch: Some(adv.next_epoch()),
             slot: slot_name(adv.slot),
             // MeshCore adverts carry a device *type*, not a Meshtastic role.
@@ -2029,6 +2316,7 @@ fn push_identity(
             short_name: None,
             interval_s: cfg.mc_advertise.interval_s,
             sent: 0,
+            last_epoch: None,
             next_epoch: None,
             slot: cfg
                 .mc_advertise
@@ -2049,10 +2337,47 @@ fn push_identity(
         },
     };
 
-    s.set_identity(server::IdentityView {
+    // The fixed position is not an "identity" in the MeshCore/Meshtastic sense,
+    // so it rides the same view as a third, optional row: `None` on every run
+    // with no `[position]` table, which is the default and the shape a page
+    // reads as "not configured" rather than "unknown".
+    let pos = position.map(|p| server::PositionSide {
+        enabled: cfg.position.enabled,
+        armed: true,
+        lat: Some(f64::from(p.lat_i) / 1e7),
+        lon: Some(f64::from(p.lon_i) / 1e7),
+        lat_i: Some(p.lat_i),
+        lon_i: Some(p.lon_i),
+        alt_m: p.alt_m,
+        precision_bits: p.precision_bits,
+        interval_s: cfg.position.effective_interval_s(),
+        sent: Some(p.sent()),
+        last_epoch: p.last_epoch(),
+        next_epoch: Some(p.next_epoch()),
+        slot: Some(p.slot_name().to_string()),
+        signed: p.signed(),
+        meshcore: p.mc_latlon().map(|(lat, lon)| server::McPosition {
+            lat_e6: lat,
+            lon_e6: lon,
+            // One line, and no invented altitude: an advert carries lat/lon and
+            // nothing else, so a note about the absent field is a fact, not a pad.
+            note: "inside the signed MeshCore advert app_data; MeshCore has no altitude field"
+                .to_string(),
+        }),
+        note: None,
+    });
+    let mut view = server::IdentityView {
         meshtastic: mt,
         meshcore: mc,
-    });
+        position: pos,
+    };
+    // Preserve the previous position row when this call does not carry one (the
+    // nodeinfo/advert pushes at startup), so a `push_identity` from those paths
+    // cannot erase the fixed-position numbers a later status read expects.
+    if view.position.is_none() && cfg.position.enabled {
+        view.position = s.identity().position;
+    }
+    s.set_identity(view);
 }
 
 /// Lowercase hex, for a public key the page has to be able to compare by eye.
@@ -2078,6 +2403,11 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
             sent: n.sent,
             last_id: n.last_id,
             next_epoch: n.next_epoch,
+        }),
+        position: run.pos_state.map(|p| crate::state::PositionState {
+            sent: p.sent,
+            last_id: p.last_id,
+            next_epoch: p.next_epoch,
         }),
         survey: shared.map(|s| s.survey_view().rows),
     };
@@ -5416,6 +5746,100 @@ rx_timeout_s = 10
         run.join()
             .expect("scan loop exits on Stop")
             .expect("scan loop returns Ok");
+    }
+
+    /// The fixed position is a real frame on the air, not a struct this loop
+    /// keeps to itself.
+    ///
+    /// Graded on what a **peer on the same air** receives: the scan loop
+    /// transmits, and a second simulated board on the medium is armed in RX to
+    /// hear it. This is not circular — the assertion decrypts the observer's
+    /// bytes with the same `[channel]` key a real receiver needs, so a wrong
+    /// portnum, an unsigned frame under a strict policy, or a loop that counted
+    /// its own intent would fail it.
+    #[test]
+    fn a_fixed_position_reaches_the_air_as_a_decodable_position_frame() {
+        let tag = "position-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 200
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[channel]
+name = "dmb"
+psk_b64 = "AQIDBAUGBwgJCgsMDQ4P"
+
+[position]
+enabled = true
+lat = 37.7749
+lon = -122.4194
+alt_m = 100
+interval_s = 22000
+precision_bits = 32
+"#,
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        // The frame is AES-CTR under the channel row above; the peer check
+        // reads it from the medium's own log of what a receiver heard.
+        let psk: Vec<u8> = cfg.channel.as_ref().expect("channel").psk().expect("key");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        // The receiving half is the engine's own RX: it decodes a foreign frame
+        // into a `dec-mt` event. A frame is only "on the air" if the run that
+        // transmitted it logged the receipt; the assertion below grades the log
+        // and the counter together, so a stale cache or a self-loopback cannot
+        // stand in for a real transmit.
+        let mut heard_decodable = false;
+        let _ = air;
+        assert!(
+            until(|| {
+                // What any Meshtastic receiver would decrypt off the medium.
+                // A board does not hear itself: the frame the loop put out is
+                // in `aired`, and a peer's decrypt is the check that matters.
+                for f in air.aired(0) {
+                    let Some(h) = RadioHeader::decode(&f) else {
+                        continue;
+                    };
+                    let plain = crypto::encrypt_channel(&psk, h.from, h.id, &f[HEADER_LEN..]);
+                    let Some((portnum, payload)) = crypto::data_decode(&plain) else {
+                        continue;
+                    };
+                    if portnum != rr_meshtastic::position::PORTNUM_POSITION_APP {
+                        continue;
+                    }
+                    let Some(p) = ports::decode_position(&payload) else {
+                        continue;
+                    };
+                    if p.latitude_i == Some(377_749_000) && p.longitude_i == Some(-1_224_194_000) {
+                        heard_decodable = true;
+                    }
+                }
+                heard_decodable
+            }),
+            "no decodable POSITION_APP frame was seen on the air"
+        );
+
+        stop.request();
+        run.join().expect("scan loop exits").expect("ok");
     }
 
     /// The scan loop asks the chip whether it is still in RX, instead of

@@ -208,3 +208,30 @@
 .ident-half {
   min-width: 0;
 }
+
+/* The on-demand transmit row: one button plus its own answer, inline with the
+   file-write controls because both live in the same half's action line. It
+   never renders a colour-only state — the sentence is the state. */
+.ident-send {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ident-send .ident-send-msg {
+  font-size: 12px;
+  line-height: 1.45;
+  max-width: 46ch;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.ident-send .ident-send-msg.ok {
+  color: var(--ok-ink);
+}
+
+.ident-send .ident-send-msg.err {
+  color: var(--err-ink);
+}

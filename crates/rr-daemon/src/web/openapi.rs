@@ -702,6 +702,64 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}}),
         ),
         (
+            "/api/config/position",
+            json!({"post": {
+            "summary": "Set the fixed position this radio publishes, and its broadcast timer",
+            "description": "`[position]` is the coordinates an operator typed in. A host-side repeater has no GPS, and this table is firmware's own `fixed_position` mode: the coordinates never move on their own. `set` writes whichever of `lat`, `lon`, `alt_m`, `interval_s`, `precision_bits` and `slot` the body named; `enable`/`disable` move `enabled` alone. **Meshtastic** gets a `POSITION_APP` frame on a timer whose floor is firmware's stationary one — `max(interval_s, 21960 s)` (`PositionModule.cpp:589-598`) — and **MeshCore** carries the same pair inside its signed advert app_data, with no altitude field at all. The response is a file write answering `restart_required`, never a live retune: a schedule started mid-run would reset the packet id peers dedup on.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["enable", "disable", "set"], "default": "set", "description": "Absent means `set`; `enable`/`disable` refuse any other field beside them."},
+                    "enabled": {"type": "boolean", "description": "`set` only."},
+                    "lat": {"type": "number", "minimum": -90, "maximum": 90, "description": "Degrees north. Required with `lon`; `0,0` is refused — it is firmware's all-zero no-position and a map marker in the Gulf of Guinea."},
+                    "lon": {"type": "number", "minimum": -180, "maximum": 180, "description": "Degrees east. `lat` and `lon` are one value: sending one without the other is a 400."},
+                    "alt_m": {"type": "integer", "description": "Metres above mean sea level. Meshtastic only; MeshCore has no altitude field in an advert."},
+                    "interval_s": {"type": "integer", "minimum": 1, "description": "Seconds between broadcasts. A fixed position never moves, so the value actually on air is `max(this, 21960)` — 6 h plus one dedup tick."},
+                    "precision_bits": {"type": "integer", "minimum": 1, "maximum": 32, "description": "How many top bits of each coordinate survive (`PositionPrecision.cpp:50-63`). 32 is exact, 15 is the public-channel cap firmware applies, 1 degree-cell at 1 bit."},
+                    "slot": {"type": "string", "description": "Which slot it leaves from. Must be a Meshtastic slot."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "table": {"type": "string", "examples": ["position"]},
+                    "action": {"type": "string", "enum": ["enable", "disable", "set"]},
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "changed": {"type": "boolean"},
+                    "restart_required": {"type": "boolean"},
+                    "matches_running": {"type": ["boolean", "null"]},
+                    "new_toml": {"type": "string"},
+                    "diff": {"type": "string"},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string"},
+                    "planned": {"type": "object", "description": "`GET /api/config`'s `position` view: the file's pair, the derived effective interval and slot."}
+                }})),
+                "400": {"description": "An unknown `action`, `lat` without `lon`, an out-of-range coordinate, a precision outside 1..=32, or a candidate `Config::validate` refuses — a position with no Meshtastic slot in the plan", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write, or the file on disk no longer parses, or `[position]` is written in a shape this endpoint will not rewrite", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
+            "/api/advert",
+            json!({"post": {
+            "summary": "Send an identity advert now instead of on its timer",
+            "description": "The operator's `POST /api/advert` asks the scan loop to put the `[nodeinfo]` and/or `[mc_advertise]` frame on air **now**. It is a parked request, not a live retune: the scan loop owns the radio, and an advert issued from the RX dwell never reaches this chip (fact 32) — only `engine::emit_frame` does standby → frequency → parameters. The body may name `protocol` (`meshcore`, `meshtastic`, `both`; default `both`); an airframe this run never armed is refused with the reason, never silently dropped. A monitor or survey run refuses outright. `sent` and `next_epoch` on `/api/status`'s `identity` block move when the frame leaves.",
+            "requestBody": {"required": false, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "protocol": {"type": "string", "enum": ["meshcore", "meshtastic", "both"], "default": "both", "description": "Which identity to re-broadcast. An omitted body means `both`."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "queued": {"type": "boolean"},
+                    "protocol": {"type": "string"},
+                    "note": {"type": "string"}
+                }})),
+                "400": {"description": "A malformed body, or a `protocol` that is none of the three", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "A monitor or survey run (`code` is the mode) refuses: neither transmits", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
             "/api/config/mqtt",
             json!({"post": {
             "summary": "Edit the MQTT bus: broker, topic root, payload shape, encryption, credentials",

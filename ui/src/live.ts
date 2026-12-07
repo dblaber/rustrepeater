@@ -23,20 +23,22 @@ export const isDecodeKind = (kind: string): boolean => kind.startsWith("dec-");
 /**
  * A frame this radio actually put on the air — which is narrower than the kinds
  * that look like transmitting. `tx` is the on-air receipt (`on air slot … mode=
- * … irq=…`), and `mc-adv`/`nodeinfo` are the two identity broadcasts, logged
- * only on the `Ok` arm of `emit_frame`. The decision lines (`tx-mt`, `tx-mc`,
- * `bridge`) include the ones that decided *not* to send, and the `-err`/
- * `tx-refused` kinds are attempts that failed; neither is a transmit.
+ * … irq=…`), and `mc-adv`/`nodeinfo`/`position` are the three scheduled
+ * broadcasts, logged only on the `Ok` arm of `emit_frame`. The decision lines
+ * (`tx-mt`, `tx-mc`, `bridge`) include the ones that decided *not* to send, and
+ * the `-err`/`tx-refused` kinds are attempts that failed; neither is a
+ * transmit.
  */
 export const isOnAirKind = (kind: string): boolean =>
-  kind === "tx" || kind === "mc-adv" || kind === "nodeinfo";
+  kind === "tx" || kind === "mc-adv" || kind === "nodeinfo" || kind === "position";
 
 /** An attempt that did not become a frame on the air. Never lights a TX lamp. */
 export const isFailureKind = (kind: string): boolean =>
   kind === "tx-refused" ||
   kind === "tx-err" ||
   kind === "mc-adv-err" ||
-  kind === "nodeinfo-err";
+  kind === "nodeinfo-err" ||
+  kind === "position-err";
 
 /**
  * The rows that arrived while this page was listening, oldest first.
@@ -57,7 +59,7 @@ export interface LiveTally {
   heard: number;
   /** `dec-mt` + `dec-mc`: the subset of those that was read. */
   decoded: number;
-  /** `tx` + `mc-adv` + `nodeinfo`: frames that really left. */
+  /** `tx` + `mc-adv` + `nodeinfo` + `position`: frames that really left. */
   onAir: number;
   /** Refused or errored attempts — not transmits. */
   failed: number;

@@ -117,11 +117,12 @@ const PAGE: usize = 256;
 /// The event kinds that mean "this radio put something on the air", and so the
 /// only ones the `tx` topic carries.
 ///
-/// The three here are exactly the kinds the engine hands to [`Shared::push_tx`]
+/// The four here are exactly the kinds the engine hands to [`Shared::push_tx`]
 /// after a burst: `tx` for any frame that went out (a relay, a companion
-/// `ctl send`), `mc-adv` and `nodeinfo` for the two scheduled identity
-/// broadcasts. Failures are excluded (`tx-err`, `tx-refused`, `mc-adv-err`,
-/// `nodeinfo-err`): a feed that counted them as transmits would claim traffic
+/// `ctl send`), `mc-adv`/`nodeinfo`/`position` for the three scheduled
+/// broadcasts a run may arm. Failures are excluded (`tx-err`, `tx-refused`,
+/// `mc-adv-err`, `nodeinfo-err`, `position-err`): a feed that counted them as
+/// transmits would claim traffic
 /// that never left the chip, which is the reason fact 32's `TxReport` exists.
 ///
 /// The two easiest to get wrong are `tx-mt` and `tx-mc`, and the first version of
@@ -134,7 +135,7 @@ const PAGE: usize = 256;
 /// transmit for every frame we chose **not** to send. The dashboard's air row
 /// applies the same rule (`isTx` in `ui/src/components/AirActivity.tsx`), so the
 /// page and the bus answer "what left this radio" with one list.
-const ON_AIR_KINDS: &[&str] = &["tx", "mc-adv", "nodeinfo"];
+const ON_AIR_KINDS: &[&str] = &["tx", "mc-adv", "nodeinfo", "position"];
 
 /// Whether an event kind is an on-air receipt. A function, so the feed's filter
 /// and the test that pins it share one definition.
@@ -2167,8 +2168,8 @@ cr = 5
         assert_eq!(body["radio"], json!("primary"));
         assert_eq!(body["seq"], json!(12));
 
-        // Receipts: the three kinds `push_tx` emits after a burst.
-        assert_eq!(ON_AIR_KINDS, ["tx", "mc-adv", "nodeinfo"]);
+        // Receipts: the four kinds `push_tx` emits after a burst.
+        assert_eq!(ON_AIR_KINDS, ["tx", "mc-adv", "nodeinfo", "position"]);
         for on in ON_AIR_KINDS {
             assert!(is_on_air(on), "{on} is a receipt");
         }
@@ -2183,6 +2184,10 @@ cr = 5
             "tx-refused",
             "mc-adv-err",
             "nodeinfo-err",
+            // The third scheduled branch's failure kind. Emitted as `tx-err` in
+            // the `Ok`-arm's `Err` today *and* as `position-err` when the frame
+            // never got built, so both spellings must stay off the bus.
+            "position-err",
             "tx-mt",
             "tx-mc",
             "bridge",
@@ -2246,6 +2251,7 @@ cr = 5
             short_name: Some("BEN".into()),
             interval_s: 10_800,
             sent: 2,
+            last_epoch: Some(1_749_900_000),
             next_epoch: Some(1_750_000_000),
             slot: Some("longfast-us".into()),
             slot_source: Some("plan".into()),

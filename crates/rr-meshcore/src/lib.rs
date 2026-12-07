@@ -1092,7 +1092,8 @@ pub mod identity {
     use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
     use super::relay::{
-        ADV_NAME_MASK, ADV_TYPE_CHAT, ADV_TYPE_REPEATER, MAX_ADVERT_DATA_SIZE, NODE_ID_LEN,
+        ADV_LATLON_MASK, ADV_NAME_MASK, ADV_TYPE_CHAT, ADV_TYPE_REPEATER, MAX_ADVERT_DATA_SIZE,
+        NODE_ID_LEN,
     };
     use super::{build_flood_frame, PT_ADVERT};
 
@@ -1281,7 +1282,8 @@ pub mod identity {
         Some(base.join("rustrepeater").join("mc-identity.key"))
     }
 
-    /// Encode advert `app_data`: one flags byte, then the name.
+    /// Encode advert `app_data`: one flags byte, then the name — the
+    /// no-position form. [`advert_data_at`] adds MeshCore's lat/lon extension.
     ///
     /// `None` when nothing usable is left of the name, because
     /// `BaseChatMesh::onAdvertRecv` rejects an advert whose data is invalid or
@@ -1289,6 +1291,41 @@ pub mod identity {
     /// the char filter is `AdvertDataHelpers::isValidName`, which the client
     /// apps enforce too (`[] \ : , ? *` are reserved by their own syntax).
     pub fn advert_data(name: &str, repeater: bool) -> Option<Vec<u8>> {
+        advert_data_at(name, repeater, None)
+    }
+
+    /// app_data with MeshCore's own lat/lon extension: `flags|lat|lon|name`.
+    ///
+    /// `latlon` is a deg*1e6 int32 pair, exactly AdvertDataBuilder's
+    /// `_lat = lat * 1E6` / `_lon = lon * 1E6` (`AdvertDataHelpers.h:29-30`);
+    /// it is written as two little-endian int32s, which is what `memcpy` of an
+    /// `int32_t` produces on this host and what
+    /// [`crate::relay::parse_advert_data`] reads back with `i32::from_le_bytes`.
+    /// Name bytes are truncated on a UTF-8 boundary to whatever the 32-byte
+    /// budget leaves (31 minus 8 when a position is present), because upstream
+    /// clamps app_data to MAX_ADVERT_DATA_SIZE (`AdvertDataHelpers.cpp:20-26`
+    /// and `MeshCore.h:12`). Returns `None` when it cannot produce at least the
+    /// flags byte or an empty name, as [`advert_data`] does.
+    ///
+    /// Order and flag bits are `AdvertDataBuilder::encodeTo` verbatim:
+    /// `app_data[0] = _type`, then `ADV_LATLON_MASK` 0x10 with lat before lon,
+    /// then `ADV_NAME_MASK` 0x80 with the name in the remainder
+    /// (`AdvertDataHelpers.cpp:4-29`; masks at `AdvertDataHelpers.h:14-17`).
+    /// The two feature bits (0x20/0x40) are FUTURE upstream and stay unset, as
+    /// the builder leaves `_extra1`/`_extra2` zero (`AdvertDataHelpers.h:24-25`,
+    /// `AdvertDataHelpers.cpp:12-19`).
+    ///
+    /// There is **no altitude in a MeshCore advert**: the firmware's own
+    /// position advert is `createSelfAdvert(name, lat, lon)`
+    /// (`BaseChatMesh.cpp:32-41`) and `CommonCLI::buildAdvertData` builds from
+    /// node name + lat + lon only (`CommonCLI.cpp:170-181`). `SensorManager`
+    /// does track `node_altitude`, but no advert encoder carries it, so there
+    /// is no field here to fill.
+    pub fn advert_data_at(
+        name: &str,
+        repeater: bool,
+        latlon: Option<(i32, i32)>,
+    ) -> Option<Vec<u8>> {
         let clean: String = name
             .chars()
             .filter(|c| !matches!(c, '[' | ']' | '\\' | ':' | ',' | '?' | '*'))
@@ -1297,24 +1334,38 @@ pub mod identity {
         if clean.is_empty() {
             return None;
         }
+        // The name shares MAX_ADVERT_DATA_SIZE with the flags byte and, when a
+        // position is present, with the two int32s that precede it — upstream
+        // hands `validUtf8PrefixLength` the same shrinking budget
+        // (`AdvertDataHelpers.cpp:21`, `UTF8Helpers.h:12-54`).
+        let budget = MAX_ADVERT_DATA_SIZE - 1 - if latlon.is_some() { 8 } else { 0 };
         // Truncate on a character boundary: MeshCore uses
         // `validUtf8PrefixLength` for exactly this, and a split codepoint would
         // reach the peer as U+FFFD in the middle of a node name.
         let mut bytes = clean.as_bytes();
-        while bytes.len() > MAX_NAME_LEN {
-            let mut end = MAX_NAME_LEN;
+        while bytes.len() > budget {
+            let mut end = budget;
             while end > 0 && bytes[end] & 0xC0 == 0x80 {
                 end -= 1;
             }
             bytes = &bytes[..end];
         }
-        let mut out = Vec::with_capacity(1 + bytes.len());
         let typ = if repeater {
             ADV_TYPE_REPEATER
         } else {
             ADV_TYPE_CHAT
         };
-        out.push(typ | ADV_NAME_MASK);
+        let mut out = Vec::with_capacity(1 + bytes.len() + if latlon.is_some() { 8 } else { 0 });
+        // flags: type | latlon? | name (`AdvertDataHelpers.cpp:5-23`).
+        let mut flags = typ | ADV_NAME_MASK;
+        if latlon.is_some() {
+            flags |= ADV_LATLON_MASK;
+        }
+        out.push(flags);
+        if let Some((lat, lon)) = latlon {
+            out.extend_from_slice(&lat.to_le_bytes());
+            out.extend_from_slice(&lon.to_le_bytes());
+        }
         out.extend_from_slice(bytes);
         Some(out)
     }
@@ -1323,7 +1374,21 @@ pub mod identity {
     /// advert. Header byte `0x11` — `PAYLOAD_TYPE_ADVERT << 2 | ROUTE_FLOOD` —
     /// which is what the repeaters on this net put on air.
     pub fn advert_frame(keys: &Keys, timestamp: u32, name: &str) -> Option<Vec<u8>> {
-        let data = advert_data(name, true)?;
+        advert_frame_at(keys, timestamp, name, None)
+    }
+
+    /// [`advert_frame`] with MeshCore's lat/lon extension in the signed
+    /// app_data — `latlon` is the deg*1e6 int32 pair described on
+    /// [`advert_data_at`]. The position is inside the signature, so a peer that
+    /// accepts the advert has proved the coordinates too, not just the name
+    /// (`Mesh::onRecvPacket` verifies before `onAdvertRecv`).
+    pub fn advert_frame_at(
+        keys: &Keys,
+        timestamp: u32,
+        name: &str,
+        latlon: Option<(i32, i32)>,
+    ) -> Option<Vec<u8>> {
+        let data = advert_data_at(name, true, latlon)?;
         Some(build_flood_frame(PT_ADVERT, &keys.advert(timestamp, &data)))
     }
 
@@ -1512,6 +1577,122 @@ pub mod identity {
                 &frame[2 + ADVERT_DATA_OFF..],
                 &frame[2 + 36..2 + ADVERT_DATA_OFF]
             ));
+        }
+
+        /// A repeater advert that carries a position: flags 0x92 =
+        /// repeater(2) | latlon(0x10) | name(0x80), then lat, lon, then the name
+        /// (`AdvertDataHelpers.cpp:5-26`). 0x92 is also the first byte of the
+        /// live Corruptedstack fixture's app_data, whose name is exactly the 23
+        /// bytes this budget allows.
+        #[test]
+        fn advert_data_at_encodes_flags_lat_lon_name() {
+            let d = advert_data_at("rep", true, Some((37_123_456, -122_123_456))).unwrap();
+            assert_eq!(d[0], 0x92, "2 | ADV_LATLON_MASK | ADV_NAME_MASK");
+            // 37123456 = 0x02367580, -122123456 = 0xF8B88B40, both little-endian.
+            assert_eq!(
+                d,
+                vec![
+                    0x92, 0x80, 0x75, 0x36, 0x02, // flags + lat (LE)
+                    0x40, 0x8b, 0xb8, 0xf8, // lon (LE)
+                    b'r', b'e', b'p', // name, no terminator
+                ],
+                "flags|lat|lon|name, 12 bytes"
+            );
+            let p = crate::relay::parse_advert_data(&d).unwrap();
+            assert_eq!(p.adv_type, ADV_TYPE_REPEATER);
+            assert_eq!(p.name.as_deref(), Some("rep"));
+            assert_eq!(p.lat, Some(37_123_456));
+            assert_eq!(p.lon, Some(-122_123_456));
+        }
+
+        #[test]
+        fn advert_data_is_advert_data_at_without_a_position() {
+            for name in ["rustrepeater", "🦊 Corruptedstack Rep"] {
+                let plain = advert_data(name, true).unwrap();
+                let same = advert_data_at(name, true, None).unwrap();
+                assert_eq!(plain, same, "advert_data is the None delegation");
+                assert_eq!(plain[0], 0x82, "no 0x10 bit without coordinates");
+                assert_eq!(
+                    plain[0] & ADV_LATLON_MASK,
+                    0,
+                    "a peer must not read 8 bytes of name as a position"
+                );
+            }
+        }
+
+        #[test]
+        fn a_position_shrinks_the_name_budget_to_23_bytes() {
+            // MAX_ADVERT_DATA_SIZE - flags - lat - lon (`MeshCore.h:12`,
+            // `AdvertDataHelpers.cpp:20-26`).
+            let long = "r".repeat(40);
+            let d = advert_data_at(&long, true, Some((37_123_456, -122_123_456))).unwrap();
+            assert_eq!(d.len(), MAX_ADVERT_DATA_SIZE, "clamped to 32");
+            assert_eq!(&d[9..], vec![b'r'; 23].as_slice(), "23 name bytes");
+            let p = crate::relay::parse_advert_data(&d).unwrap();
+            assert_eq!(p.lat, Some(37_123_456), "position precedes the name");
+            assert_eq!(p.lon, Some(-122_123_456));
+            assert_eq!(p.name.as_deref().unwrap().len(), 23);
+
+            // Multi-byte codepoints: the cut lands on a boundary, never mid-
+            // codepoint (`validUtf8PrefixLength`, UTF8Helpers.h:12-54).
+            let foxes = "🦊".repeat(20);
+            let d = advert_data_at(&foxes, true, Some((1, -1))).unwrap();
+            assert!(d.len() <= MAX_ADVERT_DATA_SIZE);
+            assert_eq!(d.len(), 9 + 20, "5 whole foxes fit in the 23-byte budget");
+            let name = crate::relay::parse_advert_data(&d).unwrap().name.unwrap();
+            assert!(
+                !name.ends_with('\u{FFFD}'),
+                "truncation split a codepoint: {name:?}"
+            );
+            assert!(name.chars().all(|c| c == '🦊'));
+        }
+
+        #[test]
+        fn a_position_does_not_rescue_an_empty_name() {
+            assert!(advert_data_at("", true, Some((0, 0))).is_none());
+            assert!(advert_data_at("[]:*?,", true, Some((0, 0))).is_none());
+        }
+
+        #[test]
+        fn a_position_survives_the_whole_advert_payload() {
+            let latlon = Some((37_123_456, -122_123_456));
+            let data = advert_data_at("rustrepeater", true, latlon).unwrap();
+            let blob = crate::relay::build_advert([0x42; 32], 1_795_600_000, &data);
+            let a = parse_advert(&blob).expect("advert");
+            assert_eq!(a.adv_type, ADV_TYPE_REPEATER);
+            assert_eq!(a.name.as_deref(), Some("rustrepeater"));
+            assert_eq!(a.lat, Some(37_123_456));
+            assert_eq!(a.lon, Some(-122_123_456));
+        }
+
+        #[test]
+        fn advert_frame_at_signs_the_position() {
+            let keys = Keys::from_seed([7u8; SEED_LEN]);
+            let latlon = Some((37_123_456, -122_123_456));
+            let ts = 1_795_600_000;
+            let frame = advert_frame_at(&keys, ts, "rustrepeater", latlon).unwrap();
+            assert_eq!(frame[0], 0x11, "ADVERT << 2 | FLOOD");
+            let adv = parse_advert(&frame[2..]).unwrap();
+            assert_eq!(adv.lat, Some(37_123_456));
+            assert_eq!(adv.lon, Some(-122_123_456));
+            // The coordinates are inside the signed region, so accepting the
+            // advert proves them too.
+            assert!(verify(
+                &adv.pubkey,
+                adv.timestamp,
+                &frame[2 + ADVERT_DATA_OFF..],
+                &frame[2 + 36..2 + ADVERT_DATA_OFF]
+            ));
+            assert_eq!(
+                frame,
+                advert_frame_at(&keys, ts, "rustrepeater", latlon).unwrap(),
+                "deterministic from the seed"
+            );
+            assert_ne!(
+                frame,
+                advert_frame(&keys, ts, "rustrepeater").unwrap(),
+                "a position changes the signed bytes"
+            );
         }
     }
 }

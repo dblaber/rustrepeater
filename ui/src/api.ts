@@ -306,6 +306,25 @@ export interface MqttWriteResult {
   effective: { meshtastic: BusNow; meshcore: BusNow };
 }
 
+/** `effective.position` — the file's `[position]` table, with the values the
+ * daemon derives from it. Coordinates are degrees, which is a unit, not text
+ * the page formats itself. */
+export interface PositionFileView {
+  enabled: boolean;
+  lat: number | null;
+  lon: number | null;
+  alt_m: number | null;
+  interval_s: number;
+  /** The interval actually on air: max(configured, 21960 s). */
+  effective_interval_s: number;
+  interval_floor_s: number;
+  precision_bits: number;
+  slot: string | null;
+  slot_resolved: string | null;
+  fixed: boolean;
+  meshcore_note: string;
+}
+
 export interface Effective {
   device: { name: string; node_id: string | null };
   radios: string[];
@@ -349,6 +368,10 @@ export interface Effective {
   /** The Meshtastic twin of `mc_advertise`: `[nodeinfo]`, the signed `User`
    * broadcast. Optional because a daemon older than that table omits it. */
   nodeinfo?: NodeInfoView | null;
+  /** `[position]`, as the file states it plus what the daemon derives: the pair
+   * in degrees, the interval that actually goes on air and the slot it leaves
+   * from. Optional because an older daemon omits the table entirely. */
+  position?: PositionFileView | null;
   bridge: {
     enabled: boolean;
     mt_shift: boolean;
@@ -1228,6 +1251,9 @@ export interface IdentitySide {
   interval_s: number;
   /** Broadcasts put on air, counted across restarts. */
   sent: number;
+  /** Unix second the last one went out; null before the first (and after a
+   * restart, because the schedule — not a wall-clock stamp — is what persisted). */
+  last_epoch: number | null;
   /** Unix second the next is due; null when nothing is scheduled. */
   next_epoch: number | null;
   slot: string | null;
@@ -1251,6 +1277,37 @@ export interface IdentitySide {
 export interface IdentityView {
   meshtastic: IdentitySide;
   meshcore: IdentitySide;
+  /** The fixed position this run publishes, or null when `[position]` is off.
+   * Null is "off", never "all zeroes" — 0,0 is a marker in the Gulf of Guinea
+   * and a claim the daemon never made. */
+  position?: PositionSide | null;
+}
+
+/** `[position]` as the engine reports it: the coordinates it broadcasts, in two
+ * units, the timer, and whether the frame carries a signature. */
+export interface PositionSide {
+  enabled: boolean;
+  armed: boolean;
+  /** Degrees — what a map plots. */
+  lat: number | null;
+  lon: number | null;
+  /** Meshtastic's own units (deg × 1e7): the bytes the frame carries. */
+  lat_i: number | null;
+  lon_i: number | null;
+  /** Metres MSL. Meshtastic only — a MeshCore advert has no altitude field. */
+  alt_m: number | null;
+  precision_bits: number;
+  /** The interval actually on air: max(configured, 21960). */
+  interval_s: number;
+  sent: number | null;
+  last_epoch: number | null;
+  next_epoch: number | null;
+  slot: string | null;
+  signed: boolean;
+  /** The same pair inside the MeshCore advert, in deg × 1e6 — a different
+   * number from `lat_i`, deliberately served from one source. */
+  meshcore: { lat_e6: number; lon_e6: number; note: string } | null;
+  note: string | null;
 }
 
 /** The `set` fields of `POST /api/config/adverts`. */
@@ -1362,6 +1419,49 @@ export async function postNodeInfoWrite(
  * curl and deliberately not rendered by the dashboard, which must not paint server
  * text that contains the key line.
  */
+/**
+ * `POST /api/advert` — send the identity frame now instead of on its timer.
+ * A parked request: the scan loop transmits between dwells, so the answer is
+ * "queued", not "sent". A monitor/survey run refuses (409) and says so.
+ */
+export async function postAdvert(
+  token: string | null,
+  protocol: "meshcore" | "meshtastic" | "both" = "both",
+): Promise<{ queued: boolean; protocol: string; note: string }> {
+  const parsed = await raw("/api/advert", {
+    method: "POST",
+    body: JSON.stringify({ protocol }),
+  }, token);
+  return unwrap(parsed) as { queued: boolean; protocol: string; note: string };
+}
+
+/** The `set` fields of `POST /api/config/position`. */
+export interface PositionSet {
+  enabled?: boolean;
+  lat?: number;
+  lon?: number;
+  alt_m?: number;
+  interval_s?: number;
+  precision_bits?: number;
+  slot?: string;
+}
+
+/** The body of `POST /api/config/position`. `lat`/`lon` go together, and a
+ * `set` that moves either one carries both — the server refuses half a pair. */
+export type PositionWrite = PositionSet & { action?: "set" | "enable" | "disable" };
+
+/** `POST /api/config/position` — write the fixed position. */
+export async function postPosition(
+  token: string | null,
+  body: PositionWrite,
+): Promise<IdentityWriteResult> {
+  const parsed = await raw("/api/config/position", {
+    method: "POST",
+    body: JSON.stringify(body),
+  }, token);
+  return unwrap(parsed) as IdentityWriteResult;
+}
+
 export async function postMqtt(token: string | null, body: MqttWrite): Promise<MqttWriteResult> {
   const parsed = await raw(
     "/api/config/mqtt",

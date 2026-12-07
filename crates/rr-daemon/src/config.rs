@@ -60,6 +60,13 @@ pub struct Config {
     /// [`McAdvertise`]).
     #[serde(default)]
     pub mc_advertise: McAdvertise,
+    /// A **fixed position**: coordinates an operator typed in, published as a
+    /// Meshtastic `POSITION_APP` frame on a timer, and folded into the signed
+    /// MeshCore advert. Off by default — a repeater that publishes a location is
+    /// making a claim about where it is, and only the operator can decide that
+    /// claim is wanted.
+    #[serde(default)]
+    pub position: FixedPosition,
     /// Companion socket (disabled when absent).
     #[serde(default)]
     pub server: ServerConf,
@@ -1167,6 +1174,145 @@ impl NodeInfo {
     }
 }
 
+/// A **fixed position** — where this radio says it is (`[position]`).
+///
+/// Three things about this are not this project's choices, and each one is why
+/// the table looks the way it does:
+///
+/// * **One source of truth, two airframes.** `lat`/`lon`/`alt_m` are degrees and
+///   metres, and the two protocols' units differ by three orders of magnitude
+///   (Meshtastic `latitude_i` is deg×1e-7, a MeshCore advert's `lat` is
+///   deg×1e-6). Storing degrees means the conversion lives at exactly two
+///   places — [`rr_meshtastic::position`] and
+///   [`rr_meshcore::identity::advert_data_at`]'s caller — instead of in a config
+///   file a human types into.
+/// * **The cadence is firmware's, not a preference.** `interval_s` defaults to
+///   `default_broadcast_interval_secs` — 3600 s on a client, 12 h on a router
+///   (`references/firmware/src/mesh/Default.h:20`) — and a *stationary* position
+///   is floored at `default_position_stationary_broadcast_secs` = 21 960 s, i.e.
+///   the 6 h dedup window plus one tick (`Default.h:26-28`,
+///   `TrafficManagementModule.h:201`). Firmware does not reject a smaller
+///   configured value — `PositionModule::runOnce` raises the *effective* interval
+///   to that floor whenever `fixed_position` is set
+///   (`PositionModule.cpp:589-598`), so a fixed position simply never talks more
+///   often than every 6.1 h. [`Self::effective_interval_s`] is that number.
+/// * **MeshCore carries no altitude.** `AdvertDataBuilder` encodes lat and lon
+///   and nothing else (`AdvertDataHelpers.h:29-30`), so `alt_m` reaches the
+///   Meshtastic frame only. That asymmetry is real firmware, not a bug here, and
+///   the API says so rather than showing a field that never leaves.
+///
+/// `precision_bits` is firmware's privacy knob (`PositionPrecision.cpp:9-33`):
+/// 32 is the exact fix, 15 the cap a publicly-decryptable channel may carry
+/// (`MAX_POSITION_PRECISION_PUBLIC_KEY`), and 0 means "send no position at all".
+/// The default, 32, is what a private channel allows; the daemon clamps it per
+/// channel rather than refusing a value the operator asked for.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FixedPosition {
+    /// Publish on the Meshtastic slot's timer. Off leaves the rest of the table
+    /// inert instead of half-armed.
+    pub enabled: bool,
+    /// Latitude in degrees, −90..90. `None` is "no position", never `0,0` —
+    /// Null Island is a real place in the Gulf of Guinea and a marker there is
+    /// indistinguishable from a parse bug (`crate::neighbours::Position::new`).
+    pub lat: Option<f64>,
+    /// Longitude in degrees, −180..180.
+    pub lon: Option<f64>,
+    /// Metres above mean sea level. Meshtastic only: a MeshCore advert has no
+    /// field for it (`BaseChatMesh.cpp:32-41`).
+    pub alt_m: Option<i32>,
+    /// Seconds between broadcasts. The default is firmware's own
+    /// (`Default.h:20`: 3600 client / 43200 router), floored for a stationary
+    /// position at 21 960 s.
+    pub interval_s: u64,
+    /// Bits of coordinate precision to keep; 32 is exact, 15 the public-channel
+    /// cap, 0 means send nothing.
+    pub precision_bits: u32,
+    /// Slot to leave from. `None` is the plan's own Meshtastic egress, and the
+    /// MeshCore half is always the plan's MeshCore slot, because the advert is
+    /// built there (`[mc_advertise]`).
+    pub slot: Option<String>,
+}
+
+impl Default for FixedPosition {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lat: None,
+            lon: None,
+            alt_m: None,
+            // `default_broadcast_interval_secs` at COMPATIBLE policy, client
+            // role: Default.h:20.
+            interval_s: 3600,
+            // Full precision. The channel clamp is applied where the channel is
+            // known, not here.
+            precision_bits: 32,
+            slot: None,
+        }
+    }
+}
+
+/// The floor for a **stationary** position broadcast. A fixed position never
+/// moves, so this is what firmware's own effective-interval raise produces
+/// (`PositionModule.cpp:589-598`): `max(position_broadcast_secs, floor)`. Below
+/// it, receivers dedup the frame away and the airtime is wasted.
+///
+/// `default_position_stationary_broadcast_secs` is the dedup window
+/// `default_traffic_mgmt_position_min_interval_secs` (6 h, `Default.h:46`) plus
+/// one `kPosTimeTickMs` tick (6 min, `TrafficManagementModule.h:201`), which
+/// `Default.h:26-28` spells out and a `static_assert`
+/// (`TrafficManagementModule.cpp:1328-1330`) keeps honest.
+pub const POSITION_STATIONARY_FLOOR_S: u64 = 6 * 3600 + 6 * 60;
+impl FixedPosition {
+    /// The `(lat_i, lon_i)` pair in Meshtastic's deg×1e7 units, or the reason
+    /// there is no position. Both halves are required together: half a
+    /// coordinate is not a place.
+    pub fn lat_lon_i(&self) -> Option<(i32, i32)> {
+        let lat = rr_meshtastic::position::lat_from_deg(self.lat?)?;
+        let lon = rr_meshtastic::position::lon_from_deg(self.lon?)?;
+        Some((lat, lon))
+    }
+
+    /// The pair in MeshCore's deg×1e6 units, which is a different scale and so a
+    /// different conversion — the reason [`Self::lat_lon_i`] cannot be reused.
+    ///
+    /// A MeshCore advert has no altitude, so this returns only the pair.
+    pub fn lat_lon_e6(&self) -> Option<(i32, i32)> {
+        let scale = |deg: f64, bound: f64| -> Option<i32> {
+            if !deg.is_finite() || !(-bound..=bound).contains(&deg) {
+                return None;
+            }
+            let v = (deg * 1e6).round();
+            (f64::from(i32::MIN)..=f64::from(i32::MAX))
+                .contains(&v)
+                .then_some(v as i32)
+        };
+        Some((scale(self.lat?, 90.0)?, scale(self.lon?, 180.0)?))
+    }
+
+    /// The precision actually applied on `is_public` air: firmware clamps a
+    /// publicly-decryptable channel to 15 bits (`PositionPrecision.h:11`,
+    /// `PositionPrecision.cpp:26-33`), because any listener can read it.
+    pub fn precision_for(&self, is_public: bool) -> u32 {
+        rr_meshtastic::position::clamp_for_channel(self.precision_bits, is_public)
+    }
+
+    /// The slot this fires on: the named one, else the first Meshtastic slot.
+    pub fn slot_of(&self, cfg: &Config) -> Option<usize> {
+        match self.slot.as_deref() {
+            Some(want) => cfg.slot_index_named(want),
+            None => cfg.mt_egress_slot(),
+        }
+    }
+
+    /// The interval this run would use if it armed now: the configured value,
+    /// lifted to the stationary floor. `interval_s` is what the file says; this
+    /// is what goes on air, and it is the raise `PositionModule::runOnce` makes
+    /// (`PositionModule.cpp:589-598`) rather than a filter this daemon invents.
+    pub fn effective_interval_s(&self) -> u64 {
+        self.interval_s.max(POSITION_STATIONARY_FLOOR_S)
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McChannel {
@@ -3042,6 +3188,105 @@ impl Config {
                 }
             }
         }
+        // `[position]`: a fixed position an operator typed in. Every rule here is
+        // firmware's own, applied on the way in rather than discovered on the air.
+        if self.position.enabled {
+            let (Some(lat), Some(lon)) = (self.position.lat, self.position.lon) else {
+                anyhow::bail!(
+                    "[position] enabled but lat/lon are not both set: a fixed position is \
+                     those two numbers together, and a broadcast of half of one is not a \
+                     place on earth. Set both (`lat = 37.77`, `lon = -122.42`) or clear \
+                     enabled"
+                );
+            };
+            anyhow::ensure!(
+                (-90.0..=90.0).contains(&lat),
+                "[position] lat {lat} is outside -90..=90 degrees"
+            );
+            anyhow::ensure!(
+                (-180.0..=180.0).contains(&lon),
+                "[position] lon {lon} is outside -180..=180 degrees"
+            );
+            // `0,0` is refused, not rounded away. It is firmware's all-zero "no
+            // position" and it is open water in the Gulf of Guinea, so a marker
+            // there looks like a real place (see `neighbours::Position::new`).
+            anyhow::ensure!(
+                !(lat == 0.0 && lon == 0.0),
+                "[position] lat/lon are both 0, which is firmware's all-zero \"no \
+                 position\" (Null Island, not a fix). Put in the real coordinates or \
+                 disable the table"
+            );
+            // The table has to exist on the air it claims. A MeshCore slot cannot
+            // carry a Meshtastic `POSITION_APP` frame — different sync word, so
+            // nobody on that air receives it (fact 30 pointed at TX).
+            if self.scan_plan().iter().all(|s| s.protocol != "meshtastic") {
+                anyhow::bail!(
+                    "[position] enabled but no slot has protocol = \"meshtastic\": a \
+                     POSITION_APP frame is Meshtastic air, and a MeshCore slot would put \
+                     it on a sync word no Meshtastic node receives"
+                );
+            }
+            let slot = match &self.position.slot {
+                Some(want) => self.slot_index_named(want),
+                None => self.mt_egress_slot(),
+            };
+            let Some(idx) = slot else {
+                anyhow::bail!(
+                    "[position] slot {:?} is not a slot in the plan (known: {})",
+                    self.position.slot.as_deref().unwrap_or(""),
+                    self.scan_plan()
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            anyhow::ensure!(
+                self.scan_plan()[idx].protocol == "meshtastic",
+                "[position] slot {:?} is {} air: a POSITION_APP frame there leaves on that \
+                 slot's sync word, which no Meshtastic node receives",
+                self.scan_plan()[idx].name,
+                self.scan_plan()[idx].protocol
+            );
+            // The precision is what peers keep, so it is clamped the way firmware
+            // clamps it rather than stored as written: 1 is legal (firmware's
+            // minimum), 0 means "send nothing" and has no meaning for a table
+            // that exists to send, and anything above 32 is the same as 32.
+            anyhow::ensure!(
+                (1..=32).contains(&self.position.precision_bits),
+                "[position] precision_bits {} is outside 1..=32 (32 = exact, 15 = the cap \
+                 on a public channel, 0 would mean \"send no position\" and is not a value \
+                 this table can mean)",
+                self.position.precision_bits
+            );
+            // The interval floor is a floor, not a filter: firmware raises a
+            // stationary broadcast to 6 h + one dedup tick rather than refusing a
+            // smaller configured one (`PositionModule.cpp:589-598`), so this
+            // daemon applies the same lift in [`FixedPosition::effective_interval_s`]
+            // and refuses only an interval that cannot be honoured at all.
+            anyhow::ensure!(
+                self.position.interval_s > 0,
+                "[position] interval_s must be > 0 (a stationary position is raised to {} \
+                 s regardless)",
+                POSITION_STATIONARY_FLOOR_S
+            );
+            // A Meshtastic position frame is encrypted with the same channel every
+            // other Meshtastic send uses. Without one and without the built-in
+            // LongFast row there is no hash to put in the header.
+            match &self.channel {
+                None if self.relay.default_channel => {}
+                None => anyhow::bail!(
+                    "[position] enabled but there is no Meshtastic channel to sign with: \
+                     the file has no [channel] and [relay] default_channel is false. Add a \
+                     `[channel]` row or leave default_channel = true to arm firmware's own \
+                     LongFast channel"
+                ),
+                Some(ch) => {
+                    ch.key()?;
+                }
+            }
+        }
+
         // `[mqtt]` is checked the way `[web]` is: a table that is on has to be
         // coherent *before* the run starts, because the alternative is a
         // publisher thread that fails once a minute against a broker it was

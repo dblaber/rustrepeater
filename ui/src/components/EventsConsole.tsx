@@ -22,13 +22,14 @@ import "../styles/events.css";
  * are per group, so fourteen kinds stay four controls.
  *
  * `id` is the identity group on purpose: a MeshCore advert and a signed
- * Meshtastic nodeinfo are the two broadcasts that carry *this* node, and both
- * have an `-err` kind that is an attempt, not a transmit.
+ * Meshtastic nodeinfo are the two identification broadcasts that carry *this*
+ * node — and `position` rides beside them — and each has an `-err` kind that is
+ * an attempt, not a transmit.
  */
 const KIND_GROUPS: Array<{ label: string; kinds: string[] }> = [
   { label: "rx", kinds: ["rx-mt", "rx-mc", "dec-mt", "dec-mc"] },
   { label: "tx", kinds: ["tx", "tx-mt", "tx-mc", "tx-refused", "tx-err"] },
-  { label: "id", kinds: ["mc-adv", "mc-adv-err", "nodeinfo", "nodeinfo-err"] },
+  { label: "id", kinds: ["mc-adv", "mc-adv-err", "nodeinfo", "nodeinfo-err", "position", "position-err"] },
   { label: "phy", kinds: ["phy"] },
 ];
 const KIND_GROUP = new Map(KIND_GROUPS.flatMap((g) => g.kinds.map((k) => [k, g.label])));

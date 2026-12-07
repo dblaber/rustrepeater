@@ -71,6 +71,10 @@ pub(crate) struct Advertiser {
     next_epoch_at: Option<u64>,
     last_ts: u32,
     sent: u64,
+    /// Unix second the last advert actually left. `None` until the first one
+    /// goes out; a restart does not invent one from the state file, because the
+    /// state file holds the schedule, not a wall-clock send stamp.
+    last_epoch: Option<u64>,
     now_epoch: u64,
 }
 
@@ -86,7 +90,18 @@ impl Advertiser {
         }
         let name = conf.advertised_name()?.to_string();
         let repeater = conf.is_repeater();
-        let data = identity::advert_data(&name, repeater)
+        // The fixed position, when one is armed, travels **inside this advert's
+        // signed app_data** — MeshCore has no position packet, so this is the
+        // only MeshCore frame that can carry coordinates (`createSelfAdvert(name,
+        // lat, lon)`, BaseChatMesh.cpp:32-41). Degrees*1e6 is the scale upstream
+        // writes (`AdvertDataHelpers.h:29-30`), and the pair is `None` when the
+        // table is off, which the encoder reads as the no-position form.
+        let latlon = if cfg.position.enabled {
+            cfg.position.lat_lon_e6()
+        } else {
+            None
+        };
+        let data = identity::advert_data_at(&name, repeater, latlon)
             .context("[mc_advertise] name has no usable characters")?;
 
         let plan = cfg.scan_plan();
@@ -135,6 +150,7 @@ impl Advertiser {
             next_epoch_at: (rest.next_epoch > now_epoch).then_some(rest.next_epoch),
             last_ts: rest.last_ts,
             sent: rest.sent,
+            last_epoch: None,
             now_epoch,
         }))
     }
@@ -157,6 +173,11 @@ impl Advertiser {
 
     pub fn last_ts(&self) -> u32 {
         self.last_ts
+    }
+
+    /// Unix second the last advert went out, or `None` before the first.
+    pub fn last_epoch(&self) -> Option<u64> {
+        self.last_epoch
     }
 
     /// Unix second the next advert is due, for `ctl status` and the state file.
@@ -235,6 +256,7 @@ impl Advertiser {
     /// transmit must not turn into a TX retry loop on a live net.
     pub fn note_sent(&mut self) {
         self.sent += 1;
+        self.last_epoch = Some(crate::state::unix_now());
     }
 }
 

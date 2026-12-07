@@ -1559,6 +1559,64 @@ pub struct IdentityView {
     pub meshtastic: IdentitySide,
     /// `[mc_advertise]`: the signed MeshCore advert.
     pub meshcore: IdentitySide,
+    /// `[position]`: the fixed position, or `None` when the table is off.
+    /// `Option` because an off table is not an empty one: a page must be able
+    /// to say "off" without inventing a pair of zeroes, which would be a marker
+    /// in the Gulf of Guinea.
+    #[serde(default)]
+    pub position: Option<PositionSide>,
+}
+
+/// The **fixed position** this run publishes, in the units a page plots in.
+///
+/// Two coordinate scales travel with it on purpose. `lat`/`lon` are degrees,
+/// which is what `/map` plots; `lat_i`/`lon_i` are Meshtastic's deg×1e7, which
+/// is what the frame's bytes hold. The MeshCore pair is deg×1e6 and lives one
+/// level down in [`McPosition`], because it is a *different number* — showing
+/// one scale for both is the class of bug that puts a marker 100 km off.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PositionSide {
+    pub enabled: bool,
+    pub armed: bool,
+    /// Degrees. `None` when the table is off or the pair did not encode.
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    /// The Meshtastic frame's own units (deg×1e7), served beside the degrees so
+    /// a client can compare what it plots against the bytes on air.
+    pub lat_i: Option<i32>,
+    pub lon_i: Option<i32>,
+    /// Metres MSL. Meshtastic only — MeshCore has no altitude field.
+    pub alt_m: Option<i32>,
+    /// The precision firmware applies on this run's channel (clamped to 15 on a
+    /// public channel).
+    pub precision_bits: u32,
+    /// The interval actually on air: `max(configured, 21 960 s)`.
+    pub interval_s: u64,
+    pub sent: Option<u64>,
+    /// Unix second the last one went out, or `None` before the first.
+    pub last_epoch: Option<u64>,
+    /// Unix second the next is due.
+    pub next_epoch: Option<u64>,
+    pub slot: Option<String>,
+    /// Whether the frame carries a signature — firmware signs every position it
+    /// originates under BALANCED/STRICT (`Router.cpp:1247-1253`).
+    pub signed: bool,
+    /// The MeshCore advert's copy of the same coordinates, when one is armed.
+    pub meshcore: Option<McPosition>,
+    /// Why a field the page would otherwise show as a number is absent.
+    pub note: Option<String>,
+}
+
+/// The coordinates a MeshCore advert carries, in *that* airframe's scale.
+///
+/// `lat_e6`/`lon_e6` are deg×1e6 (`AdvertDataHelpers.h:29-30`), which is a
+/// different number from Meshtastic's deg×1e7. There is no altitude here because
+/// MeshCore does not carry one — the field would be a lie.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct McPosition {
+    pub lat_e6: i32,
+    pub lon_e6: i32,
+    pub note: String,
 }
 
 /// One airframe's identity. Fields are `Option` because a table that is off, or
@@ -1579,6 +1637,11 @@ pub struct IdentitySide {
     pub interval_s: u64,
     /// Broadcasts this run has put on air (across restarts: restored).
     pub sent: u64,
+    /// Unix second the **last** one was put on air. `None` before the first, and
+    /// never `0` — an unknown last time is absent, not the Unix epoch. Paired
+    /// with `next_epoch` it is the two ends of the schedule an operator reads:
+    /// "sent 40 min ago · next in 5 h 51 m".
+    pub last_epoch: Option<u64>,
     /// Unix second the next one is due.
     pub next_epoch: Option<u64>,
     /// Name of the slot it leaves on.
@@ -1940,6 +2003,10 @@ pub struct Shared {
     bus_publishes_mc: AtomicU64,
     duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
+    /// The operator's `POST /api/advert`: send the identity frame now rather than
+    /// on its timer. A parked request for the same reason as `tx_req` — the scan
+    /// loop owns the radio, and only `emit_frame` reaches the air (fact 32).
+    advert_req: Mutex<Option<String>>,
     /// The TX-capable channel rows the scan loop armed at startup, for the
     /// `/tx` form and for validating `send`'s `channel`. Pushed by the engine,
     /// read by both transports — the same rule as every other view here: the
@@ -2741,6 +2808,36 @@ impl Shared {
         self.tx_req.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
+    /// Park an **on-demand identity advert**: the operator's `POST /api/advert`
+    /// asks for the scheduled frame *now* instead of at its next timer.
+    ///
+    /// It is a parked request, not a function call, for the same reason `send`
+    /// and `shutdown` are: the scan loop owns the radio, and an advert must leave
+    /// through `engine::emit_frame` — standby → frequency → parameters (fact 32)
+    /// — which only the loop can do. `value` is `"meshcore"`, `"meshtastic"` or
+    /// `"both"`; the loop resolves which schedulers it has and refuses the ones
+    /// it does not.
+    pub fn park_advert(&self, which: &str) {
+        *self.advert_req.lock().unwrap_or_else(|p| p.into_inner()) = Some(which.to_string());
+    }
+
+    /// Consume the parked advert request, if any. One shot: an advert that is
+    /// asked for twice is two frames only if it is asked twice.
+    pub fn take_advert(&self) -> Option<String> {
+        self.advert_req
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// What this run can send right now, for the refusal that a `POST /api/advert`
+    /// of the other protocol earns. Derived from the identity view so a page that
+    /// has one table off is not sent a request the loop would drop.
+    pub fn advert_sides(&self) -> (bool, bool) {
+        let v = self.identity();
+        (v.meshtastic.armed, v.meshcore.armed)
+    }
+
     /// What the TX form offers. Called once by the scan loop after it has built
     /// its keyrings, so a row here is a row the loop can actually sign with —
     /// not a table parsed back out of the config file.
@@ -3111,6 +3208,57 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             shared.request_stop();
             json!({"ok": true, "data": {"stopping": true, "radio": shared.radio}})
         }
+        // Send an identity advert **now**, not on its timer. The read is a
+        // parked request (the scan loop owns the radio), and the answer names the
+        // airframe asked for and whether this run has anything armed to send —
+        // a page that gets "queued" for a table that is off would read as a
+        // transmit that is not going to happen.
+        "advert" => {
+            if shared.is_monitor() || shared.is_survey() {
+                let mode = shared.mode_name();
+                return json!({"ok": false, "code": mode, "error": format!(
+                    "advert: this is a {mode} run, which never transmits. Switch to relaying \
+                     (POST /api/mode) and send again"
+                )});
+            }
+            let which = req
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("both")
+                .to_ascii_lowercase();
+            if !matches!(which.as_str(), "meshcore" | "meshtastic" | "both" | "any") {
+                return json!({"ok": false, "code": "bad_protocol", "error": format!(
+                    "advert: protocol must be meshcore, meshtastic or both — not {which:?}"
+                )});
+            }
+            let (mt, mc) = shared.advert_sides();
+            let want_mt = matches!(which.as_str(), "meshtastic" | "both" | "any");
+            let want_mc = matches!(which.as_str(), "meshcore" | "both" | "any");
+            if (want_mt && !mt) && (want_mc && !mc) {
+                return json!({"ok": false, "code": "not_armed", "error":
+                    "advert: neither identity is armed in this run — a monitor run never \
+                     transmits, and a table that is off has no frame to send. Enable \
+                     [nodeinfo] or [mc_advertise] first (the change lands at restart)"});
+            }
+            if want_mt && !mt {
+                return json!({"ok": false, "code": "not_armed", "error":
+                    "advert: no Meshtastic nodeinfo is armed in this run (enable [nodeinfo] \
+                     and restart, or ask for protocol = \"meshcore\")"});
+            }
+            if want_mc && !mc {
+                return json!({"ok": false, "code": "not_armed", "error":
+                    "advert: no MeshCore advert is armed in this run (enable [mc_advertise] \
+                     and restart, or ask for protocol = \"meshtastic\")"});
+            }
+            shared.park_advert(&which);
+            json!({"ok": true, "data": {
+                "queued": true,
+                "protocol": which,
+                "note": "the scan loop sends it between dwells — the next iteration, \
+                         not mid-read",
+            }})
+        }
+
         "restart" => {
             if shared.is_fabric() {
                 return json!({"ok": false, "code": "fabric", "error":

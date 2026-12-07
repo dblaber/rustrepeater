@@ -583,3 +583,55 @@ planted hex), the live hardware run restarted on the new binary, and CDP screens
 verified both ways: with the OS media override set to dark the page resolved `dark`;
 switching the emulated OS to light flipped the open page without a reload and the
 picker still reported `Auto` pressed.
+
+---
+
+# Round of 2026-12-05 — on-demand advert, advert times, fixed position
+
+## Status
+
+| # | Ask | Status |
+|---|---|---|
+| 1 | On-demand "send advert" from Overview | **done** — `POST /api/advert` parks a request (`protocol: "meshcore" \| "meshtastic" \| "both"`), each identity half on `/` has a **Send now** button, and `rr-cli ctl advert --protocol …` does it from the shell |
+| 2 | Overview: when the last advert went out, and when the next is due | **done** — `IdentitySide.last_epoch` beside `next_epoch`; each half prints `last sent 12 s ago` / `next in 3 h 59 min`, and `sent N this run` remains the run's own counter |
+| 3 | Fixed position: configure lat/lon/alt, publish it | **done** — `[position]` table, `POST /api/config/position` (preview/rewrite, `.bak`, `restart_required`), and a **Fixed position** card on `/` |
+
+### What the two airframes actually carry
+
+- **Meshtastic**: a separate signed `POSITION_APP` (port 3) frame, fresh packet id
+  every send. Firmware's own cadence applies — 3600 s client / 12 h router — and a
+  *stationary* position is raised to `default_position_stationary_broadcast_secs`
+  (21 960 s = 6 h + one dedup tick), which this daemon applies as
+  `FixedPosition::effective_interval_s` instead of refusing the file's smaller number.
+- **MeshCore**: there is no position packet. The pair travels *inside* the signed
+  advert's `app_data` (`createSelfAdvert(name, lat, lon)`), deg×1e6, **no altitude
+  field** — stated in the API note rather than invented.
+- A publicly-decryptable channel caps precision at 15 bits
+  (`MAX_POSITION_PRECISION_PUBLIC_KEY`), applied per channel, not to the run.
+
+### Two bugs the verification found (both fixed)
+
+1. A successful position transmit never wrote `run.pos_state`, so `flush_state`
+   persisted `sent: 0` and the *same* packet id survived — a peer dedups ids, so a
+   restart would have re-sent an id it had already dropped. Same class as the
+   `[mc_advertise]` omission behind fact 38; the on-demand advert hook had the mirror
+   bug (it pushed an identity row with no position).
+2. The boot push ran `push_identity(…, position: None)`, so the card only appeared
+   after the first frame a run happened to send — a table that is on for the first
+   30 s reads as "not configured". The boot push is now `push_identity_with`, and the
+   position-less `push_identity` was deleted rather than left as a trap.
+
+### Graded on
+
+- `cargo test --workspace`: 496 daemon + 87 meshtastic + 47 meshcore, all green;
+  `cargo clippy --workspace` warning-free.
+- Live sim (`/tmp/pos/bench.toml`): advert at t=0.0 s, 125 B signed position frame at
+  t=1.93 s, both `mode=0x20 irq=0x0001` — a real burst, not an airtime guess. A peer
+  on the medium decrypts the frame and reads the pair back. Meshtastic stores
+  deg×1e-7 in the int32 (`lat_i`), so 48.8584° is `488584000` there and
+  `48858400` at MeshCore's deg×1e6 — the two scales are why the API answers `lat`
+  in degrees beside both integers.
+- Browser (CDP, real click): **Send now** → `sent 1 → 2`, `last sent 12 s ago`, a real
+  burst in the daemon log; five refusals (half a pair, `0,0`, out-of-range, precision
+  33, interval 0) each leave the file byte-identical, and `disable`/`enable` write one
+  hunk apiece with the coordinates preserved.
