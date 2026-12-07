@@ -411,9 +411,14 @@ fn routing_json(r: &ports::Routing) -> Value {
 fn route_json(rd: &ports::RouteDiscovery) -> Value {
     json!({
         "route": rd.route.iter().map(|n| format!("!{n:08x}")).collect::<Vec<_>>(),
+        // `null` at a position is firmware's "this hop's SNR was never
+        // measured" sentinel (INT8_MIN), not a reading of 0 dB and not a hole
+        // in our decode; the arrays stay index-aligned with `route` so a page
+        // can pair them without re-deriving the padding.
         "snr_towards": rd.snr_towards,
         "route_back": rd.route_back.iter().map(|n| format!("!{n:08x}")).collect::<Vec<_>>(),
         "snr_back": rd.snr_back,
+        "snr_note": "dB, as measured by each node that appended itself; null is firmware's INT8_MIN sentinel for a hop whose level was never measured",
     })
 }
 

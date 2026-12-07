@@ -57,6 +57,11 @@ pub struct Stats {
     pub bridge_tx: u64,
     /// Shifts the bridge handed us that we could not send (duty budget).
     pub bridge_drop: u64,
+    /// Traceroute relays whose rewrite would push the frame past the LoRa
+    /// ceiling (audit gap 27), so the copy went out **unrewritten** — leaving a
+    /// trace through this hop short by one entry. Counted rather than silent:
+    /// an incomplete trace is the one thing that rewrite exists to prevent.
+    pub trace_rewrites_refused: u64,
 }
 
 /// Per-slot traffic counters, reported through the companion socket and the
@@ -2820,6 +2825,10 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     let mut decoded: Option<(u32, MtSnoop)> = None;
     let mut decoded_bytes: Option<Vec<u8>> = None;
     let mut decoded_data: Option<Vec<u8>> = None;
+    // Which key opened the frame, kept for the same reason the opened `Data` is
+    // kept: the traceroute relay (gap 27) has to re-encrypt a rewritten payload
+    // with *that* key, and the keystream is not recoverable from anything else.
+    let mut opened_key: Option<&crate::config::MtKey> = None;
     let mut channel_name: Option<String> = None;
     let mut tried_default = false;
     let mut heard_bytes: Option<Vec<u8>> = None;
@@ -2865,6 +2874,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                 decoded = Some((portnum, info));
                 decoded_bytes = Some(payload);
                 decoded_data = Some(data);
+                opened_key = Some(k);
                 break;
             }
         }
@@ -2894,6 +2904,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                     decoded = Some((portnum, info));
                     decoded_bytes = Some(payload);
                     decoded_data = Some(data);
+                    opened_key = Some(k);
                     break;
                 }
             }
@@ -2928,6 +2939,22 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     sn.hops = Some(h.hop_limit);
     sn.hop_start = Some(h.hop_start);
     sn.kind = "frame".into();
+    // Gap 27's context, resolved once here rather than at each relay path: all
+    // three (fresh, upgrade, re-relay) reach `queue_mt_relay`, and "is there
+    // anything to rewrite" must not differ between them. Resolved *before* `sn`
+    // takes `decoded_data`, because the row owns that vector from line 2957 on
+    // and the borrow here would otherwise outlive the move.
+    //
+    // Owning the ciphertext, not the borrow, is what makes that work: the
+    // rewrite is a pure function of the heard header, the SNR, our identity and
+    // the opened bytes, all of which are in hand right here — so it happens once,
+    // and every relay path afterwards carries the same bytes. Doing it per
+    // call site would run the same AES-CTR three times to produce one answer.
+    let trace = trace_open(
+        opened_key.zip(decoded_data.as_deref()),
+        decoded.as_ref().map(|(p, _)| *p),
+    )
+    .map(|(key, opened)| rewrite_trace(&h, snr4, run.my_id, key, opened));
     // The two byte vectors exist for the MQTT publisher, which uplinks a Meshtastic
     // frame the way firmware does: as heard when `encryption` is on, opened when it
     // is off. Neither is served by the API.
@@ -3183,6 +3210,112 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
     }
 }
 
+/// The traceroute context for a relay, or `None` when there is nothing to
+/// rewrite. Two facts must hold together: the frame must have **opened** (no
+/// key, no cleartext — and cleartext is what a rewrite edits, so a relay holding
+/// only ciphertext has nothing to append to), and its `portnum` must be
+/// `TRACEROUTE_APP`. A frame failing either is relayed byte-verbatim, exactly as
+/// before gap 27.
+///
+/// Deliberately **not** checking for an identity, though [`rewrite_trace`] needs
+/// one: it already refuses with `no [device] node_id to stamp`, and a second
+/// guard here would answer that question twice — two places to drift apart
+/// about one rule.
+///
+/// Yields the key that opened the frame (the same key re-encrypts the rewritten
+/// payload; the CTR nonce keys on `from`+`id`, both preserved by the relay
+/// header, so the far side sees one keystream) and the opened `Data`.
+pub(crate) fn trace_open<'a>(
+    opened: Option<(&'a crate::config::MtKey, &'a [u8])>,
+    decoded_port: Option<u32>,
+) -> Option<(&'a [u8], &'a [u8])> {
+    let (key, data) = opened?;
+    (decoded_port == Some(PORT_TRACEROUTE)).then_some((key.psk.as_slice(), data))
+}
+
+/// `meshtastic_PortNum_TRACEROUTE_APP` (`fw:src/mesh/generated/meshtastic/portnums.pb.h:145`),
+/// named once so the relay gate and the codec cannot drift apart.
+pub(crate) const PORT_TRACEROUTE: u32 = 70;
+
+/// Rewrite a TRACEROUTE_APP payload the way every firmware repeater does before
+/// retransmitting (audit gap 27). Returns the new **ciphertext** (header
+/// excluded — the caller owns the header) and a one-line description to log.
+///
+/// Four things this is not:
+///
+/// - **Not a decision.** Whether to relay was answered earlier
+///   (`rebroadcast_verdict`); this only rewrites the copy that verdict queued.
+/// - **Not a signature.** A traceroute is never signed — every hop rewrites it,
+///   so a first-hop signature cannot verify (`fw:src/mesh/Router.cpp:732-734`).
+/// - **Not tolerant of a grown frame.** The result is refused (an `Err` the
+///   caller relays *around*) when it would pass the LoRa ceiling, because a
+///   frame the radio cannot send carries no trace at all.
+/// - **Not read off the relayed bytes.** `h` is the header **as heard**:
+///   firmware's `insertUnknownHops` reads `hop_start`/`hop_limit` off the
+///   received packet (`getHopsAway(p)`, `TraceRouteModule.cpp:371-395`), which
+///   the relay's own decrement has not yet touched.
+fn rewrite_trace(
+    h: &RadioHeader,
+    snr4: Option<i8>,
+    my_id: Option<u32>,
+    key: &[u8],
+    opened: &[u8],
+) -> Result<(Vec<u8>, String), String> {
+    use rr_meshtastic::crypto as mtc;
+    use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery, hops_away};
+    // No identity, no entry to append — firmware always has a node number, a
+    // bench with no `[device] node_id` has none. Writing 0 would claim a hop
+    // that is not a node; `NODENUM_BROADCAST` is reserved for "unknown hop",
+    // not for "no opinion" (`MeshTypes.h:12`).
+    let Some(my) = my_id else {
+        return Err("no [device] node_id to stamp".into());
+    };
+    let bits = mtc::data_request(opened).ok_or("payload did not parse as a Data message")?;
+    if bits.portnum != PORT_TRACEROUTE {
+        return Err(format!("port {} is not TRACEROUTE_APP", bits.portnum));
+    }
+    let (_, payload) = mtc::data_decode(opened).ok_or("payload did not parse as a Data message")?;
+    let mut rd =
+        decode_route_discovery(&payload).ok_or("payload did not parse as a RouteDiscovery")?;
+    // Direction is firmware's `!request_id`: a *response* fills `route_back`.
+    let towards = bits.request_id.unwrap_or(0) == 0;
+    // `hops_taken` needs `hop_start` set — and once the bitfield is present the
+    // sender provably filled it even when it reads 0 (`NodeDB.cpp:3754-3768`).
+    let hops = hops_away(h.hop_start, h.hop_limit, bits.bitfield.is_some());
+    let list_before = if towards {
+        rd.route.len()
+    } else {
+        rd.route_back.len()
+    };
+    rd = rd.with_self_appended(my, snr4, towards, hops);
+    let list_after = if towards {
+        rd.route.len()
+    } else {
+        rd.route_back.len()
+    };
+    let data = mtc::data_with_payload(opened, &encode_route_discovery(&rd))
+        .ok_or("could not rebuild the Data message around the new payload")?;
+    let ct = mtc::encrypt_channel(key, h.from, h.id, &data);
+    let total = HEADER_LEN + ct.len();
+    if total > rr_radio::MAX_FRAME_LEN {
+        return Err(format!(
+            "rewritten frame {total} B exceeds the {}-byte LoRa ceiling",
+            rr_radio::MAX_FRAME_LEN
+        ));
+    }
+    Ok((
+        ct,
+        format!(
+            "trace {}={list_before}->{list_after} snr={}",
+            if towards { "route" } else { "route_back" },
+            snr4.map_or_else(
+                || "unknown".to_string(),
+                |s| format!("{:.2} dB", f32::from(s) / 4.0)
+            ),
+        ),
+    ))
+}
+
 /// Build and queue the relay copy of a Meshtastic frame: the header rewrite,
 /// the duty gate, and the role-derived delay. One function because there are
 /// two callers — a fresh packet, and an originator retransmit whose queued copy
@@ -3201,11 +3334,34 @@ fn queue_mt_relay(
     frame: &[u8],
     sink: Option<&server::Shared>,
     label: &str,
+    trace: Option<Result<(Vec<u8>, String), String>>,
 ) {
     let slot_def = &cfg.scan_plan()[slot];
     let slot_role = slot_def.role(run.mt_role);
     let now = Instant::now();
     let mut out = frame.to_vec();
+    // The traceroute rewrite comes **before** the header copy: firmware alters
+    // the payload and then hands the packet to the router, which owns the header
+    // (`alterReceivedProtobuf` → `perhapsRebroadcast`, `fw:src/mesh/Router.cpp:1643`).
+    // The other order would leave the payload describing a route while the
+    // header still carried the heard hop bytes.
+    let mut trace_note = None;
+    match trace {
+        // No traceroute to alter: the frame is relayed exactly as heard.
+        None => {}
+        Some(Ok((payload, note))) => {
+            out.truncate(HEADER_LEN);
+            out.extend_from_slice(&payload);
+            trace_note = Some(note);
+        }
+        // The rewrite would push the frame past the LoRa ceiling. Relaying it
+        // unrewritten is the honest answer: a trace missing one hop is a real
+        // (if incomplete) trace, while a frame the radio refuses is no trace.
+        Some(Err(why)) => {
+            run.stats.trace_rewrites_refused += 1;
+            trace_note = Some(format!("trace not rewritten: {why}"));
+        }
+    }
     let relay = RadioHeader {
         hop_limit: h.hop_limit - 1,
         // Firmware stamps its own last byte on *every* send, relays included
@@ -3273,11 +3429,15 @@ fn queue_mt_relay(
         sink,
         "tx-mt",
         format!(
-            "    {label} queued slot={} hop={}->{} airtime={airtime:?} delay={delay:?} role={}",
+            "    {label} queued slot={} hop={}->{} airtime={airtime:?} delay={delay:?} role={}{}",
             slot_def.name,
             h.hop_limit,
             h.hop_limit - 1,
-            slot_role
+            slot_role,
+            // Named on the same line as the queue it belongs to: a rewrite whose
+            // only trace were a counter would read as "the payload went out
+            // unchanged", which is exactly the bug gap 27 fixed.
+            trace_note.map_or(String::new(), |n| format!(" — {n}")),
         ),
     );
 }
@@ -7790,5 +7950,100 @@ cr = 5
             "the relay run flushed away the survey's rows: {rows:?}"
         );
         std::fs::remove_file(&state).ok();
+    }
+
+    /// The wire shape a traceroute arrives in: `Data{portnum: 70, payload:
+    /// RouteDiscovery}`, sealed with `key` for `from`/`id` exactly as the peer's
+    /// own AES-CTR would seal it.
+    fn trace_data(rd: &[u8]) -> Vec<u8> {
+        rr_meshtastic::crypto::data_packet(PORT_TRACEROUTE as u16, rd)
+    }
+
+    /// Gap 27, end to end on the bytes: a peer's TRACEROUTE_APP request relayed
+    /// through this node must come out carrying **our** node number and the SNR
+    /// we measured — the one hop, of every hop a trace crosses, that used to be
+    /// invisible because we copied the ciphertext verbatim.
+    #[test]
+    fn a_relayed_traceroute_leaves_with_our_node_number_appended() {
+        use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+
+        let key = [0x11u8; 16];
+        let (from, id) = (0x4089_3FB6u32, 0x1234_ABCDu32);
+        // The peer's own RouteDiscovery: two nodes already on the route and one
+        // SNR for it — 49/4 = 12.25 dB, the shape `TraceRouteModule.cpp:190` prints.
+        let peer = rr_meshtastic::ports::RouteDiscovery {
+            route: vec![0xAAAA_AAAA, 0xBBBB_BBBB],
+            snr_towards: vec![49],
+            ..Default::default()
+        };
+        let peer_bytes = encode_route_discovery(&peer);
+        let opened = trace_data(&peer_bytes);
+        assert_eq!(
+            decode_route_discovery(&peer_bytes).unwrap().route.len(),
+            2,
+            "the peer's route is two nodes deep"
+        );
+
+        let h = RadioHeader {
+            to: rr_meshtastic::BROADCAST,
+            from,
+            id,
+            hop_limit: 2,
+            hop_start: 5,
+            channel_hash: 0x78,
+            want_ack: false,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        // -9.25 dB is not a value firmware would ever print by accident, so a
+        // wrong scale shows up as the wrong number rather than as no number.
+        let snr4: Option<i8> = Some(-37);
+        let (ct, note) = rewrite_trace(&h, snr4, Some(0x0BAD_F00D), &key, &opened)
+            .expect("a trace that fits is rewritten");
+        // `hop_start 5 - hop_limit 2` = 3 hops travelled, and the peer named
+        // only 2 of them. Firmware pads the gap with an unknown hop *before*
+        // appending itself (`insertUnknownHops` → `appendMyIDandSNR`), so the
+        // route grows 2 → 3 padded, then 3 → 4 with us. Anything else puts our
+        // entry at the wrong index and shifts every SNR beside it.
+        assert!(note.contains("route=2->4"), "note said {note:?}");
+
+        // What we transmitted must open with the same key and the same nonce:
+        // `from`/`id` are preserved by the relay header, so a far node's CTR
+        // keystream lines up with ours and the frame stays whatever length the rewritten trace needs.
+        let data = rr_meshtastic::crypto::encrypt_channel(&key, from, id, &ct);
+        let (port, payload) =
+            rr_meshtastic::crypto::data_decode(&data).expect("still a Data message");
+        assert_eq!(port, PORT_TRACEROUTE, "the port did not move");
+        let rd = decode_route_discovery(&payload).expect("still a RouteDiscovery");
+
+        // The two entries the peer wrote survive byte for byte; the hop it could
+        // not name is `NODENUM_BROADCAST`; ours is last, and every SNR stays
+        // index-aligned with the node beside it.
+        assert_eq!(
+            rd.route,
+            vec![0xAAAA_AAAA, 0xBBBB_BBBB, u32::MAX, 0x0BAD_F00D],
+            "a hop we could not name is the broadcast number, never invented"
+        );
+        assert_eq!(rd.snr_towards.len(), 4, "one SNR per route entry");
+        assert_eq!(
+            rr_meshtastic::ports::route_snr(rd.snr_towards[0]),
+            Some(12.25)
+        );
+        assert_eq!(
+            rr_meshtastic::ports::route_snr(rd.snr_towards[1]),
+            None,
+            "a hop we never heard is unknown, not 0 dB"
+        );
+        assert_eq!(
+            rr_meshtastic::ports::route_snr(rd.snr_towards[2]),
+            None,
+            "a padded hop has no measurement either"
+        );
+        assert_eq!(
+            rr_meshtastic::ports::route_snr(rd.snr_towards[3]),
+            Some(-9.25)
+        );
+        assert!(rd.route_back.is_empty(), "a request fills `route`");
     }
 }

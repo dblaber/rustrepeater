@@ -432,6 +432,150 @@ pub fn fixed32_list(all: &[Field], number: u32) -> Vec<Value> {
     out
 }
 
+/// A `repeated int32` / `repeated uint32`: unpacked varint entries, or one
+/// packed length-delimited run of them. This is the other half of
+/// [`fixed32_list`], and reading a field of *this* shape with that helper is
+/// how a `RouteDiscovery`'s SNR list went missing (and, when the run happened
+/// to be a multiple of four bytes, came back as invented floats): `snr_towards`
+/// and `snr_back` are `repeated int32` (`mesh.pb.h:2603-2607`), which nanopb
+/// writes as a packed run of varints — `pb_encode.c`, "we always pack arrays if
+/// the datatype allows it", and int32 is packable. A negative int32 is the
+/// usual ten-byte sign-extended varint, so the cast back through `u32 as i32`
+/// is what recovers it.
+pub fn varint_i32_list(all: &[Field], number: u32) -> Vec<i32> {
+    let mut out = Vec::new();
+    for f in fields(all, number) {
+        match &f.value {
+            Value::Varint(v) => out.push(*v as u32 as i32),
+            Value::Bytes(b) => {
+                let mut i = 0;
+                while i < b.len() {
+                    match varint(&b[i..]) {
+                        Some((v, n)) => {
+                            out.push(v as u32 as i32);
+                            i += n;
+                        }
+                        // A truncated entry ends the run: the rest of the
+                        // buffer is not a varint list, and inventing a value
+                        // from it would put an SNR on the route that nobody
+                        // measured.
+                        None => break,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// One `RouteDiscovery` SNR entry, in dB. Firmware stores these as `int8` at
+/// **quarter-dB** scale and reserves `INT8_MIN` for "this hop's SNR was never
+/// measured" — it does the division itself
+/// (`(float)r->snr_towards[i] / 4.0f`, `fw:src/modules/TraceRouteModule.cpp:190`)
+/// and tests the sentinel before displaying one (`:205`). Applying the scale
+/// here means a caller cannot forget it; keeping the sentinel as `None` means
+/// an unknown hop cannot be read as a real −32 dB measurement.
+pub fn route_snr(raw: i32) -> Option<f32> {
+    let q4 = i8::try_from(raw).ok()?;
+    if q4 == i8::MIN {
+        None
+    } else {
+        Some(f32::from(q4) / 4.0)
+    }
+}
+
+/// `getHopsAway` (`fw:src/mesh/NodeDB.cpp:3754-3768`): how many relays this
+/// frame has crossed, or `None` when that cannot be determined.
+///
+/// Firmware returns its `defaultIfUnknown` in two cases, and both matter here:
+/// `hop_start == 0` (a sender on firmware older than 2.3.0 never filled the
+/// field, so there is no baseline to subtract) and `hop_start < hop_limit` (a
+/// value that would mean the frame gained hops, i.e. garbage). Padding the
+/// route on either would invent hops that never happened, so `None` means
+/// "append yourself and do not pad" — which is exactly what firmware does.
+///
+/// `has_bitfield` is the second half of firmware's first test: a `Data` with
+/// the bitfield present proves the sender was new enough to fill `hop_start`
+/// even when the field reads 0, because 2.5.0 always writes the bitfield. It
+/// is only readable on a decoded frame, which is the same restriction the
+/// comment in `NodeDB.cpp` states.
+pub fn hops_away(hop_start: u8, hop_limit: u8, has_bitfield: bool) -> Option<i8> {
+    if hop_start == 0 && !has_bitfield {
+        return None;
+    }
+    if hop_start < hop_limit {
+        return None;
+    }
+    // The guard above makes the difference non-negative. The fallible cast
+    // answers the case a real header cannot produce (a 4-bit field in every
+    // firmware frame, so at most 15) and answers it the way every other
+    // unreadable value in this module is answered: unknown, so nothing gets
+    // padded.
+    i8::try_from(i16::from(hop_start) - i16::from(hop_limit)).ok()
+}
+
+/// Encode a [`RouteDiscovery`] the way nanopb does, so a rewritten trace is
+/// byte-identical to one a firmware node produced (audit gap 27: a relay that
+/// re-encodes differently is a relay a peer can tell apart, and the whole point
+/// is that it cannot).
+///
+/// Field numbers and types are `mesh.pb.h:2603-2607` — `route`/`route_back`
+/// `repeated fixed32`, `snr_towards`/`snr_back` `repeated int32` — and both
+/// kinds come out **packed** (one length-delimited run), because that is what
+/// `pb_encode_array` does for every packable ltype (`pb_encode.c:144-183`, "we
+/// always pack arrays if the datatype allows it"). A proto3 default-valued
+/// field is omitted entirely, so an empty list writes neither tag nor length.
+pub fn encode_route_discovery(r: &RouteDiscovery) -> Vec<u8> {
+    // One helper for each of the two shapes the message mixes: `repeated
+    // fixed32` for the node lists, `repeated int32` for the SNR lists.
+    fn pack(dst: &mut Vec<u8>, number: u32, body: &[u8]) {
+        if body.is_empty() {
+            return; // proto3 writes nothing for an empty repeated field
+        }
+        dst.push(((number << 3) | 2) as u8);
+        push_varint(dst, body.len() as u64);
+        dst.extend_from_slice(body);
+    }
+    fn nodes(list: &[u32]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(list.len() * 4);
+        for n in list {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v
+    }
+    fn snrs(list: &[i32]) -> Vec<u8> {
+        // Sign-extended through i64, the way nanopb encodes a signed ltype
+        // (`pb_enc_varint`: "perform signed integer extension", then
+        // `pb_encode_varint((pb_uint64_t)value)`). Zero-extending instead writes
+        // −10 in five bytes where firmware writes ten, and the whole point of
+        // re-encoding here is that a peer cannot tell our rewritten trace from a
+        // node's own.
+        let mut v = Vec::with_capacity(list.len());
+        for s in list {
+            push_varint(&mut v, i64::from(*s) as u64);
+        }
+        v
+    }
+    let mut out = Vec::new();
+    pack(&mut out, 1, &nodes(&r.route));
+    pack(&mut out, 2, &snrs(&r.snr_towards));
+    pack(&mut out, 3, &nodes(&r.route_back));
+    pack(&mut out, 4, &snrs(&r.snr_back));
+    out
+}
+
+fn push_varint(dst: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        dst.push(if v == 0 { b } else { b | 0x80 });
+        if v == 0 {
+            return;
+        }
+    }
+}
+
 /// The field name from the generated header, cited at the top of this module.
 /// `None` means this daemon's table does not cover that field of this message —
 /// which the viewer prints rather than hiding.
@@ -672,12 +816,101 @@ pub struct User {
 
 /// A `RouteDiscovery`: the node numbers a route runs through, and the SNR
 /// measured along it (`mesh.proto:1061-1080`).
+///
+/// The SNR lists hold the **raw wire values** — `int8` at quarter-dB scale,
+/// kept as `i32` because that is the field's declared type
+/// (`repeated int32`, `mesh.pb.h:2603-2607`) — and [`route_snr`] is how they
+/// become dB. Deliberately not a `Vec<Option<f32>>`: a relay appends its own
+/// reading to these arrays and re-encodes the message (gap 27), so a shape that
+/// could not reproduce every entry it received byte for byte would silently
+/// shorten somebody else's trace. An entry outside `int8` range is a broken
+/// sender, and the accessor reports it as unknown while the bytes still go back
+/// out unchanged.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RouteDiscovery {
     pub route: Vec<u32>,
-    pub snr_towards: Vec<f32>,
+    pub snr_towards: Vec<i32>,
     pub route_back: Vec<u32>,
-    pub snr_back: Vec<f32>,
+    pub snr_back: Vec<i32>,
+}
+
+impl RouteDiscovery {
+    /// `snr_towards` as dB, one entry per wire value, `None` where the value is
+    /// firmware's `INT8_MIN` sentinel ("this hop's level was never measured",
+    /// padded by `insertUnknownHops`, `TraceRouteModule.cpp:398-404`) or is not
+    /// an `int8` at all.
+    pub fn snr_towards_db(&self) -> Vec<Option<f32>> {
+        self.snr_towards.iter().copied().map(route_snr).collect()
+    }
+
+    /// `snr_back` as dB, same rule.
+    pub fn snr_back_db(&self) -> Vec<Option<f32>> {
+        self.snr_back.iter().copied().map(route_snr).collect()
+    }
+
+    /// Append this relay's own node number and measured SNR, the way every
+    /// firmware repeater does to a traceroute it forwards (audit gap 27):
+    /// `insertUnknownHops` then `appendMyIDandSNR`
+    /// (`fw:src/modules/TraceRouteModule.cpp:151-155,364-405`), called from
+    /// `FloodingRouter` for **every** TRACEROUTE_APP packet it relays
+    /// (`fw:src/mesh/FloodingRouter.cpp:118-123`).
+    ///
+    /// `towards_destination` is firmware's `!incoming.request_id`: a request
+    /// (`request_id == 0`) is on its way out and records into `route` /
+    /// `snr_towards`; a response records into `route_back` / `snr_back`.
+    /// `hops_taken` is [`hops_away`]'s answer, and `None` means "cannot be
+    /// determined" — firmware's `defaultIfUnknown` path, which skips the
+    /// padding entirely rather than guessing a hop count.
+    ///
+    /// Both arrays stop at 8 entries, because that is what the fixed C array
+    /// in the generated struct holds (`uint32_t route[8]`, `mesh.pb.h:1050`;
+    /// `ROUTE_SIZE` is exactly that `sizeof` division, `TraceRouteModule.h:12`).
+    /// Appending past it is a warning in firmware and a silently truncated list
+    /// here — a longer route means somebody is bridging networks, and dropping
+    /// our own entry is the honest answer, not corrupting the message.
+    pub fn with_self_appended(
+        mut self,
+        my_node_num: u32,
+        snr_q4: Option<i8>,
+        towards_destination: bool,
+        hops_taken: Option<i8>,
+    ) -> Self {
+        const ROUTE_SIZE: usize = 8;
+        let (route, snrs) = if towards_destination {
+            (&mut self.route, &mut self.snr_towards)
+        } else {
+            (&mut self.route_back, &mut self.snr_back)
+        };
+        // Pad the hops we could not name first, so our own entry lands at the
+        // index the requester expects. Unknown nodes are the broadcast number
+        // and unknown levels are the `INT8_MIN` sentinel — the same two values
+        // firmware writes, and the reason the viewer prints them as an unknown
+        // hop rather than as a node and a reading.
+        if let Some(taken) = hops_taken {
+            let taken = usize::try_from(taken).unwrap_or(usize::MAX);
+            while route.len() < taken.min(ROUTE_SIZE) {
+                route.push(u32::MAX);
+            }
+            while snrs.len() < route.len().min(ROUTE_SIZE) {
+                snrs.push(i8::MIN as i32);
+            }
+        }
+        // The SNR goes in even when the route list is full (that is firmware's
+        // order too: two independent bounds, `:148-163`) and is clamped away
+        // from the sentinel before the cast, so a reading at the demod floor
+        // cannot be mistaken for "unknown".
+        if snrs.len() < ROUTE_SIZE {
+            let q4 = match snr_q4 {
+                Some(s) => s.clamp(-127, 127) as i32,
+                None => i8::MIN as i32,
+            };
+            snrs.push(q4);
+        }
+        if route.len() < ROUTE_SIZE {
+            route.push(my_node_num);
+        }
+        self
+    }
 }
 
 /// A `Routing`. It is a `oneof`, so exactly one of these is set — and an *empty*
@@ -809,12 +1042,13 @@ pub fn decode_route_discovery(payload: &[u8]) -> Option<RouteDiscovery> {
             .filter_map(|v| u32::try_from(v).ok())
             .collect::<Vec<_>>()
     };
-    let snrs = |n: u32| {
-        fixed32_list(&f, n)
-            .iter()
-            .filter_map(|v| v.as_f32())
-            .collect::<Vec<_>>()
-    };
+    // Fields 2/4 are `repeated int32`, **not** `repeated fixed32`
+    // (`mesh.pb.h:2603-2607`), so they are read as the varint list nanopb
+    // writes — see [`varint_i32_list`] for what the fixed32 reader did instead:
+    // a real two-hop SNR run is 11 bytes (a negative int32 is a ten-byte
+    // varint), not a multiple of four, so the old path returned nothing and
+    // every traceroute came up with an empty list.
+    let snrs = |n: u32| varint_i32_list(&f, n);
     Some(RouteDiscovery {
         route: nodes(1),
         snr_towards: snrs(2),
@@ -1041,6 +1275,55 @@ mod tests {
             "a route reply's node list must reach the viewer"
         );
         assert_eq!(r.route_request, None);
+    }
+
+    /// The wire bytes a firmware node actually puts on air for a traceroute
+    /// (`pb_encode.c` packs a repeated fixed-size field; a repeated `int32`
+    /// becomes one packed varint run). This is the case the `fixed32_list`
+    /// reader could not see: the SNR run for two hops is **11 bytes** — a
+    /// negative int32 is a ten-byte sign-extended varint — so it is not a
+    /// multiple of four, and the old reader returned an empty list. Every
+    /// traceroute this daemon decoded had its SNRs silently dropped, and the
+    /// viewer printed `[]` as though nobody had measured anything.
+    #[test]
+    fn a_firmware_route_discovery_keeps_its_snr_list() {
+        // route = [0x12345678, 0x9abcdef0] packed fixed32;
+        // snr_towards = [+12.25 dB -> 49, -2.5 dB -> -10].
+        let wire = [
+            0x0a, 0x08, 0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a, 0x12, 0x0b, 0x31, 0xf6,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        let r = decode_route_discovery(&wire).expect("a RouteDiscovery");
+        assert_eq!(r.route, vec![0x1234_5678, 0x9abc_def0]);
+        assert_eq!(r.snr_towards, vec![49, -10], "the raw quarter-dB values");
+        assert_eq!(
+            r.snr_towards_db(),
+            vec![Some(12.25), Some(-2.5)],
+            "scaled the way firmware prints it"
+        );
+        assert!(r.route_back.is_empty() && r.snr_back.is_empty());
+    }
+
+    /// `INT8_MIN` is a sentinel, not a measurement: `insertUnknownHops` pads
+    /// the list with it for a hop the relayer could not name
+    /// (`TraceRouteModule.cpp:398-404`). Reading it as −32 dB would put a
+    /// plausible-looking number beside a hop nobody heard.
+    #[test]
+    fn an_unmeasured_hop_stays_unknown_rather_than_minus_32_db() {
+        // snr_towards = [49, -128]: one byte, then the ten-byte sign-extended
+        // varint a negative int32 costs.
+        let wire = vec![
+            0x12, 0x0b, 49, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        let r = decode_route_discovery(&wire).unwrap();
+        assert_eq!(r.snr_towards, vec![49, -128]);
+        assert_eq!(r.snr_towards_db(), vec![Some(12.25), None]);
+        // One entry per wire value, so index i still pairs with route[i].
+        assert_eq!(r.snr_towards.len(), 2);
+        // A value that is not an int8 at all is refused, not wrapped: 200 dB
+        // is not a measurement anyone made.
+        assert_eq!(route_snr(200), None);
+        assert_eq!(route_snr(127), Some(31.75));
     }
 
     /// `decode` is the one place that maps a port to a message, so the two

@@ -542,6 +542,94 @@ pub mod meshtastic {
             portnum.filter(|p| *p != 0).map(|p| (p, payload))
         }
 
+        /// Replace an opened `Data` message's `payload` (field 2) with
+        /// `new_payload`, leaving **every other field's bytes untouched**.
+        ///
+        /// This exists for the traceroute relay (audit gap 27): a repeater
+        /// rewrites only the `RouteDiscovery` inside `payload`, and firmware
+        /// then re-encodes the whole `Data` with nanopb, whose field order is
+        /// declaration order (`mesh.pb.h:2621-2631`). A relay that rebuilt the
+        /// message from its own idea of the fields would drop `bitfield`,
+        /// `dest`/`source`, or anything a newer firmware adds — and the frame
+        /// would still decrypt fine, so nothing downstream would notice except
+        /// the node that needed that field. Copying the bytes and swapping one
+        /// length-delimited field is what keeps the rest of the message exactly
+        /// as its origin wrote it.
+        ///
+        /// If `payload` is absent it is inserted before the first field whose
+        /// number is greater than 2, which is where nanopb would have written
+        /// it. Returns `None` for a buffer that is not a `Data` message — the
+        /// same verdict [`data_decode`] gives, and for the same reason: garbage
+        /// must not become a retransmit.
+        pub fn data_with_payload(buf: &[u8], new_payload: &[u8]) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(buf.len() + new_payload.len());
+            let mut i = 0;
+            let mut placed = false;
+            let emit_payload = |out: &mut Vec<u8>| {
+                out.push(0x12);
+                let mut l = new_payload.len();
+                loop {
+                    let b = u8::try_from(l & 0x7f).unwrap();
+                    l >>= 7;
+                    out.push(b | if l != 0 { 0x80 } else { 0 });
+                    if l == 0 {
+                        break;
+                    }
+                }
+                out.extend_from_slice(new_payload);
+            };
+            while i < buf.len() {
+                let tag = buf[i];
+                let field = tag >> 3;
+                if !placed && field > 2 {
+                    // nanopb's order, so an inserted payload sits where a
+                    // firmware encoder would have put it.
+                    emit_payload(&mut out);
+                    placed = true;
+                }
+                let start = i;
+                i += 1;
+                let value_end = match tag & 7 {
+                    0 => {
+                        let (v, n) = varint(&buf[i..])?;
+                        let _ = v;
+                        i + n
+                    }
+                    1 => i + 8,
+                    2 => {
+                        let (l, n) = varint(&buf[i..])?;
+                        let l = usize::try_from(l).ok()?;
+                        i += n;
+                        i.checked_add(l)?
+                    }
+                    5 => i + 4,
+                    _ => return None,
+                };
+                let end = value_end;
+                if end > buf.len() {
+                    return None;
+                }
+                if field == 2 && tag & 7 == 2 {
+                    if placed {
+                        // Two payloads in one message: nanopb's decoder takes
+                        // the last for a singular field, and rewriting the first
+                        // would leave the second to win on the far side — so
+                        // this is not a message we can safely rewrite.
+                        return None;
+                    }
+                    emit_payload(&mut out);
+                    placed = true;
+                } else {
+                    out.extend_from_slice(&buf[start..end]);
+                }
+                i = end;
+            }
+            if !placed {
+                emit_payload(&mut out);
+            }
+            Some(out)
+        }
+
         /// What a `Data` message says about **answering**: the request's own
         /// fields. [`data_decode`] returns only `(portnum, payload)` because
         /// that is all a decryption check needs, and nothing else survives that
