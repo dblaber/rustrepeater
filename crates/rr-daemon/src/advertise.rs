@@ -179,6 +179,13 @@ impl Advertiser {
         self.last_ts
     }
 
+    /// The public key this identity answers a `DISCOVER_REQ` with (gap 29): the
+    /// same bytes an advert signs with, so the requester stores exactly the
+    /// identity our frames carry.
+    pub fn pubkey(&self) -> [u8; 32] {
+        self.keys.pubkey()
+    }
+
     /// Unix second the last advert went out, or `None` before the first.
     pub fn last_epoch(&self) -> Option<u64> {
         self.last_epoch

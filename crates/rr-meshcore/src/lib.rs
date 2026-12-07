@@ -36,6 +36,20 @@ pub const PT_MULTIPART: u8 = 0x0A;
 pub const PT_CONTROL: u8 = 0x0B;
 pub const PT_RAW_CUSTOM: u8 = 0x0F;
 
+/// `CTL_TYPE_NODE_DISCOVER_REQ` (`mc:examples/simple_repeater/MyMesh.cpp:786`):
+/// a zero-hop CONTROL sub-type, so `payload[0] & 0xF0` is the request and the
+/// low bit is "prefix only".
+pub const CTL_DISCOVER_REQ: u8 = 0x80;
+/// `CTL_TYPE_NODE_DISCOVER_RESP` (`:787`): our answer, whose low nibble is the
+/// node type that answered.
+pub const CTL_DISCOVER_RESP: u8 = 0x90;
+/// `PUB_KEY_SIZE`: what a full `DISCOVER_RESP` carries, and what "prefix only"
+/// truncates to its leading 8 bytes (`MyMesh.cpp:797-799`).
+pub const PUB_KEY_SIZE: usize = 32;
+/// `PREFIX_ONLY_KEY_SIZE` (`MyMesh.cpp:798`): the answer to a requester that
+/// asked for a prefix.
+pub const PREFIX_ONLY_KEY_SIZE: usize = 8;
+
 /// Routing nibble of the header byte. Public because anything that builds a
 /// frame has to set it: `[(payload_type << 2) | route]`, and a caller that only
 /// has the payload (an advert signature, say) needs this to finish the packet.
@@ -431,6 +445,143 @@ pub fn build_flood_frame(payload_type: u8, payload: &[u8]) -> Vec<u8> {
     out.push(0x00); // path_len: 0 hashes, size-1 field = 0
     out.extend_from_slice(payload);
     out
+}
+
+/// A **zero-hop DIRECT** frame: what `Mesh::sendZeroHop` builds
+/// (`mc:src/Mesh.cpp:717-726` — "path_len of zero means Zero Hop"). The only
+/// frame type this daemon originates whose route is not a flood, because its
+/// route nibble is `ROUTE_TYPE_DIRECT` and `path_len = 0`.
+pub fn build_zero_hop_frame(payload_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.push((payload_type << 2) | ROUTE_DIRECT);
+    out.push(0x00); // zero hops: no path entries, hash size 1
+    out.extend_from_slice(payload);
+    out
+}
+
+/// What a `DISCOVER_REQ` tells us, read the way
+/// `MyMesh::onControlDataRecv` reads it
+/// (`mc:examples/simple_repeater/MyMesh.cpp:789-794`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoverRequest {
+    /// `payload[0] & 1`: the requester wants only a key **prefix** back
+    /// (`prefix_only` in `:797`), not the whole 32-byte public key.
+    pub prefix_only: bool,
+    /// The 4-byte tag a repeater echoes, so the requester can match the reply
+    /// to the request it sent (several nodes answer one request).
+    pub tag: u32,
+    /// The requester's `since` timestamp, or 0 when absent (`:795-800`). A
+    /// repeater answers only when its own change time is at or after this.
+    pub since: u32,
+    /// `payload[1]`: a bitfield of the node types requested.
+    pub filter: u8,
+}
+
+/// Read a `DISCOVER_REQ` out of a CONTROL payload, or a
+/// [`DiscoverReply::Refused`] naming why it is not one. Port of the same
+/// function's test block (`:791-800`), which is where the 6-byte floor and the
+/// optional `since` come from.
+pub fn parse_discover_req(payload: &[u8]) -> Result<DiscoverRequest, DiscoverRefusal> {
+    let Some(&first) = payload.first() else {
+        return Err(DiscoverRefusal::TooShort);
+    };
+    // `(payload[0] & 0xF0) == CTL_TYPE_NODE_DISCOVER_REQ`: the low bits are
+    // "prefix only" and nothing else, so the sub-type test is on the high nibble.
+    if first & 0xF0 != CTL_DISCOVER_REQ {
+        return Err(DiscoverRefusal::NotADiscoverReq);
+    }
+    // `payload_len >= 6`: the sub-type byte, a filter byte, then a 4-byte tag.
+    if payload.len() < 6 {
+        return Err(DiscoverRefusal::TooShort);
+    }
+    let tag = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    // `:795-800`: a `since` follows only if four more bytes are there.
+    let since = payload
+        .get(6..10)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0);
+    Ok(DiscoverRequest {
+        prefix_only: first & 1 != 0,
+        filter: payload[1],
+        tag,
+        since,
+    })
+}
+
+/// Why a `DISCOVER_REQ` produces no reply. Each is firmware's own reason, and
+/// only the first two are about the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverRefusal {
+    /// Not a CONTROL discover request: a different sub-type asks for something
+    /// this daemon does not answer.
+    NotADiscoverReq,
+    /// A request shorter than its own framing (`:791` requires 6 bytes).
+    TooShort,
+    /// The request did not ask for repeaters (`:796` tests the filter bit).
+    NotForRepeaters,
+    /// `since` is newer than our last identity change, so we stay quiet
+    /// (`:796`) — a stale responder is worse than none.
+    Staler(u32),
+}
+
+/// A `DISCOVER_RESP` payload: `[sub_type | node_type] [snr×4] [tag] [key…]`
+/// (`MyMesh.cpp:795-800`). Returned whole so a test can pin every byte.
+///
+/// `snr4` is the inbound level ×4, cast to an `int8` exactly as firmware does
+/// (`data[1] = packet->_snr`), and `pub_key` is truncated to a prefix only when
+/// the request asked for one — firmware answers a prefix-only request with 8
+/// bytes and a full one with all 32 (`:798`).
+pub fn discover_resp_payload(
+    req: &DiscoverRequest,
+    snr4: i8,
+    node_pub_key: &[u8; PUB_KEY_SIZE],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + PUB_KEY_SIZE);
+    // `CTL_TYPE_NODE_DISCOVER_RESP | ADV_TYPE_REPEATER`: the low nibble is the
+    // node type that answered, which is what tells the requester what we are.
+    out.push(CTL_DISCOVER_RESP | relay::ADV_TYPE_REPEATER);
+    out.push(snr4 as u8);
+    out.extend_from_slice(&req.tag.to_le_bytes());
+    let key: &[u8] = if req.prefix_only {
+        &node_pub_key[..PREFIX_ONLY_KEY_SIZE]
+    } else {
+        &node_pub_key[..]
+    };
+    out.extend_from_slice(key);
+    out
+}
+
+/// Whether to answer at all: firmware's guard is `(filter & (1 <<
+/// ADV_TYPE_REPEATER)) != 0 && discovery_mod_timestamp >= since`
+/// (`MyMesh.cpp:796`), plus the caller's own relaying/hidden checks.
+///
+/// `since` is when the requester last heard *anyone*, so an identity that has
+/// not changed since then is the one it already knows; answering anyway costs
+/// air on a channel several nodes share, which is why this returns the reason.
+pub fn should_answer_discover(
+    req: &DiscoverRequest,
+    our_node_type: u8,
+    last_change: u32,
+) -> Result<(), DiscoverRefusal> {
+    // The filter is a bitfield of node types the requester wants back.
+    if our_node_type >= 8 || req.filter & (1u8 << our_node_type) == 0 {
+        return Err(DiscoverRefusal::NotForRepeaters);
+    }
+    if last_change < req.since {
+        return Err(DiscoverRefusal::Staler(last_change));
+    }
+    Ok(())
+}
+
+/// The whole zero-hop frame for a discover reply: `createControlData`'s payload
+/// in `sendZeroHop`'s route (``Mesh.cpp:621-631`, `:717-726`).
+pub fn build_discover_resp(
+    req: &DiscoverRequest,
+    snr4: i8,
+    node_pub_key: &[u8; PUB_KEY_SIZE],
+) -> Vec<u8> {
+    build_zero_hop_frame(PT_CONTROL, &discover_resp_payload(req, snr4, node_pub_key))
 }
 
 /// Group-channel crypto: AES-128-ECB + 2-byte HMAC-SHA256 MAC.
@@ -1182,6 +1333,114 @@ mod tests {
         );
         // A type nothing frames says so rather than guessing a shape.
         assert_eq!(framed(PT_ADVERT, &[0u8; 100]), McFraming::NotFramed);
+    }
+
+    /// Gap 29: a `DISCOVER_REQ` reads exactly as `MyMesh::onControlDataRecv`
+    /// reads it (`MyMesh.cpp:789-800`) — sub-type on the high nibble, "prefix
+    /// only" on bit 0, filter, tag, then an *optional* `since`.
+    #[test]
+    fn a_discover_request_frames_the_way_the_reference_repeater_reads_it() {
+        // 0x80 | 1: DISCOVER_REQ asking for a prefix only.
+        let mut p = vec![CTL_DISCOVER_REQ | 1, 1 << relay::ADV_TYPE_REPEATER];
+        p.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let req = parse_discover_req(&p).expect("a well-formed request");
+        assert!(req.prefix_only, "bit 0 is the prefix-only ask");
+        assert_eq!(req.filter, 1 << relay::ADV_TYPE_REPEATER);
+        assert_eq!(req.tag, 0xDEAD_BEEF);
+        assert_eq!(req.since, 0, "absent `since` is 0, not a guess");
+
+        // The same request with a `since`: four more bytes make it required.
+        p.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        assert_eq!(parse_discover_req(&p).unwrap().since, 0x1122_3344);
+
+        // A full-key ask (no prefix bit) still frames the same way.
+        let mut q = vec![CTL_DISCOVER_REQ, 0];
+        q.extend_from_slice(&7u32.to_le_bytes());
+        assert!(!parse_discover_req(&q).unwrap().prefix_only);
+
+        // `payload_len >= 6` is firmware's own floor (`:791`).
+        assert_eq!(
+            parse_discover_req(&[CTL_DISCOVER_REQ, 0, 0, 0, 0]),
+            Err(DiscoverRefusal::TooShort)
+        );
+        // Another CONTROL sub-type is not this frame.
+        assert_eq!(
+            parse_discover_req(&[CTL_DISCOVER_REQ | 0x40, 0, 0, 0, 0, 0]),
+            Err(DiscoverRefusal::NotADiscoverReq)
+        );
+        assert_eq!(parse_discover_req(&[]), Err(DiscoverRefusal::TooShort));
+    }
+
+    /// Gap 29's reply: firmware's exact bytes, both sizes. `data[0]` is the
+    /// sub-type OR'd with our node type, `data[1]` the level ×4, then the
+    /// requester's tag (so several answers can be told apart), then the key.
+    #[test]
+    fn a_discover_reply_is_the_reference_repeaters_bytes() {
+        let mut key = [0x11u8; PUB_KEY_SIZE];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let mut req = DiscoverRequest {
+            prefix_only: false,
+            tag: 0x0BAD_F00D,
+            since: 0,
+            filter: 1 << relay::ADV_TYPE_REPEATER,
+        };
+        let full = discover_resp_payload(&req, -37, &key);
+        assert_eq!(full[0], CTL_DISCOVER_RESP | relay::ADV_TYPE_REPEATER);
+        assert_eq!(full[1], 0xDB, "the inbound level, quarter-dB, as an int8");
+        assert_eq!(&full[2..6], &req.tag.to_le_bytes());
+        assert_eq!(full.len(), 6 + PUB_KEY_SIZE);
+        assert_eq!(&full[6..], &key[..], "the whole public key");
+
+        // Prefix-only: the same frame cut to `6 + PREFIX_ONLY_KEY_SIZE`.
+        req.prefix_only = true;
+        let short = discover_resp_payload(&req, 12, &key);
+        assert_eq!(short.len(), 6 + PREFIX_ONLY_KEY_SIZE);
+        assert_eq!(&short[6..], &key[..PREFIX_ONLY_KEY_SIZE]);
+
+        // A zero-hop frame: direct route, no path entries — never a flood.
+        let frame = build_discover_resp(&req, 12, &key);
+        let f = Frame::parse(&frame).expect("a parseable zero-hop frame");
+        assert_eq!(f.payload_type(), PT_CONTROL);
+        assert!(f.is_direct(), "zero-hop, not flooded: sendZeroHop's route");
+        assert_eq!(f.path_hops(), 0, "`path_len` of zero means zero hop");
+        assert_eq!(f.payload, &short[..]);
+    }
+
+    /// Gap 29's guard, ported from `:796`: the request must ask for our node
+    /// type, and our identity must not be older than the requester's `since`.
+    /// Both refusals matter — answering either way puts a redundant frame on a
+    /// channel several nodes share.
+    #[test]
+    fn a_discover_request_is_answered_only_for_our_type_and_a_newer_identity() {
+        let req = DiscoverRequest {
+            prefix_only: false,
+            tag: 1,
+            since: 100,
+            filter: 1 << relay::ADV_TYPE_REPEATER,
+        };
+        // Asked for repeaters and we changed after their `since`: answer.
+        assert_eq!(
+            should_answer_discover(&req, relay::ADV_TYPE_REPEATER, 100),
+            Ok(())
+        );
+        // The filter names the wrong type: silence, not a wrong answer.
+        assert_eq!(
+            should_answer_discover(&req, relay::ADV_TYPE_CHAT, 200),
+            Err(DiscoverRefusal::NotForRepeaters)
+        );
+        // No bit at all is not "every type" — it is nobody.
+        let none = DiscoverRequest { filter: 0, ..req };
+        assert_eq!(
+            should_answer_discover(&none, relay::ADV_TYPE_REPEATER, 998),
+            Err(DiscoverRefusal::NotForRepeaters)
+        );
+        // Our identity predates what they last heard: they already know us.
+        assert_eq!(
+            should_answer_discover(&req, relay::ADV_TYPE_REPEATER, 99),
+            Err(DiscoverRefusal::Staler(99))
+        );
     }
 }
 

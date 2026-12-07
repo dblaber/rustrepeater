@@ -300,6 +300,53 @@ pub(crate) struct Run {
     /// `[position]` bookkeeping, same reason as `ni`: the packet id must move
     /// and the interval must survive a restart.
     pub(crate) pos_state: Option<PosBook>,
+    /// The MeshCore identity's public key, when this run advertises (gap 29):
+    /// what a `DISCOVER_RESP` hands back to a requester, and the same bytes an
+    /// advert signs with. `None` = no identity, so no reply can be framed.
+    pub(crate) adv_pubkey: Option<[u8; 32]>,
+    /// Gap 29's rate limit for DISCOVER replies: firmware's `RateLimiter(4, 120)`
+    /// (`mc:examples/simple_repeater/MyMesh.cpp:868` — "max 4 every 2 minutes").
+    /// A shared channel is why: several repeaters answer one request, so a
+    /// repeater that answers every one of them doubles the air it needs.
+    pub(crate) discover: DiscoverLimit,
+}
+
+/// Fixed-window counter, ported from the reference repeater's [`RateLimiter`]:
+/// at most `max` replies per `window_s`, with the window restarting once it
+/// expires. `denied` is not an error — a skipped reply is the design.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DiscoverLimit {
+    pub(crate) max: u16,
+    pub(crate) window_s: u64,
+    start: u64,
+    count: u16,
+}
+
+impl Default for DiscoverLimit {
+    /// The reference repeater's numbers: `RateLimiter(4, 120)`.
+    fn default() -> Self {
+        Self {
+            max: 4,
+            window_s: 120,
+            start: 0,
+            count: 0,
+        }
+    }
+}
+
+impl DiscoverLimit {
+    /// `allow()` in `RateLimiter.h:13-21`: a request inside the current window
+    /// increments and is refused past the maximum; one outside restarts it.
+    pub(crate) fn allow(&mut self, now_s: u64) -> bool {
+        if now_s < self.start.saturating_add(self.window_s) {
+            self.count += 1;
+            self.count <= self.max
+        } else {
+            self.start = now_s;
+            self.count = 1;
+            true
+        }
+    }
 }
 
 /// The `[nodeinfo]` counters that outlive a run, beside [`AdvBook`] and for the
@@ -364,6 +411,8 @@ impl Run {
             adv: None,
             ni: None,
             pos_state: None,
+            adv_pubkey: None,
+            discover: DiscoverLimit::default(),
         }
     }
 
@@ -630,6 +679,7 @@ pub fn relay_run_view(
             next_epoch: adv.next_epoch(),
             sent: adv.sent(),
         });
+        run.adv_pubkey = Some(adv.pubkey());
     }
 
     // `[mc_relay] path_hash = "auto"` means "use our MeshCore identity", and the
@@ -3577,6 +3627,119 @@ fn peer_repeaters(f: &rr_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String> {
         .collect()
 }
 
+/// Answer a zero-hop CONTROL `DISCOVER_REQ` with a zero-hop `DISCOVER_RESP`
+/// (audit gap 29) — the primary way a MeshCore app finds a repeater.
+///
+/// Three of firmware's rules decide whether this fires, and all three are why
+/// the answer is quiet: the request must ask for repeaters (`filter`), our
+/// identity must not predate the requester's `since` (a responder that has not
+/// changed is one they already know), and firmware's own `RateLimiter(4, 120)`
+/// bounds the burst (`MyMesh.cpp:868`). The reply leaves after
+/// `getRetransmitDelay(resp) * 4` (`:800`) where the widened window is the
+/// point: several repeaters answer one request, so an instant answer is a
+/// collision, not politeness.
+fn mc_discover_reply(
+    cfg: &Config,
+    run: &mut Run,
+    slot: usize,
+    snr4: Option<i8>,
+    f: &rr_meshcore::Frame<'_>,
+    sink: Option<&server::Shared>,
+) -> bool {
+    let Ok(req) = rr_meshcore::parse_discover_req(f.payload) else {
+        // Not a CONTROL discover request: every other sub-type asks for
+        // something this daemon does not answer (a companion app's job), so the
+        // direct frame still stops here.
+        return false;
+    };
+    // Our public key is the identity an advert signs with: the requester uses it
+    // to reach us later, which is the whole point of the reply.
+    let Some(key) = run.adv_pubkey else {
+        emit(
+            sink,
+            "tx-mc",
+            "    mc discover skip: no [mc_advertise] identity to answer with".to_string(),
+        );
+        return false;
+    };
+    if let Err(why) = rr_meshcore::should_answer_discover(
+        &req,
+        rr_meshcore::relay::ADV_TYPE_REPEATER,
+        run.adv.map_or(0, |a| a.last_ts),
+    ) {
+        emit(sink, "tx-mc", format!("    mc discover skip: {why:?}"));
+        return false;
+    }
+    // The reply leaves on the air the request arrived on — a zero-hop frame has
+    // no other route, and answering across a slot switch would put our key on
+    // an air the requester is not listening to. Not `mc_relay.same_slot`: that
+    // is the flood-forwarding opt-in, and this frame is not a forward.
+    let egress = slot;
+    if cfg.scan_plan().get(egress).is_none() {
+        return false;
+    }
+    if !run.discover.allow(unix_now()) {
+        emit(
+            sink,
+            "tx-mc",
+            "    mc discover skip: rate limit (4 per 120 s)".to_string(),
+        );
+        return false;
+    }
+    // `data[1] = packet->_snr` — the level the request reached us at, quarter-dB.
+    // Absent SNR stays absent rather than becoming 0 dB: a false "strong" is
+    // worse than a silent reply.
+    let Some(snr4) = snr4 else {
+        emit(
+            sink,
+            "tx-mc",
+            "    mc discover skip: no SNR was measured for the request".to_string(),
+        );
+        return false;
+    };
+    let frame = rr_meshcore::build_discover_resp(&req, snr4, &key);
+    let spec = cfg.slot_radio_spec(cfg.scan_plan()[egress]);
+    let airtime = airtime_of(&spec, frame.len());
+    let now = Instant::now();
+    if !run.budgets.try_consume(egress, airtime, now) {
+        run.stats.budget_drops += 1;
+        return false;
+    }
+    // `getRetransmitDelay(resp) * 4`: the widened window every responder draws
+    // into, so the requester sees a spread rather than a pile-up.
+    let delay = cfg
+        .mc_relay
+        .forward_delay(airtime, cfg.relay.backoff_ms.unwrap_or(200))
+        * 4;
+    run.queue.push(TxItem {
+        priority: Priority::Relay,
+        frame,
+        airtime,
+        not_before: now + delay,
+        slot: egress,
+        mt_from: None,
+        mt_id: None,
+        snr4: Some(snr4),
+        hops: None,
+        redraw: false,
+    });
+    run.stats.mc_fwd += 1;
+    emit(
+        sink,
+        "tx-mc",
+        format!(
+            "    mc DISCOVER_RESP -> slot {} tag={:#010x} key={} snr={} delay={:?} airtime={:?}",
+            cfg.scan_plan()[egress].name,
+            req.tag,
+            if req.prefix_only { "prefix" } else { "full" },
+            snr_s(Some(snr4)),
+            delay,
+            airtime
+        ),
+    );
+    true
+}
+
 /// The repeaters whose copy of *our own* signed advert came back, i.e. nodes that
 /// received a frame we transmitted. `Mesh::onRecvPacket` verifies an advert's
 /// Ed25519 signature before it stores **or forwards** it, so a copy of our advert
@@ -3965,6 +4128,14 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     // direct frame still stops here — the flood gate below is the only forward
     // path they have (gap 28).
     if !f.is_flood() {
+        // Gap 29: a zero-hop CONTROL `DISCOVER_REQ` is answered in kind. It is
+        // the one direct frame this daemon *originates* rather than forwards,
+        // and it is what makes us findable by a MeshCore app's search.
+        if f.payload_type() == rr_meshcore::PT_CONTROL
+            && mc_discover_reply(cfg, run, slot, snr4, &f, sink)
+        {
+            return;
+        }
         // Copied out, not borrowed: the array is `Copy`, and holding a borrow of
         // `run` across the call would collide with the `&mut` it needs.
         if let Some(own) = run.own_path_hash {
@@ -8425,5 +8596,145 @@ path = "{state_s}"
         stop.request();
         run.join().expect("the scan loop").expect("clean stop");
         std::fs::remove_file(&state).ok();
+    }
+
+    /// Gap 29 end to end on a simulated board: a zero-hop `DISCOVER_REQ` for
+    /// repeaters draws a zero-hop `DISCOVER_RESP` that carries our own public
+    /// key and echoes the request's tag. The `snr == None` skip and the rate
+    /// limit are graded in `rr-meshcore`/unit tests above, so what is proved
+    /// here is that the *scan loop* answers at all — the half no codec test
+    /// can reach.
+    #[test]
+    fn a_zero_hop_discover_request_draws_a_zero_hop_reply() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-discover";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        std::fs::write(
+            &key,
+            rr_meshcore::identity::format_seed_file(&[0x2Au8; 32], "sim"),
+        )
+        .expect("write the identity");
+        let key_s = key.to_string_lossy().into_owned();
+        let (keys, _) = advertise::load_or_create_keys(&key).expect("load the identity");
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-discover"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+adverts = false
+
+[mc_advertise]
+enabled = true
+name = "sim discover"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        // Let the advertiser fire first: the board is deaf in TX, and a request
+        // injected during it would be missed by a run that is genuinely fine.
+        assert!(
+            until(|| air.aired(0).iter().any(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+            })),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        // A DISCOVER_REQ: sub-type | 1 (prefix only), filter, tag. `payload_len
+        // >= 6` is firmware's own floor, so the fixture pads to 6.
+        let mut payload = vec![
+            rr_meshcore::CTL_DISCOVER_REQ | 1,
+            1 << rr_meshcore::relay::ADV_TYPE_REPEATER,
+        ];
+        payload.extend_from_slice(&0x0BADF00Du32.to_le_bytes());
+        let req = rr_meshcore::build_zero_hop_frame(rr_meshcore::PT_CONTROL, &payload);
+        assert!(air.inject_as(0, &req, MC_AIRFRAME), "node 0 is not open");
+
+        let reply = until(|| {
+            air.aired(0).iter().any(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_CONTROL)
+            })
+        });
+        // The advert is also PT_ADVERT, so the first CONTROL frame aired is ours.
+        assert!(reply, "the discover request drew no CONTROL reply");
+
+        let got = air
+            .aired(0)
+            .into_iter()
+            .find(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_CONTROL)
+            })
+            .expect("a CONTROL frame on the air");
+        let resp = rr_meshcore::Frame::parse(&got).expect("the reply parses");
+        assert!(
+            resp.is_direct(),
+            "a DISCOVER_RESP is zero-hop: sendZeroHop's route, never a flood"
+        );
+        assert_eq!(resp.path_hops(), 0, "`path_len` of zero means zero hop");
+        assert_eq!(
+            resp.payload[0],
+            rr_meshcore::CTL_DISCOVER_RESP | rr_meshcore::relay::ADV_TYPE_REPEATER,
+            "sub-type OR'd with the node type that answered"
+        );
+        assert_eq!(
+            &resp.payload[2..6],
+            &0x0BADF00Du32.to_le_bytes(),
+            "the request's tag comes back, so the requester can match the answer"
+        );
+        assert_eq!(
+            &resp.payload[6..],
+            &keys.pubkey()[..rr_meshcore::PREFIX_ONLY_KEY_SIZE],
+            "prefix-only ask ({}) gets the leading 8 bytes of our own key",
+            keys.node_id()
+        );
+
+        stop.request();
+        run.join().expect("the scan loop");
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
     }
 }
