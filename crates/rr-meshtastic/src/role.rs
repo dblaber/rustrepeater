@@ -169,6 +169,61 @@ pub fn clamp_delay_ms(snr_db: Option<f32>, slot_ms: f32) -> u64 {
         }
     }
 }
+/// The delay (ms) a **queued** packet gets when the radio could not send it at
+/// its deadline: firmware recomputes the wait rather than firing the moment the
+/// radio frees up.
+///
+/// `fw:src/mesh/RadioLibInterface.cpp:710-735` (`setTransmitDelay`), called
+/// after every transmit (`:586`), after every RX (`:619`), and whenever the
+/// delay timer expires while the radio is busy (`:651` — "currently Rx/Tx-ing:
+/// reset random delay"). It reads the **front** of the TX queue and writes:
+///
+/// ```text
+/// tx_after = skipZero(min(max(tx_after + add, now + add), now + 2 * worst))
+/// ```
+///
+/// with `add` a fresh draw of the same distribution the packet was first given
+/// (weighted by its own SNR when it has one, otherwise the unweighted
+/// `getTxDelayMsec`), and `worst` [`worst_delay_ms`]. Two consequences worth
+/// reading off that line:
+///
+/// - `tx_after` and `now` are unsigned milliseconds, so a deadline that has
+///   **already passed** makes `tx_after + add < now + add`, the `max` picks
+///   `now + add`, and the packet leaves a full fresh draw after `now`. That is
+///   the bunching fix: two relays waiting behind one transmit do not both
+///   depart inside the next poll interval, because each of them re-draws.
+/// - A packet that is *not* yet due (this is called on it anyway, e.g. from the
+///   RX path) keeps what was left of its own wait and adds `add` to it; it is
+///   never moved earlier.
+///
+/// `remaining_ms` is `tx_after - now` clamped at zero — firmware's unsigned
+/// subtraction, i.e. `not_before.saturating_duration_since(now)`: `0` for a
+/// packet already overdue, the wait still owed for one that is not. `roll` is
+/// the caller's uniform [0, bound) picker and `snr_db` the SNR *the queued
+/// packet* arrived with; `None` reproduces firmware's local-packet branch
+/// (`rx_snr == 0 && rx_rssi == 0` → `startTransmitTimer(true)`), which re-draws
+/// too, with the ceiling taken at SNR 0 as firmware's `p->rx_snr` holds there.
+///
+/// The result is never zero: firmware wraps the assignment in `Time::skipZero`
+/// precisely so a recomputation cannot drop the CSMA backoff and fire at once.
+pub fn redraw_delay_ms(
+    role: Role,
+    snr_db: Option<f32>,
+    slot_ms: f32,
+    remaining_ms: u64,
+    roll: &mut dyn FnMut(u32) -> u32,
+) -> u64 {
+    let add = tx_delay_ms(role, snr_db, slot_ms, roll);
+    let cap = 2 * worst_delay_ms(snr_db.unwrap_or(0.0), slot_ms);
+    // min(remaining + add, 2 * worst), then skipZero. `remaining_ms` is already
+    // the clamped difference, so `max(tx_after + add, now + add)` reduces to it.
+    let d = remaining_ms.saturating_add(add).min(cap);
+    if d == 0 {
+        1
+    } else {
+        d
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -270,5 +325,98 @@ mod tests {
         let slot = 44.464_f32;
         let d = clamp_delay_ms(None, slot);
         assert_eq!(d, ((16 + 8) as f32 * slot) as u64);
+    }
+
+    /// A relay whose deadline passed while the radio was busy gets a **full**
+    /// fresh draw, not the leftover of the old one. That is the bunching fix:
+    /// with the deadline already behind us, firmware's
+    /// `max(tx_after + add, now + add)` resolves to `now + add`, so
+    /// `remaining_ms == 0` has to land inside the same window the packet was
+    /// first drawn from.
+    #[test]
+    fn an_overdue_relay_gets_a_fresh_draw_of_its_own_window() {
+        let slot = slot_time_ms(11, 250);
+        let snr = 8.0;
+        let cw = cw_size_for_snr(snr);
+        let floor = 2.0 * f32::from(CW_MAX) * slot;
+        for pick in [0u32, 1, 5, (1 << cw) - 1] {
+            let d = redraw_delay_ms(Role::Client, Some(snr), slot, 0, &mut |_| pick);
+            let want = (floor + pick as f32 * slot) as u64;
+            assert_eq!(d, want, "pick {pick} must land on the late window");
+        }
+        // The first copy's draw and the re-draw come from one distribution: a
+        // copy re-rolled after a transmit is not systematically later than one
+        // that was never delayed.
+        let first = tx_delay_ms(Role::Client, Some(snr), slot, &mut |_| 3);
+        let again = redraw_delay_ms(Role::Client, Some(snr), slot, 0, &mut |_| 3);
+        assert_eq!(first, again, "same pick, same delay — overdue adds nothing");
+    }
+
+    /// A packet that is **not** yet due is never moved earlier: what was left of
+    /// its own wait stays, with a fresh draw of the same window on top.
+    #[test]
+    fn a_relay_still_waiting_keeps_what_it_owes() {
+        let slot = slot_time_ms(11, 250);
+        let snr = 8.0;
+        let owed = 1_000;
+        // A `client` delay is `2*CW_MAX*slot + pick*slot`, so even pick 0 draws
+        // the late-window floor; the router arm is the one where pick 0 is zero.
+        let zero = tx_delay_ms(Role::Client, Some(snr), slot, &mut |_| 0);
+        assert!(zero > 0, "the late floor is part of every client draw");
+        assert_eq!(
+            redraw_delay_ms(Role::Client, Some(snr), slot, owed, &mut |_| 0),
+            owed + zero,
+            "the owed wait survives a zero draw"
+        );
+        assert_eq!(
+            redraw_delay_ms(Role::Client, Some(snr), slot, owed, &mut |_| 2),
+            owed + tx_delay_ms(Role::Client, Some(snr), slot, &mut |_| 2),
+            "the owed wait plus a fresh draw"
+        );
+        assert_eq!(
+            redraw_delay_ms(Role::Router, Some(snr), slot, owed, &mut |_| 0),
+            owed,
+            "an early-window pick of 0 adds nothing to a packet still waiting"
+        );
+    }
+
+    /// The ceiling is firmware's `now + 2 * getTxDelayMsecWeightedWorst`, and
+    /// the result is never zero (`Time::skipZero`): a re-computation landing on
+    /// 0 would drop the CSMA backoff and fire immediately, which is the one
+    /// thing firmware's own comment says it is guarding against.
+    #[test]
+    fn the_redraw_is_capped_and_never_zero() {
+        let slot = slot_time_ms(11, 250);
+        let snr = 8.0;
+        assert_eq!(
+            redraw_delay_ms(Role::Client, Some(snr), slot, 10_000_000, &mut |_| 3),
+            2 * worst_delay_ms(snr, slot),
+            "an enormous owed wait is clamped to 2*worst"
+        );
+        // A router at pick 0 draws 0 ms; the packet must still wait.
+        assert_eq!(
+            redraw_delay_ms(Role::Router, Some(0.0), slot, 0, &mut |_| 0),
+            1,
+            "skipZero: a zero draw becomes 1 ms, never 0"
+        );
+        // The unweighted (no measured SNR) path too — firmware's local-packet arm.
+        assert_eq!(redraw_delay_ms(Role::Router, None, slot, 0, &mut |_| 0), 1);
+        assert!(redraw_delay_ms(Role::RouterLate, None, slot, 0, &mut |_| 7) > 1);
+    }
+
+    /// The window the re-draw picks from is the one the **queued packet's own**
+    /// SNR selects, because firmware reads `p->rx_snr` out of the queued packet
+    /// rather than the last frame heard.
+    #[test]
+    fn the_redraw_window_comes_from_the_queued_packets_snr() {
+        let slot = slot_time_ms(11, 250);
+        let worst = |snr: f32| redraw_delay_ms(Role::Client, Some(snr), slot, 0, &mut |n| n - 1);
+        let (good, poor) = (worst(10.0), worst(-20.0));
+        assert_eq!(cw_size_for_snr(10.0), CW_MAX);
+        assert_eq!(cw_size_for_snr(-20.0), CW_MIN);
+        assert!(
+            good > poor,
+            "the worst pick of a wider CW lands later: {good} vs {poor}"
+        );
     }
 }

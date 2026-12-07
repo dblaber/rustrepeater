@@ -48,6 +48,31 @@ pub struct TxItem {
     /// `fw:src/mesh/FloodingRouter.cpp:79-85` + `MeshPacketQueue.cpp:133-134`),
     /// so the comparison is between two hop limits, never a guess.
     pub hops: Option<u8>,
+
+    /// Whether `not_before` may be drawn **again** when the radio could not send
+    /// the item at its deadline, or has to be kept.
+    ///
+    /// Firmware re-times the front of the TX queue with a fresh draw of the same
+    /// distribution it was first given (`fw:src/mesh/RadioLibInterface.cpp:710-735`,
+    /// see `rr_meshtastic::role::redraw_delay_ms`), so the answer travels with
+    /// the packet instead of being guessed from the bytes: the delays this
+    /// daemon queues are not one distribution.
+    ///
+    /// - `true` — a relay queued on the Meshtastic role model's contention
+    ///   window. That is the distribution firmware re-draws, and re-drawing it
+    ///   is what stops two relays waiting behind one transmit from both leaving
+    ///   inside the next poll tick (`role = client` at SF11/250 spreads copies
+    ///   over a ~12 s window; firing them together storms the air the window
+    ///   exists to space them on).
+    /// - `false` — a MeshCore forward, whose delay is a multiple of the frame's
+    ///   own airtime. MeshCore's own core has no transmit-delay field at all
+    ///   (`txAfter`/`tx_after` appear nowhere in `mc:src/`); its re-roll lives in
+    ///   the radio wrapper that is not vendored, so a forward stays on the delay
+    ///   that was read rather than being re-drawn on a model that was not.
+    /// - `false` — a pinned `[relay] backoff_ms` (fact 33's lab escape hatch):
+    ///   re-drawing it would silently retune a config whose whole point is a
+    ///   deterministic delay.
+    pub redraw: bool,
 }
 
 #[derive(Debug)]
@@ -105,6 +130,32 @@ impl TxQueue {
 
     pub fn front_ready(&self, now: Instant) -> bool {
         self.items.front().is_some_and(|i| i.not_before <= now)
+    }
+
+    /// The next item to leave, without popping it.
+    ///
+    /// Firmware's `setTransmitDelay` reads `txQueue.getFront()` and re-times
+    /// exactly that one packet (`fw:src/mesh/RadioLibInterface.cpp:711`), so a
+    /// caller that has to re-roll a backoff needs the front, not a scan.
+    pub fn front(&self) -> Option<&TxItem> {
+        self.items.front()
+    }
+
+    /// Move the front item's earliest-TX instant to `at`, re-sorting if that
+    /// made it later than its successor; returns the instant it had before.
+    ///
+    /// `None` when the queue is empty. This is the write half of
+    /// [`TxQueue::front`]: a packet the radio could not send at its deadline
+    /// waits a fresh window instead of leaving the moment the air frees.
+    pub fn reschedule_front(&mut self, at: Instant) -> Option<Instant> {
+        let old = {
+            let f = self.items.front_mut()?;
+            let old = f.not_before;
+            f.not_before = at;
+            old
+        };
+        self.resort();
+        Some(old)
     }
 
     pub fn len(&self) -> usize {
@@ -173,17 +224,23 @@ impl TxQueue {
             }
         }
         if n > 0 {
-            // Re-sort after the move: an item pushed to the end of the late
-            // window must not sit ahead of relays that are ready sooner.
-            let mut v: Vec<TxItem> = self.items.drain(..).collect();
-            v.sort_by(|a, b| {
-                b.priority
-                    .cmp(&a.priority)
-                    .then(a.not_before.cmp(&b.not_before))
-            });
-            self.items = v.into();
+            self.resort();
         }
         n
+    }
+
+    /// Re-establish transmit order (priority, then earliest `not_before`) after
+    /// an item's instant moved. Ties keep insertion order.
+    fn resort(&mut self) {
+        // An item pushed to the end of a window must not sit ahead of relays
+        // that are ready sooner.
+        let mut v: Vec<TxItem> = self.items.drain(..).collect();
+        v.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then(a.not_before.cmp(&b.not_before))
+        });
+        self.items = v.into();
     }
 }
 
@@ -206,6 +263,7 @@ mod tests {
             mt_id: None,
             snr4: None,
             hops: None,
+            redraw: true,
         }
     }
 
@@ -263,6 +321,7 @@ mod tests {
             mt_id: None,
             snr4: None,
             hops: None,
+            redraw: true,
         });
         assert!(q.pop_ready(Instant::now()).is_none());
         assert!(q.pop_ready(later).is_some());
@@ -343,5 +402,100 @@ mod tests {
         q.push(relay);
         assert!(q.remove_relay_below(0xAA, 7, 255).is_none());
         assert_eq!(q.len(), 1);
+    }
+
+    /// The re-timed relay must yield the front to a relay that is ready sooner,
+    /// and must not be popped early. This is the whole point of the pair: a
+    /// packet the radio could not send at its deadline waits a fresh window
+    /// instead of leaving the moment the air frees.
+    #[test]
+    fn reschedule_front_yields_to_a_relay_that_is_ready_sooner() {
+        let now = Instant::now();
+        let mut q = TxQueue::new(4);
+        let mut late = item_on(Priority::Relay, 1, 0);
+        late.not_before = now;
+        let mut early = item_on(Priority::Relay, 2, 0);
+        early.not_before = now + std::time::Duration::from_millis(10);
+        q.push(late);
+        q.push(early);
+        // `front` is a peek: the queue is unchanged by looking at it.
+        assert_eq!(q.front().map(|i| i.frame[0]), Some(1));
+        assert_eq!(q.len(), 2);
+
+        let push = std::time::Duration::from_millis(500);
+        let old = q
+            .reschedule_front(now + push)
+            .expect("a non-empty queue has a front");
+        assert_eq!(old, now, "the caller gets the instant it is replacing");
+        // The re-timed relay is no longer next; the 10 ms one is.
+        assert_eq!(q.front().map(|i| i.frame[0]), Some(2));
+        let soon = now + std::time::Duration::from_millis(10);
+        assert!(
+            q.pop_ready(now).is_none(),
+            "the new head is not due yet either — the queue never jumps ahead"
+        );
+        assert!(
+            q.pop_ready(soon).is_some_and(|i| i.frame[0] == 2),
+            "the earlier-relay goes first once it is due"
+        );
+        assert!(
+            q.pop_ready(soon).is_none(),
+            "the re-timed relay is still held back"
+        );
+        assert!(
+            q.pop_ready(now + push).is_some_and(|i| i.frame[0] == 1),
+            "and leaves once its fresh window closes"
+        );
+    }
+
+    /// A direct-priority item is never overtaken by a re-timed relay, and only
+    /// the front item's deadline moves — a scan that re-timed every pending
+    /// relay would push the whole backlog past a packet that was already due.
+    #[test]
+    fn reschedule_front_moves_one_item_and_keeps_priority_order() {
+        let now = Instant::now();
+        let mut q = TxQueue::new(4);
+        let mut a = item_on(Priority::Relay, 1, 0);
+        a.not_before = now;
+        let mut b = item_on(Priority::Relay, 2, 0);
+        b.not_before = now + std::time::Duration::from_millis(20);
+        q.push(a);
+        q.push(b);
+        // A relay is in front only because nothing else is queued.
+        q.push(item_on(Priority::Direct, 9, 0));
+        assert_eq!(q.front().map(|i| i.frame[0]), Some(9), "Direct leads");
+
+        q.reschedule_front(now + std::time::Duration::from_millis(900));
+        // The Direct item was the front, so it is the one that moved; the two
+        // relays keep the deadlines they were queued with.
+        let after: Vec<(u8, u64)> = q
+            .iter()
+            .map(|i| {
+                (
+                    i.frame[0],
+                    i.not_before
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        assert!(after[0].0 == 9 && after[0].1 >= 900, "{after:?}");
+        assert_eq!(
+            after[1..],
+            [(1, 0), (2, 20)],
+            "the queued relays are untouched"
+        );
+        assert!(q.reschedule_front(now).is_some());
+    }
+
+    /// An empty queue answers `None` to both halves, so the engine's re-draw
+    /// hook cannot invent a transmit out of nothing.
+    #[test]
+    fn an_empty_queue_has_no_front_to_retime() {
+        let mut q = TxQueue::new(4);
+        assert!(q.front().is_none());
+        assert!(q.reschedule_front(Instant::now()).is_none());
     }
 }

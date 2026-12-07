@@ -1046,8 +1046,8 @@ mod tests {
         let n = slot_count(us, 250);
         assert_eq!(n, 104, "US/250 has 104 slots, so the hash is not constant");
         assert_ne!(
-            factory_slot(&us, n, "LongFast"),
-            factory_slot(&us, n, "ShortFast"),
+            factory_slot(us, n, "LongFast"),
+            factory_slot(us, n, "ShortFast"),
             "the hash must depend on the name it was given"
         );
         let mut fixed = *us;
@@ -1055,7 +1055,7 @@ mod tests {
         assert_eq!(factory_slot(&fixed, n, "whatever"), 6, "1-based to 0-based");
         // Firmware guards `% 0` on a degenerate band (`RadioInterface.cpp:1406`);
         // so must we, or a bad row panics instead of answering.
-        assert_eq!(factory_slot(&us, 0, "LongFast"), 0);
+        assert_eq!(factory_slot(us, 0, "LongFast"), 0);
     }
 
     /// No region in this firmware checkout uses the preset-hash arm: every

@@ -1717,6 +1717,11 @@ pub fn relay_run_view(
                         + item.airtime
                         + Duration::from_millis(cfg.relay.backoff_ms.unwrap_or(200));
                 }
+                // Firmware re-times the packet still waiting at the front of
+                // the queue after every transmit, so a relay whose backoff
+                // lapsed during this burst waits a fresh draw of the window it
+                // was queued on instead of leaving on the tick after us.
+                redraw_front_relay(cfg, &mut run, shared);
                 push_views(shared, &plan, &mut run, idx);
             }
             continue;
@@ -3259,6 +3264,10 @@ fn queue_mt_relay(
         // heard limit instead would make a plain re-hearing of the copy we
         // already queued look like an upgrade and re-relay it (gap 14).
         hops: Some(relay.hop_limit),
+        // Queued on the role model's contention window unless the file pinned
+        // `[relay] backoff_ms`, so it is re-drawn exactly as firmware re-times
+        // a queued relay (a pinned delay stays pinned — `TxItem::redraw`).
+        redraw: cfg.relay.backoff_ms.is_none(),
     });
     emit(
         sink,
@@ -3271,6 +3280,92 @@ fn queue_mt_relay(
             slot_role
         ),
     );
+}
+
+/// Which contention window a queued relay is re-drawn on. Three facts, each from
+/// a different place: the **egress slot's** grid (the queued item's own slot, not
+/// the one that just transmitted — a two-slot plan re-times a relay waiting on
+/// the other air), that slot's **role** (`Slot::role`, so one radio can play
+/// different parts on two airs), and the **SNR the frame arrived with**, which
+/// firmware reads back out of the queued packet (`p->rx_snr`) rather than from
+/// the last frame heard.
+fn redraw_window(
+    cfg: &Config,
+    mt_role: rr_meshtastic::role::Role,
+    slot: usize,
+    snr4: Option<i8>,
+) -> (rr_meshtastic::role::Role, f32, Option<f32>) {
+    let egress = &cfg.scan_plan()[slot];
+    (
+        egress.role(mt_role),
+        rr_meshtastic::slot_time_ms(egress.sf, egress.bw_khz),
+        snr4.map(rr_meshtastic::snr_db),
+    )
+}
+
+/// Re-draw the front relay's backoff because the radio could not send it when
+/// it was due (fact: firmware's `setTransmitDelay`,
+/// `fw:src/mesh/RadioLibInterface.cpp:710-735`).
+///
+/// A firmware radio calls that after **every** transmit (`:586`), after every
+/// receive (`:619`), and whenever a delay timer expires while the radio is busy
+/// (`:651` — "currently Rx/Tx-ing: reset random delay"). Each call reads
+/// `txQueue.getFront()` and gives that one packet a fresh draw of the delay it
+/// was originally given, clamped to `2 * worst`. Our loop had none of it: a
+/// relay whose deadline passed while the radio was talking left on its stale
+/// instant, one poll tick after the transmit that blocked it. With
+/// `role = client` — the default — firmware spreads a slot's copies over the
+/// late window (`2*CW_MAX + 2^CW` slot times, ~0.7–12 s at SF11/250) precisely
+/// so several repeaters do not answer the same frame together; firing them
+/// back-to-back is what that window exists to prevent, and it is what the
+/// airtime contention the role model prices goes unmeasured by.
+///
+/// The item's own `snr4` drives the draw, because firmware reads the SNR back
+/// out of the *queued* packet (`p->rx_snr`) rather than the last frame heard;
+/// a queued item with no measured SNR takes the unweighted path, as it did on
+/// the way in. Only `TxItem::redraw` items move — a MeshCore forward or a
+/// pinned `[relay] backoff_ms` keeps the delay that was computed for it.
+///
+/// Returns the new deadline when the front relay was moved.
+fn redraw_front_relay(
+    cfg: &Config,
+    run: &mut Run,
+    sink: Option<&server::Shared>,
+) -> Option<Instant> {
+    // Copied out first: `reschedule_front` needs the queue mutably, and the
+    // fields below describe the item it is about to move.
+    let (redraw, mt_id, snr4, not_before, slot) = {
+        let f = run.queue.front()?;
+        (f.redraw, f.mt_id, f.snr4, f.not_before, f.slot)
+    };
+    if !redraw {
+        return None;
+    }
+    let (role, slot_ms, snr) = redraw_window(cfg, run.mt_role, slot, snr4);
+    let at = Instant::now();
+    // Firmware's unsigned `tx_after - now`: a packet already overdue contributes
+    // nothing, so the fresh draw starts from `now`.
+    let remaining = not_before.saturating_duration_since(at).as_millis() as u64;
+    let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
+    let ms = rr_meshtastic::redraw_delay_ms(role, snr, slot_ms, remaining, &mut roll);
+    let at_new = at + Duration::from_millis(ms);
+    let old = run.queue.reschedule_front(at_new)?;
+    // Firmware logs the move too (`"Move queued packet to late rebroadcast
+    // window %ums from now"`, `RadioLibInterface.cpp:789`). Without a line the
+    // only evidence that a queued relay still exists is a counter nobody is
+    // watching, and a re-timed relay reads exactly like a dropped one.
+    emit(
+        sink,
+        "tx-mt",
+        format!(
+            "    re-backoff slot {} id={:08X} late={:?} -> +{ms} ms ({} window re-drawn)",
+            cfg.scan_plan()[slot].name,
+            mt_id.unwrap_or(0),
+            at.saturating_duration_since(old),
+            role.name(),
+        ),
+    );
+    Some(at_new)
 }
 
 /// Record, for one node, the snoop cursor of the frame it was just heard in —
@@ -3678,6 +3773,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             // MeshCore has no hop field a Meshtastic upgrade could compare to,
             // and `mt_from` is None, so `remove_relay_below` never matches it.
             hops: None,
+            // MeshCore's vendored core has no transmit-delay field at all, so
+            // there is no upstream re-roll to reproduce and no distribution to
+            // draw from a second time: the forward keeps what `forward_delay`
+            // computed for it.
+            redraw: false,
         });
         run.stats.mc_fwd += 1;
         emit(
@@ -3869,6 +3969,11 @@ fn queue_shifts(
             // recorded so its own copy reads as a dupe, and its hop limit belongs
             // to the far radio's queue, not ours. Not a replacement target.
             hops: None,
+            // A bridge shift joins the queue on the same two recipes a relay
+            // does — the pinned backoff or the (unweighted, because the egress
+            // radio never heard the frame) role grid — so the answer is the same
+            // test, with the MeshCore case excluded for the reason above.
+            redraw: sh.mc_key.is_none() && cfg.relay.backoff_ms.is_none(),
         });
         run.stats.bridge_tx += 1;
         emit(
@@ -6012,6 +6117,216 @@ path = "/tmp/opencode/captured.hexl"
         queue_shifts(&cfg, &plan, &mut run, None, vec![shift(9)]);
         assert_eq!(run.queue.len(), 0);
         assert_eq!(run.stats.bridge_tx + run.stats.bridge_drop, 0);
+    }
+
+    /// A second plan whose egress air is `SF7/62.5k` — a slot time of 16.8 ms
+    /// against `slow`'s 44.5 ms. The client floor is `2*CW_MAX*slot`, so the two
+    /// airs are separated by a factor that cannot be confused: a re-draw that
+    /// read the wrong slot's grid puts a 711 ms floor under an SF7 relay.
+    const SLOW_AND_FAST: &str = r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "slow"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[[slots]]
+name = "fast"
+protocol = "meshtastic"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+"#;
+
+    fn relay_item(slot: usize, at: Instant, redraw: bool, snr4: Option<i8>) -> TxItem {
+        TxItem {
+            priority: Priority::Relay,
+            frame: vec![0xAA; 40],
+            airtime: Duration::from_millis(100),
+            not_before: at,
+            slot,
+            mt_from: Some(0xFEED_FACE),
+            mt_id: Some(0x1234_5678),
+            snr4,
+            hops: Some(2),
+            redraw,
+        }
+    }
+
+    /// A queued relay whose deadline lapsed during a transmit waits a fresh
+    /// draw of the window it was queued on instead of leaving the tick after us
+    /// (`fw:src/mesh/RadioLibInterface.cpp:711-789`). The late window's floor is
+    /// the observable: it is what keeps three repeaters from answering one frame
+    /// back-to-back.
+    #[test]
+    fn a_relay_that_missed_its_deadline_waits_a_fresh_window() {
+        let cfg = cfg_with("");
+        let mut run = Run::new(&cfg);
+        let now = Instant::now();
+        // Overdue, as it is when a transmit held the radio past its deadline.
+        run.queue.push(relay_item(
+            0,
+            now - Duration::from_millis(300),
+            true,
+            Some(32),
+        ));
+        let moved = redraw_front_relay(&cfg, &mut run, None).expect("the front relay moves");
+        // Bounds from the untruncated slot time, rounded outward — the helper
+        // truncates only its final sum, so a `u64` slot time here would make the
+        // window tighter than the code can possibly be.
+        let slot = f64::from(rr_meshtastic::slot_time_ms(11, 250));
+        let cw = f64::from(rr_meshtastic::cw_size_for_snr(8.0));
+        let floor = (16.0 * slot) as u64; // 2*CW_MAX, the late window's floor
+        let ceil = ((16.0 + 2f64.powf(cw)) * slot) as u64 + 1;
+        let got = u64::try_from(moved.saturating_duration_since(now).as_millis()).unwrap();
+        assert!(
+            (floor..ceil).contains(&got),
+            "{got} ms must land inside the late window [{floor}, {ceil})"
+        );
+        assert_eq!(
+            run.queue.front().map(|i| i.not_before),
+            Some(moved),
+            "the queue holds the new deadline, and the item is still queued"
+        );
+        assert_eq!(run.queue.len(), 1, "re-timed, never dropped or duplicated");
+    }
+
+    /// A **MeshCore** forward keeps the delay it was given: MeshCore's vendored
+    /// core has no transmit-delay field to re-time (no `txAfter` in `Mesh.cpp`),
+    /// so re-drawing it would invent firmware behaviour rather than follow it.
+    /// Same for a pinned `[relay] backoff_ms` — the file asked for a fixed wait.
+    #[test]
+    fn a_forward_without_a_window_to_redraw_is_left_alone() {
+        let cfg = cfg_with("");
+        let mut run = Run::new(&cfg);
+        let at = Instant::now() + Duration::from_millis(5);
+        run.queue.push(relay_item(0, at, false, Some(32)));
+        assert!(
+            redraw_front_relay(&cfg, &mut run, None).is_none(),
+            "redraw = false is not this hook's item"
+        );
+        assert_eq!(
+            run.queue.front().map(|i| i.not_before),
+            Some(at),
+            "the delay it was queued with is the delay it leaves on"
+        );
+    }
+
+    /// End to end, every re-draw of a relay waiting on the fast air lands inside
+    /// the **fast air's** window — never the slow air's, which is the one the
+    /// transmit that delayed it was actually on. A measured SNR is required for
+    /// this to mean anything: only the weighted path has a late-window floor.
+    ///
+    /// The bound is the fast grid's own range, so a correct helper can never
+    /// exceed it; had the slow grid been used instead, its ceiling is 6395 ms and
+    /// most of its draws land above 2423 ms, so 20 rolls would blow past it with
+    /// near-certainty. That asymmetry is what makes this a test and not a tautology.
+    #[test]
+    fn the_redraw_draws_the_egress_slots_grid_not_the_transmitters() {
+        let cfg: Config = toml::from_str(SLOW_AND_FAST).expect("parses");
+        cfg.validate().expect("validates");
+        let snr = 8.0;
+        let cw = u64::from(rr_meshtastic::cw_size_for_snr(snr));
+        // Bounds from the untruncated slot time, rounded outward: the helper
+        // truncates only its final millisecond sum, never the slot time itself.
+        let window = |sf: u8, bw: u32| {
+            let slot = rr_meshtastic::slot_time_ms(sf, bw) as f64;
+            (16.0 * slot) as u64..((16.0 + (1u64 << cw) as f64) * slot) as u64 + 1
+        };
+        let fast = window(7, 62);
+        let slow = window(11, 250);
+        assert!(
+            fast.end < slow.end && fast.start < slow.start,
+            "the test's premise: fast {fast:?} vs slow {slow:?}"
+        );
+
+        for _ in 0..20 {
+            let now = Instant::now();
+            let mut run = Run::new(&cfg);
+            run.queue
+                .push(relay_item(1, now, true, Some((snr * 4.0) as i8)));
+            let moved = redraw_front_relay(&cfg, &mut run, None).expect("the relay moves");
+            let got = u64::try_from(moved.saturating_duration_since(now).as_millis()).unwrap();
+            assert!(
+                fast.contains(&got),
+                "{got} ms is outside the SF7/62.5k window {fast:?}; \
+                 the slow grid would put it in {slow:?}"
+            );
+        }
+        // The other slot on the same plan pays its own floor.
+        for _ in 0..20 {
+            let now = Instant::now();
+            let mut run = Run::new(&cfg);
+            run.queue
+                .push(relay_item(0, now, true, Some((snr * 4.0) as i8)));
+            let moved = redraw_front_relay(&cfg, &mut run, None).expect("the relay moves");
+            let got = u64::try_from(moved.saturating_duration_since(now).as_millis()).unwrap();
+            assert!(
+                slow.contains(&got),
+                "{got} ms is outside the SF11/250 window {slow:?}"
+            );
+        }
+    }
+
+    /// The same claim read off the resolver itself, where the roll cannot blur
+    /// it: the grid is the **egress slot's** SF and bandwidth, and the SNR is the
+    /// queued item's own.
+    #[test]
+    fn the_redraw_window_reads_the_egress_slot_and_the_items_snr() {
+        let cfg: Config = toml::from_str(SLOW_AND_FAST).expect("parses");
+        cfg.validate().expect("validates");
+        let (role, fast_ms, snr) = redraw_window(&cfg, rr_meshtastic::Role::Client, 1, Some(32));
+        assert_eq!(role, rr_meshtastic::Role::Client, "no slot role: plan-wide");
+        assert!(
+            (fast_ms - rr_meshtastic::slot_time_ms(7, 62)).abs() < 0.01,
+            "{fast_ms} is not the SF7/62.5k slot time"
+        );
+        assert_eq!(snr, Some(8.0), "the item's own SNR, quarter-dB decoded");
+        let (_, slow_ms, none) = redraw_window(&cfg, rr_meshtastic::Role::Client, 0, None);
+        assert!(
+            (slow_ms - rr_meshtastic::slot_time_ms(11, 250)).abs() < 0.01,
+            "{slow_ms} is not the SF11/250 slot time"
+        );
+        assert_eq!(none, None, "an unmeasured SNR stays the unweighted path");
+        assert!(
+            slow_ms > 2.0 * fast_ms,
+            "the two grids are not interchangeable: {slow_ms} vs {fast_ms}"
+        );
+    }
+
+    /// A slot that names its own `role` is re-drawn on that role's window; the
+    /// plan-wide `[relay] role` is only the default — `Slot::role`, the same
+    /// resolver the queueing path, the dupe verdict and the banner use.
+    #[test]
+    fn a_slots_own_role_wins_for_the_redraw() {
+        let cfg: Config = toml::from_str(&format!(
+            "{SLOW_AND_FAST}[[slots]]\nname = \"rtr\"\nprotocol = \"meshtastic\"\n\
+             freq_hz = 909375000\nbw_khz = 250\nsf = 11\ncr = 5\nrole = \"router\"\n"
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let (role, _, _) = redraw_window(&cfg, rr_meshtastic::Role::Client, 2, None);
+        assert_eq!(role, rr_meshtastic::Role::Router, "the slot's own role");
+        let (role, _, _) = redraw_window(&cfg, rr_meshtastic::Role::RouterLate, 0, None);
+        assert_eq!(
+            role,
+            rr_meshtastic::Role::RouterLate,
+            "a slot with no role takes the plan-wide one"
+        );
+    }
+
+    /// Nothing queued, nothing to re-time — the hook runs after every transmit,
+    /// including the ones that empty the queue.
+    #[test]
+    fn an_empty_queue_has_no_relay_to_retime() {
+        let cfg = cfg_with("");
+        let mut run = Run::new(&cfg);
+        assert!(redraw_front_relay(&cfg, &mut run, None).is_none());
+        assert!(run.queue.front().is_none());
     }
 
     #[test]
