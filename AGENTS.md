@@ -2022,6 +2022,56 @@ All in PLAN.md §1.3; highlights that bite hardest:
     caller. `auth.forget()` sets the refusal itself, because the next request will
     earn one and the operator just asked to be locked out.
 
+
+48. **An unplugged adapter is its own error class, and a chain walk does not
+    find it** (2026-12-07, the operator's "still showed connected" report —
+    the CH341 pulled while the daemon ran). Three things had to be true before
+    the run could survive a replug, and the middle one was not obvious:
+    - **The transport must classify the loss.** A libusb `NoDevice` is not a
+      timeout and not a generic io failure: `rr-ch341` now has
+      `Error::Disconnected`, `classify_transfer` maps `NoDevice`/`NotFound` to
+      it, and it carries through every layer as `BusError::Disconnected`
+      (`rr-sx1262`), preserved by `rr-radio`'s `keep()` (`.context()` keeps
+      the cause; the old `anyhow!("{e}")` flattened it into a string and the
+      class was gone). `rr-sim` models the same thing: `Medium::pull(node)`
+      makes every bus call answer `Disconnected` and `open` refuse (there is
+      no device to open), `replug(node)` puts it back — the claim is released
+      on pull because the kernel releases the interface on unplug, and a
+      generation counter keeps a replaced bus's `Drop` from freeing a claim
+      that is not its own.
+    - **The scan loop must stop pretending.** The 20 ms GetIRQ poll is the
+      loop's heartbeat, and its error arm used to swallow *every* error, so an
+      unplugged board made the run spin on a dead chip forever while
+      `/api/status` answered a healthy `radio` and the log stopped growing.
+      Every radio-touching error arm now runs `check_link` first: the loop
+      stops touching the chip, publishes `radio-lost` (event + view), and
+      retries `open_radio` every 1 s from the loop's top. A queued relay or a
+      broadcast that died mid-flight goes back to its queue/schedule; the
+      startup arm is loss-aware too (a replug between `open_radio` and the
+      first command is the same loss, and the run must not die over it).
+    - **The class must be matched by variant, not by walking the chain.**
+      Measured: the error chain has **one** element — the driver's
+      `rr_sx1262::Error::Bus(..)` wrapper — because thiserror's
+      `#[error(transparent)]` delegates `Display` but registers no `source()`,
+      so `is::<BusError>()` is false at the only link that exists. `lost_in`
+      therefore matches `BusError::Disconnected`, `Error::Bus(Disconnected)`
+      and `rr_ch341::Error::Disconnected` directly. A chain-walk-only matcher
+      compiles, looks right, and never fires — the first version of this fact
+      was exactly that, and the sim test caught it in one run.
+
+    The published half is `server::RadioLinkView` (`Shared::radio_link`,
+    pushed by the loop at each transition, read by `/api/status`, the MQTT
+    `status` row, the run card and the dashboard's Runtime-policy table):
+    `state` `up`/`lost`, `since_epoch`, `last_error` kept **through** a
+    successful reconnect (a board that flapped overnight is still explainable
+    in the morning — the `BusView` rule), `reconnect_attempts`, `note`. The
+    rule it exists for: a daemon whose adapter was unplugged must not look
+    *connected*, and the corollary is that it must not die either — the API,
+    views and bus keep answering while the chip waits. Pinned offline by
+    `engine::tests::an_unplugged_adapter_is_said_out_loud_and_a_replug_restores_the_run`
+    (pull → `lost` published + `radio-lost` logged + run alive; replug → `up`
+    + `radio-back` + RX re-armed, `last_error` kept).
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

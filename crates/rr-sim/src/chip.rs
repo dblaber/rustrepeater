@@ -249,6 +249,11 @@ pub(crate) struct Node {
     /// A driver has this board open. Two of them on one `(medium, node)` would
     /// be the same mistake as two tasks selecting one USB adapter.
     pub claimed: bool,
+    /// Which claim generation this node holds: every [`crate::open`] bumps
+    /// it, so a bus that was replaced can never release a claim that is not
+    /// its own (the reconnect path drops the old board *after* the new one
+    /// has claimed).
+    pub claim_gen: u64,
     /// Harness hook: the board has been **pulled** — every bus call from it
     /// answers `BusError::Disconnected` until [`crate::Medium::replug`]. The
     /// model is the unplug itself: a real CH341 unplug drops the SX1262's
@@ -301,6 +306,7 @@ impl Node {
             queued: VecDeque::new(),
             rx_info: None,
             claimed: false,
+            claim_gen: 0,
             pulled: false,
             aired: Vec::new(),
             got: Vec::new(),

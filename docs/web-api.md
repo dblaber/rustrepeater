@@ -143,7 +143,7 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | Route | What it answers |
 | --- | --- |
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
-| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
+| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `radio_link` (the transport's own state: `up` or `lost`, why, and what the loop is doing about it), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=&direct_only=` | every node this run knows, newest-first: the name and kind its own frames carried, whether we hear it direct or through a relay, its position where it published one, and the relay bytes heard on the air with what they resolve to |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |

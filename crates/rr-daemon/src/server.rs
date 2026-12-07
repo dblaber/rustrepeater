@@ -1934,6 +1934,48 @@ impl Default for BusView {
         }
     }
 }
+
+/// What the scan loop last observed about the **transport** — the USB adapter
+/// (or simulated board) behind the radio — and what it is doing about it.
+///
+/// The rule this exists for: a daemon whose adapter was unplugged must not
+/// look *connected*. Every surface the operator reads (the run card, the
+/// status endpoint, the bus) answers this view, which the scan loop pushes
+/// at each transition it actually observes — the same pushed-not-inferred
+/// rule `BusView` follows for the broker.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RadioLinkView {
+    /// `"up"` — the last bus call answered; `"lost"` — the adapter is gone
+    /// and the loop has stopped touching the chip.
+    pub state: String,
+    /// Unix second the current state began.
+    pub since_epoch: u64,
+    /// Why the link went down, when it is down: the transport error's own
+    /// words (a libusb `NoDevice`, a pulled sim board), kept through a
+    /// successful reconnect so a board that flapped overnight is still
+    /// visible in the morning — the same rule `BusView::last_error` follows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Attempts since the link was lost: reconnects tried and failed. `0`
+    /// while the link is up (a healthy run has nothing to count).
+    pub reconnect_attempts: u64,
+    /// What the loop is doing about it, in words — empty while up. A page
+    /// reads this instead of inventing a retry policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Default for RadioLinkView {
+    fn default() -> Self {
+        Self {
+            state: "up".into(),
+            since_epoch: crate::state::unix_now(),
+            last_error: None,
+            reconnect_attempts: 0,
+            note: None,
+        }
+    }
+}
 /// One (frequency, SF, bandwidth, airframe) combination the survey loop has
 /// visited, with what it heard there.
 ///
@@ -2096,6 +2138,11 @@ pub struct Shared {
     bus_mc: Mutex<BusView>,
     bus_publishes_mt: AtomicU64,
     bus_publishes_mc: AtomicU64,
+    /// What the transport (USB adapter / sim board) last said about itself.
+    /// Pushed by the scan loop at each transition it observes — up, lost,
+    /// reconnected — and read by `/api/status`, the run card and the bus,
+    /// because a daemon with an unplugged adapter must not look connected.
+    radio_link: Mutex<RadioLinkView>,
     duty_total: Mutex<(u64, u64)>,
     tx_req: Mutex<Option<TxRequest>>,
     /// The operator's `POST /api/advert`: send the identity frame now rather than
@@ -2389,6 +2436,22 @@ impl Shared {
 
     pub fn is_monitor(&self) -> bool {
         self.monitor.load(Ordering::Relaxed)
+    }
+
+    /// The transport's current state, as the scan loop last pushed it. A
+    /// reader of this never infers: the loop owns the radio, and only it
+    /// knows when a bus call failed or a reconnect worked.
+    pub fn radio_link(&self) -> RadioLinkView {
+        self.radio_link
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Push the transport state. Called by the scan loop at every transition
+    /// it observes (up → lost → reconnected), never by a reader.
+    pub fn set_radio_link(&self, view: RadioLinkView) {
+        *self.radio_link.lock().unwrap_or_else(|p| p.into_inner()) = view;
     }
 
     pub fn set_survey(&self, survey: bool) {
@@ -3057,6 +3120,12 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "stats": shared.stats(),
                     "slots": shared.slots(),
                     "identity": shared.identity(),
+                    // The transport's own state, pushed by the scan loop:
+                    // `up` or `lost`, with the reason and what the loop is
+                    // doing about it. A daemon whose adapter was unplugged
+                    // must not look connected — this is the fact every
+                    // surface (run card, dashboard, bus) reads it from.
+                    "radio_link": shared.radio_link(),
                     // One object per airframe: the bus is per airframe, so a
                     // single "mqtt" row cannot answer for two trees.
                     "mqtt": shared.bus_all(),

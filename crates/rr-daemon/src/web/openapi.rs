@@ -92,6 +92,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                         "used_ms": {"type": "integer"}, "budget_ms": {"type": "integer"}}},
                     "now": {"type": "integer", "description": "This run's Unix clock. Every `next_epoch` on this payload counts down against **it**, not the reader's clock."},
                     "identity": {"$ref": "#/components/schemas/Identity"},
+                    "radio_link": {"$ref": "#/components/schemas/RadioLink", "description": "The transport's own state, pushed by the scan loop: `up` or `lost`, with the reason and what the loop is doing about it. A daemon whose adapter was unplugged must not look connected."},
                     "mqtt": {"type": "object", "description": "**Per airframe**: `{\"meshtastic\": <BusView>, \"meshcore\": <BusView>}` — one row per publisher session, because one table cannot answer for two trees. Each row is what that session's publisher said about its own connection, pushed at each change it actually observes.", "properties": {"meshtastic": {"$ref": "#/components/schemas/BusView"}, "meshcore": {"$ref": "#/components/schemas/BusView"}}}
                 }
             }))}}),
@@ -1026,6 +1027,17 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "note": {"type": ["string", "null"], "description": "Why nothing is publishing, in the run's own words, when nothing is"},
                     "last_error": {"type": ["string", "null"], "description": "The last connect or CONNACK failure, kept **through** a reconnect so a broker that flapped overnight is still visible in the morning"},
                     "skipped": {"type": ["object", "null"], "description": "Frames this run's `format` could not uplink, by reason: `meshcore`, `no_gateway_id`, `no_channel_name`, `no_ciphertext`, `not_decrypted`, `ring_wrap`. Only the publisher decides that a frame has no place in the shape it armed with, so only it counts them — and a `2/e/` tree that stays empty is otherwise indistinguishable from a quiet band. Sparse on purpose: a reason that has not happened is absent, not a zero that would read as a claim about what was scanned. Absent for a run that never started a publisher thread.", "additionalProperties": {"type": "integer"}}
+                }
+            },
+            "RadioLink": {
+                "type": "object",
+                "description": "What the scan loop last observed about the **transport** — the USB adapter (or simulated board) behind the radio — pushed at each transition it actually observes (up → lost → reconnected), never inferred by a reader. The rule it exists for: a daemon whose adapter was unplugged must not look *connected*. `last_error` is kept **through** a successful reconnect, so a board that flapped overnight is still visible in the morning — the same rule `BusView::last_error` follows.",
+                "properties": {
+                    "state": {"type": "string", "enum": ["up", "lost"], "description": "`up` — the last bus call answered. `lost` — the adapter is gone and the loop has stopped touching the chip."},
+                    "since_epoch": {"type": "integer", "description": "Absolute Unix seconds the current state began"},
+                    "last_error": {"type": ["string", "null"], "description": "Why the link went down, when it is down: the transport error's own words (a libusb `NoDevice`, a pulled sim board)"},
+                    "reconnect_attempts": {"type": "integer", "description": "Reconnects tried and failed since the link was lost; `0` while the link is up"},
+                    "note": {"type": ["string", "null"], "description": "What the loop is doing about it, in words — empty while up. A page reads this instead of inventing a retry policy."}
                 }
             },
             "SlotRow": {

@@ -606,6 +606,13 @@ export interface Status {
   /** The two scheduled identity frames this run puts on air. Optional because a
    * daemon older than the block omits it; absent is not "both are off". */
   identity?: IdentityView;
+  /** What the transport (USB adapter / sim board) last said about itself,
+   * pushed by the scan loop at every transition it observes. A daemon whose
+   * adapter was unplugged must not look *connected*: `state` is `"up"` or
+   * `"lost"`, `last_error` survives a successful reconnect, and `note` says
+   * what the loop is doing about it. Optional because a daemon older than
+   * the block omits it; absent reads as "unknown", never as "up". */
+  radio_link?: RadioLink;
   /** The bus publisher's self-report, **per airframe**: the bus is one table
    * but two sessions and two topic trees, so one row for "the bus" cannot
    * answer for both. Optional for the same reason `mqtt` used to be: a daemon
@@ -618,6 +625,24 @@ export interface Status {
    * and the RX-lamp comparison are both computed on the daemon's clock, so where
    * this is present it wins over `Date.now()`. */
   now?: number;
+}
+
+/** What the scan loop last observed about the **transport** — the USB
+ * adapter (or simulated board) behind the radio. Pushed at every transition
+ * it actually observes (up → lost → reconnected), never inferred by a
+ * reader; `last_error` survives a successful reconnect, so a board that
+ * flapped overnight is still visible in the morning. */
+export interface RadioLink {
+  state: "up" | "lost";
+  /** Unix second the current state began. */
+  since_epoch: number;
+  /** Why the link went down, when it is down: the transport error's own
+   * words. Kept through a reconnect. */
+  last_error?: string;
+  /** Reconnects tried and failed since the link was lost; `0` while up. */
+  reconnect_attempts: number;
+  /** What the loop is doing about it, in words — absent while up. */
+  note?: string;
 }
 
 export interface LogEvent {

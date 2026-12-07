@@ -8,7 +8,7 @@ import { FirstRun } from "./FirstRun";
 import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
-import { get, type BusView, type Effective, type Status } from "../api";
+import { get, type BusView, type Effective, type RadioLink, type Status } from "../api";
 import { useToken } from "../context/TokenContext";
 import { dutyPct, formatNumber, ms, uptime } from "../format";
 import { useNow } from "../hooks/useNow";
@@ -136,7 +136,7 @@ export function Dashboard() {
         </>
       ) : null}
 
-      <Policy effective={effective} bus={data.mqtt} now={clock} />
+      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} />
     </>
   );
 }
@@ -154,10 +154,12 @@ export function Dashboard() {
 function Policy({
   effective,
   bus,
+  link,
   now,
 }: {
   effective: Effective | null;
   bus: { meshtastic: BusView; meshcore: BusView } | undefined;
+  link?: RadioLink;
   now: number;
 }) {
   if (!effective) return null;
@@ -275,6 +277,27 @@ function Policy({
             ) : null}
             {bus?.meshcore ? (
               <BusFact air="Bus — MeshCore" bus={bus.meshcore} now={now} />
+            ) : null}
+            {link ? (
+              <Fact
+                k="Radio link"
+                v={link.state === "lost" ? "LOST — adapter gone" : "up"}
+                note={
+                  link.state === "lost"
+                    ? [
+                        link.last_error,
+                        link.note,
+                        link.reconnect_attempts > 0
+                          ? `${link.reconnect_attempts} reconnect attempt(s) so far`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : link.last_error
+                      ? `last loss: ${link.last_error}`
+                      : undefined
+                }
+              />
             ) : null}
             <Fact
               k="Reachable at"

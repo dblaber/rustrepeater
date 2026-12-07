@@ -950,6 +950,10 @@ impl Session {
             // "RX-only because scanning a grid" cannot recover that from one
             // boolean. `/api/status` carries the same pair.
             "survey": shared.is_survey(),
+            // The transport's own state: a subscriber reading this topic must be
+            // able to tell "the daemon is up and the air is gone" from "the air
+            // is gone". Pushed by the scan loop, same rule as `/api/status`.
+            "radio_link": shared.radio_link(),
             "uptime_s": unix_now().saturating_sub(shared.started),
             "rx": stats.rx,
             "mc_raw": stats.mc_raw,

@@ -257,6 +257,181 @@ fn rx_timeout_ms(cfg: &Config) -> u32 {
     }
 }
 
+/// Does this error mean the **transport** itself is gone — the adapter was
+/// unplugged, or the simulated board was pulled? AGENTS fact 48's class,
+/// matched at every layer it can sit in:
+///
+/// * `rr_sx1262::BusError::Disconnected` — the raw bus (a pulled sim board,
+///   or a CH341 whose libusb handle went away);
+/// * `rr_sx1262::Error::Bus(..)` — the driver's wrapper, which renders the
+///   bus error transparently but does **not** expose it as `source()`, so a
+///   chain walk alone stops at the wrapper (measured: one chain element,
+///   `is::<BusError>()` false);
+/// * `rr_ch341::Error::Disconnected` — the transport's own classification,
+///   which is what `open_radio`'s reconnect attempt fails with.
+///
+/// The class is matched by variant, never by message: a busy bridge and an
+/// unplugged adapter render differently enough, but only the variant is the
+/// fact (AGENTS fact 48).
+fn lost_in(c: &(dyn std::error::Error + 'static)) -> Option<String> {
+    if let Some(rr_sx1262::BusError::Disconnected(msg)) = c.downcast_ref::<rr_sx1262::BusError>() {
+        return Some(msg.clone());
+    }
+    if let Some(rr_sx1262::Error::Bus(rr_sx1262::BusError::Disconnected(msg))) =
+        c.downcast_ref::<rr_sx1262::Error>()
+    {
+        return Some(msg.clone());
+    }
+    if let Some(rr_ch341::Error::Disconnected(msg)) = c.downcast_ref::<rr_ch341::Error>() {
+        return Some(msg.clone());
+    }
+    None
+}
+
+/// Is this error a lost transport? Walk the whole `anyhow` chain (the driver
+/// wraps with `.context()` at every layer) and match the class in each link.
+fn transport_lost(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| lost_in(c).is_some())
+}
+
+/// The transport's own words for a lost link: the `Disconnected` message
+/// from wherever it sits in the chain (libusb's `NoDevice`, or the sim's
+/// "board pulled"). Falls back to the error's own rendering.
+fn lost_why(e: &anyhow::Error) -> String {
+    for c in e.chain() {
+        if let Some(msg) = lost_in(c) {
+            return msg;
+        }
+    }
+    e.to_string()
+}
+
+/// The scan loop's bookkeeping for a lost transport. `lost` is published
+/// through `Shared` so every surface reads it from one place (that view is
+/// the answer); this is the loop's own half — when the next reopen is due
+/// and how many have failed.
+#[derive(Debug)]
+struct LinkState {
+    lost: bool,
+    /// When the link went down, for the "down for" clause of the recovery
+    /// line. `None` while up.
+    lost_at: Option<Instant>,
+    /// The loss reason, kept for the up view's `last_error`: a board that
+    /// flapped overnight is still visible in the morning (the `BusView`
+    /// rule, applied to the transport).
+    why: Option<String>,
+    next_try: Instant,
+    attempts: u64,
+}
+
+impl LinkState {
+    fn new() -> Self {
+        Self {
+            lost: false,
+            lost_at: None,
+            why: None,
+            next_try: Instant::now(),
+            attempts: 0,
+        }
+    }
+
+    /// Record a failed reopen attempt on the published view. The loop owns
+    /// the radio and pushes every transition; the reader never infers.
+    fn note_attempt(&self, shared: Option<&server::Shared>) {
+        if let Some(s) = shared {
+            let mut v = s.radio_link();
+            v.reconnect_attempts = self.attempts;
+            s.set_radio_link(v);
+        }
+    }
+}
+
+/// Record the loss if `e` says the transport is gone, and answer whether the
+/// link is now lost. Every radio-touching error arm of the scan loop calls
+/// this before it logs or swallows anything: "the air is busy" and "the
+/// adapter is gone" are different diagnoses, and only the second one ends
+/// the loop's touch of the chip (AGENTS fact 48).
+fn check_link(link: &mut LinkState, shared: Option<&server::Shared>, e: &anyhow::Error) -> bool {
+    if link.lost {
+        return true;
+    }
+    if !transport_lost(e) {
+        return false;
+    }
+    enter_lost(link, shared, &lost_why(e));
+    true
+}
+
+/// How long the loop waits between reopen attempts while the adapter is
+/// gone. A replug is a human action, so a second is plenty; a failed
+/// `open_radio` costs one enumeration plus a bring-up attempt, not a busy
+/// loop, and the run stays up (API, views and bus keep answering) the
+/// whole time — fact 48's rule is that a daemon with an unplugged adapter
+/// must not look connected, and the corollary is that it must not die
+/// either.
+const RECONNECT_RETRY: Duration = Duration::from_secs(1);
+
+/// The adapter is gone: say so on every surface — the event ring, the
+/// status view — and let the loop's top attempt to reopen. Idempotent:
+/// the first error of an episode says it, the rest stay silent (the
+/// attempt timer is already running).
+fn enter_lost(link: &mut LinkState, shared: Option<&server::Shared>, why: &str) {
+    if link.lost {
+        return;
+    }
+    link.lost = true;
+    link.lost_at = Some(Instant::now());
+    link.why = Some(why.to_string());
+    link.attempts = 0;
+    link.next_try = Instant::now() + RECONNECT_RETRY;
+    let line = format!(
+        "  radio link lost: {why} — the run stays up (API, views and bus keep answering), \
+         the chip is not touched again, and the adapter is reopened every {} s",
+        RECONNECT_RETRY.as_secs()
+    );
+    emit(shared, "radio-lost", line);
+    if let Some(s) = shared {
+        s.set_radio_link(server::RadioLinkView {
+            state: "lost".into(),
+            since_epoch: unix_now(),
+            last_error: Some(why.to_string()),
+            reconnect_attempts: 0,
+            note: Some(format!(
+                "the scan loop has stopped touching the chip; the adapter is reopened \
+                 every {} s",
+                RECONNECT_RETRY.as_secs()
+            )),
+        });
+    }
+}
+
+/// The adapter is back and the board is armed again: say so, and move the
+/// published view to `up`. `last_error` is **kept** — it is why the link
+/// went down, and a reader asking "why was it down last night" deserves
+/// the answer after it came back (the `BusView::last_error` rule).
+fn publish_up(link: &LinkState, shared: Option<&server::Shared>) {
+    let down = link
+        .lost_at
+        .map(|t| t.elapsed())
+        .unwrap_or_default()
+        .as_secs();
+    let attempts = link.attempts;
+    let line = format!(
+        "  radio link restored after {attempts} attempt(s), down {down}s — the plan is \
+         re-armed and listening again"
+    );
+    emit(shared, "radio-back", line);
+    if let Some(s) = shared {
+        s.set_radio_link(server::RadioLinkView {
+            state: "up".into(),
+            since_epoch: unix_now(),
+            last_error: link.why.clone(),
+            reconnect_attempts: 0,
+            note: None,
+        });
+    }
+}
+
 /// Put the radio in the exact state every transmit must start from: standby, then
 /// this slot's frequency and LoRa parameters.
 ///
@@ -1062,14 +1237,39 @@ pub fn relay_run_view(
     // header window; set once per visit so the extension cannot loop.
     let mut cad_ext = false;
     let mut rx_deadline = Instant::now();
+    // The transport's own state (AGENTS fact 48): `lost` once a bus call
+    // says the adapter is gone, and the loop's reopen bookkeeping while it
+    // stays lost. The published half lives in `Shared` (every surface reads
+    // it from there); this is the loop's half. Declared here because the
+    // startup arm below is inside the same window: a loss on the very first
+    // command is the same loss as one inside the loop, and the run must not
+    // die over it.
+    let mut link = LinkState::new();
     if cad_mode {
         radio.standby_rc().ok();
     } else if multi {
-        apply_slot(&mut radio, rxen_pin, plan[0], rx_timeout_ms).context("enter slot 0")?;
-        rx_armed_at = Instant::now();
+        match apply_slot(&mut radio, rxen_pin, plan[0], rx_timeout_ms).context("enter slot 0") {
+            Ok(()) => rx_armed_at = Instant::now(),
+            Err(e) => {
+                // A loss at startup is the same loss as inside the loop:
+                // enter the loop in the lost state and let its top block
+                // reopen the adapter. A daemon that died on the first
+                // command after a replug is exactly the bug this fact is
+                // about. Anything else still propagates as before.
+                if !check_link(&mut link, shared, &e) {
+                    return Err(e);
+                }
+            }
+        }
     } else {
-        enter_rx(&mut radio, rxen_pin, rx_timeout_ms).context("enter RX")?;
-        rx_armed_at = Instant::now();
+        match enter_rx(&mut radio, rxen_pin, rx_timeout_ms).context("enter RX") {
+            Ok(()) => rx_armed_at = Instant::now(),
+            Err(e) => {
+                if !check_link(&mut link, shared, &e) {
+                    return Err(e);
+                }
+            }
+        }
     }
     let mut slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms());
     // After a transmit: dwell mode goes back to continuous RX, CAD mode goes
@@ -1140,6 +1340,75 @@ pub fn relay_run_view(
             break;
         }
         let now = Instant::now();
+        // The transport is gone (AGENTS fact 48): the chip is not touched
+        // again, the run stays up (API, views and bus keep answering), and
+        // every `RECONNECT_RETRY` the loop tries to reopen the adapter. A
+        // replug is a human action; one second is plenty, and a failed
+        // `open_radio` is one enumeration + bring-up attempt, not a busy
+        // loop. Failed attempts print to the log and move the published
+        // `reconnect_attempts` counter — they do **not** spam the event
+        // ring, whose tail is the operator's history.
+        if link.lost {
+            if Instant::now() < link.next_try {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            link.next_try = Instant::now() + RECONNECT_RETRY;
+            match open_radio(&spec) {
+                Ok(mut fresh) => {
+                    // Re-arm exactly the way startup does — the fresh board
+                    // has no plan, no RX window and no slot. Any failure
+                    // here keeps the link lost (the adapter went again, or
+                    // the chip is wedged) and counts as an attempt.
+                    let armed = if cad_mode {
+                        radio = fresh;
+                        radio.standby_rc().ok();
+                        true
+                    } else {
+                        let r = if multi {
+                            apply_slot(&mut fresh, rxen_pin, plan[0], rx_timeout_ms)
+                        } else {
+                            enter_rx(&mut fresh, rxen_pin, rx_timeout_ms)
+                        };
+                        match r {
+                            Ok(()) => {
+                                radio = fresh;
+                                true
+                            }
+                            Err(e) => {
+                                let line = format!(
+                                    "  radio reopened but not armed: {e:#} — still treating \
+                                     the link as lost"
+                                );
+                                eprintln!("{line}");
+                                false
+                            }
+                        }
+                    };
+                    if armed {
+                        rx_armed = !cad_mode;
+                        rx_armed_at = Instant::now();
+                        slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms());
+                        cad_ext = false;
+                        rx_deadline = Instant::now();
+                        lbt_busy_since = None;
+                        idx = 0;
+                        link.lost = false;
+                        publish_up(&link, shared);
+                        push_views(shared, &plan, &mut run, idx);
+                    } else {
+                        link.attempts += 1;
+                        link.note_attempt(shared);
+                    }
+                }
+                Err(e) => {
+                    link.attempts += 1;
+                    link.note_attempt(shared);
+                    eprintln!("  radio reopen failed (attempt {}): {e:#}", link.attempts);
+                }
+            }
+            continue;
+        }
 
         // Credit the elapsed tick to the slot that was current when it started,
         // for the channel-usage denominator. `watch_idx` is the previous
@@ -1212,6 +1481,13 @@ pub fn relay_run_view(
                     println!("{l}");
                 }
                 Err(e) => {
+                    // A send that died on a *lost transport* is a link loss,
+                    // not a transmit failure (AGENTS fact 48): the loop
+                    // stops touching the chip and waits for the adapter,
+                    // instead of counting a dead adapter as `tx-err`.
+                    if check_link(&mut link, shared, e) {
+                        continue;
+                    }
                     run.stats.tx_err += 1;
                     let line = format!("  tx-err {}: {e}", req.protocol);
                     eprintln!("{line}");
@@ -1280,6 +1556,13 @@ pub fn relay_run_view(
                                     println!("{l}");
                                 }
                                 Err(e) => {
+                                    // A broadcast that died on a *lost
+                                    // transport* is a link loss, not a
+                                    // transmit failure (AGENTS fact 48):
+                                    // the loop stops touching the chip.
+                                    if check_link(&mut link, shared, &e) {
+                                        continue;
+                                    }
                                     run.stats.tx_err += 1;
                                     let line = format!("  nodeinfo-err {node}: {e}");
                                     eprintln!("{line}");
@@ -1329,6 +1612,12 @@ pub fn relay_run_view(
                                     println!("{l}");
                                 }
                                 Err(e) => {
+                                    // A broadcast that died on a *lost
+                                    // transport* is a link loss, not a
+                                    // transmit failure (AGENTS fact 48).
+                                    if check_link(&mut link, shared, &e) {
+                                        continue;
+                                    }
                                     run.stats.tx_err += 1;
                                     let line = format!("  mc-adv-err {node}: {e}");
                                     eprintln!("{line}");
@@ -1398,6 +1687,17 @@ pub fn relay_run_view(
                             println!("{l}");
                         }
                         Err(e) => {
+                            // A broadcast that died on a *lost transport* is a
+                            // link loss, not a transmit failure (AGENTS fact
+                            // 48): the interval still advances (`plan_frame`
+                            // did it — the schedule is not a retry loop), and
+                            // then the loop stops touching the chip.
+                            if check_link(&mut link, shared, &e) {
+                                if let Some(book) = run.adv.as_mut() {
+                                    book.next_epoch = adv.next_epoch();
+                                }
+                                continue;
+                            }
                             run.stats.tx_err += 1;
                             if let Some(book) = run.adv.as_mut() {
                                 book.next_epoch = adv.next_epoch();
@@ -1489,6 +1789,17 @@ pub fn relay_run_view(
                             println!("{l}");
                         }
                         Err(e) => {
+                            // A broadcast that died on a *lost transport* is a
+                            // link loss, not a transmit failure (AGENTS fact
+                            // 48): the interval still advances (`plan_frame`
+                            // did it), and then the loop stops touching the
+                            // chip.
+                            if check_link(&mut link, shared, &e) {
+                                if let Some(book) = run.ni.as_mut() {
+                                    book.next_epoch = ni.next_epoch();
+                                }
+                                continue;
+                            }
                             run.stats.tx_err += 1;
                             if let Some(book) = run.ni.as_mut() {
                                 book.next_epoch = ni.next_epoch();
@@ -1579,6 +1890,17 @@ pub fn relay_run_view(
                             println!("{l}");
                         }
                         Err(e) => {
+                            // A broadcast that died on a *lost transport* is a
+                            // link loss, not a transmit failure (AGENTS fact
+                            // 48): the schedule still advances (`plan_frame`
+                            // did it), and then the loop stops touching the
+                            // chip.
+                            if check_link(&mut link, shared, &e) {
+                                if let Some(book) = run.pos_state.as_mut() {
+                                    book.next_epoch = p.next_epoch();
+                                }
+                                continue;
+                            }
                             run.stats.tx_err += 1;
                             // A failed transmit still advances the schedule
                             // (`plan_frame` did it), so the interval is kept
@@ -1640,7 +1962,18 @@ pub fn relay_run_view(
         // frame would go out on another protocol's air parameters.
         if let Some(item) = run.queue.pop_ready(now) {
             if item.slot != idx {
-                apply_slot(&mut radio, rxen_pin, plan[item.slot], rx_timeout_ms)?;
+                // A slot switch that fails on a *lost transport* must not
+                // kill the run and must not silently eat the item: the item
+                // goes back to the front of the queue and the loop stops
+                // touching the chip (AGENTS fact 48). Any other error keeps
+                // the old contract and propagates.
+                if let Err(e) = apply_slot(&mut radio, rxen_pin, plan[item.slot], rx_timeout_ms) {
+                    if check_link(&mut link, shared, &e) {
+                        run.queue.push(item);
+                        continue;
+                    }
+                    return Err(e).context("relay slot switch");
+                }
                 rx_armed_at = Instant::now();
                 run.stats.slot_switches += 1;
                 idx = item.slot;
@@ -1657,6 +1990,15 @@ pub fn relay_run_view(
             // slot, while our own texts from it are heard and repeated (fact 32).
             if let Err(e) = tune_for_tx(&mut radio, plan[idx]) {
                 run.stats.tx_err += 1;
+                // A tune that failed on a *lost transport* must not eat the
+                // frame or keep transmitting into a dead adapter: the item
+                // goes back and the loop stops touching the chip (fact 48).
+                // Any other error keeps the old contract: count it, log it,
+                // and skip this transmission.
+                if check_link(&mut link, shared, &e) {
+                    run.queue.push(item);
+                    continue;
+                }
                 eprintln!("TX tune failed: {e}");
             } else {
                 let kind = rr_meshcore::Frame::parse(&item.frame)
@@ -1732,6 +2074,16 @@ pub fn relay_run_view(
                                             plan[idx],
                                             rx_timeout_ms,
                                         ) {
+                                            // A re-arm that died on a *lost
+                                            // transport* ends the touch of the
+                                            // chip here too (AGENTS fact 48);
+                                            // the item is already re-queued
+                                            // below, so nothing is lost.
+                                            if check_link(&mut link, shared, &e) {
+                                                run.queue.push(again);
+                                                push_views(shared, &plan, &mut run, idx);
+                                                continue;
+                                            }
                                             eprintln!("lbt re-arm slot {}: {e:#}", plan[idx].name);
                                         }
                                         rx_armed = true;
@@ -1787,6 +2139,14 @@ pub fn relay_run_view(
                     }
                     Err(e) => {
                         run.stats.tx_err += 1;
+                        // A transmit that died on a *lost transport* gives
+                        // the frame back to the queue: it was never on the
+                        // air, and the reconnect re-arms the plan while the
+                        // operator's relay still waits (AGENTS fact 48).
+                        if check_link(&mut link, shared, &e) {
+                            run.queue.push(item);
+                            continue;
+                        }
                         eprintln!("TX failed: {e}");
                     }
                 }
@@ -1835,7 +2195,12 @@ pub fn relay_run_view(
                         / 1000)
                         .max(40) as u32;
                     radio.set_stop_rx_timer_on_preamble(true).ok();
-                    enter_rx(&mut radio, rxen_pin, probe_ms).context("cad rx")?;
+                    if let Err(e) = enter_rx(&mut radio, rxen_pin, probe_ms).context("cad rx") {
+                        if check_link(&mut link, shared, &e) {
+                            continue;
+                        }
+                        return Err(e);
+                    }
                     rx_armed = true;
                     cad_ext = false;
                     rx_armed_at = Instant::now();
@@ -1867,6 +2232,13 @@ pub fn relay_run_view(
                     continue;
                 }
                 Err(e) => {
+                    // A CAD visit that died on a *lost transport* ends the
+                    // loop's touch of the chip here like everywhere else
+                    // (AGENTS fact 48); a probe that merely timed out keeps
+                    // the old contract: log, rotate, carry on.
+                    if check_link(&mut link, shared, &e) {
+                        continue;
+                    }
                     eprintln!("cad visit slot {}: {e:#}", plan[idx].name);
                     radio.standby_rc().ok();
                     std::thread::sleep(Duration::from_millis(20));
@@ -1884,7 +2256,17 @@ pub fn relay_run_view(
         // latch, not an edge, so a 20 ms poll cannot miss events.
         let irq = match radio.irq_status() {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
+                // The 20 ms GetIRQ poll is the loop's heartbeat, and this
+                // arm used to swallow *every* error: an unplugged adapter
+                // made the run spin here forever while the API still said
+                // "connected" (AGENTS fact 48 — the operator's report).
+                // A transport loss now stops the loop's touch of the chip;
+                // every other error (a busy bridge, a timeout) still spins,
+                // which is the correct reading of a poll that missed.
+                if check_link(&mut link, shared, &anyhow::Error::new(e)) {
+                    continue;
+                }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -2073,7 +2455,17 @@ pub fn relay_run_view(
                 // idle (never mid-packet — we only get here with no IRQ event).
                 idx = (idx + 1) % plan.len();
                 run.stats.slot_switches += 1;
-                apply_slot(&mut radio, rxen_pin, plan[idx], rx_timeout_ms)?;
+                if let Err(e) = apply_slot(&mut radio, rxen_pin, plan[idx], rx_timeout_ms)
+                    .context("dwell switch")
+                {
+                    // A lost transport ends the loop's touch of the chip
+                    // here like everywhere else (AGENTS fact 48); any other
+                    // failure still propagates as it always did.
+                    if check_link(&mut link, shared, &e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
                 rx_armed_at = Instant::now();
                 slot_deadline = Instant::now() + Duration::from_millis(plan[idx].dwell_ms());
                 if std::env::var("RR_DEBUG_IRQ").is_ok() {
@@ -5324,6 +5716,7 @@ fn survey_scan(
     radio: &mut rr_radio::Radio,
     rxen: u8,
     shared: &server::Shared,
+    link: &mut LinkState,
     point: &SurveyPoint,
     symbols: u8,
     decode_ms: u64,
@@ -5339,6 +5732,13 @@ fn survey_scan(
     let hit = match survey_probe(radio, rxen, &p, symbols) {
         Ok(hit) => hit,
         Err(e) => {
+            // A probe that died on a *lost transport* is the survey's
+            // detector too (AGENTS fact 48): the loop stops walking the
+            // grid and waits for the adapter to come back, instead of
+            // printing one line per point for the rest of the window.
+            if check_link(link, Some(shared), &e) {
+                return None;
+            }
             eprintln!(
                 "survey: probe at {} MHz SF{}/{}k did not complete: {e}",
                 mhz(freq_hz),
@@ -5697,6 +6097,11 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     let mut arm_reads = 0u64;
     let mut arm_rejected = 0u64;
     let mut restart_target: Option<crate::restart::Target> = None;
+    // The survey's own transport state (AGENTS fact 48): the probe's error
+    // arm is the detector, and the reconnect block at the loop's top is the
+    // answer. Same shape as the relay loop's, minus the re-arm — a survey
+    // arms RX per visit, so a fresh board needs nothing done to it.
+    let mut link = LinkState::new();
 
     loop {
         // Both handles ask for the same thing and both are honoured: this loop's
@@ -5727,6 +6132,30 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
             restart_target = Some(target);
             break;
         }
+        // The transport is gone (AGENTS fact 48): the grid walk stops here
+        // and the loop waits for the adapter, the same shape as the relay
+        // loop's block — a survey arms RX per visit, so a reopened board
+        // needs nothing but the fresh handle.
+        if link.lost {
+            if Instant::now() < link.next_try {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            link.next_try = Instant::now() + RECONNECT_RETRY;
+            match open_radio(&spec) {
+                Ok(fresh) => {
+                    radio = fresh;
+                    link.lost = false;
+                    publish_up(&link, Some(&shared));
+                }
+                Err(e) => {
+                    link.attempts += 1;
+                    link.note_attempt(Some(&shared));
+                    eprintln!("  radio reopen failed (attempt {}): {e:#}", link.attempts);
+                }
+            }
+            continue;
+        }
         // Defence in depth: `dispatch` already refuses with `code = "survey"`, so
         // nothing should ever be parked here. If some future caller forgets to ask,
         // a mode whose entire promise is "this run transmits nothing" still must not
@@ -5743,13 +6172,25 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
 
         let mut leaving = false;
         for t in targets.iter_mut() {
-            if stop.requested() || shared.stop_requested() {
+            if stop.requested() || shared.stop_requested() || link.lost {
                 leaving = true;
                 break;
             }
             let point = t.point();
             let (freq, sf, bw, kind) = (point.freq_hz, point.sf, point.bw_khz, point.kind);
-            let listen = survey_scan(&mut radio, rxen, &shared, &point, symbols, sv.decode_ms);
+            let listen = survey_scan(
+                &mut radio,
+                rxen,
+                &shared,
+                &mut link,
+                &point,
+                symbols,
+                sv.decode_ms,
+            );
+            if link.lost {
+                leaving = true;
+                break;
+            }
             let Some(listen) = listen else { continue };
             survey_note(
                 &listen,
@@ -5810,7 +6251,7 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
         // `baseline` rather than an airframe because nothing about them is a guess
         // at whose air it is.
         for &(sf, bw) in &combos {
-            if stop.requested() || shared.stop_requested() {
+            if stop.requested() || shared.stop_requested() || link.lost {
                 leaving = true;
                 break;
             }
@@ -5818,6 +6259,7 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
                 &mut radio,
                 rxen,
                 &shared,
+                &mut link,
                 &SurveyPoint {
                     freq_hz: sv.baseline_hz,
                     sf,
@@ -5828,6 +6270,10 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
                 symbols,
                 sv.decode_ms,
             );
+            if link.lost {
+                leaving = true;
+                break;
+            }
         }
         if leaving {
             continue;
@@ -5883,7 +6329,7 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
                 .unwrap_or(SURVEY_SYNCS[1].0);
             let kind = survey_kind_of(sync_word);
             for off in survey_fine_offsets(u64::from(sv.step_khz) * 1000, bw) {
-                if stop.requested() || shared.stop_requested() {
+                if stop.requested() || shared.stop_requested() || link.lost {
                     leaving = true;
                     break;
                 }
@@ -5897,9 +6343,19 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
                     sync_word,
                     kind,
                 };
-                let Some(listen) =
-                    survey_scan(&mut radio, rxen, &shared, &point, symbols, sv.decode_ms)
-                else {
+                let Some(listen) = survey_scan(
+                    &mut radio,
+                    rxen,
+                    &shared,
+                    &mut link,
+                    &point,
+                    symbols,
+                    sv.decode_ms,
+                ) else {
+                    if link.lost {
+                        leaving = true;
+                        break;
+                    }
                     continue;
                 };
                 survey_note(
@@ -6370,6 +6826,120 @@ path = "{state_s}"
             Some("meshcore-us"),
             "and it names the air it will leave on"
         );
+    }
+
+    /// **The operator's report, graded**: an adapter pulled while the daemon
+    /// runs must not keep looking connected, and putting it back must bring
+    /// the run back without a restart (AGENTS fact 48).
+    ///
+    /// The pre-fix shape was worse than "shows connected": the scan loop's
+    /// GetIRQ arm swallowed every error, so an unplugged board made the run
+    /// spin on a dead chip forever while `/api/status` answered a healthy
+    /// `radio` and the event log stopped growing. The test grades both halves
+    /// — the loss is published and the chip stops being touched, and the
+    /// replug is detected without the process restarting.
+    #[test]
+    fn an_unplugged_adapter_is_said_out_loud_and_a_replug_restores_the_run() {
+        let tag = "unplug-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "unplug-test"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[relay]
+rx_timeout_s = 10
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "unplug-test",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let air = rr_sim::medium(tag);
+        let run = {
+            let stop = stop.clone();
+            let view = view.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || relay_run_view(&cfg, false, None, stop, Some(view)))
+        };
+
+        // The run is up and listening before anything is pulled.
+        assert!(
+            until(&mut || air.is_rx(0)),
+            "the simulated board never settled into RX"
+        );
+        assert_eq!(view.radio_link().state, "up", "a healthy run reads up");
+
+        // **The pull.** The operator unplugs the CH341 mid-run.
+        assert!(air.pull(0), "the harness must be able to pull the board");
+
+        // The loss is published and said out loud — the event the pages read,
+        // not a log line nobody watches.
+        assert!(
+            until_ms(|| view.radio_link().state == "lost", 3_000),
+            "the daemon kept answering `up` with the adapter gone — the exact \
+             report this fact exists for"
+        );
+        assert!(
+            view.log_snapshot(200)
+                .iter()
+                .any(|e| e.kind == "radio-lost"),
+            "the loss was published but never logged"
+        );
+        assert!(
+            !run.is_finished(),
+            "the run died with the adapter instead of staying up"
+        );
+
+        // **The replug.** The adapter comes back; the run must find it.
+        assert!(
+            air.replug(0),
+            "the harness must be able to replug the board"
+        );
+        assert!(
+            until_ms(|| view.radio_link().state == "up", 6_000),
+            "the run never reopened the adapter after it came back"
+        );
+        assert!(
+            view.log_snapshot(200)
+                .iter()
+                .any(|e| e.kind == "radio-back"),
+            "the recovery was published but never logged"
+        );
+        // The `last_error` survives the reconnect: a board that flapped is
+        // still explainable in the morning (the `BusView` rule).
+        assert!(
+            view.radio_link().last_error.is_some(),
+            "the loss reason was dropped on reconnect"
+        );
+        assert!(
+            until(&mut || air.is_rx(0)),
+            "the reopened board never re-armed RX"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the run survived the unplug and stopped cleanly");
     }
 
     /// Frames a simulated node transmitted that parse as MeshCore group texts,

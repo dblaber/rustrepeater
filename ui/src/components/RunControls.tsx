@@ -208,6 +208,20 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
         </span>
       </div>
 
+      {/* The transport is gone (the adapter was unplugged): the daemon keeps
+       * answering, so this card is where the operator has to hear it. The
+       * mode badge above still names what the *run* is doing — a relay run
+       * whose radio left is still a relay run that cannot currently do it. */}
+      {live?.radio_link?.state === "lost" ? (
+        <p className="run-note err" role="status">
+          radio link lost{live.radio_link.last_error ? ` — ${live.radio_link.last_error}` : ""}.{" "}
+          {live.radio_link.note ?? "the run keeps answering while the adapter is reopened."}
+          {live.radio_link.reconnect_attempts > 0
+            ? ` ${live.radio_link.reconnect_attempts} reconnect attempt(s) so far.`
+            : ""}
+        </p>
+      ) : null}
+
       <button
         type="button"
         className="btn sm run-btn"

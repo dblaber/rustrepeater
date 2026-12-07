@@ -118,6 +118,7 @@ pub fn medium(name: &str) -> Arc<Medium> {
 /// quietly shared.
 pub fn open(cfg: SimConfig) -> Result<SimBus, BusError> {
     let air = medium(&cfg.medium);
+    let gen;
     {
         let mut nodes = air.nodes.lock().unwrap_or_else(|p| p.into_inner());
         while nodes.len() <= cfg.node {
@@ -125,6 +126,15 @@ pub fn open(cfg: SimConfig) -> Result<SimBus, BusError> {
             nodes.push(chip::Node::new(id));
         }
         let mine = &mut nodes[cfg.node];
+        if mine.pulled {
+            // The board is unplugged: there is no device to open, exactly
+            // like a real CH341 that is not in the enumeration. The
+            // daemon's reconnect fails here (and counts the attempt) until
+            // the harness calls `replug`.
+            return Err(BusError::Disconnected(
+                "board is pulled (unplugged) — reopen refuses until replug".into(),
+            ));
+        }
         if mine.claimed {
             return Err(BusError::Io(format!(
                 "sim medium {:?} node {} is already open — a second board needs its \
@@ -132,7 +142,12 @@ pub fn open(cfg: SimConfig) -> Result<SimBus, BusError> {
                 cfg.medium, cfg.node
             )));
         }
+        // A pull released the claim (the kernel does on unplug), so the
+        // generation counts every claim and a replaced bus never releases a
+        // claim that is not its own.
         mine.claimed = true;
+        mine.claim_gen = mine.claim_gen.wrapping_add(1);
+        gen = mine.claim_gen;
     }
     Ok(SimBus {
         air,
@@ -140,14 +155,20 @@ pub fn open(cfg: SimConfig) -> Result<SimBus, BusError> {
         cfg,
         levels: HashMap::new(),
         reset_low: false,
+        claim_gen: gen,
     })
 }
 
 impl Drop for SimBus {
     fn drop(&mut self) {
-        // Closing a board frees its node, so a harness can reopen one.
+        // Closing a board frees its node, so a harness can reopen one — but
+        // only if the claim is still this board's. A reconnect drops the old
+        // handle after a new one has claimed; releasing then would hand the
+        // node to a second driver that never asked for it.
         if let Some(n) = self.air.lock().get_mut(self.node) {
-            n.claimed = false;
+            if n.claimed && n.claim_gen == self.claim_gen {
+                n.claimed = false;
+            }
         }
     }
 }
@@ -314,13 +335,15 @@ impl Medium {
     /// [`BusError::Disconnected`] until [`Medium::replug`]. This is the
     /// unplug: the daemon's scan loop must stop touching the chip, say so on
     /// every surface (event log, `/api/status`'s `radio_link`, the bus), and
-    /// wait for the adapter to come back. The claim is *kept* — a pulled board
-    /// is still the driver's board; it is the harness, not a second driver,
-    /// that puts it back.
+    /// wait for the adapter to come back. The claim is **released**, because
+    /// the kernel releases the interface on unplug: the old handle is dead
+    /// weight, and a reconnect's `open` must succeed while that handle is
+    /// still alive (its `Drop` then skips a claim that is not its own).
     pub fn pull(&self, node: usize) -> bool {
         match self.lock().get_mut(node) {
             Some(n) => {
                 n.pulled = true;
+                n.claimed = false;
                 true
             }
             None => false,
@@ -362,6 +385,8 @@ pub struct SimBus {
     levels: HashMap<Pin, bool>,
     /// NRST is active low: a low→high transition is the reset pulse.
     reset_low: bool,
+    /// Which claim generation this handle holds (see [`open`]).
+    claim_gen: u64,
 }
 
 impl SimBus {

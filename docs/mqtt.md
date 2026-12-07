@@ -276,6 +276,14 @@ two-slot plan, both identity broadcasts armed. Each session carries its own
 when both land on one broker. The numbers are re-labelled to fit an example; the
 keys are the capture's, including which ones are absent.
 
+`radio_link` (the transport's own state — `up`/`lost`, why, and what the loop is
+doing about it; AGENTS fact 48) postdates that capture: it is in the example
+because the field set is maintained, not because the broker carried it that day.
+`state` is `"up"` or `"lost"`, `last_error` is kept **through** a successful
+reconnect, and a run whose adapter was unplugged still answers this topic — a
+subscriber must be able to tell "the daemon is up and the air is gone" from
+"the air is gone".
+
 ## `<root>/status` — the retained record
 
 A subscriber may sit on this value for hours, so every number in it is **cumulative
@@ -287,6 +295,7 @@ held.
 {"online":true,"ts":1764400000,"radio":"primary","airframe":"meshcore",
  "client_id":"rustrepeater-primary-mc",
  "monitor":false,"survey":false,"uptime_s":3721,
+ "radio_link":{"state":"up","since_epoch":1764400000,"reconnect_attempts":0},
  "rx":412,"mc_raw":18,"mc_dup":9,"mc_fwd":3,"dup":77,"skip":0,"relayed":26,
  "tx_err":0,"crc_err":31,"budget_drops":0,"slot_switches":1860,
  "neighbours":13,"snoop_retained":5000,
