@@ -67,6 +67,16 @@ pub struct PositionState {
     pub sent: u64,
     pub last_id: u32,
     pub next_epoch: u64,
+    /// Unix second of the last frame that really aired.
+    ///
+    /// Persisted rather than re-derived: a failed transmit also advances
+    /// `next_epoch`, so `next_epoch - interval` would answer the *attempt*
+    /// schedule and report a send that never happened. `None` with `sent: 0` is
+    /// "never sent"; a state file written before this field existed reads as
+    /// `None` beside a nonzero `sent`, which the API shows as unknown rather
+    /// than inventing a time.
+    #[serde(default)]
+    pub last_epoch: Option<u64>,
 }
 
 /// What `[nodeinfo]` has to remember between runs.
@@ -85,6 +95,9 @@ pub struct NodeInfoState {
     pub sent: u64,
     pub last_id: u32,
     pub next_epoch: u64,
+    /// See [`PositionState::last_epoch`] — same field, same reason.
+    #[serde(default)]
+    pub last_epoch: Option<u64>,
 }
 
 pub fn unix_now() -> u64 {
@@ -161,11 +174,13 @@ mod tests {
                 sent: 2,
                 last_id: 0x1234_5678,
                 next_epoch: 1_795_603_600,
+                last_epoch: Some(1_795_592_800),
             }),
             position: Some(PositionState {
                 sent: 3,
                 last_id: 0x0a0b_0c0d,
                 next_epoch: 1_795_611_960,
+                last_epoch: Some(1_795_590_000),
             }),
             survey: None,
             // The merged rows and the relay bytes ride beside the legacy array,
@@ -233,6 +248,12 @@ mod tests {
         assert_eq!(ni.sent, 2);
         assert_eq!(ni.last_id, 0x1234_5678);
         assert_eq!(ni.next_epoch, 1_795_603_600);
+        // The send stamp survives too: a restart inside an interval reads it
+        // back instead of showing the row as "never sent".
+        assert_eq!(ni.last_epoch, Some(1_795_592_800));
+        let p = back.position.expect("position state round-trips");
+        assert_eq!(p.last_epoch, Some(1_795_590_000));
+        assert_eq!(p.last_id, 0x0a0b_0c0d);
         // corrupt file → fresh state, no panic
         std::fs::write(&path, "{not json").unwrap();
         assert!(load(&path).seen.is_empty());

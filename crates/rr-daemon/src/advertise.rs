@@ -150,7 +150,11 @@ impl Advertiser {
             next_epoch_at: (rest.next_epoch > now_epoch).then_some(rest.next_epoch),
             last_ts: rest.last_ts,
             sent: rest.sent,
-            last_epoch: None,
+            // Set only when the file proves a send. `last_ts` is the advert's own
+            // on-air timestamp, so 0 means "no advert yet" — an uninitialised
+            // `AdvertState::default()` — and the row stays absent rather than
+            // claiming the Unix epoch.
+            last_epoch: (rest.last_ts != 0).then_some(u64::from(rest.last_ts)),
             now_epoch,
         }))
     }

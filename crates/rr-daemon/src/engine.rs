@@ -302,6 +302,9 @@ pub(crate) struct NiBook {
     pub(crate) last_id: u32,
     pub(crate) next_epoch: u64,
     pub(crate) sent: u64,
+    /// The last send instant, from the scheduler's own `last_epoch`. Rides here
+    /// because `flush_state` owns `Run` and the scheduler is dropped with it.
+    pub(crate) last_epoch: Option<u64>,
 }
 
 /// The `[position]` counters that outlive a run, beside [`NiBook`] and for the
@@ -312,6 +315,8 @@ pub(crate) struct PosBook {
     pub(crate) last_id: u32,
     pub(crate) next_epoch: u64,
     pub(crate) sent: u64,
+    /// See [`NiBook::last_epoch`].
+    pub(crate) last_epoch: Option<u64>,
 }
 
 /// The `[mc_advertise]` counters that outlive a run. Kept on [`Run`] rather
@@ -662,6 +667,7 @@ pub fn relay_run_view(
             last_id: ni.last_id(),
             next_epoch: ni.next_epoch(),
             sent: ni.sent(),
+            last_epoch: ni.last_epoch(),
         });
         // The identity *is* the address: a node number is `crc32(pubkey)`
         // (`NodeDB::setIDs`), so from here the run originates as the key's node,
@@ -688,6 +694,7 @@ pub fn relay_run_view(
             last_id: p.last_id(),
             next_epoch: p.next_epoch(),
             sent: p.sent(),
+            last_epoch: p.last_epoch(),
         });
     }
 
@@ -1157,6 +1164,12 @@ pub fn relay_run_view(
                                         book.last_id = ni.last_id();
                                         book.next_epoch = ni.next_epoch();
                                         book.sent = ni.sent();
+                                        // The on-demand path needs the stamp as
+                                        // much as the scheduled one: this is the
+                                        // branch that just moved `sent`, and a
+                                        // missing `last_epoch` here is what put
+                                        // `"last_epoch": null` in the file.
+                                        book.last_epoch = ni.last_epoch();
                                     }
                                     if let Some(sh) = shared {
                                         sh.push_tx("nodeinfo", &l);
@@ -1365,6 +1378,7 @@ pub fn relay_run_view(
                                 book.last_id = ni.last_id();
                                 book.next_epoch = ni.next_epoch();
                                 book.sent = ni.sent();
+                                book.last_epoch = ni.last_epoch();
                             }
                             if let Some(sh) = shared {
                                 sh.push_tx("nodeinfo", &l);
@@ -1454,6 +1468,7 @@ pub fn relay_run_view(
                                 book.last_id = p.last_id();
                                 book.next_epoch = p.next_epoch();
                                 book.sent = p.sent();
+                                book.last_epoch = p.last_epoch();
                             }
                             if let Some(sh) = shared {
                                 sh.push_tx("position", &l);
@@ -2403,11 +2418,16 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
             sent: n.sent,
             last_id: n.last_id,
             next_epoch: n.next_epoch,
+            // The third book this file keeps: without it a restart inside a 4 h
+            // interval has no stamp to report and the dashboard would answer
+            // "unknown" for the rest of the run.
+            last_epoch: n.last_epoch,
         }),
         position: run.pos_state.map(|p| crate::state::PositionState {
             sent: p.sent,
             last_id: p.last_id,
             next_epoch: p.next_epoch,
+            last_epoch: p.last_epoch,
         }),
         survey: shared.map(|s| s.survey_view().rows),
     };
@@ -4502,6 +4522,19 @@ fn survey_restore(cfg: &Config, run: &mut Run, shared: &server::Shared) {
             last_id: n.last_id,
             next_epoch: n.next_epoch,
             sent: n.sent,
+            last_epoch: n.last_epoch,
+        });
+    }
+    // All three schedules, not the two: a survey writes the file it read, so a
+    // position book it failed to load would be flushed as `position: null` — the
+    // operator's `last_id` (a packet id a peer dedups) silently dropped by a run
+    // that never sent a position at all.
+    if let Some(p) = st.position {
+        run.pos_state = Some(PosBook {
+            last_id: p.last_id,
+            next_epoch: p.next_epoch,
+            sent: p.sent,
+            last_epoch: p.last_epoch,
         });
     }
     let events = st.log.len();
@@ -5840,6 +5873,90 @@ precision_bits = 32
 
         stop.request();
         run.join().expect("scan loop exits").expect("ok");
+    }
+
+    /// A position frame that really left the chip must leave a **stamp** in the
+    /// state file, not just a counter.
+    ///
+    /// This is the exact bug the on-demand advert hook had (and the scheduler
+    /// before it): the `Ok` arm called `note_sent()` and then persisted
+    /// `last_id`/`next_epoch`/`sent` while dropping `last_epoch`, so the file
+    /// said `{"sent":1,"last_epoch":null}` about a frame the log showed with
+    /// `irq=0x0001`. The operator's question — "when did this radio last say
+    /// where it is?" — got an em dash for the whole next interval, and no test
+    /// noticed because no test read the persisted bytes back. This one does.
+    #[test]
+    fn a_position_that_went_out_keeps_its_stamp_in_the_state_file() {
+        let tag = "position-state-sim";
+        let dir = std::env::temp_dir();
+        let state = dir.join(format!("{tag}.json"));
+        let _ = std::fs::remove_file(&state);
+        let state_s = state.to_string_lossy().into_owned();
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 200
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[channel]
+name = "dmb"
+psk_b64 = "AQIDBAUGBwgJCgsMDQ4P"
+
+[position]
+enabled = true
+lat = 37.7749
+lon = -122.4194
+interval_s = 22000
+precision_bits = 32
+
+[state]
+path = "{state_s}"
+"#,
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        // The frame going out is the trigger; the assertion is about what the
+        // flush wrote down. `aired(0)` is a board's own transmit (a board cannot
+        // hear itself), so this is exactly one real burst.
+        assert!(
+            until(|| !air.aired(0).is_empty()),
+            "the position frame never reached the air"
+        );
+        stop.request();
+        run.join().expect("scan loop exits").expect("ok");
+
+        let text = std::fs::read_to_string(&state).expect("state file was written");
+        let st: crate::state::StateFile = serde_json::from_str(&text).expect("parses");
+        let p = st.position.expect("a position book survives the run");
+        assert_eq!(p.sent, 1, "one frame went out: {text}");
+        assert!(
+            p.last_epoch.is_some_and(|e| e > 1_600_000_000),
+            "a real send must persist its stamp, not null: {text}"
+        );
+        // And the id a peer dedups: a restart must not re-send this one.
+        assert_ne!(p.last_id, 0, "the sent frame's id must survive: {text}");
+        let _ = std::fs::remove_file(&state);
     }
 
     /// The scan loop asks the chip whether it is still in RX, instead of

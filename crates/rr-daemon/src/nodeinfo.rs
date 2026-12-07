@@ -57,6 +57,10 @@ pub struct Restored {
     pub sent: u64,
     pub last_id: u32,
     pub next_epoch: u64,
+    /// The last send instant this file recorded. Restored so a page that asks
+    /// "when did this radio last announce itself" answers with a time instead of
+    /// an em dash for the whole 4 h that follows a restart.
+    pub last_epoch: Option<u64>,
 }
 
 impl Restored {
@@ -65,6 +69,7 @@ impl Restored {
             sent: st.sent,
             last_id: st.last_id,
             next_epoch: st.next_epoch,
+            last_epoch: st.last_epoch,
         }
     }
 }
@@ -200,10 +205,12 @@ impl NodeInfo {
             next_epoch_at: (rest.next_epoch > now_epoch).then_some(rest.next_epoch),
             last_id: rest.last_id,
             sent: rest.sent,
-            // The state file keeps the schedule, not a wall-clock last-send
-            // stamp: a restart 2 h into a 4 h interval has no honest "last
-            // sent" to report, so the row goes absent until a frame leaves.
-            last_epoch: None,
+            // Restored, not reset: "last sent 2 h ago" beside a 4 h interval is
+            // the answer to the operator's actual question, and the state file
+            // already records it (`NodeInfoState::last_epoch`). A pre-existing
+            // state file with no such field leaves it `None`, which the API
+            // reports as unknown rather than inventing an instant.
+            last_epoch: rest.last_epoch,
             now_epoch,
         }))
     }
@@ -1027,6 +1034,7 @@ short_name = "ABCDEFGH""#,
             sent: ni.sent(),
             last_id: ni.last_id(),
             next_epoch: ni.next_epoch(),
+            last_epoch: ni.last_epoch(),
         };
         assert_eq!(stored.sent, 1);
         assert!(

@@ -8,7 +8,7 @@ import {
   type PositionWrite,
 } from "../api";
 import { useToken } from "../context/TokenContext";
-import { countdown, latLon, period } from "../format";
+import { countdown, latLon, period, relative } from "../format";
 import "../styles/position.css";
 
 /**
@@ -172,6 +172,21 @@ export function PositionCard({
                 sent <b>{position.sent.toLocaleString()}</b>
               </>
             ) : null}
+          </span>
+          {/* Two reads of one clock, like the identity halves: when the last
+              frame really left, and when the next is due. `last_epoch` is null
+              only before the first send or on a file from before the field was
+              persisted, which is a different fact from "never armed". */}
+          <span className="chip">
+            {position?.last_epoch ? (
+              <>
+                last sent <b>{relative(position.last_epoch, now)}</b>
+              </>
+            ) : (
+              <>
+                last sent <span className="ident-absent">{armed ? "no stamp recorded" : "—"}</span>
+              </>
+            )}
           </span>
           {due ? (
             <span className="chip">

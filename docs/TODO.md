@@ -621,6 +621,29 @@ picker still reported `Auto` pressed.
    30 s reads as "not configured". The boot push is now `push_identity_with`, and the
    position-less `push_identity` was deleted rather than left as a trap.
 
+### A third gap, found by restarting the bench
+
+`last sent` answered an em dash for the whole interval after a restart, because the
+send stamp lived only in memory. On a 6.1 h position and a 12 h nodeinfo that is most
+of a run's visible life, so the stamp is now **persisted** (`NodeInfoState::last_epoch`
+/ `PositionState::last_epoch`; the advert already had `last_ts`) and restored through
+`Restored::from_state`. Deliberately *not* inferred from `next_epoch − interval`: a
+failed transmit also advances the interval, so that arithmetic would report an attempt
+as a send. The on-demand advert hook had the same omission the scheduled branch was
+fixed for — `note_sent()` then forgetting `last_epoch` — so the branch that moved
+`sent: 0 → 1` still wrote `"last_epoch": null`. `docs/TODO.md`'s own bench showed it:
+`sent 6` with `last: null` in one payload.
+
+Regression test: `a_position_that_went_out_keeps_its_stamp_in_the_state_file` runs a
+sim board, waits for the frame on the medium, flushes, and reads the JSON back —
+it fails with `{"sent":1,…,"last_epoch":null}` if the one line is removed (verified by
+removing it), which is the whole point: the earlier tests graded the log, and the log
+was always right.
+
+Also fixed in the same pass: `survey_restore` loaded the advert and nodeinfo books but
+not `pos_state`, so a survey run flushed `position: null` over a record it had just
+read — a dropped packet id that peer dedup then silences.
+
 ### Graded on
 
 - `cargo test --workspace`: 496 daemon + 87 meshtastic + 47 meshcore, all green;

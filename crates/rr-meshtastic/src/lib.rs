@@ -9,6 +9,7 @@ pub mod envelope;
 pub mod identity;
 pub mod nodeinfo;
 pub mod ports;
+pub mod position;
 pub mod presets;
 pub mod role;
 

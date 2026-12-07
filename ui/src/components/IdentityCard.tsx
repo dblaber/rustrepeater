@@ -639,17 +639,17 @@ function Half({
         </span>
         <span className="chip">
           {/* The other end of the same schedule: a "sent 40 min ago / next in
-              5 h 51 m" pair is two reads of one clock. `last_epoch` is null
-              before the first frame and after a restart — the schedule, not a
-              wall-clock stamp, is what persisted, so pretending otherwise would
-              invent a send that has no record. */}
+              5 h 51 m" pair is two reads of one clock. `last_epoch` is persisted
+              with the counter and the packet id, so it survives a restart — and
+              it is `null` only before the first frame, or for a state file
+              written before that field existed (`sent` without a stamp). */}
           {side?.last_epoch ? (
             <>
               last sent <b>{relative(side.last_epoch, now)}</b>
             </>
           ) : (
             <>
-              last sent <span className="ident-absent">{side?.armed ? "nothing yet this run" : "—"}</span>
+              last sent <span className="ident-absent">{side?.armed ? "no stamp recorded" : "—"}</span>
             </>
           )}
         </span>

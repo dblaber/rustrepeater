@@ -64,6 +64,9 @@ pub struct Restored {
     pub sent: u64,
     pub last_id: u32,
     pub next_epoch: u64,
+    /// See [`crate::nodeinfo::Restored::last_epoch`]: the same field for the
+    /// same reason, so a 6.1 h stationary cadence does not read as "never sent".
+    pub last_epoch: Option<u64>,
 }
 
 impl Restored {
@@ -72,6 +75,7 @@ impl Restored {
             sent: st.sent,
             last_id: st.last_id,
             next_epoch: st.next_epoch,
+            last_epoch: st.last_epoch,
         }
     }
 }
@@ -217,7 +221,10 @@ impl Position {
                     .unwrap_or(0xF00D_1A2B),
             ),
             now_epoch,
-            last_epoch: None,
+            // Restored like the other two schedules: a fixed position fires
+            // every 6.1 h, so "unknown" here would blank the row for most of a
+            // run's life.
+            last_epoch: rest.last_epoch,
         }))
     }
 
