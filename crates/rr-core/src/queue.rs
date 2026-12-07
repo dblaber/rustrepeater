@@ -36,6 +36,18 @@ pub struct TxItem {
     /// when clamping a pending relay to the late window (ROUTER_LATE), so the
     /// same field travels with the item here.
     pub snr4: Option<i8>,
+    /// The `hop_limit` this queued frame carries — for a Meshtastic relay, the
+    /// heard copy's limit **minus one**, because the relay copy is the frame
+    /// with the hop decremented (`fw:src/mesh/NextHopRouter.cpp:67`,
+    /// `relay->hop_limit--` before the send that enqueues it). `None` for a
+    /// frame with no hop field to compare (MeshCore, an operator send).
+    ///
+    /// It is what lets an upgraded copy replace this one: firmware drops the
+    /// queued packet when a copy arrives with *more* hops left
+    /// (`removePendingTXPacket(from, id, p->hop_limit)`,
+    /// `fw:src/mesh/FloodingRouter.cpp:79-85` + `MeshPacketQueue.cpp:133-134`),
+    /// so the comparison is between two hop limits, never a guess.
+    pub hops: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -119,6 +131,27 @@ impl TxQueue {
         before - self.items.len()
     }
 
+    /// Remove the first queued Meshtastic relay of `(from, id)` whose hop limit
+    /// is **below** `hops`; returns it, or `None` when nothing qualified.
+    ///
+    /// Firmware's hop-limit upgrade path
+    /// (`fw:src/mesh/FloodingRouter.cpp:79-85` →
+    /// `MeshPacketQueue::remove(from, id, true, true, hop_limit_lt)`): a copy
+    /// overheard with more hops left than the one waiting to go out is worth
+    /// more than ours, so ours is pulled from the queue and the better copy is
+    /// relayed in its place. One packet is removed — firmware's `remove` returns
+    /// the first match and stops.
+    ///
+    /// An item with no recorded hop limit (`TxItem::hops == None`) is never
+    /// removed: there is nothing to compare, and dropping a queued relay on an
+    /// assumption is worse than relaying a copy that did not need replacing.
+    pub fn remove_relay_below(&mut self, from: u32, id: u32, hops: u8) -> Option<TxItem> {
+        let at = self.items.iter().position(|i| {
+            i.mt_from == Some(from) && i.mt_id == Some(id) && i.hops.is_some_and(|h| h < hops)
+        })?;
+        self.items.remove(at)
+    }
+
     /// Push each queued item matching `pred` out to `at(&item)`; returns how
     /// many were retargeted.
     ///
@@ -172,6 +205,7 @@ mod tests {
             mt_from: None,
             mt_id: None,
             snr4: None,
+            hops: None,
         }
     }
 
@@ -228,6 +262,7 @@ mod tests {
             mt_from: None,
             mt_id: None,
             snr4: None,
+            hops: None,
         });
         assert!(q.pop_ready(Instant::now()).is_none());
         assert!(q.pop_ready(later).is_some());
@@ -268,5 +303,45 @@ mod tests {
         assert!(q.iter().next().unwrap().not_before >= at);
         assert!(q.pop_ready(Instant::now()).is_none());
         assert!(q.pop_ready(at).is_some());
+    }
+
+    /// The hop-limit upgrade primitive: a queued relay is pulled only by a copy
+    /// with strictly more hops left, and never one whose hop limit is unknown.
+    #[test]
+    fn remove_relay_below_needs_a_strictly_higher_hop_limit() {
+        let mut q = TxQueue::new(4);
+        let mut relay = item_on(Priority::Relay, 1, 0);
+        relay.mt_from = Some(0xAA);
+        relay.mt_id = Some(7);
+        relay.hops = Some(2); // the heard copy's 3, decremented (NextHopRouter.cpp:67)
+        q.push(relay);
+
+        // Equal is not an upgrade, and lower certainly is not.
+        assert!(q.remove_relay_below(0xAA, 7, 2).is_none());
+        assert!(q.remove_relay_below(0xAA, 7, 1).is_none());
+        // Nor is a different packet or sender.
+        assert!(q.remove_relay_below(0xAA, 8, 9).is_none());
+        assert!(q.remove_relay_below(0xBB, 7, 9).is_none());
+        assert_eq!(q.len(), 1, "none of those may touch the queue");
+
+        // More hops left does.
+        let pulled = q.remove_relay_below(0xAA, 7, 3).expect("3 > 2 replaces");
+        assert_eq!((pulled.frame[0], pulled.hops), (1, Some(2)));
+        assert!(q.is_empty());
+    }
+
+    /// A relay with no recorded hop limit cannot be compared, so an upgrade must
+    /// not silently drop it — the alternative is losing a queued transmit on an
+    /// assumption (MeshCore forwards and bridge shifts are `None`).
+    #[test]
+    fn a_relay_with_unknown_hop_limit_is_never_pulled() {
+        let mut q = TxQueue::new(4);
+        let mut relay = item_on(Priority::Relay, 1, 0);
+        relay.mt_from = Some(0xAA);
+        relay.mt_id = Some(7);
+        relay.hops = None;
+        q.push(relay);
+        assert!(q.remove_relay_below(0xAA, 7, 255).is_none());
+        assert_eq!(q.len(), 1);
     }
 }

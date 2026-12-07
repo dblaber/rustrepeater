@@ -3005,8 +3005,64 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                     return;
                 }
             }
-            if !run.seen.check_and_record(h.from, h.id, now) {
+            // One table walk answers both "already seen" and "hop-limit
+            // upgrade", which is how firmware does it (`wasSeenRecently` with
+            // `wasUpgraded` out, `fw:src/mesh/FloodingRouter.cpp:31-32`).
+            let hearing = run
+                .seen
+                .record(h.from, h.id, now, unix_now(), Some(h.hop_limit));
+            if !hearing.fresh {
                 run.stats.dup += 1;
+                // Firmware tests for an upgrade **before** the dupe path
+                // (`FloodingRouter.cpp:34-37`), because the two verdicts share
+                // this one table read — the cache's max-hop record is what makes
+                // the distinction, so the decision has to be taken from it.
+                // `perhapsHandleUpgradedPacket` then pulls the queued copy out of
+                // the TX queue and relays this one instead
+                // (`FloodingRouter.cpp:74-93`), and returns false when it pulled
+                // nothing, which leaves the packet to the ordinary dupe handling
+                // below. So a copy this branch declines is still a plain dupe —
+                // including for a `role = client`, which then cancels.
+                //
+                // Two of firmware's three entry gates are already true here: we
+                // are in a relaying run (`monitor` returned above, and no
+                // rebroadcast-mode setting exists to be off) and `hop_limit > 0`
+                // (`Verdict::Skip` takes the zero case, rr-meshtastic
+                // `lib.rs:122`). The third — `passesRoutingAuthGate` — has no
+                // counterpart: this daemon implements no routing authentication
+                // (docs/protocol-adherence.md), so there is no verdict to consult.
+                if hearing.upgraded {
+                    if let Some(pulled) = run.queue.remove_relay_below(h.from, h.id, h.hop_limit) {
+                        if let Some(s) = sink {
+                            let mut e = sn;
+                            e.dup = true;
+                            let seq = s.push_snoop(e);
+                            note_frame_cursor(
+                                run,
+                                &mt_id(h.from),
+                                seq,
+                                node_user.as_ref().map(|u| (h.from, u)),
+                                node_pos,
+                            );
+                        }
+                        emit(
+                            sink,
+                            "rx-mt",
+                            format!(
+                                "    upgrade from={:08X} id={:08X} hop={}->{} — dropped the \
+                                 queued copy, relaying this one",
+                                h.from,
+                                h.id,
+                                pulled.hops.unwrap_or(0),
+                                h.hop_limit,
+                            ),
+                        );
+                        queue_mt_relay(cfg, run, slot, snr4, &h, frame, sink, "upgrade");
+                        return;
+                    }
+                    // Nothing queued to replace (or the queued copy is no worse):
+                    // firmware's `return false`, and the dupe path decides.
+                }
                 // A duplicate copy of a packet we already handled. There are two
                 // kinds, and firmware separates them first (`fw:src/mesh/
                 // FloodingRouter.cpp:44-58`): an **originator retransmit**
@@ -3195,6 +3251,14 @@ fn queue_mt_relay(
         mt_from: Some(h.from),
         mt_id: Some(h.id),
         snr4,
+        // The hop limit **this queued frame carries** — `relay` is the header we
+        // just rewrote, so this is the heard copy's limit minus the decrement we
+        // applied, which is exactly the number firmware compares on an upgrade
+        // (`fw:src/mesh/MeshPacketQueue.cpp:133-134` compares the queued packet's
+        // own `hop_limit`, `fw:src/mesh/NextHopRouter.cpp:67`). Recording the
+        // heard limit instead would make a plain re-hearing of the copy we
+        // already queued look like an upgrade and re-relay it (gap 14).
+        hops: Some(relay.hop_limit),
     });
     emit(
         sink,
@@ -3584,6 +3648,9 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             mt_from: None,
             mt_id: None,
             snr4: None,
+            // MeshCore has no hop field a Meshtastic upgrade could compare to,
+            // and `mt_from` is None, so `remove_relay_below` never matches it.
+            hops: None,
         });
         run.stats.mc_fwd += 1;
         emit(
@@ -3771,6 +3838,10 @@ fn queue_shifts(
             mt_from: None,
             mt_id: None,
             snr4: None,
+            // A bridge shift is a frame this radio never heard: `mt_ids` was
+            // recorded so its own copy reads as a dupe, and its hop limit belongs
+            // to the far radio's queue, not ours. Not a replacement target.
+            hops: None,
         });
         run.stats.bridge_tx += 1;
         emit(
@@ -5748,6 +5819,110 @@ path = "/tmp/opencode/captured.hexl"
             capture_entry(&plan, 1, &[0x15, 0x00]),
             "slot = mc-a\nmc 1500\n"
         );
+    }
+
+    /// A Meshtastic airframe with `hops` left: a real header over a short
+    /// payload. No key is armed and none is needed — a relay copy is verbatim,
+    /// which is how a repeater digipeats a channel it cannot read.
+    fn mt_frame(hops: u8) -> Vec<u8> {
+        let h = RadioHeader {
+            to: rr_meshtastic::BROADCAST,
+            from: 0xDEAD_BEEF,
+            id: 0x1234_5678,
+            hop_limit: hops,
+            // Deliberately above every `hops` this test uses, so no copy is an
+            // originator retransmit (`hop_start == hop_limit`) and the dupe
+            // branch stays the plain-duplicate one.
+            hop_start: 7,
+            channel_hash: 0x78,
+            want_ack: false,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        let mut f = h.encode().to_vec();
+        f.extend_from_slice(&[0x0A; 24]);
+        f
+    }
+
+    /// Hand a frame to the relay path the way the scan loop does, with no radio
+    /// measurement (an unmeasured SNR takes firmware's unweighted delay path).
+    fn hear<'a>(cfg: &'a Config, frame: &'a [u8], run: &mut Run) -> Vec<String> {
+        let sink = server::Shared::new("test", Vec::new());
+        let before = sink.event_count();
+        handle_rx(
+            RxEv {
+                cfg,
+                monitor: false,
+                keys: &[],
+                mc_chans: &[],
+                sink: Some(&sink),
+                slot: 0,
+                frame,
+                rssi: None,
+                snr4: None,
+            },
+            run,
+        );
+        sink.log_tail((sink.event_count() - before) as usize)
+            .iter()
+            .map(|e| e.line.clone())
+            .collect()
+    }
+
+    /// Gap 14, graded: overhearing a copy with **more** hops left replaces the
+    /// copy waiting in the TX queue, and one with the same count does not.
+    ///
+    /// `role = router` keeps the duplicate path inert (a `client` would cancel
+    /// the pending relay, which is a different rule and already tested), so what
+    /// this grades is the upgrade branch alone.
+    #[test]
+    fn a_copy_with_more_hops_left_replaces_the_queued_relay() {
+        let cfg = cfg_with("[relay]\nrole = \"router\"\nbackoff_ms = 1\n");
+        let mut run = Run::new(&cfg);
+
+        // First copy: 3 hops left, so our queued copy carries 2.
+        let three = mt_frame(3);
+        hear(&cfg, &three, &mut run);
+        assert_eq!(run.queue.len(), 1, "the first copy queues one relay");
+        assert_eq!(
+            run.queue.iter().next().unwrap().hops,
+            Some(2),
+            "the queued copy carries the heard limit minus our decrement"
+        );
+
+        // A copy with 4 left beats it: ours is pulled, this one queued instead.
+        let four = mt_frame(4);
+        let lines = hear(&cfg, &four, &mut run);
+        assert_eq!(run.queue.len(), 1, "replaced, not added to");
+        assert_eq!(
+            run.queue.iter().next().unwrap().hops,
+            Some(3),
+            "the queue now holds the better copy"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("upgrade from=DEADBEEF") && l.contains("hop=2->4")),
+            "one line names the swap and both hop counts: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("upgrade queued")),
+            "and the better copy is the one queued: {lines:?}"
+        );
+
+        // The same copy again: not an upgrade (the record's best is 4), and not
+        // a new relay. The queue must be untouched.
+        hear(&cfg, &four, &mut run);
+        assert_eq!(run.queue.len(), 1, "a re-hearing queues nothing");
+        assert_eq!(run.queue.iter().next().unwrap().hops, Some(3));
+
+        // A weaker copy neither replaces nor queues.
+        hear(&cfg, &three, &mut run);
+        assert_eq!(run.queue.len(), 1);
+        assert_eq!(run.queue.iter().next().unwrap().hops, Some(3));
+
+        assert_eq!(run.stats.dup, 3, "every copy after the first is a dupe");
     }
 
     fn shift(slot: usize) -> Shift {
