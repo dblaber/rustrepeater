@@ -486,6 +486,16 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
                 .to_string(),
         );
     }
+    // Gap 13: a framed type reads only so far. The caveat belongs beside the
+    // advert's, before `caveats` moves into `out` — a push after that point
+    // edits a vec the document no longer holds.
+    if e.mc_framing.is_some() {
+        caveats.push(
+            "this is the frame's cleartext header, which Mesh::onRecvPacket reads before any \
+             secret is used; the payload behind it still needs a key this daemon does not hold"
+                .to_string(),
+        );
+    }
     let mut out = json!({"protocol": "meshcore", "summary": summary, "caveats": caveats});
     // MeshCore addressing is the flood path, and it is public air even when the
     // payload is not: `Mesh::routeRecvPacket` appends each relay's own hash, so
@@ -535,11 +545,6 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         // is what `Mesh::onRecvPacket` reads before any secret is touched, so it
         // is served as-is and the caveat says the rest stays sealed.
         out["content"] = json!({"kind": "meshcore_framing", "framing": framing});
-        caveats.push(
-            "this is the frame's cleartext header, which Mesh::onRecvPacket reads before any \
-             secret is used; the payload behind it still needs a key this daemon does not hold"
-                .to_string(),
-        );
     } else if let Some(text) = e.text.as_deref() {
         out["content"] = json!({"kind": "text", "text": text});
     } else if let Some(buf) = plain.filter(|_| e.decoded) {
@@ -1131,5 +1136,45 @@ mod tests {
         let d = crate::server::SnoopDetail::of(&e);
         assert_eq!(d.plain.as_deref(), Some(&b"hello"[..]));
         assert_eq!(d.plain_hex.as_deref(), Some("68656c6c6f"));
+    }
+
+    /// Gap 13's rendering half: a frame this daemon *frames* but cannot open
+    /// shows its cleartext header, and says what stays sealed — the difference
+    /// between "we read this far" and "this is all there is".
+    #[test]
+    fn a_framed_meshcore_type_renders_its_header_not_a_blank() {
+        let mut e = SnoopEntry::new("meshcore", "meshcore-us", 12);
+        e.kind = "frame".into();
+        e.packet = Some("ACK".into());
+        e.route = Some("flood".into());
+        e.mc_framing = Some(crate::server::McFramingView::Ack { crc: 0xDEAD_BEEF });
+        let v = view(&e, None);
+        // The framing is content, not a reason: the row is not called unreadable
+        // merely because its payload stayed sealed.
+        assert_eq!(v["content"]["kind"], "meshcore_framing");
+        assert_eq!(v["content"]["framing"]["type"], "ack");
+        assert_eq!(v["content"]["framing"]["crc"], 0xDEAD_BEEFu32);
+        assert!(v.get("reason").is_none(), "a framed type is not a refusal");
+        let caveats = v["caveats"].to_string();
+        assert!(
+            caveats.contains("cleartext header"),
+            "the caveat says what was read: {caveats}"
+        );
+
+        // A CONTROL sub-type is a number, and stays one: this module names
+        // payload types, not control frames.
+        let mut c = SnoopEntry::new("meshcore", "meshcore-us", 4);
+        c.packet = Some("CONTROL".into());
+        c.mc_framing = Some(crate::server::McFramingView::Control {
+            sub: 9,
+            wants_release: true,
+        });
+        let v = view(&c, None);
+        assert_eq!(v["content"]["framing"]["sub"], 9);
+        assert_eq!(v["content"]["framing"]["wants_release"], true);
+        assert!(
+            v["content"]["framing"].get("name").is_none(),
+            "no invented sub-type name"
+        );
     }
 }
