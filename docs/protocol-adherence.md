@@ -180,21 +180,27 @@ policy gaps.
 | 21 | own-copy suppression is permanently `LOOP_DETECT_STRICT` | minor (deliberate) | **~1 h** if relaxed | doc + unit; upstream default is `MINIMAL` = 3 self-appearances for a 1-byte hash (`mc:examples/simple_repeater/MyMesh.cpp:396,911`) |
 | 22 | advert-name comparison `>=` vs strictly newer | minor | **~5 min** | unit: an equal timestamp does not overwrite the row |
 | 23 | multipart-ACK dedup key differs (upstream strips `payload[0]` first) | minor | **~1 h** | unit: a multipart ACK and its plain ACK share one hash |
-| 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | see [Deliberately out of scope](#deliberately-out-of-scope) |
+| 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) |
 | 25 | `RegionInfo` cannot express `override_slot == -1`; `bw_khz = 62` truncation reaches `slot_time_ms`/airtime | minor | **~1 h** | unit: a `-1` region and a 62.5 kHz row derive the firmware values |
+| 26 | Meshtastic: a `want_response` NODEINFO_APP addressed to us is never answered | missing feature | **~0.5 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) |
+| 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | sim: a trace through us arrives downstream with our node id + SNR in `route`/`route_back` |
+| 28 | MeshCore: a direct-routed TRACE frame whose path runs through us is dropped by the flood-only gate | **fidelity bug** | **~2–3 h** | sim: a TRACE with our hash in its path is retransmitted with our SNR appended |
+| 29 | MeshCore: a zero-hop CONTROL DISCOVER_REQ is never answered | missing feature | **~0.5 d** | unit + live: a DISCOVER_REQ for repeaters draws a DISCOVER_RESP carrying our public key and the request's tag |
 
 ### Totals
 
 - P0: **~2 h** — three changes, all cheap, one of them the only on-air
   correctness bug in the audit.
 - P1: **~4–5 h**.
-- P2: **~2–3 d** if all of it; the AEAD item is over half of that and is the
-  only P2 that adds a *new capability* rather than tightening an existing one.
+- P2: **~2.5–3.5 d** if all of it; the AEAD item is over half of that and is
+  the only P2 that adds a *new decode capability*. The two fidelity bugs
+  (27, 28) are the ones a repeater operator would notice first: wrong behaviour
+  in traffic we already relay, not missing features.
 
 ## Detail — Meshtastic
 
-Gaps 1, 2, 4, 5, 9, 14, 15, 16, 19, 20, 24, 25 above. The remainder of this
-section is the fine print that P0/P1 will need.
+Gaps 1, 2, 4, 5, 9, 14, 15, 16, 19, 20, 24, 25, 26, 27 above. The remainder of
+this section is the fine print that P0/P1 will need.
 
 - **Dupe-cache key matches upstream exactly**: `(sender, id)`
   (`fw:src/mesh/PacketHistory.cpp:85-86,108`) ≡
@@ -215,7 +221,8 @@ section is the fine print that P0/P1 will need.
   `isToUs(p)` (`fw:src/mesh/ReliableRouter.cpp:123-152`), so silence *in
   transit* is exactly right and silence *addressed to us* is a client feature we
   do not have. Nothing in the tree encodes a `Routing` message today
-  (`ports.rs` only decodes one). See out-of-scope.
+  (`ports.rs` only decodes one). Priced as gaps 24, 26, 27 — see
+  [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29).
 - **AEAD, the detail** (gap 10). `ChannelSettings.use_aead` is field 8
   (`fw:src/mesh/generated/meshtastic/channel.pb.h:108,157`) and proto3-defaults
   to **off** (`channel.pb.h:140`), so a firmware-default network is CTR and our
@@ -233,7 +240,7 @@ section is the fine print that P0/P1 will need.
 
 ## Detail — MeshCore
 
-Gaps 1, 3, 6, 7, 8, 11, 12, 13, 18, 21, 22, 23 above.
+Gaps 1, 3, 6, 7, 8, 11, 12, 13, 18, 21, 22, 23, 28, 29 above.
 
 - **Gap 8 detail.** [confirmed] `Dispatcher::checkRecv` rejects `path_mode == 3`
   ("Reserved for future", `mc:src/Dispatcher.cpp:165-169`; `Packet.cpp:13-19`
@@ -280,6 +287,107 @@ Gaps 1, 3, 6, 7, 8, 11, 12, 13, 18, 21, 22, 23 above.
   counterpart in `references/meshcore`** — that file says outright that presets
   live on the MeshCore App API server. They are unverifiable here and
   `presets.rs`'s notes already say so.
+
+## Responding to requests (gaps 24, 26, 27, 28, 29)
+
+A repeater that advertises an identity is *addressable*, and firmware's nodes
+answer the requests that land on them. These are the things upstream does that
+we don't, verified against the vendored trees. Two are **fidelity bugs in
+traffic we already relay** (27, 28); two are missing reply features (26, 29);
+one is the ACK half (24). They share one prerequisite: `data_decode` returns
+`(portnum, payload)` and drops the `Data` bitfield
+(`crates/rr-meshtastic/src/lib.rs:348`), so `want_response`/`want_ack` never
+reach a decision. Decoding that bitfield is the first step of any of them.
+
+### 26 — Meshtastic NodeInfo reply
+
+[confirmed] A `want_response` NODEINFO_APP addressed to us is answered with our
+own `User` protobuf: `NodeInfoModule::handleReceivedProtobuf` +
+`allocReply` (`fw:src/modules/NodeInfoModule.cpp:35,88-120`) via the framework
+dispatch (`fw:src/mesh/MeshModule.cpp:186,213-236`). Reply shaping is
+`setReplyTo` (`MeshModule.cpp:264-283`): `to` = requester's `from`, same
+channel, `hop_limit` from `getHopLimitForResponse`, `want_ack` mirrors the
+request when `from != 0`, `request_id` = the request's id. Signed under any
+non-COMPATIBLE policy (`Router.cpp:1245-1262` — NodeInfo is signed even when
+unicast, because it is PKI-excluded and carries the key peers will use).
+Replies are suppressed per sender for 12 h (`NodeInfoReplySuppressSeconds`,
+`NodeInfoModule.cpp:35-46`). If no module answers, the framework sends a NAK —
+one code for every failure, deliberately, so a remote cannot probe which PSKs
+are good (`MeshModule.cpp:224-236`).
+
+What we'd need: the bitfield decode (above), a gate (`to == our node id ∧
+portnum == 4 ∧ want_response`, and only when `[device] node_id` is set — see
+gaps 19/20), a reply built from the same `User` encoder `[nodeinfo]` already
+uses, queued between dwells like the parked advert request, with the 12 h
+per-sender suppression. ~0.5 d.
+
+### 27 — Meshtastic traceroute relay rewrite
+
+[confirmed] This is not a missing feature — it is wrong behaviour in a frame
+we already relay. Every firmware repeater that hears a TRACEROUTE_APP frame
+**rewrites its payload**: `FloodingRouter` calls
+`processUpgradedPacket` on every such packet
+(`fw:src/mesh/FloodingRouter.cpp:118-123`), which appends the relaying node's
+id and its rx SNR to `route`/`route_back` — direction chosen by `request_id`
+(`fw:src/modules/TraceRouteModule.cpp:133-154`: `request_id == 0` is a
+request, append to `route`; non-zero is a response, append to `route_back`) —
+pads unknown hops (`insertUnknownHops`, `:364-405`), re-encodes the
+`RouteDiscovery` in place (`:152-154`), and the router then re-encrypts the
+changed packet (`fw:src/mesh/Router.cpp:1652-1666`). A traceroute is never
+signed — every hop rewrites it, so a first-hop signature cannot verify
+(`Router.cpp:732-734`, `Router.cpp:1259`).
+
+Our relay copies the ciphertext verbatim and rewrites the header only
+(`crates/rr-daemon/src/engine.rs:3015-3022`), so **we are the one hop every
+trace through us cannot see**: the app renders us as an unknown hop and the
+route list comes up short. The fix needs the relay path to decrypt port-70
+frames, append our id + measured SNR to the right array, re-encode, and
+re-encrypt with the same CTR nonce (the nonce keys on `from`+`id`, which the
+relay already preserves). ~0.5 d. Note the payload grows: the 255-byte ceiling
+(P0 gap 1) must land first or the rewrite can overflow it.
+
+### 28 — MeshCore TRACE relay
+
+[confirmed] Same shape, worse. Firmware relays a direct-routed TRACE by
+appending its own SNR (×4) to the trace's collected path and retransmitting
+with a delay (`mc:src/Mesh.cpp:42-68`: hash-match our entry in the path,
+`wasSeen` dedup, `ACTION_RETRANSMIT_DELAYED`). The destination's `onTraceRecv`
+is an empty virtual on repeaters (`mc:src/Mesh.h:107` — only the companion
+build overrides it, `examples/companion_radio/MyMesh.cpp:855`), so there is no
+reply to generate, only the relay. `sendDirect` puts the SNR list *in the
+payload* for TRACE (`mc:src/Mesh.cpp:698-706`) and `sendFlood` refuses TRACE
+outright (`:638-641`).
+
+Our MC gate is flood-only (`crates/rr-daemon/src/engine.rs:3038`), so **a
+TRACE whose path runs through us is dropped and the trace dies at our door**.
+The fix: in the MC relay path, a direct-routed TRACE with our hash in its path
+gets our SNR appended to its payload path list and is retransmitted on the
+same delay grid (contention already modelled for GRP_TXT forwards). ~2–3 h.
+
+### 29 — MeshCore DISCOVER reply
+
+[confirmed] Zero-hop CONTROL frames with the high bit set are released to
+`onControlDataRecv` and never forwarded (`mc:src/Mesh.cpp:70-76`). The
+reference repeater answers a DISCOVER_REQ for repeaters with a zero-hop
+DISCOVER_RESP carrying its own public key, the inbound SNR (×4) and the
+request's tag — rate-limited, skipped when hidden
+(`mc:examples/simple_repeater/MyMesh.cpp:789-817`). This is the primary way a
+MeshCore app finds a repeater; today our adverts are the only trace of us.
+
+What we'd need: a zero-hop CONTROL TX path (we have none — everything we send
+is a flood), the DISCOVER_REQ/RESP framing (gap 13's CONTROL decode covers the
+read half), and a reply rate limiter. ~0.5 d.
+
+### Gap 24 — the ACK half, for completeness
+
+Listed in the P2 table above and priced at ~1 d: a unicast DM with `want_ack`
+addressed to us gets no `Routing{error_reason: NONE}` back, so the sender burns
+`NUM_RELIABLE_UNICAST_ATTEMPTS` and reports `MAX_RETRANSMIT`. It needs the
+same bitfield decode and the same `Data`/`Routing` encoder work as gap 26,
+which is why they are priced together. If `[nodeinfo]` is meant to be *identity
+we advertise* rather than *an address we answer*, the honest cheaper move is to
+say so in the `[nodeinfo]` docs and not build the module — but then gaps 26
+and 27 stay unbuilt too, because they are the same "we are addressable" fact.
 
 ## Verified correct — do not re-audit
 
@@ -416,19 +524,18 @@ with a phone attached. Listed so the next audit does not re-raise them.
 - Meshtastic: `PhoneAPI`/`StreamAPI`/BLE/USB, `MeshService` and module delivery,
   admin/PKI key exchange, `HopScalingModule`, `TrafficManagementModule`,
   `StoreForwardModule`, `PositionModule` precision policy, X25519 DM encryption
-  (`MESHTASTIC_PKC_OVERHEAD`), replying to NodeInfo/TraceRoute *requests*.
+  (`MESHTASTIC_PKC_OVERHEAD`). Replying to NodeInfo/TraceRoute *requests* was
+  once listed here; it is now priced as gaps 24/26/27 in
+  [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29).
 - MeshCore: BLE/USB/serial `Dispatcher` client API, the `CMD_*` companion
   protocol, pairing/login/`ClientACL`, contacts sync, room server, RS232/ESPNow
   bridges, and unicast decryption — that needs the peer's public key plus
   Ed25519→X25519 ECDH (`Identity::calcSharedSecret`, `Mesh.cpp:150-176`), a
   client capability. Only the two plaintext hash bytes are monitor-visible
   (gap 12).
-- **Gap 24** (never ACKing a unicast addressed to us) sits at the boundary:
-  `[nodeinfo]` makes us addressable, so a client that DMs us burns
-  `NUM_RELIABLE_UNICAST_ATTEMPTS` and reports `MAX_RETRANSMIT`. Fixing it means
-  a small routing-ACK TX module (`Routing{error_reason: NONE}` with
-  `request_id` = the heard packet id, encoded as a `Data` message — the encoder
-  half of `ports.rs`). About a day including the sim test that grades it. If
-  `[nodeinfo]` is meant to be *identity we advertise* rather than *an address we
-  answer*, the honest cheaper move is to say so in the `[nodeinfo]` docs and not
-  build the module.
+- **Gap 24** (never ACKing a unicast addressed to us) was once listed here as
+  out of scope; it is now priced as a gap (~1 d) in
+  [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29), because
+  `[nodeinfo]` makes us addressable and the reply features (26/27) share its
+  prerequisite. The decision it forces — *identity we advertise* vs *an address
+  we answer* — is recorded there.
