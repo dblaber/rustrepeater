@@ -2100,6 +2100,8 @@ mod tests {
             channel_hash: 0x08,
             next_hop: 0,
             relay_node: 0x42,
+            want_ack: false,
+            via_mqtt: false,
         };
         store.note_mt(h.from, Some(-70), Some(20), Some(1), 1_000);
         name_it(&mut store, h.from, "Relay Node", None, 1_000);
@@ -2576,6 +2578,8 @@ mod tests {
             channel_hash: 8,
             next_hop: 0,
             relay_node: 0x77,
+            want_ack: false,
+            via_mqtt: false,
         };
         t.note_mt_path(&h, Some(-70), Some(10), 600);
         assert!(t.get("mt:000000FE").is_none());

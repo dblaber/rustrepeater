@@ -355,6 +355,10 @@ impl NodeInfo {
             channel_hash: self.channel_hash,
             next_hop: 0,
             relay_node: 0,
+            // We originate this frame: firmware clears `want_ack` on broadcasts
+            // and `via_mqtt` is only ever set by an MQTT gateway.
+            want_ack: false,
+            via_mqtt: false,
         };
         // `bc.data` *is* the complete `Data` message, so this is the whole frame:
         // header, then that payload encrypted with the egress channel's key.
@@ -943,6 +947,8 @@ short_name = "RPT""#,
                 channel_hash: 0x78,
                 next_hop: 0,
                 relay_node: 0,
+                want_ack: false,
+                via_mqtt: false,
             };
             let cipher = crypto::encrypt_channel(&psk, header.from, header.id, &bc.data);
             let mut f = header.encode().to_vec();

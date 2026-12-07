@@ -357,6 +357,10 @@ impl Position {
             channel_hash: self.channel_hash,
             next_hop: 0,
             relay_node: 0,
+            // Originated here: no `want_ack` on a broadcast, no `via_mqtt`
+            // except from an MQTT gateway (`fw:src/mesh/Router.cpp:530-531`).
+            want_ack: false,
+            via_mqtt: false,
         };
         let cipher = crypto::encrypt_channel(&self.psk, header.from, header.id, &data);
         let mut frame = header.encode().to_vec();

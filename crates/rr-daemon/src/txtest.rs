@@ -56,6 +56,8 @@ pub fn tx_test(cfg: &Config) -> Result<()> {
         channel_hash: hash,
         next_hop: 0,
         relay_node: my as u8,
+        want_ack: false,
+        via_mqtt: false,
     };
     let mut frame = h.encode().to_vec();
     frame.extend_from_slice(&payload);

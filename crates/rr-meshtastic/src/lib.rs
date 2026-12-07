@@ -3,7 +3,10 @@
 //! cross-validated byte-exact against firmware/Node.js vectors — extend, don't
 //! re-audit (AGENTS.md §Verified facts 12).
 
-pub use meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
+pub use meshtastic::{
+    crypto, is_originator_retransmit, rebroadcast_verdict, relay_requested_elsewhere, RadioHeader,
+    Verdict, BROADCAST, HEADER_LEN,
+};
 
 pub mod envelope;
 pub mod identity;
@@ -28,7 +31,8 @@ pub use role::{
 /// 0..4   to        (0xFFFFFFFF = broadcast)
 /// 4..8   from
 /// 8..12  id
-/// 12     flags: bits 2:0 hop_limit, bits 7:5 hop_start
+/// 12     flags: bits 2:0 hop_limit, bit 3 want_ack, bit 4 via_mqtt,
+///        bits 7:5 hop_start (fw:src/mesh/RadioInterface.h:26-30)
 /// 13     channel hash (low byte of the channel-name FNV — opaque relay hint)
 /// 14     next_hop   (last byte, 0 = unset)
 /// 15     relay_node (last byte of last relaying node)
@@ -47,6 +51,8 @@ pub mod meshtastic {
         pub hop_limit: u8,
         pub hop_start: u8,
         pub channel_hash: u8,
+        pub want_ack: bool,
+        pub via_mqtt: bool,
         pub next_hop: u8,
         pub relay_node: u8,
     }
@@ -64,6 +70,8 @@ pub mod meshtastic {
                 hop_limit: f[12] & 0x07,
                 hop_start: (f[12] >> 5) & 0x07,
                 channel_hash: f[13],
+                want_ack: f[12] & 0x08 != 0,
+                via_mqtt: f[12] & 0x10 != 0,
                 next_hop: f[14],
                 relay_node: f[15],
             })
@@ -74,7 +82,10 @@ pub mod meshtastic {
             o[0..4].copy_from_slice(&self.to.to_le_bytes());
             o[4..8].copy_from_slice(&self.from.to_le_bytes());
             o[8..12].copy_from_slice(&self.id.to_le_bytes());
-            o[12] = (self.hop_limit & 0x07) | ((self.hop_start & 0x07) << 5);
+            o[12] = (self.hop_limit & 0x07)
+                | (u8::from(self.want_ack) << 3)
+                | (u8::from(self.via_mqtt) << 4)
+                | ((self.hop_start & 0x07) << 5);
             o[13] = self.channel_hash;
             o[14] = self.next_hop;
             o[15] = self.relay_node;
@@ -98,6 +109,14 @@ pub mod meshtastic {
     }
 
     pub fn rebroadcast_verdict(h: &RadioHeader, self_id: Option<u32>) -> Verdict {
+        // Firmware drops senderless frames at the RX edge: "altered packet
+        // with from == 0 can do Remote Node Administration without permission"
+        // (fw:src/mesh/RadioLibInterface.cpp:988-991), and likewise refuses
+        // from == NODENUM_BROADCAST (fw:src/mesh/Router.cpp:1744-1748). Both
+        // precede every other rule here.
+        if h.from == 0 || h.from == BROADCAST {
+            return Verdict::Skip;
+        }
         // Firmware (NextHopRouter::perhapsRebroadcast) ignores id-0 packets
         // entirely — including the broadcast case — and so do we.
         if h.id == 0 || Some(h.from) == self_id || !h.is_broadcast() || h.hop_limit == 0 {
@@ -105,6 +124,22 @@ pub mod meshtastic {
         } else {
             Verdict::Relay
         }
+    }
+
+    /// A directed relay request for a next hop that is not us: firmware
+    /// relays only when `p->next_hop == NO_NEXT_HOP_PREFERENCE ||
+    /// p->next_hop == lastByte(ourNodeNum)` (fw:src/mesh/NextHopRouter.cpp:273);
+    /// a non-zero next_hop matching neither is somebody else's unicast
+    /// relay request, and every real node suppresses it.
+    pub fn relay_requested_elsewhere(h: &RadioHeader, our_last_byte: u8) -> bool {
+        h.next_hop != 0 && h.next_hop != our_last_byte
+    }
+
+    /// Originator retransmit: `hop_start > 0 && hop_start == hop_limit` marks
+    /// a reliable tx whose ACK was lost, which firmware re-processes and
+    /// re-relays instead of treating as a dupe (fw:src/mesh/FloodingRouter.cpp:44-58).
+    pub fn is_originator_retransmit(h: &RadioHeader) -> bool {
+        h.hop_start > 0 && h.hop_start == h.hop_limit
     }
 
     #[cfg(test)]
@@ -119,6 +154,8 @@ pub mod meshtastic {
                 hop_limit: 3,
                 hop_start: 3,
                 channel_hash: 0x52,
+                want_ack: false,
+                via_mqtt: false,
                 next_hop: 0,
                 relay_node: 0xAB,
             }
@@ -160,6 +197,94 @@ pub mod meshtastic {
             let mut zero = sample();
             zero.id = 0;
             assert_eq!(rebroadcast_verdict(&zero, None), Verdict::Skip);
+        }
+
+        #[test]
+        fn verdicts_skip_senderless_frames() {
+            // Firmware drops senderless frames before any relay rule:
+            // from == 0 (fw:src/mesh/RadioLibInterface.cpp:988-991) and
+            // from == NODENUM_BROADCAST (fw:src/mesh/Router.cpp:1744-1748).
+            let mut zero = sample();
+            zero.from = 0;
+            assert_eq!(rebroadcast_verdict(&zero, None), Verdict::Skip);
+            let mut bcast = sample();
+            bcast.from = BROADCAST;
+            assert_eq!(rebroadcast_verdict(&bcast, None), Verdict::Skip);
+            // Even with self_id set to the broadcast address the broadcast
+            // sender is still skipped, not relayed.
+            assert_eq!(rebroadcast_verdict(&bcast, Some(BROADCAST)), Verdict::Skip);
+        }
+
+        #[test]
+        fn flag_bits_round_trip() {
+            // All four want_ack x via_mqtt combinations, with hop bits riding
+            // in the same byte: decode -> encode must be byte-identical.
+            for want_ack in [false, true] {
+                for via_mqtt in [false, true] {
+                    for (hop_limit, hop_start) in [(3, 3), (0, 0), (5, 7)] {
+                        let flags = hop_limit
+                            | (u8::from(want_ack) << 3)
+                            | (u8::from(via_mqtt) << 4)
+                            | (hop_start << 5);
+                        let mut f = [0u8; 16];
+                        f[0..4].copy_from_slice(&BROADCAST.to_le_bytes());
+                        f[4..8].copy_from_slice(&0xDE_AD_BEEFu32.to_le_bytes());
+                        f[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+                        f[12] = flags;
+                        f[13] = 0x52;
+                        f[14] = 0x11;
+                        f[15] = 0xAB;
+                        let h = RadioHeader::decode(&f).unwrap();
+                        assert_eq!(h.want_ack, want_ack);
+                        assert_eq!(h.via_mqtt, via_mqtt);
+                        assert_eq!((h.hop_limit, h.hop_start), (hop_limit, hop_start));
+                        assert_eq!(h.encode(), f);
+                    }
+                }
+            }
+            // Firmware mask values, pinned (fw:src/mesh/RadioInterface.h:27-28).
+            let mut f = [0u8; 16];
+            f[12] = 0x18; // want_ack | via_mqtt, no hops
+            let h = RadioHeader::decode(&f).unwrap();
+            assert!(h.want_ack && h.via_mqtt);
+        }
+
+        #[test]
+        fn relay_requested_elsewhere_truth_table() {
+            let h = sample();
+            // Unset next_hop (0): never a directed request, whatever our byte.
+            assert!(!relay_requested_elsewhere(&h, 0xAB));
+            assert!(!relay_requested_elsewhere(&h, 0x00));
+            // Directed at us: relay it.
+            let mut ours = sample();
+            ours.next_hop = 0xAB;
+            assert!(!relay_requested_elsewhere(&ours, 0xAB));
+            // Directed at another node: decline, even when our byte is 0.
+            let mut theirs = sample();
+            theirs.next_hop = 0x11;
+            assert!(relay_requested_elsewhere(&theirs, 0xAB));
+            assert!(relay_requested_elsewhere(&theirs, 0x00));
+        }
+
+        #[test]
+        fn originator_retransmit_boundaries() {
+            // hop_start > 0 && hop_start == hop_limit: a reliable tx retransmit.
+            let mut h = sample(); // 3 == 3, > 0
+            assert!(is_originator_retransmit(&h));
+            h.hop_start = 7;
+            h.hop_limit = 7;
+            assert!(is_originator_retransmit(&h));
+            // Legacy hop_start == 0: not a retransmit, even when equal.
+            h.hop_start = 0;
+            h.hop_limit = 0;
+            assert!(!is_originator_retransmit(&h));
+            // Unequal bytes: not a retransmit.
+            h.hop_start = 3;
+            h.hop_limit = 5;
+            assert!(!is_originator_retransmit(&h));
+            h.hop_start = 5;
+            h.hop_limit = 3;
+            assert!(!is_originator_retransmit(&h));
         }
 
         #[test]

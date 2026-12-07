@@ -847,6 +847,8 @@ cr = 5
             channel_hash: hash,
             next_hop: 0,
             relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
         };
         let mut frame = h.encode().to_vec();
         frame.extend_from_slice(&[0x11; 16]);
@@ -1028,6 +1030,8 @@ cr = 5
             channel_hash: plan.armed.unwrap(),
             next_hop: 0,
             relay_node: 0xAB,
+            want_ack: false,
+            via_mqtt: false,
         };
         let mut frame = h.encode().to_vec();
         frame.extend_from_slice(&[0xAA; 20]);
@@ -1161,6 +1165,8 @@ mt_shift = true
             channel_hash: hash,
             next_hop: 0,
             relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
         };
         let mut frame = h.encode().to_vec();
         frame.extend_from_slice(&[0x5A; 21]);
@@ -1255,8 +1261,21 @@ mt_shift = true
         // have exercised — "a frame we have already relayed must not be relayed
         // again" — is tested deterministically instead: offer the same packet
         // again while both boards are dwelling in RX, and neither may move.
+        //
+        // The re-offer is one hop **older** than the frame we first heard, which
+        // is the shape a second copy of a packet actually arrives in: a relayed
+        // copy, `hop_limit` decremented by whoever repeated it. Re-offering the
+        // original `hop_limit == hop_start` bytes would instead be the
+        // originator's own retransmit, and firmware (*and now we*) deliberately
+        // re-relay that — the sender's retry is evidence the air never got the
+        // first copy (`fw:src/mesh/FloodingRouter.cpp:44-58`). It is a different
+        // question, and it has its own test.
         let _ = air.rx_count(0);
-        let again = air.inject(0, &frame);
+        let mut echo = frame.clone();
+        let mut eh = rr_meshtastic::RadioHeader::decode(&echo).expect("our own frame");
+        eh.hop_limit -= 1;
+        echo[..rr_meshtastic::HEADER_LEN].copy_from_slice(&eh.encode());
+        let again = air.inject(0, &echo);
         assert!(again, "node 0 is still open to receive our re-offer");
         thread::sleep(Duration::from_millis(400));
         for node in 0..2 {

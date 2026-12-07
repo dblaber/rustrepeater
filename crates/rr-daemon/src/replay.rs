@@ -388,6 +388,8 @@ pub fn gen(cfg: &Config, out: &Path) -> Result<()> {
             channel_hash: hash,
             next_hop: 0,
             relay_node: from as u8,
+            want_ack: false,
+            via_mqtt: false,
         };
         let mut f = h.encode().to_vec();
         f.extend_from_slice(&payload);
@@ -610,6 +612,8 @@ mt_shift = true
             channel_hash: hash,
             next_hop: 0,
             relay_node: 0x44,
+            want_ack: false,
+            via_mqtt: false,
         };
         let mut frame = h.encode().to_vec();
         frame.extend_from_slice(&payload);
@@ -788,6 +792,8 @@ seen_ttl_s = 600
             channel_hash: channel_hash(name, psk),
             next_hop: 0,
             relay_node: 0x44,
+            want_ack: false,
+            via_mqtt: false,
         };
         let mut f = h.encode().to_vec();
         f.extend_from_slice(&payload);
@@ -853,6 +859,8 @@ seen_ttl_s = 600
                 channel_hash: 0x99,
                 next_hop: 0,
                 relay_node: 0x44,
+                want_ack: false,
+                via_mqtt: false,
             };
             let mut f = h.encode().to_vec();
             f.extend_from_slice(&payload);
@@ -1052,6 +1060,8 @@ seen_ttl_s = 600
                 channel_hash: hash,
                 next_hop: 0,
                 relay_node: 0x44,
+                want_ack: false,
+                via_mqtt: false,
             };
             let mut f = h.encode().to_vec();
             f.extend_from_slice(&payload);
@@ -1066,10 +1076,15 @@ seen_ttl_s = 600
         );
         assert_eq!(s.queued(), 1, "relay queued");
         assert_eq!(s.run.counts[0].tx_ms, 0, "airtime charged at TX");
-        // Same (from, id) again: dedup, and — the default client role — the
-        // pending relay is cancelled, because another node already rebroadcast
-        // the packet and we must not put it on the air a second time.
-        let lines = s.inject(0, "mt", &frame(1, 3));
+        // The same packet a second time, in the shape a dupe actually arrives
+        // in on air: a **relayed** copy, so `hop_limit` is below `hop_start`.
+        // (`hop_limit == hop_start` would be the originator's own retransmit,
+        // which is a different firmware branch — see
+        // `originator_retransmit_relaunches_a_lost_relay`.) Dedup hits, and the
+        // default client role cancels the pending relay, because another node
+        // already rebroadcast the packet and we must not put it on the air a
+        // second time.
+        let lines = s.inject(0, "mt", &frame(1, 2));
         assert!(lines.iter().any(|l| l.contains("dup")), "{lines:?}");
         assert!(
             lines.iter().any(|l| l.contains("relay cancelled")),
@@ -1103,6 +1118,8 @@ seen_ttl_s = 600
                 channel_hash: hash,
                 next_hop: 0,
                 relay_node: 0x44,
+                want_ack: false,
+                via_mqtt: false,
             };
             let mut f = h.encode().to_vec();
             f.extend_from_slice(&payload);
@@ -1116,8 +1133,9 @@ seen_ttl_s = 600
             "{lines:?}"
         );
         assert_eq!(s.queued(), 1);
-        // A dupe: the router never cancels — it always rebroadcasts.
-        let lines = s.inject(0, "mt", &frame(1, 3));
+        // A relayed dupe copy (`hop_limit` < `hop_start`): the router never
+        // cancels — it always rebroadcasts.
+        let lines = s.inject(0, "mt", &frame(1, 2));
         assert!(lines.iter().any(|l| l.contains("dup")), "{lines:?}");
         assert!(
             !lines.iter().any(|l| l.contains("relay cancelled")),
@@ -1148,6 +1166,8 @@ seen_ttl_s = 600
                 channel_hash: hash,
                 next_hop: 0,
                 relay_node: 0x44,
+                want_ack: false,
+                via_mqtt: false,
             };
             let mut f = h.encode().to_vec();
             f.extend_from_slice(&payload);
@@ -1158,7 +1178,9 @@ seen_ttl_s = 600
         s.inject(0, "mt", &frame(1, 3));
         assert_eq!(s.queued(), 1);
         let before = std::time::Instant::now();
-        let lines = s.inject(0, "mt", &frame(1, 3));
+        // A relayed dupe copy, not an originator retransmit (see
+        // `mt_relay_then_dup_then_hop_zero`).
+        let lines = s.inject(0, "mt", &frame(1, 2));
         assert!(
             lines
                 .iter()
@@ -1176,6 +1198,115 @@ seen_ttl_s = 600
             moved >= Duration::from_millis(500),
             "the relay must move out of its early window: {moved:?}"
         );
+    }
+
+    /// Gap 9 — an originator retransmit whose relay is **no longer in the TX
+    /// queue** must be put on air again. Firmware reads the sender's retry as
+    /// evidence that the air never got the packet, and relays it
+    /// (`fw:src/mesh/FloodingRouter.cpp:44-58`); a repeater that treats the
+    /// retransmit as a plain dupe is how a client-role node lets an originator
+    /// burn every one of its `NUM_RELIABLE_RETX` attempts and report
+    /// `MAX_RETRANSMIT` while a repeater sat silent two hops away.
+    #[test]
+    fn originator_retransmit_relaunches_a_lost_relay() {
+        use rr_meshtastic::crypto::{channel_hash, data_packet, encrypt_channel};
+        use rr_meshtastic::{RadioHeader, BROADCAST};
+        let psk = vec![0x2Au8; 16];
+        let hash = channel_hash(b"ut", &psk);
+        let frame = |hop_limit: u8, hop_start: u8| {
+            let payload = encrypt_channel(&psk, 0x1122_3344, 7, &data_packet(1, b"hi"));
+            let h = RadioHeader {
+                to: BROADCAST,
+                from: 0x1122_3344,
+                id: 7,
+                hop_limit,
+                hop_start,
+                channel_hash: hash,
+                next_hop: 0,
+                relay_node: 0x44,
+                want_ack: false,
+                via_mqtt: false,
+            };
+            let mut f = h.encode().to_vec();
+            f.extend_from_slice(&payload);
+            f
+        };
+        let mut s = Session::new(cfg()).unwrap();
+        s.monitor = false;
+        // The original: queued, and recorded in the seen cache.
+        s.inject(0, "mt", &frame(3, 3));
+        assert_eq!(s.queued(), 1, "the fresh packet queued a relay");
+        // A relayed copy takes the pending relay away — the client role's dupe
+        // answer. This is what puts us in the state the retransmit finds: seen,
+        // and nothing in the TX queue.
+        s.inject(0, "mt", &frame(2, 3));
+        assert_eq!(s.queued(), 0, "the dupe cancelled the relay");
+        // The sender retries: `hop_start == hop_limit > 0`, same (from, id). A
+        // dedup hit that must still reach the air.
+        let lines = s.inject(0, "mt", &frame(3, 3));
+        assert!(
+            lines.iter().any(|l| l.contains("retransmit")),
+            "the retransmit must be named, not buried in a dup line: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("re-relay queued")),
+            "a retransmit with nothing queued must be relayed again: {lines:?}"
+        );
+        assert_eq!(s.queued(), 1, "the re-relay is on the queue");
+        // It is still one hop older than what we heard, and the payload is the
+        // same bytes: a relay, not a re-origination.
+        let aired = s.queued_frames();
+        let out = RadioHeader::decode(&aired[0]).expect("our copy has a header");
+        assert_eq!(out.hop_limit, 2, "the copy is one hop older");
+        assert_eq!(out.hop_start, 3, "hop_start travels verbatim");
+        assert_eq!(out.id, 7, "and so does the packet id");
+    }
+
+    /// The other half of gap 9: a retransmit that arrives while our copy is
+    /// **still queued** changes nothing. Firmware returns without touching the
+    /// queue for that case, and re-pushing would be a second transmit of one
+    /// packet — the storm the seen cache exists to prevent.
+    #[test]
+    fn originator_retransmit_with_a_queued_relay_does_nothing() {
+        use rr_meshtastic::crypto::{channel_hash, data_packet, encrypt_channel};
+        use rr_meshtastic::{RadioHeader, BROADCAST};
+        let psk = vec![0x2Au8; 16];
+        let hash = channel_hash(b"ut", &psk);
+        let frame = |hop_limit: u8| {
+            let payload = encrypt_channel(&psk, 0x1122_3344, 9, &data_packet(1, b"hi"));
+            let h = RadioHeader {
+                to: BROADCAST,
+                from: 0x1122_3344,
+                id: 9,
+                hop_limit,
+                hop_start: 3,
+                channel_hash: hash,
+                next_hop: 0,
+                relay_node: 0x44,
+                want_ack: false,
+                via_mqtt: false,
+            };
+            let mut f = h.encode().to_vec();
+            f.extend_from_slice(&payload);
+            f
+        };
+        // A router never cancels, so the relay is still queued when the retry
+        // lands — the state firmware's `findInTxQueue` short-circuits on.
+        let mut s = Session::new(cfg_with("router")).unwrap();
+        s.monitor = false;
+        s.inject(0, "mt", &frame(3));
+        assert_eq!(s.queued(), 1);
+        let lines = s.inject(0, "mt", &frame(3));
+        assert!(
+            lines.iter().any(|l| l.contains("relay already queued")),
+            "the queue must be named as the reason nothing moved: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("re-relay queued")),
+            "a retransmit must never put a second copy of one packet on the queue: {lines:?}"
+        );
+        assert_eq!(s.queued(), 1, "still exactly one transmit pending");
+        assert_eq!(s.stats().dup, 1, "the retry counted as a dupe, once");
     }
 
     #[test]

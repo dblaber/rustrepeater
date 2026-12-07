@@ -17,7 +17,10 @@ use rr_core::dedup::SeenCache;
 use rr_core::queue::{Priority, TxItem, TxQueue};
 use rr_meshcore::relay::{flood_would_loop, SeenRing};
 use rr_meshtastic::ports;
-use rr_meshtastic::{crypto, rebroadcast_verdict, RadioHeader, Verdict, BROADCAST, HEADER_LEN};
+use rr_meshtastic::{
+    crypto, is_originator_retransmit, rebroadcast_verdict, relay_requested_elsewhere, RadioHeader,
+    Verdict, BROADCAST, HEADER_LEN,
+};
 use rr_sx1262::{
     is_rx_mode, CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
     IRQ_HEADER_VALID, IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
@@ -2945,37 +2948,113 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
         }
         Verdict::Relay => {
             let now = Instant::now();
+            // Gap 5 — a frame whose `next_hop` names a *different* node's last
+            // byte is a directed relay request we are not the next hop for; every
+            // real node suppresses our copy, so flooding it is pure duplicate air
+            // (`fw:src/mesh/NextHopRouter.cpp:273`). Only gate when we have an
+            // identity to compare the byte against — a repeater with no
+            // `[device] node_id` cannot resolve "ours", and firmware always has
+            // a node number, so it never faces that ambiguity.
+            if let Some(my) = run.my_id {
+                if relay_requested_elsewhere(&h, my as u8) {
+                    run.stats.skipped += 1;
+                    emit(
+                        sink,
+                        "rx-mt",
+                        format!(
+                            "    skip from={:08X} id={:08X} — next_hop={:02X} is not us ({:02X})",
+                            h.from, h.id, h.next_hop, my as u8
+                        ),
+                    );
+                    if let Some(s) = sink {
+                        let seq = s.push_snoop(sn);
+                        note_frame_cursor(
+                            run,
+                            &mt_id(h.from),
+                            seq,
+                            node_user.as_ref().map(|u| (h.from, u)),
+                            node_pos,
+                        );
+                    }
+                    return;
+                }
+            }
             if !run.seen.check_and_record(h.from, h.id, now) {
                 run.stats.dup += 1;
-                // A duplicate copy of a packet we already rebroadcast: the
-                // firmware's dupe handling. ROUTER always keeps the pending
-                // relay; CLIENT cancels it (another node already rebroadcast
-                // the packet — repeating it would be a storm); ROUTER_LATE
-                // keeps it but pushes it out to the end of the late window
-                // (`clampToLateRebroadcastWindow`), because the packet may
-                // still need to be heard after the dupe.
+                // A duplicate copy of a packet we already handled. There are two
+                // kinds, and firmware separates them first (`fw:src/mesh/
+                // FloodingRouter.cpp:44-58`): an **originator retransmit**
+                // (`hop_start > 0 && hop_start == hop_limit` — the sender is
+                // re-sending because its ACK was lost) and a plain dupe from the
+                // flood itself. For a retransmit firmware never cancels anything,
+                // and if the packet is *not sitting in the TX queue* it relays it
+                // again — the sender's retry is the evidence that the air never
+                // got our first copy. Cancelling it as a dupe (what we did for
+                // every role) is how a `role = client` repeater let originators
+                // burn `NUM_RELIABLE_RETX` and show `MAX_RETRANSMIT` (gap 9).
                 let pred = |i: &TxItem| {
                     i.priority == Priority::Relay
                         && i.mt_from == Some(h.from)
                         && i.mt_id == Some(h.id)
                 };
-                let action = match slot_role {
-                    rr_meshtastic::role::Role::Router => None,
-                    rr_meshtastic::role::Role::Client => {
-                        let n = run.queue.cancel_relays(pred);
-                        (n > 0)
-                            .then(|| format!("relay cancelled ({n}) — another node rebroadcast it"))
+                let queued = run.queue.iter().any(pred);
+                let retransmit = is_originator_retransmit(&h);
+                if retransmit && !queued {
+                    if let Some(s) = sink {
+                        let mut e = sn;
+                        e.dup = true;
+                        let seq = s.push_snoop(e);
+                        note_frame_cursor(
+                            run,
+                            &mt_id(h.from),
+                            seq,
+                            node_user.as_ref().map(|u| (h.from, u)),
+                            node_pos,
+                        );
                     }
-                    rr_meshtastic::role::Role::RouterLate => {
-                        let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
-                        let n = run.queue.retarget_relays(pred, |item| {
-                            let delay = rr_meshtastic::clamp_delay_ms(
-                                item.snr4.map(rr_meshtastic::snr_db),
-                                slot_ms,
-                            );
-                            now + Duration::from_millis(delay)
-                        });
-                        (n > 0).then(|| format!("relay moved to late window ({n})"))
+                    emit(
+                        sink,
+                        "rx-mt",
+                        format!(
+                            "    retransmit from={:08X} id={:08X} (originator retry, nothing \
+                             queued) — relaying again",
+                            h.from, h.id
+                        ),
+                    );
+                    queue_mt_relay(cfg, run, slot, snr4, &h, frame, sink, "re-relay");
+                    return;
+                }
+                // A plain dupe (or a retransmit whose relay is still queued):
+                // the firmware dupe handling. ROUTER always keeps the pending
+                // relay; CLIENT cancels it (another node already rebroadcast
+                // the packet — repeating it would be a storm); ROUTER_LATE
+                // keeps it but pushes it out to the end of the late window
+                // (`clampToLateRebroadcastWindow`), because the packet may
+                // still need to be heard after the dupe. A retransmit whose
+                // relay is queued takes **no** action: firmware returns without
+                // touching the queue for those.
+                let action = if retransmit {
+                    Some("originator retransmit — relay already queued".to_string())
+                } else {
+                    match slot_role {
+                        rr_meshtastic::role::Role::Router => None,
+                        rr_meshtastic::role::Role::Client => {
+                            let n = run.queue.cancel_relays(pred);
+                            (n > 0).then(|| {
+                                format!("relay cancelled ({n}) — another node rebroadcast it")
+                            })
+                        }
+                        rr_meshtastic::role::Role::RouterLate => {
+                            let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
+                            let n = run.queue.retarget_relays(pred, |item| {
+                                let delay = rr_meshtastic::clamp_delay_ms(
+                                    item.snr4.map(rr_meshtastic::snr_db),
+                                    slot_ms,
+                                );
+                                now + Duration::from_millis(delay)
+                            });
+                            (n > 0).then(|| format!("relay moved to late window ({n})"))
+                        }
                     }
                 };
                 emit(
@@ -3068,6 +3147,93 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
             );
         }
     }
+}
+
+/// Build and queue the relay copy of a Meshtastic frame: the header rewrite,
+/// the duty gate, and the role-derived delay. One function because there are
+/// two callers — a fresh packet, and an originator retransmit whose queued copy
+/// firmware could not find in the TX queue (`fw:src/mesh/FloodingRouter.cpp:50-57`,
+/// gap 9). `label` is what the log line calls this transmit.
+#[allow(clippy::too_many_arguments)] // the copy needs the heard frame, the slot it
+                                     // arrived on (for its physical params and its role) and the sink to report to;
+                                     // `slot_def`/`slot_role` are derived from `slot` here rather than passed, so a
+                                     // caller cannot hand over a role that disagrees with the slot.
+fn queue_mt_relay(
+    cfg: &Config,
+    run: &mut Run,
+    slot: usize,
+    snr4: Option<i8>,
+    h: &RadioHeader,
+    frame: &[u8],
+    sink: Option<&server::Shared>,
+    label: &str,
+) {
+    let slot_def = &cfg.scan_plan()[slot];
+    let slot_role = slot_def.role(run.mt_role);
+    let now = Instant::now();
+    let mut out = frame.to_vec();
+    let relay = RadioHeader {
+        hop_limit: h.hop_limit - 1,
+        // Firmware stamps its own last byte on *every* send, relays included
+        // (`fw:src/mesh/FloodingRouter.cpp:21-22`). With no `[device] node_id`
+        // there is no "ours" to stamp, so the byte is cleared rather than left
+        // holding the previous relay's value — a stale byte makes our transmit
+        // look like somebody else's (gap 5).
+        relay_node: run.my_id.map_or(0, |id| id as u8),
+        next_hop: 0,
+        // Everything else travels verbatim — including `want_ack` and
+        // `via_mqtt` now that the header decodes them (gap 4): a frame a
+        // gateway injected over MQTT must still look injected downstream, or
+        // `config.lora.ignore_mqtt` has nothing to drop on.
+        ..*h
+    };
+    out[..HEADER_LEN].copy_from_slice(&relay.encode());
+    let spec = cfg.slot_radio_spec(slot_def);
+    let airtime = airtime_of(&spec, out.len());
+    if !run.budgets.try_consume(slot, airtime, now) {
+        run.stats.budget_drops += 1;
+        return;
+    }
+    // The relay delay: a fixed pin (lab escape hatch), or the role
+    // model — firmware's `getTxDelayMsecWeighted` with the SNR this
+    // frame arrived with. A frame without a measured SNR (offline
+    // replay, a failed GetPacketStatus read) takes the unweighted
+    // path: utilization 0, CW_MIN, `random(0, 2^CW_MIN) * slotTime`.
+    let delay = match cfg.relay.backoff_ms {
+        Some(ms) => Duration::from_millis(ms),
+        None => {
+            let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
+            let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
+            let ms = rr_meshtastic::tx_delay_ms(
+                slot_role,
+                snr4.map(rr_meshtastic::snr_db),
+                slot_ms,
+                &mut roll,
+            );
+            Duration::from_millis(ms)
+        }
+    };
+    run.queue.push(TxItem {
+        priority: Priority::Relay,
+        frame: out,
+        airtime,
+        not_before: now + delay,
+        slot,
+        mt_from: Some(h.from),
+        mt_id: Some(h.id),
+        snr4,
+    });
+    emit(
+        sink,
+        "tx-mt",
+        format!(
+            "    {label} queued slot={} hop={}->{} airtime={airtime:?} delay={delay:?} role={}",
+            slot_def.name,
+            h.hop_limit,
+            h.hop_limit - 1,
+            slot_role
+        ),
+    );
 }
 
 /// Record, for one node, the snoop cursor of the frame it was just heard in —
@@ -3902,6 +4068,11 @@ fn tx_from_socket(
                 channel_hash: hash,
                 next_hop: 0,
                 relay_node: my as u8,
+                // A frame we originate: firmware clears `want_ack` on every
+                // broadcast (`fw:src/mesh/Router.cpp:530-531`) and `via_mqtt`
+                // is only ever set by an MQTT gateway, never by RF TX.
+                want_ack: false,
+                via_mqtt: false,
             };
             let mut frame = h.encode().to_vec();
             frame.extend_from_slice(&payload);
@@ -6232,6 +6403,8 @@ lbt_force_ms = 200
             channel_hash: 0x08,
             next_hop: 0,
             relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
         };
         let mut frame = h.encode().to_vec();
         frame.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
@@ -6403,6 +6576,8 @@ decode_ms = 3000
             channel_hash: 0x52,
             next_hop: 0,
             relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
         }
         .encode()
         .to_vec();
@@ -6674,6 +6849,8 @@ decode_ms = 3000
             channel_hash: 0x52,
             next_hop: 0,
             relay_node: 0,
+            want_ack: false,
+            via_mqtt: false,
         }
         .encode()
         .to_vec();
