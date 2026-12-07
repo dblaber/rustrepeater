@@ -10,6 +10,13 @@ pub enum BusError {
     Io(String),
     #[error("bus timeout")]
     Timeout,
+    /// The transport is **gone**, not merely busy or slow: an unplugged USB
+    /// adapter (libusb `NoDevice`) or a simulated board pulled out from under
+    /// a running harness. Distinct from [`BusError::Io`] because the caller's
+    /// response differs — the run stops touching the chip, says so, and waits
+    /// for the transport to come back (AGENTS fact 48).
+    #[error("transport disconnected: {0}")]
+    Disconnected(String),
 }
 
 /// SPI + GPIO access to the radio, with CS asserted for the duration of a

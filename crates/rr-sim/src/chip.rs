@@ -249,6 +249,12 @@ pub(crate) struct Node {
     /// A driver has this board open. Two of them on one `(medium, node)` would
     /// be the same mistake as two tasks selecting one USB adapter.
     pub claimed: bool,
+    /// Harness hook: the board has been **pulled** — every bus call from it
+    /// answers `BusError::Disconnected` until [`crate::Medium::replug`]. The
+    /// model is the unplug itself: a real CH341 unplug drops the SX1262's
+    /// power, so the chip's registers are lost (exactly the NRST-edge reset)
+    /// and only the harness's say-so can bring the board back.
+    pub pulled: bool,
     /// Frames this node put on the air, oldest first.
     pub aired: Vec<Vec<u8>>,
     /// Frames delivered to this node, oldest first.
@@ -295,6 +301,7 @@ impl Node {
             queued: VecDeque::new(),
             rx_info: None,
             claimed: false,
+            pulled: false,
             aired: Vec::new(),
             got: Vec::new(),
         };

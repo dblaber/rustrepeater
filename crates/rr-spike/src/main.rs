@@ -20,27 +20,30 @@ struct Ch341Bus {
     dev: Ch341,
 }
 
+/// Same mapping [`rr_radio`]'s bus uses: an unplugged adapter is a
+/// `Disconnected`, not an `Io` — the probe prints the difference.
+fn transport_err(e: rr_ch341::Error) -> rr_sx1262::BusError {
+    match e {
+        rr_ch341::Error::Disconnected(msg) => rr_sx1262::BusError::Disconnected(msg),
+        other => rr_sx1262::BusError::Io(other.to_string()),
+    }
+}
+
 impl LoraBus for Ch341Bus {
     fn delay_ms(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
     fn gpio_dir(&mut self, pin: Pin, output: bool) -> Result<(), rr_sx1262::BusError> {
-        self.dev
-            .gpio_set_dir(pin, output)
-            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+        self.dev.gpio_set_dir(pin, output).map_err(transport_err)
     }
 
     fn gpio_write(&mut self, pin: Pin, value: bool) -> Result<(), rr_sx1262::BusError> {
-        self.dev
-            .gpio_set(pin, value)
-            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+        self.dev.gpio_set(pin, value).map_err(transport_err)
     }
 
     fn gpio_read(&mut self, pin: Pin) -> Result<bool, rr_sx1262::BusError> {
-        self.dev
-            .gpio_get(pin)
-            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+        self.dev.gpio_get(pin).map_err(transport_err)
     }
 
     fn frame(
@@ -53,9 +56,7 @@ impl LoraBus for Ch341Bus {
         // frame with a GPIO0 low->high toggle (commands latch on the CS
         // rising edge, PLAN §1.3-15). The bit-bang detour for odd opcodes
         // is retired — the "LSB glitch" was really the missing toggle.
-        self.dev
-            .spi_frame(out, read_len)
-            .map_err(|e| rr_sx1262::BusError::Io(e.to_string()))
+        self.dev.spi_frame(out, read_len).map_err(transport_err)
     }
 }
 

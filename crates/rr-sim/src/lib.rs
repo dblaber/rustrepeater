@@ -310,6 +310,43 @@ impl Medium {
         }
     }
 
+    /// Harness hook: **pull** one board — every bus call from it answers
+    /// [`BusError::Disconnected`] until [`Medium::replug`]. This is the
+    /// unplug: the daemon's scan loop must stop touching the chip, say so on
+    /// every surface (event log, `/api/status`'s `radio_link`, the bus), and
+    /// wait for the adapter to come back. The claim is *kept* — a pulled board
+    /// is still the driver's board; it is the harness, not a second driver,
+    /// that puts it back.
+    pub fn pull(&self, node: usize) -> bool {
+        match self.lock().get_mut(node) {
+            Some(n) => {
+                n.pulled = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Harness hook: put a pulled board back. The chip itself is **not**
+    /// reset — a real replug into the same port is the same board, and the
+    /// daemon's reconnect runs the full bring-up (`open_radio`) anyway, which
+    /// is what re-primes the chip.
+    pub fn replug(&self, node: usize) -> bool {
+        match self.lock().get_mut(node) {
+            Some(n) => {
+                n.pulled = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a board is currently pulled (the harness's own bookkeeping —
+    /// a test asserts the pull landed before it waits on the daemon).
+    pub fn is_pulled(&self, node: usize) -> bool {
+        self.lock().get(node).is_some_and(|n| n.pulled)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<chip::Node>> {
         self.nodes.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -344,6 +381,13 @@ impl SimBus {
             self.cfg.medium, self.node, self.cfg.speed
         )
     }
+
+    /// Whether this board has been pulled (AGENTS fact 48): the harness's
+    /// stand-in for "the USB adapter is gone". Every bus call answers
+    /// [`BusError::Disconnected`] until [`Medium::replug`].
+    fn pulled(&self) -> bool {
+        self.air.is_pulled(self.node)
+    }
 }
 
 impl LoraBus for SimBus {
@@ -355,10 +399,16 @@ impl LoraBus for SimBus {
     }
 
     fn gpio_dir(&mut self, _pin: Pin, _output: bool) -> Result<(), BusError> {
+        if self.pulled() {
+            return Err(BusError::Disconnected("board pulled".into()));
+        }
         Ok(())
     }
 
     fn gpio_write(&mut self, pin: Pin, value: bool) -> Result<(), BusError> {
+        if self.pulled() {
+            return Err(BusError::Disconnected("board pulled".into()));
+        }
         if pin == self.cfg.reset_pin {
             // The driver pulses NRST low then high; only the rising edge resets.
             if !value {
@@ -377,6 +427,9 @@ impl LoraBus for SimBus {
     }
 
     fn gpio_read(&mut self, pin: Pin) -> Result<bool, BusError> {
+        if self.pulled() {
+            return Err(BusError::Disconnected("board pulled".into()));
+        }
         if pin == self.cfg.busy_pin {
             // The sim never holds BUSY: every command it implements completes
             // immediately, and a fake BUSY stall would only test our patience.
@@ -394,6 +447,9 @@ impl LoraBus for SimBus {
     }
 
     fn frame(&mut self, _cs: Pin, out: &[u8], read_len: usize) -> Result<Vec<u8>, BusError> {
+        if self.pulled() {
+            return Err(BusError::Disconnected("board pulled".into()));
+        }
         let mut nodes = self.air.lock();
         Ok(chip::command(
             nodes.as_mut(),
@@ -824,5 +880,42 @@ mod tests {
             "the 255-byte frame must still arrive"
         );
         assert_eq!(air.received(0), vec![frame]);
+    }
+    /// AGENTS fact 26's distinction, made testable: **a pulled board is not a
+    /// wedge.** Every bus call answers `Disconnected` while it is out, and the
+    /// same handle works again after `replug` — a driver that cannot tell those
+    /// apart hammers a handle libusb has already reported gone.
+    #[test]
+    fn a_pulled_board_answers_disconnected_until_it_is_replugged() {
+        let spec = airframe(0x1424);
+        let name = "pull-model";
+        let mut r = radio(name, 0, 0.0, &spec);
+        let air = medium(name);
+
+        // A live board: its status register is readable.
+        assert!(r.get_status().is_ok(), "a live board answers");
+
+        assert!(air.pull(0), "the harness pulls node 0");
+        assert!(air.is_pulled(0));
+        // `GetStatus` goes through `gpio_get`/SPI, so it now fails as gone —
+        // not as a timeout and not as a generic io error.
+        let err = r.get_status().expect_err("a pulled board cannot answer");
+        // `Error::Bus` wraps the transport's own class, so this asserts the
+        // *class* survives the driver: a pulled board must not look like a
+        // timeout, a busy bus or a wedge.
+        assert!(
+            matches!(
+                err,
+                rr_sx1262::Error::Bus(rr_sx1262::BusError::Disconnected(_))
+            ),
+            "an unplug is its own error class, got {err:?}"
+        );
+
+        // Replug: the same handle works again, with no re-open dance in between
+        // (the driver's own reconnect runs `open_radio`, which this proves is
+        // not required for a harness that never released the handle).
+        assert!(air.replug(0), "the harness puts it back");
+        assert!(!air.is_pulled(0));
+        assert!(r.get_status().is_ok(), "a replugged board answers");
     }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 use rusb::{DeviceHandle, GlobalContext};
 
 use crate::enumerate::{self, DeviceInfo, Selector};
-use crate::error::{Error, Result};
+use crate::error::{classify_transfer, Error, Result};
 
 pub const DEFAULT_VID: u16 = 0x1A86;
 pub const DEFAULT_PID: u16 = 0x5512;
@@ -118,10 +118,7 @@ impl Ch341 {
             let n = self
                 .handle
                 .write_bulk(EP_OUT, &payload[off..], self.timeout)
-                .map_err(|e| match e {
-                    rusb::Error::Timeout => Error::Timeout,
-                    other => Error::Usb(other),
-                })?;
+                .map_err(classify_transfer)?;
             if n == 0 {
                 return Err(Error::ShortTransfer {
                     expected: payload.len() - off,
@@ -139,10 +136,7 @@ impl Ch341 {
             let n = self
                 .handle
                 .read_bulk(EP_IN, &mut out[off..], self.timeout)
-                .map_err(|e| match e {
-                    rusb::Error::Timeout => Error::Timeout,
-                    other => Error::Usb(other),
-                })?;
+                .map_err(classify_transfer)?;
             if n == 0 {
                 return Err(Error::ShortTransfer {
                     expected: out.len() - off,

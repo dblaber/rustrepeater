@@ -30,19 +30,13 @@ impl LoraBus for Ch341Bus {
         std::thread::sleep(Duration::from_millis(ms));
     }
     fn gpio_dir(&mut self, pin: Pin, output: bool) -> Result<(), BusError> {
-        self.dev
-            .gpio_set_dir(pin, output)
-            .map_err(|e| BusError::Io(e.to_string()))
+        self.dev.gpio_set_dir(pin, output).map_err(bus_err)
     }
     fn gpio_write(&mut self, pin: Pin, value: bool) -> Result<(), BusError> {
-        self.dev
-            .gpio_set(pin, value)
-            .map_err(|e| BusError::Io(e.to_string()))
+        self.dev.gpio_set(pin, value).map_err(bus_err)
     }
     fn gpio_read(&mut self, pin: Pin) -> Result<bool, BusError> {
-        self.dev
-            .gpio_get(pin)
-            .map_err(|e| BusError::Io(e.to_string()))
+        self.dev.gpio_get(pin).map_err(bus_err)
     }
 
     fn frame(&mut self, _cs: Pin, out: &[u8], read_len: usize) -> Result<Vec<u8>, BusError> {
@@ -57,7 +51,17 @@ impl LoraBus for Ch341Bus {
                 Err(e) => eprintln!("spi out={} read={read_len} ERR {e}", hexs(out)),
             }
         }
-        r.map_err(|e| BusError::Io(e.to_string()))
+        r.map_err(bus_err)
+    }
+}
+
+/// Transport error mapping, keeping the *kind* of failure: an unplugged
+/// adapter is `BusError::Disconnected` (the run's answer is to stop touching
+/// the chip and wait for it to come back), everything else is `Io`.
+fn bus_err(e: rr_ch341::Error) -> BusError {
+    match e {
+        rr_ch341::Error::Disconnected(msg) => BusError::Disconnected(msg),
+        other => BusError::Io(other.to_string()),
     }
 }
 
