@@ -4220,55 +4220,70 @@ fn tx_from_socket(
             (slot, line, frame)
         }
         "meshtastic" => {
-            // `[channel]` is the default row; `LongFast` is the explicit
-            // public one; any other name is refused with the names this run
-            // has, instead of sending under a channel the caller did not pick.
-            let (name, psk, hash) = mt_egress(cfg, req.channel.as_deref())?;
-            // Gap 20 — no identity, no transmit. This path used to invent
-            // `0xF00D1A2B`, which put a node on the air that no key can vouch
-            // for and no peer can route an answer back to; a caller that reads
-            // the receipt would believe a node exists that does not. The scan
-            // loop refuses earlier (`tx refused: no node number to send as`),
-            // so this is the same rule at the frame's last stop, and it covers
-            // any future caller of this function. `run.my_id` is
-            // `[device] node_id` or the `[nodeinfo]` key's node number.
-            let my = run.my_id.context(
-                "no node number to send as: set [device] node_id, or enable [nodeinfo] and let \
-                 its identity key decide the address",
-            )?;
-            let id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u32)
-                .unwrap_or(42)
-                .swap_bytes();
-            let plain = crypto::data_packet(1, req.text.as_bytes());
-            let payload = crypto::encrypt_channel(&psk, my, id, &plain);
-            let h = RadioHeader {
-                to: BROADCAST,
-                from: my,
-                id,
-                hop_limit: 3,
-                hop_start: 3,
-                channel_hash: hash,
-                next_hop: 0,
-                relay_node: my as u8,
-                // A frame we originate: firmware clears `want_ack` on every
-                // broadcast (`fw:src/mesh/Router.cpp:530-531`) and `via_mqtt`
-                // is only ever set by an MQTT gateway, never by RF TX.
-                want_ack: false,
-                via_mqtt: false,
-            };
-            let mut frame = h.encode().to_vec();
-            frame.extend_from_slice(&payload);
-            let line = format!(
-                "  tx mt ch={name:?} hash={:02X} id={id:08X} {:?}",
-                h.channel_hash, req.text
-            );
+            let (line, frame) = mt_socket_frame(cfg, req.channel.as_deref(), &req.text, run.my_id)?;
             (0, line, frame)
         }
         other => anyhow::bail!("tx_from_socket: unknown protocol {other:?}"),
     };
     emit_frame(cfg, radio, rxen, run, slot_idx, &frame, &line)
+}
+
+/// The Meshtastic half of [`tx_from_socket`]: the frame and the line that
+/// reports it, built with no radio in sight.
+///
+/// Split out so a caller's refusal can be graded without a device — gap 20's
+/// rule ("no node number to send as") and the channel-name rule are both
+/// decisions about bytes, and neither should need a CH341 to be tested.
+pub(crate) fn mt_socket_frame(
+    cfg: &Config,
+    channel: Option<&str>,
+    text: &str,
+    my_id: Option<u32>,
+) -> Result<(String, Vec<u8>)> {
+    // `[channel]` is the default row; `LongFast` is the explicit public one;
+    // any other name is refused with the names this run has, instead of sending
+    // under a channel the caller did not pick.
+    let (name, psk, hash) = mt_egress(cfg, channel)?;
+    // Gap 20 — no identity, no transmit. This path used to invent
+    // `0xF00D1A2B`, which put a node on the air that no key can vouch for and no
+    // peer can route an answer back to; a caller that reads the receipt would
+    // believe a node exists that does not. The scan loop refuses earlier
+    // (`tx refused: no node number to send as`), so this is the same rule at the
+    // frame's last stop, and it covers any future caller. `my_id` is
+    // `[device] node_id` or the `[nodeinfo]` key's node number.
+    let my = my_id.context(
+        "no node number to send as: set [device] node_id, or enable [nodeinfo] and let \
+         its identity key decide the address",
+    )?;
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u32)
+        .unwrap_or(42)
+        .swap_bytes();
+    let plain = crypto::data_packet(1, text.as_bytes());
+    let payload = crypto::encrypt_channel(&psk, my, id, &plain);
+    let h = RadioHeader {
+        to: BROADCAST,
+        from: my,
+        id,
+        hop_limit: 3,
+        hop_start: 3,
+        channel_hash: hash,
+        next_hop: 0,
+        relay_node: my as u8,
+        // A frame we originate: firmware clears `want_ack` on every broadcast
+        // (`fw:src/mesh/Router.cpp:530-531`) and `via_mqtt` is only ever set by
+        // an MQTT gateway, never by RF TX.
+        want_ack: false,
+        via_mqtt: false,
+    };
+    let mut frame = h.encode().to_vec();
+    frame.extend_from_slice(&payload);
+    let line = format!(
+        "  tx mt ch={name:?} hash={:02X} id={id:08X} {text:?}",
+        h.channel_hash
+    );
+    Ok((line, frame))
 }
 
 // =====================================================================
@@ -5912,6 +5927,44 @@ cr = 5
         assert!(err.contains("no [channel]"), "{err}");
         let err = mt_egress(&off, Some("LongFast")).unwrap_err().to_string();
         assert!(err.contains("no channel named"), "{err}");
+    }
+
+    /// Gap 20's grade: a Meshtastic send with no node number is **refused with
+    /// the reason**, never put on air as an unverifiable node. The old path
+    /// invented `0xF00D1A2B`, which no key can vouch for and no peer can answer;
+    /// the receipt would then have claimed a transmit as a node that does not
+    /// exist. The refusal is not a silent `None` either: the caller gets the
+    /// sentence naming the table to fix, and the same call with an identity
+    /// produces a header addressed to it.
+    #[test]
+    fn a_send_with_no_node_number_is_refused_not_invented() {
+        use rr_meshtastic::RadioHeader;
+
+        let cfg = mt_cfg(
+            "[channel]\nname = \"dmb\"\n\
+             psk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n",
+        );
+        assert_eq!(cfg.node_id(), None, "the fixture has no [device] node_id");
+
+        let err = mt_socket_frame(&cfg, None, "hello", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no node number to send as"),
+            "the refusal names the missing thing: {err}"
+        );
+        assert!(
+            !err.to_lowercase().contains("f00d1a2b"),
+            "and never falls back to the old invented address: {err}"
+        );
+
+        // With an identity, the same call is a frame addressed to it — the
+        // refusal above is about the missing address, not about the path.
+        let (line, frame) = mt_socket_frame(&cfg, None, "hello", Some(0xDE_AD_BE_EF)).unwrap();
+        let h = RadioHeader::decode(&frame).expect("a peer parses it");
+        assert_eq!(h.from, 0xDE_AD_BE_EF, "sent as the configured node");
+        assert_eq!(h.relay_node, 0xEF, "and stamped as it (gap 19)");
+        assert!(line.contains("ch=\"dmb\""), "{line}");
     }
 
     #[test]

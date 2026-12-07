@@ -1968,6 +1968,72 @@ mod tests {
         );
     }
 
+    /// Gap 22's exact boundary: an advert stamped **equal** to the one already
+    /// held is a copy, not an update. MeshCore refuses it upstream
+    /// (`timestamp <= last_advert_timestamp` → "possible replay attack",
+    /// `mc:src/helpers/BaseChatMesh.cpp:133-136`), because a node never re-sends
+    /// an identical advert (fact 23). A `>=` here would let a duplicate frame
+    /// rename a node to whatever an earlier copy carried.
+    #[test]
+    fn an_equal_advert_timestamp_is_a_copy_not_a_rename() {
+        let mut store = Store::new(64, 86_400);
+        store.note_mc_advert(
+            "35aaaa",
+            &advert_at("Deadc0de", 2, 2_000),
+            Some(-70),
+            Some(30),
+            Some(0),
+            100,
+        );
+        store.note_mc_advert(
+            "35aaaa",
+            &advert_at("Deadc0de", 2, 2_001),
+            Some(-70),
+            Some(30),
+            Some(0),
+            200,
+        );
+        // Same stamp, different name and type: every claim dropped.
+        store.note_mc_advert(
+            "35aaaa",
+            &advert_at("Impostor", 1, 2_001),
+            Some(-40),
+            Some(35),
+            Some(0),
+            300,
+        );
+        let row = row_of(&store, "35aaaa").expect("the node is known");
+        assert_eq!(
+            row.base.name.as_deref(),
+            Some("Deadc0de"),
+            "an equal stamp is a replay of the frame we already believed"
+        );
+        assert_eq!(
+            row.extra.advert_ts,
+            Some(2_001),
+            "and the stamp did not move"
+        );
+        assert_eq!(
+            row.base.kind.as_deref(),
+            Some("repeater"),
+            "neither did the type it claimed (an applied copy would say chat)"
+        );
+        // One strictly newer advert is all it takes.
+        store.note_mc_advert(
+            "35aaaa",
+            &advert_at("Deadc0de v2", 2, 2_002),
+            Some(-70),
+            Some(30),
+            Some(0),
+            400,
+        );
+        assert_eq!(
+            row_of(&store, "35aaaa").unwrap().base.name.as_deref(),
+            Some("Deadc0de v2"),
+            "strictly newer is the gate, not newer-or-equal"
+        );
+    }
+
     /// A name is not a frame heard. The engine notes the frame and then the name
     /// in it, and the count must stay one, or every nodeinfo would inflate the
     /// "frames heard" number the metrics page divides by.

@@ -32,31 +32,47 @@ pinned against a live capture or MeshCore's own ed25519.
 
 Every real gap is in one of three places:
 
-1. **Frame-size ceilings are missing on the TX path.** This is the only finding
-   that can emit something physically wrong on air, and both sides agree on it.
-2. **Relay policy is thinner than firmware's.** We forward things every real
-   node drops, and we drop things firmware forwards. Cost is airtime and
-   reach, never correctness.
+1. **Frame-size ceilings on the TX path.** This was the only finding that could
+   emit something physically wrong on air, and both sides agreed on it. Fixed in
+   `2d08b29`.
+2. **Relay policy thinner than firmware's.** We forwarded things every real
+   node drops, and dropped things firmware forwards. Cost was airtime and
+   reach, never correctness. This is where nearly all of the audit has since
+   landed.
 3. **Decode coverage** — frames we hear and can name but not frame (MeshCore
    `CONTROL`/`TRACE`/`PATH` hashes; Meshtastic AEAD channels we cannot open at
-   all).
+   all). **Still open**, and now the largest remaining block.
 
-Nothing found contradicts a verified-hardware fact in AGENTS.md. Two of our own
-code comments are wrong about upstream and are listed in
-[Corrections to our own docs](#corrections-to-our-own-docs).
+**State as of 2026-12-07: 18 of the 29 landed** (1–9, 14–20, 22, 25), one kept
+deliberate (21), 10 open (10–13, 23, 24, 26–29). Every row below carries its own
+status; *landed* means the code and the grade named in that row exist and pass
+(`cargo test --workspace`, 19 suites), with the commit named. Three grades have
+a half still un-run, and say so in the row: gap 4's and gap 15's *sim* shapes
+and gap 3's *live* witness. P0 and P1 are closed; the remaining ~5–6 days of
+effort is almost all decode coverage and the responder gaps (24, 26–29).
+
+Nothing found contradicts a verified-hardware fact in AGENTS.md. **Three** of our
+own statements about upstream were wrong and are listed in
+[Corrections to our own docs](#corrections-to-our-own-docs); a fourth, this
+document's own gap-5 third clause, read firmware's RX-edge rule as a TX rule and
+is corrected where it was written.
 
 ## Priority — effort, then order
 
-Effort is one experienced session on this codebase, including the test that
+Effort was one experienced session on this codebase, including the test that
 grades it. "Grade" is what proves the fix, not a build.
 
-### P0 — do first (malformed TX, and a cheap flood-amplification fix)
+### P0 — closed 2026-12-07 (was: malformed TX, and a cheap flood-amplification fix)
 
-| # | Gap | Severity | Effort | Grade |
-|---|---|---|---|---|
-| 1 | No 255-byte frame ceiling on TX (both protocols) | **major** | **~1 h** | unit: `tx_frame` refuses 256 B with the length named; sim: a long `ctl send` is refused with the byte budget in the error, not truncated |
-| 6 | MeshCore flood-type gate: we forward `CONTROL`/`MULTIPART`/`TRACE`/`RAW_CUSTOM`/reserved | **major** | **~30 min** | unit: `flood_is_forwardable(type)` — the four types upstream refuses are refused; the captured GRP_TXT/ADVERT copies still pass |
-| 2 | `from == 0` accepted and relayed (Meshtastic) | **major** | **~30 min** | unit: verdict `Skip` for `from == 0` and for `from == 0xFFFFFFFF`; a snoop test that the neighbour table never gains a `00000000` row |
+All three landed. The frame ceiling is in `rr-radio::tx_frame`, which is the one
+place every TX path passes through, so `ctl send`, `POST /api/send`, advert,
+nodeinfo, position and relay are all covered by the single guard.
+
+| # | Gap | Severity | Effort | Grade | Status |
+|---|---|---|---|---|---|
+| 1 | No 255-byte frame ceiling on TX (both protocols) | **major** | **~1 h** | unit: `tx_frame` refuses 256 B with the length named; sim: a long `ctl send` is refused with the byte budget in the error, not truncated | **landed** `2d08b29` — `MAX_FRAME_LEN` in `tx_frame` covers every caller; `tx_frame_refuses_a_frame_over_the_255_byte_ceiling` + `tx_frame_passes_exactly_at_the_255_byte_ceiling` |
+| 6 | MeshCore flood-type gate: we forward `CONTROL`/`MULTIPART`/`TRACE`/`RAW_CUSTOM`/reserved | **major** | **~30 min** | unit: `flood_is_forwardable(type)` — the four types upstream refuses are refused; the captured GRP_TXT/ADVERT copies still pass | **landed** `39e10c8` — gate at `engine.rs:3713`; `flood_is_forwardable` graded both ways plus the reserved range |
+| 2 | `from == 0` accepted and relayed (Meshtastic) | **major** | **~30 min** | unit: verdict `Skip` for `from == 0` and for `from == 0xFFFFFFFF`; a snoop test that the neighbour table never gains a `00000000` row | **landed** `8d9549a` — `verdicts_skip_senderless_frames` covers both addresses; `neighbours.rs:1772` pins that a `00000000` row is refused |
 
 **1 — frame ceiling.** [confirmed] `tx_frame` writes
 `set_payload_len(frame.len() as u8)` (`crates/rr-radio/src/lib.rs:455`) with no
@@ -94,19 +110,29 @@ Administration without permission"*
 broadcast and `hop_limit == 0`, but not `from == 0`, so such a frame is decoded,
 given a neighbour row, and relayed.
 
-### P1 — next (one honest RX pass, then the two security-shaped gates)
+### P1 — closed 2026-12-07 (was: one honest RX pass, then the two security-shaped gates)
 
-Do 4 and 5 together: they are the same code region (the header struct and the
-relay rewrite) and the same grading run.
+All six landed. 4 and 5 were done together, as advised — same code region (the
+header struct and the relay rewrite), one grading run — in `8d9549a`. What
+remains in this block is two *half*-grades, both named in their rows: the sim
+shape for 4 and the live witness for 3.
 
-| # | Gap | Severity | Effort | Grade |
-|---|---|---|---|---|
-| 4 | `want_ack`/`via_mqtt` flag bits dropped, then re-transmitted as 0 | **major** | **~1.5 h** (with 5) | unit: decode/encode round-trip for all four flag fields; sim: a frame heard with bit 4 set is repeated with bit 4 still set |
-| 5 | `next_hop` ignored as a relay gate and zeroed on the copy; `relay_node` stale when `[device] node_id` is unset; `relay_node` stamped on legacy `hop_start == 0` frames | **major** | in the 1.5 h above | unit: a directed relay request for another node's last byte is declined; a legacy frame is relayed without a stamp |
-| 3 | MeshCore advert forwarded without verifying its Ed25519 signature | **major** | **~1 h** | unit + live: a bit-flipped copy of a captured real advert is *not* forwarded, the genuine one is |
-| 7 | `packet_hash` omits `path_len` for `TRACE` | **major** | **~20 min** | unit: the outbound and return leg of one trace hash differently |
-| 8 | MeshCore RX validation: `path_mode == 3` accepted, payload > 184 accepted, payload version > 1 not gated | **major** | **~30 min** | unit: each of the three shapes is `Frame::parse` → `None`, with a fixture per case |
-| 9 | Originator retransmits (`hop_start == hop_limit`) dropped as dupes instead of re-flooded | **major** | **~1.5 h** | sim: two copies of a retransmit arrive, and a relay leaves after the second even under `role = client` |
+| # | Gap | Severity | Effort | Grade | Status |
+|---|---|---|---|---|---|
+| 4 | `want_ack`/`via_mqtt` flag bits dropped, then re-transmitted as 0 | **major** | **~1.5 h** (with 5) | unit: decode/encode round-trip for all four flag fields; sim: a frame heard with bit 4 set is repeated with bit 4 still set | **landed** `8d9549a` — `flag_bits_round_trip` grades byte-exact decode→encode for all four flag pairs × three hop shapes, and the relay copy is built as `..*h` (`engine.rs:3222`), so every decoded field travels verbatim. **The sim half is open**: no test puts a Meshtastic relay through the scan loop — no `via_mqtt: true` frame is heard-and-repeated anywhere in the suite |
+| 5 | `next_hop` ignored as a relay gate and zeroed on the copy; `relay_node` stale when `[device] node_id` is unset; `relay_node` stamped on legacy `hop_start == 0` frames | **major** | in the 1.5 h above | unit: a directed relay request for another node's last byte is declined; a legacy frame is relayed without a stamp | **landed** `8d9549a`, legacy clause 2026-12-07 — `relay_requested_elsewhere_truth_table` grades the decline, the same byte with a *second* identity as a relay, and a `hop_start == 0` frame with a foreign `next_hop` as a relay. Stamp clause: `relay_node: run.my_id.map_or(0, …)`. The third clause needed the correction in the prose below before it could be marked |
+| 3 | MeshCore advert forwarded without verifying its Ed25519 signature | **major** | **~1 h** | unit + live: a bit-flipped copy of a captured real advert is *not* forwarded, the genuine one is | **landed** `39e10c8` — `advert_signature_ok` gates the forward at `engine.rs:3732`, graded on the live Corruptedstack capture and a 1-bit-tampered copy. The *live* half is un-run: it needs a peer to witness a refusal |
+| 7 | `packet_hash` omits `path_len` for `TRACE` | **major** | **~20 min** | unit: the outbound and return leg of one trace hash differently | **landed** `39e10c8` — `packet_hash_with_path_len` + `trace_hash_distinguishes_outbound_from_return` |
+| 8 | MeshCore RX validation: `path_mode == 3` accepted, payload > 184 accepted, payload version > 1 not gated | **major** | **~30 min** | unit: each of the three shapes is `Frame::parse` → `None`, with a fixture per case | **landed** `39e10c8` — `rejects_reserved_path_mode`, `rejects_unsupported_payload_version`, `MAX_PACKET_PAYLOAD` 184 enforced at `lib.rs:161` |
+| 9 | Originator retransmits (`hop_start == hop_limit`) dropped as dupes instead of re-flooded | **major** | **~1.5 h** | sim: two copies of a retransmit arrive, and a relay leaves after the second even under `role = client` | **landed** `8d9549a` — `is_originator_retransmit`, graded by `replay::tests::originator_retransmit_relaunches_a_lost_relay` and `…_with_a_queued_relay_does_nothing`; `replay` drives the same `ingress_frame` the scan loop does, so it stands in for the sim |
+
+The prose under each gap describes the state the audit found, with the line
+numbers of that checkout: `tx_frame` "with no length check anywhere" is the
+*before* picture, kept because the firmware citations in them are the durable
+part. The Status column is the now. (`parse_advert` below still does not verify
+as it parses — it was never changed to; gap 3 landed as a separate
+`advert_signature_ok` gate at the forward decision, which is where MeshCore
+answers the question too.)
 
 **3 — advert signature.** [confirmed] `Mesh::onRecvPacket` builds
 `message = pub_key ‖ ts ‖ app_data`, verifies, and only then calls *both*
@@ -137,17 +163,35 @@ the one that matters. A repeater must preserve both, never invent them.
 **5 — `next_hop` / `relay_node`.** [confirmed] Firmware relays only when
 `p->next_hop == NO_NEXT_HOP_PREFERENCE || p->next_hop == lastByte(ourNodeNum)`
 (`fw:src/mesh/NextHopRouter.cpp:273`; both constants are 0,
-`fw:src/mesh/MeshTypes.h:44`). We ignore it on the way in and hard-zero it on
-the copy, so (a) we flood a unicast explicitly addressed to a *different*
+`fw:src/mesh/MeshTypes.h:44`). We ignored it on the way in and hard-zeroed it on
+the copy, so (a) we flooded a unicast explicitly addressed to a *different*
 node's last byte — pure duplicate air every real node suppresses — and (b) we
-throw away a directed relay request the intended next hop was waiting for.
+threw away a directed relay request the intended next hop was waiting for.
 Separately: firmware stamps its own last byte on **every** send including
-relays (`fw:src/mesh/FloodingRouter.cpp:22`,
-`fw:src/mesh/NextHopRouter.cpp:116`), while we keep the previous relay's byte
-when `[device] node_id` is unset (`engine.rs:2668`), which makes our transmit
-look like somebody else's; and when `hop_start == 0` (pre-2.3 originator)
-firmware treats both bytes as invalid
-(`fw:src/mesh/RadioLibInterface.cpp:1013-1015`) where we stamp anyway.
+relays (`fw:src/mesh/FloodingRouter.cpp:21-22`,
+`fw:src/mesh/NextHopRouter.cpp:116`), while we kept the previous relay's byte
+when `[device] node_id` is unset, which made our transmit look like somebody
+else's. Both are fixed in `8d9549a`.
+
+**Correction, landed 2026-12-07.** This row's third clause — "when
+`hop_start == 0` firmware treats both bytes as invalid … where we stamp anyway" —
+read firmware's rule as a *TX* rule. It is an **RX** rule. Firmware nulls both
+bytes as it decodes a header ("If hop_start is not set, next_hop and relay_node
+are invalid (firmware <2.3)",
+`fw:src/mesh/RadioLibInterface.cpp:1013-1015`), so by the time
+`perhapsRebroadcast` reads `p->next_hop` it is already
+`NO_NEXT_HOP_PREFERENCE` for a pre-2.3 frame — and `FloodingRouter::send:12`
+stamps `getLastByteOfNodeNum(getNodeNum())` unconditionally on everything it
+sends. The consequence is the opposite direction from the one written down: the
+bug was **our gate trusting a legacy frame's raw `next_hop` byte**, declining a
+relay every real node performs on traffic whose sender never meant the byte as
+anything. `relay_requested_elsewhere` now returns false when `hop_start == 0`
+(clause pinned by `relay_requested_elsewhere_truth_table`), and the TX stamp is
+untouched, because firmware does not skip it either. The RX-side nulling is
+already implicit on our read path: `note_mt_path` computes relays as
+`hop_start − hop_limit` (`neighbours.rs:885`), which for `hop_start == 0`
+either underflows or is zero, so a legacy frame contributes no relay row — the
+same answer firmware reaches by nulling the field.
 
 **9 — originator retransmits.** [confirmed] Firmware: on a dupe, if
 `p->hop_start > 0 && p->hop_start == p->hop_limit` it re-processes and
@@ -162,40 +206,56 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — quality and coverage (no urgency; order is by operator value)
+### P2 — nine landed, one kept deliberate, ten open (the coverage block)
 
-| # | Gap | Severity | Effort | Grade |
-|---|---|---|---|---|
-| 10 | Meshtastic AEAD (`use_aead`, AES-CCM) channels: no support, and the hash differentiation is unknown to us | **major** (for decode coverage) | **1–2 d** | vector: a ciphertext + tag produced by firmware's `encryptPacketCCM` decrypts; an AEAD channel's hash (`^0xAE`) arms and opens; a wrong tag is rejected with no CTR fallback |
-| 11 | MeshCore transport codes (region scope) parsed and then ignored; our own TX is un-scoped | **major** | **~4 h** | unit: a scoped flood we cannot resolve is not forwarded; a `transport_codes` option round-trips into the TX frame |
-| 12 | MeshCore: REQ/RESPONSE/TXT_MSG/PATH `dest_hash`/`src_hash` never printed | minor→high value | **~1.5 h** | unit: the two hash bytes of a captured unicast are named in the snoop row and viewer |
-| 13 | MeshCore: `ACK` / `CONTROL` / `MULTIPART` / `TRACE` / `GRP_DATA` payload framing undecoded | minor | **~3 h** | per-type unit test on a hand-built fixture; unknown sub-types stay a number, not a guess |
-| 14 | Hop-limit **upgrade** replacement | minor | **~2 h** | sim: a second copy heard with more hops left replaces the queued item |
-| 15 | Queued relays never re-backed-off | minor | **~2 h** | sim: two queued relays leave on the re-rolled grid, not bunched |
-| 16 | `portnum == 0` counted as a successful open | minor | **~15 min** | unit: `data_decode` → `None` for portnum 0 |
-| 17 | `SeenCache` TTL expires a still-populated table; firmware has no expiry | minor | **~30 min** | unit: a `(from,id)` re-heard after `ttl_s` is still a dupe while the ring holds it |
-| 18 | MeshCore dedup TTL 600 s vs upstream's timestamp-less 160-entry ring | minor | **~15 min** (config only) | unit: default TTL ⇒ no expiry, non-zero TTL still honoured |
-| 19 | `relay_node = 0` on our own `[nodeinfo]` broadcast | minor | **~10 min** | unit: the header our own nodeinfo plans carries our last byte |
-| 20 | socket TX invents `0xF00D1A2B` when `[device] node_id` is unset | minor | **~30 min** | unit: the send is refused with the reason, not sent as an unverifiable node |
-| 21 | own-copy suppression is permanently `LOOP_DETECT_STRICT` | minor (deliberate) | **~1 h** if relaxed | doc + unit; upstream default is `MINIMAL` = 3 self-appearances for a 1-byte hash (`mc:examples/simple_repeater/MyMesh.cpp:396,911`) |
-| 22 | advert-name comparison `>=` vs strictly newer | minor | **~5 min** | unit: an equal timestamp does not overwrite the row |
-| 23 | multipart-ACK dedup key differs (upstream strips `payload[0]` first) | minor | **~1 h** | unit: a multipart ACK and its plain ACK share one hash |
-| 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) |
-| 25 | `RegionInfo` cannot express `override_slot == -1`; `bw_khz = 62` truncation reaches `slot_time_ms`/airtime | minor | **~1 h** | unit: a `-1` region and a 62.5 kHz row derive the firmware values |
-| 26 | Meshtastic: a `want_response` NODEINFO_APP addressed to us is never answered | missing feature | **~0.5 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) |
-| 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | sim: a trace through us arrives downstream with our node id + SNR in `route`/`route_back` |
-| 28 | MeshCore: a direct-routed TRACE frame whose path runs through us is dropped by the flood-only gate | **fidelity bug** | **~2–3 h** | sim: a TRACE with our hash in its path is retransmitted with our SNR appended |
-| 29 | MeshCore: a zero-hop CONTROL DISCOVER_REQ is never answered | missing feature | **~0.5 d** | unit + live: a DISCOVER_REQ for repeaters draws a DISCOVER_RESP carrying our public key and the request's tag |
+| # | Gap | Severity | Effort | Grade | Status |
+|---|---|---|---|---|---|
+| 10 | Meshtastic AEAD (`use_aead`, AES-CCM) channels: no support, and the hash differentiation is unknown to us | **major** (for decode coverage) | **1–2 d** | vector: a ciphertext + tag produced by firmware's `encryptPacketCCM` decrypts; an AEAD channel's hash (`^0xAE`) arms and opens; a wrong tag is rejected with no CTR fallback | **open** — nothing in the tree mentions AEAD/CCM. Over half the remaining effort in this document, and the only gap that adds a *new decode capability* |
+| 11 | MeshCore transport codes (region scope) parsed and then ignored; our own TX is un-scoped | **major** | **~4 h** | unit: a scoped flood we cannot resolve is not forwarded; a `transport_codes` option round-trips into the TX frame | **open** — `Frame::transport` is parsed (`rr-meshcore/src/lib.rs:119`) and read by nothing in the daemon: the relay gate never consults it |
+| 12 | MeshCore: REQ/RESPONSE/TXT_MSG/PATH `dest_hash`/`src_hash` never printed | minor→high value | **~1.5 h** | unit: the two hash bytes of a captured unicast are named in the snoop row and viewer | **open** — no `src_hash`/`dest_hash` field exists anywhere in the daemon or the codec |
+| 13 | MeshCore: `ACK` / `CONTROL` / `MULTIPART` / `TRACE` / `GRP_DATA` payload framing undecoded | minor | **~3 h** | per-type unit test on a hand-built fixture; unknown sub-types stay a number, not a guess | **open** — the types are *named* (`pt_name`) and the forward rules for them are enforced (gap 6), but no payload is parsed past the type byte |
+| 14 | Hop-limit **upgrade** replacement | minor | **~2 h** | sim: a second copy heard with more hops left replaces the queued item | **landed** `42b02d0` — `Dedup::note` returns `upgraded`, the loop's upgrade branch is `engine.rs:3039`, graded by `a_copy_with_more_hops_left_replaces_the_queued_relay` (a better copy pulls ours and queues instead; an equal one does not) and `dedup::tests::an_upgrade_beats_the_best_copy_ever_seen`. Driven through `Run`/`hear`, not `rr-sim` |
+| 15 | Queued relays never re-backed-off | minor | **~2 h** | sim: two queued relays leave on the re-rolled grid, not bunched | **landed** `09c46f3` — `redraw_delay_ms` + `reschedule_front`, the engine's re-backoff line at `engine.rs:3361`. Graded at the function level (`an_overdue_relay_gets_a_fresh_draw_of_its_own_window`, `a_relay_still_waiting_keeps_what_it_owes`) and at the empty-queue edge (`an_empty_queue_has_no_relay_to_retime`, `engine.rs:6382`). **The two-relay sim shape is open**: no test observes two queued relays leaving on different draws |
+| 16 | `portnum == 0` counted as a successful open | minor | **~15 min** | unit: `data_decode` → `None` for portnum 0 | **landed** `bf37fc1` — `an_explicit_portnum_zero_is_not_a_decode`, which also pins that an absent `portnum` is not a decode either |
+| 17 | `SeenCache` TTL expires a still-populated table; firmware has no expiry | minor | **~30 min** | unit: a `(from,id)` re-heard after `ttl_s` is still a dupe while the ring holds it | **landed** `559a690` (default `ttl_s = 0`, `dedup.rs:102,178`); grade added 2026-12-07 — `a_zero_ttl_row_is_a_dupe_until_the_ring_evicts_it` proves the hour-later re-hearing is still a dupe and that a non-zero TTL still expires. Verified to grade: reverting the zero-TTL clause fails it |
+| 18 | MeshCore dedup TTL 600 s vs upstream's timestamp-less 160-entry ring | minor | **~15 min** (config only) | unit: default TTL ⇒ no expiry, non-zero TTL still honoured | **landed** `39e10c8` — `seen_ttl_s` defaults to 0 (`config.rs:2291`); `seen_ring_zero_ttl_never_expires_but_still_evicts` and `seen_ring_dedups_within_ttl` are the two halves of the grade |
+| 19 | `relay_node = 0` on our own `[nodeinfo]` broadcast | minor | **~10 min** | unit: the header our own nodeinfo plans carries our last byte | **landed** `559a690` (`nodeinfo.rs:362`); grade added 2026-12-07 to `what_leaves_is_a_signed_nodeinfo_a_peer_can_read` — the planned frame is decoded as a peer decodes it, and `relay_node == node_num() as u8`, `next_hop == 0`, `want_ack`/`via_mqtt` both clear |
+| 20 | socket TX invents `0xF00D1A2B` when `[device] node_id` is unset | minor | **~30 min** | unit: the send is refused with the reason, not sent as an unverifiable node | **landed** `559a690` (refusal at `engine.rs:1112` and the frame builder; `validate` refuses a malformed id up front); grade added 2026-12-07 — `mt_socket_frame` was split out of `tx_from_socket` so the decision is testable with no radio, and `a_send_with_no_node_number_is_refused_not_invented` grades the refusal, the absence of the old invented address, and that an identity produces a frame addressed to it |
+| 21 | own-copy suppression is permanently `LOOP_DETECT_STRICT` | minor (deliberate) | **~1 h** if relaxed | doc + unit; upstream default is `MINIMAL` = 3 self-appearances for a 1-byte hash (`mc:examples/simple_repeater/MyMesh.cpp:396,911`) | **unchanged, deliberate** — `flood_would_loop` is one sighting (`rr-meshcore/src/lib.rs:840-846`), graded by `flood_loop_detects_own_hash` and the test that runs fact 20's captured foreign copy both ways. Kept: a repeater that re-floods its own copy is a storm, and `same_slot` is already opt-in on top of this |
+| 22 | advert-name comparison `>=` vs strictly newer | minor | **~5 min** | unit: an equal timestamp does not overwrite the row | **landed** `bf37fc1` (`neighbours.rs:960`, `is_none_or` with a strict `>` on the held stamp); grade added 2026-12-07 — `an_equal_advert_timestamp_is_a_copy_not_a_rename` re-stamps a held advert with an *equal* timestamp and a different name and type, and asserts nothing moved. Verified to grade: changing `>` to `>=` renames the node to "Impostor" and fails it |
+| 23 | multipart-ACK dedup key differs (upstream strips `payload[0]` first) | minor | **~1 h** | unit: a multipart ACK and its plain ACK share one hash | **open** — `packet_hash` hashes `type ‖ payload` with no type-specific stripping; the only asymmetry implemented is TRACE's `path_len` (gap 7) |
+| 24 | Meshtastic unicast to us is never ACKed | minor, **scope** | **~1 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) | **open** — the daemon has no TX path for a frame it did not schedule; see that section |
+| 25 | `RegionInfo` cannot express `override_slot == -1`; `bw_khz = 62` truncation reaches `slot_time_ms`/airtime | minor | **~1 h** | unit: a `-1` region and a 62.5 kHz row derive the firmware values | **landed** `995ca6f` — `override_slot: i16` with the `OVERRIDE_SLOT_PRESET_HASH` arm (`presets.rs:969,1033`, `the_preset_hash_arm_agrees_with_the_channel_hash_arm`), and `airtime::bw_hz` as the one table that knows 62 means 62 500 Hz (`the_half_khz_bandwidths_are_the_firmware_ones`), which `role::slot_time_ms` divides by |
+| 26 | Meshtastic: a `want_response` NODEINFO_APP addressed to us is never answered | missing feature | **~0.5 d** | see [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29) | **open** — see that section: it needs a TX path for a frame the loop did not schedule |
+| 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | sim: a trace through us arrives downstream with our node id + SNR in `route`/`route_back` | **open** — the relay rewrites the *header* only (`engine.rs:3209-3222`); nothing touches the `RouteDiscovery` payload, so a trace through us reports the previous hop's SNR as ours |
+| 28 | MeshCore: a direct-routed TRACE frame whose path runs through us is dropped by the flood-only gate | **fidelity bug** | **~2–3 h** | sim: a TRACE with our hash in its path is retransmitted with our SNR appended | **open** — the forward gate is `f.is_flood()` plus gap 6's type list; a direct-routed frame still stops here |
+| 29 | MeshCore: a zero-hop CONTROL DISCOVER_REQ is never answered | missing feature | **~0.5 d** | unit + live: a DISCOVER_REQ for repeaters draws a DISCOVER_RESP carrying our public key and the request's tag | **open** — `PT_CONTROL` is named and refused for forwarding (correctly), and nothing parses its sub-types |
 
 ### Totals
 
-- P0: **~2 h** — three changes, all cheap, one of them the only on-air
+**Original estimate vs now.** The estimates below are the audit's, kept so the
+remaining work is comparable to what was quoted.
+
+- P0: **~2 h — closed.** Three changes, all cheap; gap 1 was the only on-air
   correctness bug in the audit.
-- P1: **~4–5 h**.
-- P2: **~2.5–3.5 d** if all of it; the AEAD item is over half of that and is
-  the only P2 that adds a *new decode capability*. The two fidelity bugs
-  (27, 28) are the ones a repeater operator would notice first: wrong behaviour
-  in traffic we already relay, not missing features.
+- P1: **~4–5 h — closed**, including the two security-shaped gates (3's advert
+  signature, 8's RX validation).
+- P2: **~2.5–3.5 d** estimated; **9 of 20 landed** (14–20, 22, 25), **21 kept
+  deliberate**, **10 open** (10–13, 23, 24, 26–29). The AEAD item (10) is over
+  half of what remains and is the only open gap that adds a *new decode
+  capability*. The two fidelity bugs (27, 28) are the ones a repeater operator
+  notices first: wrong behaviour in traffic we already relay, not missing
+  features.
+- Beyond the tables: the responder surface (24, 26, 27, 28, 29) is **~2–3 d**
+  and is where a repeater stops being passive — see
+  [Responding to requests](#responding-to-requests-gaps-24-26-27-28-29).
+
+**Three half-grades stand between "landed" and "proven"**, each named in its
+row: gap 4's sim shape (no test hears a `via_mqtt` frame and repeats it), gap
+15's two-relay sim shape (the re-draw is graded per call, not as two relays
+leaving on different draws), and gap 3's live witness (a peer confirming we
+declined a forged advert). None is a code change; all three need a run rather
+than a patch.
 
 ## Detail — Meshtastic
 

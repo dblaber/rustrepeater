@@ -1,15 +1,16 @@
 //! `[nodeinfo]`: the scheduled, **signed** Meshtastic identity broadcast.
 //!
-//! An unsigned nodeinfo is not a claim any more. Firmware 2.8 checks it:
+//! An unsigned nodeinfo is a weak claim. Firmware 2.8 checks it:
 //! `NodeDB::refusesUnsignedIdentity` rejects a `User` whose sender identity does
 //! not match the one it holds unless the packet is signed, and
 //! `Router::verifyFirstContactNodeInfo` answers an unsigned first contact with a
-//! zeroed signature so the sender retransmits *signed* — under the default STRICT
-//! `pkc` policy an unsigned identity from a node never seen before is dropped
-//! (`CryptoEngine::checkXeddsaReceivePolicy`). A host-side repeater that wants to
-//! appear in someone's node list therefore needs a Curve25519 identity and an
-//! XEdDSA signature over the header values the packet travels in, which
-//! [`rr_meshtastic::identity`] produces — pinned there against the vendored
+//! zeroed signature so the sender retransmits *signed*. An unsigned identity from
+//! a node never seen before is dropped **only under STRICT** `pkc`
+//! (`CryptoEngine::checkXeddsaReceivePolicy`, `Router.cpp:724-727,778-790`); the
+//! shipped default is COMPATIBLE, which accepts it unverified. A host-side
+//! repeater that wants to appear in someone's node list therefore needs a Curve25519
+//! identity and an XEdDSA signature over the header values the packet travels in,
+//! which [`rr_meshtastic::identity`] produces — pinned there against the vendored
 //! `XEdDSA.cpp` and `ed25519_dalek`'s strict verifier.
 //!
 //! The identity is **not** `[device] node_id`. A node number is
@@ -844,6 +845,23 @@ short_name = "RPT""#,
             header.channel_hash,
             hash(&cfg),
             "the header's hash is the one the CTR nonce was built with"
+        );
+        // Gap 19: firmware stamps its own last byte on **every** send, our own
+        // identity broadcast included (`fw:src/mesh/Router.cpp:537`, reached from
+        // `FloodingRouter::send` at `FloodingRouter.cpp:21`). A zero here told
+        // every downstream node that this frame had been relayed by nobody —
+        // including by the node it came from. `want_ack`/`via_mqtt` are cleared
+        // for the same firmware reason (`Router.cpp:530-531`: only an MQTT
+        // gateway sets `via_mqtt`, and broadcasts never ask for an ACK).
+        assert_eq!(
+            header.relay_node,
+            ni.node_num() as u8,
+            "our own broadcast names us as the node that put it on air"
+        );
+        assert_eq!(header.next_hop, 0, "NO_NEXT_HOP_PREFERENCE on a broadcast");
+        assert!(
+            !header.want_ack && !header.via_mqtt,
+            "an RF-originated broadcast invents neither flag"
         );
         assert_eq!(data.portnum, identity::PORTNUM_NODEINFO_APP, "NODEINFO_APP");
         assert!(

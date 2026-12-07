@@ -1055,11 +1055,12 @@ impl Mqtt {
 ///
 /// A Meshtastic peer can attribute a *forwarded* frame to whoever stamped it,
 /// but a digipeat says nothing about who parsed it (fact 22), and since 2.8 a
-/// node that has never seen us **drops an unsigned nodeinfo** under the default
-/// STRICT policy (`NodeDB::refusesUnsignedIdentity`, and `Router`'s
-/// `verifyFirstContactNodeInfo`). So the only way this host-side radio appears
-/// in anyone's app is a `NODEINFO_APP` packet carrying a `User` with our
-/// Curve25519 key inside, XEdDSA-signed over the header values it travels in —
+/// node that has never seen us refuses an **unsigned** nodeinfo outright under
+/// STRICT `pkc`, and under the shipped COMPATIBLE default merely answers with a
+/// zeroed signature to ask for a signed one (`NodeDB::refusesUnsignedIdentity`,
+/// and `Router`'s `verifyFirstContactNodeInfo`). So the only way this host-side
+/// radio appears in anyone's app is a `NODEINFO_APP` packet carrying a `User`
+/// with our Curve25519 key inside, XEdDSA-signed over the header values it travels in —
 /// and the node number is `crc32` of that key (`NodeDB::generateAndSaveKeys`),
 /// not a label we pick.
 ///

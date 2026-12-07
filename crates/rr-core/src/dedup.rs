@@ -232,6 +232,52 @@ mod tests {
         assert!(c.check_and_record(1, 10, later)); // TTL expired
     }
 
+    /// Audit gap 17's grade: with firmware's default zero TTL a `(from, id)` is
+    /// still a dupe however far the clock runs, because firmware's
+    /// `PacketHistory` table has no timestamp field at all
+    /// (`fw:src/mesh/PacketHistory.cpp:104-118`) — a row is only ever lost when
+    /// the ring wraps and overwrites it. A non-zero TTL is still honoured, and
+    /// the capacity cap still applies at zero: no expiry is not an infinite
+    /// table. `restore` agrees with `record` — a persisted row survives the load
+    /// at zero TTL and is dropped by age at a non-zero one.
+    #[test]
+    fn a_zero_ttl_row_is_a_dupe_until_the_ring_evicts_it() {
+        use crate::dedup::unix_now;
+        let t0 = Instant::now();
+        let mut c = SeenCache::new(4, Duration::ZERO);
+        assert!(c.check_and_record(1, 10, t0));
+        assert!(
+            !c.check_and_record(1, 10, t0 + Duration::from_secs(3_600)),
+            "an hour later is still a dupe at zero TTL"
+        );
+        assert!(
+            !c.check_and_record(1, 10, t0 + Duration::from_secs(86_400 * 365)),
+            "and at any stamp"
+        );
+        // Eviction is the only way a row dies.
+        for i in 2..=5 {
+            assert!(c.check_and_record(1, 10 + i, t0), "cap 4: row {i} in");
+        }
+        assert!(
+            c.check_and_record(1, 10, t0),
+            "(1,10) left with the oldest row, so it is fresh again"
+        );
+        // A windowed cache still expires; that path is unchanged.
+        let mut w = SeenCache::new(4, Duration::from_millis(50));
+        assert!(w.check_and_record(1, 10, t0));
+        assert!(!w.check_and_record(1, 10, t0 + Duration::from_millis(20)));
+        assert!(w.check_and_record(1, 10, t0 + Duration::from_millis(80)));
+        // The two halves of persistence agree with the two halves of `record`.
+        let stamp = [(7u32, 77u32, unix_now().saturating_sub(10_000))];
+        let mut kept = SeenCache::new(4, Duration::ZERO);
+        kept.restore(&stamp, t0, unix_now());
+        assert_eq!(kept.len(), 1, "zero TTL keeps a 10 000 s old row");
+        assert!(!kept.check_and_record(7, 77, t0), "and it dedups at once");
+        let mut dropped = SeenCache::new(4, Duration::from_secs(600));
+        dropped.restore(&stamp, t0, unix_now());
+        assert!(dropped.is_empty(), "a 600 s TTL drops it at load");
+    }
+
     #[test]
     fn ring_evicts_oldest() {
         let t0 = Instant::now();

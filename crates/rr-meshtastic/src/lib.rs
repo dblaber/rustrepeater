@@ -131,8 +131,17 @@ pub mod meshtastic {
     /// p->next_hop == lastByte(ourNodeNum)` (fw:src/mesh/NextHopRouter.cpp:273);
     /// a non-zero next_hop matching neither is somebody else's unicast
     /// relay request, and every real node suppresses it.
+    ///
+    /// The byte is only consulted when it means something. Firmware nulls both
+    /// `next_hop` and `relay_node` at the RX edge when `hop_start == 0` — "If
+    /// hop_start is not set, next_hop and relay_node are invalid (firmware
+    /// <2.3)" (fw:src/mesh/RadioLibInterface.cpp:1013-1015) — so by the time
+    /// `perhapsRebroadcast` reads `p->next_hop` it is `NO_NEXT_HOP_PREFERENCE`
+    /// for a pre-2.3 frame, and such a frame is relayed. Reading a legacy
+    /// frame's raw byte instead would have us decline a relay every real node
+    /// performs, on traffic whose sender never meant the byte as anything.
     pub fn relay_requested_elsewhere(h: &RadioHeader, our_last_byte: u8) -> bool {
-        h.next_hop != 0 && h.next_hop != our_last_byte
+        h.hop_start != 0 && h.next_hop != 0 && h.next_hop != our_last_byte
     }
 
     /// Originator retransmit: `hop_start > 0 && hop_start == hop_limit` marks
@@ -264,6 +273,21 @@ pub mod meshtastic {
             theirs.next_hop = 0x11;
             assert!(relay_requested_elsewhere(&theirs, 0xAB));
             assert!(relay_requested_elsewhere(&theirs, 0x00));
+            // A pre-2.3 frame (`hop_start == 0`) has no meaningful next_hop:
+            // firmware nulls the field at the RX edge
+            // (`fw:src/mesh/RadioLibInterface.cpp:1013-1015`) and relays the
+            // packet. Declining on its raw byte is how a legacy originator's
+            // traffic dies at our doorstep while every real node forwards it.
+            let mut legacy = sample();
+            legacy.hop_start = 0;
+            legacy.next_hop = 0x11;
+            assert!(
+                !relay_requested_elsewhere(&legacy, 0xAB),
+                "an invalid byte is not a request"
+            );
+            // hop_start set again, and the same byte is a request once more.
+            legacy.hop_start = 3;
+            assert!(relay_requested_elsewhere(&legacy, 0xAB));
         }
 
         #[test]
