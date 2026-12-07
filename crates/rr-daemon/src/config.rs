@@ -2238,7 +2238,18 @@ pub struct Relay {
     /// kept as an escape hatch for lab configs; it also pins the
     /// bridge-shift delay.
     pub backoff_ms: Option<u64>,
+    /// How long a heard packet stays a known duplicate, seconds. **`0` (the
+    /// default) never expires a row** while the ring still holds it — firmware's
+    /// own answer for both airframes (`fw:src/mesh/PhoneAPI.cpp:1082`
+    /// `DEFAULT_*_FORWARDING_DB_TTL = 0`, and MeshCore's `_tables->wasSeen()`, a
+    /// fixed-size ring with no timestamp at all). Both rings are capacity-bounded
+    /// (`seen_capacity`), so a long TTL costs stored entries and nothing else,
+    /// while a short one re-launches a relay for a duplicate that arrives late —
+    /// which is exactly what a multi-hop net produces. A non-zero value is
+    /// honoured for a deployment that wants the sweep.
     pub seen_ttl_s: u64,
+    /// How many packets the dedup rings remember (Meshtastic `(from, id)` and
+    /// MeshCore packet-hash each get one ring of this size).
     pub seen_capacity: usize,
     /// RX re-arm timeout; USB IRQ polling makes long continuous RX risky.
     pub rx_timeout_s: u64,
@@ -2278,7 +2289,8 @@ impl Default for Relay {
         Self {
             role: "client".into(),
             backoff_ms: None,
-            seen_ttl_s: 600,
+            // Firmware's no-expiry dedup table (gap 17/18); see the field doc.
+            seen_ttl_s: 0,
             seen_capacity: 160,
             rx_timeout_s: 10,
             default_channel: true,
@@ -2395,12 +2407,15 @@ impl Config {
     }
 
     pub fn node_id(&self) -> Option<u32> {
-        self.device.node_id.as_deref().map(|s| {
-            u32::from_str_radix(
-                s.trim().trim_start_matches("0x").trim_start_matches("X"),
-                16,
-            )
-            .unwrap_or(0)
+        self.device.node_id.as_deref().and_then(|s| {
+            // A node number is an address a peer routes answers to, so a
+            // malformed `[device] node_id` must not silently become node 0:
+            // firmware has no such node and every receiver drops an address-0
+            // broadcast. `None` makes the caller refuse the transmit with the
+            // gap-20 message ("no node number to send as") instead of putting a
+            // garbage sender on the air; `validate` refuses the file up front.
+            let text = s.trim().trim_start_matches("0x").trim_start_matches("X");
+            u32::from_str_radix(text, 16).ok()
         })
     }
 
@@ -2841,6 +2856,20 @@ impl Config {
                 "[radio.sim] medium is empty: simulated boards are grouped by medium \
                  name, and an unnamed one cannot tell whose air it is sharing"
             );
+        }
+        // Gap 20's front door. `[device] node_id` is the address this radio
+        // transmits as when it has no `[nodeinfo]` key: an unparseable value
+        // used to become node 0 through `unwrap_or(0)`, which every receiver
+        // drops, so a typo cost the operator a silent run. Now it is refused
+        // here, and the callers answer "no node number to send as".
+        if let Some(raw) = self.device.node_id.as_deref() {
+            if self.node_id().is_none() {
+                anyhow::bail!(
+                    "[device] node_id {raw:?} is not a hex node number (try \"0xf00d1a2b\") — \
+                     this is the address the radio transmits as, so a value that does not parse \
+                     would put a sender this net cannot answer on air"
+                );
+            }
         }
         if self.radio.backend == "spidev" {
             let missing = self.backend_spi().missing_required();

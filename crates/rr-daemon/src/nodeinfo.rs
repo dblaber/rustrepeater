@@ -354,7 +354,12 @@ impl NodeInfo {
             hop_start: HOP_LIMIT,
             channel_hash: self.channel_hash,
             next_hop: 0,
-            relay_node: 0,
+            // Firmware stamps its own last byte on **every** send, our own
+            // identity broadcast included (`fw:src/mesh/Router.cpp:537`, reached
+            // from `FloodingRouter::send` at `FloodingRouter.cpp:21`). A zero
+            // here told a downstream node that this frame had not been relayed
+            // by anybody — including by the node it came from (gap 19).
+            relay_node: self.node_num() as u8,
             // We originate this frame: firmware clears `want_ack` on broadcasts
             // and `via_mqtt` is only ever set by an MQTT gateway.
             want_ack: false,

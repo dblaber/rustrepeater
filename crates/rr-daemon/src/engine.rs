@@ -1099,6 +1099,26 @@ pub fn relay_run_view(
                 }
                 continue;
             }
+            // Gap 20 — a Meshtastic frame needs a sender a peer can address.
+            // `run.my_id` is `[device] node_id`, or the node number the
+            // `[nodeinfo]` identity key implies. With neither, this run has no
+            // honest `from`, and the path used to invent `0xF00D1A2B` rather
+            // than say so. Refuse it the way monitor mode does — a refusal on
+            // the `tx-refused` channel, not a `tx-err`, because nothing went
+            // wrong with the radio. A MeshCore send is unaffected: a group text
+            // carries no sender identity at all (fact 23).
+            if req.protocol == "meshtastic" && run.my_id.is_none() {
+                let line = format!(
+                    "  tx refused: {} has no node number to send as — set [device] node_id or \
+                     enable [nodeinfo] ({} {:?} not sent)",
+                    cfg.radio.name, req.protocol, req.text
+                );
+                eprintln!("{line}");
+                if let Some(s) = shared {
+                    s.push_tx("tx-refused", &line);
+                }
+                continue;
+            }
             // A direct send is its own transmit: whatever LBT episode was
             // pending ends with it, as yayrf's `on_tx_done` resets the timer.
             lbt_busy_since = None;
@@ -3091,60 +3111,7 @@ pub(crate) fn handle_rx(ev: RxEv, run: &mut Run) {
                     node_pos,
                 );
             }
-            let mut out = frame.to_vec();
-            let relay = RadioHeader {
-                hop_limit: h.hop_limit - 1,
-                relay_node: run.my_id.map_or(h.relay_node, |id| id as u8),
-                next_hop: 0,
-                ..h
-            };
-            out[..HEADER_LEN].copy_from_slice(&relay.encode());
-            let spec = cfg.slot_radio_spec(slot_def);
-            let airtime = airtime_of(&spec, out.len());
-            if !run.budgets.try_consume(slot, airtime, now) {
-                run.stats.budget_drops += 1;
-                return;
-            }
-            // The relay delay: a fixed pin (lab escape hatch), or the role
-            // model — firmware's `getTxDelayMsecWeighted` with the SNR this
-            // frame arrived with. A frame without a measured SNR (offline
-            // replay, a failed GetPacketStatus read) takes the unweighted
-            // path: utilization 0, CW_MIN, `random(0, 2^CW_MIN) * slotTime`.
-            let delay = match cfg.relay.backoff_ms {
-                Some(ms) => Duration::from_millis(ms),
-                None => {
-                    let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
-                    let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
-                    let ms = rr_meshtastic::tx_delay_ms(
-                        slot_role,
-                        snr4.map(rr_meshtastic::snr_db),
-                        slot_ms,
-                        &mut roll,
-                    );
-                    Duration::from_millis(ms)
-                }
-            };
-            run.queue.push(TxItem {
-                priority: Priority::Relay,
-                frame: out,
-                airtime,
-                not_before: now + delay,
-                slot,
-                mt_from: Some(h.from),
-                mt_id: Some(h.id),
-                snr4,
-            });
-            emit(
-                sink,
-                "tx-mt",
-                format!(
-                    "    relay queued slot={} hop={}->{} airtime={airtime:?} delay={delay:?} role={}",
-                    slot_def.name,
-                    h.hop_limit,
-                    h.hop_limit - 1,
-                    slot_role
-                ),
-            );
+            queue_mt_relay(cfg, run, slot, snr4, &h, frame, sink, "relay");
         }
     }
 }
@@ -4051,7 +4018,18 @@ fn tx_from_socket(
             // public one; any other name is refused with the names this run
             // has, instead of sending under a channel the caller did not pick.
             let (name, psk, hash) = mt_egress(cfg, req.channel.as_deref())?;
-            let my = cfg.node_id().unwrap_or(0xF00D_1A2B);
+            // Gap 20 — no identity, no transmit. This path used to invent
+            // `0xF00D1A2B`, which put a node on the air that no key can vouch
+            // for and no peer can route an answer back to; a caller that reads
+            // the receipt would believe a node exists that does not. The scan
+            // loop refuses earlier (`tx refused: no node number to send as`),
+            // so this is the same rule at the frame's last stop, and it covers
+            // any future caller of this function. `run.my_id` is
+            // `[device] node_id` or the `[nodeinfo]` key's node number.
+            let my = run.my_id.context(
+                "no node number to send as: set [device] node_id, or enable [nodeinfo] and let \
+                 its identity key decide the address",
+            )?;
             let id = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u32)
@@ -5973,6 +5951,12 @@ medium = "{tag}"
 node = 0
 speed = 200
 
+[device]
+# Gap 20: an unsigned position must not invent a sender, so a run that wants
+# one has to name one. These fixtures used to lean on the deleted `0xF00D1A2B`
+# fallback; the refusal itself is graded by its own test below.
+node_id = "0xf00d1a2b"
+
 [slot]
 name = "mt"
 protocol = "meshtastic"
@@ -6072,6 +6056,10 @@ backend = "sim"
 medium = "{tag}"
 node = 0
 speed = 200
+
+[device]
+# See the other position test: gap 20 removed the invented sender.
+node_id = "0xf00d1a2b"
 
 [slot]
 name = "mt"

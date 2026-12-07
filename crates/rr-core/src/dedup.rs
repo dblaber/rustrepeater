@@ -1,7 +1,15 @@
-//! Seen-packet cache: keeps the last `cap` (from, id) transmissions with a
-//! TTL so the same packet heard twice (multi-slot scan, multi-radio, or just
-//! our own echo) is not relayed again.
-
+//! Seen-packet cache: keeps the last `cap` (from, id) transmissions so the same
+//! packet heard twice (multi-slot scan, multi-radio, or just our own echo) is not
+//! relayed again.
+//!
+//! The TTL is an option, not a rule: firmware's `PacketHistory`
+//! (`fw:src/mesh/PacketHistory.cpp:85-86,108`) finds a live `(sender, id)` row
+//! with **no timestamp test at all** — a packet stops being a dupe only when the
+//! ring wraps around and evicts it. A `ttl` of zero reproduces that exactly, and
+//! is the default (gap 17: a 600 s expiry on a 160-entry ring could re-relay a
+//! packet that was still sitting in the table, which is the one thing a seen
+//! cache exists to prevent). A non-zero TTL is an operator's choice to shrink the
+//! effective window below what the ring holds.
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
@@ -35,9 +43,14 @@ impl SeenCache {
 
     /// As [`Self::check_and_record`], with an explicit wall-clock stamp so
     /// persisted state survives process restarts.
+
+    /// A `ttl` of zero never expires a row: while the ring holds the `(from,
+    /// id)` it is a dupe, which is firmware's behaviour (see the module doc).
     pub fn check_and_record_unix(&mut self, from: u32, id: u32, now: Instant, unix: u64) -> bool {
         for e in &self.ring {
-            if e.from == from && e.id == id && now.duration_since(e.at) <= self.ttl {
+            if e.from == from && e.id == id
+                && (self.ttl.is_zero() || now.duration_since(e.at) <= self.ttl)
+            {
                 return false;
             }
         }
@@ -69,14 +82,16 @@ impl SeenCache {
         self.ring.iter().map(|e| (e.from, e.id, e.unix)).collect()
     }
 
-    /// Restore a snapshot persisted by a previous run; drops anything
-    /// older than the TTL at load time (clocks provided by the caller).
+    /// Restore a snapshot persisted by a previous run; with a non-zero TTL,
+    /// drops anything older than it at load time (clocks provided by the
+    /// caller). A zero TTL keeps every row, which is firmware's answer: the
+    /// table it restores into has no expiry either.
     pub fn restore(&mut self, entries: &[(u32, u32, u64)], now: Instant, unix_now: u64) {
         let stale = self.ttl.as_secs();
         self.ring.clear();
         self.next = 0;
         for &(from, id, unix) in entries {
-            if unix_now.saturating_sub(unix) <= stale {
+            if self.ttl.is_zero() || unix_now.saturating_sub(unix) <= stale {
                 self.ring.push(Entry {
                     from,
                     id,

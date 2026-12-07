@@ -140,6 +140,9 @@ pub struct Position {
     sent: u64,
     /// The sender address an **unsigned** frame carries. A signed frame takes it
     /// from the key instead — `crc32(pub_key)` is the address firmware checks.
+    /// `None` means this run has no identity at all: `[device] node_id` unset and
+    /// no `[nodeinfo]` key, so an unsigned frame would have to invent a sender
+    /// (gap 20) and `plan_frame` refuses instead.
     node_num: Option<u32>,
     now_epoch: u64,
     /// Unix second the last frame actually left. `None` until the first one; a
@@ -213,13 +216,14 @@ impl Position {
             last_id: rest.last_id,
             sent: rest.sent,
             // A `[device] node_id`, else the id the run's `[nodeinfo]` key
-            // implies, else the same fallback the companion text path uses — a
-            // frame with `from = 0` is not a node a peer can address.
-            node_num: Some(
-                cfg.node_id()
-                    .or_else(|| crate::nodeinfo::existing_node_num(cfg))
-                    .unwrap_or(0xF00D_1A2B),
-            ),
+            // implies, else *nothing* — gap 20. This used to fall back to a
+            // made-up `0xF00D1A2B`, which put a node on air that no key can
+            // vouch for and no peer can answer. A signed frame never needed it
+            // anyway (its `from` is `crc32(pub_key)`), so the only path that
+            // reads this field is the one `plan_frame` now refuses.
+            node_num: cfg
+                .node_id()
+                .or_else(|| crate::nodeinfo::existing_node_num(cfg)),
             now_epoch,
             // Restored like the other two schedules: a fixed position fires
             // every 6.1 h, so "unknown" here would blank the row for most of a
@@ -341,12 +345,19 @@ impl Position {
             // No signed container: build the unsigned `Data` one here.
             None => (0, position_data(&payload)),
         };
-        // A signed frame's `from` is `crc32(pubkey)`; an unsigned one still needs
-        // a real sender, or every receiver drops an address-0 broadcast.
+        // A signed frame's `from` is `crc32(pubkey)`, which firmware checks
+        // against the key. An unsigned frame still needs a real sender, and
+        // gap 20 says this run must not invent one: `node_num` is
+        // `[device] node_id` or the `[nodeinfo]` key's number, and with
+        // neither there is nothing honest to put in `from`. Refused before any
+        // schedule field moves, so a refusal costs no send and no interval.
         let from = if from != 0 {
             from
         } else {
-            self.node_num.unwrap_or(0xF00D_1A2B)
+            self.node_num.context(
+                "cannot send an unsigned position: no node number — set [device] node_id or \
+                 enable [nodeinfo] so the identity key supplies the address",
+            )?
         };
         let header = RadioHeader {
             to: rr_meshtastic::BROADCAST,
@@ -356,9 +367,12 @@ impl Position {
             hop_start: HOP_LIMIT,
             channel_hash: self.channel_hash,
             next_hop: 0,
-            relay_node: 0,
-            // Originated here: no `want_ack` on a broadcast, no `via_mqtt`
-            // except from an MQTT gateway (`fw:src/mesh/Router.cpp:530-531`).
+            // Our own last byte, as firmware stamps on every send
+            // (`fw:src/mesh/Router.cpp:537`) — see the same fix in `nodeinfo.rs`
+            // (gap 19). Originated here, so no `want_ack` on a broadcast and no
+            // `via_mqtt` except from an MQTT gateway
+            // (`fw:src/mesh/Router.cpp:530-531`).
+            relay_node: from as u8,
             want_ack: false,
             via_mqtt: false,
         };
