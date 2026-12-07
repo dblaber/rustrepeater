@@ -3399,6 +3399,7 @@ fn queue_mt_relay(
                 snr4.map(rr_meshtastic::snr_db),
                 slot_ms,
                 &mut roll,
+            );
             Duration::from_millis(ms)
         }
     };
@@ -8413,5 +8414,146 @@ cr = 5
         run.join()
             .expect("the scan loop")
             .expect("the scan loop ran cleanly to the stop request");
+    }
+
+    /// Gap 27 through the **scan loop**, not just the codec: a peer's request
+    /// lands on a simulated board, `handle_rx` decides to relay it, and the
+    /// frame the radio puts back on air carries our node number.
+    ///
+    /// The distinction from the test above is the point: that one proves the
+    /// rewrite's arithmetic, this one proves the loop *builds* it — the key
+    /// reaches `trace_open`, the direction comes off the opened `Data`, and the
+    /// copy is queued with the payload swapped rather than copied verbatim.
+    /// Both are needed because the bug was in neither alone: the header rewrite
+    /// was always correct, and it simply never touched the payload.
+    #[test]
+    fn the_scan_loop_puts_the_rewritten_trace_on_the_air() {
+        use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+
+        let dir = std::env::temp_dir();
+        let tag = "rr-trace-relay";
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+        // A `dmb` row with a real key and a node id: the rewrite needs both —
+        // the key to open and re-seal, the id to have something to append.
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-trace"
+node_id = "0badf00d"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[channel]
+name = "dmb"
+psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 4000
+
+[relay]
+backoff_ms = 0
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let psk = cfg.mt_keyring().expect("the dmb row")[0].psk.clone();
+        assert_eq!(cfg.node_id(), Some(0x0BAD_F00D));
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        // A peer's request: two hops left, one relay already named, one measured
+        // level — addressed to the broadcast, so it must be relayed. The channel
+        // hash is the byte `dmb` ^ this psk actually produces (0x6B); a frame
+        // stamped 0x78 opens with no key we hold and is relayed verbatim, which
+        // is the shape this test exists to tell apart.
+        let peer = rr_meshtastic::ports::RouteDiscovery {
+            route: vec![0xAAAA_AAAA],
+            snr_towards: vec![20],
+            ..Default::default()
+        };
+        let h = RadioHeader {
+            to: rr_meshtastic::BROADCAST,
+            from: 0x4089_3FB6,
+            id: 0x0BAD_1234,
+            hop_limit: 2,
+            hop_start: 4,
+            channel_hash: 0x6B,
+            want_ack: false,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(&rr_meshtastic::crypto::encrypt_channel(
+            &psk,
+            h.from,
+            h.id,
+            &rr_meshtastic::crypto::data_packet(
+                PORT_TRACEROUTE as u16,
+                &encode_route_discovery(&peer),
+            ),
+        ));
+        assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+
+        // What left the board: a frame whose opened payload is a RouteDiscovery
+        // deeper than the one we sent — i.e. carrying an appended hop.
+        let aired = until(|| {
+            air.aired(0).iter().any(|f| {
+                f.get(HEADER_LEN..)
+                    .map(|ct| rr_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, ct))
+                    .and_then(|d| rr_meshtastic::crypto::data_decode(&d))
+                    .and_then(|(_, p)| decode_route_discovery(&p))
+                    .is_some_and(|rd| rd.route.len() > 1)
+            })
+        });
+        assert!(
+            aired,
+            "no rewritten trace left the board; it aired {:?}",
+            air.aired(0)
+                .iter()
+                .map(|f| f.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        // …and the entry is ours, on the array the request's own direction names.
+        let ours = air.aired(0).iter().find_map(|f| {
+            let d =
+                rr_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, f.get(HEADER_LEN..)?);
+            let (_, p) = rr_meshtastic::crypto::data_decode(&d)?;
+            decode_route_discovery(&p)
+        });
+        let rd = ours.expect("no aired copy was a readable RouteDiscovery");
+        assert_eq!(
+            rd.route.last(),
+            Some(&0x0BAD_F00D),
+            "our node id is the last hop on the copy the air carries"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        std::fs::remove_file(&state).ok();
     }
 }
