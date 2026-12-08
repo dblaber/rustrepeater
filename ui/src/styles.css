@@ -839,6 +839,29 @@ table.data tbody tr.pending { background: var(--surface-2); }
    stretch the input across a wide monitor — it is one value, not a document. */
 .key-form { display: flex; flex-direction: column; gap: 12px; }
 .key-form label.field { max-width: 560px; }
+/* A labelled checkbox is a row, not a stacked field: the checkbox, its word,
+   and (under it) the sentence that says what the flag costs. Kept local to the
+   form — `field-inline` would be a second convention for the same thing. */
+.key-form label.field-check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 560px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.key-form label.field-check input { margin-top: 3px; flex: 0 0 auto; }
+.key-form label.field-check .field-note {
+  display: block;
+  margin-top: 4px;
+  color: var(--dim);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.key-form label.field-check code { color: var(--muted); }
 .key-form-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 
 /* The second click on a destructive action. The tint groups the panel; the

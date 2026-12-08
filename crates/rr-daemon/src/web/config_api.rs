@@ -300,9 +300,17 @@ pub fn summary(cfg: &Config) -> Value {
     if let Some(c) = &cfg.channel {
         let (hash, key) = match c.key() {
             Ok(psk) => (
+                // Gap 10: the hash a `use_aead` row answers is the CTR one XORed
+                // with `0xAE` (`Channels.cpp:57`), and the header byte is the
+                // whole reason the flag is not cosmetic — serving the CTR hash
+                // for an AEAD row names a hash no frame on this air carries.
                 Some(format!(
                     "{:02X}",
-                    rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk.key)
+                    if c.use_aead {
+                        rr_meshtastic::crypto::channel_hash_aead(c.name.as_bytes(), &psk.key)
+                    } else {
+                        rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk.key)
+                    }
                 )),
                 json!({
                     "ok": true,
@@ -1752,5 +1760,58 @@ password_env = "RR_MQTT_PW"
         assert_eq!(mode, 0o644);
         assert!(report.warning.is_none());
         let _ = std::fs::remove_file(&path);
+    }
+    /// Gap 10's read half: an AEAD row's served hash is the one the run armed,
+    /// not the CTR hash. The flag changes the header byte, so a page that showed
+    /// `6B` for a channel on the air as `C5` would name a hash no frame carries.
+    #[test]
+    fn an_aead_channels_served_hash_is_the_one_it_answers() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[channel]
+name = "dmb"
+psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+use_aead = true
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let v = summary(&cfg);
+        let row = v["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "dmb")
+            .expect("the configured row");
+        assert_eq!(row["use_aead"], true);
+        let psk = cfg
+            .channel
+            .as_ref()
+            .expect("a channel")
+            .psk()
+            .expect("the key decodes");
+        assert_eq!(
+            row["hash"].as_str().unwrap(),
+            format!(
+                "{:02X}",
+                rr_meshtastic::crypto::channel_hash_aead(b"dmb", &psk)
+            ),
+            "the served hash is the AEAD one"
+        );
+        assert_ne!(
+            row["hash"].as_str().unwrap(),
+            format!("{:02X}", rr_meshtastic::crypto::channel_hash(b"dmb", &psk)),
+            "and it differs from the CTR hash — that is the point of the flag"
+        );
     }
 }

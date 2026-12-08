@@ -812,6 +812,19 @@ protocol's sends are refused until a row exists). Every action goes through one
 not rendered, because the page must not paint server text that contains the key
 line on the assumption the server masked it. A 403 `not_loopback` notice repeats
 the server's remedy (`ssh -L …`, or `key_edits = "any"`).
+**`use_aead` rides `set`** (gap 10, 2026-12-08): a Meshtastic channel's cipher is
+a checkbox inside the key dialog, never a second write path — and it is
+`Option<bool>` all the way down, so an *absent* flag on a rekey leaves the file's
+line alone instead of writing `false` over it. Set-only and Meshtastic-only, and
+both refusals name the reason (MeshCore has no AEAD channel; a rename or remove
+does not touch a cipher). The row list badges an AEAD hash `AEAD`, because the
+header byte alone cannot say it and a peer that guesses wrong cannot open the
+channel. `set` is the only action that can carry it. `transport_codes` (gap 11)
+is **read-only in the GUI**: `mc_relay.transport_codes` is served as hex pairs
+with an empty array (never absent) when nothing is declared, and the config page
+prints `scopes <list>|none`; writing it is still `POST /api/config/apply` or a
+hand edit, because a list-of-pairs editor for one rarely-used setting is more
+surface than it is worth.
 **The published default keys are a separate read-only card**
 (`effective.default_channel`, from `config_api::default_channel_view`), because they
 are armed but not editable: it names each built-in RX row, the hash it answers,

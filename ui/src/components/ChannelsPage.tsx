@@ -456,6 +456,20 @@ export function ChannelsPage() {
                       {row.hash ? (
                         <>
                           <span className="mono">0x{row.hash}</span>
+                          {/* Gap 10: an AEAD row's hash is the CTR one XORed with
+                              `0xAE`, and its body is AES-CCM. Marked here because
+                              the header byte alone cannot say it, and a peer that
+                              guesses wrong cannot open the channel at all. */}
+                          {row.use_aead ? (
+                            <div style={{ marginTop: 6 }}>
+                              <span
+                                className="badge dim"
+                                title="use_aead: AES-CCM, and this hash is the CTR one XORed with 0xAE"
+                              >
+                                AEAD
+                              </span>
+                            </div>
+                          ) : null}
                           <div className="hist-label" style={{ marginTop: 2 }}>frame header</div>
                         </>
                       ) : (
@@ -1233,13 +1247,14 @@ function KeyDialog({
         </p>
 
         {hasAead ? (
-          <label className="field field-inline">
+          <label className="field field-check">
             <input type="checkbox" checked={useAead} onChange={(e) => setUseAead(e.target.checked)} />
             <span>
               AEAD channel (AES-CCM)
               <span className="field-note">
-                Peer sends <code>use_aead</code>: the channel is AES-CCM, not CTR. It answers the hash XORed with{" "}
-                <code>0xAE</code>, and a peer without this flag cannot read it.
+                Set only if the peer's client shows <code>use_aead</code>. It changes two things at once — the
+                channel answers a hash XORed with <code>0xAE</code>, and the body is AES-CCM instead of CTR — so a
+                peer on the other setting cannot read this channel either way.
               </span>
             </span>
           </label>
