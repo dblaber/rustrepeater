@@ -143,7 +143,7 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | Route | What it answers |
 | --- | --- |
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
-| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `radio_link` (the transport's own state: `up` or `lost`, why, and what the loop is doing about it), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor's starting point), per-slot counters + signal, duty used/budget |
+| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `radio_link` (the transport's own state: `up` or `lost`, why, and what the loop is doing about it), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor) and `events_this_run` (what this process logged), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=&direct_only=` | every node this run knows, newest-first: the name and kind its own frames carried, whether we hear it direct or through a relay, its position where it published one, and the relay bytes heard on the air with what they resolve to |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
@@ -184,6 +184,47 @@ it saw everything.
 newest `seq` the daemon has issued, so a client's first page is also the point
 its websocket should start from (`/api/events?since=<cursor>`) with no gap and no
 repeat.
+
+**`events` and `events_this_run` are two different numbers, and only one of them
+describes the run you are looking at.** `events` *is* the cursor: the highest
+`seq` ever issued, which by design does not restart, because a client polling
+`?since=` across a restart would otherwise silently re-read or skip rows.
+`events_this_run` is that cursor minus the value a restored `[state]` tail
+carried in, so it is 0 at the start of a run that loaded a state file and counts
+only this process's lines. Any sentence that says "this run" must use the second:
+a bench whose overview card printed `events` claimed **54 182 events captured
+this run** while the same run had heard 977 frames — 51 900 of those lines
+belonged to every earlier run whose tail `[state]` handed forward.
+
+### Hearing vs. transmitting — the relay funnel
+
+`GET /api/status`'s counters answer four different questions, and adding two of
+them does not give the third. The rule is that **a duplicate does not merely fail
+to add a transmit — under `role = client` it removes one that was already
+queued** (firmware's `perhapsCancelDupe`, `fw:src/mesh/FloodingRouter.cpp:52-58`),
+so a reader who knows `rx` and `dup` still cannot predict `relayed`.
+
+| field | what it counted |
+| --- | --- |
+| `rx` | every frame the PHY delivered that parsed — including copies this node must not repeat, and copies of frames it already repeated |
+| `crc_err` | a frame that failed its CRC: heard, occupied the air, never parsed. `frames == rx + crc_err` |
+| `skip` | parsed, and firmware's rules said not ours to repeat: `hop_limit == 0`, `id == 0`, our own frame, a directed relay request naming a different next hop |
+| `dup` | parsed and relay-worthy, but this packet id was already seen |
+| `relay_cancelled` | a duplicate that found our copy **waiting in the TX queue** and took it back out. The term `relayed` alone cannot explain |
+| `relayed` | frames this radio put on air (fact 32's receipt: standby before SetTx, TxDone after) |
+| `tx_err` / `budget_drops` | an attempt that failed, and one the duty budget blocked |
+
+So the reconciliation is `relayed + relay_cancelled ≈ relays decided`, and
+`rx − skip − dup` is only the *first* copy of each packet — which is why a healthy
+single-radio repeater on a busy air sees `rx` outrun `relayed` by a wide margin.
+The bench's own captured tail: **37 hearings → 19 distinct packets → 17 relays
+queued → 13 on air**, with 8 of those hearings duplicates (4 of them cancelling a
+queued relay) and the rest `skip`ped or re-hearings of a packet still waiting.
+Before `relay_cancelled` existed, the difference between 17 and 13 was countable
+nowhere.
+
+A repeater with `role = router` keeps every pending relay and so reports
+`relay_cancelled: 0` forever — that field is a role fact, not a health fact.
 
 ### Neighbours — `GET /api/nodes?n=&direct_only=`
 

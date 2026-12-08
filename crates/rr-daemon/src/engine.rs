@@ -44,6 +44,14 @@ pub struct Stats {
     pub relayed: u64,
     pub dup: u64,
     pub skipped: u64,
+    /// Relay decisions pulled back out of the TX queue because another node put
+    /// the packet on air first (`role = client`, firmware's `perhapsCancelDupe`,
+    /// `fw:src/mesh/FloodingRouter.cpp:52-58`). This is the term that makes
+    /// `relayed` reconcilable with what was heard: a duplicate does not merely
+    /// fail to add a transmit, it **removes one already queued**, so
+    /// `relayed + relay_cancelled` is what was decided and `dup` alone explains
+    /// none of the gap.
+    pub relay_cancelled: u64,
     pub budget_drops: u64,
     pub tx_err: u64,
     pub crc_err: u64,
@@ -3760,6 +3768,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                         rr_meshtastic::role::Role::Router => None,
                         rr_meshtastic::role::Role::Client => {
                             let n = run.queue.cancel_relays(pred);
+                            run.stats.relay_cancelled += n as u64;
                             (n > 0).then(|| {
                                 format!("relay cancelled ({n}) — another node rebroadcast it")
                             })
@@ -7575,6 +7584,56 @@ cr = 5
         assert_eq!(run.queue.iter().next().unwrap().hops, Some(3));
 
         assert_eq!(run.stats.dup, 3, "every copy after the first is a dupe");
+    }
+
+    /// The rule that test's comment deferred, and the term the overview's TX card
+    /// was missing: under `role = client` a duplicate does not merely fail to add
+    /// a transmit — it **pulls the queued one back out of the TX queue**
+    /// (`fw:src/mesh/FloodingRouter.cpp:52-58`). So `relayed` alone can never be
+    /// reconciled with what was heard, and `relay_cancelled` is the number that
+    /// closes it: the bench's own tail had 17 relays queued and 13 on air, and
+    /// nothing in the API could account for the 4.
+    #[test]
+    fn a_duplicate_cancels_the_queued_relay_and_is_counted() {
+        let cfg = cfg_with("[relay]\nrole = \"client\"\nbackoff_ms = 1\n");
+        let mut run = Run::new(&cfg);
+
+        let frame = mt_frame(3);
+        hear(&cfg, &frame, &mut run);
+        assert_eq!(run.queue.len(), 1, "the first copy queues one relay");
+
+        let lines = hear(&cfg, &frame, &mut run);
+        assert!(
+            lines.iter().any(|l| l.contains("relay cancelled")),
+            "and the line says who it yielded to: {lines:?}"
+        );
+        assert_eq!(
+            run.queue.len(),
+            0,
+            "our copy is gone from the queue — another node put it on air"
+        );
+        assert_eq!(
+            run.stats.relay_cancelled, 1,
+            "counted, because a reader cannot see it in `relayed`"
+        );
+
+        // A further copy with nothing queued cancels nothing: the counter counts
+        // relays actually withdrawn, not duplicate hearings (`dup` is that one).
+        hear(&cfg, &frame, &mut run);
+        assert_eq!(
+            run.stats.relay_cancelled, 1,
+            "one withdrawal, three hearings"
+        );
+        assert_eq!(run.stats.dup, 2);
+
+        // The role is what decides it: a router keeps its pending relay, so the
+        // counter stays where it was.
+        let cfg = cfg_with("[relay]\nrole = \"router\"\nbackoff_ms = 1\n");
+        let mut kept = Run::new(&cfg);
+        hear(&cfg, &frame, &mut kept);
+        hear(&cfg, &frame, &mut kept);
+        assert_eq!(kept.queue.len(), 1, "ROUTER never cancels a pending relay");
+        assert_eq!(kept.stats.relay_cancelled, 0);
     }
 
     fn shift(slot: usize) -> Shift {

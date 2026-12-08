@@ -85,7 +85,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "radio": {"type": "string"},
                     "monitor": {"type": "boolean", "description": "True when this run is RX-only."},
                     "survey": {"type": "boolean", "description": "True when this run is the passive survey (`[survey]`): it transmits nothing and `GET /api/scan` answers its grid."},
-                    "events": {"type": "integer", "description": "Events ever recorded: the live cursor's starting point."},
+                    "events": {"type": "integer", "description": "The live cursor: events ever recorded, including every line a restored `[state]` tail carried in. A restart does **not** reset it — that is the point, it is what `since=` reads continue from. For 'what has this process logged', read `events_this_run`."},
+                    "events_this_run": {"type": "integer", "description": "Events this process has pushed: the cursor minus the value it was restored to, so 0 at startup on a run that loaded a state file. The number a 'this run' caption wants."},
                     "stats": {"type": "object"},
                     "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotRow"}},
                     "duty": {"type": "object", "properties": {

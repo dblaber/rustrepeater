@@ -514,6 +514,13 @@ export interface Stats {
   mc_fwd: number;
   dup: number;
   skip: number;
+  /** Relays this run queued and then withdrew because another node put the
+   * packet on air first (`role = client`). `relayed + relay_cancelled` is every
+   * relay decision this run made, so the TX card's numbers reconcile with what
+   * was heard; `dup` alone does not, because a duplicate takes a queued transmit
+   * away rather than only failing to add one. Absent from a daemon older than it,
+   * which counted the hearing but not the withdrawal. */
+  relay_cancelled?: number;
   relayed: number;
   tx_err: number;
   crc_err: number;
@@ -604,7 +611,12 @@ export interface Status {
   monitor: boolean;
   survey?: boolean;
   started: number;
+  /** The event cursor, including every line a restored `[state]` tail carried
+   * in from earlier runs. A "this run" number must read `events_this_run`. */
   events: number;
+  /** Events this process has pushed — the number a "this run" caption wants.
+   * Absent from a daemon older than it, which only answered the cursor. */
+  events_this_run?: number;
   stats: Stats;
   slots: SlotRow[];
   /** The two scheduled identity frames this run puts on air. Optional because a

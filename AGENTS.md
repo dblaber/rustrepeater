@@ -253,6 +253,38 @@ with no `[[mc_channels]]` — `POST /api/send {"protocol":"meshcore"}` answered
 `tx mc GRP_TXT [Public] hash=11 … mode=0x20 irq=0x0001`, while the same file with
 `default_channel = false` parked the request and the loop logged the refusal.
 
+**The overview's Events card was counting other processes' work, and the relay
+funnel had an uncounted term (2026-12-08, operator question: "why is events and
+number TX such a delta if it's repeating?").** `GET /api/status`'s `events` is the
+**cursor** — `Shared::events` is the monotonic `seq` counter `restore_log`
+deliberately carries across a restart so a `?since=` poll stays valid — and
+`Dashboard.tsx` printed it under the caption *"captured this run"*. The bench's
+tail of its own `[state]` settles it: at `t=19 845 s` of the current run the cursor
+was 57 426, while 0.155 events/s × 19 845 s is ~3 071, so **~51 900 of the 54 182
+shown belonged to earlier runs** whose tails `[state]` handed forward. Reproduced
+offline: a state file seeded to `seq = 54 002` restarts showing
+`events: 54 002 / events_this_run: 0`, and one send later `54 003 / 1`. `Shared`
+now keeps `restored` (the cursor `restore_log` found) beside `events`, answers
+**`events_this_run`** on `/api/status`, and the card reads it with the caption
+*log lines this run has written* — falling back to the cursor, and saying so in the
+caption, for a daemon older than the field. The other half of the operator's
+question was a real gap, not a misreading: under `role = client` a duplicate does
+not merely fail to add a transmit, it **pulls the queued relay back out of the TX
+queue** (`fw:src/mesh/FloodingRouter.cpp:52-58`), and that number was counted
+nowhere — the bench's tail reads **37 hearings → 19 distinct packets → 17 relays
+queued → 13 on air**, and the missing 4 were cancellations. `Stats::relay_cancelled`
+(the counter, beside `dup`/`skipped`), `StatsView::relay_cancelled`, and the TX
+card's four-term caption (`N failed · N yielded to another node · N duplicates · N
+not ours to repeat`) close it; `docs/web-api.md` gained a *Hearing vs. transmitting*
+section with the funnel table. The delta itself is correct behaviour for a
+single-radio `role = client` repeater: most hearings are copies of frames already
+repeated, `skip`ped ones, or CRC failures, which is why 977 RX → 244 TX is ~4
+hearings per transmit on this air. Graded on the rendered page in headless Chromium
+at 320/360/390/1440 px — both captions render, no horizontal overflow, no clipped
+`.n`, no card overlap — plus 538 `rr-daemon` tests green, one of them new
+(`a_duplicate_cancels_the_queued_relay_and_is_counted`, which also pins that a
+`role = router` run keeps its relay and so reports `0` forever).
+
 **The two identity broadcasts are now toggleable, the daemon publishes MQTT, and
 it containerises (2026-11-29).** (1) `POST /api/config/adverts` (`[mc_advertise]`)
 and `POST /api/config/nodeinfo` (`[nodeinfo]`) are the first routes in this codebase

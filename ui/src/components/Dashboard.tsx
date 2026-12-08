@@ -78,9 +78,37 @@ export function Dashboard() {
       <FirstRun />
 
       <div className="stat-grid">
-        <StatCard k="Events" v={formatNumber(data.events)} n="captured this run" tone="teal" icon={<Radio size={13} />} />
+        {/* `events_this_run`, not `events`: the cursor carries every line the
+            restored `[state]` tail brought back from earlier runs, which is how
+            a card captioned "this run" came to print 54 182 beside a run that
+            had heard 977 frames. A daemon older than the field answered only the
+            cursor, so fall back to it — and say so rather than repeat the lie
+            quietly. */}
+        <StatCard
+          k="Events"
+          v={formatNumber(data.events_this_run ?? data.events)}
+          n={
+            data.events_this_run === undefined
+              ? "log lines since the daemon started, or earlier — this daemon only answers the cursor"
+              : "log lines this run has written"
+          }
+          tone="teal"
+          icon={<Radio size={13} />}
+        />
         <StatCard k="RX" v={formatNumber(stats.rx)} n={`${stats.mc_raw} MeshCore · ${Math.max(0, stats.rx - stats.mc_raw)} Meshtastic`} icon={<Antenna size={13} />} />
-        <StatCard k="TX" v={formatNumber(stats.relayed)} n={`${stats.tx_err} failed · ${stats.dup} duplicates`} tone="amber" icon={<ArrowDownUp size={13} />} />
+        {/* The number is frames *on air*; the caption is the rest of the funnel,
+            because hearing 977 frames and transmitting 244 is the question the
+            card has to answer without a terminal. A relay withdrawn because
+            another node put the packet on air first is a decision that produced
+            no transmit, and until it was counted the decided total could not be
+            reconciled at all. */}
+        <StatCard
+          k="TX"
+          v={formatNumber(stats.relayed)}
+          n={`${stats.tx_err} failed · ${stats.relay_cancelled ?? 0} yielded to another node · ${stats.dup} duplicates · ${stats.skip} not ours to repeat`}
+          tone="amber"
+          icon={<ArrowDownUp size={13} />}
+        />
         <StatCard k="Neighbours" v={stats.neighbours} n={`${isFabric ? "fabric" : "single radio"}`} icon={<Network size={13} />} />
         <StatCard k="Duty used" v={dutyPctRadio} n={ms(data.duty.used_ms)} tone={data.duty.budget_ms > 0 && data.duty.used_ms / data.duty.budget_ms > 0.8 ? "amber" : undefined} icon={<Timer size={13} />} />
         <StatCard k="CRC errors" v={formatNumber(stats.crc_err)} n={`${stats.budget_drops} budget-blocked`} tone={stats.crc_err > 0 ? "red" : "blue"} icon={<HeartPulse size={13} />} />

@@ -266,6 +266,12 @@ pub struct StatsView {
     pub mc_fwd: u64,
     pub dup: u64,
     pub skip: u64,
+    /// Relays this run queued and then pulled back out of the queue because
+    /// another node put the packet on air first (`role = client`). The term that
+    /// makes `relayed` reconcilable with what was heard: `relayed +
+    /// relay_cancelled` is every relay decision, while `dup` on its own explains
+    /// none of the gap between hearing a packet and transmitting it.
+    pub relay_cancelled: u64,
     pub relayed: u64,
     pub tx_err: u64,
     pub crc_err: u64,
@@ -2155,6 +2161,10 @@ pub struct Shared {
     /// answer describes the run, not the file.
     tx_channels: Mutex<Vec<ArmedChannel>>,
     events: AtomicU64,
+    /// The cursor `restore_log` found in the state file: every event with a
+    /// `seq` at or below this was written by an earlier process. The base for
+    /// [`Shared::events_this_run`], and zero when no state was loaded.
+    restored: AtomicU64,
     /// Structured RX view, kept apart from `log` on purpose: 200 prose lines is
     /// enough for a diagnostic tail, not enough for "show me every message".
     snoop: Mutex<VecDeque<SnoopEntry>>,
@@ -2287,6 +2297,9 @@ impl Shared {
             log.pop_front();
         }
         drop(log);
+        // The base for `events_this_run`: everything up to `next` is another
+        // process's work, whether it arrived numbered or was numbered here.
+        self.restored.store(next, Ordering::Relaxed);
         self.events.fetch_max(next, Ordering::Relaxed);
     }
 
@@ -2916,8 +2929,26 @@ impl Shared {
 
     /// Monotonic count of events ever pushed: lets a caller ask for
     /// "everything since I last looked" even after the ring wraps.
+    ///
+    /// This is a **cursor**, not a gauge of the current run: `restore_log`
+    /// deliberately carries it across a restart so a client's `since=` read
+    /// stays valid (a run that restarted the numbering at 1 would make every
+    /// such poll silently wrong). A page that wants "what has this process
+    /// logged" must read [`Self::events_this_run`], not subtract from this.
     pub fn event_count(&self) -> u64 {
         self.events.load(Ordering::Relaxed)
+    }
+
+    /// Events **this process** has pushed: the cursor minus the value it was
+    /// restored to. The two are the same number only when no state file was
+    /// loaded, and a card captioned "this run" that prints the cursor instead
+    /// reports a run's whole lineage — the bench's first version of this card
+    /// showed 54 182 next to a run that had heard 977 frames, because 51 900
+    /// of those lines belonged to every run that had written that state file.
+    pub fn events_this_run(&self) -> u64 {
+        self.events
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.restored.load(Ordering::Relaxed))
     }
 
     /// Rows the event ring is holding right now (at most [`LOG_CAP`]). This is
@@ -3117,6 +3148,12 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "survey": shared.is_survey(),
                     "started": shared.started,
                     "events": shared.event_count(),
+                    // What **this process** has logged. `events` above is the
+                    // cursor, and the two differ by whatever a state file
+                    // carried in: a bench whose card claimed "54 182 captured
+                    // this run" had itself heard 977 frames and inherited the
+                    // rest from every earlier run's tail.
+                    "events_this_run": shared.events_this_run(),
                     "stats": shared.stats(),
                     "slots": shared.slots(),
                     "identity": shared.identity(),
@@ -4389,6 +4426,16 @@ mod tests {
         let (rows, _) = s.events_after(42, 50, None);
         assert_eq!(rows.len(), 1, "the next event continues the sequence");
         assert_eq!(rows[0].seq, 43);
+
+        // …and the restored part of that cursor is **not** this run's work. A
+        // card captioned "captured this run" that printed `event_count` showed
+        // 54 182 on a bench that had itself heard 977 frames: the other 51 900
+        // lines were every earlier run's tail, carried back in by `[state]`.
+        assert_eq!(
+            s.events_this_run(),
+            1,
+            "one push after a 42-event restore is one event this run"
+        );
 
         // A state file from before `seq` existed carries zeros: number them,
         // oldest first, instead of dropping history.
