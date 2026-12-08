@@ -3246,6 +3246,42 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert_ne!(before, run.bytes(), "the name line moved");
     }
 
+    /// Gap 10's append half: a `set` that creates the `[channel]` block writes
+    /// the flag inside it — the block is built by hand there, so it is the one
+    /// place a wrong spelling would reach disk unvalidated.
+    #[tokio::test]
+    async fn a_new_channel_block_carries_the_aead_flag_when_asked() {
+        let run = Run::new(MT_BARE);
+        assert!(!run.text().contains("[channel]"), "the fixture has none");
+        let (status, v, _) = post(
+            run.api(),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"secret_b64": KEY32, "use_aead": true}),
+            ),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true);
+        let after = run.text();
+        assert!(
+            after.contains("[channel]"),
+            "a block was appended:\n{after}"
+        );
+        assert!(
+            after.contains("use_aead = true"),
+            "the flag is inside the new block:\n{after}"
+        );
+        assert_eq!(after.matches("use_aead").count(), 1);
+        // And re-parsing it yields a row whose hash is the AEAD one.
+        let cfg: crate::config::Config = toml::from_str(&after).expect("the file parses");
+        let keys = cfg.mt_keyring().expect("keyring");
+        let row = keys.iter().find(|k| k.name == "dmb").expect("the row");
+        assert!(row.use_aead);
+    }
+
     /// Gap 10's write half: `use_aead` rides the `set` action and lands in the
     /// `[channel]` block as one line, and the row the answer echoes carries the
     /// flag so the editor can show it back. Meshtastic only — MeshCore has no
