@@ -686,8 +686,10 @@ export function ChannelsPage() {
  * The two **published** default keys, as `effective.default_channel` reports
  * them: firmware's default PSK (Meshtastic) and the `Public` group secret
  * (MeshCore). They are shown *beside* the file's table, never inside it — these
- * rows are not editable, are never a transmit egress, and are switched by
- * `[relay] default_channel`, not by a channel write.
+ * rows are not editable and are switched by `[relay] default_channel`, not by a
+ * channel write. They are not, however, both receive-only: MeshCore's hash comes
+ * from the key alone, so `Public` is one addressable channel and holds the
+ * MeshCore transmit default whenever the file names no `[[mc_channels]]` row.
  *
  * Nothing here is secret material: the bytes ship in every firmware binary, and
  * the hash is what every frame header already carries in the clear. The page
@@ -703,7 +705,9 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
     <section className="card pad" aria-label="published default keys">
       <div className="section-title">
         <h2>Published default keys</h2>
-        <span className="hist-label">RX only</span>
+        <span className="hist-label">
+          {value.meshcore?.is_tx_default ? "RX · MeshCore TX default" : "RX only"}
+        </span>
         <span className="rule" />
         <span className={armed ? "badge teal" : "badge dim"}>
           {armed ? <ShieldCheck size={11} /> : <CircleSlash size={11} />}
@@ -712,7 +716,9 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
       </div>
       <p className="n" style={{ marginTop: 10 }}>
         Firmware's own keys, not rows of your file. <code>[relay] default_channel</code> switches
-        them; nothing transmits with one.
+        them. Meshtastic's default only ever receives; MeshCore's <b>Public</b> is one addressable
+        channel and signs a MeshCore send whenever the file names no <code>[[mc_channels]]</code>{" "}
+        row.
       </p>
 
       {!armed ? (
@@ -761,8 +767,20 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
                           caption. The one-word caveat keeps that face. */}
                       <span>{row.note}</span>
                       <div style={{ marginTop: 6 }}>
-                        <span className="badge dim" title="engine::mc_send and mt_send sign with the file’s row, never with a published key">
-                          receive only
+                        {/* Per row, not per card. MeshCore's `Public` signs a send
+                            while the file names no `[[mc_channels]]` row, and a
+                            card-wide "receive only" over that row is the same lie
+                            the operator met as "channel not defined". */}
+                        <span
+                          className={row.is_tx_default ? "badge teal" : "badge dim"}
+                          title={
+                            row.is_tx_default
+                              ? "engine::mc_egress signs a MeshCore send with these bytes while " +
+                                "the file names no [[mc_channels]] row"
+                              : "the file's own rows sign every send this run makes"
+                          }
+                        >
+                          {row.is_tx_default ? "signs a MeshCore send" : "receive only"}
                         </span>
                       </div>
                     </td>

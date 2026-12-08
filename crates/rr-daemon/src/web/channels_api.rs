@@ -698,11 +698,23 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
                     );
                 }
             } else if cfg.mc_channels.is_empty() {
-                out.push(
-                    "no `[[mc_channels]]` rows are left, so MeshCore sends are refused until one \
-                     exists"
-                        .to_string(),
-                );
+                // The twin of the Meshtastic branch above: removing the last
+                // `[[mc_channels]]` row does not stop a MeshCore send while the
+                // published `Public` key is armed — it moves the egress to that
+                // built-in row, which is on-air `0x11` and cannot be renamed or
+                // removed. Saying "refused until one exists" would be a lie
+                // about what the next run does.
+                out.push(if cfg.relay.default_channel {
+                    "the MeshCore egress is now the built-in `Public` row (hash 0x11, \
+                     MeshCore's published group secret): a MeshCore send still leaves, and \
+                     there is no `[[mc_channels]]` entry left to edit"
+                        .to_string()
+                } else {
+                    "MeshCore sends are refused until a `[[mc_channels]]` row exists: \
+                     `[relay] default_channel` is off, so there is no built-in `Public` \
+                     fallback"
+                        .to_string()
+                });
             } else if index == 0 {
                 out.push(format!(
                     "the MeshCore send default moves from {name:?} to {:?}: `mc_channels[0]` is \
@@ -2862,9 +2874,13 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             .iter()
             .filter(|c| c["protocol"] == "meshcore")
             .collect();
-        assert_eq!(mc.len(), 1);
+        // The file kept a row, so the built-in `Public` row is listed beside it
+        // but does not take the egress: `mc_channels[0]` keeps it.
+        assert_eq!(mc.len(), 2, "{mc:?}");
         assert_eq!(mc[0]["is_tx_default"], true, "the next row is the egress");
         assert_eq!(mc[0]["index"], 0);
+        assert_eq!(mc[1]["builtin"], true);
+        assert_eq!(mc[1]["is_tx_default"], false, "a file row owns the egress");
         assert!(
             !after.contains("name = \"dmb\""),
             "the block is gone:\n{after}"

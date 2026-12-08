@@ -2725,13 +2725,19 @@ impl Config {
     /// there unusable rather than watch it vanish from the list. No key, and no
     /// hash for those rows either — only a decoded key has a hash.
     ///
-    /// The built-in row is firmware's published `LongFast` channel (PSK #1,
-    /// hash `0x08`), and it is the *explicit* public egress: `is_default:
-    /// false`, so a configured `[channel]` keeps the unnamed default, and
-    /// `builtin: true`, so no editor mistakes it for file content. It is
-    /// suppressed when the file's own row already is that channel, and it
-    /// appears at all only while `[relay] default_channel` is on. No file row
-    /// changes because it exists.
+    /// Two built-in rows, one per airframe: Meshtastic's published `LongFast`
+    /// (PSK #1, hash `0x08`) and MeshCore's published `Public` group channel
+    /// (hash `0x11`). Both ship in firmware, both are armed for RX by
+    /// `[relay] default_channel`, and **both may sign a send** — a key printed
+    /// in the project's own docs is not a secret, and a radio that can read the
+    /// public air but answers "no channel" when asked to speak on it is a bug,
+    /// not a policy. Each is `builtin: true`, so no editor mistakes it for file
+    /// content, and each is suppressed when a row of the file already *is* that
+    /// key. The MeshCore one is `is_default` only when the file has no
+    /// `[[mc_channels]]` row at all: `mc_channels[0]` stays the rule for a file
+    /// that has rows, and a row whose key will not decode still earns the
+    /// `no_key` refusal that names it rather than a silent switch to the public
+    /// air. No file row changes because a built-in row exists.
     pub fn tx_channels(&self) -> Vec<crate::server::ArmedChannel> {
         let mut rows = Vec::new();
         if let Some(c) = &self.channel {
@@ -2785,6 +2791,23 @@ impl Config {
                 builtin: false,
             });
         }
+        // MeshCore's built-in `Public` row: the group secret every client
+        // ships. Its `is_default` is the *file*'s emptiness, not the row list's
+        // — a file that has its own `[[mc_channels]]` keeps `mc_channels[0]` as
+        // the egress, exactly the rule this file has always had, and a file with
+        // none now has a MeshCore egress instead of an error.
+        if self.relay.default_channel && !self.configured_is_public_mc() {
+            rows.push(crate::server::ArmedChannel {
+                protocol: "meshcore",
+                name: rr_meshcore::channel::PUBLIC_CHANNEL_NAME.to_string(),
+                hash: Some(rr_meshcore::channel::channel_hash(
+                    &rr_meshcore::channel::PUBLIC_SECRET,
+                )),
+                key_ok: true,
+                is_default: self.mc_channels.is_empty(),
+                builtin: true,
+            });
+        }
         rows
     }
 
@@ -2799,6 +2822,23 @@ impl Config {
                 .eq_ignore_ascii_case(crypto::DEFAULT_PUBLIC_CHANNEL_NAME)
                 && c.key()
                     .is_ok_and(|p| p.key.as_slice() == crypto::DEFAULTPSK.as_slice())
+        })
+    }
+
+    /// True when a `[[mc_channels]]` row already **is** MeshCore's built-in
+    /// `Public` group channel. MeshCore's hash is `sha256(secret)[0]` — the name
+    /// never enters it — so a row that answers this hash *is* this key, whatever
+    /// it is called, and a second built-in row beside it would put the same byte
+    /// on air under a second label. That row is then the egress by the file-order
+    /// rule, which is the honest answer.
+    pub(crate) fn configured_is_public_mc(&self) -> bool {
+        use rr_meshcore::channel::{channel_hash, channel_hash_variants, PUBLIC_SECRET};
+        let public = channel_hash(&PUBLIC_SECRET);
+        self.mc_channels.iter().any(|c| {
+            c.secret().is_ok_and(|s| {
+                let (a, full) = channel_hash_variants(&s);
+                a == public || full == Some(public)
+            })
         })
     }
 }
@@ -4762,26 +4802,39 @@ cr = 5
         );
     }
 
-    /// The TX picker offers firmware's public `LongFast` row beside the file's,
-    /// not instead of it: explicit (`is_default: false`), derived from PSK #1,
-    /// and suppressed only when the file's own row already *is* that channel.
+    /// Both airframes offer firmware's public row beside the file's, not instead
+    /// of it: `LongFast` and MeshCore's `Public`, each derived from a published
+    /// key, each suppressed only when a file row already *is* that key, and each
+    /// leaving a configured row's default alone.
     #[test]
-    fn tx_rows_offer_the_public_longfast_channel_without_touching_the_file() {
+    fn tx_rows_offer_both_public_rows_without_touching_the_file() {
+        use rr_meshcore::channel::PUBLIC_CHANNEL_NAME;
         use rr_meshtastic::crypto;
 
-        // No `[channel]`: the only Meshtastic TX row is the built-in one.
+        // No `[channel]`, no `[[mc_channels]]`: the two built-in rows are the
+        // only TX rows — and the MeshCore one is the default, because with no row
+        // of its own there is nothing else for a MeshCore send to sign with.
         let bare: Config = toml::from_str(BASE).expect("parses");
         let rows = bare.tx_channels();
-        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0].protocol, "meshtastic");
         assert_eq!(rows[0].name, crypto::DEFAULT_PUBLIC_CHANNEL_NAME);
         assert_eq!(rows[0].hash, Some(0x08));
         assert!(rows[0].key_ok && rows[0].builtin && !rows[0].is_default);
+        assert_eq!(rows[1].protocol, "meshcore");
+        assert_eq!(rows[1].name, PUBLIC_CHANNEL_NAME);
+        assert_eq!(rows[1].hash, Some(0x11), "sha256(secret)[0] of Public");
+        assert!(
+            rows[1].key_ok && rows[1].builtin && rows[1].is_default,
+            "a file with no MeshCore row still has a MeshCore egress"
+        );
 
-        // A private file row stays the default; LongFast is listed beside it.
+        // A private file row stays the default on both airs; the built-ins are
+        // listed beside them, never above them.
         let cfg = parse(
             "[channel]\nname = \"dmb\"\n\
-             psk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n",
+             psk_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n\
+             \n[[mc_channels]]\nname = \"lab\"\nsecret_b64 = \"AQIDBAUGBwgJCgsMDQ4PEA==\"\n",
         );
         let rows = cfg.tx_channels();
         let mt: Vec<_> = rows.iter().filter(|r| r.protocol == "meshtastic").collect();
@@ -4789,13 +4842,31 @@ cr = 5
         assert!(mt[0].is_default && !mt[0].builtin);
         assert!(mt[1].builtin && !mt[1].is_default);
         assert_eq!(mt[1].hash, Some(0x08));
+        let mc: Vec<_> = rows.iter().filter(|r| r.protocol == "meshcore").collect();
+        assert_eq!(mc.len(), 2, "{rows:?}");
+        assert!(
+            mc[0].is_default && !mc[0].builtin,
+            "mc_channels[0] keeps the egress: {mc:?}"
+        );
+        assert!(mc[1].builtin && !mc[1].is_default);
+        assert_eq!(mc[1].hash, Some(0x11));
 
         // A file row that *is* the public channel suppresses the duplicate.
         let public = parse("[channel]\nname = \"LongFast\"\npsk_b64 = \"AQ==\"\n");
         let rows = public.tx_channels();
-        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(!rows[0].builtin && rows[0].is_default);
         assert_eq!(rows[0].hash, Some(0x08), "same channel, operator's label");
+
+        // …and so does a MeshCore row whose secret *is* the published one: the
+        // hash is the key alone, so the name cannot make it a different channel.
+        let mc_public =
+            parse("[[mc_channels]]\nname = \"ours\"\nsecret_b64 = \"izOH6cXN6mrJ5e26oRXNcg==\"\n");
+        let rows = mc_public.tx_channels();
+        let mc: Vec<_> = rows.iter().filter(|r| r.protocol == "meshcore").collect();
+        assert_eq!(mc.len(), 1, "{mc:?}");
+        assert_eq!(mc[0].name, "ours", "the operator's label wins");
+        assert!(mc[0].is_default && !mc[0].builtin);
 
         // The switch is `[relay] default_channel`, not a channel write.
         let off: Config =

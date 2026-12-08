@@ -786,10 +786,21 @@ pub fn relay_run_view(
     let mc_chans = load_mc_channels(cfg)?;
     for c in &mc_chans {
         if c.builtin {
+            // Whether this key also *signs* is a fact about the file: with no
+            // `[[mc_channels]]` row of its own it is the egress (see
+            // [`mc_egress`]); with one it stays a receiver. Printing the same
+            // sentence either way would advertise a transmit path that a
+            // configured row has taken.
+            let signs = if cfg.mc_channels.is_empty() {
+                "a MeshCore send with no [[mc_channels]] row signs with this key"
+            } else {
+                "RX only: the file has its own [[mc_channels]] rows and the first \
+                 one is what a send signs with"
+            };
             println!(
                 "mc channel {:?} hash=0x{:02X} — the built-in group channel every MeshCore \
-                 client ships, tried for that hash only (RX only; `[relay] default_channel = \
-                 false` to drop it)",
+                 client ships, tried for that hash only; {signs} (`[relay] \
+                 default_channel = false` to drop it)",
                 c.name, c.hashes[0]
             );
         } else {
@@ -2956,9 +2967,11 @@ pub(crate) struct McChan {
     name: String,
     secret: Vec<u8>,
     hashes: [u8; 2],
-    /// Firmware's published group key, not a secret the operator supplied: RX
-    /// only, and never the egress (`engine::mc_send` signs with
-    /// `cfg.mc_channels.first()`, which this row is not).
+    /// Firmware's published group key, not a secret the operator supplied. This
+    /// table is the **RX** keyring — the decode path selects by hash byte — and
+    /// a transmit does not consult it: [`mc_egress`] resolves a send against
+    /// `cfg.mc_channels` and falls back to `PUBLIC_SECRET` on its own, so the RX
+    /// and TX directions stay independently worded rather than sharing one list.
     builtin: bool,
 }
 
@@ -5180,6 +5193,68 @@ pub(crate) fn mt_egress(
     }
 }
 
+/// Resolve a MeshCore TX request to `(name, group secret)`.
+///
+/// The MeshCore twin of [`mt_egress`], and it used to have no twin at all: this
+/// path resolved only to `cfg.mc_channels.first()`, so a file with no
+/// `[[mc_channels]]` row answered *"no `[[mc_channels]]` configured for meshcore
+/// send"* even though the scan loop had MeshCore air decoding away on
+/// firmware's own `Public` group secret. That asymmetry with Meshtastic — which
+/// has always fallen back to the built-in `LongFast` row — was the bug the
+/// operator hit: a radio that can read the public channel cannot explain why it
+/// will not speak on it.
+///
+/// So: the named row, or `mc_channels[0]`, or — when the file has no row of its
+/// own and `[relay] default_channel` is on — firmware's published `Public`
+/// secret. A file that has rows keeps `mc_channels[0]` as the egress; the
+/// built-in row never steals it. A name the run does not hold is refused with
+/// the names it does, because the alternative is a frame signed under a channel
+/// nobody chose.
+pub(crate) fn mc_egress(cfg: &Config, asked: Option<&str>) -> anyhow::Result<(String, Vec<u8>)> {
+    use rr_meshcore::channel::{PUBLIC_CHANNEL_NAME, PUBLIC_SECRET};
+
+    let builtin = || (PUBLIC_CHANNEL_NAME.to_string(), PUBLIC_SECRET.to_vec());
+
+    if let Some(name) = asked {
+        if let Some(c) = cfg
+            .mc_channels
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            return Ok((c.name.clone(), c.secret()?));
+        }
+        if cfg.relay.default_channel && PUBLIC_CHANNEL_NAME.eq_ignore_ascii_case(name) {
+            return Ok(builtin());
+        }
+        let mut have: Vec<String> = cfg
+            .tx_channels()
+            .into_iter()
+            .filter(|r| r.protocol == "meshcore")
+            .map(|r| format!("{:?}", r.name))
+            .collect();
+        have.sort_unstable();
+        have.dedup();
+        anyhow::bail!(
+            "meshcore TX has no channel named {name:?}; this run can send on {}",
+            if have.is_empty() {
+                "none".to_string()
+            } else {
+                have.join(", ")
+            }
+        );
+    }
+
+    match cfg.mc_channels.first() {
+        Some(c) => Ok((c.name.clone(), c.secret()?)),
+        None if cfg.relay.default_channel => Ok(builtin()),
+        None => anyhow::bail!(
+            "no [[mc_channels]] configured for meshcore send, and [relay] default_channel is \
+             off so there is no built-in `Public` row to sign with — add a [[mc_channels]] \
+             entry or leave default_channel = true"
+        ),
+    }
+}
+
 /// Execute a companion-socket TX request: retune to the right slot, build
 /// the frame (Meshtastic channel text or MeshCore group text), transmit.
 /// Returns the log line plus the slot it went out on.
@@ -5196,35 +5271,13 @@ fn tx_from_socket(
         .unwrap_or(0);
     let (slot_idx, line, frame) = match req.protocol.as_str() {
         "meshcore" => {
-            // The named row, or the first one. `dispatch` has already refused a
-            // name the armed table does not hold; this is the same rule applied
-            // by the loop, so a request parked before a config change cannot
-            // silently sign with a row the caller did not choose.
-            let mc = match req.channel.as_deref() {
-                Some(name) => cfg
-                    .mc_channels
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(name))
-                    .with_context(|| {
-                        format!(
-                            "no [[mc_channels]] named {name:?} in this run (it has {})",
-                            if cfg.mc_channels.is_empty() {
-                                "none".to_string()
-                            } else {
-                                cfg.mc_channels
-                                    .iter()
-                                    .map(|c| format!("{:?}", c.name))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            }
-                        )
-                    })?,
-                None => cfg
-                    .mc_channels
-                    .first()
-                    .context("no [[mc_channels]] configured for meshcore send")?,
-            };
-            let secret = mc.secret()?;
+            // The named row, `mc_channels[0]`, or firmware's published `Public`
+            // secret when the file has no row of its own (see [`mc_egress`]).
+            // `dispatch` has already refused a name the armed table does not
+            // hold; this is the same rule applied by the loop, so a request
+            // parked before a config change cannot silently sign with a row the
+            // caller did not choose.
+            let (name, secret) = mc_egress(cfg, req.channel.as_deref())?;
             let slot = cfg
                 .scan_plan()
                 .iter()
@@ -5233,7 +5286,13 @@ fn tx_from_socket(
             let payload =
                 rr_meshcore::channel::build_group_txt(&secret, "rustrepeater", &req.text, now);
             let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
-            let line = format!("  tx mc GRP_TXT [{}] {:?}", mc.name, req.text);
+            // The hash rides the log line because it is the fact a peer reads:
+            // `0x11` says this left on the public channel, whatever the row was
+            // called here.
+            let line = format!(
+                "  tx mc GRP_TXT [{}] hash={:02X} {:?}",
+                name, payload[0], req.text
+            );
             (slot, line, frame)
         }
         "meshtastic" => {
@@ -7122,6 +7181,84 @@ cr = 5
         assert!(err.contains("no [channel]"), "{err}");
         let err = mt_egress(&off, Some("LongFast")).unwrap_err().to_string();
         assert!(err.contains("no channel named"), "{err}");
+    }
+
+    /// The MeshCore twin of [`mt_egress_resolves_longfast_and_refuses_an_unknown_name`],
+    /// and the reason the operator's "channel not defined" went away: a file with
+    /// no `[[mc_channels]]` row is not a MeshCore-less run, because MeshCore ships
+    /// one published group key whose hash (`0x11`) depends on the key alone. So
+    /// the built-in `Public` row is the default egress there, a file row takes it
+    /// whenever the file has one, and `Public` stays nameable either way.
+    #[test]
+    fn mc_egress_falls_back_to_the_published_public_key() {
+        use rr_meshcore::channel::{PUBLIC_CHANNEL_NAME, PUBLIC_SECRET};
+
+        let cfg_with = |extra: &str| {
+            let text = format!(
+                r#"[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+{extra}"#
+            );
+            let cfg: Config = toml::from_str(&text).expect("parses");
+            cfg.validate().expect("validates");
+            cfg
+        };
+
+        // No `[[mc_channels]]`: the published key is the egress, unsolicited.
+        let bare = cfg_with("");
+        let (name, secret) = mc_egress(&bare, None).expect("the published Public key");
+        assert_eq!(name, PUBLIC_CHANNEL_NAME);
+        assert_eq!(secret, PUBLIC_SECRET.to_vec());
+
+        // …and it is nameable, which is what `/tx` and `ctl send` do with it.
+        let (name, secret) = mc_egress(&bare, Some("public")).expect("case-insensitive");
+        assert_eq!(name, PUBLIC_CHANNEL_NAME);
+        assert_eq!(secret, PUBLIC_SECRET.to_vec());
+
+        // A file row owns the default; `Public` is still reachable by name.
+        let armed = cfg_with(
+            "[[mc_channels]]\nname = \"dmb\"\n\
+             secret_b64 = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n",
+        );
+        assert_eq!(mc_egress(&armed, None).unwrap().0, "dmb");
+        let (name, secret) = mc_egress(&armed, Some("Public")).expect("still nameable");
+        assert_eq!(name, PUBLIC_CHANNEL_NAME);
+        assert_eq!(secret, PUBLIC_SECRET.to_vec());
+
+        // The refusal names every MeshCore row this run can send on, so the
+        // operator reads `Public` as an option rather than "channel not defined".
+        let err = mc_egress(&armed, Some("nope")).unwrap_err().to_string();
+        assert!(err.contains("dmb") && err.contains("Public"), "{err}");
+
+        // `[relay] default_channel = false` is the switch: no fallback, and
+        // naming `Public` is a refusal too.
+        let off = cfg_with("[relay]\ndefault_channel = false\n");
+        let err = mc_egress(&off, None).unwrap_err().to_string();
+        assert!(err.contains("no [[mc_channels]]"), "{err}");
+        assert!(err.contains("default_channel"), "{err}");
+        let err = mc_egress(&off, Some("Public")).unwrap_err().to_string();
+        assert!(err.contains("no channel named"), "{err}");
+
+        // The bytes that go out are the ones a MeshCore client opens: the frame
+        // this resolver feeds `build_group_txt` carries hash `0x11`.
+        let payload = rr_meshcore::channel::build_group_txt(
+            &PUBLIC_SECRET,
+            "rustrepeater",
+            "hello",
+            1_700_000_000,
+        );
+        assert_eq!(
+            payload[0], 0x11,
+            "the operator's complaint was that the default channel could not be sent \
+             on at all; the on-air hash proves it now can"
+        );
     }
 
     /// Gap 20's grade: a Meshtastic send with no node number is **refused with
@@ -9473,7 +9610,9 @@ path = "{state_s}"
         );
 
         stop.request();
-        run.join().expect("the scan loop");
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop stopped cleanly");
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&state);
     }
@@ -9941,7 +10080,7 @@ path = "{state_s}"
         let scoped = rr_meshcore::build_transport_flood_frame(
             rr_meshcore::PT_GRP_TXT,
             [0x1234, 0x5678],
-            &rr_meshcore::channel::build_group_txt(&secret, "peer", "scoped", 0),
+            &payload,
         );
         assert!(air.inject_as(0, &scoped, MC_AIRFRAME), "node 0 is not open");
         thread::sleep(Duration::from_millis(300));

@@ -1322,8 +1322,8 @@ mod tests {
 
     #[test]
     fn a_trace_frames_its_header_and_level_count() {
-        let mut p = 0xAABB_CCDdu32.to_le_bytes().to_vec();
-        p.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        let mut p = 0xAABB_CCDD_u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&0x1122_3344_u32.to_le_bytes());
         p.push(0x02); // flags: path_sz 2, upper bits reserved
         p.extend_from_slice(&[-37i8 as u8, 40]); // two collected levels
         assert_eq!(

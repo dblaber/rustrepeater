@@ -419,6 +419,34 @@ pub fn summary(cfg: &Config) -> Value {
         }));
     }
 
+    // …and MeshCore's built-in `Public` row, the twin of the `LongFast` row
+    // above: firmware's published group secret, listed so a send can name it and
+    // the `/tx` form can offer it. `is_tx_default` follows the *file* — the first
+    // `[[mc_channels]]` row keeps the egress whenever the file has one
+    // (`engine::mc_egress`), so this row becomes the default only for a file with
+    // no MeshCore rows of its own. No key is served with it.
+    if cfg.relay.default_channel && !cfg.configured_is_public_mc() {
+        channels.push(json!({
+            "protocol": "meshcore",
+            "name": rr_meshcore::channel::PUBLIC_CHANNEL_NAME,
+            "index": -1,
+            "hash": format!(
+                "{:02X}",
+                rr_meshcore::channel::channel_hash(&rr_meshcore::channel::PUBLIC_SECRET)
+            ),
+            "key": {
+                "ok": true,
+                "error": null,
+                "bytes": rr_meshcore::channel::AES_KEY_LEN,
+                "derived": serde_json::Value::Null,
+                "builtin": true,
+                "note": "MeshCore's published group secret",
+            },
+            "is_tx_default": cfg.mc_channels.is_empty(),
+            "builtin": true,
+        }));
+    }
+
     let default_channel = default_channel_view(cfg);
 
     json!({
@@ -567,8 +595,10 @@ pub fn summary(cfg: &Config) -> Value {
 /// Both keys ship in every firmware binary and both are printed by their own
 /// project's documentation, so an index and the hash it produces leak nothing a
 /// frame header does not already say. They are still not served: an endpoint
-/// that hands out *one* key by name is an endpoint an operator cannot lock down,
-/// and the dashboard has no use for bytes it cannot send with.
+/// that hands out *one* key by name is an endpoint an operator cannot lock down.
+/// A caller that wants to transmit picks the built-in **row** in `channels`
+/// (`LongFast`, or MeshCore's `Public`) by name and the daemon signs with the
+/// key behind it; this object only says what the run can open.
 ///
 /// Derived straight from [`rr_meshtastic::crypto`] and
 /// [`rr_meshcore::channel`], not from [`Config::mt_keyring`] or
@@ -612,6 +642,17 @@ fn default_channel_view(cfg: &Config) -> Value {
         })
         .map(|c| c.name.clone());
     let mc_configured = mc_owner.is_some();
+    // Whether a MeshCore send signs with *these* bytes is the same question
+    // [`crate::engine::mc_egress`] answers, answered the same way: the first
+    // `[[mc_channels]]` row when the file has one, the published key when it does
+    // not. So a file whose only row *is* the published secret shows `true` here —
+    // the run signs with that key either way, and `is_tx_default: false` would
+    // claim a transmit path this run does not have.
+    let mc_egress_hash = match cfg.mc_channels.first().and_then(|c| c.secret().ok()) {
+        Some(s) => rr_meshcore::channel::channel_hash_variants(&s).0,
+        None => mc_hash,
+    };
+    let mc_is_egress = mc_egress_hash == mc_hash;
     json!({
         "armed": true,
         "meshtastic": {
@@ -648,14 +689,30 @@ fn default_channel_view(cfg: &Config) -> Value {
             "hash": format!("{mc_hash:02X}"),
             "bytes": rr_meshcore::channel::AES_KEY_LEN,
             "source": "meshcore-firmware",
-            // `engine::mc_send` signs with `mc_channels.first()`, and this row is
-            // not in that list: the built-in key is a receiver, never an egress.
-            "is_tx_default": false,
-            "note": if mc_configured {
-                "this is a configured `[[mc_channels]]` row".to_string()
+            // The MeshCore half is *not* RX-only the way the Meshtastic one is.
+            // A MeshCore hash is the key alone, so `Public` is one addressable
+            // channel, and a MeshCore send signs with these bytes whenever no
+            // `[[mc_channels]]` row beat it to the egress (`engine::mc_egress`).
+            // The row that does that is served in `channels` with
+            // `builtin: true`, which is where a caller picks it; when the file's
+            // own row *is* this key, this run still signs with it, just under the
+            // operator's name.
+            "is_tx_default": mc_egress_hash == mc_hash,
+            "note": if cfg.mc_channels.is_empty() {
+                "tried for one channel hash only (sha256(secret)[0]), and it is the row a \
+                 MeshCore send signs with while the file has no `[[mc_channels]]` entry — see \
+                 the `Public` row in `channels`"
+                    .to_string()
+            } else if mc_configured {
+                format!(
+                    "this is a configured `[[mc_channels]]` row, and {} what a MeshCore send \
+                     signs with — `mc_channels[0]` is the egress, which is file order, not a \
+                     setting",
+                    if mc_is_egress { "is" } else { "is not" }
+                )
             } else {
-                "tried for one channel hash only: a MeshCore hash is sha256(secret)[0], so the \
-                 key answers exactly the byte it derives to"
+                "tried for one channel hash only (sha256(secret)[0]); the file has its own \
+                 `[[mc_channels]]` rows, and `mc_channels[0]` is what a send signs with"
                     .to_string()
             },
         },
@@ -1265,11 +1322,13 @@ password_env = "RR_MQTT_PW"
         );
     }
 
-    /// Firmware's published RX defaults as the API serves them: **beside** the
-    /// file's table, never inside it, and never a TX egress. The one built-in
-    /// row *inside* `channels` is the explicit public TX row (`LongFast`),
-    /// marked `builtin: true` so a client can tell it from file content. The RX
-    /// defaults switch is `[relay] default_channel`, not a channel write.
+    /// Firmware's published defaults as the API serves them. The **RX-only** one
+    /// (Meshtastic's unnamed PSK #1, hash `02`) stays *beside* the file's table,
+    /// because it answers any unclaimed hash and no caller may pick it. The two
+    /// public **TX** rows (`LongFast`, MeshCore's `Public`) are inside `channels`,
+    /// marked `builtin: true`, because a send names them — and neither takes the
+    /// egress from a file row. The RX defaults switch is
+    /// `[relay] default_channel`, not a channel write.
     #[test]
     fn the_rx_defaults_stay_beside_the_file_and_the_tx_row_is_builtin() {
         let cfg = check(WITH_SECRETS).unwrap().0;
@@ -1299,7 +1358,7 @@ password_env = "RR_MQTT_PW"
         assert_eq!(m["bytes"], 16);
         assert_eq!(
             m["is_tx_default"], false,
-            "`mc_send` signs with the file's first row"
+            "this file has its own `[[mc_channels]]` row, and that row keeps the egress"
         );
         assert_eq!(m["source"], "meshcore-firmware");
         assert!(
@@ -1309,26 +1368,42 @@ password_env = "RR_MQTT_PW"
                 .contains("one channel hash only"),
             "the two airframes differ here, and the page must not blur it: {m}"
         );
-        // The array a client enumerates is the *armed* table: the file's two
-        // rows plus the one built-in TX row (`LongFast`), which no editor can
-        // write. The RX-only default key stays beside the array as
-        // `default_channel`, because it has no row here.
-        let rows = v["channels"].as_array().unwrap();
-        assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(
-            !rows
-                .iter()
-                .any(|c| c["name"] == "default #1" || c["name"] == "Public"),
-            "the RX default rows stay beside the array: {}",
+            m["note"].as_str().unwrap().contains("mc_channels[0]"),
+            "a file row owns the egress, and the note says which: {m}"
+        );
+        // The array a client enumerates is the *armed* table: the file's two rows
+        // plus the two built-in public TX rows, which no editor can write. Only
+        // the RX-only Meshtastic default stays beside the array as
+        // `default_channel`, because it answers any unclaimed hash and no caller
+        // may pick it by name.
+        let rows = v["channels"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            !rows.iter().any(|c| c["name"] == "default #1"),
+            "the RX-only default (hash 02) never becomes a row: {}",
             v["channels"]
         );
-        let lf = rows
+        let builtins: Vec<&Value> = rows.iter().filter(|c| c["builtin"] == true).collect();
+        assert_eq!(builtins.len(), 2, "{rows:?}");
+        let lf = builtins
             .iter()
-            .find(|c| c["builtin"] == true)
+            .find(|c| c["protocol"] == "meshtastic")
             .expect("the explicit LongFast row");
         assert_eq!(lf["name"], "LongFast");
         assert_eq!(lf["hash"], "08");
         assert_eq!(lf["is_tx_default"], false);
+        let pubmc = builtins
+            .iter()
+            .find(|c| c["protocol"] == "meshcore")
+            .expect("the explicit MeshCore Public row");
+        assert_eq!(pubmc["name"], "Public");
+        assert_eq!(pubmc["hash"], "11");
+        assert_eq!(
+            pubmc["is_tx_default"], false,
+            "mc_channels[0] holds the egress while the file has a row"
+        );
+        assert_eq!(pubmc["index"], -1, "not a file row, so no file index");
         // And no key is served, published or not. The bytes ship in every
         // firmware binary, which is not the same thing as this endpoint being
         // allowed to print key material: one exception is the hole every other
@@ -1345,10 +1420,11 @@ password_env = "RR_MQTT_PW"
         }
     }
 
-    /// The explicit public egress is the one built-in row in `channels`: a
-    /// `builtin: true` Meshtastic row for `LongFast` with firmware's PSK #1
-    /// facts. It is suppressed only when the file's own row already *is* that
-    /// channel; it never appears in `channels_file`, the editor's half.
+    /// The explicit public egresses are the only built-in rows in `channels`: a
+    /// `builtin: true` Meshtastic row for `LongFast` with firmware's PSK #1 facts
+    /// and a MeshCore row for `Public` with the published group secret's facts.
+    /// Each is suppressed only when the file's own row already *is* that channel,
+    /// and neither ever appears in `channels_file`, the editor's half.
     #[test]
     fn the_public_longfast_tx_row_is_exposed_and_only_suppressed_by_the_same_channel() {
         let cfg = check(WITH_SECRETS).unwrap().0;
@@ -1381,7 +1457,29 @@ password_env = "RR_MQTT_PW"
             "firmware's published default key (PSK #1)"
         );
 
-        // A file row that *is* LongFast + PSK #1 suppresses the duplicate.
+        // The MeshCore twin: `Public`, whose hash comes from the key alone, so
+        // this row is addressable as one channel — and while the file has its own
+        // `[[mc_channels]]` entry it is *not* the egress.
+        let pubmc = rows
+            .iter()
+            .find(|c| c["protocol"] == "meshcore" && c["builtin"] == true)
+            .expect("the explicit MeshCore Public row");
+        assert_eq!(pubmc["name"], "Public");
+        assert_eq!(pubmc["index"], -1);
+        assert_eq!(pubmc["hash"], "11");
+        assert_eq!(pubmc["is_tx_default"], false);
+        assert_eq!(pubmc["key"]["ok"], true);
+        assert_eq!(pubmc["key"]["error"], Value::Null);
+        assert_eq!(pubmc["key"]["bytes"], 16);
+        assert_eq!(pubmc["key"]["builtin"], true);
+        assert_eq!(pubmc["key"]["psk_index"], Value::Null);
+        assert_eq!(
+            pubmc["key"]["note"], "MeshCore's published group secret",
+            "a MeshCore channel has no PSK index; the note must not imply one"
+        );
+
+        // A file row that *is* LongFast + PSK #1 suppresses that duplicate; the
+        // MeshCore row is unaffected, because suppression is per airframe.
         let doc = WITH_SECRETS
             .replace(
                 "[channel]\nname = \"dmb\"",
@@ -1394,11 +1492,9 @@ password_env = "RR_MQTT_PW"
         let cfg = check(&doc).unwrap().0;
         let v = summary(&cfg);
         let rows = v["channels"].as_array().unwrap();
-        assert_eq!(
-            rows.iter().filter(|c| c["builtin"] == true).count(),
-            0,
-            "the file row already is the public channel: {rows:?}"
-        );
+        let builtins: Vec<&Value> = rows.iter().filter(|c| c["builtin"] == true).collect();
+        assert_eq!(builtins.len(), 1, "only MeshCore's row is left: {rows:?}");
+        assert_eq!(builtins[0]["protocol"], "meshcore");
         let mt: Vec<_> = rows
             .iter()
             .filter(|c| c["protocol"] == "meshtastic")
@@ -1408,6 +1504,39 @@ password_env = "RR_MQTT_PW"
         assert_eq!(mt[0]["hash"], "08");
         assert_eq!(mt[0]["is_tx_default"], true);
         assert_eq!(mt[0]["builtin"], false);
+
+        // The same rule on the MeshCore side: a `[[mc_channels]]` row whose secret
+        // *is* the published group secret is this channel under the operator's own
+        // name, so the built-in row is dropped rather than doubled. The hash is
+        // the key alone, so no name can make it a different channel.
+        let doc = WITH_SECRETS.replace(
+            "secret_b64 = \"AAAAAAAAAAAAAAAAAAAAAA==\"",
+            "secret_b64 = \"izOH6cXN6mrJ5e26oRXNcg==\"",
+        );
+        let cfg = check(&doc).unwrap().0;
+        let v = summary(&cfg);
+        let rows = v["channels"].as_array().unwrap();
+        let builtins: Vec<&Value> = rows.iter().filter(|c| c["builtin"] == true).collect();
+        assert_eq!(builtins.len(), 1, "only LongFast is left: {rows:?}");
+        assert_eq!(builtins[0]["protocol"], "meshtastic");
+        let mc: Vec<_> = rows
+            .iter()
+            .filter(|c| c["protocol"] == "meshcore")
+            .collect();
+        assert_eq!(mc.len(), 1, "{rows:?}");
+        assert_eq!(mc[0]["name"], "dmb", "the operator's label wins");
+        assert_eq!(mc[0]["hash"], "11", "the published key, their name");
+        assert_eq!(mc[0]["is_tx_default"], true);
+        // …and the RX view stops calling it built-in: this file *did* choose it.
+        assert_eq!(v["default_channel"]["meshcore"]["builtin"], false);
+        assert_eq!(v["default_channel"]["meshcore"]["name"], "dmb");
+        assert_eq!(
+            v["default_channel"]["meshcore"]["is_tx_default"], true,
+            "the row that suppresses the built-in is `mc_channels[0]`"
+        );
+        // (`channels_file` is the editor's half and is served by
+        // `/api/config/effective` only; `effective_carries_the_file_channels_
+        // beside_the_armed_ones` pins that a built-in never reaches it.)
     }
 
     /// Opting out is *said*, not implied by an absent field: the dashboard can
@@ -1732,9 +1861,10 @@ cr = 5
             &cfg,
             None,
         );
-
+        // The armed table is the file's two rows plus **both** built-in public TX
+        // rows (`LongFast`, `Public`); the file half is the file's two rows alone.
         let v = effective_payload(&api);
-        assert_eq!(v["channels"].as_array().unwrap().len(), 3);
+        assert_eq!(v["channels"].as_array().unwrap().len(), 4);
         assert_eq!(v["channels_file"].as_array().unwrap().len(), 2);
         assert!(
             v["channels_file"]
@@ -1754,7 +1884,7 @@ cr = 5
         let v = effective_payload(&api);
         assert_eq!(
             v["channels"].as_array().unwrap().len(),
-            3,
+            4,
             "the run did not move"
         );
         let file = v["channels_file"].as_array().expect("file half present");

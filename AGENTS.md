@@ -192,11 +192,13 @@ secret every client ships (on-air hash `0x11`), with `hashtag_secret()` deriving
 `key.derived: "hashtag-sha256"`). These are armed for RX behind
 `[relay] default_channel` (default true) under one rule: a *published* key may be
 tried against a hash no operator row covers, and an operator-supplied key never may
-be. The **unnamed Meshtastic default (`02`)** and MeshCore `Public` stay RX-only;
-the one TX exception is a separate built-in `LongFast` row (PSK #1, hash `08`) that
-`Config::tx_channels()` appends unless the file's own row already is that channel
-(same name and PSK #1), so a caller can POST `channel:"LongFast"` explicitly. The RX-only defaults live
-outside `effective.channels` as `effective.default_channel` (the editor's half
+be. The **unnamed Meshtastic default (`02`)** stays RX-only and the one TX
+exception on that airframe is a separate built-in `LongFast` row (PSK #1, hash
+`08`) that `Config::tx_channels()` appends unless the file's own row already is
+that channel (same name and PSK #1), so a caller can POST `channel:"LongFast"`
+explicitly. **MeshCore's `Public` is no longer RX-only (2026-12-08, see the
+paragraph below this one).** The remaining RX-only defaults live outside
+`effective.channels` as `effective.default_channel` (the editor's half
 reads the file), are suppressed when the file's own row *is* that key, and
 `SnoopEntry.tried_default` is what lets the feed say "the default key didn't open
 it either" instead of a bare `encrypted`.
@@ -216,6 +218,40 @@ answers the resolved value plus `role_source` (`"slot"`/`"relay"`) on `/api/conf
 `/api/status` and `/api/config/slots` (top level of each view row, *not* inside
 `effective`, which is the physical derivation) — see *Meshtastic role* in
 `docs/web-api.md`.
+
+**A MeshCore send no longer needs a `[[mc_channels]]` row (2026-12-08, operator
+report: "couldn't transmit meshcore default, it says channel not defined").** The
+bench's own `config/bench-hw.toml` has never had a `[[mc_channels]]` table — every
+MeshCore proof in this file is RX, relay and advert — so `engine::mc_send`, which
+resolved its key solely from `cfg.mc_channels.first()`, answered *"meshcore TX has
+no channel"* while the run had already armed and printed the group key every
+MeshCore client ships. Meshtastic had been given a built-in `LongFast` TX row for
+exactly this case; MeshCore never got its twin. It has one now, and the reason it
+*may* have one is a protocol fact rather than a convenience: a Meshtastic hash is
+`name ⊕ key` and the name never travels, so the published PSK is a fallback tried
+against hashes it cannot name and naming it in a send would identify no channel —
+whereas MeshCore's hash is `sha256(secret)[0]`, so `Public` **is** one addressable
+channel (`0x11`) with a name. `Config::tx_channels()` appends the built-in `Public`
+row (`builtin: true`, `index: -1`, `is_tx_default: true`) unless a file row already
+*is* that key (`configured_is_public_mc`: the hash alone, since the hash is the key
+alone), `engine::mc_egress(cfg, asked)` is the one resolver for both the socket and
+the HTTP transport — an asked name wins, else `mc_channels[0]`, else `Public` — and
+an operator row always outranks the built-in, so this widens what a send *can* do
+without changing what an existing file does. `[relay] default_channel = false`
+removes the fallback outright, which is the operator's off switch and is the only
+case that still refuses; the refusal now says so (`…; this run can send on none`)
+instead of reading like a missing-configuration bug. Two surfaces had to move with
+it or they would have denied what the engine now does: `effective.channels` serves
+the `Public` row (so `/tx` offers it and the `/channels` egress badge counts it) and
+`effective.default_channel.meshcore.is_tx_default` answers `true` exactly while the
+file has no MeshCore rows — the card that said "receive only" over both published
+keys now says it per row. `remove` of the last `[[mc_channels]]` row warns that the
+egress has moved to `Public` rather than promising that sends are refused. Grade:
+`cargo test -p rr-daemon` 537 green, plus a live `backend = "sim"` MeshCore-only run
+with no `[[mc_channels]]` — `POST /api/send {"protocol":"meshcore"}` answered
+`channel:"Public", channel_hash:"11"` and the log printed
+`tx mc GRP_TXT [Public] hash=11 … mode=0x20 irq=0x0001`, while the same file with
+`default_channel = false` parked the request and the loop logged the refusal.
 
 **The two identity broadcasts are now toggleable, the daemon publishes MQTT, and
 it containerises (2026-11-29).** (1) `POST /api/config/adverts` (`[mc_advertise]`)

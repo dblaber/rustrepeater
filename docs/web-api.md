@@ -486,6 +486,17 @@ armed, because the header hash is the name ⊕ key and the daemon cannot invent 
 missing half. With no `channel`, the configured row is used; with no `[channel]`
 table at all, the built-in `LongFast` row is the fallback.
 
+A `meshcore` body follows the same rule with MeshCore's own published key.
+`"Public"` names the group channel every MeshCore client ships (hash `11`), and a
+file with **no** `[[mc_channels]]` row signs a MeshCore send with it — MeshCore's
+hash is `sha256(secret)[0]`, so that key is one addressable channel rather than a
+name-and-key pair, and it needs no `[channel]`-shaped table entry behind it. A
+file that does have rows keeps the transmit default on `mc_channels[0]`, with
+`Public` still nameable; `engine::mc_egress` is that one resolver. Only
+`[relay] default_channel = false` removes the fallback, and then the refusal says
+so instead of answering "no channel is armed" about a run whose airframe ships a
+usable key.
+
 `restart` parks the request exactly like `send` and `shutdown`: the answer is
 immediate — `queued: true`, the radio's name and a note saying what happens
 next — and the request itself never kills the process. The scan loop acts on
@@ -742,10 +753,12 @@ all, which is why this endpoint writes the file instead of handing text to
 * **`remove`** needs the name to exist (`409 no_such_channel`). It answers
   `removed: {protocol, name, index}` and `tx_default_changed: true` when the row
   was the one a send signs with (`[channel]`, or `mc_channels[0]`). `warnings`
-  name the row that takes over — after a Meshtastic `[channel]` remove that is
-  the built-in `LongFast` row when armed — or, with `[relay] default_channel`
-  off, state that sends of that protocol are refused until a channel exists.
-  `channel` is null.
+  name the row that takes over — after a `[channel]` or last-`[[mc_channels]]`
+  remove that is the built-in `LongFast` / `Public` row when
+  `[relay] default_channel` arms it, which is a fact worth saying plainly: the
+  protocol's sends still leave, under a key the file does not name — or, with
+  `[relay] default_channel` off, state that sends of that protocol are refused
+  until a channel exists. `channel` is null.
 * The candidate goes through the same checks as `validate`; a refusal is a 400
   that still carries `new_toml` and `diff`, and the file is untouched. Every
   other table keeps its bytes — a value is moved with `toml_edit` in place, not
@@ -784,23 +797,30 @@ all, which is why this endpoint writes the file instead of handing text to
   carries **no** `secret_b64`: its key is `sha256("#name")[..16]`, derived from a
   name anyone may type. Such a row is armed, and it is not private — a page that
   showed it as a normal key would be lying about the confidentiality.
-* `.data.channels` is the **armed** table, including the one `builtin: true`
-  row for firmware's public `LongFast` channel (PSK #1, hash `08`, `index: -1`).
-  That row is served only while `[relay] default_channel` is on, and only when
-  the file's own row is not already that channel (same name and PSK #1). No editor can write it.
+* `.data.channels` is the **armed** table, including the two `builtin: true`
+  rows for the published public channels: `LongFast` (PSK #1, hash `08`) and
+  MeshCore's `Public` (group secret, hash `11`), each with `index: -1`.
+  Each is served only while `[relay] default_channel` is on, and only when the
+  file has no row that already *is* that key (Meshtastic: same name and PSK #1;
+  MeshCore: a hash of `11`, since the hash is the key alone). No editor can write them.
+  `is_tx_default` on a built-in row is a fact about the **file**: the first
+  `[[mc_channels]]` row keeps the MeshCore egress whenever the file has one, so
+  `Public` is the default only for a file with no MeshCore rows at all.
 * `.data.channels_file` is the same facts read from the **file on disk** (null
   when this run has no file, or it no longer parses) and is deliberately
-  file-only: the built-in row is filtered out because no editor can address it.
-  A key edit writes the file and answers `restart_required`, so the editor reads
-  the file half — the armed half is exactly the table the edit replaced. Neither
-  half carries a key.
+  file-only: both built-in rows are filtered out because no editor can address
+  them. A key edit writes the file and answers `restart_required`, so the editor
+  reads the file half — the armed half is exactly the table the edit replaced.
+  Neither half carries a key.
 
 ### The published default keys (`default_channel`)
 
-`effective.default_channel` describes the RX keys that are not file rows. They
-are switched by `[relay] default_channel`, not by a channel write; the one TX
-exception is a separate `channels` row named `LongFast` (`builtin: true`), never
-this object.
+`effective.default_channel` describes the keys that are not file rows. They are
+switched by `[relay] default_channel`, not by a channel write. Neither half's
+bytes are ever served — `bytes` is a length — but only the **Meshtastic** half is
+receive-only: MeshCore's `Public` is also the row a MeshCore send signs with
+whenever the file names no `[[mc_channels]]` entry, and the matching
+`builtin: true` row in `channels` is where a caller picks it.
 
 ```json
 {"armed":true,
@@ -808,8 +828,8 @@ this object.
    "psk_index":1,"bytes":16,"source":"meshtastic-firmware",
    "is_tx_default":false,"note":"the unnamed default channel (hash 02) stays RX-only; `LongFast` is the explicit public TX row …"},
  "meshcore":{"armed":true,"builtin":true,"name":"Public","hash":"11",
-   "bytes":16,"source":"meshcore-firmware","is_tx_default":false,
-   "note":"tried for one channel hash only: …"}}
+   "bytes":16,"source":"meshcore-firmware",
+   "is_tx_default":true,"note":"tried for one channel hash only (sha256(secret)[0]), and it is the row a MeshCore send signs with while the file has no [[mc_channels]] entry …"}}
 ```
 
 These are the keys that ship **in the firmware itself** — Meshtastic's short PSK
@@ -824,18 +844,25 @@ an endpoint an operator cannot lock down, and `bytes` here is a length.
   hash no configured row covers. A **MeshCore** hash is `sha256(secret)[0]`, a
   function of the key alone, so the `Public` row answers one hash byte
   (`0x11`) and nothing else.
-* `is_tx_default` is `false` in both halves by construction. The unnamed
-  Meshtastic default (`02`) and MeshCore `Public` are RX-only; Meshtastic's
-  explicit public TX row is the separate built-in `LongFast` row in `channels`.
-  Everything else signs with a row the operator chose: `engine::mt_egress` uses
-  `[channel]` or `LongFast`, and `engine::mc_send` uses `mc_channels[0]`.
-* `builtin` is `false` when a row of the file's own table **is** this RX key (a
+* `is_tx_default` answers one question per half, and the two airframes have
+  different answers. The unnamed **Meshtastic** default (`02`) is `false` by
+  construction: it is a fallback tried against any unclaimed hash, so naming it
+  would not identify a channel, and Meshtastic's public transmit row is the
+  separate built-in `LongFast` in `channels`. **MeshCore's `Public` is `true`
+  exactly when the file names no `[[mc_channels]]` row** — its hash is the key
+  alone, so it *is* one addressable channel and `engine::mc_egress` falls back to
+  it; with rows in the file, `mc_channels[0]` holds the default and this half is
+  `false`. The rule both halves share is that a published key never signs a send
+  the operator did not ask for: Meshtastic's `[channel]` always outranks
+  `LongFast`, MeshCore's own rows always outrank `Public`, and
+  `[relay] default_channel = false` removes both fallbacks outright.
+* `builtin` is `false` when a row of the file's own table **is** this key (a
   Meshtastic row whose key expands to these bytes, or a MeshCore row whose hash is
   `0x11`). Then that row is the label — its name, and `is_tx_default` if it is
   the egress — and this half only reports the overlap, because two "default" rows
-  would make a page count two egresses where the file has one. The `LongFast` TX
-  row carries the same `builtin: true` marker in `channels`, where it means
-  "firmware ships this row", not "overlaps the file".
+  would make a page count two egresses where the file has one. The `LongFast` and
+  `Public` rows carry the same `builtin: true` marker in `channels`, where it
+  means "firmware ships this row", not "overlaps the file".
 * When `[relay] default_channel = false`, both halves answer `{"armed":false}` and
   the page says so rather than showing two rows it knows are not armed.
 

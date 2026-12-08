@@ -3843,6 +3843,18 @@ mod tests {
                 is_default: false,
                 builtin: false,
             },
+            // …and MeshCore's built-in public row: the engine pushes it whenever
+            // `[relay] default_channel` is on, so the refusal below has to name
+            // it. It is not the default *here*, because this table has a file row
+            // — `engine::mc_egress` gives that one the egress.
+            ArmedChannel {
+                protocol: "meshcore",
+                name: "Public".into(),
+                hash: Some(0x11),
+                key_ok: true,
+                is_default: false,
+                builtin: true,
+            },
         ]);
 
         // A named row: queued, and the answer says which hash it will carry.
@@ -3872,6 +3884,11 @@ mod tests {
         assert_eq!(v["code"], "no_channel");
         let err = v["error"].as_str().unwrap();
         assert!(err.contains("#open") && err.contains("dmb"), "{err}");
+        assert!(
+            err.contains("Public"),
+            "the built-in MeshCore row has to appear in the refusal — that list is how an \
+             operator with no [[mc_channels]] finds out they can still send: {err}"
+        );
         assert!(s.take_tx().is_none(), "a refused send parks nothing");
 
         // Nothing named: the protocol's default row is reported, not guessed.
@@ -3889,6 +3906,19 @@ mod tests {
         assert_eq!(v["data"]["channel"], "LongFast");
         assert_eq!(v["data"]["channel_hash"], "08");
         assert_eq!(s.take_tx().unwrap().channel.as_deref(), Some("LongFast"));
+
+        // …and MeshCore's `Public` row is queued by name the same way, with the
+        // hash MeshCore derives from the key alone. This is the operator's
+        // original complaint: a run whose file has no `[[mc_channels]]` row used
+        // to be refused as "no channel", while MeshCore ships a usable key.
+        let v = dispatch(
+            &s,
+            json!({"cmd": "send", "text": "hi", "protocol": "meshcore", "channel": "Public"}),
+        );
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["channel"], "Public");
+        assert_eq!(v["data"]["channel_hash"], "11");
+        assert_eq!(s.take_tx().unwrap().channel.as_deref(), Some("Public"));
 
         // An unknown Meshtastic name is still refused with the rows it has.
         let v = dispatch(
