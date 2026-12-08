@@ -3282,6 +3282,38 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert!(row.use_aead);
     }
 
+    /// The case the flagless-rekey rule exists for: a file that says **nothing**
+    /// about `use_aead`, written by an operator who has not read this feature.
+    /// A rekey must leave no line behind — `put_bool` is never called with
+    /// `None`, so the file keeps its silence instead of gaining
+    /// `use_aead = false` nobody asked for.
+    #[tokio::test]
+    async fn a_rekey_never_invents_a_use_aead_line() {
+        let run = Run::new(MT);
+        assert!(!run.text().contains("use_aead"), "the fixture is silent");
+        // A *different* key, so the write really happens: the fixture's own key
+        // would be a no-op and answer `changed: false` about a file it never
+        // touched.
+        let other = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+        let (status, v, _) = post(
+            run.api(),
+            &body("meshtastic", "dmb", json!({"secret_b64": other})),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "the key line moved");
+        assert_eq!(
+            v["data"]["channel"]["use_aead"], false,
+            "serde default: absent reads as false"
+        );
+        assert!(
+            !run.text().contains("use_aead"),
+            "a flagless rekey wrote a flag:\n{}",
+            run.text()
+        );
+    }
+
     /// Gap 10's write half: `use_aead` rides the `set` action and lands in the
     /// `[channel]` block as one line, and the row the answer echoes carries the
     /// flag so the editor can show it back. Meshtastic only — MeshCore has no
