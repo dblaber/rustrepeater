@@ -335,6 +335,11 @@ pub fn summary(cfg: &Config) -> Value {
             // flag now marks the one exception (below): firmware's LongFast
             // row is a channel a caller may transmit on, not a file row.
             "builtin": false,
+            // Gap 10: the channel's cipher is a fact the editor must show,
+            // because the hash it answers (`^0xAE`) and the cipher differ from
+            // every CTR row. Only a file row can carry it — the built-in
+            // LongFast row below is firmware's published CTR key.
+            "use_aead": c.use_aead,
         }));
     }
     // The explicit public egress: firmware's `LongFast` channel with PSK #1.
@@ -453,6 +458,16 @@ pub fn summary(cfg: &Config) -> Value {
             "contention": cfg.mc_relay.contention,
             "max_hops": cfg.mc_relay.max_hops,
             "path_hash": cfg.mc_relay.path_hash.as_deref().map(hex_or_auto),
+            // Gap 11: the scopes this node will forward. An *empty* list is a
+            // real answer (no scoped flood is relayed), so it is served as an
+            // empty array rather than hidden — a page that cannot see the table
+            // cannot tell "none declared" from "the field does not exist".
+            "transport_codes": cfg
+                .mc_relay
+                .transport_codes
+                .iter()
+                .map(|[hi, lo]| format!("{hi:#06x}:{lo:#06x}"))
+                .collect::<Vec<_>>(),
         },
         "mc_advertise": {
             "enabled": cfg.mc_advertise.enabled,

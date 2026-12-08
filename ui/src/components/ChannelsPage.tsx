@@ -282,8 +282,13 @@ export function ChannelsPage() {
   );
 
   const submitKey = useCallback(
-    (row: ChannelRow, value: string) =>
-      void write(row, { protocol: row.protocol, name: row.name, action: "set", secret_b64: value }, "set", true),
+    (row: ChannelRow, value: string, useAead: boolean | undefined) =>
+      void write(
+        row,
+        { protocol: row.protocol, name: row.name, action: "set", secret_b64: value, use_aead: useAead },
+        "set",
+        true,
+      ),
     [write],
   );
 
@@ -615,7 +620,9 @@ export function ChannelsPage() {
           name={panelRow.name}
           error={panelError}
           busy={busy}
-          onSubmit={(value) => submitKey(panelRow, value)}
+          aead={panelRow.use_aead}
+          hasAead={panelRow.protocol === "meshtastic"}
+          onSubmit={(value, useAead) => submitKey(panelRow, value, useAead)}
           onClose={closePanel}
         />
       ) : null}
@@ -1166,16 +1173,22 @@ function ConfirmPanel({
  * page that cannot read a key back must not have kept one either.
  */
 function KeyDialog({
-  protocol, name, error, busy, onSubmit, onClose,
+  protocol, name, error, busy, aead, hasAead, onSubmit, onClose,
 }: {
   protocol: ChannelProtocol;
   name: string;
   error: string | null;
   busy: boolean;
-  onSubmit: (value: string) => void;
+  /** Gap 10: what the row's file entry currently says, so the box opens on the
+   * truth rather than a guess. Undefined for a row this daemon never wrote. */
+  aead?: boolean;
+  /** False for MeshCore, which has no AEAD channel: the box would be a lie. */
+  hasAead: boolean;
+  onSubmit: (value: string, useAead: boolean | undefined) => void;
   onClose: () => void;
 }) {
   const [value, setValue] = useState("");
+  const [useAead, setUseAead] = useState<boolean>(!!aead);
   const trimmed = value.trim();
 
   return (
@@ -1197,7 +1210,7 @@ function KeyDialog({
           const v = trimmed;
           if (!v || busy) return;
           setValue("");
-          onSubmit(v);
+          onSubmit(v, hasAead ? useAead : undefined);
         }}
       >
         <label className="field">
@@ -1218,6 +1231,19 @@ function KeyDialog({
           16 bytes is AES-128, 32 is AES-256. This replaces the key the file holds: the channel hash changes with it, peers on
           the old key stop decoding, and nothing is on air until restart.
         </p>
+
+        {hasAead ? (
+          <label className="field field-inline">
+            <input type="checkbox" checked={useAead} onChange={(e) => setUseAead(e.target.checked)} />
+            <span>
+              AEAD channel (AES-CCM)
+              <span className="field-note">
+                Peer sends <code>use_aead</code>: the channel is AES-CCM, not CTR. It answers the hash XORed with{" "}
+                <code>0xAE</code>, and a peer without this flag cannot read it.
+              </span>
+            </span>
+          </label>
+        ) : null}
 
         {error ? (
           <div className="notice err">

@@ -489,6 +489,10 @@ export interface ChannelRow {
    * explicit Meshtastic `LongFast` public egress (hash `08`). No editor can
    * write it, and it only appears while `[relay] default_channel` arms it. */
   builtin?: boolean;
+  /** Gap 10: a Meshtastic channel is AES-CCM rather than AES-CTR. It changes
+   * both the hash the row answers (`^0xAE`) and the cipher, so the editor must
+   * show it instead of inferring it. Absent on a MeshCore row (no AEAD). */
+  use_aead?: boolean;
 }
 
 /** The name this type had before `hash` became nullable and `key`/`index`/
@@ -1123,8 +1127,8 @@ export type ChannelAction = "set" | "rename" | "remove";
  * which is why neither can leak one by being logged, cached or re-rendered.
  */
 export type ChannelWrite =
-  | (ChannelTarget & { action: "set"; secret_b64: string; generate?: never; bytes?: never })
-  | (ChannelTarget & { action: "set"; generate: true; secret_b64?: never; bytes?: 16 | 32 })
+  | (ChannelTarget & { action: "set"; secret_b64: string; generate?: never; bytes?: never; use_aead?: boolean })
+  | (ChannelTarget & { action: "set"; generate: true; secret_b64?: never; bytes?: 16 | 32; use_aead?: boolean })
   | (ChannelTarget & { action: "rename"; new_name: string; secret_b64?: never; generate?: never; bytes?: never })
   | (ChannelTarget & { action: "remove"; secret_b64?: never; generate?: never; bytes?: never });
 

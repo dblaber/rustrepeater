@@ -156,6 +156,14 @@ struct ChannelBody {
     /// Length of a generated key; only means anything with `generate`.
     #[serde(default)]
     bytes: Option<usize>,
+    /// `mesh.proto.ChannelSettings.use_aead` (gap 10): `true` when this
+    /// **Meshtastic** channel is AES-CCM, not AES-CTR. Absent means "do not
+    /// touch it", which is why this is an `Option` and not a `bool` — a
+    /// rekey must not silently clear a flag the operator set in a file they
+    /// cannot see. MeshCore has no AEAD channel type, so a `true` there is
+    /// refused rather than written into a table that cannot carry it.
+    #[serde(default)]
+    use_aead: Option<bool>,
 }
 
 /// A validated request: the protocol, and one action with its own fields. Built
@@ -169,6 +177,9 @@ struct Plan {
     new_name: Option<String>,
     /// `set` only.
     key: Option<Key>,
+    /// `set` only, Meshtastic only: what to do with `use_aead`. `None` leaves
+    /// the key alone, which is what a plain rekey needs.
+    use_aead: Option<bool>,
 }
 
 impl Plan {
@@ -504,6 +515,29 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
     let name = checked_name(&req.name, "a channel")?;
     let mut new_name = None;
     let mut key = None;
+    // Gap 10's flag rides the `set` action and only a Meshtastic row: a
+    // MeshCore channel has no AEAD variant, and a `use_aead` on one is a body
+    // that says something the airframe cannot carry.
+    let use_aead = req.use_aead;
+    if use_aead.is_some() {
+        if protocol != "meshtastic" {
+            return Err((
+                "`use_aead` is a Meshtastic channel setting: MeshCore has no AEAD channel \
+                 (it is AES-128-ECB group crypto, not CCM), so a flag here would be a field \
+                 no peer reads"
+                    .into(),
+                Some("bad_request"),
+            ));
+        }
+        if action != Action::Set {
+            return Err((
+                "`use_aead` only means anything with `\"action\": \"set\"`: a rename moves a \
+                 name and a remove drops a row, and neither touches the channel's cipher"
+                    .into(),
+                Some("bad_request"),
+            ));
+        }
+    }
     match action {
         Action::Set => {
             if req.new_name.is_some() {
@@ -550,6 +584,7 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
         name,
         new_name,
         key,
+        use_aead,
     })
 }
 
@@ -890,13 +925,30 @@ fn rewrite_mt(
                         ));
                     }
                     put_str(channel_table(doc), "psk_b64", &key.value);
+                    // Gap 10: the flag the operator asked for, or left alone.
+                    // `put_bool` writes `use_aead = true|false` and removes the
+                    // key on an absent request, so a plain rekey of a CTR
+                    // channel never invents `use_aead = false` into a file the
+                    // operator has not read.
+                    if let Some(v) = plan.use_aead {
+                        put_bool(channel_table(doc), "use_aead", v);
+                    }
                     Ok(moved())
                 }
-                None => Ok(Outcome::Append(format!(
-                    "[channel]\nname = {}\npsk_b64 = {}\n",
-                    quoted(&plan.name),
-                    quoted(&key.value)
-                ))),
+                None => {
+                    // A new `[channel]` block: same shape `[channel]` has in a
+                    // file, with the AEAD flag only when it was asked for.
+                    let mut text = format!(
+                        "[channel]\nname = {}\npsk_b64 = {}",
+                        quoted(&plan.name),
+                        quoted(&key.value)
+                    );
+                    if let Some(v) = plan.use_aead {
+                        text.push_str(&format!("\nuse_aead = {v}"));
+                    }
+                    text.push('\n');
+                    Ok(Outcome::Append(text))
+                }
             }
         }
         Action::Rename | Action::Remove => {
@@ -1134,6 +1186,17 @@ fn put_str(table: &mut Table, key: &str, value: &str) {
     if let Some(Item::Value(old)) = table.get_mut(key) {
         // Whatever stood there (a string, or a key written as a number), the new
         // value wears its clothes: the line is the same line.
+        *new.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, Item::Value(new));
+}
+
+/// A boolean scalar, written the way a `[channel]` flag is read back:
+/// `use_aead = true`. Keeps an existing line's decor like [`put_str`] does, so
+/// the value changes and the file does not.
+fn put_bool(table: &mut Table, key: &str, value: bool) {
+    let mut new = toml_edit::Value::from(value);
+    if let Some(Item::Value(old)) = table.get_mut(key) {
         *new.decor_mut() = old.decor().clone();
     }
     table.insert(key, Item::Value(new));
@@ -3181,5 +3244,69 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         );
         assert!(v["data"]["new_toml"].is_string());
         assert_ne!(before, run.bytes(), "the name line moved");
+    }
+
+    /// Gap 10's write half: `use_aead` rides the `set` action and lands in the
+    /// `[channel]` block as one line, and the row the answer echoes carries the
+    /// flag so the editor can show it back. Meshtastic only — MeshCore has no
+    /// AEAD channel, so asking for one there is a refusal, not a silent write.
+    #[tokio::test]
+    async fn a_use_aead_flag_is_written_and_read_back() {
+        let run = Run::new(MT);
+        let before = run.text();
+        assert!(!before.contains("use_aead"), "the fixture has no flag");
+        let (status, v, raw) = post(
+            run.api(),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"secret_b64": KEY32, "use_aead": true}),
+            ),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["channel"]["use_aead"], true, "{v}");
+        // The file now says it — and says it exactly once, on the channel.
+        let after = run.text();
+        assert_eq!(
+            after.matches("use_aead").count(),
+            1,
+            "one flag, one line:\n{after}"
+        );
+        assert!(after.contains("use_aead = true"));
+        assert_no_key(&raw, KEY32, &decode(KEY32));
+
+        // A pure rekey with no flag leaves it alone: the operator's file is not
+        // silently rewritten by a key-only write.
+        let (status, v, _) = post(
+            run.api(),
+            &body("meshtastic", "dmb", json!({"secret_b64": KEY32})),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["data"]["channel"]["use_aead"], true,
+            "an absent flag on a rekey keeps what the file said"
+        );
+
+        // MeshCore has no AEAD channel: the flag is refused, and the file does
+        // not move.
+        let mc = Run::new(MC);
+        let before = mc.text();
+        let (status, v, _) = post(
+            mc.api(),
+            &body(
+                "meshcore",
+                "dmb",
+                json!({"secret_b64": KEY32, "use_aead": true}),
+            ),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("use_aead"), "{v}");
+        assert_eq!(mc.text(), before, "a refused body writes nothing");
     }
 }

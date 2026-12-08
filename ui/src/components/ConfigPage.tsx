@@ -31,7 +31,16 @@ interface EffectivePlan {
   /** The shared row type, not a local copy: `hash` is null exactly when the key
    * does not decode, and a page that re-declared the shape would print "null". */
   channels: ChannelRow[];
-  mc_relay: { enabled: boolean; same_slot: boolean; contention: boolean; max_hops: number; path_hash: string | null };
+  mc_relay: {
+    enabled: boolean;
+    same_slot: boolean;
+    contention: boolean;
+    max_hops: number;
+    path_hash: string | null;
+    /** Gap 11: the scopes this node will forward, as hex pairs. Empty is a
+     * real answer — no scoped flood is relayed — so it prints "none". */
+    transport_codes: string[];
+  };
   mc_advertise: { enabled: boolean; name: string | null; type: string; interval_s: number; slot: string | null; key: string | null };
   bridge: { enabled: boolean; mt_shift: boolean; mt_require_channel: boolean; mc_shift: boolean };
   state_path: string;
@@ -205,7 +214,15 @@ export function ConfigPage() {
           mono
         />
         <Row k="Channels" v={eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash ?? "unreadable"}`).join(" · ") : "none"} mono />
-        <Row k="MeshCore relay" v={eff.mc_relay.enabled ? `on · ${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${eff.mc_relay.contention ? "on" : "off"} · path ${eff.mc_relay.path_hash ?? "unset"}` : "off"} mono />
+        <Row
+          k="MeshCore relay"
+          v={
+            eff.mc_relay.enabled
+              ? `on · ${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${eff.mc_relay.contention ? "on" : "off"} · path ${eff.mc_relay.path_hash ?? "unset"} · scopes ${eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "none"}`
+              : "off"
+          }
+          mono
+        />
         <Row k="MeshCore advert" v={eff.mc_advertise.enabled ? `${eff.mc_advertise.name ?? "?"} (${eff.mc_advertise.type}) every ${eff.mc_advertise.interval_s} s` : "off"} mono />
         {eff.fabric ? (
           <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
