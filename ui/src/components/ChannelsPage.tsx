@@ -1194,7 +1194,8 @@ function KeyDialog({
   error: string | null;
   busy: boolean;
   /** Gap 10: what the row's file entry currently says, so the box opens on the
-   * truth rather than a guess. Undefined for a row this daemon never wrote. */
+   * truth rather than a guess. A Meshtastic row always carries a `bool` (the
+   * file's `#[serde(default)]`), so this is `undefined` only for MeshCore. */
   aead?: boolean;
   /** False for MeshCore, which has no AEAD channel: the box would be a lie. */
   hasAead: boolean;
@@ -1224,7 +1225,10 @@ function KeyDialog({
           const v = trimmed;
           if (!v || busy) return;
           setValue("");
-          onSubmit(v, hasAead ? useAead : undefined);
+          // Send the flag only when the operator moved it: a plain rekey of a
+          // file that states nothing must not invent `use_aead = false` into
+          // text nobody has read (the backend leaves an absent flag alone).
+          onSubmit(v, hasAead && useAead !== !!aead ? useAead : undefined);
         }}
       >
         <label className="field">

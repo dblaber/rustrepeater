@@ -1296,6 +1296,22 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "cad": {"type": "object"},
                     "channels": {"type": "array", "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "What the run armed, including the explicit built-in `LongFast` row (`builtin: true`, `index: -1`) when `[relay] default_channel` arms it. A channel write answers `restart_required` and changes the file, so the file rows here are the table being replaced."},
                     "channels_file": {"type": ["array", "null"], "items": {"$ref": "#/components/schemas/ChannelRow"}, "description": "The same public facts read from the file on disk — the editor's view, because a key edit is a file write. Deliberately file-only: the built-in `LongFast` row is filtered out because no editor can address it. Null when this run has no config file (or it no longer parses)."},
+                    "mc_relay": {
+                        "type": "object",
+                        "description": "The `[mc_relay]` table as the run reads it, including the **transport scopes** it will forward. An empty `transport_codes` is the honest answer 'no scoped flood is relayed' — served as `[]`, never omitted, because a page that cannot see the table cannot tell *none declared* from *the field does not exist*.",
+                        "properties": {
+                            "enabled": {"type": "boolean"},
+                            "same_slot": {"type": "boolean"},
+                            "contention": {"type": "boolean"},
+                            "max_hops": {"type": "integer"},
+                            "path_hash": {"type": ["string", "null"], "description": "Our stamp, or `auto` when derived from the `[mc_advertise]` identity."},
+                            "transport_codes": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Read-only here: one `\"0x<hi>:0x<lo>\"` per code pair the operator declared in `[mc_relay] transport_codes` (`MyMesh::allowPacketForward`, `simple_repeater/MyMesh.cpp:436-442`). A transport-scoped flood whose codes are not listed is refused forwarding, so this list is the whole policy. There is no endpoint that accepts this spelling for a write — it is set through `POST /api/config/apply` (pasted TOML) or a hand edit."
+                            }
+                        }
+                    },
                     "default_channel": {
                         "$ref": "#/components/schemas/DefaultChannel",
                         "description": "The published default key of each airframe, served **beside** `channels` and switched by `[relay] default_channel`, not by a channel write. The unnamed Meshtastic default (`02`) and MeshCore `Public` are RX-only; Meshtastic's explicit TX row is the separate built-in `LongFast` row in `channels`."
@@ -1349,7 +1365,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                         }
                     },
                     "is_tx_default": {"type": "boolean", "description": "The entry a send signs with: Meshtastic's configured `[channel]`, or `mc_channels[0]` — a fact about file order, not a setting. The built-in `LongFast` row is `false`."},
-                    "builtin": {"type": "boolean", "description": "`true` for firmware's explicit public `LongFast` TX row: a channel no editor can write, listed only while `[relay] default_channel` arms it. Absent (or `false`) for every file row."}
+                    "builtin": {"type": "boolean", "description": "`true` for firmware's explicit public `LongFast` TX row: a channel no editor can write, listed only while `[relay] default_channel` arms it. Absent (or `false`) for every file row."},
+                    "use_aead": {"type": "boolean", "description": "Meshtastic file rows only: the channel is AES-CCM rather than AES-CTR (`fw:src/mesh/Channels.cpp:57`). It moves two things a reader must not confuse — `hash` is then the CTR hash XORed with `0xAE`, and the body is not the CTR keystream — which is why it is served rather than inferred. A MeshCore row never carries it."}
                 }
             }
     });

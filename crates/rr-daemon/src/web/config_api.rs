@@ -1551,6 +1551,75 @@ password_env = "RR_MQTT_PW"
         assert_eq!(hex_or_auto("not-a-byte"), "not-a-byte");
     }
 
+    /// Gap 11's read half: the scope table round-trips from the file's own
+    /// `transport_codes = [[0x1234, 0x5678]]` into the view as hex pairs, an
+    /// empty table is served as `[]` rather than hidden, and the pair the view
+    /// names is the pair [`McRelay::transport_allowed`] admits — the view is
+    /// the engine's table, not a second opinion about it.
+    #[test]
+    fn the_transport_scope_view_round_trips_the_file_and_the_gate() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mc_relay]
+enabled = true
+path_hash = "0x7d1b09"
+transport_codes = [[0x1234, 0x5678]]
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let v = summary(&cfg);
+        assert_eq!(
+            v["mc_relay"]["transport_codes"],
+            json!(["0x1234:0x5678"]),
+            "the view names the declared scope as a hex pair"
+        );
+        // The view is the gate's own table: the pair it names is relayable, and
+        // a pair sharing neither half is not.
+        assert!(cfg.mc_relay.transport_allowed(Some([0x1234, 0x5678])));
+        assert!(
+            !cfg.mc_relay.transport_allowed(Some([0x1234, 0x9999])),
+            "half a match is not a scope"
+        );
+        // An empty table is a real answer, served as `[]` — never null, never
+        // absent, because a page that cannot see the table cannot tell "none
+        // declared" from "the field does not exist".
+        let bare: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+"#,
+        )
+        .expect("parses");
+        let v = summary(&bare);
+        assert_eq!(
+            v["mc_relay"]["transport_codes"],
+            json!([]),
+            "an empty table is served as an empty array"
+        );
+        assert!(
+            !bare.mc_relay.transport_allowed(Some([0x1234, 0x5678])),
+            "and the default admits no scoped flood"
+        );
+    }
+
     #[test]
     fn a_json_envelope_and_a_raw_body_are_the_same_request() {
         assert_eq!(
