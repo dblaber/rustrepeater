@@ -297,14 +297,19 @@ pub(crate) fn offer_trace(
     // the relay rewrite uses, so a target's answer and a repeater's rewrite are
     // the same shape on the wire.
     let data = mtc::data_with_payload(opened, &encode_route_discovery(&reply))?;
+    // `getHopLimitForResponse(to)` is what every answer firmware sends uses
+    // (`MeshModule.cpp:269`), traces included: the reply may return by a
+    // different route, so it gets `hopsUsed + 2` capped at the configured limit
+    // — and a request that asked for a local-only frame gets 0, not 1.
+    let hop = hop_limit_for_response(h.hop_start, h.hop_limit, crate::nodeinfo::HOP_LIMIT);
     let header = rr_meshtastic::RadioHeader {
         to: h.from,
         from: me,
         // A fresh packet id: firmware answers a trace with a new one, and a
         // reused id is a frame the client's dupe table drops.
         id,
-        hop_limit: h.hop_start.max(1),
-        hop_start: h.hop_start.max(1),
+        hop_limit: hop,
+        hop_start: hop,
         channel_hash: h.channel_hash,
         next_hop: 0,
         relay_node: me as u8,
