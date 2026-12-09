@@ -37,6 +37,10 @@
 .intv-sum:hover { color: var(--text); }
 .intv-sum svg { flex: 0 0 auto; }
 
+/* The noun the cadence belongs to ("advert every 12 h"). Stronger than the
+   qualifier: a closed picker is the only chance this control has to say what it
+   edits, so the word that names it must not read as decoration. */
+.intv-n { color: var(--muted); font-weight: 600; }
 /* The value is the fact this row exists to carry, so it is the only thing on it
    at full weight; `every` is the sentence, `period()` the number. */
 .intv-k { color: var(--dim); }

@@ -145,14 +145,19 @@ export function Dashboard() {
         }}
       />
 
-      {/* Only when the run publishes one: a card for an off table would be a
-          control whose whole content is "off", and the identity card already
-          says when its frames are scheduled. */}
-      {data.identity?.position ? (
+      {/* One broadcast table, armed or not. The gate used to be
+          `data.identity?.position`, which is the **armed** schedule — so a file
+          with no `[position]`, or one that is disabled, got no card, and the card
+          is the only surface that can write that table. The control that enables a
+          feature must not be gated on the feature already being on. What is left
+          here is the honest case for hiding it: a daemon that answers neither half
+          of the table at all, which is a daemon older than the view — and the row
+          heading moves with the card so it never dangles over nothing. */}
+      {data.identity?.position || effective?.position_file || effective?.position ? (
         <>
           <Row label="Fixed position" hint="where this radio says it is, and how often" />
           <PositionCard
-            position={data.identity.position}
+            position={data.identity?.position}
             effective={effective}
             monitor={data.monitor}
             now={clock}

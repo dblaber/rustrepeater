@@ -1095,6 +1095,26 @@ real screen at 900 px:
   is `flex: 1 1 26rem` and `.page-head .sub .mono` is `white-space: nowrap`, because
   a control cluster on the right otherwise squeezed `05:10 PM` into an orphaned
   "PM" line and pushed the Help pill onto a third row.
+- **A closed disclosure's summary must name what it edits, and a control to
+  change a setting must never be gated on that setting already being on.** The
+  operator's "is it possible to change broadcast/advert and position from ui? I
+  can't find it" had two causes, neither of them a missing feature — all three
+  tables already had `POST /api/config/{adverts,nodeinfo,position}` and an
+  `IntervalPicker`. (a) `Dashboard.tsx` gated `PositionCard` on
+  `data.identity?.position`, which is the **armed** schedule, so a file with no
+  `[position]` (or `enabled = false`) got no card, and that card is the only
+  surface that writes the table: the door to the feature was locked from inside
+  it. It now shows whenever the daemon answers either half of the table, and the
+  row heading moves with it so it never dangles over a `null` card — with the
+  card unarmed, the `sent` chip became an empty padded box because only its
+  *content* was conditional, not the chip. (b) Every picker's `<summary>` read
+  "every 12 h" with no noun, so three closed pickers looked identical;
+  `IntervalPicker` now prints `advert`/`nodeinfo`/`position` first, derived from
+  the `table` prop it was already given rather than a new prop a caller can lie
+  with. And `/config`, the page an operator reads while looking for "advert",
+  printed one read-only `MeshCore advert …` number with no pointer: it is now one
+  `Broadcasts` row covering all three tables plus a `btn sm ghost` to the page
+  that writes them.
 **The phone shell and the PWA landed 2026-12-03 (operator ask).** The wrapped rail
 of eleven 44 px nav pills under 760 px is gone: that width now gets a **phone
 shape**, behind one shell table (`ui/src/nav.ts` — `label` for the sidebar,

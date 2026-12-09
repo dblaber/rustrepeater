@@ -204,13 +204,13 @@ export function PositionCard({
               slot <b>{position.slot}</b>
             </span>
           ) : null}
-          <span className="chip">
-            {position?.sent != null ? (
-              <>
-                sent <b>{position.sent.toLocaleString()}</b>
-              </>
-            ) : null}
-          </span>
+          {/* The chip is conditional, not its content: with the card now showing
+              an unarmed table, an inner ternary would paint an empty padded box. */}
+          {position?.sent != null ? (
+            <span className="chip">
+              sent <b>{position.sent.toLocaleString()}</b>
+            </span>
+          ) : null}
           {/* Two reads of one clock, like the identity halves: when the last
               frame really left, and when the next is due. `last_epoch` is null
               only before the first send or on a file from before the field was

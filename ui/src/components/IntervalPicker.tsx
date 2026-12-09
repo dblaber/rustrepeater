@@ -44,6 +44,15 @@ const OFFERED_S: { s: number; label: string }[] = [
   { s: 7 * 24 * 3600, label: "weekly" },
 ];
 
+/** The word each table's cadence is about, for its summary. The keys are the
+ * `table` spellings the routes take and the notices print, so one string serves
+ * both. */
+const NOUNS: Record<string, string> = {
+  "[mc_advertise]": "advert",
+  "[nodeinfo]": "nodeinfo",
+  "[position]": "position",
+};
+
 export interface IntervalPickerProps {
   /** The interval the **file** arms — what this control edits. Null when the
    * daemon answered no table at all, which is an older daemon, not a zero. */
@@ -110,6 +119,12 @@ export function IntervalPicker({
   const unchanged = fileInterval !== null && valid && typed === fileInterval;
   const willRise = !!(floor_s && valid && typed < floor_s);
   const shown = fileInterval ?? runningInterval ?? null;
+  // What this cadence controls, in the summary. A closed `<details>` shows only
+  // its summary, and "every 12 h" with no noun is how the operator ended up
+  // asking where the advert setting is: three identical-looking chips, none of
+  // them saying *advert*. Derived from `table` rather than passed in, so a caller
+  // cannot add a picker whose summary disagrees with its own `table`.
+  const noun = NOUNS[table] ?? table;
 
   return (
     <details
@@ -126,6 +141,7 @@ export function IntervalPicker({
         }
       >
         <Clock size={12} aria-hidden="true" />
+        <span className="intv-n">{noun}</span>
         <span className="intv-k">every</span>
         <b className="intv-v">{shown === null ? "not reported" : period(shown)}</b>
       </summary>

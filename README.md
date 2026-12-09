@@ -695,6 +695,14 @@ refusing it) and the 30-day ceiling are unchanged, and
 `GET /api/config/effective` serves each table's `interval_min_s` / `interval_max_s`
 / `interval_default_s` so an editor cannot offer a value the route refuses.
 
+Where to change them from a browser: the **Overview** page, on the configured
+identity card (the MeshCore and Meshtastic halves) and the fixed-position card
+below it. Each cadence is a collapsed picker whose summary says `advert`,
+`nodeinfo` or `position` followed by the interval it will write. The position card
+shows even when `[position]` is absent or switched off, because it is the surface
+that creates and arms that table; `/config` prints all three cadences as one
+`Broadcasts` row and links there.
+
 `POST /api/config/adverts` and `POST /api/config/nodeinfo` are the dashboard's
 half of that, and one route is the other one's guard: with
 `[mc_relay] path_hash = "auto"` the relay's flood-path stamp *is* the advertising

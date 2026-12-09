@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, ApiError, type ChannelRow } from "../api";
+import { get, post, ApiError, type ChannelRow, type McAdvertiseView, type NodeInfoView, type PositionFileView } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
+import { useRoute } from "../router";
 import { MqttPanel } from "./MqttPanel";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
@@ -42,7 +43,13 @@ interface EffectivePlan {
      * real answer — no scoped flood is relayed — so it prints "none". */
     transport_codes: string[];
   };
-  mc_advertise: { enabled: boolean; name: string | null; type: string; interval_s: number; slot: string | null; key: string | null };
+  /** The shared view types, not local copies — same reason as `channels` above,
+   * and the reason the three cadences below can name the values the picker on
+   * Overview writes: `interval_min_s`/`max_s`/`default_s` and the stationary
+   * `interval_floor_s` are on them, and a local shape would drop them. */
+  mc_advertise: McAdvertiseView;
+  nodeinfo?: NodeInfoView | null;
+  position?: PositionFileView | null;
   bridge: { enabled: boolean; mt_shift: boolean; mt_require_channel: boolean; mc_shift: boolean };
   state_path: string;
   server_port: number;
@@ -120,6 +127,7 @@ function Row({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boolean }) 
 
 export function ConfigPage() {
   const credential = useAuth().version();
+  const { navigate } = useRoute();
   const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config"), 5000, [credential]);
   const [editor, setEditor] = useState("");
   const [result, setResult] = useState<{ kind: "idle" | "ok" | "err"; title: string; msg?: string; warnings?: string[] }>({ kind: "idle", title: "" });
@@ -247,7 +255,40 @@ export function ConfigPage() {
           }
           mono
         />
-        <Row k="MeshCore advert" v={eff.mc_advertise.enabled ? `${eff.mc_advertise.name ?? "?"} (${eff.mc_advertise.type}) every ${eff.mc_advertise.interval_s} s` : "off"} mono />
+        {/* All three scheduled broadcasts in one row, plus where they are
+            actually written. These are the values this section always reports —
+            the plan the run started with — and the cadences are now editable, so
+            a number with no pointer is why the edit was hard to find: the pickers
+            that carry each route's own min/max/default live on the Overview
+            identity and position cards, and a pending write shows up here only
+            after the restart the write answers. */}
+        <Row
+          k="Broadcasts"
+          v={
+            <>
+              {eff.mc_advertise.enabled
+                ? `advert ${eff.mc_advertise.name ?? "?"} every ${eff.mc_advertise.interval_s} s`
+                : "advert off"}{" "}
+              ·{" "}
+              {eff.nodeinfo?.enabled
+                ? `nodeinfo every ${eff.nodeinfo.interval_s} s`
+                : "nodeinfo off"}{" "}
+              ·{" "}
+              {eff.position?.enabled
+                ? `position every ${eff.position.interval_s} s`
+                : "position off"}{" "}
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => navigate("/")}
+                title="the identity and fixed-position cards on Overview write these three tables"
+              >
+                edit on Overview
+              </button>
+            </>
+          }
+          mono
+        />
         {eff.fabric ? (
           <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
         ) : null}
