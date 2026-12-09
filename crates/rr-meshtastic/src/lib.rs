@@ -103,10 +103,15 @@ pub mod meshtastic {
     pub enum Verdict {
         /// Retransmit: decrement hop_limit, stamp relay_node with `self_id`.
         Relay,
-        /// Originator of this packet, or hop_limit exhausted, or unicast we
-        /// are not the next hop for: stay silent.
+        /// Originator of this packet, or addressed to us, or hop_limit
+        /// exhausted, or a directed request naming another next hop: stay silent.
         Skip,
     }
+
+    /// `NODENUM_BROADCAST_NO_LORA`: local-delivery-only. Firmware leaves
+    /// `perhapsRebroadcast` before any relay rule for this destination
+    /// (`fw:src/mesh/NextHopRouter.cpp:261-262`), so it never goes back on air.
+    pub const BROADCAST_NO_LORA: u32 = 1;
 
     pub fn rebroadcast_verdict(h: &RadioHeader, self_id: Option<u32>) -> Verdict {
         // Firmware drops senderless frames at the RX edge: "altered packet
@@ -117,9 +122,28 @@ pub mod meshtastic {
         if h.from == 0 || h.from == BROADCAST {
             return Verdict::Skip;
         }
-        // Firmware (NextHopRouter::perhapsRebroadcast) ignores id-0 packets
-        // entirely — including the broadcast case — and so do we.
-        if h.id == 0 || Some(h.from) == self_id || !h.is_broadcast() || h.hop_limit == 0 {
+        // Firmware ignores id-0 packets entirely (NextHopRouter::perhapsRebroadcast).
+        // `to == 1` needs naming here because it is no longer caught by the
+        // broadcast test: with unicasts relayed, that local-only destination
+        // would otherwise reach the air.
+        if h.id == 0 || h.hop_limit == 0 || h.to == BROADCAST_NO_LORA {
+            return Verdict::Skip;
+        }
+        // `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) —
+        // and note what that condition does **not** contain: a broadcast test.
+        // A repeater relays a unicast, and that is the only way a traceroute
+        // travels at all: `TraceRouteModule::launch` sends the request to
+        // `p->to = node` and `setReplyTo` sends the answer to
+        // `p->to = getFrom(&to)`, so **both legs are unicast**
+        // (`fw:src/modules/TraceRouteModule.cpp:735`, `fw:src/mesh/MeshModule.cpp:268`).
+        // Requiring `is_broadcast()` here — which this function did until
+        // 2026-12-09 — declines every private message and every traceroute on
+        // the net. The capture that found it (malla 4472551-4472553, 2026-12-09
+        // 00:53:39Z) is a RR→🦊 trace whose request was re-sent by two other
+        // repeaters (route `[dmbs]` then `[dmbs, csbot]`, one packet id) before
+        // the target answered, so a relay that skips unicasts cannot carry a
+        // trace in either direction.
+        if Some(h.to) == self_id || Some(h.from) == self_id {
             Verdict::Skip
         } else {
             Verdict::Relay
@@ -199,13 +223,26 @@ pub mod meshtastic {
             assert_eq!(rebroadcast_verdict(&h, Some(h.from)), Verdict::Skip);
             h.hop_limit = 0;
             assert_eq!(rebroadcast_verdict(&h, None), Verdict::Skip);
+            // A unicast is relayed: firmware's rule is `!isToUs(p) &&
+            // !isFromUs(p)` with **no** broadcast test
+            // (`fw:src/mesh/NextHopRouter.cpp:266`), and a traceroute is unicast
+            // on both legs (`TraceRouteModule.cpp:735`, `MeshModule.cpp:268`).
+            // `to` only stops us when it is *us*.
             let mut u = sample();
             u.to = 0x42;
-            assert_eq!(rebroadcast_verdict(&u, None), Verdict::Skip);
-            // Firmware ignores id-0 broadcasts (NextHopRouter::perhapsRebroadcast).
+            assert_eq!(rebroadcast_verdict(&u, None), Verdict::Relay);
+            assert_eq!(rebroadcast_verdict(&u, Some(0x42)), Verdict::Skip);
+            // Firmware ignores id-0 packets (NextHopRouter::perhapsRebroadcast).
             let mut zero = sample();
             zero.id = 0;
             assert_eq!(rebroadcast_verdict(&zero, None), Verdict::Skip);
+            // `NODENUM_BROADCAST_NO_LORA` is local-delivery-only and returns
+            // from `perhapsRebroadcast` early (`NextHopRouter.cpp:261-262`).
+            // Harmless while a unicast was skipped outright; the one id that a
+            // relayed-unicast rule would otherwise put back on the air.
+            let mut nolo = sample();
+            nolo.to = BROADCAST_NO_LORA;
+            assert_eq!(rebroadcast_verdict(&nolo, None), Verdict::Skip);
         }
 
         #[test]
@@ -592,6 +629,55 @@ pub mod meshtastic {
                 }
             }
             out.extend_from_slice(payload);
+            out
+        }
+
+        /// A `Data` message that **answers** one: `portnum`, `payload`,
+        /// `request_id` (field 6, `FIXED32` — `mesh.pb.h:2627`) and an explicit
+        /// `bitfield`, and nothing else.
+        ///
+        /// This is the envelope `allocDataProtobuf` + `setReplyTo` put on the
+        /// wire: `fw:src/mesh/ProtobufModule.h:43-55` builds a *fresh* packet
+        /// from `allocForSending` (packet-pool zeroed, `fw:src/mesh/Router.cpp:372-386`),
+        /// and `fw:src/mesh/MeshModule.cpp:264-278` then sets `to`, `channel`,
+        /// `hop_limit`, `want_ack` and `decoded.request_id`. It is deliberately
+        /// **not** a copy of the request's fields, and that difference is what
+        /// the 2026-12-09 capture made visible: an answer that inherits the
+        /// request's `want_response` and `dest` and omits `request_id` is
+        /// wire-indistinguishable from a *new* request, so the node that was
+        /// asked answers the answer. The reference reply in that capture
+        /// (malla 4472553, from a real node) reads
+        /// `request_id: 4219615896, bitfield: 1` and sets neither
+        /// `want_response` nor `dest`.
+        ///
+        /// `bitfield` is written explicitly, because `has_bitfield` is set for
+        /// every packet firmware originates (`fw:src/mesh/Router.cpp:1236-1239`):
+        /// bit 0 `ok_to_mqtt` as the caller decides, bit 1 mirroring
+        /// `want_response` — which for an answer is clear, so an answer reads
+        /// `bitfield: 1` where ok_to_mqtt is on and `0` where it is not.
+        /// `dest`/`source` stay absent, as firmware leaves them for a
+        /// self-originated packet.
+        pub fn data_reply(
+            portnum: u32,
+            payload: &[u8],
+            request_id: u32,
+            ok_to_mqtt: bool,
+        ) -> Vec<u8> {
+            let mut out = data_packet(portnum as u16, payload);
+            // Field 6, wire type 5 (fixed32): tag 0x35.
+            out.push(0x35);
+            out.extend_from_slice(&request_id.to_le_bytes());
+            // Field 9, wire type 0 (varint), present even when zero: tag 0x48.
+            out.push(0x48);
+            let mut v = u64::from(u32::from(ok_to_mqtt));
+            loop {
+                let b = u8::try_from(v & 0x7f).unwrap();
+                v >>= 7;
+                out.push(b | if v != 0 { 0x80 } else { 0 });
+                if v == 0 {
+                    break;
+                }
+            }
             out
         }
 

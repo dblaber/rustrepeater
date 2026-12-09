@@ -3484,33 +3484,37 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
             // frame on (gaps 27/28), which a target cannot do. Answered before
             // the relay below, because a trace request is also a frame we could
             // forward.
-            if let (Some(bits), Some((key, opened)), Some(rd_payload)) = (
+            if let (Some(bits), Some((key, _)), Some(rd_payload)) = (
                 bits.as_ref(),
                 opened_key.zip(decoded_data.as_deref()),
                 decoded_bytes.as_deref(),
             ) {
                 // `decoded_bytes` is the port's own payload (the
-                // `RouteDiscovery`); `opened` is the whole `Data`, which is
-                // what a rewrite rebuilds around.
+                // `RouteDiscovery`). The `Data` envelope is **not** passed: an
+                // answer is built fresh, so nothing from the request but its
+                // payload and its packet id can reach the wire.
                 if crate::responder::offer_trace(
                     cfg,
                     run,
                     slot,
                     &h,
                     key.psk.as_slice(),
-                    opened,
                     rd_payload,
                     snr4,
                     bits,
                 )
                 .is_some()
                 {
+                    // The id this answer answers is the request's **packet
+                    // id**: `request_id` is absent on a request (that absence is
+                    // what makes it one), so printing `bits.request_id` would
+                    // say `None` beside a reply that carries a real value.
                     emit(
                         sink,
                         "tx-mt",
                         format!(
-                            "    trace reply -> {:08X} request_id={:02?} slot {}",
-                            h.from, bits.request_id, slot_def.name
+                            "    trace reply -> {:08X} request_id={:08X} slot {}",
+                            h.from, h.id, slot_def.name
                         ),
                     );
                 }
@@ -9404,6 +9408,162 @@ path = "{state_s}"
         std::fs::remove_file(&state).ok();
     }
 
+    /// The 2026-12-09 operator report ("I was able to see the tr message go out,
+    /// and come back, but it looks like rustrepeater can't handle it"), and the
+    /// reason it was true: **a traceroute is unicast in both directions** —
+    /// `TraceRouteModule::launch` sends `p->to = node` and `setReplyTo` sends
+    /// `p->to = getFrom(&to)` — while `rebroadcast_verdict` required
+    /// `is_broadcast()`. Every trace on the net was counted `skip`ped by us in
+    /// both directions, however correct the rewrite was. The capture that proves
+    /// other repeaters do relay it (malla 4472551 and 4472552: one packet id,
+    /// `route` grown `[dmbs]` → `[dmbs, csbot]`, `to = 🦊` on both) is the
+    /// behaviour this test grades us against.
+    #[test]
+    fn a_unicast_trace_for_another_node_is_relayed_not_skipped() {
+        use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+
+        let dir = std::env::temp_dir();
+        let tag = "rr-trace-unicast";
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-unicast"
+node_id = "0badf00d"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[channel]
+name = "dmb"
+psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 4000
+
+[relay]
+backoff_ms = 0
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let psk = cfg.mt_keyring().expect("the dmb row")[0].psk.clone();
+        let me = cfg.node_id().expect("our id");
+        // The destination is a **third** node: neither us nor the sender.
+        // Firmware relays that (`!isToUs(p) && !isFromUs(p)`,
+        // `NextHopRouter.cpp:266`); the rule this test replaced did not.
+        let target = 0x05EF_4E9D;
+        let peer = 0x9D21_1C4E;
+        assert_ne!(target, me);
+        assert_ne!(peer, me);
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let h = RadioHeader {
+            to: target,
+            from: peer,
+            id: 0xFB82_3A98,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: 0x6B,
+            want_ack: true,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0x4E,
+        };
+        let req = rr_meshtastic::ports::RouteDiscovery {
+            route: vec![0x8273_4654],
+            snr_towards: vec![24, 35],
+            ..Default::default()
+        };
+        // A request's `Data`: portnum 70, the route collected so far, and
+        // `want_response` (field 3) — what `launch` sets and `setReplyTo` clears.
+        let mut data = rr_meshtastic::crypto::data_packet(
+            PORT_TRACEROUTE as u16,
+            &encode_route_discovery(&req),
+        );
+        data.extend_from_slice(&[0x18, 0x01]);
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(&rr_meshtastic::crypto::encrypt_channel(
+            &psk, h.from, h.id, &data,
+        ));
+        assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+
+        let read = |f: &[u8]| -> Option<rr_meshtastic::ports::RouteDiscovery> {
+            let d =
+                rr_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, f.get(HEADER_LEN..)?);
+            let (port, p) = rr_meshtastic::crypto::data_decode(&d)?;
+            (port == PORT_TRACEROUTE).then(|| decode_route_discovery(&p))?
+        };
+        let aired = until(|| {
+            air.aired(0)
+                .iter()
+                .any(|f| read(f).is_some_and(|rd| rd.route.len() > req.route.len()))
+        });
+        assert!(
+            aired,
+            "a unicast trace we are not the target of drew no copy at all: the \
+             flood-only relay rule is back (rx={}, aired={})",
+            air.rx_count(0),
+            air.aired(0).len(),
+        );
+        // A relay **forwards**: the copy still carries the requester's address
+        // pair and one fewer hop. (Answering instead is what a node addressed as
+        // `to` does, and that path is graded by the reply test.)
+        let copy = air
+            .aired(0)
+            .iter()
+            .find_map(|f| {
+                RadioHeader::decode(f).filter(|x| x.id == h.id && x.hop_limit < h.hop_limit)
+            })
+            .expect("no hop-decremented copy of the request aired");
+        assert_eq!(copy.to, target, "a relay forwards, it does not answer");
+        assert_eq!(copy.from, peer, "a relay never rewrites the sender");
+        assert_eq!(copy.hop_limit, h.hop_limit - 1, "one hop spent on us");
+        let rd = air
+            .aired(0)
+            .iter()
+            .find_map(|f| read(f))
+            .expect("the copy carries a readable RouteDiscovery");
+        assert_eq!(
+            rd.route.first(),
+            Some(&0x8273_4654),
+            "the peer's hop survived"
+        );
+        assert_eq!(
+            rd.route.last(),
+            Some(&me),
+            "our node number closes the path, the way every firmware repeater's does"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        std::fs::remove_file(&state).ok();
+    }
+
     /// Gap 28 through the **scan loop**: a direct TRACE whose collected path
     /// names us arrives on the simulated board and leaves with our level
     /// appended — where before it was dropped at the flood-only gate and the
@@ -10024,7 +10184,34 @@ path = "{state_s}"
         // Decrypt it as the client does: our key, nonce from (me, id).
         let id = u32::from_le_bytes([got[8], got[9], got[10], got[11]]);
         let opened = rr_meshtastic::crypto::encrypt_channel(&psk, me, id, &got[HEADER_LEN..]);
-        let _ = rr_meshtastic::crypto::data_request(&opened).expect("a Data");
+        let bits = rr_meshtastic::crypto::data_request(&opened).expect("a Data");
+        // The **envelope**, not only the payload. An answer that inherits the
+        // request's `want_response`/`dest` and omits `request_id` still decodes
+        // to a fine `RouteDiscovery` — and is a *new request* as far as firmware
+        // is concerned, because `Router::handleReceived` re-derives
+        // `want_response` from the bitfield (`fw:src/mesh/Router.cpp:1088`): the
+        // node we answered would answer our answer. `setReplyTo` touches
+        // `request_id` and nothing else in the message
+        // (`fw:src/mesh/MeshModule.cpp:264-278`), and 🦊's reply in the 2026-12-09
+        // capture (malla 4472553, a trace between two other nodes) is the
+        // reference shape: `request_id` set, `bitfield: 1`, neither
+        // `want_response` nor `dest`.
+        assert_eq!(
+            bits.request_id,
+            Some(packet_id),
+            "an answer names the request it answers, or the requester cannot pair them"
+        );
+        assert!(
+            !bits.want_response,
+            "an answer asks nothing back, or the far side replies to it"
+        );
+        assert_eq!(bits.dest, None, "a reply is not the request's `dest`");
+        assert_eq!(
+            bits.bitfield,
+            Some(0),
+            "`bitfield` is present on everything we originate, with bit 1 (want_response) clear"
+        );
+        assert_eq!(bits.portnum, PORT_TRACEROUTE, "the port did not move");
         let (_, payload) = rr_meshtastic::crypto::data_decode(&opened).expect("decrypted");
         let reply = rr_meshtastic::ports::decode_route_discovery(&payload)
             .expect("the answer carries a RouteDiscovery");

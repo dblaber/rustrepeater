@@ -269,7 +269,6 @@ pub(crate) fn offer_trace(
     slot: usize,
     h: &rr_meshtastic::RadioHeader,
     psk: &[u8],
-    opened: &[u8],
     payload: &[u8],
     snr4: Option<i8>,
     bits: &DataBits,
@@ -293,10 +292,29 @@ pub(crate) fn offer_trace(
     let id = crate::nodeinfo::next_id(run.last_reply_id);
     run.last_reply_id = id;
     let reply = rr_meshtastic::ports::trace_route_reply(&rd, me, snr4);
-    // Rebuild the `Data` message around the new payload — the same two helpers
-    // the relay rewrite uses, so a target's answer and a repeater's rewrite are
-    // the same shape on the wire.
-    let data = mtc::data_with_payload(opened, &encode_route_discovery(&reply))?;
+    // A **fresh** `Data`, not the request's with the payload swapped:
+    // `allocDataProtobuf` encodes into a zeroed packet from `allocForSending`,
+    // and `setReplyTo` then adds only `request_id` on the way out
+    // (`fw:src/mesh/ProtobufModule.h:43-55`, `fw:src/mesh/Router.cpp:372-386`,
+    // `fw:src/mesh/MeshModule.cpp:264-278`). Carrying the request's envelope
+    // instead — the first version, via `data_with_payload` — left the answer
+    // with `want_response = true`, the request's `dest`, `bitfield: 3` and **no**
+    // `request_id`, which is precisely the shape of a *new* request:
+    // `Router::handleReceived` re-derives `want_response` from the bitfield
+    // (`fw:src/mesh/Router.cpp:1088`), so a node reading our answer reads a
+    // request it is obliged to answer, and the exchange never terminates. The
+    // reply a working node sends — malla 4472553, captured 2026-12-09 between
+    // two other nodes — reads `request_id: 4219615896, bitfield: 1` with neither
+    // `want_response` nor `dest` set, the shape `data_reply` writes. `ok_to_mqtt`
+    // false is this daemon's standing choice for what it originates, for the
+    // reason `nodeinfo::reply_frame` gives: the MQTT bridge already publishes
+    // what it hears, and the bit would be a second ungated path.
+    let data = mtc::data_reply(
+        crate::engine::PORT_TRACEROUTE,
+        &encode_route_discovery(&reply),
+        h.id,
+        false,
+    );
     // `getHopLimitForResponse(to)` is what every answer firmware sends uses
     // (`MeshModule.cpp:269`), traces included: the reply may return by a
     // different route, so it gets `hopsUsed + 2` capped at the configured limit

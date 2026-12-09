@@ -2153,6 +2153,68 @@ All in PLAN.md §1.3; highlights that bite hardest:
     (pull → `lost` published + `radio-lost` logged + run alive; replug → `up`
     + `radio-back` + RX re-armed, `last_error` kept).
 
+49. **A repeater's relay rule must not contain a broadcast test, and our
+    trace answer was a second request** (2026-12-09, the operator's
+    "traceroutes are still not working … I could see the tr message go out, and
+    come back"). Two independent defects, both found by one capture
+    (`malla` 4472551–4472553, 2026-12-09 00:53Z, a trace from `!9d211c4e`
+    "rustrepeater (RR)" to `!05ef4e9d` 🦊). **That RR is not this bench** — the
+    only two Meshtastic identities in this tree are `!150d024b`
+    (`config/mt-identity.key`, what `bench-hw.toml` signs with) and `!c8939bc9`
+    (`/tmp/ui/mt-identity.key`, the sim bench), and `grep` finds `9d211c4e`
+    nowhere in the repository; it is another operator's rustrepeater, or a node
+    the operator named for ours. The capture is therefore a **reference** for
+    what a working trace looks like on this net, not a recording of our own
+    failure — which matters for how the two defects below were found: by reading
+    firmware and a peer's frames, then checking our code against both, not by
+    seeing our own bytes on the bus.
+
+    - **`rebroadcast_verdict` required `h.is_broadcast()`.** Firmware's condition
+      is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) and
+      contains **no broadcast test**. A repeater relays a unicast — that is the
+      only way a traceroute travels at all, because `TraceRouteModule::launch`
+      sends `p->to = node` (`:735`) and `setReplyTo` sends
+      `p->to = getFrom(&to)` (`fw:src/mesh/MeshModule.cpp:268`): **both legs are
+      unicast.** So this bench silently declined every private message and every
+      trace on the net, in both directions, while every gap-27 rewrite in the
+      tree stayed perfect and unreachable. The capture settles that a relay does
+      forward a unicast: 4472551 and 4472552 share one packet id and `to = 🦊`,
+      and `route` grew `[dmbs]` → `[dmbs, csbot]` between them. Fix: drop the
+      clause, and add `to == BROADCAST_NO_LORA` (`1`) to the early `Skip`
+      (`NextHopRouter.cpp:261-262`) — the one destination the broadcast test had
+      been accidentally protecting, which the audit's fine print had called "no
+      change needed". The `next_hop` byte is still honoured separately by
+      `relay_requested_elsewhere` (`:273`), so we do not flood a frame explicitly
+      addressed to another node's last byte. Graded by
+      `a_unicast_trace_for_another_node_is_relayed_not_skipped`, **verified to
+      fail with `rx=1, aired=0`** when the old clause is restored.
+    - **`offer_trace` swapped only the payload**, so the answer kept the
+      request's `want_response = true`, its `dest`, `bitfield: 3`, and set no
+      `request_id`. `Router::handleReceived` re-derives `want_response` from the
+      bitfield (`fw:src/mesh/Router.cpp:1088`), so an answer with that shape *is*
+      a new request as far as firmware is concerned: **the node we answered would
+      be obliged to answer our answer**, and the exchange has no terminating
+      condition. A reply's `Data` is built fresh:
+      `allocDataProtobuf` encodes into a zeroed packet from `allocForSending`
+      (`fw:src/mesh/ProtobufModule.h:43-55`, `fw:src/mesh/Router.cpp:372-386`)
+      and `setReplyTo` then adds only `request_id`. `crypto::data_reply` does
+      exactly that, and 🦊's 4472553 is the pinned reference (`request_id:
+      4219615896`, `bitfield: 1`, no `want_response`, no `dest`). This also made
+      the *relay* direction wrong: `rewrite_trace` chooses `route` vs `route_back`
+      on `request_id == 0`, so our answer was being extended as a request.
+
+    The general rule, and the audit-method lesson: **compare the condition set,
+    not the code we wrote.** A stricter-than-firmware gate reads as correct in a
+    review and only fails on air; silence after a transmit is still not evidence
+    (fact 21) — it took a peer's capture, not our counters, to see that `skip`
+    was counting traces. The cross-radio bridge deliberately keeps its
+    broadcast/flood gate (`engine::ingress_frame`): a unicast is now repeated on
+    the radio that heard it and goes no further, because shifting private traffic
+    between two of our own radios is a policy the operator has not asked for.
+    **Neither fix is yet witnessed on air** — the bench's next trace needs the
+    operator to originate one from a peer (a node never repeats its own, fact
+    29).
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

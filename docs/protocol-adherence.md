@@ -215,7 +215,7 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — eighteen landed, one kept deliberate, two open (the coverage block)
+### P2 — twenty landed, one kept deliberate, two open (the coverage block)
 
 | # | Gap | Severity | Effort | Grade | Status |
 |---|---|---|---|---|---|
@@ -239,6 +239,30 @@ policy gaps.
 | 27 | Meshtastic: a relayed TRACEROUTE_APP frame is copied verbatim, never rewritten with our hop | **fidelity bug** | **~0.5 d** | unit: a relayed trace comes out with our node id and measured SNR on the array the request's direction names, index-aligned with a padded-hop placeholder | **landed** `573c688` — `ports::RouteDiscovery::with_self_appended` ports `insertUnknownHops`+`appendMyIDandSNR` (`TraceRouteModule.cpp:151-155,371-405`) over the raw quarter-dB `Vec<i32>` wire shape, and `engine::rewrite_trace` re-encrypts with the key that opened the frame — legal because the relay header preserves `from`+`id`, which are the whole CTR nonce. `crypto::data_with_payload` swaps only field 2, so `bitfield`/`request_id`/`dest` survive byte-for-byte and nothing a peer re-decodes changes. A rewrite that would pass the 255-byte ceiling is **refused** and the copy relayed unrewritten (`stats.trace_rewrites_refused`), because a short trace beats a missing one. Substrate also landed: `snr_towards`/`snr_back` were being read as `fixed32` (wire type 5) when firmware writes `repeated int32` packed varints — every real frame decoded to an **empty** SNR list, so the viewer printed `[]`. Now `route_snr` yields `None` for the `INT8_MIN` sentinel and an out-of-range value alike |
 | 28 | MeshCore: a direct-routed TRACE frame whose path runs through us is dropped by the flood-only gate | **fidelity bug** | **~2–3 h** | unit: an SNR is appended at the path's end and the count moves by one, with the 6-bit boundary respected; sim: the scan loop reforwards a trace that names us | **landed** `2d3ce7a` — `relay::relay_trace` ports `Mesh::onRecvPacket`'s TRACE arm (`mc:src/Mesh.cpp:42-68`), which appends an **SNR, not a hash** (`:61`) and only when our prefix is in the collected path. The engine's MC handler routes a non-flood frame naming us to `mc_trace_relay` before the flood gate; every other direct frame still stops there. The boundary is the **6-bit count**, not the 64-byte array: appending at 63 entries would wrap `path_len` to `0x40`, which a peer reads as size 2/count 0 and loses every hop. `sendDirect`'s layout (`:698-706`, payload-append) is the originator's, not a relay's |
 | 29 | MeshCore: a zero-hop CONTROL DISCOVER_REQ is never answered | missing feature | **~0.5 d** | unit + live: a DISCOVER_REQ for repeaters draws a DISCOVER_RESP carrying our public key and the request's tag | **landed** `2cda9b9` — `parse_discover_req`/`build_discover_resp` frame firmware's reply (`CTL_DISCOVER_RESP | ADV_TYPE_REPEATER`, snr×4, the request's tag, key cut to 8 bytes for a prefix-only ask), `should_answer_discover` ports the filter/`since` guard, and the engine answers a zero-hop CONTROL request with a zero-hop reply at `getRetransmitDelay × 4`, under firmware's `RateLimiter(4, 120)`. Graded on a simulated board |
+| 30 | **`rebroadcast_verdict` required `is_broadcast()`, so no unicast was ever relayed** — every private message and every traceroute on the net, in both directions | **fidelity bug, the largest one in this audit** | **~30 min** | unit: a unicast to a third node is `Relay`, one addressed to us is `Skip`, `to == 1` is `Skip`; sim: a unicast trace request we are not the target of leaves with our hop appended, `to`/`from` untouched and one hop spent | **landed 2026-12-09** — firmware's condition is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) and contains **no broadcast test**; a repeater relays a unicast, because that is the only way a traceroute travels at all (`launch` sets `p->to = node`, `setReplyTo` sets `p->to = getFrom(&to)` — `fw:src/modules/TraceRouteModule.cpp:735`, `fw:src/mesh/MeshModule.cpp:268`). `to == BROADCAST_NO_LORA` is added to the early `Skip` (`NextHopRouter.cpp:261-262`) because it stopped being caught by the broadcast test. Graded by `a_unicast_trace_for_another_node_is_relayed_not_skipped`, which **fails with `rx=1, aired=0`** when the old clause is restored |
+| 31 | Our trace **answer** carried the request's `Data` envelope: `want_response` set, the request's `dest`, `bitfield: 3`, and no `request_id` | **fidelity bug** | **~30 min** | sim: the frame a trace request draws back has `request_id == Some(the request's id)`, `want_response` clear, `dest == None`, `bitfield == Some(0)` | **landed 2026-12-09** — `crypto::data_reply` builds the fresh `Data` firmware builds (`allocDataProtobuf` encodes into a zeroed packet from `allocForSending`, then `setReplyTo` adds only `request_id` — `fw:src/mesh/ProtobufModule.h:43-55`, `fw:src/mesh/Router.cpp:372-386`, `fw:src/mesh/MeshModule.cpp:264-278`). The first version swapped only the payload with `data_with_payload`, and `Router::handleReceived` re-derives `want_response` from the bitfield (`fw:src/mesh/Router.cpp:1088`), so **the node we answered replied to our reply**. `4472553` in the 2026-12-09 capture is the reference shape: `request_id: 4219615896, bitfield: 1`, neither `want_response` nor `dest` set |
+
+Gap 30 is the one the operator's report found ("I was able to see the tr message
+go out, and come back, but it looks like rustrepeater can't handle it"), and it
+is bigger than traceroutes: under the old clause **no private message between two
+other nodes was ever repeated by us either**. The capture that proves the relay
+exists on air is two *other* repeaters re-sending one packet id with the route
+grown between them (`4472551` `[dmbs]` → `4472552` `[dmbs, csbot]`, `to = 🦊` on
+both). Gap 31 is the reason an answered trace then went round twice.
+
+Fixing 30 changes what `handle_rx` puts on air for every unicast, so two
+consequences were checked rather than assumed. The **directed-relay** gate
+(`relay_requested_elsewhere`) was already the thing that suppresses a unicast
+whose `next_hop` names somebody else — firmware's own `NextHopRouter.cpp:273` —
+so opening unicasts does not make us flood a frame explicitly addressed to
+another node's last byte. And the cross-radio path is **unchanged**:
+`engine::ingress_frame` still declines to offer a Meshtastic frame whose `to` is
+not the broadcast (and a MeshCore frame that is not a flood) to the bridge, so a
+unicast is now repeated on the radio that heard it and goes no further. Shifting
+a private message between two of our own radios is a policy the operator has not
+asked for and cannot configure; if it is ever wanted, that line is where it
+starts, and gap 30 is why it would need a `[bridge]` key of its own rather than
+a silent widening.
 
 ### Totals
 
@@ -246,15 +270,23 @@ policy gaps.
 remaining work is comparable to what was quoted.
 
 - P0: **~2 h — closed.** Three changes, all cheap; gap 1 was the only on-air
-  correctness bug in the audit.
+  correctness bug **the audit found**. That clause is now load-bearing: gaps 30
+  and 31, both on-air correctness bugs, were found by the operator's own
+  traceroute on 2026-12-09, not by either read-only pass. What the audit
+  systematically under-covered is a *missing* condition — it compared every rule
+  we implement against firmware's and found it right, and never asked which
+  firmware rule our rule silently stood in for. `!isToUs && !isFromUs` and
+  `!isToUs && !isFromUs && is_broadcast` both pass a reading-comprehension
+  review of `rebroadcast_verdict`; only a trace on air tells them apart.
 - P1: **~4–5 h — closed**, including the two security-shaped gates (3's advert
   signature, 8's RX validation).
-- P2: **~2.5–3.5 d** estimated; **18 of 20 landed** (10, 12–20, 22, 25, 27, 28,
-  29), **21 kept deliberate**, **2 open** (23, 24). The AEAD item
+- P2: **~2.5–3.5 d** estimated; **20 of 22 landed** (10, 12–20, 22, 25, 27, 28,
+  29, 30, 31), **21 kept deliberate**, **2 open** (23, 24). The AEAD item
   (10) is over half of what remains and is the only open gap that adds a *new
   decode capability*. **Both fidelity bugs are now closed**: a relayed
   Meshtastic trace carries our hop, and a MeshCore trace through us is
-  reforwarded with our level instead of dying at our door.
+  reforwarded with our level instead of dying at our door. 30 and 31 cost ~1 h
+  together and were the two highest-impact items in the whole document.
 - Beyond the tables: the responder surface (24, 26, 29) is **~2–3 d** and is
   where a repeater stops being passive — 27 and 28 needed no responder at all,
   only a rewrite of the copy each already relayed — see
@@ -280,9 +312,12 @@ this section is the fine print that P0/P1 will need.
   ttl` to the same ring (`rr-core/src/dedup.rs:38`), default 600 s
   (`crates/rr-daemon/src/config.rs:2135`).
 - **`to == 1` (`NODENUM_BROADCAST_NO_LORA`)**: firmware returns early
-  (`fw:src/mesh/NextHopRouter.cpp:261-262`); our `is_broadcast()` is
-  `0xFFFFFFFF` only, so the verdict is `Skip` anyway. Same outcome, different
-  route — no change needed, worth a comment.
+  (`fw:src/mesh/NextHopRouter.cpp:261-262`). Our `is_broadcast()` is
+  `0xFFFFFFFF` only, so while the verdict also required a broadcast this id was
+  `Skip` for the wrong reason and needed no change. **Gap 30 reversed that**:
+  once a unicast can be relayed, `to == 1` is the one destination the broadcast
+  test had been accidentally protecting, so it is now an explicit clause of the
+  early `Skip` (`rr-meshtastic/src/lib.rs`, pinned in `verdicts`).
 - **`hop_limit` decrement on relay is the correct default**: firmware's own
   first-hop path always decrements (`Router::shouldDecrementHopLimit`,
   `fw:src/mesh/Router.cpp:255-301`) ≡ `engine.rs:2667`.
