@@ -626,7 +626,7 @@ impl Run {
         let cfg = crate::config::load(&self.path).expect("the file loads and validates");
         let shared = Arc::new(Shared::new("web", vec![]));
         shared.set_monitor(false);
-        Arc::new(Api::new(shared, &cfg, None))
+        Arc::new(Api::new(shared, &cfg))
     }
 }
 
@@ -1158,7 +1158,7 @@ async fn a_run_with_no_file_says_so_after_checking_the_draft() {
     cfg.validate().expect("BASE validates");
     cfg.source = None;
     let shared = Arc::new(Shared::new("web", vec![]));
-    let api = Arc::new(Api::new(shared, &cfg, None));
+    let api = Arc::new(Api::new(shared, &cfg));
     assert!(api.running_text.is_none());
 
     // A draft that cannot be a slot is refused before a file is even asked for.

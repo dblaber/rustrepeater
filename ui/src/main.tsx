@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
-import { TokenProvider } from "./context/TokenContext";
+import { AuthProvider } from "./context/AuthContext";
 import { RouterProvider } from "./router";
 import { EventsProvider } from "./hooks/useEvents";
 import { registerServiceWorker } from "./pwa";
@@ -19,13 +19,13 @@ initTheme();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <TokenProvider>
+    <AuthProvider>
       <RouterProvider>
         <EventsProvider>
           <App />
         </EventsProvider>
       </RouterProvider>
-    </TokenProvider>
+    </AuthProvider>
   </StrictMode>,
 );
 

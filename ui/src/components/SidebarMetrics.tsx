@@ -16,16 +16,16 @@
  */
 import { usePoll } from "../hooks/usePoll";
 import { get, getNoise, type ConditionView, type Status } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { formatNumber, ms } from "../format";
 import { useRoute } from "../router";
 import "../styles/sidebar-metrics.css";
 
 export function SidebarMetrics() {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const { navigate } = useRoute();
-  const status = usePoll<Status>(() => get<Status>("/api/status", token), 5000, [token]);
-  const noise = usePoll<ConditionView>(() => getNoise(token, 300), 10000, [token]);
+  const status = usePoll<Status>(() => get<Status>("/api/status"), 5000, [credential]);
+  const noise = usePoll<ConditionView>(() => getNoise(300), 10000, [credential]);
   const s = status.data;
   const stats = s?.stats;
 

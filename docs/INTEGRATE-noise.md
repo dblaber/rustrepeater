@@ -33,8 +33,8 @@ GET /api/noise[?window_s=300]
 
 * One new route in `web::ROUTES`; the OpenAPI document carries it (a test
   asserts the document's path/method set equals `ROUTES`, so it cannot drift).
-* Same two credentials as every other `/api/*` route — bearer token or admin
-  password, either one, and neither required if the listener holds no secret.
+* The same one credential as every other `/api/*` route — the admin password as
+  HTTP Basic, and none required if the listener holds no secret.
 * **It never touches the radio.** The scan loop owns the chip; this handler reads
   the rings the loop fills, exactly like `/api/snoop` and `/api/metrics`. There
   is deliberately no "go and measure now" endpoint: that would be the HTTP

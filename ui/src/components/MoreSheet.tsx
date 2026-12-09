@@ -5,7 +5,7 @@ import { NAV } from "../nav";
 import { RunControls } from "./RunControls";
 import { InstallApp, Logout } from "./InstallApp";
 import { ThemePicker } from "./ThemePicker";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { useMedia } from "../hooks/useMedia";
 
 /**
@@ -37,7 +37,7 @@ export function MoreSheet({
   navigate: (to: Route) => void;
   onClose: () => void;
 }) {
-  const auth = useToken();
+  const auth = useAuth();
   // The sheet is rendered at desk width but never visible there; its run card
   // would be a second poller of `/api/status` for a card the sidebar already
   // shows. Mount it for the width it is for; the CSS keeps it out of sight.

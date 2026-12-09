@@ -8,7 +8,7 @@ import {
   type SlotDraft, type SlotView, type SlotsData, type SlotsPreview, type SlotsErrorBody,
   type PresetsData, type RadioPreset, type RadioRegion, type Starter,
 } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
 import "../styles/slots.css";
@@ -177,7 +177,7 @@ function regionLine(proto: string, r: RadioRegion): string {
 }
 
 export function SlotsPage() {
-  const { token } = useToken();
+  const credential = useAuth().version();
 
   const [data, setData] = useState<SlotsData | null>(null);
   const [presets, setPresets] = useState<PresetsData | null>(null);
@@ -205,7 +205,7 @@ export function SlotsPage() {
 
   const refresh = useCallback(async () => {
     try {
-      const d = await getSlots(token);
+      const d = await getSlots();
       setData(d);
       setLoadError(null);
       return d;
@@ -213,7 +213,7 @@ export function SlotsPage() {
       setLoadError(e as Error);
       return null;
     }
-  }, [token]);
+  }, [credential]);
 
   useEffect(() => {
     let alive = true;
@@ -249,13 +249,13 @@ export function SlotsPage() {
     // The preset menu is optional: a daemon that predates the endpoint answers
     // 404, and the slot editor is fully usable without it, so a failure here
     // hides the picker instead of alarming the operator.
-    void getPresets(token)
+    void getPresets()
       .then((p) => { if (alive) setPresets(p); })
       .catch(() => { if (alive) setPresets(null); });
     // Unmount orphans an in-flight restart wait: a poll resolving after the
     // page is gone must not update it.
     return () => { alive = false; restartSeq.current += 1; };
-  }, [refresh, token]);
+  }, [refresh, credential]);
 
   const updateSlot = useCallback((i: number, patch: Partial<SlotDraft>) => {
     setDrafts((prev) => {
@@ -361,7 +361,7 @@ export function SlotsPage() {
     setRefused(null);
     setApplyMsg(null);
     try {
-      const res = await postSlots(drafts, token);
+      const res = await postSlots(drafts);
       setPreview(res);
     } catch (e) {
       if (e instanceof ApiError) {
@@ -374,7 +374,7 @@ export function SlotsPage() {
     } finally {
       setBusy(null);
     }
-  }, [drafts, token]);
+  }, [drafts, credential]);
 
   const runApply = useCallback(async () => {
     // Apply no longer demands a Preview: the route validates the plan and refuses
@@ -392,7 +392,7 @@ export function SlotsPage() {
       // answers `restart_required`. The page used to take `new_toml` and hand it
       // to `/api/config/apply`, which made a switch look like two steps and left
       // the plan on screen describing a file nobody had armed yet.
-      const res = await postSlots(drafts, token);
+      const res = await postSlots(drafts);
       setApplyMsg({
         kind: "ok",
         msg: `${res.written ? `saved to ${res.written}` : "saved"}${res.backup ? ` · backup: ${res.backup}` : ""} — restart to arm it`,
@@ -410,7 +410,7 @@ export function SlotsPage() {
     } finally {
       setBusy(null);
     }
-  }, [drafts, preview, token, refresh]);
+  }, [drafts, preview, credential, refresh]);
 
   /** Make the written plan live. `POST /api/restart` parks the request, the
    * scan loop exits cleanly (state flush, MQTT goodbye) and the process
@@ -428,7 +428,7 @@ export function SlotsPage() {
     setRestartMsg(null);
     try {
       try {
-        await postRestart(token);
+        await postRestart();
       } catch (e) {
         if (run !== restartSeq.current) return;
         if (e instanceof ApiError) {
@@ -447,7 +447,7 @@ export function SlotsPage() {
         await new Promise<void>((resolve) => window.setTimeout(resolve, RESTART_POLL_MS));
         if (run !== restartSeq.current || Date.now() >= deadline) break;
         try {
-          const state = await getConfigState(token);
+          const state = await getConfigState();
           if (run !== restartSeq.current) return;
           if (state.matches_running === true) {
             setRestartPhase("done");
@@ -465,7 +465,7 @@ export function SlotsPage() {
     } finally {
       restartInFlight.current = false;
     }
-  }, [token, refresh]);
+  }, [credential, refresh]);
 
   // Derived views for the current drafts come from a fresh preview (or the
   // refusal, which carries the same data). The file's own view is shown only

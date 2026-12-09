@@ -32,18 +32,29 @@ project already lives by: **the scan loop owns the radio** — every read is
 `server::Shared` (the same views `rr-cli ctl` reads, via one `server::dispatch`
 shared by both transports), and the only writes are the two parked requests
 (`send`, `shutdown`) plus a config file write that answers `restart_required`
-instead of pretending to retune a live run. Auth is **two shared credentials, not
-JWT** (documented deviation: a single-tenant local daemon has no session to issue) —
-the **admin password** (`[web] admin_password_hash`, an Argon2id PHC string written
-by `rustrepeater passwd <config.toml>`, or `admin_password_env`/`admin_password`;
-HTTP Basic, user `admin` or empty) and the **bearer token** (`[web] token` /
-`token_env`). Either one opens `/api/*`, **neither is required**, and a listener
-that holds neither answers every request and ignores any credential offered to it —
-refusing one there would claim an authentication the daemon never performed. A
-credential is still *wanted* outside loopback, because `GET /api/config` serves the
-file (redacted by key-name substring, and `apply` refuses `409 secret_loss` because
-that redacted document cannot be round-tripped) — but `Config::validate` now only
-**warns** at startup instead of refusing, because a credential over cleartext
+instead of pretending to retune a live run. Auth is **one shared credential, not**
+JWT and not two secrets (2026-12-09: the bearer token `[web] token` / `token_env` is
+**deleted**, not deprecated — a second door onto the same authority, compared
+byte-for-byte, with no login screen and nothing on the dashboard that could rotate
+it). The one credential is the **admin password**: `[web] admin_password_hash` (an
+Argon2id PHC string), `admin_password_env` (names a variable), or `admin_password`
+(plaintext, which makes `load` tighten the file to `0600`), in that precedence —
+HTTP Basic with user `admin` or empty, `curl -u admin:…`, and
+`?auth=<base64 admin:pw>` on the websocket handshake. **No credential is required**,
+and a listener that holds none answers every request and ignores any credential
+offered to it — refusing one there would claim an authentication the daemon never
+performed. `rustrepeater passwd` prints a hash, and **`POST /api/config/password` is
+the first route that changes a running daemon's own credential**: it requires
+`current` once one exists, writes the hash through the one write path (`.bak`,
+`0600`, `[redacted]` in `new_toml`/`diff`), and hot-swaps the `Verifier` with no
+restart — so `restart_required` is false, and a page signed in with the old password
+is locked out by its own success unless it adopts the new one. A file that still
+carries `token = "…"` refuses to start with serde's field list **plus** a note naming
+both removed keys and their replacement (`config::upgrade_hint`). A credential is
+still *wanted* outside loopback, because `GET /api/config` serves the file (redacted
+by key-name substring, and `apply` refuses `409 secret_loss` because that redacted
+document cannot be round-tripped) — but `Config::validate` now only **warns** at
+startup instead of refusing, because a credential over cleartext
 authenticates without encrypting, so it was never what made a LAN bind safe.
 **A refusal never challenges** (fact 47): `401` carries no `WWW-Authenticate`,
 because a `Basic` challenge makes the browser open its own credentials dialog on
@@ -121,8 +132,8 @@ leaves the file untouched; values move with `toml_edit`, everything else keeps i
 bytes. `config_api::write_toml` is the single write path: `.bak` at `0600`, and a
 document holding a key loses group/other bits (`0644 → 0600`) with a `warnings`
 line — a slot edit keeps its mode, a key edit must not stay world-readable. The
-peer gate is `[web] key_edits` (`"loopback"` default; `"any"` needs a credential —
-token or admin password — and prints a startup warning), because a key typed into a
+peer gate is `[web] key_edits` (`"loopback"` default; `"any"` needs the admin
+password — the only credential — and prints a startup warning), because a key typed into a
 browser over cleartext is readable on the path — which is also why the dashboard
 carries a strict `Content-Security-Policy` (`script-src 'self'`, no inline script).
 `rename` and `remove` carry no key at all, and every refusal leaves the file
@@ -382,6 +393,46 @@ parked as a `Shared` request; 409 `monitor`/`survey`/`not_armed`), and
 `IdentitySide.last_epoch` is what lets `/` print `last sent 12 s ago` beside
 `next in 3 h 59 min` — a `null` stamp after a restart is honest, because only the
 schedule persists and a run that has not sent says so instead of guessing.
+
+**Every scheduled broadcast is configurable, the default is twelve hours, and the
+dashboard can now change its own password (2026-12-09, operator ask: "add a way to
+configure advert thresholds … defaults 1 every twelve hours. Position … one every 12
+hours").** Three things landed, and the interesting one is the third.
+**(1) One default, three tables.** `config::BROADCAST_DEFAULT_INTERVAL_S` = 43200 is
+what `[mc_advertise]`, `[nodeinfo]` and `[position]` arm when the file says nothing.
+It replaced three unrelated numbers that no operator had chosen — advert **7200** (2 h),
+nodeinfo **14 400** (4 h), position **3600** (1 h, firmware's client-side
+`default_broadcast_interval_secs`) — and the bench's own explicit `interval_s = 7200`
+is untouched, because a file's value always outranks the default (that precedence is
+what `every_scheduled_broadcast_defaults_to_twelve_hours` asserts *beside* the
+default, so the two cannot be confused for each other). The floors stay where they
+were (advert 60 s, nodeinfo 3600 s) and `MAX_INTERVAL_S` = 2 592 000 (30 days) is the
+ceiling all three routes refuse past.
+**(2) The range is served, never copied.** `summary()` answers
+`interval_min_s` / `interval_max_s` / `interval_default_s` per table from the same
+constants the routes validate against, so `ui/src/components/IntervalPicker.tsx` has no
+number of its own; a picker with a hard-coded floor is a picker that offers a value the
+server answers 400 to. `[position]`'s `interval_min_s` is **1** and its
+`interval_floor_s` is 21 960 — deliberately different numbers, because firmware raises
+a *stationary* position rather than refusing a small one, so refusing 60 s in the editor
+would be wrong twice over (the write is legal, and the frame goes out on the raised
+timer). `every_table_publishes_the_range_its_route_takes` pins the served value against
+the route's constant, which is the only way those two cannot drift.
+**(3) `effective` grew the file's half of all three tables.** `mc_advertise_file` /
+`nodeinfo_file` / `position_file` describe the file; the plain keys describe what this
+run armed; after a cadence write they **disagree until restart**, and an editor reading
+the armed half would show the operator the same 12 h they started with — a dead button
+with a green checkmark. `channels_file`/`mqtt_file` already worked this way; the
+identity tables had not, and this was the bug the picker exposed.
+`the_identity_halves_separate_the_file_from_the_armed_run` pins all three values that
+disagree at once (file 3600 / armed 43200 / on-air 21960). Verified on air: a
+`[mc_advertise] interval_s = 60` run put adverts at `t=0.000s` and `t=60.002s` with
+`ts` 60 apart and `mode=0x20 irq=0x0001` on both (fact 32's receipt), `[nodeinfo]
+interval_s = 3600` fired at t=28 s, and `[position] interval_s = 60` armed as
+`every 21960 s` and still transmitted at t=0.106 s. **(4) `POST /api/config/password`**
+— see the auth paragraph above — is the reason `ui/src/components/PasswordCard.tsx`
+exists: setting a password used to require a shell on the radio's host, which is
+exactly what an operator holding a phone does not have.
 
 Modular refactor + protocol-layer crates (`rr-meshtastic`, `rr-meshcore`,
 `rr-radio`) and the `rr-cli` one-shot tool are done and pushed. **Phase 2
@@ -664,7 +715,10 @@ cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml  
 cargo run -p rr-cli -- ctl --port 7792 send "hi"    # sim: up TX → "down" hears → bridge shifts back
 cargo run -p rr-daemon -- replay cfg.toml capture.hexl --relay   # offline inject→expect; a [[radios]] config drives the bridge too
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml  # + HTTP/WS API on [web] listen
-curl -s localhost:8080/api/status | jq            # same payload as `ctl status`
+curl -s localhost:8080/api/status | jq            # same payload as `ctl status` (examples/config.web.toml sets no password, so this is unauthenticated)
+curl -s -u admin:secret localhost:8080/api/status | jq   # the one credential, as HTTP Basic (`-u :secret` — empty user — is the same account)
+curl -s -X POST localhost:8080/api/config/password -H 'content-type: application/json' -d '{"password":"first-secret"}'   # first password: no `current` to confirm, arms the running listener, restart_required false
+curl -s -u admin:old -X POST localhost:8080/api/config/password -H 'content-type: application/json' -d '{"current":"old","password":"new-secret"}'   # a change needs `current`; the old password is refused from this response on
 curl -s "localhost:8080/api/packets?since=1400"   # cursor read; `truncated` says if the ring wrapped
 curl -s localhost:8080/api/config | jq '.data.redacted'   # the file, secrets redacted, paths listed
 curl -s -X POST localhost:8080/api/config/apply --data-binary @new.toml   # writes + restart_required
@@ -679,9 +733,9 @@ curl -s -X POST localhost:8080/api/advert -H 'content-type: application/json' -d
 curl -s -X POST localhost:8080/api/config/position -H 'content-type: application/json' -d '{"lat":48.8584,"lon":2.2945,"alt_m":35}'   # writes the file
 curl -s localhost:8080/api/status | jq '.data | {now, identity}'   # who this radio transmits as, and the clock its next_epoch counts down against
 curl -s -X POST localhost:8080/api/config/adverts -H 'content-type: application/json' -d '{"action":"disable"}'   # writes enabled=false, answers restart_required (refused if path_hash = "auto")
-curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":14400}'
+curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":43200}'   # 43200 = the default for all three broadcast tables (12 h)
 docker compose --profile sim up --build      # lab profile: no device access, web on 127.0.0.1:8081
-docker compose --profile radio up --build    # the real radio: needs ./config/config.toml + RR_WEB_TOKEN
+docker compose --profile radio up --build    # the real radio: needs ./config/config.toml + RR_ADMIN_PASSWORD (the seed names it as [web] admin_password_env; unset = the daemon refuses to start)
 mosquitto_sub -h 127.0.0.1 -p 1883 -v -t '#'   # both trees: msh/… and rustrepeater/meshcore/…
                        # (1883 is the MQTT default; this bench has no broker there —
                        #  the captures were taken against `mosquitto -p 18841 -v`)
@@ -747,18 +801,23 @@ cd ui && npm ci && npm run check:tokens && npm run build   # tokens, then tsc -b
 cd ui && npm run dev               # Vite on 5173, /api proxied to the daemon
 ```
 
-Rules: the page reads only the API (`/api/*`, `/api/events` WS); the two credentials
-live where their lifetime belongs — the bearer token in `localStorage`
-(`rustrepeater.token`), the admin password in `sessionStorage` (`rustrepeater.auth`, so
-a closed tab forgets it) — and travel as an `Authorization` header (`Basic` when a
-password is held, else `Bearer`) or as `?auth=`/`?token=` on the WS handshake, same
-origin only; the config editor is a paste-a-candidate-TOML box (never a round-trip of
-the redacted file) and apply answers `restart_required`, never a live reload; the
-gate renders on **one** fact — the daemon refused the credential this page sent
+Rules: the page reads only the API (`/api/*`, `/api/events` WS); the one credential
+lives where its lifetime belongs — the admin password in `sessionStorage`
+(`rustrepeater.auth`, so a closed tab forgets it) — and travels as an
+`Authorization: Basic` header or as `?auth=<base64 admin:pw>` on the WS handshake,
+same origin only. There is no `localStorage` token any more and no `Bearer` path:
+`api.ts` has exactly one reader of the credential, so a request can never present
+something other than what this browser signed in with, which is also what makes a
+refusal attributable (`noteUnauthorized(offered)`); the config editor is a
+paste-a-candidate-TOML box (never a round-trip of the redacted file) and apply answers
+`restart_required`, never a live reload — the single exception is the password, which
+`PasswordCard` writes and adopts in the same round trip (`auth.setPassword`) because a
+page that changed the credential and kept offering the old one would log itself out;
+the gate renders on **one** fact — the daemon refused the credential this page sent
 (fact 47) — so a browser that answers for itself is never handed a second sign-in,
 and every refusal maps to the same gate. It records the refusal without erasing
-what the browser holds, because a mistyped password must not silently discard a
-token that used to work; *Logout* drops them and shows the gate.
+what the browser holds, because a mistyped password must not silently discard one
+that used to work; *Logout* drops it and shows the gate.
 The `/channels` editor
 asks for a key once (`type="password"`, no autofill, no `localStorage`, cleared
 on submit and unmount) and never renders one back, because no endpoint serves
@@ -943,6 +1002,17 @@ single-word classes are global**, so a local element must not borrow one — the
 histogram gave an empty bucket `.empty` and inherited the padded "nothing here"
 placeholder block, which measured 88 px inside a 44 px strip and drew over the
 caption. Empty buckets are `.none` now.
+**A collapsed `<details>` is only hidden by the UA sheet, so any `display` on its
+content unhides it.** `.intv-body` and `.pw-body` both set `display: flex`, which
+overrides `details > :not(summary) { display: none }`, and the result was every closed
+interval picker painting its ten preset buttons plus Write as a row of empty bordered
+boxes under the summary (837 px of visible content in a closed element, measured). Both
+sheets now carry `details:not([open]) > .X-body { display: none }`. The reason this is a
+rule and not a one-off: `grep -rn "<details" ui/src/components/` finds twelve files that
+could take the same shape, and the symptom is invisible to `tsc`, to
+`npm run check:tokens` and to a text dump — it is only visible in a rendered page, which
+is why the closing check here is a DOM hit-test over all eleven routes
+(`paintedWhenClosed: []`), not a read of the stylesheet.
 
 **Light, dark and auto landed 2026-12-06 (operator ask).** The dashboard had one
 palette ("dark surfaces only"); it now has a light one beside it, and three
@@ -1081,7 +1151,7 @@ page never invents an install promise. Safari's route (Share ▸ Add to Home Scr
 / File ▸ Add to Dock) and the hard gate — **a service worker is refused on plain
 `http` outside `localhost`, so a LAN dashboard cannot be installed until it is
 behind `https`** — are stated in words, not designed around. Browser-verified at
-390×844 over CDP (Chrome for Testing 150, token seeded, mobile+touch emulation):
+390×844 over CDP (Chrome for Testing 150, signed in with the admin password, mobile+touch emulation):
 tab routing and the lit tab (`Events` from `/events`), the sheet opening over
 every page with all eleven sections and the run card, a sheet section navigating
 and closing it, Escape and backdrop close, focus returning to the opener, back
@@ -1811,8 +1881,9 @@ All in PLAN.md §1.3; highlights that bite hardest:
     running?"`), broker back up (connected **and** still carrying the old `last_error`)
     — plus the no-table case; `tools/mqtt-smoke/run.sh` grades connected, refused and
     absent. No field in this view can ever carry a password or a token: the table's own
-    credential is the name of an **env var**, and neither web credential — the bearer
-    token nor the admin password, in any of its three forms — is in this struct at
+    credential is the name of an **env var**, and no web credential — the admin
+    password in any of its three forms, nor the bearer token that used to be a second
+    one — is in this struct at
     all — the same rule that keeps a node's name and key path off the bus, because a
     state anyone on the LAN can `curl` is not where a secret belongs.
     **The dashboard row this feeds is a `Fact` in the overview's existing Runtime-policy
@@ -2074,8 +2145,10 @@ All in PLAN.md §1.3; highlights that bite hardest:
     `x-auth-methods` and in the body's `auth_methods`, both derived from
     `Api::credential_claims()` — the same list `/openapi.json` publishes — so a
     machine client loses nothing it read before. Two tests pin it (a password-only
-    listener answers `x-auth-methods: Basic` and no challenge; a both-credentials
-    listener answers `Bearer, Basic` and no challenge).
+    listener answers `x-auth-methods: Basic` and no challenge, and a stale
+    `Authorization: Bearer …` is refused as a scheme this listener does not hold —
+    the second test read `Bearer, Basic` until the bearer token was deleted on
+    2026-12-09, which is the same fact one round later).
     The UI half was the other half of the same complaint, and the browser caught
     two bugs the tests could not:
     - **The gate keyed on the wrong fact.** `gateOpen` was "the daemon asks for a
@@ -2093,7 +2166,7 @@ All in PLAN.md §1.3; highlights that bite hardest:
       browser: gate → wrong password → gate still → right password → unlocked and
       `live` → *Logout* → gate again.
     - **The live stream keyed on `token` alone**, so a daemon guarded only by
-      `[web] admin_password_hash` (no token exists) unlocked the page and left the
+      `[web] admin_password_hash` (the token it keyed on does not exist) unlocked the page and left the
       event stream dead — the sidebar sat on `reconnecting` forever. `useEvents`
       now keys seed + handshake on `auth.header()`, the credential actually put on
       the wire. Verified against a password-only daemon: sign in with the password
@@ -2456,8 +2529,10 @@ built around, in one line each:
   `./config/config.toml` by the documented first-run step — `docker run --entrypoint
   cat`, not a `sed` rewrite; they are repo files rather than Dockerfile heredocs so
   `every_example_config_loads` parses and validates them,
-  and that test refuses any seed containing a `psk` or a `token`),
-  `.env.example` (`RR_WEB_TOKEN` is **not** enforced by compose — `${RR_WEB_TOKEN:?…}`
+  and that test refuses any seed containing a `psk`, a `token` line (kept as a guard
+  after the bearer token's removal) or a cleartext `admin_password =`),
+  `.env.example` (`RR_ADMIN_PASSWORD`, which both seeds name as
+  `[web] admin_password_env`, is **not** enforced by compose — `${VAR:?…}`
   broke the other profile, so the refusal lives in the daemon, which is the thing that
   reads it), and
   `docs/containerization.md`. **The image has never been built or run**: the

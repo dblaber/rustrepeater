@@ -40,7 +40,7 @@ import {
   type Status,
 } from "../api";
 import { usePoll } from "../hooks/usePoll";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { formatNumber, uptime } from "../format";
 import "../styles/tx.css";
 
@@ -91,7 +91,7 @@ const sameHash = (a?: string | null, b?: string | null) =>
 const hex = (h?: string | null) => (h ? `0x${h.toUpperCase()}` : "no hash");
 
 export function TxPage() {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const [protocol, setProtocol] = useState<Protocol>("meshtastic");
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -106,11 +106,11 @@ export function TxPage() {
   // the armed channel table for the picker. 15 s for the table because a channel
   // write needs a restart anyway — this is here to catch that restart.
   const { data: status, refresh: refreshStatus } = usePoll<Status>(
-    () => get<Status>("/api/status", token),
+    () => get<Status>("/api/status"),
     5000,
-    [token],
+    [credential],
   );
-  const effective = usePoll(() => getEffective(token), 15000, [token]);
+  const effective = usePoll(() => getEffective(), 15000, [credential]);
   const monitor = status?.monitor === true;
 
   const rows = useMemo<ChannelRow[]>(
@@ -177,7 +177,7 @@ export function TxPage() {
       // Name the row this page chose. With nothing usable loaded, send no
       // `channel` and let the loop answer with its own rule — a name we invented
       // would be a 409 that hides the real answer.
-      const res = await postSend(token, {
+      const res = await postSend({
         text: t,
         protocol,
         ...(row ? { channel: row.name } : {}),

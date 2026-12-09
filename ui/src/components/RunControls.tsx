@@ -3,7 +3,7 @@ import { CircleStop, Loader2, Power, Radio, RotateCcw } from "lucide-react";
 import { RefreshCw } from "lucide-react";
 import { get, post, ApiError, type RunMode, type Status } from "../api";
 import { usePoll } from "../hooks/usePoll";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import "../styles/run.css";
 
 /**
@@ -51,8 +51,8 @@ interface Pending {
  *  by the daemon. The More sheet closes itself with it: a phone reader's next
  *  useful surface is the page the mode now shows, not a menu over it. */
 export function RunControls({ onQueued, destructive = false }: { onQueued?: () => void; destructive?: boolean } = {}) {
-  const { token } = useToken();
-  const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status", token), 4000, [token]);
+  const credential = useAuth().version();
+  const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status"), 4000, [credential]);
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState<Target | "stop" | "restart" | null>(null);
   const [note, setNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -95,7 +95,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
       setBusy(to);
       setNote(null);
       try {
-        const r = await post<ModeReply>("/api/mode", { target: to }, token);
+        const r = await post<ModeReply>("/api/mode", { target: to });
         if (!r.queued) {
           // Already in that mode: no restart, and saying "switching" would be a
           // promise the daemon did not make.
@@ -116,7 +116,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
         setBusy(null);
       }
     },
-    [token, mode, refresh, onQueued],
+    [credential, mode, refresh, onQueued],
   );
 
   /** Re-exec the process in place with the same argv. `POST /api/restart` parks
@@ -128,7 +128,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     setRestartArmed(false);
     setNote(null);
     try {
-      await post("/api/restart", null, token);
+      await post("/api/restart", null);
       onQueued?.();
       setNote({ kind: "ok", text: "restarting — the run flushes state and re-execs; this page reconnects" });
       const deadline = Date.now() + 30_000;
@@ -137,7 +137,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
       await new Promise<void>((r) => window.setTimeout(r, 700));
       while (Date.now() < deadline) {
         try {
-          const s = await get<Status>("/api/status", token);
+          const s = await get<Status>("/api/status");
           if (s) {
             setNote({ kind: "ok", text: "restarted — this run is answering again" });
             void refresh();
@@ -155,13 +155,13 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     } finally {
       setBusy(null);
     }
-  }, [token, refresh, onQueued]);
+  }, [credential, refresh, onQueued]);
 
   const shutdown = useCallback(async () => {
     setBusy("stop");
     setNote(null);
     try {
-      await post("/api/shutdown", null, token);
+      await post("/api/shutdown", null);
       onQueued?.();
       setNote({ kind: "ok", text: "stopping — the run flushes its state and exits" });
     } catch {
@@ -170,7 +170,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     } finally {
       setBusy(null);
     }
-  }, [token, onQueued]);
+  }, [credential, onQueued]);
 
   const label = pending
     ? `→ ${pending.to}…`

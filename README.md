@@ -476,7 +476,9 @@ path_hash = "auto"        # our identity's public-key prefix = our node id; requ
 enabled = false
 name = "rustrepeater bench"
 type = "repeater"         # or "chat"
-interval_s = 7200         # MeshCore nodes re-advertise every 2 h
+interval_s = 43200        # the daemon's default for all three broadcast tables
+                          # (12 h); MeshCore's own clients re-advertise every 2 h,
+                          # which is a handheld's cadence, not an unattended one
 # key = "~/.config/rustrepeater/mc-identity.key"   # created 0600 if missing;
 #   default: beside the [state] path, else ~/.config/rustrepeater/mc-identity.key
 # slot = "meshcore-us"    # which MeshCore slot; required in a [[radios]] fabric
@@ -648,21 +650,26 @@ cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml
 curl -s localhost:8080/api/status | jq        # the same payload `ctl status` prints
 ```
 
-Two credentials open `/api/*`, either one on its own, and **neither is required**:
-the **admin password** (`[web] admin_password_hash`, or `admin_password_env` /
-`admin_password`), offered as HTTP Basic with the user `admin` or empty, and the
-**bearer token** (`[web] token` / `token_env`). Write the hash, not the password —
+One credential opens `/api/*`, and it is **not required**: the **admin password**
+(`[web] admin_password_hash`, or `admin_password_env` /
+`admin_password`), offered as HTTP Basic with the user `admin` or empty. The
+**bearer token** (`[web] token` / `token_env`) that used to open the same door is
+**removed** — a second way to be turned away that the dashboard could not put in one
+login field, and a script loses nothing (`curl -u admin:…` replaces
+`curl -H "Authorization: Bearer …"`). Write the hash, not the password —
 `cargo run -p rr-daemon -- passwd <config.toml>` computes it and writes it into the
-file. A listener that holds neither answers every request and ignores any credential
+file, and so does the dashboard's first-run step (`POST /api/config/password`, the
+one config write that needs no restart, because a password belongs to the listener
+and not to the scan loop). A listener with no password answers every request and ignores any credential
 offered to it, because refusing one there would claim an authentication the daemon
 never performed; a `listen` outside loopback with nothing configured is allowed and
 warned about at startup, since a credential over cleartext authenticates without
 encrypting. `/` and `/openapi.json` stay public so the dashboard can render
-its own gate; the page keeps the password in `sessionStorage` and the token in
-`localStorage`, and sends either as a header on REST and as a query parameter on the
+its own gate; the page keeps the password in `sessionStorage` and sends it as a
+header on REST and as `?auth=` on the
 websocket handshake only. A refusal sends **no** `WWW-Authenticate` — a challenge
 would make the browser ask for the same password in its own dialog before the page
-asks once — and names the schemes it accepts in `x-auth-methods` instead.
+asks once — and names the schemes it accepts in `x-auth-methods` (`Basic`) instead.
 
 `--usb <bus:addr|port=<path>>` and `monitor`/`run` flags behave as for the
 companion socket; a monitor run answers `409` for sends, at the endpoint and in
@@ -679,7 +686,14 @@ back is the witness that the net accepted our identity), `[nodeinfo]` sends a
 signed Meshtastic `NODEINFO_APP`, which since firmware 2.8 is the only way to
 appear in someone's node list at all. Both take a key **path**, never a key, and
 both persist their schedule in `[state]` so a restart cannot re-advertise inside
-the interval or repeat a packet id.
+the interval or repeat a packet id. All three broadcast tables — those two plus the
+fixed `[position]` — default to **one frame every twelve hours**
+(`BROADCAST_DEFAULT_INTERVAL_S = 12 * 3600`), which is an unattended station's
+cadence; the per-table floors (advert 60 s, nodeinfo 3600 s, and firmware's
+21 960 s stationary-position raise, which lifts a smaller value rather than
+refusing it) and the 30-day ceiling are unchanged, and
+`GET /api/config/effective` serves each table's `interval_min_s` / `interval_max_s`
+/ `interval_default_s` so an editor cannot offer a value the route refuses.
 
 `POST /api/config/adverts` and `POST /api/config/nodeinfo` are the dashboard's
 half of that, and one route is the other one's guard: with
@@ -706,8 +720,8 @@ logs after a burst reach the bus, each with the chip readback (`mode 0x20`,
 `irq 0x0001`) that says the frame left. A clean `ctl shutdown` publishes
 `online:false reason:"clean"` before it disconnects, so an honest stop is not
 recorded as a crash — the retained document after a `kill -9` says
-`connection-lost` instead. No key, key path or web credential — token or admin
-password — is ever published; the broker may be on any LAN host, so the bus carries
+`connection-lost` instead. No key, key path or web credential is ever published; the
+broker may be on any LAN host, so the bus carries
 air facts, not identity.
 Protocol: MQTT 3.1.1 over cleartext TCP, QoS 0 or 1 (`[mqtt] qos`), no new
 dependency (the codec is
@@ -721,7 +735,8 @@ same image:
 ```sh
 # No radio, no RF — the lab profile (rr-sim emits nothing):
 docker compose --profile sim up -d --build
-#   dashboard: http://127.0.0.1:8081/   token: sim-dev-token-not-a-secret
+#   dashboard: http://127.0.0.1:8081/   sign in as admin with $RR_ADMIN_PASSWORD,
+#   which compose defaults to the public literal sim-dev-password-not-a-secret
 
 # The real thing — a CH341/MeshToad granted to the container as exactly ONE
 # USB device node, config bind-mounted, state in a named volume:
@@ -729,18 +744,18 @@ sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 mkdir -p config && cp container/config.example.toml config/config.toml
 $EDITOR config/config.toml        # channel PSK, slot plan, what to publish
-{ printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env
+{ printf 'RR_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 24)"; echo COMPOSE_PROFILES=radio; } > .env
 chmod 0600 .env
 eval "$(container/radio-node.sh)"  # RR_RADIO_NODE=/dev/bus/usb/BBB/DDD
 docker compose --profile radio up -d --build
-#   dashboard: http://127.0.0.1:8081/   token: your RR_WEB_TOKEN
+#   dashboard: http://127.0.0.1:8081/   sign in as admin with your RR_ADMIN_PASSWORD
 ```
 
 The device grant is re-resolved after every replug
 (`eval "$(container/radio-node.sh)" && docker compose --profile radio up -d
 --force-recreate`) — the container keeps the node it was created with, the
 kernel hands out a new one. `RR_WEB_BIND=0.0.0.0` publishes to the LAN (read
-the security notes first: a token authenticates, it does not encrypt).
+the security notes first: a password authenticates, it does not encrypt).
 
 The command-by-command runbook is [`container/README.md`](container/README.md);
 the design, the measurements and what is verified vs inferred is

@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { get, wsUrl, type LogEvent, type PacketsPage } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 
 export type ConnStatus = "connecting" | "live" | "offline";
 
@@ -54,15 +54,12 @@ const EVENT_CAP = 1000;
 const Ctx = createContext<EventsApi | null>(null);
 
 export function EventsProvider({ children }: { children: ReactNode }) {
-  const auth = useToken();
-  const { token } = auth;
-  // The seed and the handshake are keyed on the credential actually put on the
-  // wire, not on the bearer token alone: a daemon guarded only by
-  // `[web] admin_password_hash` has no token, so keying on `token` left this
-  // loop never restarting when the operator signed in with the password — the
-  // page unlocked and its live stream stayed dead. `auth.header()` is exactly
-  // what `api.ts` sends, so this changes when that changes.
-  const credential = auth.header() ?? (token ? `Bearer ${token}` : null);
+  const auth = useAuth();
+  // The seed and the handshake are keyed on the credential this browser
+  // presents, so signing in restarts this loop instead of leaving it retrying a
+  // handshake the daemon keeps refusing. `version()` is that fact as a number:
+  // the password itself must never end up in a dependency or a URL built here.
+  const credential = auth.version();
   const [status, setStatus] = useState<ConnStatus>("connecting");
   const [hello, setHello] = useState<Hello | null>(null);
   const [events, setEvents] = useState<LogEvent[]>([]);
@@ -110,7 +107,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
 
   const resync = useCallback(async () => {
     try {
-      const page = await get<PacketsPage>(`/api/packets?since=${cursorRef.current}&n=200`, token);
+      const page = await get<PacketsPage>(`/api/packets?since=${cursorRef.current}&n=200`);
       if (alive.current && page.events?.length) {
         merge(page.events);
         asHistory(page.events);
@@ -125,7 +122,7 @@ export function EventsProvider({ children }: { children: ReactNode }) {
     if (!alive.current || unauthorized.current) return;
     setStatus("connecting");
     const since = cursorRef.current;
-    const ws = new WebSocket(wsUrl(token, since, 200));
+    const ws = new WebSocket(wsUrl(since, 200));
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -209,14 +206,14 @@ export function EventsProvider({ children }: { children: ReactNode }) {
       if (!unauthorized.current && !seeded.current) {
         seeded.current = true;
         try {
-          const page = await get<PacketsPage>("/api/packets?n=100", token);
+          const page = await get<PacketsPage>("/api/packets?n=100");
           if (!cancelled && page.events?.length) {
             const oldestFirst = [...page.events].reverse();
             merge(oldestFirst);
             asHistory(oldestFirst);
           }
         } catch {
-          // A 401 surfaces through the status poll/token gate; the WS
+          // A 401 surfaces through the store's refusal and the gate; the WS
           // reconnect loop is the fallback.
         }
       }

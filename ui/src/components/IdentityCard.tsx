@@ -24,8 +24,8 @@ import {
   type NodeInfoView,
   type NodeInfoWrite,
 } from "../api";
-import { useToken } from "../context/TokenContext";
 import { countdown, period, relative } from "../format";
+import { IntervalPicker } from "./IntervalPicker";
 import "../styles/identity.css";
 
 /**
@@ -190,7 +190,6 @@ export function IdentityCard({
   now: number;
   reload: () => void;
 }) {
-  const { token } = useToken();
   /** The table whose write is in flight; a second one would race the same file. */
   const [busy, setBusy] = useState<IdentityTable | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -234,18 +233,26 @@ export function IdentityCard({
   );
 
   const writeAdverts = useCallback(
-    (body: AdvertWrite) => void run("mc_advertise", () => postAdvertWrite(token, body)),
-    [run, token],
+    (body: AdvertWrite) => void run("mc_advertise", () => postAdvertWrite(body)),
+    [run],
   );
   const writeNodeInfo = useCallback(
-    (body: NodeInfoWrite) => void run("nodeinfo", () => postNodeInfoWrite(token, body)),
-    [run, token],
+    (body: NodeInfoWrite) => void run("nodeinfo", () => postNodeInfoWrite(body)),
+    [run],
   );
 
   const mc = identity?.meshcore ?? null;
   const mt = identity?.meshtastic ?? null;
-  const mcFile = effective?.mc_advertise ?? null;
-  const mtFile = effective?.nodeinfo ?? null;
+  // The editable half is the **file's** table: an identity write only moves the
+  // file, so the cadence or name just picked has to be read back from
+  // `*_file`, or the card would keep showing what this run armed and the edit
+  // would look like a dead button until the next restart. The armed tables stay
+  // beside them as "running now", and `?? armed` is the older daemon that serves
+  // only one half — there, the two are the same table by definition.
+  const mcFile = effective?.mc_advertise_file ?? effective?.mc_advertise ?? null;
+  const mtFile = effective?.nodeinfo_file ?? effective?.nodeinfo ?? null;
+  const mcArmed = effective?.mc_advertise ?? null;
+  const mtArmed = effective?.nodeinfo ?? null;
   const fabric = effective?.fabric ?? false;
 
   // MeshCore cannot be enabled without a name anywhere: firmware drops a nameless
@@ -283,11 +290,12 @@ export function IdentityCard({
           airframe="meshcore"
           side={mc}
           file={mcFile}
+          running={mcArmed}
           monitor={monitor}
           fabric={fabric}
           now={now}
           busy={busy === "mc_advertise"}
-          token={token}
+          onInterval={(s) => writeAdverts({ interval_s: s })}
           reload={reload}
           onEnable={mcHasName ? () => writeAdverts({ action: "enable" }) : openNamePanel}
           onDisable={() => writeAdverts({ action: "disable" })}
@@ -346,11 +354,12 @@ export function IdentityCard({
           airframe="meshtastic"
           side={mt}
           file={mtFile}
+          running={mtArmed}
           monitor={monitor}
           fabric={fabric}
           now={now}
           busy={busy === "nodeinfo"}
-          token={token}
+          onInterval={(s) => writeNodeInfo({ interval_s: s })}
           reload={reload}
           onEnable={() => writeNodeInfo({ action: "enable" })}
           onDisable={() => writeNodeInfo({ action: "disable" })}
@@ -404,13 +413,11 @@ export function IdentityCard({
  * be refused at the door, so the page says which halves can actually go.
  */
 function SendNow({
-  token,
   protocol,
   disabled,
   why,
   reload,
 }: {
-  token: string | null;
   protocol: "meshcore" | "meshtastic";
   disabled: boolean;
   why: string;
@@ -422,7 +429,7 @@ function SendNow({
     setBusy(true);
     setMsg(null);
     try {
-      await postAdvert(token, protocol);
+      await postAdvert(protocol);
       // One phrase, and nothing after it: the operator asked for the queue
       // confirmation, not the daemon's explanation of when the loop picks the
       // request up. The API still answers `note` for scripts that read the
@@ -436,7 +443,7 @@ function SendNow({
     } finally {
       setBusy(false);
     }
-  }, [token, protocol, reload]);
+  }, [protocol, reload]);
 
   return (
     <div className="ident-send">
@@ -470,15 +477,16 @@ function Half({
   airframe,
   side,
   file,
+  running,
   monitor,
   fabric,
   now,
   busy,
+  onInterval,
   onEnable,
   onDisable,
   enableLabel,
   enableHint,
-  token,
   reload,
   panel,
 }: {
@@ -487,15 +495,18 @@ function Half({
   airframe: "meshcore" | "meshtastic";
   side: IdentitySide | null;
   file: McAdvertiseView | NodeInfoView | null;
+  /** What **this run** armed, kept beside the file's table so a cadence write can
+   * say "written, and the running timer still says 12 h" instead of pretending. */
+  running: IdentitySide | McAdvertiseView | NodeInfoView | null;
   monitor: boolean;
   fabric: boolean;
   now: number;
   busy: boolean;
+  onInterval: (seconds: number) => void;
   onEnable: () => void;
   onDisable: () => void;
   enableLabel: string;
   enableHint: string;
-  token: string | null;
   reload: () => void;
   panel?: ReactNode;
 }) {
@@ -518,9 +529,23 @@ function Half({
 
   const slot = side?.slot ?? null;
   const source = side?.slot_source ?? null;
-  // The engine's interval if it answered, else the file's. Null only when neither
-  // did, which is a different answer from `0`.
-  const interval = side?.interval_s ?? file?.interval_s ?? null;
+  // Two numbers, and both are true of different things: the **file's** cadence is
+  // what this control edits and what the next start arms, the **armed** one is what
+  // is counting down right now. A cadence write moves the first and not the second,
+  // so a card that read only the armed table would show no change at all.
+  const interval = file?.interval_s ?? side?.interval_s ?? null;
+  const armedInterval = running?.interval_s ?? null;
+  // The picker needs the route's own range. An older daemon serves none of it, and
+  // a picker without a range would offer values the server answers 400 to, so the
+  // card falls back to the read-only chip it used before.
+  const bounds =
+    file && file.interval_min_s != null && file.interval_max_s != null
+      ? {
+          min_s: file.interval_min_s,
+          max_s: file.interval_max_s,
+          default_s: file.interval_default_s ?? 12 * 3600,
+        }
+      : null;
   // The file's own `slot` key. It only earns a sentence when it disagrees with
   // where this run actually leaves — which is exactly the pending-write case.
   const ownSlot = file?.slot ?? null;
@@ -589,13 +614,27 @@ function Half({
       ) : null}
 
       <div className="chips">
-        {interval !== null ? (
+        {bounds ? (
+          // The cadence is a config key, so this is a file write like the enable
+          // beside it: the picker shows the file's value and says what this run is
+          // still on until the restart.
+          <IntervalPicker
+            fileInterval={file?.interval_s ?? null}
+            runningInterval={armedInterval}
+            min_s={bounds.min_s}
+            max_s={bounds.max_s}
+            default_s={bounds.default_s}
+            table={table}
+            busy={busy}
+            onWrite={onInterval}
+          />
+        ) : interval !== null ? (
+          // No served range (a daemon older than the picker), or no table at all:
+          // "every 0 s" would be a number the daemon never answered.
           <span className="chip">
             every <b>{period(interval)}</b>
           </span>
         ) : (
-          // No interval from either side: "every 0 s" would be a number the daemon
-          // never answered.
           <span className="chip">
             interval <span className="ident-absent">not reported</span>
           </span>
@@ -783,7 +822,6 @@ function Half({
               the browser's point of view (see SendNow). */}
           {enabled ? (
             <SendNow
-              token={token}
               protocol={airframe === "meshcore" ? "meshcore" : "meshtastic"}
               disabled={!armed || monitor}
               why={

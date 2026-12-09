@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, X } from "lucide-react";
 import { ApiError, getPacket, type PacketDetail } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { clock, relative, snrDba } from "../format";
 import { useNow } from "../hooks/useNow";
 import "../styles/packet.css";
@@ -40,7 +40,7 @@ interface Props {
 }
 
 export function PacketViewerDialog({ target, onClose }: Props) {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const now = useNow(1);
   const [row, setRow] = useState<PacketDetail | null>(null);
   const [problem, setProblem] = useState<{ title: string; note?: string } | null>(null);
@@ -57,7 +57,7 @@ export function PacketViewerDialog({ target, onClose }: Props) {
     setRow(null);
     setProblem(null);
     setCopied(false);
-    getPacket(token, target.seq, target.filters)
+    getPacket(target.seq, target.filters)
       .then((d) => {
         if (live) setRow(d);
       })
@@ -78,7 +78,7 @@ export function PacketViewerDialog({ target, onClose }: Props) {
     return () => {
       live = false;
     };
-  }, [token, target?.seq, JSON.stringify(target?.filters ?? {})]);
+  }, [credential, target?.seq, JSON.stringify(target?.filters ?? {})]);
 
   // Escape closes, Tab is trapped inside the dialog, and the document behind
   // a modal stops scrolling: `/snoop` scrolls the document itself, so a wheel

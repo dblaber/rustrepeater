@@ -27,23 +27,14 @@ export interface Envelope {
   warnings?: string[];
 }
 
-/**
- * Attach the credential. `token` is the bearer token the caller read from the
- * auth context, which is what every page has always passed; the store is asked
- * first because it is the one that also knows the **admin password**, and a
- * held password outranks a held token (the daemon accepts either, and the
- * password is the credential a human is standing behind).
- */
-function credential(token: string | null): string | null {
-  const held = auth.header();
-  if (held) return held;
-  return token ? `Bearer ${token}` : null;
-}
-
-async function raw(path: string, init: RequestInit, token: string | null): Promise<unknown> {
+async function raw(path: string, init: RequestInit): Promise<unknown> {
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");
-  const offered = credential(token);
+  // The credential is the admin password the auth store holds, and nothing
+  // else: one reader, so a request can never present something other than what
+  // this browser signed in with — which is also what makes a refusal comparable
+  // against `offered` below.
+  const offered = auth.header();
   if (offered) headers.set("Authorization", offered);
   if (init.body != null && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -71,12 +62,12 @@ async function raw(path: string, init: RequestInit, token: string | null): Promi
   return json;
 }
 
-export async function get<T = unknown>(path: string, token: string | null): Promise<T> {
-  const body = await raw(path, { method: "GET" }, token);
+export async function get<T = unknown>(path: string): Promise<T> {
+  const body = await raw(path, { method: "GET" });
   return unwrap(body) as T;
 }
 
-export async function post<T = unknown>(path: string, body: unknown, token: string | null): Promise<T> {
+export async function post<T = unknown>(path: string, body: unknown): Promise<T> {
   // A string body is always raw config (TOML); the daemon accepts either the
   // TOML itself or {"text": "..."}. Wrapping it here keeps one call shape.
   const text = typeof body === "string" ? JSON.stringify({ text: body }) : JSON.stringify(body ?? {});
@@ -85,7 +76,7 @@ export async function post<T = unknown>(path: string, body: unknown, token: stri
     body: text,
     headers: { "Content-Type": "application/json" },
   };
-  const parsed = await raw(path, init, token);
+  const parsed = await raw(path, init);
   return unwrap(parsed) as T;
 }
 
@@ -318,6 +309,11 @@ export interface PositionFileView {
   /** The interval actually on air: max(configured, 21960 s). */
   effective_interval_s: number;
   interval_floor_s: number;
+  /** The route's own range, which is **not** the floor above: 1 s is writable and
+   * is lifted to `interval_floor_s` on air. Optional on an older daemon. */
+  interval_min_s?: number;
+  interval_max_s?: number;
+  interval_default_s?: number;
   precision_bits: number;
   slot: string | null;
   slot_resolved: string | null;
@@ -330,6 +326,11 @@ export interface Effective {
   radios: string[];
   fabric: boolean;
   monitor_only: boolean;
+  /** Whether this listener asks for the admin password at all — the daemon's own
+   * `has_credential()`. The sign-in gate is armed from this fact, and so is the
+   * first-run checklist's credential step: a loopback bench that arms no password
+   * has no credential to make a chore of. */
+  authenticated: boolean;
   slots: EffectiveSlot[];
   /** What the run armed; a channel write is a file write, so this is the table
    * being replaced once a key edit answers `restart_required`. */
@@ -372,6 +373,16 @@ export interface Effective {
    * in degrees, the interval that actually goes on air and the slot it leaves
    * from. Optional because an older daemon omits the table entirely. */
   position?: PositionFileView | null;
+  /** `[mc_advertise]` / `[nodeinfo]` / `[position]` **as the file on disk has
+   * them** — what the next start will arm. The three keys above are what this run
+   * armed, and an identity write only moves the file, so every editable field
+   * (the cadence, `enabled`, the names) is read from this half; the armed half is
+   * only ever shown as "running now". Null with no file, or one that no longer
+   * parses — which the page says, rather than filling in the armed values and
+   * implying they were just written. Same convention as `channels_file`. */
+  mc_advertise_file?: McAdvertiseView | null;
+  nodeinfo_file?: NodeInfoView | null;
+  position_file?: PositionFileView | null;
   bridge: {
     enabled: boolean;
     mt_shift: boolean;
@@ -547,8 +558,8 @@ export interface Stats {
  * (the default `[mqtt] qos` is 0, which acknowledges nothing). `last_error`
  * survives a reconnect on purpose: the question after a green badge is still
  * *what was wrong*. Nothing here can carry a credential — `[mqtt]`'s only
- * secret is the name of an environment variable, and the web token is not in
- * this shape at all.
+ * secret is the name of an environment variable, and no web credential appears
+ * in this shape at all.
  */
 export interface BusView {
   configured: boolean;
@@ -706,23 +717,22 @@ export interface PacketsPage {
   truncated?: boolean;
 }
 
-export function wsUrl(token: string | null, since: number, n: number): string {
+export function wsUrl(since: number, n: number): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const params = new URLSearchParams();
   if (since > 0) params.set("since", String(since));
   params.set("n", String(n));
-  return `${proto}//${window.location.host}/api/events${withCredential(params.toString(), token)}`;
+  return `${proto}//${window.location.host}/api/events${withCredential(params.toString())}`;
 }
 
 /**
  * A WebSocket handshake cannot set a header, so the credential rides in the
  * query — the one form the daemon accepts, and only on a request that asks to
- * upgrade. The store's own choice comes first (`auth=` is the admin password as
- * Basic, `token=` the bearer token); the caller's `token` is the fallback for a
- * caller that holds one the store does not.
+ * upgrade. It is the admin password as the base64 Basic value the auth store
+ * holds (`auth=`), appended to whatever the caller already asked for.
  */
-function withCredential(query: string, token: string | null): string {
-  const held = auth.query() || (token ? `token=${encodeURIComponent(token)}` : "");
+function withCredential(query: string): string {
+  const held = auth.query();
   if (!held) return query ? `?${query}` : "";
   return query ? `?${query}&${held}` : `?${held}`;
 }
@@ -834,16 +844,16 @@ export function snoopQuery(f: SnoopFilters, extra: Record<string, string | numbe
   return q ? `?${q}` : "";
 }
 
-export function snoopWsUrl(token: string | null, f: SnoopFilters, since: number, n: number): string {
+export function snoopWsUrl(f: SnoopFilters, since: number, n: number): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const q = snoopQuery(f, { since: since > 0 ? since : undefined, n }).replace(/^\?/, "");
-  return `${proto}//${window.location.host}/api/snoop/events${withCredential(q, token)}`;
+  return `${proto}//${window.location.host}/api/snoop/events${withCredential(q)}`;
 }
 
 /** `GET /api/snoop` — a filtered page of the ring, oldest first. */
-export async function getSnoop(token: string | null, f: SnoopFilters, since: number, n: number): Promise<SnoopPage> {
+export async function getSnoop(f: SnoopFilters, since: number, n: number): Promise<SnoopPage> {
   const q = snoopQuery(f, { since: since > 0 ? since : undefined, n });
-  return get<SnoopPage>(`/api/snoop${q}`, token);
+  return get<SnoopPage>(`/api/snoop${q}`);
 }
 
 
@@ -902,8 +912,8 @@ export interface MetricsData {
   slot_order: string[];
 }
 
-export async function getMetrics(token: string | null, minutes: number): Promise<MetricsData> {
-  return get<MetricsData>(`/api/metrics?minutes=${minutes}`, token);
+export async function getMetrics(minutes: number): Promise<MetricsData> {
+  return get<MetricsData>(`/api/metrics?minutes=${minutes}`);
 }
 
 
@@ -1015,8 +1025,8 @@ export interface SlotsErrorBody {
   slots?: SlotView[];
 }
 
-export async function getSlots(token: string | null): Promise<SlotsData> {
-  const body = await raw("/api/config/slots", { method: "GET" }, token);
+export async function getSlots(): Promise<SlotsData> {
+  const body = await raw("/api/config/slots", { method: "GET" });
   return unwrap(body) as SlotsData;
 }
 
@@ -1028,13 +1038,11 @@ export async function getSlots(token: string | null): Promise<SlotsData> {
  * against the file on disk is diffed against the file the operator saw. */
 export async function postSlots(
   slots: SlotDraft[],
-  token: string | null,
   baseToml?: string | null,
 ): Promise<SlotsPreview> {
   const body = await raw(
     "/api/config/slots",
     { method: "POST", body: JSON.stringify(baseToml ? { slots, base_toml: baseToml } : { slots }) },
-    token,
   );
   return unwrap(body) as SlotsPreview;
 }
@@ -1112,8 +1120,8 @@ export interface Starter {
   fits?: boolean;
 }
 
-export async function getPresets(token: string | null): Promise<PresetsData> {
-  const body = await raw("/api/config/presets", { method: "GET" }, token);
+export async function getPresets(): Promise<PresetsData> {
+  const body = await raw("/api/config/presets", { method: "GET" });
   return unwrap(body) as PresetsData;
 }
 
@@ -1195,8 +1203,8 @@ export interface ChannelWriteResult {
 }
 
 /** `GET /api/config/effective` — the whole armed plan, channels included. */
-export async function getEffective(token: string | null): Promise<Effective> {
-  return get<Effective>("/api/config/effective", token);
+export async function getEffective(): Promise<Effective> {
+  return get<Effective>("/api/config/effective");
 }
 
 /** The two facts `/channels` reads from `GET /api/config`: which file backs this
@@ -1209,8 +1217,8 @@ export interface ConfigFileState {
   redacted: string[];
 }
 
-export async function getConfigState(token: string | null): Promise<ConfigFileState> {
-  return get<ConfigFileState>("/api/config", token);
+export async function getConfigState(): Promise<ConfigFileState> {
+  return get<ConfigFileState>("/api/config");
 }
 
 /**
@@ -1218,11 +1226,10 @@ export async function getConfigState(token: string | null): Promise<ConfigFileSt
  * daemon takes `secret_b64` in the body and never in a query string, so the value
  * cannot end up in a URL, a history entry or an access log.
  */
-export async function postChannel(token: string | null, body: ChannelWrite): Promise<ChannelWriteResult> {
+export async function postChannel(body: ChannelWrite): Promise<ChannelWriteResult> {
   const parsed = await raw(
     "/api/config/channels",
     { method: "POST", body: JSON.stringify(body) },
-    token,
   );
   return unwrap(parsed) as ChannelWriteResult;
 }
@@ -1250,6 +1257,12 @@ export interface McAdvertiseView {
   /** MeshCore's advert **type** (`repeater`, `chat`) — not a Meshtastic role. */
   type: string;
   interval_s: number;
+  /** The range `POST /api/config/adverts` accepts, served with the table so an
+   * editor never hard-codes a floor the daemon has since moved. Optional: a
+   * daemon older than the picker omits all three and the card shows no picker. */
+  interval_min_s?: number;
+  interval_max_s?: number;
+  interval_default_s?: number;
   slot: string | null;
   /** Path to the ed25519 seed file. A path, never the seed. */
   key: string | null;
@@ -1268,6 +1281,10 @@ export interface NodeInfoView {
   interval_s: number;
   /** The floor the server refuses anything under (3600 s). */
   interval_min_s: number;
+  /** `interval_max_s` / `interval_default_s` join it on a daemon new enough to
+   * serve the picker; see `McAdvertiseView` for why they are optional. */
+  interval_max_s?: number;
+  interval_default_s?: number;
   slot: string | null;
   /** The slot it actually leaves from, when `slot` names none. */
   slot_resolved: string | null;
@@ -1435,23 +1452,18 @@ export interface NodeInfoWriteResult extends IdentityWriteBase {
 export type IdentityWriteResult = AdvertWriteResult | NodeInfoWriteResult;
 
 /** One adverts write. JSON only, like every other write route. */
-export async function postAdvertWrite(token: string | null, body: AdvertWrite): Promise<AdvertWriteResult> {
+export async function postAdvertWrite(body: AdvertWrite): Promise<AdvertWriteResult> {
   const parsed = await raw(
     "/api/config/adverts",
     { method: "POST", body: JSON.stringify(body) },
-    token,
   );
   return unwrap(parsed) as AdvertWriteResult;
 }
 
-export async function postNodeInfoWrite(
-  token: string | null,
-  body: NodeInfoWrite,
-): Promise<NodeInfoWriteResult> {
+export async function postNodeInfoWrite(body: NodeInfoWrite): Promise<NodeInfoWriteResult> {
   const parsed = await raw(
     "/api/config/nodeinfo",
     { method: "POST", body: JSON.stringify(body) },
-    token,
   );
   return unwrap(parsed) as NodeInfoWriteResult;
 }
@@ -1474,13 +1486,12 @@ export async function postNodeInfoWrite(
  * "queued", not "sent". A monitor/survey run refuses (409) and says so.
  */
 export async function postAdvert(
-  token: string | null,
   protocol: "meshcore" | "meshtastic" | "both" = "both",
 ): Promise<{ queued: boolean; protocol: string; note: string }> {
   const parsed = await raw("/api/advert", {
     method: "POST",
     body: JSON.stringify({ protocol }),
-  }, token);
+  });
   return unwrap(parsed) as { queued: boolean; protocol: string; note: string };
 }
 
@@ -1501,21 +1512,19 @@ export type PositionWrite = PositionSet & { action?: "set" | "enable" | "disable
 
 /** `POST /api/config/position` — write the fixed position. */
 export async function postPosition(
-  token: string | null,
   body: PositionWrite,
 ): Promise<IdentityWriteResult> {
   const parsed = await raw("/api/config/position", {
     method: "POST",
     body: JSON.stringify(body),
-  }, token);
+  });
   return unwrap(parsed) as IdentityWriteResult;
 }
 
-export async function postMqtt(token: string | null, body: MqttWrite): Promise<MqttWriteResult> {
+export async function postMqtt(body: MqttWrite): Promise<MqttWriteResult> {
   const parsed = await raw(
     "/api/config/mqtt",
     { method: "POST", body: JSON.stringify(body) },
-    token,
   );
   return unwrap(parsed) as MqttWriteResult;
 }
@@ -1624,9 +1633,9 @@ export interface UsageRow {
  * default window, and it clamps what it is given — the answer's `window_s` is
  * the one it used, so that is the number the page prints.
  */
-export async function getNoise(token: string | null, windowS?: number): Promise<ConditionView> {
+export async function getNoise(windowS?: number): Promise<ConditionView> {
   const q = windowS ? `?window_s=${windowS}` : "";
-  return get<ConditionView>(`/api/noise${q}`, token);
+  return get<ConditionView>(`/api/noise${q}`);
 }
 
 /* --------------------------------------------------------------- transmit --- */
@@ -1649,10 +1658,9 @@ export interface SendResult {
 
 /** Queue one text on one armed channel. */
 export async function postSend(
-  token: string | null,
   body: { text: string; protocol: string; channel?: string },
 ): Promise<SendResult> {
-  return post<SendResult>("/api/send", body, token);
+  return post<SendResult>("/api/send", body);
 }
 
 /* ------------------------------------------------- nodes and relay bytes --- */
@@ -1808,14 +1816,12 @@ export interface NodesData {
 }
 
 export async function getNodes(
-  token: string | null,
   rule: DirectRule = "all",
   n = 500,
   airframe: AirframeRule = "all",
 ): Promise<NodesData> {
   return get<NodesData>(
     `/api/nodes?n=${n}&direct_only=${rule}&protocol=${airframe}`,
-    token,
   );
 }
 
@@ -1850,7 +1856,6 @@ export interface PacketDetail extends SnoopEntry {
  * shown. A cursor the ring has evicted rejects with code `aged_out`.
  */
 export async function getPacket(
-  token: string | null,
   seq: number | "latest",
   filters?: Record<string, string | number | boolean>,
 ): Promise<PacketDetail> {
@@ -1860,7 +1865,6 @@ export async function getPacket(
   const which = String(seq);
   return get<PacketDetail>(
     `/api/snoop/packet/${encodeURIComponent(which)}${qs ? `?${qs}` : ""}`,
-    token,
   );
 }
 /* -------------------------------------------------------- daemon restart --- */
@@ -1878,8 +1882,8 @@ export interface RestartQueued {
  * same port within a few seconds — so this reply alone proves nothing about
  * the run that follows. Poll `getConfigState` until `matches_running` is true.
  */
-export async function postRestart(token: string | null): Promise<RestartQueued> {
-  return post<RestartQueued>("/api/restart", null, token);
+export async function postRestart(): Promise<RestartQueued> {
+  return post<RestartQueued>("/api/restart", null);
 }
 
 /* ------------------------------------------------------------ survey scan --- */
@@ -2034,8 +2038,8 @@ export interface ScanSwitch {
  * demand: the loop owns the radio, so a combination the operator wants
  * re-checked is answered by the loop's next cycle, not by this request.
  */
-export async function fetchScan(token: string | null): Promise<SurveyView> {
-  return get<SurveyView>("/api/scan", token);
+export async function fetchScan(): Promise<SurveyView> {
+  return get<SurveyView>("/api/scan");
 }
 
 /**
@@ -2046,11 +2050,54 @@ export async function fetchScan(token: string | null): Promise<SurveyView> {
  * `resumes` brings it back. If the file has no `[survey]` grid, this writes the
  * default one and says so in `written`/`moved`.
  */
-export async function startScan(token: string | null, minutes: number): Promise<ScanSwitch> {
-  return post<ScanSwitch>("/api/scan/start", { minutes }, token);
+export async function startScan(minutes: number): Promise<ScanSwitch> {
+  return post<ScanSwitch>("/api/scan/start", { minutes });
 }
 
 /** `POST /api/scan/stop` — close the scan window early; relaying resumes now. */
-export async function stopScan(token: string | null): Promise<ScanSwitch> {
-  return post<ScanSwitch>("/api/scan/stop", {}, token);
+export async function stopScan(): Promise<ScanSwitch> {
+  return post<ScanSwitch>("/api/scan/stop", {});
+}
+
+/** What `POST /api/config/password` answers. Every field is the daemon's fact;
+ * none of them can carry the password or its hash. */
+export interface PasswordResult {
+  /** The file written, or null when nothing moved (or this run has no file). */
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  matches_running: boolean | null;
+  /** Secret-scrubbed by the server (`[redacted]` on the hash line) and not
+   * rendered by the dashboard — see `ChannelWriteResult` for why. */
+  new_toml: string;
+  diff: string;
+  warnings: string[];
+  note: string | null;
+  /** True once the listener checks the new password — which for this route is
+   * the same response, because it swaps the verifier instead of waiting for a
+   * restart. `false` means the daemon could not re-key itself and the sentence
+   * in `note` is the one about restarting. */
+  now_enforced: boolean;
+  /** True when a credential is armed after this call, including when the file
+   * already said it and nothing was written. */
+  password_set: boolean;
+}
+
+/**
+ * `POST /api/config/password` — set or change the admin password.
+ *
+ * `current` is the password the daemon uses **now**, and it is required exactly
+ * when one is set: the header gate proves someone with the credential opened a
+ * page, not that the person typing is the one replacing it. Passing `null` when
+ * nothing is armed is the honest shape — the route refuses a `current` there
+ * (`no_current_needed`) rather than ignoring it.
+ *
+ * The value goes out in the request body and comes back as nothing: no echo, no
+ * hash, and `new_toml`/`diff` carry `[redacted]` on the hash line.
+ */
+export async function postPassword(
+  current: string | null,
+  password: string,
+): Promise<PasswordResult> {
+  return post<PasswordResult>("/api/config/password", { current, password });
 }

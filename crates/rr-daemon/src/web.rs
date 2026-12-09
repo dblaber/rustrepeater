@@ -27,6 +27,7 @@ mod mqtt_api;
 mod noise_api;
 mod openapi;
 mod packet_api;
+mod password_api;
 mod presets_api;
 mod scan_api;
 pub(crate) mod slots_api;
@@ -133,30 +134,39 @@ pub const ROUTES: &[(&str, Method)] = &[
     // this route is peer-gated like the channel writer. No endpoint here serves
     // a credential — the file is the only place the password lands.
     ("/api/config/mqtt", Method::POST),
+    // The credential itself. The one write here that takes effect without a
+    // restart, because a password belongs to the listener and not to the scan
+    // loop — and therefore the one write that has to check the password it is
+    // replacing from the *body*, not only from the header that got it here.
+    ("/api/config/password", Method::POST),
 ];
 
 /// What a handler may reach: the engine's views, the config it is running, the
-/// text that config was read from, and the token. Never the radio.
+/// text that config was read from, and the admin password. Never the radio.
 pub struct Api {
     pub shared: Arc<Shared>,
-    /// The config the scan loop actually armed with. `apply` changes the file on
-    /// disk, not this, until the process restarts — which is why `/api/config`
-    /// reports whether the two agree.
+    /// The config the scan loop armed with. `apply` changes the file on disk, not
+    /// this, until the process restarts — which is why `/api/config` reports
+    /// whether the two agree.
     pub running: Arc<Config>,
-    /// The file's text at load time, for that comparison (`None` when the run
-    /// was not started from a file).
+    /// The file's text at load time, for that comparison (`None` when the run was
+    /// not started from a file).
     pub running_text: Option<String>,
-    /// The machine credential: compared in constant time by [`require_token`].
-    token: Option<String>,
-    /// The human credential — the admin password, as an Argon2id hash — with the
-    /// verification cache in front of it. `password_configured` is all the routes
-    /// ever read from it; the check itself happens in the middleware, once per
-    /// connection rather than once per request.
-    admin: crate::auth::Verifier,
+    /// The one credential: the admin password, with its verification cache in
+    /// front of it. Behind a lock so `POST /api/config/password` can swap it into
+    /// the **running** listener the moment it writes the file — otherwise an
+    /// operator changes a password and is then locked out of a daemon still
+    /// checking the old one, or still checking nothing. Cloned as an `Arc` so a
+    /// request never holds the lock across an Argon2 verification.
+    admin: std::sync::RwLock<Arc<crate::auth::Verifier>>,
+    /// `Some` when this run has a file the password route may rewrite. `None` for
+    /// a fabric's derived config: the route refuses there rather than writing
+    /// somewhere the operator did not name.
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 impl Api {
-    fn new(shared: Arc<Shared>, cfg: &Config, token: Option<String>) -> Self {
+    fn new(shared: Arc<Shared>, cfg: &Config) -> Self {
         let running_text = cfg
             .source
             .as_ref()
@@ -177,48 +187,52 @@ impl Api {
             shared,
             running: Arc::new(cfg.clone()),
             running_text,
-            token,
-            admin,
+            admin: std::sync::RwLock::new(Arc::new(admin)),
+            config_path: cfg.source.as_ref().map(std::path::PathBuf::from),
         }
     }
 
-    /// Does this listener ask for any credential at all? A 401 challenge only makes
-    /// sense when it does, and the banner says which kind.
+    /// The verifier this listener is using **now**.
+    fn admin(&self) -> Arc<crate::auth::Verifier> {
+        // A poisoned lock means some handler panicked while swapping; the verifier
+        // inside is still a valid value, and turning every later request into a 500
+        // because an unrelated route panicked is not a failure mode to design in.
+        self.admin.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Install a new admin credential in the running listener. The password route
+    /// calls this **after** the file write succeeds, so file and listener agree in
+    /// that order and in no other.
+    pub(crate) fn set_admin(&self, secret: Option<crate::auth::AdminSecret>) {
+        let mut w = self.admin.write().unwrap_or_else(|p| p.into_inner());
+        *w = Arc::new(crate::auth::Verifier::new(secret));
+    }
+
+    /// Does this listener ask for a credential at all? A 401 only makes sense
+    /// when it does, and the startup banner says what is armed.
     fn asks_for_something(&self) -> bool {
-        self.token.is_some() || self.admin.password_configured()
+        self.admin().password_configured()
     }
 
-    /// Which credentials the contract may claim. Derived from what this listener
-    /// actually holds, because a document that advertises a door that is not there
-    /// is worse than one that says nothing.
+    /// Which credentials the contract may claim — the password, or nothing —
+    /// derived from what this listener actually holds, because a document that
+    /// advertises a door that is not there is worse than one that says nothing.
     fn credential_claims(&self) -> Vec<openapi::Credential> {
-        let mut claims = Vec::new();
-        if self.token.is_some() {
-            claims.push(openapi::Credential::Bearer);
+        if self.admin().password_configured() {
+            vec![openapi::Credential::Basic]
+        } else {
+            Vec::new()
         }
-        if self.admin.password_configured() {
-            claims.push(openapi::Credential::Basic);
-        }
-        claims
     }
 }
 
-/// What the startup banner says about the credential, built from the two *resolved*
-/// values so it can never describe a credential the listener does not have.
 /// What the listener asks for, in the line the operator reads at startup — and in
-/// which form the admin password is held, because `argon2id` and `plaintext` are
+/// which form the password is held, because `argon2id` and `plaintext` are
 /// different things to have committed to a repo. The value is never in here.
-fn credential_note(token: &Option<String>, admin: Option<&crate::auth::AdminSecret>) -> String {
-    match (token.is_some(), admin) {
-        (true, Some(secret)) => format!(
-            " (bearer token or admin password ({}) — either opens it)",
-            secret.kind()
-        ),
-        (true, None) => " (bearer token required)".into(),
-        (false, Some(secret)) => {
-            format!(" (admin password ({}) required: Basic auth)", secret.kind())
-        }
-        (false, None) => " (no credential: open to whoever can reach this bind)".into(),
+fn credential_note(admin: Option<&crate::auth::AdminSecret>) -> String {
+    match admin {
+        Some(secret) => format!(" (admin password ({}) required: Basic auth)", secret.kind()),
+        None => " (no password set: open to whoever can reach this bind)".into(),
     }
 }
 
@@ -229,7 +243,6 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
     let Some(listen) = cfg.web.listen.clone() else {
         return Ok(());
     };
-    let token = cfg.web.resolve_token()?;
     // Resolved here, not inside `Api::new`, because a named environment variable
     // that is not set is a refused start, not a listener that quietly asks for no
     // password: an operator who points at `$RR_ADMIN_PASSWORD` expects it to be
@@ -248,7 +261,7 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
         .context("reading the web API's bound address")?;
     // `tokio::net::TcpListener::from_std` requires non-blocking mode.
     listener.set_nonblocking(true).ok();
-    let api = Arc::new(Api::new(shared.clone(), cfg, token.clone()));
+    let api = Arc::new(Api::new(shared.clone(), cfg));
     // The live fan-out exists only while the API does; `push` skips it when it
     // does not, so a run without `[web]` pays nothing per event. The snoop
     // fan-out is attached the same way for the same reason: a daemon with no
@@ -257,12 +270,12 @@ pub fn start(cfg: &Config, shared: Arc<Shared>) -> Result<()> {
     let _ = shared.attach_snoop_live(cfg.web.live_capacity.max(64));
     println!(
         "web API: http://{bound}{} — REST + /api/events, contract at /openapi.json",
-        credential_note(&token, admin_secret.as_ref())
+        credential_note(admin_secret.as_ref())
     );
     // What the listener is really comparing, said out loud. A plaintext value may
     // have come from the file (the common case, and the one `Config::load` tightens
     // the mode of) or from the variable the file names, and the remedy differs: only
-    // the first is something `passwd` can rewrite.
+    // the first is something `passwd` or the dashboard can rewrite.
     if admin_secret.as_ref().is_some_and(|s| s.is_plaintext()) {
         if cfg.web.admin_password_in_file() {
             println!(
@@ -340,7 +353,7 @@ fn resolve_addr(listen: &str) -> Result<SocketAddr> {
 /// The router, with state attached. Split out from [`start`] so the whole API is
 /// testable with `tower::ServiceExt::oneshot` and no socket at all.
 pub fn router(api: Arc<Api>) -> Router {
-    let auth = middleware::from_fn_with_state(api.clone(), require_token);
+    let auth = middleware::from_fn_with_state(api.clone(), require_credential);
     let api_routes = Router::new()
         .route("/status", get(status))
         .route("/packets", get(packets))
@@ -379,7 +392,14 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/config/adverts", post(advert_api::post_adverts))
         .route("/config/nodeinfo", post(advert_api::post_nodeinfo))
         .route("/config/position", post(advert_api::post_position))
+        // The credential itself. Unlike every other write here, this one cannot
+        // be gated on a credential the operator is about to lose, so it checks the
+        // current password from the body before it changes anything.
+        .route("/config/password", post(password_api::post_password))
         .route("/advert", post(advert))
+        // The bus: `[mqtt]`'s scalars, including the broker password, which is why
+        // this route is peer-gated like the channel writer. No endpoint here serves
+        // a credential — the file is the only place the password lands.
         .route("/config/mqtt", post(mqtt_api::post_mqtt))
         .route_layer(auth);
     Router::new()
@@ -393,13 +413,13 @@ pub fn router(api: Arc<Api>) -> Router {
 /// The auth gate for `/api/*` (the whole nested router carries it, so nothing here
 /// needs to know the route table).
 ///
-/// Two credentials, two shapes: the **bearer token** is the machine credential
-/// (`curl -H 'Authorization: Bearer …'`), the **admin password** is the human one
-/// and arrives as HTTP Basic, because that is what a browser can offer without a
-/// bespoke login endpoint. Either one opens the API. With neither configured the
-/// API serves unauthenticated — `Web::open_api_note` says that out loud at startup,
-/// because a bearer token over cleartext authenticates without encrypting and so
-/// was never what made a wide bind safe.
+/// One credential: the **admin password**, as HTTP Basic, because that is what a
+/// browser can offer without a bespoke login endpoint and what `curl -u` sends.
+/// With none configured the API serves unauthenticated — `Web::open_api_note`
+/// says that out loud at startup, because a credential over cleartext
+/// authenticates without encrypting and so was never what made a wide bind safe.
+/// (The bearer token this used to also accept is gone: a second door onto the
+/// same rooms, and it cost the dashboard a second login field.)
 ///
 /// A credential is read from the query **only on a websocket handshake**, which
 /// cannot set headers: a URL is what a proxy and an access log record, so the same
@@ -412,7 +432,7 @@ pub fn router(api: Arc<Api>) -> Router {
 /// credential the page cannot clear. The schemes are still named, in
 /// `x-auth-methods` and in the error text, which is what a script reads.
 /// It never says which half was wrong beyond what the client already knows it sent.
-async fn require_token(
+async fn require_credential(
     State(api): State<Arc<Api>>,
     req: axum::extract::Request,
     next: Next,
@@ -436,24 +456,6 @@ async fn require_token(
     }
     let query = req.uri().query().unwrap_or("").to_string();
 
-    // Bearer: header always, query (`?token=`) on a handshake.
-    if let Some(presented) = auth_scheme_value(header.as_deref(), "bearer")
-        .or_else(|| upgrading.then(|| query_value(&query, "token")).flatten())
-    {
-        let ok = api
-            .token
-            .as_deref()
-            .is_some_and(|want| ct_eq(presented.as_bytes(), want.as_bytes()));
-        return if ok {
-            next.run(req).await
-        } else {
-            unauthorized(
-                &api,
-                "the bearer token is not the one this daemon was given",
-            )
-        };
-    }
-
     // Basic: header always, query (`?auth=<base64>`) on a handshake.
     let basic = auth_scheme_value(header.as_deref(), "basic")
         .or_else(|| upgrading.then(|| query_value(&query, "auth")).flatten());
@@ -472,7 +474,7 @@ async fn require_token(
         }
         // Argon2id, believed for a few minutes afterwards (`auth::Verifier`), which
         // is why a page that polls every second does not burn a core hashing.
-        return if api.admin.verify(&password) {
+        return if api.admin().verify(&password) {
             next.run(req).await
         } else {
             unauthorized(&api, "the admin password is not the one this daemon has")
@@ -481,11 +483,8 @@ async fn require_token(
 
     unauthorized(
         &api,
-        if api.token.is_some() {
-            "no credential: send Authorization: Bearer <token>, or the admin password as Basic"
-        } else {
-            "no credential: this daemon asks for its admin password (Basic auth)"
-        },
+        "no credential: this daemon asks for its admin password as HTTP Basic \
+         (`Authorization: Basic base64(admin:<password>)`, or `curl -u admin:…`)",
     )
 }
 
@@ -499,9 +498,11 @@ fn username_is_admin(user: &str) -> bool {
     user.is_empty() || user.eq_ignore_ascii_case("admin")
 }
 
-/// `"Bearer abc"` / `"bearer abc"` → `Some("abc")`, scheme case-insensitive per
-/// RFC 7235. Anything else (including a bare value with no scheme, which older
-/// clients send) is `None` so the other credential gets its chance.
+/// The value behind `scheme `, case-insensitively per RFC 7235: `"Basic abc"` →
+/// `Some("abc")`. Anything else is `None` — a bare value with no scheme, or a
+/// scheme this listener does not hold (a stale `Bearer` client is the common
+/// one), which is a client that has not offered the password rather than one
+/// whose password was wrong.
 fn auth_scheme_value(header: Option<&str>, scheme: &str) -> Option<String> {
     let value = header?;
     let (got, rest) = value.split_once(char::is_whitespace)?;
@@ -529,7 +530,7 @@ fn decode_basic(b64: &str) -> Option<(String, String)> {
 /// The `401` every refusal shares: the same envelope shape as the rest of the API,
 /// plus `x-auth-methods` naming the schemes **this** listener can check.
 ///
-/// Deliberately no `WWW-Authenticate` (see [`require_token`]): a challenge is what
+/// Deliberately no `WWW-Authenticate` (see [`require_credential`]): a challenge is what
 /// makes a browser open its own credentials dialog, and this daemon already ships
 /// a sign-in surface. A machine client does not need the challenge either — the
 /// schemes are in the header and in the error text, and `/openapi.json` declares
@@ -556,34 +557,20 @@ fn unauthorized(api: &Api, reason: &str) -> Response {
         .into_response()
 }
 
-/// The schemes this listener holds: `["Bearer", "Basic"]`, `["Basic"]`, or empty
-/// when nothing is armed. Derived from the same claims `/openapi.json` publishes,
-/// so the two cannot disagree about which doors exist.
+/// The schemes this listener holds: `["Basic"]`, or empty when no password is
+/// armed. Derived from the same claims `/openapi.json` publishes, so the two
+/// cannot disagree about which doors exist.
 fn auth_method_list(api: &Api) -> Vec<&'static str> {
     api.credential_claims()
         .iter()
         .map(|c| match c {
-            openapi::Credential::Bearer => "Bearer",
             openapi::Credential::Basic => "Basic",
         })
         .collect()
 }
 
-/// Constant-time compare: the token is a secret, and `==` on bytes leaks how
-/// many leading bytes were right.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 /// Minimal `application/x-www-form-urlencoded`-style split (the query half of a
-/// URI, no percent-decoding needed for a token we compare byte for byte).
+/// URI, no percent-decoding needed for a base64 blob we compare byte for byte).
 fn query_pairs(q: &str) -> Vec<(String, String)> {
     q.split('&')
         .filter(|p| !p.is_empty())
@@ -914,13 +901,10 @@ cr = 5
         // path needs the same, since `subscribe()` is `None` without it.
         let _ = shared.attach_live(c.web.live_capacity);
         let _ = shared.attach_snoop_live(c.web.live_capacity.max(64));
-        // The token is whatever the file resolves to — `None` for the tests that
-        // exercise a listener with no credential at all.
-        Arc::new(Api::new(
-            shared,
-            &c,
-            c.web.resolve_token().expect("token resolves"),
-        ))
+        // Whatever credential the fixture's `[web]` table names is what the
+        // listener is armed with — `None` for the fixtures that name none, which
+        // is the point of several of them.
+        Arc::new(Api::new(shared, &c))
     }
 
     /// Shared with `web::live::tests`: [`bare`] plus a couple of rows, so the
@@ -1125,7 +1109,7 @@ cr = 5
         let stop = crate::engine::Stop::default();
         let shared = Arc::new(Shared::with_stop("web", Vec::new(), stop.clone()));
         let c = cfg("");
-        let a = Arc::new(Api::new(shared, &c, None));
+        let a = Arc::new(Api::new(shared, &c));
         let (status, v) = post(a.clone(), "/api/shutdown", "").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["data"]["stopping"], true);
@@ -1136,7 +1120,7 @@ cr = 5
     async fn restart_parks_the_request_for_the_loop() {
         let shared = Arc::new(Shared::new("web", Vec::new()));
         let c = cfg("");
-        let a = Arc::new(Api::new(shared.clone(), &c, None));
+        let a = Arc::new(Api::new(shared.clone(), &c));
         let (status, v) = post(a, "/api/restart", "").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["data"]["queued"], true);
@@ -1176,12 +1160,15 @@ cr = 5
     }
 
     #[tokio::test]
-    async fn a_token_gates_the_api_and_not_the_docs() {
-        let a = api(r#"
+    async fn a_password_gates_the_api_and_not_the_docs() {
+        let hash = crate::auth::cheap_hash("s3cret-panel");
+        let a = api(&format!(
+            r#"
 [web]
 listen = "127.0.0.1:0"
-token = "s3cret-token"
-"#);
+admin_password_hash = "{hash}"
+"#
+        ));
         let (status, _) = get(a.clone(), "/api/status").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         // Header form.
@@ -1189,26 +1176,36 @@ token = "s3cret-token"
             .oneshot(
                 Request::builder()
                     .uri("/api/status")
-                    .header("authorization", "Bearer s3cret-token")
+                    .header("authorization", basic("admin", "s3cret-panel"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        // A presentation this listener cannot check is refused, not ignored: the
+        // door is the password, and `Bearer` names no scheme it holds.
+        let (status, _) = header_get(
+            a.clone(),
+            "/api/status",
+            "authorization",
+            "Bearer s3cret-panel",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         // Query form, on the one request it is allowed on: a websocket handshake
         // cannot set a header.
-        let status = upgrade(a.clone(), "/api/status?token=s3cret-token").await;
+        let status = upgrade(a.clone(), "/api/status?auth=YWRtaW46czNjcmV0LXBhbmVs").await;
         assert_eq!(status, StatusCode::OK);
-        // Wrong token, including a prefix of the right one.
-        let status = upgrade(a.clone(), "/api/status?token=s3cret").await;
+        // Wrong password, including a prefix of the right one.
+        let status = upgrade(a.clone(), "/api/status?auth=YWRtaW46czNjcmV0").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         // The contract is public: it contains no secrets and a client needs it
         // to learn that auth is required.
         let (status, doc) = get(a, "/openapi.json").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            doc["components"]["securitySchemes"]["bearerAuth"]["type"],
+            doc["components"]["securitySchemes"]["basicAuth"]["type"],
             "http"
         );
         assert!(doc["security"].is_array());
@@ -1219,12 +1216,15 @@ token = "s3cret-token"
         // Credentials in a URL get logged — by proxies, by access logs, by browser
         // history — so the shortcut exists only for the handshake that cannot set
         // a header. The same value on a plain GET is not a credential.
-        let a = api(r#"
+        let hash = crate::auth::cheap_hash("panel-open");
+        let a = api(&format!(
+            r#"
 [web]
 listen = "127.0.0.1:0"
-token = "s3cret-token"
-"#);
-        let (status, body) = get(a.clone(), "/api/status?token=s3cret-token").await;
+admin_password_hash = "{hash}"
+"#
+        ));
+        let (status, body) = get(a.clone(), "/api/status?auth=YWRtaW46cGFuZWwtb3Blbg==").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(
             body["error"]
@@ -1233,26 +1233,29 @@ token = "s3cret-token"
                 .starts_with("no credential"),
             "{body}"
         );
-        let status = upgrade(a.clone(), "/api/status?token=s3cret-token").await;
+        let status = upgrade(a.clone(), "/api/status?auth=YWRtaW46cGFuZWwtb3Blbg==").await;
         assert_eq!(status, StatusCode::OK);
-        let status = upgrade(a.clone(), "/api/status?token=nope").await;
+        let status = upgrade(a.clone(), "/api/status?auth=YWRtaW46bm9wZQ==").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        // Basic travels as `?auth=`, percent-encoded, for the same reason — and a
-        // password this listener was never given is refused on both transports,
-        // because the query is a second *transport*, not a second kind of
-        // credential: `admin:s3cret-token` is a Basic presentation of the bearer
-        // value, and no listener takes a password from `token`.
-        let status = upgrade(a.clone(), "/api/status?auth=YWRtaW46czNjcmV0LXRva2Vu").await;
+        // `?token=` is not a credential at all any more: the bearer token is gone
+        // from the schema, so a stale client that still sends one is simply not
+        // authenticated rather than being silently compared against the password.
+        let status = upgrade(a.clone(), "/api/status?token=panel-open").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        // A percent-escape is read, so a `+` in a credential can travel as `%2B`
+        // A percent-escape is read, so a `+` in a password can travel as `%2B`
         // instead of becoming a space on the way through the parser.
-        let plus = api("[web]\nlisten = \"127.0.0.1:0\"\ntoken = \"a+b\"\n");
+        let plus = crate::auth::cheap_hash("a+b");
+        let plus = api(&format!(
+            "[web]\nlisten = \"127.0.0.1:0\"\nadmin_password_hash = \"{plus}\"\n"
+        ));
+        // `admin:a+b` base64s to `YWRtaW46YSti`, whose `+` must arrive escaped.
         assert_eq!(
-            upgrade(plus.clone(), "/api/status?token=a%2Bb").await,
+            upgrade(plus.clone(), "/api/status?auth=YWRtaW46YSti").await,
             StatusCode::OK
         );
+        // `admin:a b` — the `+` read as a space — is a different password.
         assert_eq!(
-            upgrade(plus, "/api/status?token=a%20b").await,
+            upgrade(plus, "/api/status?auth=YWRtaW46YSAi").await,
             StatusCode::UNAUTHORIZED
         );
     }
@@ -1308,7 +1311,7 @@ admin_password_hash = "{hash}"
 
     #[tokio::test]
     async fn basic_accepts_the_admin_user_and_nothing_else() {
-        let a = both().await;
+        let a = guarded().await;
         let cases: Vec<(String, StatusCode)> = vec![
             (basic("admin", "panel-open"), StatusCode::OK),
             (basic("", "panel-open"), StatusCode::OK),
@@ -1327,17 +1330,13 @@ admin_password_hash = "{hash}"
         }
     }
 
+    /// The two halves of one rule: a listener that holds a password refuses a
+    /// bare client without challenging it, and a listener that holds nothing
+    /// answers a bare client **and** a client that offers something it cannot
+    /// check — refusing there would claim an authentication that never happened.
     #[tokio::test]
-    async fn either_credential_opens_the_api_when_the_file_has_both() {
-        let a = both().await;
-        // Bearer still works, because curl and the websocket client still use it.
-        let (status, _) = header_get(a.clone(), "/api/status", "authorization", "Bearer tok").await;
-        assert_eq!(status, StatusCode::OK);
-        // So does the password, offered by the page — not by a browser prompt.
-        let res = with_auth(a.clone(), "/api/status", &basic("admin", "panel-open")).await;
-        assert_eq!(res.status(), StatusCode::OK);
-        // Neither one is nothing: the refusal names both schemes, and challenges
-        // with neither.
+    async fn a_refusal_never_challenges_and_an_open_listener_never_pretends() {
+        let a = guarded().await;
         let res = router(a.clone())
             .oneshot(
                 Request::builder()
@@ -1354,27 +1353,39 @@ admin_password_hash = "{hash}"
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            "Bearer, Basic"
+            "Basic",
+            "one credential, one scheme named"
         );
-        assert!(res.headers().get(header::WWW_AUTHENTICATE).is_none());
+        assert!(
+            res.headers().get(header::WWW_AUTHENTICATE).is_none(),
+            "a challenge is a second login screen, drawn by the browser"
+        );
         // A listener with no credential answers, and ignores one that is offered:
         // it has nothing to compare it against, and refusing would be a lie about
         // having authenticated the caller. `Web::open_api_note` is what tells the
         // operator this door is open, at startup.
         let a = api("[web]\nlisten = \"127.0.0.1:0\"\n");
-        let (status, _) = header_get(a, "/api/status", "authorization", "Bearer whatever").await;
+        let (status, _) =
+            header_get(a.clone(), "/api/status", "authorization", "Bearer whatever").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = header_get(
+            a,
+            "/api/status",
+            "authorization",
+            &basic("admin", "whatever"),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
     }
 
-    /// A listener with both credentials, which is the recommended shape: a
-    /// password for the human, a token for the machine.
-    async fn both() -> Arc<Api> {
+    /// A listener with a password, which is the only credential shape this daemon
+    /// has: the human's, presented as Basic.
+    async fn guarded() -> Arc<Api> {
         let hash = crate::auth::cheap_hash("panel-open");
         api(&format!(
             r#"
 [web]
 listen = "127.0.0.1:0"
-token = "tok"
 admin_password_hash = "{hash}"
 "#
         ))
@@ -1502,8 +1513,11 @@ admin_password_hash = "{hash}"
                 ("kind".to_string(), "rx-mt".to_string())
             ]
         );
-        assert!(ct_eq(b"abc", b"abc"));
-        assert!(!ct_eq(b"abc", b"abd"));
-        assert!(!ct_eq(b"abc", b"ab"), "a prefix is not a match");
+        assert!(crate::auth::ct_eq(b"abc", b"abc"));
+        assert!(!crate::auth::ct_eq(b"abc", b"abd"));
+        assert!(
+            !crate::auth::ct_eq(b"abc", b"ab"),
+            "a prefix is not a match"
+        );
     }
 }

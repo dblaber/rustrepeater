@@ -55,26 +55,32 @@ port = 7790
 # transmit) and what fixes it: keep this on 127.0.0.1, forward it over SSH, or put a
 # TLS reverse proxy in front.
 listen = "127.0.0.1:8080"
-# Two credentials, either one of which opens /api/*, neither required:
+# One credential: the admin password. Set it from the dashboard's first-run step
+# (POST /api/config/password, which hashes it, writes it here and arms the running
+# listener with no restart), or with this command:
+#     cargo run -p rr-daemon -- passwd crates/rr-daemon/examples/config.web.toml
+# which writes `admin_password_hash = "$argon2id$v=19$…"` — the hash, never the
+# password. It is offered as HTTP Basic with the user `admin` (or empty), so a
+# script uses the same credential: `curl -u admin:…`.
 #
-#   1. The admin password — the human one. Store the Argon2id HASH, not the
-#      password; this command computes it and writes it into this file:
-#        cargo run -p rr-daemon -- passwd crates/rr-daemon/examples/config.web.toml
-#      which sets `admin_password_hash = "argon2id$v=19$…"`. It is offered as HTTP
-#      Basic with the user `admin` (or empty). `admin_password_env` names a variable
-#      instead (for containers); plain `admin_password` also works, with a startup
-#      warning and the file's mode tightened to 0600. Precedence is hash, then env,
-#      then plaintext, and hash + plaintext together is a startup error.
-#   2. The bearer token — the machine one, for `curl -H 'Authorization: Bearer …'`
-#      and scripts. Prefer the env var: the config file is how secrets tend to end
-#      up in git.
-#        # token = "long-random-string"
-#          token_env = "RR_WEB_TOKEN"
+# `admin_password_env` names a variable instead (for containers); plain
+# `admin_password` also works, with a startup warning and the file's mode tightened
+# to 0600. Precedence is hash, then env, then plaintext, and hash + plaintext
+# together is a startup error.
 #
-# A websocket handshake cannot set a header, so `?token=` and `?auth=<base64
-# user:password>` are accepted — but only on a request that asks to upgrade.
+# The bearer token this file used to document is gone: one credential, one login
+# field, no second way to be turned away that the dashboard cannot offer. A stale
+# `Authorization: Bearer …` header is simply not a credential.
+#
+# A websocket handshake cannot set a header, so `?auth=<base64 user:password>` is
+# accepted — but only on a request that asks to upgrade. A URL is what a proxy and
+# an access log record, which is why that shortcut stops at the handshake.
+#
 # A listener with no credential at all answers every request and ignores any
-# credential offered to it; it does not 401.
+# credential offered to it; it does not 401, because refusing would claim an
+# authentication it never performed. A refusal with a credential configured never
+# sends `WWW-Authenticate` either: a challenge makes the browser open its own
+# login box on top of the dashboard's.
 #
 # How far a slow websocket may fall behind before it is told to resync by
 # cursor instead of silently missing events.

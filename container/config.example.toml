@@ -94,10 +94,10 @@ enabled = true
 # Name peers show. MeshCore requires one and forbids `[] \ : , ? *`.
 name = "rustrepeater"
 
-# Seconds between adverts. MeshCore's own default is 7200 (two hours), and a
-# shorter value is not better coverage — every repeater on the net re-forwards
-# each one. Minimum 60.
-interval_s = 7200
+# Seconds between adverts. 43200 = 12 h is the daemon-wide default for every
+# scheduled broadcast, and a shorter value is not better coverage — every
+# repeater on the net re-forwards each one. Minimum 60.
+interval_s = 43200
 
 # The seed file, under /var/lib/rustrepeater because that is the one writable
 # volume in the container (the rootfs is read-only) and it is the volume the
@@ -143,9 +143,9 @@ enabled = false
 long_name = "rustrepeater"
 short_name = "RR"
 
-# Seconds between broadcasts. Minimum 3600: firmware's NodeInfoModule default is
-# four hours, and this is the payload that makes us visible.
-interval_s = 7200
+# Seconds between broadcasts. 12 h, like every other scheduled broadcast; the
+# floor is 3600 because this is the payload that makes us visible, not filler.
+interval_s = 43200
 
 # The slot to send on. Defaults to the first Meshtastic slot; named for the same
 # reason as above.
@@ -176,19 +176,20 @@ port = 7790
 [web]
 # 0.0.0.0 is required for a published port to reach the container at all. A bind
 # outside loopback with no credential is allowed and warned about — a credential over
-# cleartext authenticates without encrypting — but this seed names `token_env`, and a
-# variable that is not in the environment is a startup error, so a container started
-# from it always has a bearer token. It comes from the environment (compose:
-# RR_WEB_TOKEN), never from this file. The host side of the mapping is 8081 by
-# default; this number is the container's own.
+# cleartext authenticates without encrypting — but this seed names
+# `admin_password_env`, and a variable that is not in the environment is a startup
+# error, so a container started from it always has a password. It comes from the
+# environment (compose: RR_ADMIN_PASSWORD), never from this file. The host side of
+# the mapping is 8081 by default; this number is the container's own.
 #
-# The alternative is the admin password, which is the credential a person types:
-# `admin_password_hash` (an Argon2id PHC string — `rustrepeater passwd <this file>`
-# computes it and writes it here) or `admin_password_env` for a variable. Either
-# credential opens the API on its own; use one and delete the `token_env` line.
-# `admin_password` in cleartext also works, with a startup warning and a 0600 file.
+# That is the one credential this API has. Sign in as `admin` (or an empty user)
+# with that password. Two alternatives, both fine: `admin_password_hash` — an
+# Argon2id PHC string, which the dashboard's first-run step writes for you, or
+# `rustrepeater passwd <this file>` prints — and `admin_password` in cleartext,
+# which works with a startup warning and a 0600 file. A hash written by the
+# dashboard outranks the variable; delete it to hand the credential back.
 listen = "0.0.0.0:8080"
-token_env = "RR_WEB_TOKEN"
+admin_password_env = "RR_ADMIN_PASSWORD"
 live_capacity = 512
 # key_edits stays "loopback": in bridge network mode a browser's peer address is
 # the docker gateway, not loopback, so channel-key writes are refused.

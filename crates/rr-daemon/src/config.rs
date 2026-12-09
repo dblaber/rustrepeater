@@ -235,20 +235,16 @@ impl Default for Survey {
 /// of the same two parked requests (`send`, `shutdown`): the scan loop owns the
 /// radio, so no HTTP handler may touch it. That is also why applying a config
 /// file says `restart_required` instead of pretending to retune a live run.
+///
+/// One credential: the admin password, as HTTP Basic. The bearer token is gone —
+/// it authenticated without encrypting anything the password does not already
+/// authenticate, and it cost the dashboard a second login field for a credential
+/// no operator ever typed. `curl` uses `-u admin:<pw>`, which is the same door.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Web {
     /// `host:port` to serve on, e.g. `"127.0.0.1:8080"`. Absent → disabled.
     pub listen: Option<String>,
-    /// Bearer token required on `/api/*`, presented as `Authorization: Bearer …`
-    /// (or `?token=` on a websocket handshake, which cannot set headers). Absent →
-    /// no token is asked for. It authenticates without encrypting, so it is the
-    /// machine credential, not the human one: see `admin_password_hash`.
-    pub token: Option<String>,
-    /// Read the token from this environment variable instead of putting a
-    /// secret in the config file (the file is world-readable on many hosts,
-    /// and `/api/config` hands its contents back over HTTP).
-    pub token_env: Option<String>,
     /// **The admin password**, as the Argon2id PHC string `rustrepeater passwd`
     /// prints. This is the credential an operator types into the dashboard, so
     /// the file holds a hash and never the password: the password is verified per
@@ -291,8 +287,6 @@ impl Default for Web {
     fn default() -> Self {
         Self {
             listen: None,
-            token: None,
-            token_env: None,
             admin_password_hash: None,
             admin_password_env: None,
             admin_password: None,
@@ -303,25 +297,6 @@ impl Default for Web {
 }
 
 impl Web {
-    /// The token to require, or `None` for a listener that asks for no token. A
-    /// named environment variable that is not set is an error, not a silent
-    /// downgrade to no auth: an operator who names a variable expects it to be
-    /// read.
-    pub fn resolve_token(&self) -> anyhow::Result<Option<String>> {
-        if let Some(name) = &self.token_env {
-            let v = std::env::var(name).map_err(|_| {
-                anyhow::anyhow!(
-                    "[web] token_env = {name:?} is set but {name} is not in the environment"
-                )
-            })?;
-            if v.trim().is_empty() {
-                anyhow::bail!("[web] token_env = {name:?} resolved to an empty token");
-            }
-            return Ok(Some(v));
-        }
-        Ok(self.token.clone().filter(|t| !t.trim().is_empty()))
-    }
-
     /// The admin credential, resolved from the three keys, or `None` when this
     /// listener asks for no password.
     ///
@@ -361,13 +336,14 @@ impl Web {
     /// Whether the file asks for any credential at all, before environment
     /// resolution: this is what decides whether a refusal is even possible, and
     /// what `key_edits = "any"` needs to be allowed.
+    ///
+    /// There is exactly one credential now — the admin password. The bearer token
+    /// this used to also test for is gone: one human credential, one login field,
+    /// and no second way to be turned away that the dashboard cannot offer.
     pub fn has_credential(&self) -> bool {
-        self.token.as_deref().is_some_and(|t| !t.trim().is_empty())
-            || self.token_env.is_some()
-            || self
-                .admin_password_hash
-                .as_deref()
-                .is_some_and(|h| !h.trim().is_empty())
+        self.admin_password_hash
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
             || self.admin_password_env.is_some()
             || self
                 .admin_password
@@ -387,22 +363,22 @@ impl Web {
     /// credential. `None` means there is nothing to warn about — no listener, a
     /// loopback bind, or a configured credential.
     ///
-    /// This used to be a refusal (`validate` required a token off loopback). The
-    /// rule now is that auth is **optional**: a bearer token over cleartext is not
-    /// protection, so a wider bind was never made safe by it — what makes a bind
-    /// safe is the firewall or the reverse proxy in front of it. A run that is
-    /// open to its network therefore has to *say* so, in the run log where the
-    /// operator will see it, rather than pretend a token was the difference.
+    /// This used to be a refusal (`validate` required a credential off loopback).
+    /// The rule now is that auth is **optional**: a credential over cleartext is
+    /// not protection, so a wider bind was never made safe by it — what makes a
+    /// bind safe is the firewall or the reverse proxy in front of it. A run that
+    /// is open to its network therefore has to *say* so, in the run log where the
+    /// operator will see it, rather than pretend a password was the difference.
     pub fn open_api_note(&self) -> Option<String> {
         let listen = self.listen.as_deref()?;
         if self.has_credential() || self.binds_loopback() {
             return None;
         }
         Some(format!(
-            "[web] listen {listen:?} is not loopback and has no credential configured: the API \
-             is open to every host that can reach it, and it serves the config file (redacted), \
-             the packet log and every write endpoint. Set [web] admin_password_hash (run \
-             `rustrepeater passwd`), or bind 127.0.0.1 and use \
+            "[web] listen {listen:?} is not loopback and has no password set: the API is \
+             open to every host that can reach it, and it serves the config file (redacted), \
+             the packet log and every write endpoint. Set one from the dashboard's first-run \
+             step (or run `rustrepeater passwd <config>`), or bind 127.0.0.1 and use \
              `ssh -L 8090:127.0.0.1:8090 <host>`."
         ))
     }
@@ -438,9 +414,9 @@ impl Web {
     }
 
     /// `key_edits = "any"`: channel keys may be written by a non-loopback peer.
-    /// Only ever true with a credential — a bearer token or an admin password,
-    /// since either one authenticates the peer that types the key.
-    /// [`Config::validate`] refuses the setting otherwise.
+    /// Only ever true with the admin password set, since that is what
+    /// authenticates the peer that types the key. [`Config::validate`] refuses it
+    /// otherwise.
     pub fn allows_network_key_edits(&self) -> bool {
         self.key_edits.trim().eq_ignore_ascii_case("any")
     }
@@ -1050,6 +1026,24 @@ impl Mqtt {
     }
 }
 
+/// The default cadence for **every** scheduled broadcast this daemon originates:
+/// one advert, nodeinfo or position every twelve hours. Chosen because these are
+/// identity payloads, not traffic — a repeater that names itself twice a day is
+/// findable, and the airtime a fast cadence costs is paid by every node on the
+/// channel. Each table's own floor (`ADVERT_MIN_INTERVAL_S`, `NODEINFO_MIN_INTERVAL_S`,
+/// `POSITION_STATIONARY_FLOOR_S`) still refuses anything faster than the protocol
+/// can use, and `POST /api/config/{adverts,nodeinfo,position}` will write any
+/// value at or above its floor.
+pub const BROADCAST_DEFAULT_INTERVAL_S: u64 = 12 * 3600;
+
+/// The slowest cadence `POST /api/config/{adverts,nodeinfo,position}` will write.
+/// `interval_s` is turned into an `Instant` offset and a wall-clock epoch for
+/// `[state]`; 30 days is already "off" with extra steps, and the toggle says off,
+/// so a larger number only makes a broken value harder to notice. One constant
+/// for all three tables, published to the GUI as `interval_max_s` beside each
+/// table's own floor so a picker never offers a value the route refuses.
+pub const MAX_INTERVAL_S: u64 = 30 * 24 * 3600;
+
 /// Originate **signed Meshtastic nodeinfo** so this radio is a named node and
 /// not an anonymous relay (default off; see [`crate::nodeinfo`]).
 ///
@@ -1080,9 +1074,11 @@ pub struct NodeInfo {
     /// the long name; firmware rejects a nodeinfo with no name, so neither may
     /// be empty.
     pub short_name: Option<String>,
-    /// Seconds between broadcasts. Minimum 3600: `NodeInfoModule`'s own default
-    /// is four hours and this is the payload that makes us visible, so a chatty
-    /// value here is self-inflicted congestion, not coverage.
+    /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`]
+    /// (12 h); floor [`NODEINFO_MIN_INTERVAL_S`] (1 h), enforced by
+    /// [`Config::validate`] and by `POST /api/config/nodeinfo`. This is the
+    /// payload that makes us visible, so a chatty value is self-inflicted
+    /// congestion, not coverage.
     pub interval_s: u64,
     /// Slot to send on. Defaults to the first Meshtastic slot in the plan.
     pub slot: Option<String>,
@@ -1096,8 +1092,7 @@ impl Default for NodeInfo {
             enabled: false,
             long_name: None,
             short_name: None,
-            // NodeInfoModule's interval, in seconds.
-            interval_s: 14_400,
+            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
             slot: None,
             key: None,
         }
@@ -1222,9 +1217,11 @@ pub struct FixedPosition {
     /// Metres above mean sea level. Meshtastic only: a MeshCore advert has no
     /// field for it (`BaseChatMesh.cpp:32-41`).
     pub alt_m: Option<i32>,
-    /// Seconds between broadcasts. The default is firmware's own
-    /// (`Default.h:20`: 3600 client / 43200 router), floored for a stationary
-    /// position at 21 960 s.
+    /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`]
+    /// (12 h), above firmware's stationary raise of 21 960 s (`Default.h:26-28`),
+    /// so the file's number is what goes on air. Floor is
+    /// [`POSITION_STATIONARY_FLOOR_S`], enforced by [`Config::validate`] and by
+    /// `POST /api/config/position`; below it receivers dedup the frame away.
     pub interval_s: u64,
     /// Bits of coordinate precision to keep; 32 is exact, 15 the public-channel
     /// cap, 0 means send nothing.
@@ -1242,9 +1239,7 @@ impl Default for FixedPosition {
             lat: None,
             lon: None,
             alt_m: None,
-            // `default_broadcast_interval_secs` at COMPATIBLE policy, client
-            // role: Default.h:20.
-            interval_s: 3600,
+            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
             // Full precision. The channel clamp is applied where the channel is
             // known, not here.
             precision_bits: 32,
@@ -1529,7 +1524,9 @@ pub struct McAdvertise {
     /// `"repeater"` (the default) or `"chat"`.
     #[serde(rename = "type")]
     pub adv_type: String,
-    /// Seconds between adverts. MeshCore's own default is 7200.
+    /// Seconds between adverts. Default [`BROADCAST_DEFAULT_INTERVAL_S`] (12 h);
+    /// floor [`ADVERT_MIN_INTERVAL_S`]. MeshCore's own client default is 7200, but
+    /// this is a repeater, which has no reason to name itself that often.
     pub interval_s: u64,
     /// Seed file holding the 32-byte identity seed; created with mode 0600 when
     /// missing. Default: `mc-identity.key` beside the state file, or in the
@@ -1546,7 +1543,7 @@ impl Default for McAdvertise {
             enabled: false,
             name: None,
             adv_type: "repeater".into(),
-            interval_s: 7200,
+            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
             key: None,
             slot: None,
         }
@@ -2669,13 +2666,36 @@ fn same_freq_other_phy(a: &Slot, b: &Slot) -> bool {
 pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
-    let mut cfg: Config = toml::from_str(&text)?;
+    let mut cfg: Config = toml::from_str(&text).map_err(|e| match upgrade_hint(&e) {
+        Some(hint) => anyhow::anyhow!("{e}\n{hint}"),
+        None => anyhow::anyhow!(e),
+    })?;
     cfg.source = Some(path.display().to_string());
     cfg.validate()?;
     if cfg.web.admin_password_in_file() {
         tighten_secret_file_mode(path);
     }
     Ok(cfg)
+}
+
+/// One removed key deserves better than serde's field list, because a deployment
+/// that ran the old version has it in its file right now and the daemon will not
+/// start until it is deleted. `[web] token` / `token_env` were the bearer
+/// credential; there is one credential now, so say where the value goes rather
+/// than making the operator read a list of surviving keys to work it out.
+fn upgrade_hint(e: &toml::de::Error) -> Option<String> {
+    let msg = e.message();
+    if msg.contains("unknown field `token`") || msg.contains("unknown field `token_env`") {
+        return Some(
+            "note: `[web] token` and `[web] token_env` are gone — the daemon has one \
+             credential now, the admin password. Delete that line and set \
+             `[web] admin_password_hash` \
+             (`rustrepeater passwd <this file>`), or start with `[web] admin_password_env = \
+             \"RR_ADMIN_PASSWORD\"` and export it."
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// A file that carries a cleartext admin password is a secret file whatever mode
@@ -3070,12 +3090,12 @@ impl Config {
             }
             // The API serves the config (redacted) and can ask for a transmit, so
             // an operator who wants the listener off-loopback should have a
-            // credential — but the credential is **optional** now, because a
-            // bearer token over cleartext authenticates without encrypting and so
-            // was never what made a wide bind safe. `Web::open_api_note` is what
-            // acts on it: a startup line naming exactly what is open. A hostname
-            // we cannot resolve here is treated as non-loopback: the safe reading
-            // of "I don't know where that points".
+            // password — but the password is **optional**, because a credential
+            // over cleartext authenticates without encrypting and so was never
+            // what made a wide bind safe. `Web::open_api_note` is what acts on it:
+            // a startup line naming exactly what is open. A hostname we cannot
+            // resolve here is treated as non-loopback: the safe reading of "I
+            // don't know where that points".
             //
             // What validate does refuse is a credential the file cannot resolve:
             // an empty password, an admin hash that is not a hash, or a plaintext
@@ -3124,9 +3144,9 @@ impl Config {
                 "any" if self.web.has_credential() => {}
                 "any" => anyhow::bail!(
                     "[web] key_edits = \"any\" accepts channel keys from network peers and this \
-                     listener has no credential at all. Give the API an admin password \
-                     (`rustrepeater passwd` → [web] admin_password_hash) or a token, or leave \
-                     key_edits = \"loopback\"."
+                     listener has no password at all. Give the API one (the dashboard's \
+                     first-run step, or `rustrepeater passwd` → [web] admin_password_hash), or \
+                     leave key_edits = \"loopback\"."
                 ),
                 other => anyhow::bail!(
                     "[web] key_edits = {other:?} unknown — want \"loopback\" (the default: \
@@ -3596,6 +3616,49 @@ bw_khz = 250
 sf = 11
 cr = 5
 "#;
+
+    /// The cadence the operator asked for: **one advert, one nodeinfo and one
+    /// position every twelve hours**, by default, on both airframes. Pinned as a
+    /// number rather than as "whatever the constant says", because the constant is
+    /// the thing under test — and as one test over the three tables rather than
+    /// three tests, because the fact worth keeping is that they **agree**. A
+    /// repeater whose advert, identity and position each drifted to their own
+    /// cadence is three dials where the operator asked for one policy.
+    #[test]
+    fn every_scheduled_broadcast_defaults_to_twelve_hours() {
+        assert_eq!(
+            BROADCAST_DEFAULT_INTERVAL_S,
+            12 * 3600,
+            "the default cadence is one frame every twelve hours"
+        );
+        assert_eq!(
+            McAdvertise::default().interval_s,
+            BROADCAST_DEFAULT_INTERVAL_S
+        );
+        assert_eq!(NodeInfo::default().interval_s, BROADCAST_DEFAULT_INTERVAL_S);
+        assert_eq!(
+            FixedPosition::default().interval_s,
+            BROADCAST_DEFAULT_INTERVAL_S,
+            "a fixed position moves on the same twelve-hour cadence"
+        );
+        // Every default sits inside its own table's floor, or a fresh config would
+        // be a startup error rather than a working repeater.
+        assert!(McAdvertise::default().interval_s >= ADVERT_MIN_INTERVAL_S);
+        assert!(NodeInfo::default().interval_s >= NODEINFO_MIN_INTERVAL_S);
+        assert!(FixedPosition::default().interval_s >= POSITION_STATIONARY_FLOOR_S);
+        // The default is a fallback, never an override: the bench has been
+        // advertising on 2 h for a week, and shipping 12 h must not silently
+        // slow that down. One table is enough to pin the precedence for all
+        // three, because all three read the same field the same way.
+        let file: Config = toml::from_str(&format!(
+            "{BASE}[mc_advertise]\nenabled = true\nname = \"x\"\ninterval_s = 7200\nkey = \"/tmp/rr-config-test.key\"\n"
+        ))
+        .expect("parses");
+        assert_eq!(
+            file.mc_advertise.interval_s, 7200,
+            "the file outranks the default"
+        );
+    }
 
     fn parse(extra: &str) -> Config {
         let text = format!("{BASE}{extra}");
@@ -4217,6 +4280,55 @@ key = "/tmp/rr-config-test.key"
         assert!(err.contains("slot"), "{err}");
     }
 
+    /// An operator upgrading from the version that had a bearer token has
+    /// `token = "…"` in their file **right now**, and the daemon will not start
+    /// until it is deleted. Serde's field list is technically correct and
+    /// practically useless — it never says where the old value goes — so the
+    /// loader appends one sentence. Pinned so that note cannot rot: it must name
+    /// both spellings, offer the replacement, and stay silent on an unrelated
+    /// parse error.
+    #[test]
+    fn an_old_bearer_token_line_says_how_to_replace_it() {
+        let old = r#"
+[device]
+name = "upgrade"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "m"
+[slot]
+name = "a"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+[web]
+listen = "127.0.0.1:0"
+token = "an-old-bearer-token"
+"#;
+        let err = toml::from_str::<Config>(old).unwrap_err();
+        let hint = upgrade_hint(&err).expect("the removed key earns a hint");
+        assert!(
+            hint.contains("[web] token") && hint.contains("[web] token_env"),
+            "both removed spellings must be named: {hint}"
+        );
+        assert!(
+            hint.contains("admin_password_hash") && hint.contains("rustrepeater passwd"),
+            "a hint must name the replacement and the tool that writes it: {hint}"
+        );
+        // The env spelling is the same accident.
+        let env = old.replace(
+            "token = \"an-old-bearer-token\"",
+            "token_env = \"RR_WEB_TOKEN\"",
+        );
+        assert_ne!(env, old);
+        assert!(upgrade_hint(&toml::from_str::<Config>(&env).unwrap_err()).is_some());
+        // And a hint-free failure stays hint-free.
+        let unrelated = toml::from_str::<Config>("[radio]\nbackend = 7").unwrap_err();
+        assert!(upgrade_hint(&unrelated).is_none());
+    }
+
     /// Every committed config a person is told to copy must parse *and* validate.
     /// These are the docs that get pasted, and a duplicated key inside one of them
     /// is invisible until someone tries to use it — which is exactly how
@@ -4259,12 +4371,17 @@ key = "/tmp/rr-config-test.key"
                     .unwrap_or_else(|e| panic!("{}: validate: {e}", path.display()));
                 if path.starts_with(&dirs[1]) {
                     assert!(
-                        !text
-                            .lines()
-                            .map(str::trim)
-                            .any(|l| l.starts_with("psk") || l.starts_with("token =")),
+                        !text.lines().map(str::trim).any(|l| {
+                            l.starts_with("psk")
+                                || l.starts_with("secret_b64")
+                                || l.starts_with("admin_password =")
+                                // `*_env` keys name a variable, not a secret;
+                                // the value is the name, and printing it is the
+                                // point (fact 42's rule for `[mqtt]`).
+                                || l.starts_with("token")
+                        }),
                         "{}: a container seed must not carry a secret — the image is \
-                         redistributable, so the web token comes from the environment and \
+                         redistributable, so the web password comes from the environment and \
                          channel keys from the mounted config",
                         path.display()
                     );
@@ -4685,7 +4802,9 @@ cr = 5
     #[test]
     fn key_edits_is_a_scope_and_a_typo_is_never_the_wider_one() {
         let net = |k: &str| {
-            format!("[web]\nlisten = \"0.0.0.0:8080\"\ntoken = \"t\"\nkey_edits = \"{k}\"\n")
+            format!(
+                "[web]\nlisten = \"0.0.0.0:8080\"\nadmin_password = \"t\"\nkey_edits = \"{k}\"\n"
+            )
         };
         assert!(!parse(&net("loopback")).web.allows_network_key_edits());
         assert!(parse(&net("any")).web.allows_network_key_edits());
@@ -4696,14 +4815,16 @@ cr = 5
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("key_edits"), "{err}");
         assert!(err.contains("loopback"), "{err}");
-        // And the wider reading is not allowed without a token: a bind that
-        // looks like loopback still gets the token requirement for key writes.
+        // And the wider reading is not allowed without a credential: a bind that
+        // looks like loopback still gets the password requirement for key writes,
+        // because the peer typing a key has to be authenticated by something.
         let cfg: Config = toml::from_str(&format!(
             "{BASE}[web]\nlisten = \"127.0.0.1:8080\"\nkey_edits = \"any\"\n"
         ))
         .unwrap();
         let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("token"), "{err}");
+        assert!(err.contains("key_edits"), "{err}");
+        assert!(err.contains("password"), "{err}");
     }
 
     /// A hostname is not a loopback address: `localhost` resolves to loopback on

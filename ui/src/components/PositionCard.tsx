@@ -7,9 +7,9 @@ import {
   type PositionSide,
   type PositionWrite,
 } from "../api";
-import { useToken } from "../context/TokenContext";
 import { countdown, latLon, period, relative } from "../format";
 import "../styles/position.css";
+import { IntervalPicker } from "./IntervalPicker";
 
 /**
  * `[position]`: the fixed coordinates this radio broadcasts.
@@ -42,11 +42,24 @@ export function PositionCard({
   now: number;
   reload: () => void;
 }) {
-  const { token } = useToken();
-  const file = effective?.position ?? null;
+  // The **file's** table is the editable half: `POST /api/config/position` writes
+  // the file and the run keeps its armed schedule, so a card reading the armed one
+  // would show the interval it started with after a successful write. `?? position`
+  // is an older daemon that serves only the running table.
+  const file = effective?.position_file ?? effective?.position ?? null;
+  // What this run actually armed, so a write can name the cadence still running.
+  const armedFile = effective?.position ?? null;
+  const onAir = file?.effective_interval_s ?? position?.interval_s ?? null;
+  // Firmware's stationary raise is a real difference between what the file says
+  // and what peers receive, so it gets its own chip rather than being hidden by
+  // whichever of the two numbers the card happens to have loaded.
+  const raised = onAir != null && file?.interval_s != null && onAir !== file.interval_s;
   const enabled = position?.enabled ?? file?.enabled ?? false;
   const armed = position?.armed ?? false;
-  const busy = false;
+  // A write is in flight. This used to be a constant `false`, which left every
+  // control on the card clickable during a write, so a double-click wrote the file
+  // twice and a picker could be re-fired mid-round-trip.
+  const [busy, setBusy] = useState(false);
 
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [editing, setEditing] = useState(false);
@@ -61,24 +74,30 @@ export function PositionCard({
   const write = useCallback(
     async (body: PositionWrite) => {
       setOutcome(null);
+      setBusy(true);
       try {
-        const res = await postPosition(token, body);
+        const res = await postPosition(body);
         reloadRef();
         setOutcome(describe(res));
         setEditing(false);
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error).message;
         setOutcome({ kind: "err", title: "Not written", lines: [msg] });
+      } finally {
+        setBusy(false);
       }
     },
-    [token, reloadRef],
+    [reloadRef],
   );
 
   const startEdit = () => {
     setLat(position?.lat != null ? String(position.lat) : file?.lat != null ? String(file.lat) : "");
     setLon(position?.lon != null ? String(position.lon) : file?.lon != null ? String(file.lon) : "");
     setAlt(position?.alt_m != null ? String(position.alt_m) : file?.alt_m != null ? String(file.alt_m) : "");
-    setInterval(String(file?.interval_s ?? position?.interval_s ?? 3600));
+    // The file's cadence, then the served default. 3600 was the old `[position]`
+    // default and is a cadence no fresh config arms any more, so prefilling it
+    // would write a number the operator never chose.
+    setInterval(String(file?.interval_s ?? file?.interval_default_s ?? position?.interval_s ?? 43200));
     setPrecision(String(position?.precision_bits ?? file?.precision_bits ?? 32));
     setEditing(true);
     setOutcome(null);
@@ -145,17 +164,36 @@ export function PositionCard({
         </div>
 
         <div className="chips">
-          <span className="chip">
-            {enabled ? (
-              <>
-                every <b>{period(position?.interval_s ?? effective?.position?.effective_interval_s ?? 21960)}</b>
-              </>
-            ) : (
-              <>
-                <span className="ident-absent">off</span>
-              </>
-            )}
-          </span>
+          {file?.interval_min_s != null && file.interval_max_s != null ? (
+            // The file's cadence, edited here; `floor_s` is firmware's stationary
+            // raise, so a value under it is written as asked and shown as raised.
+            <IntervalPicker
+              fileInterval={file.interval_s}
+              runningInterval={position?.interval_s ?? armedFile?.interval_s ?? null}
+              min_s={file.interval_min_s}
+              max_s={file.interval_max_s}
+              default_s={file.interval_default_s ?? 12 * 3600}
+              floor_s={file.interval_floor_s}
+              table="[position]"
+              busy={busy}
+              onWrite={(s) => void write({ action: "set", interval_s: s })}
+            />
+          ) : enabled ? (
+            <span className="chip">
+              every <b>{period(onAir ?? 21960)}</b>
+            </span>
+          ) : (
+            <span className="chip">
+              <span className="ident-absent">off</span>
+            </span>
+          )}
+          {enabled && raised ? (
+            // The number peers actually receive, said separately: the file's value
+            // is what was written, this is what firmware broadcasts.
+            <span className="chip" title="a stationary node is raised to firmware's own dedup interval">
+              on air <b>{period(onAir as number)}</b>
+            </span>
+          ) : null}
           {position?.precision_bits != null ? (
             <span className="chip" title="bits of each coordinate kept; 32 is exact, 15 the public-channel cap">
               <b>{position.precision_bits}</b> bit{position.precision_bits === 1 ? "" : "s"}

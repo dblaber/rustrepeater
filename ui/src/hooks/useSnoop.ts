@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getSnoop, snoopWsUrl, type SnoopEntry, type SnoopFilters } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import type { ConnStatus } from "./useEvents";
 
 /**
@@ -58,7 +58,7 @@ const ANY: SnoopFilters = { protocol: "", kind: "", decodedOnly: false };
  * though the sequence now has holes.
  */
 export function useSnoop(limitDefault?: number): SnoopApi {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const [filters, setFiltersState] = useState<SnoopFilters>(ANY);
   const [limit, setLimitState] = useState<number>(() => limitDefault ?? readLimit());
 
@@ -99,7 +99,7 @@ export function useSnoop(limitDefault?: number): SnoopApi {
   const loadBacklog = useCallback(
     async (since: number) => {
       try {
-        const page = await getSnoop(token, filters, since, 1000);
+        const page = await getSnoop(filters, since, 1000);
         setMeta({ capacity: page.capacity, retained: page.retained, heard: page.heard });
         if (page.truncated) setTruncated((n) => n + 1);
         push(page.events);
@@ -108,7 +108,7 @@ export function useSnoop(limitDefault?: number): SnoopApi {
         setStatus("offline");
       }
     },
-    [token, filters, push],
+    [credential, filters, push],
   );
 
   useEffect(() => {
@@ -129,7 +129,7 @@ export function useSnoop(limitDefault?: number): SnoopApi {
       await loadBacklog(cursorRef.current);
       if (closed) return;
       setStatus("connecting");
-      const sock = new WebSocket(snoopWsUrl(token, filters, cursorRef.current, 1000));
+      const sock = new WebSocket(snoopWsUrl(filters, cursorRef.current, 1000));
       ws = sock;
       sock.onopen = () => setStatus("live");
       sock.onmessage = (msg) => {
@@ -189,7 +189,7 @@ export function useSnoop(limitDefault?: number): SnoopApi {
       if (timer) window.clearTimeout(timer);
       ws?.close();
     };
-  }, [token, filters, push, loadBacklog]);
+  }, [credential, filters, push, loadBacklog]);
 
   const setLimit = useCallback((n: number) => {
     localStorage.setItem(LIMIT_KEY, String(n));

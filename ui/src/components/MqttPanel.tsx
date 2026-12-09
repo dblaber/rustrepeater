@@ -20,7 +20,7 @@ import {
   type MqttWriteResult,
   type Status,
 } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import "../styles/mqtt.css";
 
@@ -224,13 +224,13 @@ export function MqttPanel({
    * derived plan) after this card has written the file. */
   onWritten?: () => void;
 }) {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const { data: effective, refresh: reloadFile } = usePoll<Effective>(
-    () => get<Effective>("/api/config/effective", token),
+    () => get<Effective>("/api/config/effective"),
     10000,
-    [token],
+    [credential],
   );
-  const { data: status } = usePoll<Status>(() => get<Status>("/api/status", token), 5000, [token]);
+  const { data: status } = usePoll<Status>(() => get<Status>("/api/status"), 5000, [credential]);
   const file = effective?.mqtt_file;
   const live = status?.mqtt;
   const now = status?.now;
@@ -342,7 +342,7 @@ export function MqttPanel({
     setBusy(true);
     setOutcome(null);
     try {
-      setOutcome(describe(await postMqtt(token, edits)));
+      setOutcome(describe(await postMqtt(edits)));
       setDirty(false);
       // The file moved, so the card's own half must move with it now, not on the
       // next poll tick; the page behind may also be showing the file's text.

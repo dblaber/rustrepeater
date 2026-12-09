@@ -510,6 +510,13 @@ pub fn summary(cfg: &Config) -> Value {
             "name": cfg.mc_advertise.name,
             "type": cfg.mc_advertise.adv_type,
             "interval_s": cfg.mc_advertise.interval_s,
+            // The range `POST /api/config/adverts` accepts for this table, served
+            // with it: an editor that hard-codes a floor is an editor that breaks
+            // the day the floor moves, and a picker that offers a refused value
+            // teaches the operator that the button does not work.
+            "interval_min_s": crate::config::ADVERT_MIN_INTERVAL_S,
+            "interval_max_s": crate::config::MAX_INTERVAL_S,
+            "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
             "slot": cfg.mc_advertise.slot,
             "key": cfg.mc_advertise.key,
         },
@@ -525,6 +532,8 @@ pub fn summary(cfg: &Config) -> Value {
             "name_from_device": cfg.nodeinfo.long_name.is_none(),
             "interval_s": cfg.nodeinfo.interval_s,
             "interval_min_s": crate::config::NODEINFO_MIN_INTERVAL_S,
+            "interval_max_s": crate::config::MAX_INTERVAL_S,
+            "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
             "slot": cfg.nodeinfo.slot,
             "slot_resolved": cfg
                 .nodeinfo
@@ -559,6 +568,13 @@ pub fn summary(cfg: &Config) -> Value {
             // raise (`PositionModule.cpp:589-598`).
             "effective_interval_s": cfg.position.effective_interval_s(),
             "interval_floor_s": crate::config::POSITION_STATIONARY_FLOOR_S,
+            // The route's own range, which is **not** the floor above: a position
+            // below 21 960 s is legal to write and is lifted to it on air, so the
+            // editor's minimum is 1 s and `interval_floor_s` is the number the
+            // value gets raised to. Conflating them would refuse the floor.
+            "interval_min_s": 1u64,
+            "interval_max_s": crate::config::MAX_INTERVAL_S,
+            "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
             "precision_bits": cfg.position.precision_bits,
             "precision_min_s": 1u32,
             "slot": cfg.position.slot,
@@ -783,6 +799,23 @@ pub(crate) fn effective_payload(api: &Api) -> Value {
         (Some(text), Some(cfg)) => super::mqtt_api::mqtt_view(text, &cfg.mqtt),
         _ => Value::Null,
     };
+    // The three identity tables get the same second half, for the same reason:
+    // `POST /api/config/{adverts,nodeinfo,position}` writes the **file**, and an
+    // editor that reads the armed table after writing it shows the operator
+    // nothing changed — the interval they just picked still reads 12 h until the
+    // run restarts. So `mc_advertise` / `nodeinfo` / `position` stay *what this
+    // run armed* (and the node id and timers beside them are the engine's, on
+    // `/api/status`), while `*_file` is what the file will arm at the next start.
+    // `None` when the run has no file or it no longer parses, which the page says
+    // out loud rather than filling in with the armed values and implying they
+    // were just written.
+    for key in ["mc_advertise", "nodeinfo", "position"] {
+        let name = format!("{key}_file");
+        data[&name] = file
+            .as_ref()
+            .map(|cfg| summary(cfg)[key].clone())
+            .unwrap_or(Value::Null);
+    }
     data
 }
 
@@ -1856,11 +1889,7 @@ cr = 5
         let path = scratch("file-channels");
         std::fs::write(&path, WITH_SECRETS).unwrap();
         let cfg = crate::config::load(&path).expect("the fixture loads");
-        let api = crate::web::Api::new(
-            Arc::new(crate::server::Shared::new("web", vec![])),
-            &cfg,
-            None,
-        );
+        let api = crate::web::Api::new(Arc::new(crate::server::Shared::new("web", vec![])), &cfg);
         // The armed table is the file's two rows plus **both** built-in public TX
         // rows (`LongFast`, `Public`); the file half is the file's two rows alone.
         let v = effective_payload(&api);
@@ -1899,6 +1928,116 @@ cr = 5
             "neither half serves a key"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The identity half of the same rule as `channels_file`, and the one the
+    /// cadence picker depends on: `POST /api/config/{adverts,nodeinfo,position}`
+    /// writes the **file**, so an editor that re-read the *armed* table after
+    /// writing it would show the operator the same 12 h they started with and
+    /// look like a dead button. `*_file` is what the file says; the plain key is
+    /// what this run armed. Pinned with the two actually disagreeing, because a
+    /// test where they are equal proves nothing.
+    #[test]
+    fn the_identity_halves_separate_the_file_from_the_armed_run() {
+        let path = scratch("identity-file-half");
+        std::fs::write(&path, WITH_SECRETS).unwrap();
+        let cfg = crate::config::load(&path).expect("the fixture loads");
+        let api = crate::web::Api::new(Arc::new(crate::server::Shared::new("web", vec![])), &cfg);
+
+        // Before any write the two halves agree, and both say the twelve-hour
+        // default the operator asked for.
+        let before = effective_payload(&api);
+        assert_eq!(
+            before["mc_advertise"]["interval_s"], 43200,
+            "one advert every twelve hours by default"
+        );
+        assert_eq!(before["mc_advertise_file"]["interval_s"], 43200);
+
+        // A hand edit to the file — the same one `POST /api/config/adverts` makes
+        // for `interval_s` — moves only the file half.
+        std::fs::write(
+            &path,
+            format!("{WITH_SECRETS}\n[position]\nenabled = true\nlat = 48.8584\nlon = 2.2945\ninterval_s = 3600\n"),
+        )
+        .unwrap();
+        let after = effective_payload(&api);
+        assert_eq!(
+            after["mc_advertise"]["interval_s"], 43200,
+            "the run did not move: a config write is not a reload"
+        );
+        // The disagreement the picker exists for: the file says 1 h, this run is
+        // still on 12 h, and the number that will actually go on air is neither —
+        // it is the stationary raise. Three different values on one card, and each
+        // one is true of a different thing.
+        assert_eq!(
+            after["position_file"]["interval_s"], 3600,
+            "the editor's half shows what was just written"
+        );
+        assert_eq!(after["position"]["interval_s"], 43200, "the armed run");
+        assert_eq!(
+            after["position_file"]["effective_interval_s"],
+            crate::config::POSITION_STATIONARY_FLOOR_S,
+            "and the file's own value is lifted to the stationary floor"
+        );
+        assert_eq!(after["position_file"]["interval_floor_s"], 21960);
+
+        // A file that no longer parses is `null`, not the armed values restated:
+        // a page must be able to say "the file does not parse" instead of showing
+        // a number that would imply the write landed.
+        std::fs::write(&path, "[web\nlisten = ").unwrap();
+        let broken = effective_payload(&api);
+        for key in ["mc_advertise", "nodeinfo", "position"] {
+            assert_eq!(
+                broken[&format!("{key}_file")],
+                Value::Null,
+                "an unparsable file is absent from the editor's half, not filled in"
+            );
+            assert_eq!(
+                broken[key]["interval_s"], 43200,
+                "and the armed half still describes the run"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The range an editor builds its minimum and maximum from **is** the range
+    /// the route refuses, for all three tables. A `min_s` the server answers 400
+    /// to is a picker that teaches the operator the button is broken, so this is
+    /// the contract between `summary` and `advert_api::plan`, stated once.
+    #[test]
+    fn every_table_publishes_the_range_its_route_takes() {
+        let cfg = check(WITH_SECRETS).unwrap().0;
+        let v = summary(&cfg);
+        let max = crate::config::MAX_INTERVAL_S;
+        assert_eq!(v["mc_advertise"]["interval_max_s"], max);
+        assert_eq!(v["nodeinfo"]["interval_max_s"], max);
+        assert_eq!(v["position"]["interval_max_s"], max);
+        assert_eq!(
+            v["mc_advertise"]["interval_min_s"],
+            crate::config::ADVERT_MIN_INTERVAL_S
+        );
+        assert_eq!(
+            v["nodeinfo"]["interval_min_s"],
+            crate::config::NODEINFO_MIN_INTERVAL_S
+        );
+        // `[position]`'s minimum is **not** its floor on purpose: a stationary
+        // position below 21 960 s is legal to write and is lifted to it on air,
+        // so the editor must not refuse the value the daemon handles. If this
+        // assertion is ever "fixed" to `POSITION_STATIONARY_FLOOR_S`, the route
+        // and the picker start disagreeing about the same number.
+        assert_eq!(v["position"]["interval_min_s"], 1);
+        assert_eq!(
+            v["position"]["interval_floor_s"],
+            crate::config::POSITION_STATIONARY_FLOOR_S,
+            "the floor is still served, as the value a smaller interval rises to"
+        );
+        for key in ["mc_advertise", "nodeinfo", "position"] {
+            assert_eq!(
+                v[key]["interval_default_s"],
+                crate::config::BROADCAST_DEFAULT_INTERVAL_S,
+                "{key} names the twelve-hour default the routes quote"
+            );
+        }
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {

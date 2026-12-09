@@ -45,7 +45,7 @@
 //!
 //! `channels_api` refuses a non-loopback peer because a PSK typed into a browser
 //! crosses the wire in cleartext. Nothing here crosses the wire that is a secret:
-//! a name, an interval, a slot name, a path. The bearer token gates the write,
+//! a name, an interval, a slot name, a path. The admin password gates the write,
 //! which is the same bar `POST /api/config/apply` already holds — and that route
 //! can rewrite the whole document, keys included. A stricter gate here would make
 //! the dashboard inconsistent, not the config safer.
@@ -71,12 +71,9 @@ use super::channels_api::{scrub, secrets_in};
 use super::config_api::{check, summary, write_toml};
 use super::slots_api::{disk_text, unified_diff};
 use super::Api;
-use crate::config::{Config, ADVERT_MIN_INTERVAL_S, NODEINFO_MIN_INTERVAL_S};
-
-/// The ceiling both routes accept. `interval_s` is a count of seconds the engine
-/// turns into an `Instant` offset and a wall-clock epoch for `[state]`; 30 days
-/// is already "off" with extra steps, and the toggle says off.
-const MAX_INTERVAL_S: u64 = 30 * 24 * 3600;
+// `MAX_INTERVAL_S` lives in `config` beside the floors, so the `interval_max_s`
+// this module publishes and the ceiling this route refuses cannot drift apart.
+use crate::config::{Config, ADVERT_MIN_INTERVAL_S, MAX_INTERVAL_S, NODEINFO_MIN_INTERVAL_S};
 
 /// Which of the two tables a request is about. Chosen by the route, never by the
 /// body: one route per table is what lets each one's messages name its own keys.
@@ -128,14 +125,19 @@ impl Target {
         }
     }
 
-    /// What the table's `Default` says, so the refusal of an out-of-range
-    /// interval can point at the value the file would have used.
+    /// What the table's own `Default` says, so the refusal of an out-of-range
+    /// interval can point at the value the file would have used. **One cadence
+    /// for all three** — an advert, a nodeinfo and a position are all identity
+    /// payloads, and twelve hours is the default the operator asked for, not three
+    /// numbers an editor would have to remember. Read out of `Default` rather than
+    /// restated here, so a message cannot drift from what `Config` actually arms;
+    /// `the_api_named_default_is_the_config_default` pins that they agree.
     fn default_interval(self) -> u64 {
+        use crate::config::{FixedPosition, McAdvertise, NodeInfo};
         match self {
-            Self::McAdvertise => 7200,
-            Self::NodeInfo => 14_400,
-            // `default_broadcast_interval_secs` on a client (Default.h:20).
-            Self::Position => 3600,
+            Self::McAdvertise => McAdvertise::default().interval_s,
+            Self::NodeInfo => NodeInfo::default().interval_s,
+            Self::Position => FixedPosition::default().interval_s,
         }
     }
 
@@ -1195,13 +1197,7 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
             let cfg = crate::config::load(&self.path).expect("the file loads and validates");
             let shared = Arc::new(Shared::new("web", vec![]));
             shared.set_monitor(false);
-            Arc::new(Api::new(
-                shared,
-                &cfg,
-                cfg.web
-                    .resolve_token()
-                    .expect("a fixture with no token is a usable one"),
-            ))
+            Arc::new(Api::new(shared, &cfg))
         }
 
         /// A run with no file behind it, the way a `[[radios]]` fabric's derived
@@ -1212,7 +1208,7 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
             cfg.validate().expect("the fixture validates");
             cfg.source = None;
             let shared = Arc::new(Shared::new("web", vec![]));
-            Arc::new(Api::new(shared, &cfg, None))
+            Arc::new(Api::new(shared, &cfg))
         }
 
         fn text(&self) -> String {
@@ -1327,8 +1323,8 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         let cfg: Config = toml::from_str(&on_disk).unwrap();
         assert!(cfg.mc_advertise.enabled, "the block is enabled: {on_disk}");
         assert_eq!(
-            cfg.mc_advertise.interval_s, 7200,
-            "an enabled block with no interval keeps the default"
+            cfg.mc_advertise.interval_s, 43200,
+            "an enabled block with no interval keeps the default: one advert every 12 h"
         );
         assert_eq!(
             cfg.mc_advertise.name.as_deref(),

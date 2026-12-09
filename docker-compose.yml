@@ -6,7 +6,7 @@
 #   docker compose --profile radio up     # the MeshToad on the host's USB bus
 #
 # The hardware profile needs a host config dir with a PSK-bearing config in it,
-# and RR_WEB_TOKEN in the environment (or in ./.env, which compose reads
+# and RR_ADMIN_PASSWORD in the environment (or in ./.env, which compose reads
 # automatically). docs/containerization.md walks through both, and says plainly
 # what has and has not been executed on a real host.
 #
@@ -17,19 +17,21 @@
 #   * `[web] listen` must be 0.0.0.0 *inside* the container for a published port
 #     to work. A non-loopback bind with no credential is allowed and warned about —
 #     a credential over cleartext authenticates without encrypting — but the seed
-#     names `[web] token_env`, and a named variable that is absent from the
+#     names `[web] admin_password_env`, and a variable that is absent from the
 #     environment is a startup error. So a container started from the seed always has
-#     a bearer token, and it comes from the environment, never from a file in the
-#     image. The other credential is the admin password (`[web] admin_password_hash`,
-#     or `admin_password_env` for a variable): either one opens the API on its own,
-#     and using one means dropping the other from the config.
+#     a password, and it comes from the environment, never from a file in the
+#     image. That is the API's only credential: the bearer token it used to share
+#     this door with is removed, so the alternative spellings are the same password
+#     in the file — `[web] admin_password_hash` (Argon2id, what `rustrepeater passwd`
+#     and the dashboard's first-run step write) or `[web] admin_password` (cleartext,
+#     warned about). A hash in the file outranks the variable.
 #   * Both profiles publish the dashboard on the host's loopback at 127.0.0.1:8081
 #     by default. 8080 is what the daemon listens on *inside* the container, and
 #     it is a common port on a host that already runs other things — this repo's
 #     own bench has open-webui on 127.0.0.1:8080, so 8080 as a default meant
 #     `up` failed with "port is already allocated" on the machine the docs were
 #     written on. Publishing 0.0.0.0 is one variable away, and it is a real
-#     exposure decision: a token authenticates, it does not encrypt.
+#     exposure decision: a password authenticates, it does not encrypt.
 #   * The radio profile grants ONE device node, resolved at create time — see the
 #     block above `devices:` for why that is the narrowest shape that works and
 #     why it is not a udev rule.
@@ -132,33 +134,37 @@ services:
       # has one variable that must be *passed through* rather than assigned, and
       # compose does not allow the two spellings in one block.
       #
-      # Required in substance, passed through in spelling. `[web] token_env =
-      # "RR_WEB_TOKEN"` in the seed means the daemon is the thing that refuses to
-      # run without a token, and it says so in both directions:
+      # Required in substance, passed through in spelling. `[web] admin_password_env =
+      # "RR_ADMIN_PASSWORD"` in the seed means the daemon is the thing that refuses to
+      # run without a password, and it says so in both directions
+      # (`crates/rr-daemon/src/config.rs`, `Web::resolve_admin_secret`):
       #
-      #   [web] token_env = "RR_WEB_TOKEN" is set but RR_WEB_TOKEN is not in the environment
-      #   [web] token_env = "RR_WEB_TOKEN" resolved to an empty token
+      #   [web] admin_password_env = "RR_ADMIN_PASSWORD" is set but RR_ADMIN_PASSWORD is not in the environment: export the admin password, or drop the key and use admin_password_hash
+      #   [web] admin_password_env = "RR_ADMIN_PASSWORD" resolved to an empty password
       #
-      # This used to be `${RR_WEB_TOKEN:?…}`, which failed fast — and also broke
-      # the OTHER profile. Compose interpolates every service in the file before
-      # it applies profiles, so a required variable in the radio service makes
+      # This used to be `${VAR:?…}`, which failed fast — and also broke the OTHER
+      # profile. Compose interpolates every service in the file before it applies
+      # profiles, so a required variable in the radio service makes
       # `docker compose --profile sim config` fail too (measured on this host with
-      # compose v5.6.0: "error while interpolating
+      # compose v5.6.0, when the variable this block passed was still the bearer
+      # token: "error while interpolating
       # services.rustrepeater.environment.[]: required variable RR_WEB_TOKEN is
       # missing a value"). A lab run on a laptop with no radio should not need a
-      # production token, so the check lives with the rule that needs it. Fail
+      # production password, so the check lives with the rule that needs it. Fail
       # fast yourself if you want it earlier:
       #
-      #   : "${RR_WEB_TOKEN:?RR_WEB_TOKEN is required for the radio profile}"
+      #   : "${RR_ADMIN_PASSWORD:?RR_ADMIN_PASSWORD is required for the radio profile}"
       #
       # Put it in ./.env, not in this file.
       #
-      # A run that uses the admin password instead of a token deletes
-      # `[web] token_env` from the mounted config and passes the password's variable
-      # through here the same way (`[web] admin_password_env = "RR_ADMIN_PASSWORD"`),
-      # or keeps the Argon2id hash in the file — `rustrepeater passwd
-      # config/config.toml` writes it. Either credential opens the API on its own.
-      - RR_WEB_TOKEN
+      # A run that keeps its credential in the file instead deletes
+      # `admin_password_env` from the mounted config and writes the hash —
+      # `rustrepeater passwd config/config.toml`, or the dashboard's first-run step,
+      # which posts `POST /api/config/password`. Note the precedence: a hash in the
+      # file outranks this variable, so a password set from the browser survives a
+      # `--force-recreate` that exports RR_ADMIN_PASSWORD. Delete `admin_password_hash`
+      # from the mounted file to hand the credential back to the environment.
+      - RR_ADMIN_PASSWORD
       # The MQTT broker password, if `[mqtt] password_env` is to have one. Bare
       # on purpose: the value stays in the host environment / ./.env and never in
       # this file or the image. Unset is a supported state — the publisher
@@ -236,10 +242,13 @@ services:
       - "${RR_SIM_BIND:-127.0.0.1}:${RR_SIM_PORT:-8081}:8081"
     command: ["run", "/usr/share/rustrepeater/config.sim.toml"]
     environment:
-      # The sim profile has a fallback token so `--profile sim up` works out of
-      # the box, and it is published on the host loopback only. Override it if
-      # you point RR_SIM_BIND anywhere else: this value is public in this file.
-      RR_WEB_TOKEN: ${RR_WEB_TOKEN:-sim-dev-token-not-a-secret}
+      # The sim profile has a fallback password so `--profile sim up` works out of
+      # the box, and it is published on the host loopback only. The sim seed names
+      # `[web] admin_password_env = "RR_ADMIN_PASSWORD"`, so without a value here the
+      # lab run refuses to start. Override it if you point RR_SIM_BIND anywhere else:
+      # this value is public in this file, and it is a credential — it guards the
+      # dashboard, it does not encrypt it.
+      RR_ADMIN_PASSWORD: ${RR_ADMIN_PASSWORD:-sim-dev-password-not-a-secret}
       # Deliberately NO RR_MQTT_PASSWORD here, and the sim seed ships `[mqtt]
       # enabled = false`: a lab run on a laptop must not put frames on the shared
       # broker under a placeholder node id. The seed explains how to turn it on.

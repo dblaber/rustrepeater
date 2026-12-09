@@ -27,7 +27,7 @@ import {
   type SlotRow,
 } from "../api";
 import { usePoll } from "../hooks/usePoll";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { StatCard } from "./StatCard";
 import { SignalHistogram } from "./SignalHistogram";
 import { NoisePanel } from "./NoisePanel";
@@ -146,12 +146,12 @@ function slotSeries(buckets: MetricBucket[], order: string[], which: "rx" | "tx"
 }
 
 export function MetricsPage() {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const [windowMin, setWindowMin] = useState(60);
   const { data, error } = usePoll<MetricsData>(
-    () => getMetrics(token, windowMin),
+    () => getMetrics(windowMin),
     5000,
-    [token, windowMin],
+    [credential, windowMin],
   );
 
   // The condition rings are their own window, in seconds, and deliberately not
@@ -159,7 +159,7 @@ export function MetricsPage() {
   // longer than fifteen minutes has no answer to give, and a control that offered
   // one would be a lie. Changing it re-keys the poll.
   const [noiseWin, setNoiseWin] = useState(300);
-  const noise = usePoll(() => getNoise(token, noiseWin), 10000, [token, noiseWin]);
+  const noise = usePoll(() => getNoise(noiseWin), 10000, [credential, noiseWin]);
 
   if (error && !data) {
     return (

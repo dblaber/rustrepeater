@@ -66,8 +66,10 @@ enabled = true
 # Name peers would show. MeshCore requires one and forbids `[] \ : , ? *`.
 name = "rustrepeater-sim"
 
-# Seconds between adverts. MeshCore's own default is 7200; minimum 60.
-interval_s = 7200
+# Seconds between adverts. 43200 = 12 h is the daemon-wide default for every
+# scheduled broadcast; the table is explicit here so the seed shows the key.
+# Minimum 60.
+interval_s = 43200
 
 # Under /var/lib/rustrepeater because that is the only writable volume in the
 # container, and it is a PATH, never a key.
@@ -89,8 +91,9 @@ enabled = false
 long_name = "rustrepeater-sim"
 short_name = "SIM"
 
-# Seconds. Minimum 3600.
-interval_s = 7200
+# Seconds between broadcasts. 12 h, like every other scheduled broadcast; the
+# floor is 3600 because a nodeinfo is what makes us visible, not filler.
+interval_s = 43200
 
 # The slot to send on; defaults to the first Meshtastic slot.
 slot = "sim-longfast"
@@ -148,8 +151,13 @@ topic_root = "rustrepeater/meshcore-sim"
 port = 7799
 
 [web]
+# The lab profile has no secrets to protect and is usually pointed at from the
+# host it runs on, so it names a variable rather than shipping a password: unset
+# `RR_ADMIN_PASSWORD` and the daemon refuses to start rather than serve an open
+# dashboard that a `token_env` mistake used to be. Set it, or delete the line to
+# run the sim wide open on a machine you trust.
 listen = "0.0.0.0:8081"
-token_env = "RR_WEB_TOKEN"
+admin_password_env = "RR_ADMIN_PASSWORD"
 live_capacity = 512
 
 [state]

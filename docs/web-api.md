@@ -32,14 +32,22 @@ plus a live stream, a config surface, and a machine-readable contract.
 ```toml
 [web]
 listen = "127.0.0.1:8080"        # absent → no API
-admin_password_hash = "argon2id$v=19$m=19456,t=2,p=1$…"   # the human credential
+admin_password_hash = "argon2id$v=19$m=19456,t=2,p=1$…"   # the only credential
 # admin_password = "…"           # cleartext: works, warned about, mode → 0600
 # admin_password_env = "RR_ADMIN_PASSWORD"                # for containers
-# token = "long-random-string"   # the machine credential, or:
-token_env = "RR_WEB_TOKEN"       # keep the secret out of the file
 live_capacity = 512              # how far a slow websocket may fall behind
 key_edits = "loopback"           # who may write a channel key: loopback | any
 ```
+
+There is one credential and three ways to spell it. `[web] token` and
+`[web] token_env` — the bearer token this table also carried — are **removed**:
+`Web` is `#[serde(deny_unknown_fields)]`, so a file that still says
+`token_env = "RR_WEB_TOKEN"` is a startup error that names the keys it does
+accept (`listen`, `admin_password_hash`, `admin_password_env`, `admin_password`,
+`live_capacity`, `key_edits`) rather than a silently ignored line. The reason is
+one login field and one way to be turned away: the token was a second door onto
+the same rooms, and a script loses nothing by typing `curl -u admin:…` where it
+typed `curl -H "Authorization: Bearer …"`.
 
 `key_edits` is the one scope switch on the key endpoint. The default,
 `"loopback"`, accepts a key write only from a peer on loopback — over a LAN that
@@ -51,11 +59,12 @@ warning line at startup.
 
 A `listen` outside loopback with **no** credential at all is allowed and warned
 about. It used to be a `validate` refusal, and the reversal is deliberate: a
-bearer token over cleartext is not encryption, so a token on a LAN bind was
+password over cleartext is not encryption, so a credential on a LAN bind was
 never real protection — it was a ceremony that produced a log line saying the
-radio was protected. The warning says what is actually true (any host that can
-reach the port can read the config and ask for a transmit) and what fixes it
-(bind loopback, or forward over SSH).
+radio was protected. The warning (`Web::open_api_note`) says what is actually
+true (any host that can reach the port can read the config and ask for a
+transmit) and what fixes it (bind loopback, or forward over SSH, or set a
+password from the dashboard's first-run step).
 
 A `[[radios]]` fabric serves one API per radio at `listen` + i, exactly like
 `[server] port + i`, so `curl` can tell the radios apart instead of racing them.
@@ -67,15 +76,17 @@ curl -s localhost:8080/api/status | jq
 
 ## Authentication
 
-Two credentials, either one of which opens the API:
-
-* the **admin password** (`[web] admin_password_hash`, `[web] admin_password`,
-  `[web] admin_password_env`), offered as **HTTP Basic** with the user `admin`
-  (or an empty user);
-* the **bearer token** (`[web] token`, `[web] token_env`), offered as
-  `Authorization: Bearer <token>`. It stays the machine credential: it is what
-  `curl -H …` and any script already sends, and it is long and random, which a
-  password a human types is not.
+One credential opens the API: the **admin password** (`[web] admin_password_hash`,
+`[web] admin_password`, `[web] admin_password_env`), offered as **HTTP Basic**
+with the user `admin` (or an empty user). There is no second door any more. The
+bearer token (`[web] token` / `token_env`, `Authorization: Bearer …`) is
+**removed**, and the removal is the whole design argument: it bought a second way
+to be turned away that the dashboard could not put in one login field, and a
+machine client was never stuck without it — `curl -u admin:…` is the same length
+as `curl -H "Authorization: Bearer …"`. A stale `Authorization: Bearer …` header
+is therefore **not a credential**: it is a scheme this listener does not hold, so
+the request reads as "has not offered the password" and answers `401` naming
+Basic, not as a wrong secret.
 
 The password is the one meant for a person, so it is the one the dashboard puts
 first. Its Argon2id hash goes in the file, never the password;
@@ -88,31 +99,38 @@ bytes everywhere else. Given no config at all the command prints the hash and th
 admin_password` is accepted so an operator can start with a password and no
 ceremony, and every run that starts with one says so and what to
 run instead — and loading such a file tightens its mode to `0600`, which a hash in
-the file does not need. Precedence is **hash, then env, then file**, and a file that holds
-both a hash and a cleartext password is refused at startup rather than guessing
-which the operator meant.
+the file does not need. Precedence is **hash, then env, then file**
+(`Web::resolve_admin_secret`), and a file that holds both a hash and a cleartext
+password is refused at startup rather than guessing which the operator meant.
 
 Both comparisons are constant-time. Argon2 verification costs ~50 ms, so a
 verified credential is **cached for 15 minutes** (at most 16 of them): HTTP Basic
 rides every request, and a dashboard that polls every 2 s would otherwise burn a
-core on an SBC hashing the same password. A failure is never cached, and there is
-nothing to invalidate — changing a credential means editing the file and
-restarting, which is how every other config change works here.
+core on an SBC hashing the same password. A failure is never cached. There is
+nothing else to invalidate by hand, because there is exactly one way to change the
+credential: `POST /api/config/password`, which swaps the running listener's
+verifier for a fresh one — the cache lives inside the verifier it replaces, so the
+old password stops being believed in the same assignment that writes the file
+(`Api::set_admin`). Editing the file by hand and restarting works too, which is how
+every other config change here works.
 
 **A refusal never challenges.** `401` carries **no** `WWW-Authenticate` header,
-on purpose: a `Basic` challenge makes the browser open its own credentials dialog
+on purpose (fact 47): a `Basic` challenge makes the browser open its own credentials dialog
 on top of this dashboard's sign-in page, so the operator was asked for the same
 password twice — and the browser's half caches a credential the page cannot
 clear. The schemes this listener accepts are named instead in the
-`x-auth-methods` header and in the body's `auth_methods` array, which is what a
+`x-auth-methods` header — `Basic`, and nothing else — and in the body's
+`auth_methods` array, which is what a
 script reads; `/openapi.json` declares the same list. A client that wants to
-present Basic simply does, and the daemon still accepts it.
+present Basic simply does, and the daemon accepts what it offers.
 
-**Query credentials are for the websocket handshake only.** A handshake cannot
-set a header, so `?token=` and `?auth=<base64 user:password>` are accepted — but
+**A query credential is for the websocket handshake only.** A handshake cannot
+set a header, so `?auth=<base64 user:password>` is accepted — but
 only on a request that asks to `Upgrade: websocket`. A URL ends up in proxy
 access logs and browser history; that is the reason the query form is limited to
-the one request type that has no alternative, not a convenience.
+the one request type that has no alternative, not a convenience. There is no
+`?token=` any more: the one query parameter this API reads is `auth`, and it
+carries the same Basic blob the header does.
 
 A listener with **no** credential answers every request and ignores any offered.
 Refusing a wrong password there would claim an authentication the daemon never
@@ -122,14 +140,16 @@ performed; it says once, at startup, that the API is open.
 secrets and a client needs it to learn that auth is required. (An unknown
 extensionless path also falls through to `index.html`, which is how the dashboard can
 render its own gate at any URL — but there is no `/docs` route.) `/openapi.json`
-declares `basicAuth`, `bearerAuth`, or neither — **only what this listener can
+declares `basicAuth` or nothing — **only what this listener can
 actually check**, so a document that advertises password auth cannot come from a
-run with no password.
+run with no password. `bearerAuth` is gone from the document along with the
+scheme, which is what stops a generated client offering a header that can only
+ever be refused.
 
 ```sh
 cargo run -p rr-daemon -- passwd crates/rr-daemon/examples/config.web.toml   # writes the hash
 curl -s -u admin:secret localhost:8080/api/status                    # HTTP Basic
-curl -s -H "authorization: Bearer $RR_WEB_TOKEN" localhost:8080/api/status
+curl -s -u :secret localhost:8080/api/status                          # empty user is the same account
 curl -s "localhost:8080/api/events?auth=$(printf 'admin:secret' | base64)&since=0&n=1" \
      -H 'connection: upgrade' -H 'upgrade: websocket'                # ws-style
 # A listener that holds no credential answers 200 and ignores what it is offered;
@@ -559,7 +579,15 @@ curl -s -X POST localhost:8080/api/config/apply    --data-binary @new.toml | jq
 curl -s -X POST localhost:8080/api/config/adverts  -H 'content-type: application/json' \
      -d '{"action":"disable"}' | jq '.data | {changed, restart_required, note}'
 curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' \
-     -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":14400}'
+     -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":43200}'
+
+# The credential itself — the one config write that needs no restart (see
+# *Changing the admin password*). `current` is the password in use now; omit it
+# only on a daemon that has none yet.
+curl -s -u admin:oldpass -X POST localhost:8080/api/config/password \
+     -H 'content-type: application/json' \
+     -d '{"current":"oldpass","password":"newpass"}' \
+     | jq '.data | {changed, restart_required, now_enforced, diff}'
 
 # The broker this host publishes to (see *The message bus*). No `action`: a key
 # the body omits keeps the file's value, which is how a password stays alone.
@@ -600,15 +628,35 @@ point of `matches_running`:
 | route | `effective` describes |
 | --- | --- |
 | `GET /api/config` | `.data.effective` — the config **this run armed from**, beside the redacted file and `matches_running` |
-| `GET /api/config/effective` | the same running summary, plus `channels_file`: the channel table read from **the file on disk** (`config_api::effective_payload`), because a write there is pending until someone restarts into it. Parse-only on purpose, so a hand edit that would fail `validate` still shows its rows instead of hiding them behind the run's older table |
+| `GET /api/config/effective` | the same running summary, plus the file's own half of the tables an editor writes: `channels_file`, `mqtt_file`, and `mc_advertise_file` / `nodeinfo_file` / `position_file` — each read from **the file on disk** (`config_api::effective_payload`), because a write there is pending until someone restarts into it. Parse-only on purpose, so a hand edit that would fail `validate` still shows its rows instead of hiding them behind the run's older table |
 | `POST /api/config/validate` | `.data.effective` — the **candidate you just posted** (`?plan=false` for a bare yes/no) |
 
-Two of its keys are the two identity tables the routes below write —
-`effective.mc_advertise` and `effective.nodeinfo` — and both answer the *running*
-config, because that is what is scheduled. `effective.nodeinfo` adds what the
+Three of its keys are the broadcast tables the routes below write —
+`effective.mc_advertise`, `effective.nodeinfo` and `effective.position` — and all
+three answer what **this run armed**, because that is what is scheduled. Beside
+each sits its `_file` twin (`mc_advertise_file`, `nodeinfo_file`, `position_file`),
+the same view shape with a different subject: the **file on disk**, which is what a
+restart arms and what an editor is actually editing. After a cadence write the two
+disagree on purpose until restart — that is the `channels_file` / `mqtt_file`
+convention extended to the identity tables, and it exists because every identity
+write is a file write: a page that re-read the armed table after posting a new
+cadence would show the operator the number they started with, which reads as a dead
+button rather than as a pending change. Each `_file` key is `null` when this run has
+no config file or the file no longer parses.
+Each of the three also carries the range its route accepts, as `interval_min_s`,
+`interval_max_s`
+and `interval_default_s`: an editor that hard-codes a floor is an editor that
+breaks the day the floor moves, and a picker that offers a refused value teaches
+the operator that the button does not work. For `[position]` those numbers are
+deliberately **not** the stationary floor — `interval_min_s` is `1` because the
+route accepts any value and lifts a stationary one to `POSITION_STATIONARY_FLOOR_S`
+on air, and `interval_floor_s` (21 960 s) is the number it is lifted to, beside
+`effective_interval_s`, the value that actually goes out. Conflating the two
+would make the editor refuse the floor itself.
+`effective.nodeinfo` adds what the
 daemon derives so a page never shows a value the air will not see: `long_name` and
 `short_name` with `[device] name` standing in (`name_from_device` says when it
-is), `slot_resolved`, `interval_min_s`, `key`, the `role` the claim is following
+is), `slot_resolved`, `key`, the `role` the claim is following
 (`[relay] role`, a string like `client`) and `role_number`, the number that same
 role becomes in the published `User`, and `channel` — the operator's row's `name`
 with its `hash` when its key decodes, `null` when there is no Meshtastic row or
@@ -942,7 +990,7 @@ curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application
 | --- | --- | --- |
 | `action` | `set` (default) \| `enable` \| `disable` | same |
 | `enabled` | `set` only | same |
-| `interval_s` | 60 s … 30 d (the table's own default is 7200) | 3600 s … 30 d (default 14 400) |
+| `interval_s` | 60 s … 30 d | 3600 s … 30 d |
 | `name` | the MeshCore node name; needed to enable unless the file already has one | refused — that is this route's other half |
 | `long_name` / `short_name` | refused | ≤ 24 / ≤ 4 UTF-8 bytes |
 | `slot` | a MeshCore slot in the plan | a Meshtastic slot in the plan |
@@ -965,12 +1013,25 @@ curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application
   firmware's — 24 bytes for `long_name`, 4 for `short_name` — and a name we could
   not broadcast whole is worse than a refused request. An empty value of any of them
   is refused: omit the field to keep the file's own, or the default.
+* **All three broadcast tables default to one frame every twelve hours**
+  (`BROADCAST_DEFAULT_INTERVAL_S = 12 * 3600`): `[mc_advertise]`, `[nodeinfo]` and
+  `[position]` share the one default, because a repeater that advertises itself
+  every two hours is a node that talks more than it relays. MeshCore's own client
+  default is 7200 and Meshtastic's node-info re-broadcast is faster again — those
+  are firmware's numbers for a handheld a user is watching, not for an unattended
+  station. The floors are per table and unchanged: `ADVERT_MIN_INTERVAL_S` 60,
+  `NODEINFO_MIN_INTERVAL_S` 3600, and for a *stationary* `[position]` the
+  firmware-derived `POSITION_STATIONARY_FLOOR_S` 21 960, which **raises** a smaller
+  value instead of refusing it (`FixedPosition::effective_interval_s`).
 * **`interval_s` has a floor per air** (`ADVERT_MIN_INTERVAL_S` 60,
   `NODEINFO_MIN_INTERVAL_S` 3600) and one 30-day ceiling (`MAX_INTERVAL_S`): a signed
   identity frame more often than the floor is channel filler, and 30 days is `off`
   with extra steps. The route refuses first, in `plan()`, quoting the range and the
   default the file would have used; `Config::validate` holds the same floor for a file
-  edited by hand, so startup refuses what the route refused.
+  edited by hand, so startup refuses what the route refused. The same three numbers
+  are served beside each table in `GET /api/config/effective` as `interval_min_s`,
+  `interval_max_s` and `interval_default_s`, so an editor cannot offer a value the
+  route will refuse — see *The `effective` object*.
 * **`slot` is judged by `Config::validate`, not by a lookup here** — which means it
   is judged *when the table is enabled*, because that is when the air matters. An
   advert aimed at a Meshtastic slot, or a nodeinfo aimed at a MeshCore one, is a 400
@@ -1042,7 +1103,7 @@ The file gets the real bytes.
 **`[web] key_edits` does not gate these routes**, and that is deliberate. That gate
 exists because a PSK typed into a browser crosses the wire in cleartext; nothing here
 crosses the wire that is a secret — a name, an interval, a slot name, a path. A
-credential gates the write — the bearer token or the admin password, either one —
+credential gates the write — the admin password, the only one there is —
 which is the bar `POST /api/config/apply` already holds and that route can rewrite the
 whole document, keys included.
 
@@ -1128,6 +1189,103 @@ Meshtastic row the `example_topic` a heard frame would go to and a `gateway`
 resolved through the fallback chain. `bus_now` is the **run's** two rows unchanged —
 proof the write did not touch them — and `note` is one sentence per session about
 what the run is still publishing.
+
+### Changing the admin password — `POST /api/config/password`
+
+The one write whose subject is the credential the request is gated by, and that
+fact shapes all three of its rules (`web/password_api.rs`). Body
+`{"current": "…", "password": "…"}`:
+
+```sh
+# First password on a daemon that has none: `current` is refused there, not
+# ignored — there is nothing to confirm, and accepting one would be theatre.
+curl -s -X POST localhost:8080/api/config/password -H 'content-type: application/json' \
+     -d '{"password":"first-secret"}' | jq '.data | {written, password_set, restart_required}'
+
+# A change: the body must also carry the password in use now.
+curl -s -u admin:first-secret -X POST localhost:8080/api/config/password \
+     -H 'content-type: application/json' \
+     -d '{"current":"first-secret","password":"second-secret"}' \
+     | jq '.data | {changed, backup, restart_required, now_enforced, diff}'
+```
+
+* **`current` is required whenever a password exists, and refused when none
+  does.** A header that got the request in proves the caller held the old
+  password *at some point*; it does not prove the person holding a signed-in
+  browser also typed the one they are replacing. A hijacked session must not be
+  able to take the daemon over quietly, so the body confirms it. On a first-run
+  listener there is no old password to know, and a `current` there is a mistake
+  rather than a formality — `400 no_current_needed`.
+* **It is the one config write here that answers `restart_required: false`.**
+  Every other writer can honestly say *restart to apply*, because a schedule, a
+  slot plan or a broker belongs to the scan loop. A password belongs to the
+  **listener**, and leaving the listener stale would either lock the operator out
+  of a live daemon or leave it accepting a password the file says is gone. So the
+  order is hash → validate the candidate → write the file → swap the verifier
+  (`Api::set_admin`), and the swap happens only after the file says so: a crash
+  between the two cannot leave a listener whose credential no file describes.
+  `matches_running` keeps its usual meaning (file vs the text this run loaded) so
+  it is `false` on a real change — the file is ahead by exactly this line — and
+  the `note` is what stops the two flags reading as a contradiction.
+* **The password and its hash are never echoed.** The value lands in a key named
+  `admin_password_hash`, which every writer's scrubber already classifies as a
+  secret, so `new_toml` and `diff` carry `[redacted]` on that line. The route
+  hashes with `crate::auth`'s Argon2id — the same parameters
+  `rustrepeater passwd` uses — so a password set from a browser and one set from
+  the CLI are indistinguishable in the file.
+* **Six characters is the floor** (`MIN_PASSWORD_LEN`). Not a strength policy: a
+  five-character password on a listener that may be bound to `0.0.0.0` is a
+  mistake rather than a preference. `rustrepeater passwd` has no floor, because
+  that path is the scripted one and this is the human one.
+* **A password the file already accepts is not a change.** `changed` from a text
+  diff cannot answer that — hashing the same password twice mints a fresh salt, so
+  a byte comparison would report a move in a file whose meaning is identical and
+  roll a `.bak` on every repeated click. So the question is asked the way a
+  verifier asks it (does the credential in the file accept this password?), before
+  the KDF runs, which is also why a duplicate `POST` costs nothing. It answers
+  `written: null`, `changed: false`, no `.bak`, and arms the listener with the
+  file's hash if it was not already armed.
+* **The file it writes must exist.** A `--config`-less run (or a fabric radio whose
+  config was derived, not read) answers `409 no_file` saying to run
+  `rustrepeater passwd <config>` against the file it starts from, instead of
+  pretending to write one.
+* **`[web] key_edits` does not gate this route**, and no gate could: the credential
+  is in the body, so the caller proves knowledge of it rather than proving where it
+  sits on the network. A loopback-only run can therefore set its first password
+  from its own dashboard, which is the first-run step.
+
+| field | meaning |
+| --- | --- |
+| `written`, `backup` | the file and its `.bak` (both `0600`), or `null` when nothing was written |
+| `changed` | whether the credential actually moved. `false` means no write and no `.bak` |
+| `password_set` | the file now states a password — true on every `200`, including the no-op |
+| `now_enforced` | the running listener checks the new value **from this response on** |
+| `restart_required` | `false`, always: the credential belongs to the listener, and the listener was moved |
+| `matches_running` | file vs the text this run loaded — `false` after a real change, `null` with no file behind the run |
+| `new_toml`, `diff` | the candidate and its unified diff, with the hash line as `[redacted]` |
+| `warnings` | what `check` found in the candidate, then the write's own notes: a tightened file mode, a cleartext `admin_password` line removed, or that `admin_password_env` is still in the file and the new hash now **outranks** it (delete `admin_password_hash` to hand the credential back to the variable) |
+| `note` | what just happened to the listener, and why `matches_running` is `false` without anything being pending |
+
+| status | when |
+| --- | --- |
+| `400` | `unknown_field` (an unknown key — a client that posts `new_password` and gets a `200` would believe the password changed), `need_password`, `no_current_needed`, `too_short`, or any `Config::validate` refusal on the candidate (`invalid`, which still carries `new_toml` and `diff`) |
+| `401` | `need_current` (a password exists and the body did not carry it) or `bad_current` (it did, and it is not the one this daemon has) |
+| `409` | `no_file` (this run started from no config file), `unreadable` (the file on disk is gone or no longer parses — answered **before** any value rule, so a broken bracket three tables earlier is not blamed on `[web]`), `not_a_table` (`[web]` is an inline table or not a table at all) |
+| `500` | the write itself failed |
+
+Measured against a live sim daemon: setting a first password with no `current`
+creates it and answers `restart_required: false` + `now_enforced: true` with the
+file at `0600`, a `.bak`, and `[redacted]` in `new_toml`/`diff`; `need_current` and
+`bad_current` answer `401`; after the change the old password is `401` and the new
+one `200`; repeating the same password answers `written: null`; a five-character
+password is `too_short`; an unknown field is `unknown_field`; a restart loads the
+written hash.
+
+The route cannot lock out a container by accident, but it can **shadow** one:
+`Web::resolve_admin_secret` puts the file's hash ahead of `admin_password_env`, so
+a password set from a browser outranks the variable compose passes through, and it
+survives a `--force-recreate`. `container/README.md` has the one-line remedy
+(delete `admin_password_hash` from the mounted file).
 
 ## `GET /api/events` — the live stream
 
@@ -1610,7 +1768,7 @@ Routing rules:
   no `Referer` and answers it with a 200-status "Access blocked" placeholder
   PNG, so the browser reports no error at all. `origin-when-cross-origin` sends
   a foreign host the bare origin (`http://host:port/`) — never a path, never a
-  query, so a `?auth=` or `?token=` on the page URL cannot leave the machine.
+  query, so the `?auth=` a websocket handshake puts on a URL cannot leave the machine.
   `style-src` is the one place with `'unsafe-inline'`, because React writes
   `style=` attributes — and an attribute cannot execute. `img-src` is the one
   directive with a **foreign** origin: `https://tile.openstreetmap.org`, for the
@@ -1625,20 +1783,21 @@ never touches the radio, never opens the companion socket, never reads the
 config file. Secrets stay behind the `/api/config` redaction; the editor is a
 paste-a-candidate-TOML box, never a round-trip of the redacted file. The one
 key path is write-only: `/channels` can set or generate a channel key and no
-page or endpoint can read one back. The two credentials live where their lifetime
+page or endpoint can read one back. The one credential lives where its lifetime
 belongs: the admin password in `sessionStorage` (`rustrepeater.auth`, so a closed tab
-forgets it) and the bearer token in `localStorage` (`rustrepeater.token`). The password
-is offered first when both are held — it is the one a person typed as a human — and the
-token is used whenever it is the only thing stored. Both travel as an `Authorization`
-header on REST calls, and as `?auth=` / `?token=` on the websocket handshake only,
-because a handshake cannot set a header and the daemon honours a query credential only
+forgets it and a shared browser profile holds no login for a radio that can put a
+carrier on the air). It used to have a twin in `localStorage` (`rustrepeater.token`);
+that key is gone, and a browser still holding one from an older build simply has
+nothing to offer — the page reads only `rustrepeater.auth` and sends only an
+`Authorization: Basic` header, plus `?auth=` on the websocket handshake, because a
+handshake cannot set a header and the daemon honours a query credential only
 on a request that asks to upgrade. Same origin only. The gate has one trigger:
 **the daemon refused the credential this page sent** — not "nothing is stored",
 which put a second sign-in in front of a browser that was already answering for
 itself (see *Authentication*). A refusal records that fact without erasing what
-the browser holds — the gate says what is held (`held: admin password (this tab)
-+ bearer token`) and only the explicit *Logout* action drops it, so a
-mistyped password cannot silently throw away a token that used to work. A refusal
+the browser holds — the gate says what is held (`held: admin password`) and only
+the explicit *Logout* action drops it, so a
+mistyped password cannot silently throw away the credential that used to work. A refusal
 of a credential the page has since replaced (a request still in flight when the
 operator corrects a password) is a dead request and does not re-lock the page.
 
@@ -1916,11 +2075,14 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
   can trigger mid-run.
 * No JWT, no sessions, and no accounts. A single-tenant local daemon has no
   session to issue, so the plan's JWT is the documented deviation. What shipped
-  instead is two shared credentials: the admin password (HTTP Basic, user `admin`
-  or empty) and the bearer token. Either one opens the API, neither is required,
-  and a listener that holds neither answers every request and ignores any
-  credential offered to it — refusing one there would claim an authentication the
-  daemon never performed. A session token would buy nothing here either: it is the
+  instead is one shared credential: the admin password (HTTP Basic, user `admin`
+  or empty). It is not required, and a listener that holds none answers every
+  request and ignores any credential offered to it — refusing one there would
+  claim an authentication the daemon never performed. It used to be two
+  credentials, the second a bearer token; that was removed rather than
+  reconciled, because two credentials meant two ways to be turned away and one
+  login field to offer them in, and a scripted client uses the same password with
+  `curl -u`. A session token would buy nothing here either: it is the
   same shared secret with an expiry timer attached, still travelling over a
   cleartext LAN. What the browser-facing half needed was not a better challenge
   but **no** challenge (see *Authentication*), because the page owns the sign-in
@@ -1930,14 +2092,17 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
   whether the value decodes. The same route renames and removes a channel, and
   a Meshtastic rename states that it moves the on-air hash (name ⊕ key) rather
   than doing it silently.
-* No secret editor beyond a channel key. The MeshCore identity seed is minted by
-  the daemon (`[mc_advertise]`), and the node id *is* the public-key prefix
+* No secret editor beyond a channel key and the admin password. The MeshCore
+  identity seed is minted by the daemon (`[mc_advertise]`), and the node id *is*
+  the public-key prefix
   (facts 23/29) — a text field for it would be a way to silently orphan every
   peer's view of who is talking. The two identity routes therefore accept a
   **path** to that seed, and `[web] key_edits` deliberately does not gate them:
   the gate exists to stop a secret crossing a cleartext link, and no secret is in
-  those bodies. The credential gate on `/api/*` still covers them — token or
-  password, whichever this listener holds.
+  those bodies. The credential gate on `/api/*` still covers them — the password,
+  which is all this listener holds. Where a secret *is* written (`channels`,
+  `mqtt`, `password`) the route is write-only: it never serves the value back, in
+  any encoding, and scrubs its own diff.
 * No deleting an identity table over HTTP, and no editing one's schedule in place.
   `disable` is the honest action (`enabled = false`, name and interval and key
   path kept, `[state]`'s counters left alone); removing the block would orphan the

@@ -10,7 +10,7 @@ import {
   type PacketRef,
   type RelayView,
 } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { clock, formatNumber, latLon, relative, rssiDba, snrDba } from "../format";
 import { useNow } from "../hooks/useNow";
 import { PacketViewerDialog, type ViewerTarget } from "./PacketViewerDialog";
@@ -422,7 +422,7 @@ function positionOf(n: NodeInfo): { text: string; raw: string } | null {
 /* ------------------------------------------------------------------ the page --- */
 
 export function NodesPage() {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const now = useNow();
 
   const [sort, setSort] = useState<Sort>(() => ({
@@ -448,7 +448,7 @@ export function NodesPage() {
       ? (readStored(AIRFRAME_KEY, "all") as AirframeRule)
       : "all",
   );
-  const data = usePoll(() => getNodes(token, rule, NODE_LIMIT, airframe), 5000, [token, rule, airframe]);
+  const data = usePoll(() => getNodes(rule, NODE_LIMIT, airframe), 5000, [credential, rule, airframe]);
   const d = data.data;
   const nodes = useMemo(() => d?.nodes ?? [], [d]);
 

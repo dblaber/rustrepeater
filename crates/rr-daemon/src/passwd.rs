@@ -319,20 +319,23 @@ cr = 5
     #[test]
     fn an_existing_web_table_keeps_its_own_text_and_order() {
         let text = format!(
-            "{BASE}\n# the listener\n[web]\nlisten = \"127.0.0.1:8090\"\ntoken = \"abc\"\n\
-             live_capacity = 64\n"
+            "{BASE}\n# the listener\n[web]\nlisten = \"127.0.0.1:8090\"\n\
+             key_edits = \"loopback\"\nlive_capacity = 64\n"
         );
         let out = set_admin_hash(&text, &format!("{H}0001")).unwrap();
         for kept in [
             "# the listener",
             "listen = \"127.0.0.1:8090\"",
-            "token = \"abc\"",
+            "key_edits = \"loopback\"",
             "live_capacity = 64",
         ] {
             assert!(out.contains(kept), "{kept:?} vanished:\n{out}");
         }
         let cfg: Config = toml::from_str(&out).unwrap();
-        assert_eq!(cfg.web.token.as_deref(), Some("abc"));
+        // `[web] token` is gone from the schema, so this fixture proves the
+        // neighbouring-key rule with a key that still exists: the rewrite is
+        // in-place, and everything the operator wrote beside it is untouched.
+        assert_eq!(cfg.web.key_edits, "loopback");
         assert_eq!(cfg.web.listen.as_deref(), Some("127.0.0.1:8090"));
     }
 
@@ -340,7 +343,7 @@ cr = 5
     fn a_hash_already_there_is_replaced_in_place_and_the_cleartext_is_removed() {
         let text = format!(
             "{BASE}\n[web]\nlisten = \"127.0.0.1:8090\"\nadmin_password_hash = \"old\"\n\
-             admin_password = \"hunter2\"\ntoken = \"t\"\n"
+             admin_password = \"hunter2\"\nlive_capacity = 64\n"
         );
         let out = set_admin_hash(&text, &format!("{H}0002")).unwrap();
         assert!(!out.contains("\"old\""), "the old hash survived:\n{out}");
@@ -349,12 +352,12 @@ cr = 5
             "the cleartext survived:\n{out}"
         );
         assert!(
-            out.find("admin_password_hash").unwrap() < out.find("token = ").unwrap(),
+            out.find("admin_password_hash").unwrap() < out.find("live_capacity = ").unwrap(),
             "the replacement kept the old key's position:\n{out}"
         );
         let cfg: Config = toml::from_str(&out).unwrap();
         assert!(cfg.web.admin_password.is_none());
-        assert_eq!(cfg.web.token.as_deref(), Some("t"));
+        assert_eq!(cfg.web.live_capacity, 64);
     }
 
     #[test]
@@ -385,7 +388,7 @@ cr = 5
             &path,
             format!(
                 "{BASE}\n[web]\nlisten = \"0.0.0.0:8090\"\nadmin_password = \"hunter2\"\n\
-                 token = \"t\"\n"
+                 live_capacity = 64\n"
             ),
         )
         .unwrap();
@@ -403,8 +406,8 @@ cr = 5
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("hunter2"), "{text}");
         assert!(text.contains("[web]\nlisten = \"0.0.0.0:8090\""), "{text}");
-        // A token the file already had is not this command's to remove.
-        assert!(text.contains("token = \"t\""), "{text}");
+        // A key the file already had is not this command's to remove.
+        assert!(text.contains("live_capacity = 64"), "{text}");
 
         // The written file still loads, and its hash really opens the password.
         let cfg = crate::config::load(&path).unwrap();

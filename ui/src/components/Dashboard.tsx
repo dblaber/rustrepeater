@@ -9,8 +9,8 @@ import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
 import { get, type BusView, type Effective, type RadioLink, type Status } from "../api";
-import { useToken } from "../context/TokenContext";
-import { dutyPct, formatNumber, ms, uptime } from "../format";
+import { useAuth } from "../context/AuthContext";
+import { dutyPct, formatNumber, ms, period, uptime } from "../format";
 import { useNow } from "../hooks/useNow";
 
 function Row({ label, hint }: { label: string; hint?: string }) {
@@ -20,14 +20,14 @@ function Row({ label, hint }: { label: string; hint?: string }) {
 }
 
 export function Dashboard() {
-  const { token } = useToken();
-  const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status", token), 2000, [token]);
+  const credential = useAuth().version();
+  const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status"), 2000, [credential]);
   // Fabric-ness is a config fact, not a runtime one — ask the config once per
   // poll window rather than infer it from a slot count or a zero-valued counter.
   const { data: effective, refresh: refreshConfig } = usePoll<Effective>(
-    () => get<Effective>("/api/config/effective", token),
+    () => get<Effective>("/api/config/effective"),
     5000,
-    [token],
+    [credential],
   );
   const now = useNow();
 
@@ -260,7 +260,7 @@ function Policy({
               k="MeshCore adverts"
               v={
                 advert?.enabled
-                  ? `every ${Math.round(advert.interval_s / 60)} min as “${advert.name ?? "?"}”`
+                  ? `every ${period(advert.interval_s)} as “${advert.name ?? "?"}”`
                   : "off"
               }
               note={

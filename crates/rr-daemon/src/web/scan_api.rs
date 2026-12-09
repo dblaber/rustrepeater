@@ -860,11 +860,7 @@ listen = \"127.0.0.1:0\"
             let cfg = crate::config::load(&self.path).expect("the fixture file loads");
             let shared = Arc::new(crate::server::Shared::new("web", vec![]));
             shared.set_monitor(false);
-            Arc::new(Api::new(
-                shared,
-                &cfg,
-                cfg.web.resolve_token().expect("fixture token resolves"),
-            ))
+            Arc::new(Api::new(shared, &cfg))
         }
 
         fn text(&self) -> String {

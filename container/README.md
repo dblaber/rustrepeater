@@ -28,8 +28,8 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 mkdir -p config && cp container/config.example.toml config/config.toml
 $EDITOR config/config.toml
 
-# 3. a web credential (§2 below) — .env is read by compose, kept out of the image
-{ printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env
+# 3. the web credential (§2 below) — .env is read by compose, kept out of the image
+{ printf 'RR_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 24)"; echo COMPOSE_PROFILES=radio; } > .env
 chmod 0600 .env
 
 # 4. resolve the radio's device node and build+run (§3 below)
@@ -38,7 +38,7 @@ docker compose --profile radio up -d --build
 
 # 5. check it (§5 below)
 docker compose logs | head -40
-curl -s -H "Authorization: Bearer $RR_WEB_TOKEN" localhost:8081/api/status | jq '.data | {now, identity}'
+curl -s -u "admin:$RR_ADMIN_PASSWORD" localhost:8081/api/status | jq '.data | {now, identity}'
 ```
 
 Dashboard: `http://127.0.0.1:8081/` (LAN: `RR_WEB_BIND=0.0.0.0`, see the
@@ -82,33 +82,48 @@ udevadm test --action=add -D container /sys/bus/usb/devices/3-2 | grep rustrepea
 
 ## 2. Give the web API a credential
 
-The radio seed names `[web] token_env = "RR_WEB_TOKEN"`, and a `token_env` that names a
-variable absent from the environment is a hard startup error — so without it the daemon
-refuses to start (`[web] token_env = "RR_WEB_TOKEN" is set but RR_WEB_TOKEN is not in
-the environment`). That is the point: the API binds `0.0.0.0` inside the container, and a
-published port means anything that can route to it can read the config and ask for a
-transmit. (A
-non-loopback bind with **no** credential is allowed and warned about, not refused — a
-bearer token over cleartext authenticates without encrypting, so it was never what made
-a LAN bind safe. The seed just refuses to let you land there by accident.)
+The API has one credential: the admin password. The radio seed names
+`[web] admin_password_env = "RR_ADMIN_PASSWORD"`, and an `admin_password_env` that names
+a variable absent from the environment is a hard startup error — so without it the daemon
+refuses to start (`[web] admin_password_env = "RR_ADMIN_PASSWORD" is set but
+RR_ADMIN_PASSWORD is not in the environment`). That is the point: the API binds `0.0.0.0`
+inside the container, and a published port means anything that can route to it can read
+the config and ask for a transmit. (A non-loopback bind with **no** credential is allowed
+and warned about, not refused — a password over cleartext authenticates without
+encrypting, so it was never what made a LAN bind safe. The seed just refuses to let you
+land there by accident.)
 
-The other credential is the admin password: `[web] admin_password_env` (the container
-shape — a variable name, compose passes the value through) or `[web] admin_password_hash`
-(an Argon2id hash, which `rustrepeater passwd <config.toml>` writes for you). Either one
-opens the API on its own, so if you use one, drop the `token_env` line from your copy of
-the seed. Neither is required; a listener with neither answers every request and says so
-once at startup.
+The bearer token this seed used to name (`[web] token_env = "RR_WEB_TOKEN"`) is gone: the
+daemon no longer has a `token` or `token_env` key, and a config file that still carries
+one is a startup error rather than an ignored line. Sign in as `admin` (or an empty user)
+with the password, and script it as `curl -u admin:…`. The two other spellings of the
+same credential are `[web] admin_password_hash` (an Argon2id hash, which
+`rustrepeater passwd <config.toml>` writes, and which the dashboard's first-run step
+writes too) and `[web] admin_password` in cleartext, which works with a startup warning
+and a `0600` file. A hash in the file outranks the variable, so a password set from the
+dashboard wins until the hash is deleted. Neither form is required; a listener with
+neither answers every request and says so once at startup.
+
+One asymmetry to know before you set a password from the browser: the dashboard's
+first-run step writes `admin_password_hash` into the mounted file, and
+`Web::resolve_admin_secret` ranks that hash **above** `admin_password_env`. The
+browser's password then wins, and keeps winning after a `--force-recreate` that
+exports `RR_ADMIN_PASSWORD`. To hand the credential back to the environment, delete
+the `admin_password_hash` line from `config/config.toml`.
 
 ```sh
-{ printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env
+{ printf 'RR_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 24)"; echo COMPOSE_PROFILES=radio; } > .env
 chmod 0600 .env
 ```
 
 `.env` is read by compose automatically and `.dockerignore` keeps it out of the
-image. Fail fast before you wait for a build:
+image. Compose does not enforce the variable — a `${VAR:?…}` in one service breaks the
+other profile too, because compose interpolates every service before it applies profiles
+(measured, see `docs/containerization.md`) — so the refusal is the daemon's, at startup.
+Fail fast before you wait for a build:
 
 ```sh
-: "${RR_WEB_TOKEN:?run: set -a; . ./.env; set +a first}"
+: "${RR_ADMIN_PASSWORD:?run: set -a; . ./.env; set +a first}"
 ```
 
 ## 3. Seed the config, then resolve the node
@@ -154,7 +169,7 @@ put frames on the shared broker by accident.
 ```sh
 docker compose --profile radio logs | head -40      # banner, coverage table, mqtt line
 docker compose --profile radio exec rustrepeater rr-cli ctl --port 7790 status
-curl -s -H "Authorization: Bearer $RR_WEB_TOKEN" localhost:8081/api/status | jq '.data | {now, identity, mqtt}'
+curl -s -u "admin:$RR_ADMIN_PASSWORD" localhost:8081/api/status | jq '.data | {now, identity, mqtt}'
 ```
 
 The banner is the part to read: it names the adapter it opened, the sync word per
@@ -175,7 +190,8 @@ eval "$(container/radio-node.sh)" && docker compose --profile radio up -d --forc
 
 ```sh
 docker compose --profile sim up -d --build
-# dashboard: http://127.0.0.1:8081/   token: sim-dev-token-not-a-secret (or your RR_WEB_TOKEN)
+# dashboard: http://127.0.0.1:8081/   sign in as admin with $RR_ADMIN_PASSWORD,
+# which compose defaults to the public literal sim-dev-password-not-a-secret
 ```
 
 No udev rule, no device, no config dir, no RF (`rr-sim` emits none; the banner

@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { useEvents } from "../hooks/useEvents";
 import { useNow } from "../hooks/useNow";
 import { usePoll } from "../hooks/usePoll";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { getNoise } from "../api";
 import { NoiseBrief } from "./NoisePanel";
 import { formatNumber, relative } from "../format";
@@ -52,14 +52,14 @@ const LIT_S = 2;
 export function AirActivity() {
   const { status, events, liveFrom } = useEvents();
   const now = useNow();
-  const { token } = useToken();
+  const credential = useAuth().version();
 
   // The compact floor/cadence lines are a second view of the same daemon, not a
   // second feed: `GET /api/noise` is REST-polled here at the daemon's own default
   // window because this card has no window control — the panel on /metrics is the
   // one that changes what is asked. Slower than the 5 s counter poll on purpose:
   // the rings hold one row a second, so asking more often cannot learn more.
-  const noise = usePoll(() => getNoise(token), 10000, [token]);
+  const noise = usePoll(() => getNoise(), 10000, [credential]);
 
   /** Frames that arrived while we were listening. History is not traffic. */
   const live = useMemo(() => liveRows(events, liveFrom), [events, liveFrom]);

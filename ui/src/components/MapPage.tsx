@@ -4,7 +4,7 @@ import "leaflet/dist/leaflet.css";
 import { MapPin, ScrollText, X } from "lucide-react";
 import { getNodes, type DirectRule, type NodeInfo } from "../api";
 import { RULES } from "./NodesPage";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useNow } from "../hooks/useNow";
 import { clock, formatNumber, latLon, relative, rssiDba, snrDba } from "../format";
@@ -81,7 +81,7 @@ interface Plotted {
 }
 
 export function MapPage() {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const now = useNow();
 
   const [rule, setRule] = useState<DirectRule>(() =>
@@ -101,7 +101,7 @@ export function MapPage() {
   /** Whether the viewport has been fitted once. Fitting is a one-time courtesy. */
   const fitted = useRef(false);
 
-  const data = usePoll(() => getNodes(token, rule, NODE_LIMIT), 5000, [token, rule]);
+  const data = usePoll(() => getNodes(rule, NODE_LIMIT), 5000, [credential, rule]);
   const d = data.data;
   const nodes = useMemo(() => d?.nodes ?? [], [d]);
 

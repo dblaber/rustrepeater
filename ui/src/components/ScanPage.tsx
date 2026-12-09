@@ -40,7 +40,7 @@ import {
   type SurveyRow,
   type SurveyView,
 } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { useRoute } from "../router";
 import { clock, countdown, formatNumber, rssiDba } from "../format";
 import { PageTitle } from "./PageTitle";
@@ -136,7 +136,7 @@ const mhz = (hz: number) => (hz / 1e6).toFixed(3).replace(/0+$/, "").replace(/\.
 const bwWord = (khz: number) => (khz === 62 ? "62.5" : String(khz));
 
 export function ScanPage() {
-  const { token } = useToken();
+  const credential = useAuth().version();
   const { navigate } = useRoute();
   const [minutes, setMinutes] = useState<number>(() => {
     try {
@@ -159,7 +159,7 @@ export function ScanPage() {
 
   // Two cadences: the table only moves while a survey walks it, but `/api/scan`
   // also answers the *mode*, which is what the empty state needs.
-  const poll = usePoll<SurveyView>(() => fetchScan(token), 5000, [token]);
+  const poll = usePoll<SurveyView>(() => fetchScan(), 5000, [credential]);
   const view = poll.data;
   const scanning = view?.mode === "survey";
 
@@ -193,7 +193,7 @@ export function ScanPage() {
     setRefused(null);
     setResult(null);
     try {
-      const r = action === "start" ? await startScan(token, minutes) : await stopScan(token);
+      const r = action === "start" ? await startScan(minutes) : await stopScan();
       try {
         window.localStorage.setItem(MINUTES_KEY, String(minutes));
       } catch {

@@ -110,7 +110,7 @@ For development: run the daemon with `[web] listen` (e.g.
 `cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml`),
 then `cd ui && npm run dev` and open `http://localhost:5173`. Vite proxies
 `/api` (including the websocket) to `http://127.0.0.1:8080` — the default
-`[web] listen` above. The credentials are read from storage (or typed into the
+`[web] listen` above. The admin password is read from storage (or typed into the
 gate) as usual.
 
 ## Frontend rules
@@ -120,13 +120,26 @@ gate) as usual.
   reads a config file directly.
 - Secrets never leave the API: `/api/config` redacts by key-name substring; the
   editor is a paste-candidate TOML box, never a round-trip of the redacted file.
-- Credentials are held where their lifetime belongs and only ever sent to the
-  same-origin daemon: the bearer token in `localStorage` (`rustrepeater.token`),
-  the admin password in `sessionStorage` (`rustrepeater.auth`, so a closed tab
-  forgets it and a shared browser profile never holds a login for a radio that can
-  put a carrier on the air). The password is offered first when both are held — it
-  is the credential a person typed as a human — and the token whenever it is the
-  only one stored. Neither is ever logged or rendered back. See `src/authStore.ts`.
+- There is **one credential: the admin password** (`[web] admin_password_hash`,
+  checked with HTTP Basic as user `admin` or an empty user). It lives in
+  `sessionStorage` under `rustrepeater.auth` and is only ever sent to the
+  same-origin daemon — as `Authorization: Basic` over REST, and as `?auth=` on the
+  websocket handshake, where a header cannot be set and a URL gets logged anyway.
+  A closed tab forgets it, so a shared browser profile never holds a login for a
+  radio that can put a carrier on the air. It is never logged or rendered back.
+  The bearer token that used to sit beside it, and the `localStorage` key that
+  held it, are gone: two credentials meant two ways to be turned away and one
+  field to offer them in, and a machine that scripts this daemon uses the same
+  password with `curl -u admin:…`. See `src/authStore.ts`.
+- The gate opens on **one** fact: this browser was refused. A listener with no
+  password set answers every request and asks for nothing, so "nothing stored"
+  would wall off a loopback bench that has no credential to type. A refusal never
+  carries `WWW-Authenticate`, so the browser cannot open its own credentials box
+  on top of the page's sign-in. The password is set from the dashboard itself
+  (`POST /api/config/password`, `PasswordCard` on `/config`): no restart, and
+  `current` is required once one exists. Where the file names
+  `[web] admin_password_env` the environment provides it, and a dashboard write
+  puts a hash in the file that **outranks** the variable at the next start.
 - `/api/config/apply` rewrites the file on disk; it never claims a live reload.
   The scan loop keeps the config it armed with until restart (`restart_required`).
 

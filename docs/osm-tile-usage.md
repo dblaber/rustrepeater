@@ -48,7 +48,7 @@ notice stays silent while the map fills with grey tiles. `no-referrer` was the
 first value here and it is what produced that symptom on the operator's screen.
 `origin-when-cross-origin` is the least their filter accepts: a cross-origin
 tile request carries `http://<daemon host>:<port>/` and nothing else — no path,
-no query, so a `?auth=`/`?token=` page URL cannot reach them — while same-origin
+no query, so a `?auth=` page URL cannot reach them — while same-origin
 requests keep the browser's normal full-URL referrer, which stays inside the
 same daemon. Measured against their servers: no referer → 6.7 kB blocked tile;
 origin referer → the real tile, repeatably.

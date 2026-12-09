@@ -9,21 +9,22 @@
 use serde_json::{json, Value};
 
 /// A credential the listener actually has, so the document can claim exactly
-/// that and nothing more.
+/// that and nothing more. One variant, because there is one credential: the admin
+/// password. The bearer token this enum also carried is gone, and with it
+/// `bearerAuth` — a document that named a scheme the daemon cannot verify is
+/// worse than one that says nothing, because a client believes it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Credential {
-    /// `[web] token` — `Authorization: Bearer …`.
-    Bearer,
     /// `[web] admin_password_hash` — `Authorization: Basic …` with user `admin`.
     Basic,
 }
 
 /// What the document *claims* about auth changes only with the credentials this
-/// listener was given: with a token or an admin password configured, every
-/// `/api/*` operation carries that security requirement, so a client learns it
-/// must authenticate before it gets a 401 and starts guessing. Two credentials
-/// are listed as **alternatives** (OpenAPI's `security` array is OR), which is
-/// what the middleware does: either one opens the API.
+/// listener was given: with an admin password configured, every `/api/*`
+/// operation carries that requirement, so a client learns it must authenticate
+/// before it gets a 401 and starts guessing. With none the document claims
+/// nothing, because the API really is open — a supported single-tenant loopback
+/// configuration, not a hole the contract should hide.
 pub fn doc(claims: &[Credential]) -> Value {
     let error = json!({
         "type": "object",
@@ -48,7 +49,7 @@ pub fn doc(claims: &[Credential]) -> Value {
             "properties": {
                 "auth_methods": {
                     "type": "array",
-                    "items": {"type": "string", "enum": ["Bearer", "Basic"]},
+                    "items": {"type": "string", "enum": ["Basic"]},
                     "description": "The schemes this listener can check, also sent as the `x-auth-methods` header. Empty only for a listener that arms no credential, which never refuses."
                 }
             }
@@ -807,8 +808,40 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "note": {"type": "string", "description": "What has not happened yet, read from the publisher's own row: whether this run is publishing now, and whether the new shape still needs a gateway id."}
                 }})),
                 "400": {"description": "A body that is not this shape, a request that names no key, or any value rule: an unparseable broker URL or a TLS scheme, credentials in the URL, `qos` outside 0/1, a top-level `topic_root`, `client_id` or `format` (the bus is per airframe — those move inside the `meshtastic`/`meshcore` objects), a root that is empty or wildcarded, a `gateway_id` that is not a node number, `status_interval_s = 0`, a `password_env` naming an unset variable, enabling with no url, or a candidate `Config::validate` refuses. The answer carries `new_toml` and `diff` anyway — that is the text to fix — and the file is untouched.", "content": {"application/json": {"schema": error}}},
-                "403": {"description": "A network peer asked for this write under `[web] key_edits = \"loopback\"`. `ssh -L 8080:127.0.0.1:8080 host`, or set `key_edits = \"any\"` and a token.", "content": {"application/json": {"schema": error}}},
+                "403": {"description": "A network peer asked for this write under `[web] key_edits = \"loopback\"`. `ssh -L 8080:127.0.0.1:8080 host`, or set `key_edits = \"any\"` (which needs a password and says so at startup).", "content": {"application/json": {"schema": error}}},
                 "409": {"description": "This run has no config file to write, or the file on disk no longer parses — answered before any value rule, so a stale tab does not read as the reason the file is broken", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
+            "/api/config/password",
+            json!({"post": {
+            "summary": "Change the admin password, and arm it in the running listener",
+            "description": "The credential this API is gated by is itself the subject, which is why this route is shaped differently from every other write here. **`current` must hold the password in use now** whenever one exists: a header that got the request in proves the caller held the old password at some point, and a hijacked session must not be able to take the daemon over quietly — so the body confirms it. A daemon with no password yet refuses a `current` rather than ignoring one, and its first write is the one that creates the credential. The Argon2id hash goes into `[web] admin_password_hash` through the same single write path every other writer uses (`.bak`, tightened mode, one rename) and the same `set_admin_hash` `rustrepeater passwd` uses, so the two are indistinguishable in the file; a file holding a cleartext `admin_password` has it removed, because `Config::validate` refuses a file stating both. **`restart_required` is `false`**: the credential belongs to the listener, so the live gate moves too — hash, validate the candidate, write, swap, the only order in which file and listener can agree. `matches_running` keeps its usual meaning (file vs the text this run loaded) and so is `false` after a real write, which the `note` says rather than leaving to read as a bug. Neither the password nor its hash appears in any answer: the diff's line lands on a key the scrubber already classifies as secret.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["password"],
+                "properties": {
+                    "current": {"type": "string", "writeOnly": true, "description": "The password in use now. Required when the daemon has one; refused as a mistake when it has none."},
+                    "password": {"type": "string", "writeOnly": true, "minLength": 6, "description": "The new password, trimmed. Six characters is the floor because this is the human path; `rustrepeater passwd` has no floor, because that one is scripted."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "changed": {"type": "boolean", "description": "False when the file already held this exact password: no write, no `.bak`, no diff."},
+                    "password_set": {"type": "boolean", "description": "True in both paths: after this response the daemon's credential is the password just offered."},
+                    "now_enforced": {"type": "boolean", "description": "True: the running listener checks it, with no restart."},
+                    "restart_required": {"type": "boolean", "examples": [false]},
+                    "matches_running": {"type": ["boolean", "null"], "description": "File vs the text this run loaded, unchanged in meaning from every other writer — so `false` after a real write, with the password itself already live."},
+                    "new_toml": {"type": "string", "description": "The candidate with every secret in it replaced, this write's hash included."},
+                    "diff": {"type": "string"},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "The tightened file mode, the cleartext line removed, and an `admin_password_env` the new hash now outranks."},
+                    "note": {"type": "string"}
+                }})),
+                "400": {"description": "A body that is not this shape, an unknown field (`new_password` would otherwise read as a change that happened), a password under six characters, a `current` offered to a daemon that has no password to confirm, or a candidate the config validator refuses — which still carries `new_toml` and `diff`, the text to fix, with the file untouched.", "content": {"application/json": {"schema": error}}},
+                "401": {"description": "The caller's credential was refused at the gate, or `current` is missing or is not the password in use. Neither wrote anything.", "content": {"application/json": {"schema": unauthorized}}},
+                "409": {"description": "This run has no config file to write (a fabric's derived config), or the file on disk no longer parses — answered before any value rule, so a stale tab does not read as the reason the file is broken — or `[web]` is not a table this route will rewrite.", "content": {"application/json": {"schema": error}}}
             }}}),
         ),
     ] {
@@ -1313,6 +1346,9 @@ pub fn doc(claims: &[Credential]) -> Value {
                             }
                         }
                     },
+                    "mc_advertise_file": {"type": ["object", "null"], "description": "The `[mc_advertise]` / `[nodeinfo]` / `[position]` tables read from the **file on disk** — the editor's view, because every identity write is a file write. `mc_advertise` / `nodeinfo` / `position` (no suffix) are what this run armed, and after a write they disagree on purpose until restart. Each carries `interval_min_s` / `interval_max_s` / `interval_default_s`: the range the write route refuses, served from the same constants, so a picker never offers a value the server answers 400 to. `[position]` also serves `interval_floor_s` (21 960 s, firmware's stationary-position raise) and `effective_interval_s` (what actually goes on air). Null when this run has no config file, or it no longer parses."},
+                    "nodeinfo_file": {"type": ["object", "null"]},
+                    "position_file": {"type": ["object", "null"]},
                     "default_channel": {
                         "$ref": "#/components/schemas/DefaultChannel",
                         "description": "The published default key of each airframe, served **beside** `channels` and switched by `[relay] default_channel`, not by a channel write. The unnamed Meshtastic default (`02`) and MeshCore `Public` are RX-only; Meshtastic's explicit TX row is the separate built-in `LongFast` row in `channels`."
@@ -1385,23 +1421,13 @@ pub fn doc(claims: &[Credential]) -> Value {
     // cannot verify is worse than one that says nothing, because a client will
     // believe it and waste its first attempt.
     let mut schemes = serde_json::Map::new();
-    if claims.contains(&Credential::Bearer) {
-        schemes.insert(
-            "bearerAuth".into(),
-            json!({
-                "type": "http",
-                "scheme": "bearer",
-                "description": "The `[web] token` (or the variable named by `token_env`). A websocket handshake may pass it as `?token=`."
-            }),
-        );
-    }
     if claims.contains(&Credential::Basic) {
         schemes.insert(
             "basicAuth".into(),
             json!({
                 "type": "http",
                 "scheme": "basic",
-                "description": "The admin password (`[web] admin_password_hash`, hashed at rest), as HTTP Basic with user `admin` or empty. A websocket handshake may pass it as `?auth=<base64 of user:password>`. Either credential opens the API."
+                "description": "The admin password (`[web] admin_password_hash`, hashed at rest), as HTTP Basic with user `admin` or empty. A websocket handshake may pass it as `?auth=<base64 of user:password>`. `POST /api/config/password` changes it and the running listener honours the new one with no restart."
             }),
         );
     }
@@ -1425,13 +1451,9 @@ pub fn doc(claims: &[Credential]) -> Value {
         "paths": paths,
         "components": components
     });
-    // Alternatives, not a conjunction: the middleware opens the API on either
-    // credential, and a document that asked for both would describe a door this
-    // daemon does not have.
+    // One credential, so there is no alternatives list to build any more: the
+    // middleware either checks the password or checks nothing.
     let mut security = Vec::new();
-    if claims.contains(&Credential::Bearer) {
-        security.push(json!({"bearerAuth": []}));
-    }
     if claims.contains(&Credential::Basic) {
         security.push(json!({"basicAuth": []}));
     }
@@ -1447,9 +1469,9 @@ mod tests {
 
     #[test]
     fn the_document_is_well_formed_json_and_names_every_schema_it_refs() {
-        let doc = doc(&[Credential::Bearer]);
+        let doc = doc(&[Credential::Basic]);
         assert_eq!(doc["openapi"], "3.1.0");
-        assert_eq!(doc["security"][0]["bearerAuth"], json!([]));
+        assert_eq!(doc["security"][0]["basicAuth"], json!([]));
         let text = doc.to_string();
         // Every $ref points at something this document defines.
         let mut stack = vec![doc.clone()];
@@ -1567,8 +1589,18 @@ mod tests {
     }
 
     #[test]
-    fn security_is_only_claimed_when_a_token_is_configured() {
+    fn security_is_only_claimed_when_a_password_is_configured() {
         assert!(doc(&[]).get("security").is_none());
-        assert!(doc(&[Credential::Bearer])["security"].is_array());
+        assert!(doc(&[Credential::Basic])["security"].is_array());
+        // The scheme the document names is the one the middleware checks, and
+        // only that one: a client that read a second scheme here would waste its
+        // first attempt on a door this daemon does not have.
+        assert_eq!(
+            doc(&[Credential::Basic])["components"]["securitySchemes"]["basicAuth"]["scheme"],
+            "basic"
+        );
+        assert!(doc(&[Credential::Basic])["components"]["securitySchemes"]
+            .get("bearerAuth")
+            .is_none());
     }
 }

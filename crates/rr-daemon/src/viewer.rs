@@ -19,7 +19,7 @@
 //!   available (a person debugging a frame needs them) but never stand in for
 //!   the interpretation.
 //!
-//! The bearer token / admin password rule applies here in a milder form: this
+//! The one-credential rule applies here in a milder form: this
 //! view renders what the scan loop already decoded and put on the snoop ring.
 //! It never decrypts, never re-reads the radio, and never invents a plaintext
 //! for a frame that opened to nothing.

@@ -37,7 +37,10 @@ Everything below about behaviour is derived from reading this tree; everything
 about the build is unverified. The project's rule is that unverified things get
 labelled, so this section is explicit.
 
-Commands actually run on 2026-11-28, and their real output:
+Commands actually run on 2026-12-09 against the current compose file, and their
+real output (the same six commands were first run on 2026-11-28; the credential
+variable they name changed with the bearer token's removal, and the results below
+are today's):
 
 | Command | Result |
 | --- | --- |
@@ -48,11 +51,11 @@ Commands actually run on 2026-11-28, and their real output:
 | `docker compose version` | `Docker Compose version v5.6.0` (a CLI plugin; client-side) |
 | `docker buildx version` | `docker: unknown command: docker buildx` — no buildx plugin |
 | `python3 -c "yaml.safe_load(open('docker-compose.yml'))"` | parses; both anchors resolve, both profiles and both healthchecks read back as expected. **This is a YAML check, not `docker compose config`** — no schema validation, no interpolation |
-| `RR_WEB_TOKEN=dummy docker compose --profile radio config` | **exit 0**, and the rendered document carries `image: rustrepeater:local`, `build.context`/`dockerfile`, `devices: [{source: /dev/bus/usb/003/010, target: /dev/bus/usb/003/010, permissions: rwm}]`, the two bind/named volumes, the literal-port healthcheck and `host_ip: 127.0.0.1`, `published: "8081"`, `target: 8080` on the published port. Compose's own schema check + interpolation, client-side — it needs no daemon |
-| `RR_WEB_TOKEN=dummy docker compose --profile sim config` | **exit 0**, `command: [run, /usr/share/rustrepeater/config.sim.toml]`, no `devices:` at all, published `127.0.0.1:8081` |
-| `docker compose --profile sim config` (no `RR_WEB_TOKEN` at all) | **exit 0** — and this is a fix, not a baseline. It used to fail: see the defect below |
-| `RR_WEB_TOKEN=d RR_RADIO_NODE=/dev/bus/usb/003/010 docker compose --profile radio config` | `devices:` renders as source == target == that path, so the node is granted **at its canonical libusb path**, which is the whole point (see [USB](#usb-giving-the-container-exactly-one-radio)) |
-| `RR_WEB_TOKEN=d docker compose --profile radio config` (no `RR_RADIO_NODE`) | `devices: [{source: /dev/null, …}]` — the inert default. The container starts, the daemon prints `no CH341 adapter matched 0x1a86:0x5512` and exits |
+| `RR_ADMIN_PASSWORD=dummy docker compose --profile radio config` | **exit 0**, and the rendered document carries `image: rustrepeater:local`, `build.context`/`dockerfile`, the two bind/named volumes, the literal-port healthcheck and `host_ip: 127.0.0.1`, `published: "8081"`, `target: 8080` on the published port, and `RR_ADMIN_PASSWORD: dummy` in the service's environment. Compose's own schema check + interpolation, client-side — it needs no daemon |
+| `RR_ADMIN_PASSWORD=dummy docker compose --profile sim config` | **exit 0**, `command: [run, /usr/share/rustrepeater/config.sim.toml]`, no `devices:` at all, published `127.0.0.1:8081`, `RR_ADMIN_PASSWORD: dummy` |
+| `docker compose --profile sim config` (no `RR_ADMIN_PASSWORD` at all) | **exit 0**, rendering `RR_ADMIN_PASSWORD: sim-dev-password-not-a-secret` — and this is a fix, not a baseline. It used to fail: see the defect below |
+| `RR_ADMIN_PASSWORD=d RR_RADIO_NODE=/dev/bus/usb/003/010 docker compose --profile radio config` | `devices:` renders as source == target == that path, so the node is granted **at its canonical libusb path**, which is the whole point (see [USB](#usb-giving-the-container-exactly-one-radio)) |
+| `RR_ADMIN_PASSWORD=d docker compose --profile radio config` (no `RR_RADIO_NODE`) | `devices: [{source: /dev/null, …}]` — the inert default. The container starts, the daemon prints `no CH341 adapter matched 0x1a86:0x5512` and exits |
 | `docker compose --profile radio --profile sim config` | **exit 0**, both services published on `127.0.0.1:8081`. Compose does *not* reject the duplicate at model time, so the collision is dockerd's to refuse at create time (unverified — needs a daemon) |
 
 Re-running `docker compose config` on 2026-11-29 (compose v5.6.0) **found a real
@@ -63,10 +66,11 @@ The tag now lives only on each service's own `image:`, which is the key that
 both names the build and names what the service runs.
 
 A second defect, found the same way on the same day and **caused by this
-document's own earlier claim about the mandatory token**. The radio service used
-to spell its token `${RR_WEB_TOKEN:?RR_WEB_TOKEN is required…}`, and the claim
-was that this made *radio* commands fail until it was set. It did that, and it
-also broke the other profile:
+document's own earlier claim about the mandatory credential**. The radio service
+used to spell its credential `${RR_WEB_TOKEN:?RR_WEB_TOKEN is required…}`, and the
+claim was that this made *radio* commands fail until it was set. It did that, and
+it also broke the other profile — the measured output, from when the variable this
+block passed through was still the bearer token:
 
 ```console
 $ docker compose --profile sim config
@@ -76,31 +80,36 @@ RR_WEB_TOKEN is missing a value: RR_WEB_TOKEN is required - …
 
 Compose interpolates **every service in the file before it applies profiles**, so
 a required variable in a service that is not selected still has to resolve. A lab
-run on a laptop with no radio should not need a production token, so the radio
-service now passes the variable through (`- RR_WEB_TOKEN`, sequence form — compose
-rejects a block that mixes the sequence and mapping spellings) and the refusal
-lives with the rule that needs it, in the daemon at startup (`Web::resolve_token`,
-`config.rs`):
+run on a laptop with no radio should not need a production password, so the radio
+service now passes the variable through (`- RR_ADMIN_PASSWORD`, sequence form —
+compose rejects a block that mixes the sequence and mapping spellings) and the
+refusal lives with the rule that needs it, in the daemon at startup
+(`Web::resolve_admin_secret`, `config.rs`):
 
 ```text
-[web] token_env = "RR_WEB_TOKEN" is set but RR_WEB_TOKEN is not in the environment
-[web] token_env = "RR_WEB_TOKEN" resolved to an empty token
+[web] admin_password_env = "RR_ADMIN_PASSWORD" is set but RR_ADMIN_PASSWORD is not in the environment: export the admin password, or drop the key and use admin_password_hash
+[web] admin_password_env = "RR_ADMIN_PASSWORD" resolved to an empty password
 ```
 
 Both of those are the daemon's own text (`config.rs`), and they cover unset *and*
 set-but-empty, which is the case a `${VAR:-}` default would have turned into an
-empty bearer token. `container/README.md` shows the one-line shell pre-flight for
+empty password. `container/README.md` shows the one-line shell pre-flight for
 anyone who wants the failure before the build.
 
 What changed on 2026-11-29 is *why* a credential is wanted here. `Config::validate`
-no longer refuses a non-loopback bind with no credential — a bearer token over
+no longer refuses a non-loopback bind with no credential — a password over
 cleartext authenticates without encrypting, so it was never what made a LAN bind
 safe, and the daemon now prints a warning instead of refusing. The container is
 still authenticated, and it is authenticated by the **seed**, not by validate: the
-seed names `[web] token_env = "RR_WEB_TOKEN"`, and a named variable that is absent
-is a hard startup error. An operator who would rather use the admin password writes
-`[web] admin_password_hash` (or points `[web] admin_password_env` at a passed-through
-variable) and can drop the `token_env` line; see [Secrets, honestly](#secrets-honestly).
+seed names `[web] admin_password_env = "RR_ADMIN_PASSWORD"`, and a named variable
+that is absent is a hard startup error. The bearer token the seed used to name is
+gone, so there is no second credential to choose between: the three spellings left
+are the same password — the passed-through variable, `[web] admin_password_hash`
+(what `rustrepeater passwd` and the dashboard's first-run step write), or
+`[web] admin_password` in cleartext. Precedence is hash, then env, then file, so a
+hash written into the mounted config **outranks** the variable and survives a
+`--force-recreate`; delete `admin_password_hash` to hand the credential back to
+`RR_ADMIN_PASSWORD`. See [Secrets, honestly](#secrets-honestly).
 
 Two more things were measured on 2026-11-29, on the **host** rather than in a
 container, because they are the parts of the container story a container would only
@@ -200,7 +209,8 @@ What *was* verified, and how:
   image ships (`container/config.example.toml` →
   `/usr/share/rustrepeater/config.example.toml`, and `config.sim.toml`) go
   through `toml::from_str` and `Config::validate` on every `cargo test`, and the
-  test also refuses a seed that carries a `psk` or a literal `token`. This is why
+  test also refuses a seed that carries a `psk`, a literal `token` line (kept as a
+  guard after the bearer token's removal) or a cleartext `admin_password =`. This is why
   they are repo files that the Dockerfile `COPY`s instead of a `printf` block
   inside it: a seed written in a shell string is text nobody loads until the
   operator copies it out. (An earlier draft of this document claimed the `printf`
@@ -220,9 +230,9 @@ What *was* verified, and how:
   `[radio] backend/name/sf_bias/usb/sim`, `[radio.sim] medium/node/speed`,
   `[slot]`/`[[slots]] name/protocol/freq_hz/bw_khz/sf/cr/preamble/sync_word`,
   `[duty] window_s/budget_pct`, `[relay] role/backoff_ms/seen_ttl_s/rx_timeout_s`,
-  `[server] port`, `[web] listen/token/token_env/live_capacity/key_edits`
-  (`Web` also has `admin_password_hash`/`admin_password_env`/`admin_password`; no
-  seed names them, so they are not in this list),
+  `[server] port`, `[web] listen/admin_password_hash/admin_password_env/admin_password/live_capacity/key_edits`
+  (`Web` is `deny_unknown_fields` and no longer has `token`/`token_env`, so an old
+  seed that still names one is a startup error naming the keys it does accept),
   `[state] path`, and — added 2026-11-29 — `[mc_advertise]
   enabled/name/interval_s/key/slot`, `[nodeinfo]
   enabled/long_name/short_name/interval_s/slot/key`, `[mqtt]
@@ -302,7 +312,7 @@ What *was* verified, and how:
   two-board recipe above — it just cannot be combined with a device selector.
 * **`/api/status` is inside the credential-gated route group** (`web.rs`:
   `.route("/status", get(status))` is registered on `api_routes`, which gets
-  `require_token` — the middleware that accepts either credential). That is why the
+  `require_credential` — the middleware that checks the one credential). That is why the
   healthcheck probes the companion socket instead of HTTP — see
   [Healthcheck](#healthcheck).
 * **`rr-cli` is the real binary name** (`crates/rr-cli/Cargo.toml`:
@@ -413,9 +423,10 @@ message rather than quietly resolving something new.
 
 ### 1. Give the web API a credential, before anything else
 
-`[web] token_env = "RR_WEB_TOKEN"` in the seed, so the daemon refuses to start
-without it — not because a `0.0.0.0` bind is refused unauthenticated (it is allowed,
-with a startup warning), but because a `token_env` that names a variable which is not
+`[web] admin_password_env = "RR_ADMIN_PASSWORD"` in the seed, so the daemon refuses
+to start without it — not because a `0.0.0.0` bind is refused unauthenticated (it is
+allowed, with a startup warning), but because an `admin_password_env` that names a
+variable which is not
 in the environment is a hard startup error, and that is the case the seed puts you in.
 Compose passes the variable through; it does
 not enforce it, because a required variable in one service breaks the *other*
@@ -423,7 +434,7 @@ profile too (measured, and explained in [Status](#status-what-is-verified-and-wh
 So say it yourself, once, before you wait for a build:
 
 ```sh
-: "${RR_WEB_TOKEN:?the radio profile will not start without it}"
+: "${RR_ADMIN_PASSWORD:?the radio profile will not start without it}"
 ```
 
 Put it in `./.env` next to `docker-compose.yml` (compose reads that file
@@ -432,9 +443,17 @@ image). `COMPOSE_PROFILES` goes in the same file so you do not have to repeat
 `--profile radio` on every command:
 
 ```sh
-{ printf 'RR_WEB_TOKEN=%s\n' "$(openssl rand -hex 24)"; echo COMPOSE_PROFILES=radio; } > .env
+{ printf 'RR_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 24)"; echo COMPOSE_PROFILES=radio; } > .env
 chmod 0600 .env
 ```
+
+The seed's credential can be handed back to the file at any time: the dashboard's
+first-run step (`POST /api/config/password`) writes `admin_password_hash`, and
+`Web::resolve_admin_secret` ranks the hash **above** `admin_password_env`. So a
+password set from a browser outranks this variable and survives a
+`--force-recreate` with `RR_ADMIN_PASSWORD` exported — delete `admin_password_hash`
+from the mounted `config/config.toml` to give the credential back to the
+environment.
 
 Both services are behind a profile, so without `COMPOSE_PROFILES` every
 `exec`/`logs`/`run`/`stop` command needs `--profile radio` (or `--profile sim`)
@@ -523,10 +542,11 @@ every slot's `tx` stays 0), which is how you prove it to yourself.
 
 ```sh
 docker compose exec rustrepeater rr-cli ctl --port 7790 status
-curl -s -H "Authorization: Bearer $(sed 's/RR_WEB_TOKEN=//' .env)" \
-     http://127.0.0.1:8081/api/status | head
-# The other credential, for a run that has an admin password instead of a token.
-# Take it from the environment: `-u` and a literal both land in `ps` and history.
+# The one credential, in the shape a script sends. Both spellings below expand in
+# the shell before exec, so the password is visible in `ps` and in history either
+# way; where that matters, keep it out of argv with a curl config file
+# (`curl -K <(printf 'user = "admin:%s"\n' "$RR_ADMIN_PASSWORD") …`).
+curl -s -u "admin:$RR_ADMIN_PASSWORD" http://127.0.0.1:8081/api/status | head
 curl -s -H "Authorization: Basic $(printf 'admin:%s' "$RR_ADMIN_PASSWORD" | base64 -w0)" \
      http://127.0.0.1:8081/api/status | head
 ```
@@ -534,7 +554,7 @@ curl -s -H "Authorization: Basic $(printf 'admin:%s' "$RR_ADMIN_PASSWORD" | base
 Then open `http://127.0.0.1:8081/`. The SPA itself is not credential-gated (`/` and
 `/openapi.json` are public so the page can render its own gate); every
 `/api/*` call it makes carries one — the admin password in `sessionStorage` for the
-tab, or the bearer token in `localStorage` — and the gate stays up until the daemon
+tab — and the gate stays up until the daemon
 accepts what it is given. `8081` is the host side; the container listens on `8080`, and
 both are variables — see [Ports](#ports-and-why-the-companion-socket-is-not-published).
 
@@ -663,7 +683,8 @@ direction.
 
 ```sh
 docker compose --profile sim up --build
-# dashboard: http://127.0.0.1:8081/   token: sim-dev-token-not-a-secret (or your RR_WEB_TOKEN)
+# dashboard: http://127.0.0.1:8081/   sign in as admin with $RR_ADMIN_PASSWORD,
+# which compose defaults to the public literal sim-dev-password-not-a-secret
 docker compose --profile sim exec rustrepeater-sim rr-cli ctl --port 7799 status
 ```
 
@@ -747,7 +768,7 @@ port = 7792          # per radio: up 7792, down 7793
 
 [web]
 listen = "0.0.0.0:8082"   # per radio: up 8082, down 8083
-token_env = "RR_WEB_TOKEN"
+admin_password_env = "RR_ADMIN_PASSWORD"
 
 [state]
 path = "/var/lib/rustrepeater/fabric.json"
@@ -758,7 +779,7 @@ socket at `port + i`, so both need publishing:
 
 ```sh
 docker run -d --name rr-fabric \
-  -e RR_WEB_TOKEN=sim-dev-token-not-a-secret \
+  -e RR_ADMIN_PASSWORD=sim-dev-password-not-a-secret \
   -p 127.0.0.1:8082:8082 -p 127.0.0.1:8083:8083 \
   -v "$PWD/config:/etc/rustrepeater" \
   -v rr-fabric-state:/var/lib/rustrepeater \
@@ -879,8 +900,8 @@ the host's own loopback-published port**. Two honest remedies:
    really is loopback, the default stays, nothing widens. This is what the
    project's own docs recommend for a LAN.
 2. **`[web] key_edits = "any"`** — network peers may write keys. `validate`
-   refuses it without a credential (the bearer token or an admin password — either
-   counts, and neither is required for anything else), and the daemon prints a startup
+   refuses it without a credential (the admin password — any of its three forms
+   counts, and no credential is required for anything else), and the daemon prints a startup
    warning, because a credential authenticates without encrypting: a key typed into a
    browser over a cleartext path is readable by anything that can read that path.
 
@@ -931,13 +952,12 @@ because operators need `rr-cli` anyway.
   answers `/api/status` to anyone, but that is a dashboard open to the LAN, not a
   healthcheck design.) Either keep the companion socket
   on (it is loopback-only inside the container), or install curl in the runtime
-  stage and probe the API with the credential the config names. The bearer form works
-  only because `token_env` puts it in the container's environment; the Basic form
-  needs the password in the container's environment the same way
-  (`[web] admin_password_env`):
+  stage and probe the API with the credential the config names. The password has to
+  be in the container's environment for that to work, which is exactly what
+  `[web] admin_password_env = "RR_ADMIN_PASSWORD"` does:
 
   ```sh
-  curl -fsS -H "Authorization: Bearer $RR_WEB_TOKEN" http://127.0.0.1:8080/api/status
+  curl -fsS -u "admin:$RR_ADMIN_PASSWORD" http://127.0.0.1:8080/api/status
   ```
 
 
@@ -945,16 +965,19 @@ because operators need `rr-cli` anyway.
 
 ## Secrets, honestly
 
-* **The web token has a real env-var path.** `[web] token_env = "RR_WEB_TOKEN"`
-  is a supported config key (`config.rs`, `Web::token_env`), and
-  `Web::resolve_token()` reads it at startup. A named variable that is *not* in
+* **The web password has a real env-var path.** `[web] admin_password_env =
+  "RR_ADMIN_PASSWORD"` is a supported config key (`config.rs`,
+  `Web::admin_password_env`), and `Web::resolve_admin_secret()` reads it at startup.
+  A named variable that is *not* in
   the environment is a **hard startup error**, not a silent downgrade to no
   auth, and an empty value is an error too. So the container story is: the
   config file names the variable, compose supplies it (from `./.env` or your
   secret store), and no secret is in the image, in the compose file, or in a
-  layer. `[web] token` (the literal key) still works if you would rather keep
-  it in the mounted file — then that file must be `0600`, for the reason in the
-  next bullet.
+  layer. `[web] admin_password_hash` (the hash in the mounted file) works if you
+  would rather keep the credential there — then that file must be `0600`, for the
+  reason in the next bullet, and it **outranks** the variable. The `[web] token` /
+  `token_env` pair this document used to describe is removed: `Web` is
+  `deny_unknown_fields`, so a seed that still names one fails to load.
 * **The admin password has three forms, and two of them suit a container.**
   `[web] admin_password_hash` holds an Argon2id PHC string — what
   `rustrepeater passwd <config.toml>` prints, and what it writes into the file when
@@ -966,10 +989,10 @@ because operators need `rr-cli` anyway.
   run warns about it at startup and tightens the file to `0600`, and inside a
   container that file is a host bind mount, so its mode is the host's business.
   Precedence is hash, then env, then plaintext, and a file holding both a hash and a
-  cleartext password is a startup error rather than a coin toss. Either credential
-  opens the API on its own — token and no password, or password and no token, are
-  both supported — and a listener with neither answers every request and says once,
-  at startup, that the API is open.
+  cleartext password is a startup error rather than a coin toss. That password is the
+  API's only credential — the bearer token that used to open the same door on its own
+  is removed — and a listener with no password at all answers every request and says
+  once, at startup, that the API is open.
 * **The config file is the secret.** It carries `[channel] psk_b64` and
   `[[mc_channels]] secret_b64`, and `/api/config` serves the file back over
   HTTP. Keep it `0600` on the host. The API redacts by key-name substring and
@@ -985,7 +1008,7 @@ because operators need `rr-cli` anyway.
   python venv on the host, no part of which a Rust build reads; the
   MIT/Apache-2.0 image does not carry GPL sources.
 * **No TLS in the daemon.** Terminate TLS in a reverse proxy, or use
-  `ssh -L`. A bearer token or a Basic password over cleartext authenticates and does
+  `ssh -L`. A Basic password over cleartext authenticates and does
   not encrypt.
 * **The dashboard's CSP** (`script-src 'self'`, no inline script) is set by the
   daemon, not by the container, so it survives containerization unchanged.
@@ -1070,6 +1093,8 @@ are the same namespace to Compose, so keep profile names out of your env file.
   each, for the single-radio shape it was written for.
 * **`[capture] path`** (raw air-frame capture) must point inside the writable
   volume, or the append fails on the read-only rootfs.
-* **The `sim` profile's fallback token is public** (`sim-dev-token-not-a-secret`
-  is in this repo). It is only ever published on the host loopback; override
-  `RR_WEB_TOKEN` if you change `RR_SIM_BIND`.
+* **The `sim` profile's fallback password is public**
+  (`sim-dev-password-not-a-secret` is in this repo). It is only ever published on
+  the host loopback; override `RR_ADMIN_PASSWORD` if you change `RR_SIM_BIND`. It
+  is a credential, not a placeholder: it guards the dashboard and every write
+  endpoint, and it authenticates without encrypting.

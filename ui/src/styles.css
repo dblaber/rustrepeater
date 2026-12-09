@@ -419,7 +419,11 @@ input:focus-visible {
 .rx-dot.on .pulse { background: var(--teal); box-shadow: 0 0 12px var(--accent-glow); animation: pulse 1.4s ease-in-out infinite; }
 .freq { font-family: var(--mono); color: var(--text); font-size: 13px; }
 
-.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+/* `center`, not the initial `normal`: stretch made every chip in a line grow to
+   the tallest sibling, so a `.chip` sharing a row with a 44 px control (an
+   interval picker's summary) rendered as a 59 px bordered box with its text
+   parked at the top. */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .chip {
   font-family: var(--mono); font-size: 11px; color: var(--muted);
   background: var(--surface-2); border: 1px solid var(--border); border-radius: 7px;
@@ -642,10 +646,9 @@ table.data .mono { font-family: var(--mono); }
   font-family: var(--mono); font-size: 12px; background: var(--surface-2);
   border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; color: var(--text);
 }
-/* Two credentials, so the form is a column: the password on top (the daemon's
-   human credential), the optional bearer token under it, then one action. The
-   inputs are full width and never side by side — a password and a token in one
-   row read as one field with a button. */
+/* One field, but still a column: the password is full width and its action sits
+   under it, so the form reads as one credential and its button rather than a
+   field with an attached control. */
 .auth-form { display: flex; flex-direction: column; gap: 10px; }
 .auth-form .input { width: 100%; }
 .auth-form .btn.primary { justify-content: center; }

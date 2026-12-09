@@ -7,11 +7,17 @@ are about sixty lines, and having them here means the live stream is checked
 end to end rather than just the fan-out behind it.
 
     ./tools/ws-smoke/ws-smoke.py                      # 127.0.0.1:8080
-    ./tools/ws-smoke/ws-smoke.py 127.0.0.1:18080 --token bench-token
+    ./tools/ws-smoke/ws-smoke.py 127.0.0.1:18080 --password bench-pw
 
 With no `--send` it only reads `hello` and prints the filter it got back. With
 `--send TEXT` it parks a transmit through `POST /api/send` and waits for that
 event on the socket, which is the proof that the fan-out reaches a subscriber.
+
+The daemon has one credential: the admin password, as HTTP Basic. It travels as an
+`Authorization` header on the REST call and as `?auth=<base64 admin:pw>` on the
+handshake, which the daemon accepts only on an upgrade request — a handshake
+cannot set a header. `--password` defaults to $RR_ADMIN_PASSWORD; with neither,
+the run targets a daemon that arms no credential at all.
 """
 import argparse
 import base64
@@ -21,6 +27,7 @@ import os
 import socket
 import struct
 import sys
+import urllib.parse
 import urllib.request
 
 # RFC 6455 §1.3. Note the `E914`: it is easy to mistype and every client then
@@ -28,10 +35,15 @@ import urllib.request
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def connect(addr, path, token=None):
+def connect(addr, path, password=None):
     host, port = addr.rsplit(":", 1)
-    if token:
-        path += ("&" if "?" in path else "?") + "token=" + token
+    if password:
+        # The handshake cannot set a header, so the Basic blob goes in the query.
+        # Quote it: base64 carries `+`, `/` and `=`, and the daemon un-escapes the
+        # query before comparing (it deliberately does not do form decoding, so a
+        # raw `+` would survive as a `+` — quoting is what makes either work).
+        blob = basic_token(password)
+        path += ("&" if "?" in path else "?") + "auth=" + urllib.parse.quote(blob, safe="")
     key = base64.b64encode(os.urandom(16)).decode()
     request = (
         f"GET {path} HTTP/1.1\r\nHost: {addr}\r\n"
@@ -88,12 +100,17 @@ def read_frames(sock, buf, count):
     return out, buf
 
 
-def post_send(addr, text, token=None):
+def basic_token(password):
+    """The HTTP Basic blob for the one account this API has."""
+    return base64.b64encode(f"admin:{password}".encode()).decode()
+
+
+def post_send(addr, text, password=None):
     req = urllib.request.Request(
         f"http://{addr}/api/send",
         data=json.dumps({"text": text}).encode(),
         headers={"content-type": "application/json"}
-        | ({"authorization": f"Bearer {token}"} if token else {}),
+        | ({"authorization": f"Basic {basic_token(password)}"} if password else {}),
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 (local)
@@ -103,13 +120,17 @@ def post_send(addr, text, token=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("addr", nargs="?", default="127.0.0.1:8080")
-    ap.add_argument("--token", default=os.environ.get("RR_WEB_TOKEN"))
+    ap.add_argument(
+        "--password",
+        default=os.environ.get("RR_ADMIN_PASSWORD"),
+        help="admin password (default $RR_ADMIN_PASSWORD); omit for an open daemon",
+    )
     ap.add_argument("--send", help="park this text through POST /api/send")
     ap.add_argument("--kind", help="kind filter, e.g. tx or rx-mt,rx-mc")
     args = ap.parse_args()
 
     path = "/api/events" + (f"?kind={args.kind}" if args.kind else "")
-    sock, buf = connect(args.addr, path, args.token)
+    sock, buf = connect(args.addr, path, args.password)
     frames, buf = read_frames(sock, buf, 1)
     hello = frames[0]
     print("hello  :", json.dumps(hello))
@@ -117,7 +138,7 @@ def main():
         raise SystemExit("first frame was not hello")
 
     if args.send:
-        reply = post_send(args.addr, args.send, args.token)
+        reply = post_send(args.addr, args.send, args.password)
         print("send   :", json.dumps(reply)[:120])
         if not reply.get("ok"):
             raise SystemExit("POST /api/send failed")
@@ -130,7 +151,7 @@ def main():
 
         # Catch-up by cursor: `since` one event back must replay it as backlog.
         sock, buf = connect(
-            args.addr, f"/api/events?since={max(0, event['seq'] - 1)}", args.token
+            args.addr, f"/api/events?since={max(0, event['seq'] - 1)}", args.password
         )
         frames, buf = read_frames(sock, buf, 2)
         backlog = frames[1]

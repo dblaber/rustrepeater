@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Ellipsis } from "lucide-react";
 import { useEvents } from "./hooks/useEvents";
 import { useRoute } from "./router";
-import { useToken } from "./context/TokenContext";
+import { useAuth } from "./context/AuthContext";
 import { gateOpen, observeNeeded } from "./authStore";
 import { get } from "./api";
 import { NAV, TAB_ROUTES } from "./nav";
@@ -27,14 +27,10 @@ import { useMedia } from "./hooks/useMedia";
 
 
 function AuthGate() {
-  const auth = useToken();
+  const auth = useAuth();
   const [password, setPassword] = useState("");
-  const [token, setTokenValue] = useState(auth.token ?? "");
-  const [showToken, setShowToken] = useState(!auth.hasPassword && !auth.token);
 
-  // One field has to be the obvious one, and it is the password: the daemon's
-  // human credential. The token stays reachable because a deployment that has
-  // never set `[web] admin_password_hash` has nothing else to offer.
+  // One field, because the daemon has one credential: the admin password.
   //
   // This dialog is the only sign-in surface. The daemon answers a refusal with
   // `401` and **no** `WWW-Authenticate`, precisely so the browser does not open
@@ -46,8 +42,8 @@ function AuthGate() {
         <h1>Connect to rustrepeater</h1>
         <p className="n">
           The daemon refused this page. Enter its <b>admin password</b> (user{" "}
-          <code>admin</code>) or a <b>bearer token</b> from <code>[web]</code>. The
-          password lives in this tab only; the token between visits.
+          <code>admin</code>). It lives in this tab only: close the tab and this
+          browser forgets it.
         </p>
         <form
           className="auth-form"
@@ -57,7 +53,6 @@ function AuthGate() {
             // gate's whole condition — so a correct password closes this dialog
             // and a wrong one brings it back when the next request is refused.
             if (password.trim()) auth.setPassword(password);
-            if (token.trim()) auth.setToken(token);
           }}
         >
           <input
@@ -69,46 +64,19 @@ function AuthGate() {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />
-          {showToken ? (
-            <input
-              className="input"
-              type="password"
-              autoComplete="off"
-              placeholder="Bearer token (optional)"
-              value={token}
-              onChange={(e) => setTokenValue(e.target.value)}
-            />
-          ) : (
-            <button
-              type="button"
-              className="btn ghost sm"
-              style={{ justifyContent: "flex-start" }}
-              onClick={() => setShowToken(true)}
-            >
-              Use a bearer token instead
-            </button>
-          )}
-          <button
-            type="submit"
-            className="btn primary"
-            disabled={!password.trim() && !token.trim()}
-          >
+          <button type="submit" className="btn primary" disabled={!password.trim()}>
             Connect
           </button>
         </form>
         {auth.hasCredential() ? (
           <div className="auth-held">
-            <span className="auth-held-badge">
-              held: {auth.hasPassword ? "admin password" : "bearer token"}
-              {auth.token ? " + bearer token" : ""}
-            </span>
+            <span className="auth-held-badge">held: admin password</span>
             <button
               type="button"
               className="btn ghost sm"
               onClick={() => {
                 auth.forget();
                 setPassword("");
-                setTokenValue("");
               }}
             >
               Forget what this browser holds
@@ -123,7 +91,7 @@ function AuthGate() {
 function Shell() {
   const { route, navigate } = useRoute();
   const { status } = useEvents();
-  const auth = useToken();
+  const auth = useAuth();
   // One mount per width: the sidebar's copy on a desk, the sheet's on a phone.
   // Both would otherwise poll `/api/status` for the same three fields, and only
   // one of the two is on screen at any width — so this is a mount decision, not
@@ -131,9 +99,12 @@ function Shell() {
   const phone = useMedia("(max-width: 760px)");
   // The gate is the store's `denied` flag and nothing else (`gateOpen`). Storing
   // a credential clears it, a refusal of the credential currently held sets it,
-  // and `useToken` re-renders on either — so there is no second copy of the fact
+  // and `useAuth` re-renders on either — so there is no second copy of the fact
   // here to fall out of step with the one that opened the gate.
-
+  // What the polls and this effect depend on: the store's credential counter,
+  // so a sign-in re-asks the daemon instead of leaving a dead loop running. It
+  // is a number, never the password.
+  const credential = auth.version();
   // Ask the daemon once, on every credential change, whether it wants a
   // credential at all. `/api/config/effective` carries `authenticated` (the
   // listener's own `has_credential()`); an armed listener answers 401 to this
@@ -142,7 +113,7 @@ function Shell() {
     let live = true;
     void (async () => {
       try {
-        const eff = await get<{ authenticated?: boolean }>("/api/config/effective", auth.token);
+        const eff = await get<{ authenticated?: boolean }>("/api/config/effective");
         if (live) observeNeeded(eff?.authenticated !== false);
       } catch {
         // A 401 already recorded itself through `noteUnauthorized`; anything
@@ -153,7 +124,7 @@ function Shell() {
     return () => {
       live = false;
     };
-  }, [auth.token, auth]);
+  }, [credential, auth]);
 
   const page = useMemo(() => {
     switch (route) {

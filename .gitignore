@@ -29,3 +29,7 @@ ui/*.tsbuildinfo
 config/*
 !config/.gitkeep
 rustrepeater-web.json
+
+# tools/ws-smoke is python; running it drops bytecode next to the script
+__pycache__/
+*.pyc

@@ -1,24 +1,21 @@
 /**
- * The two credentials this dashboard knows, and where each is allowed to live.
- *
- * The **bearer token** (`[web] token`) is the machine credential: it goes in
- * `localStorage` under the key this app has always used, so a page reload keeps
- * working and `curl -H "Authorization: Bearer …"` is the same credential.
+ * The one credential this dashboard knows, and where it is allowed to live.
  *
  * The **admin password** (`[web] admin_password_hash`, checked with HTTP Basic)
- * is the human one. It lives in `sessionStorage` only — a tab that is closed
- * forgets it, and a shared machine's browser profile does not hold a login for a
- * radio that can put a carrier on the air. It is never written to `localStorage`,
- * never logged, and never rendered back.
+ * is the only credential the daemon has. It lives in `sessionStorage` only — a
+ * tab that is closed forgets it, and a shared machine's browser profile does not
+ * hold a login for a radio that can put a carrier on the air. It is never written
+ * to `localStorage`, never logged, and never rendered back.
  *
- * Precedence when both are held: the password. It is the credential the operator
- * typed as a human, and the daemon accepts either one — so the one that says
- * "this person is here" wins over the one that may have been pasted once years
- * ago. The bearer token is still sent whenever it is the only thing stored, which
- * is every deployment that has never set an admin password.
+ * It used to have a twin: a bearer token from `[web] token`, kept in
+ * `localStorage`, either credential opening `/api/*` on its own. That is gone,
+ * because two credentials meant two ways to be turned away and exactly one login
+ * field to offer them in — and a machine that needs to script this daemon uses the
+ * same password with `curl -u admin:…`. A stale `Authorization: Bearer …` header
+ * is simply not a credential here.
  *
- * A WebSocket handshake cannot set a header, so the same two credentials go as
- * query parameters (`?token=`, `?auth=`), which the daemon honours **only on an
+ * A WebSocket handshake cannot set a header, so the password travels as `?auth=`
+ * (the base64 `admin:<pw>` Basic token), which the daemon honours **only on an
  * upgrade request** — a URL gets logged, an `Authorization` header does not.
  *
  * The gate this store drives is the only sign-in surface: the daemon answers a
@@ -26,20 +23,21 @@
  * own credentials box first and leaves the page asking again (fact 47).
  */
 
-const TOKEN_KEY = "rustrepeater.token";
 const BASIC_KEY = "rustrepeater.auth";
 
 /** Fired when the daemon refuses the credential this store holds. */
 export const UNAUTHORIZED = "rr:unauthorized";
 
-let token: string | null = read(TOKEN_KEY, "local");
 let basic: string | null = read(BASIC_KEY, "session");
 let denied = false;
+/** Bumped on every credential change, so a poll can depend on "the credential
+ * this page presents" without ever holding the password itself. */
+let version = 0;
 /** Whether this listener asks for a credential at all: `null` until something
- * asked the daemon, then `effective.authenticated`. A daemon with neither
- * credential configured (a loopback bench) must not be handed a gate it cannot
- * satisfy — the gate has no door there, and the old `!hasCredential() ||`
- * condition put a modal wall in front of every page. */
+ * asked the daemon, then `effective.authenticated`. A daemon with no credential
+ * configured (a loopback bench) must not be handed a gate it cannot satisfy —
+ * the gate has no door there, and the old `!hasCredential() ||` condition put a
+ * modal wall in front of every page. */
 let needed: boolean | null = null;
 
 function read(key: string, store: "local" | "session"): string | null {
@@ -80,19 +78,21 @@ function notify() {
 }
 
 export interface AuthApi {
-  /** The bearer token, trimmed, or null. */
-  token: string | null;
   /** Whether the daemon asks for a credential: `null` until measured. */
   needed: () => boolean | null;
-  /** Whether a Basic credential is held; never the password itself. */
+  /** Whether a password is held; never the password itself. */
   hasPassword: boolean;
-  /** Whether any credential is held at all. */
+  /** Whether any credential is held at all — with one credential, the same
+   * question as `hasPassword`, kept because the sign-in copy asks it. */
   hasCredential: () => boolean;
   /** Whether the daemon refused the credential we hold. */
   isDenied: () => boolean;
-  setToken: (t: string) => void;
+  /** What a page's polling depends on while it waits for a sign-in. Changes
+   * whenever the presented credential changes, and carries nothing secret: a
+   * password must never reach a `useMemo` key or a rendered string. */
+  version: () => number;
   setPassword: (password: string) => void;
-  /** Forget both credentials. */
+  /** Forget the credential (Logout). */
   forget: () => void;
   /** The `Authorization` value to send, or null when there is nothing to send. */
   header: () => string | null;
@@ -102,47 +102,34 @@ export interface AuthApi {
 }
 
 export const auth: AuthApi = {
-  get token() {
-    return token;
-  },
   get hasPassword() {
     return basic !== null;
   },
   needed: () => needed,
-  hasCredential: () => basic !== null || token !== null,
+  hasCredential: () => basic !== null,
   isDenied: () => denied,
-  setToken: (t: string) => {
-    const trimmed = t.trim();
-    token = trimmed.length > 0 ? trimmed : null;
-    keep(TOKEN_KEY, token, "local");
-    denied = false;
-    notify();
-  },
+  version: () => version,
   setPassword: (password: string) => {
     // The daemon has exactly one account and accepts `admin` or an empty user.
     basic = password.length > 0 ? encode("admin", password) : null;
     keep(BASIC_KEY, basic, "session");
     denied = false;
+    version += 1;
     notify();
   },
   forget: () => {
-    token = null;
     basic = null;
-    keep(TOKEN_KEY, null, "local");
     keep(BASIC_KEY, null, "session");
     // The next request will be refused, and the operator just asked to be
     // locked out: show the gate now rather than when a poll finds out. A
     // listener that arms no credential still will not block (`gateOpen` asks
     // `needed` first), so this cannot re-create the doorless modal.
     denied = true;
+    version += 1;
     notify();
   },
   header: currentHeader,
-  query: () => {
-    if (basic) return `auth=${encodeURIComponent(basic)}`;
-    if (token) return `token=${encodeURIComponent(token)}`;
-    return "";
-  },
+  query: () => (basic ? `auth=${encodeURIComponent(basic)}` : ""),
   subscribe: (fn: () => void) => {
     listeners.add(fn);
     return () => listeners.delete(fn);
@@ -154,9 +141,9 @@ export const auth: AuthApi = {
  * `authenticated` (the daemon's own `[web] has_credential()` answer).
  *
  * The gate's old condition was "nothing stored", which put a modal wall in front
- * of a loopback bench that configures no credential at all: the fields named a
- * password and a token that were never armed, and there was nothing honest to
- * type into them. The daemon states the fact on every `/api/config` answer, so
+ * of a loopback bench that configures no credential at all: the field named a
+ * password that was never armed, and there was nothing honest to type into it.
+ * The daemon states the fact on every `/api/config` answer, so
  * the shell asks rather than infers. `authenticated: true` keeps the gate; a
  * 200 with `false` closes it for good.
  */
@@ -187,9 +174,7 @@ export function gateOpen(api: AuthApi): boolean {
  * null when it holds nothing. One definition, because a refusal has to be
  * compared against exactly what was sent. */
 function currentHeader(): string | null {
-  if (basic) return `Basic ${basic}`;
-  if (token) return `Bearer ${token}`;
-  return null;
+  return basic ? `Basic ${basic}` : null;
 }
 
 /**

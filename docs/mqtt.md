@@ -469,10 +469,12 @@ names this session's shape and what it could not uplink:
   ever answers for the MeshCore session's JSON rows — firmware's envelope has no
   field for decoded text, and the Meshtastic session carries ciphertext as heard
   or the opened payload its `encryption` switch chooses).
-* The web credentials — the `[web] token` and the admin password, in any of its three
+* The web credential — the admin password, in any of its three
   forms (`admin_password_hash`, `admin_password_env`, `admin_password`). This module
-  never reads either, and no payload, topic or error string carries a credential of any
-  kind. `username` here is the **broker's** user: it travels in CONNECT and nowhere
+  never reads it, and no payload, topic or error string carries a credential of any
+  kind. (The bearer token that used to be listed beside it is removed; the rule was
+  never "these two names", it was "no credential at all".) `username` here is the
+  **broker's** user: it travels in CONNECT and nowhere
   else.
 * Any transmit that did not happen (see the `tx` table above).
 

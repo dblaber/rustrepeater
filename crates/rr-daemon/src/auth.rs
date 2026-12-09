@@ -1,22 +1,26 @@
-//! The credentials this listener accepts, and the one place a password is checked.
+//! The credential this listener accepts, and the one place a password is checked.
 //!
-//! Two kinds, both optional, both able to stand alone:
+//! There is **one** credential: the admin password, presented as HTTP Basic
+//! (user `admin` or empty). `[web] admin_password_hash` holds the Argon2id PHC
+//! string, `[web] admin_password_env` names an environment variable that provides
+//! it, and `[web] admin_password` is the plaintext escape hatch; the hash wins over
+//! the variable, which wins over the literal, in
+//! [`crate::config::Web::resolve_admin_secret`]. The plaintext is never stored
+//! either way — `rustrepeater passwd` prints a hash for the file, and
+//! `POST /api/config/password` writes one into it.
 //!
-//! - **the admin password** (`[web] admin_password_hash`, or the file's own
-//!   `[web] admin_password`), presented as HTTP Basic. It is the credential an operator
-//!   types, so it is hashed: `[web] admin_password_hash` holds the Argon2id PHC
-//!   string and the plaintext is never stored — `rustrepeater passwd` prints the
-//!   hash for the file.
-//! - **the bearer token** (`[web] token` / `token_env`), a bearer secret compared
-//!   in constant time. It stays because a `curl -H "Authorization: Bearer …"` and
-//!   a websocket handshake are both easier with it, and because it was the only
-//!   credential before the password existed.
+//! The bearer token (`[web] token` / `token_env`) is **gone**, not deprecated: a
+//! second door onto the same authority, compared byte-for-byte, with no login screen
+//! and no way to change it from the dashboard. Everything it was offered for —
+//! `curl -u admin:…`, a websocket handshake with `?auth=` — the password does as
+//! well, and one credential is one thing an operator can remember, rotate, and
+//! revoke from the page that shows it.
 //!
-//! Neither is required unless the operator configures one. A bearer token over
-//! cleartext authenticates without encrypting anything, so it was never the thing
-//! that made a non-loopback bind safe; [`crate::web`] says out loud at startup
-//! when a listener has no credential at all, and `[web] key_edits` still decides
-//! whether a network peer may write a key.
+//! It is still not *required*: a listener with no password configured answers every
+//! request and ignores any credential offered to it, because refusing one there
+//! would claim an authentication the daemon never performed. [`crate::web`] says so
+//! out loud at startup, and `[web] key_edits` still decides whether a network peer
+//! may write a channel key.
 //!
 //! The one thing this module exists to get right is the cost of `Basic`: a browser
 //! sends it on **every** request, and a dashboard polls several endpoints, so

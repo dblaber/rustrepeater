@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
 import { get, post, ApiError, type ChannelRow } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { MqttPanel } from "./MqttPanel";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
 import "../styles/config.css";
 import { RunControls } from "./RunControls";
+import { PasswordCard } from "./PasswordCard";
 
 interface EffectivePlan {
   device: { name?: string; node_id?: string | null };
@@ -53,12 +54,35 @@ interface ConfigData {
   source: string | null;
   matches_running: boolean;
   redacted: string[];
-  config: unknown;
+  config: ConfigDoc;
   effective: EffectivePlan;
 }
 
 interface ValidateOk { valid: boolean; warnings: string[]; effective?: EffectivePlan }
 interface ApplyOk { written: string; backup: string; restart_required: boolean; warnings: string[]; note: string }
+
+/** The `[web]` credential keys as `/api/config` serves them. The hash and the
+ * cleartext are both redacted to `{redacted: true, len}` (`is_secret` matches
+ * either), while `admin_password_env` arrives in the clear because it names an
+ * environment variable rather than holding one — so which key the file names is
+ * readable here, and that is the whole question `PasswordCard` asks: a write puts
+ * a hash in the file, which outranks the variable at the next start. */
+interface ConfigDoc {
+  web?: {
+    admin_password_hash?: unknown;
+    admin_password_env?: unknown;
+    admin_password?: unknown;
+  };
+}
+
+function passwordSource(config: ConfigDoc | undefined): string | null {
+  const web = config?.web;
+  if (!web) return null;
+  if (typeof web.admin_password_env === "string" && web.admin_password_env) return "env";
+  if (web.admin_password_hash) return "hash";
+  if (web.admin_password) return "plaintext";
+  return null;
+}
 
 function pct(n: number): string { return `${n.toFixed(1)}%`; }
 
@@ -95,12 +119,12 @@ function Row({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boolean }) 
 }
 
 export function ConfigPage() {
-  const { token } = useToken();
-  const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config", token), 5000, [token]);
+  const credential = useAuth().version();
+  const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config"), 5000, [credential]);
   const [editor, setEditor] = useState("");
   const [result, setResult] = useState<{ kind: "idle" | "ok" | "err"; title: string; msg?: string; warnings?: string[] }>({ kind: "idle", title: "" });
   const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
-  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, slots: true, bus: true, editor: true });
+  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, editor: true });
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
 
   const runValidate = async () => {
@@ -108,7 +132,7 @@ export function ConfigPage() {
     setBusy("validate");
     setResult({ kind: "idle", title: "" });
     try {
-      const res = await post<ValidateOk>("/api/config/validate", editor, token);
+      const res = await post<ValidateOk>("/api/config/validate", editor);
       setResult({
         kind: "ok",
         title: "Valid",
@@ -128,7 +152,7 @@ export function ConfigPage() {
     setBusy("apply");
     setResult({ kind: "idle", title: "" });
     try {
-      const res = await post<ApplyOk>("/api/config/apply", editor, token);
+      const res = await post<ApplyOk>("/api/config/apply", editor);
       setResult({ kind: "ok", title: "Written — restart to apply", msg: `backup: ${res.backup}`, warnings: res.warnings });
       void refresh();
     } catch (e) {
@@ -176,7 +200,7 @@ export function ConfigPage() {
             className="badge dim"
             title={
               eff.authenticated
-                ? "This listener requires one of the two credentials."
+                ? "This listener asks for the admin password, and this page presented one it accepted."
                 : "No credential is configured, so the API answers anyone who can reach the port — a loopback bench is fine; a LAN bind is not."
             }
           >
@@ -229,6 +253,19 @@ export function ConfigPage() {
         ) : null}
         <Row k="State file" v={eff.state_path} mono />
         <Row k="Server" v={`127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
+      </Section>
+
+      {/* The credential belongs to this page because this page owns `[web]`, and it
+          is the one write on the dashboard that needs no restart: the route swaps
+          the running listener's verifier from its own response. The card writes its
+          own disclosure, so it sits in the section body rather than in a nested
+          `<details>`. */}
+      <Section title="Admin credential" open={open.web} onToggle={() => toggle("web")}>
+        <PasswordCard
+          configured={eff.authenticated}
+          source={passwordSource(data?.config)}
+          onWritten={refresh}
+        />
       </Section>
 
       <Section title="Slots" open={open.slots} onToggle={() => toggle("slots")}>

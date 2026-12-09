@@ -475,11 +475,12 @@ mod tests {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
     }
 
-    /// Token-gated like every other `/api/*` route (the middleware is shared,
-    /// but this endpoint has no `State`, so pin that it really is behind it).
+    /// Credential-gated like every other `/api/*` route (the middleware is
+    /// shared, but this endpoint has no `State`, so pin that it really is behind
+    /// it) — and the credential is the admin password, Basic.
     #[tokio::test]
-    async fn a_token_gates_presets_too() {
-        let a = api("\n[web]\nlisten = \"127.0.0.1:0\"\ntoken = \"s3cret-token\"\n");
+    async fn a_password_gates_presets_too() {
+        let a = api("\n[web]\nlisten = \"127.0.0.1:0\"\nadmin_password = \"s3cret-panel\"\n");
         let res = router(a)
             .oneshot(
                 Request::builder()

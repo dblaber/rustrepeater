@@ -16,7 +16,7 @@ import {
   type ConfigFileState,
   type DefaultChannel,
 } from "../api";
-import { useToken } from "../context/TokenContext";
+import { useAuth } from "../context/AuthContext";
 import { PageTitle } from "./PageTitle";
 
 /**
@@ -78,7 +78,7 @@ function nameProblem(name: string): string | null {
  * guessing at the fix.
  */
 const LOOPBACK_HINT =
-  'Forward the port instead — ssh -L 8080:127.0.0.1:8080 <host> — and open this page through the forward, or set [web] key_edits = "any" in the config (it requires a token) and restart.';
+  'Forward the port instead — ssh -L 8080:127.0.0.1:8080 <host> — and open this page through the forward, or set [web] key_edits = "any" in the config (it requires a credential, the admin password) and restart.';
 
 /** Which write produced an outcome. `generate` is a `set` with `generate: true`;
  * `add` is a `set` whose name the file did not have yet. */
@@ -197,7 +197,7 @@ type Panel = { kind: "add" } | { kind: "set"; row: string } | { kind: "rename"; 
 type Pending = { row: string; action: "generate" | "remove" } | null;
 
 export function ChannelsPage() {
-  const { token } = useToken();
+  const credential = useAuth().version();
 
   const [rows, setRows] = useState<ChannelRow[] | null>(null);
   /** The published default keys, read from the same `effective` answer as the
@@ -220,7 +220,7 @@ export function ChannelsPage() {
    * said before the write.
    */
   const refresh = useCallback(async (): Promise<ChannelRow[] | null> => {
-    const [eff, cfg] = await Promise.allSettled([getEffective(token), getConfigState(token)]);
+    const [eff, cfg] = await Promise.allSettled([getEffective(), getConfigState()]);
     let fresh: ChannelRow[] | null = null;
     if (eff.status === "fulfilled") {
       // The file's table, not the armed one: this page writes the file and
@@ -235,7 +235,7 @@ export function ChannelsPage() {
     }
     if (cfg.status === "fulfilled") setFile(cfg.value);
     return fresh;
-  }, [token]);
+  }, [credential]);
 
   useEffect(() => {
     void refresh();
@@ -260,7 +260,7 @@ export function ChannelsPage() {
     async (row: ChannelRow, body: ChannelWrite, kind: WriteKind, fromPanel: boolean) => {
       setBusyRow(rowKey(row));
       try {
-        const res = await postChannel(token, body);
+        const res = await postChannel(body);
         closePanel();
         setPending(null);
         const after = await refresh();
@@ -278,7 +278,7 @@ export function ChannelsPage() {
         setBusyRow(null);
       }
     },
-    [token, refresh, closePanel],
+    [credential, refresh, closePanel],
   );
 
   const submitKey = useCallback(

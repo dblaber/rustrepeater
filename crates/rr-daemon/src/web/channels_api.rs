@@ -39,8 +39,8 @@
 //!
 //! ## Who may write
 //!
-//! `[web] key_edits` (default `"loopback"`) gates the *peer*, not the token: a
-//! token authenticates without encrypting, so a key typed into a browser on a
+//! `[web] key_edits` (default `"loopback"`) gates the *peer*, not the credential:
+//! a password authenticates without encrypting, so a key typed into a browser on a
 //! LAN is readable by anything that can read a cleartext request. See
 //! [`peer_gate`] for the one case the config cannot answer.
 //!
@@ -440,7 +440,7 @@ fn error(status: StatusCode, msg: impl Into<String>, code: Option<&'static str>)
 /// may not be a loopback one, and both have the same two answers.
 ///
 /// `Some(Response)` is the refusal. With `[web] key_edits = "any"` (which
-/// `Config::validate` only allows alongside a token) anything reaches the write.
+/// `Config::validate` only allows alongside a credential) anything reaches the write.
 /// Otherwise the peer must be loopback.
 ///
 /// The one case the config cannot answer is a request with no peer address at
@@ -474,7 +474,7 @@ pub(crate) fn peer_gate(
                 "([web] key_edits = \"loopback\", the default). Forward the port instead of ",
                 "widening the bind: `ssh -L 8090:127.0.0.1:8090 <host>` and post again — or, if a ",
                 "{} crossing this network in cleartext is a trade you have accepted, set ",
-                "[web] key_edits = \"any\" (it requires a token and says so at startup)."
+                "[web] key_edits = \"any\" (it requires a credential and says so at startup)."
             ),
             what, what
         ),
@@ -1454,8 +1454,8 @@ listen = "127.0.0.1:0"
 "#;
 
     /// `[web] key_edits = "any"`: network peers may write keys. `validate` only
-    /// allows that alongside a token, so this fixture has one — and the tests
-    /// therefore exercise the bearer gate for real.
+    /// allows that alongside a credential, so this fixture has one — and the tests
+    /// therefore exercise the password gate for real.
     const ANY: &str = r#"
 [radio]
 backend = "sim"
@@ -1472,7 +1472,7 @@ cr = 5
 
 [web]
 listen = "127.0.0.1:0"
-token = "fixture-token"
+admin_password = "fixture-password"
 key_edits = "any"
 "#;
 
@@ -1493,7 +1493,7 @@ cr = 5
 
 [web]
 listen = "10.0.0.1:8090"
-token = "fixture-token"
+admin_password = "fixture-password"
 "#;
 
     /// 32 bytes, 0x00..0x1f.
@@ -1553,13 +1553,7 @@ token = "fixture-token"
             let cfg = crate::config::load(&self.path).expect("the file loads and validates");
             let shared = Arc::new(Shared::new("web", vec![]));
             shared.set_monitor(false);
-            Arc::new(Api::new(
-                shared,
-                &cfg,
-                cfg.web
-                    .resolve_token()
-                    .expect("a fixture token is a usable token"),
-            ))
+            Arc::new(Api::new(shared, &cfg))
         }
 
         fn text(&self) -> String {
@@ -1638,30 +1632,32 @@ token = "fixture-token"
         out.to_string()
     }
 
-    /// POST it. `token` is the bearer this repo's `[web]` fixtures ask for (a
-    /// no-op when the fixture has none), `peer` is the address the real server
-    /// attaches. The third value is the **raw** body, because "the key is not in
-    /// the answer" is a fact about bytes, not about a parsed `Value`.
+    /// POST it. `password` is the admin password this repo's `[web]` fixtures ask
+    /// for (`None` presents no credential at all), `peer` is the address the real
+    /// server attaches. The third value is the **raw** body, because "the key is
+    /// not in the answer" is a fact about bytes, not about a parsed `Value`.
     async fn post(
         api: Arc<Api>,
         text: &str,
         peer: Option<SocketAddr>,
     ) -> (StatusCode, Value, String) {
-        send(api, text, peer, Some("fixture-token")).await
+        send(api, text, peer, Some("fixture-password")).await
     }
 
     async fn send(
         api: Arc<Api>,
         text: &str,
         peer: Option<SocketAddr>,
-        token: Option<&str>,
+        password: Option<&str>,
     ) -> (StatusCode, Value, String) {
+        use base64::Engine as _;
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri("/api/config/channels")
             .header("content-type", "application/json");
-        if let Some(t) = token {
-            builder = builder.header("authorization", format!("Bearer {t}"));
+        if let Some(pw) = password {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(format!("admin:{pw}"));
+            builder = builder.header("authorization", format!("Basic {b64}"));
         }
         let mut request = builder
             .body(Body::from(text.to_string()))
@@ -2190,7 +2186,7 @@ token = "fixture-token"
         cfg.validate().expect("the fixture validates");
         cfg.source = None;
         let shared = Arc::new(Shared::new("web", vec![]));
-        let api = Arc::new(Api::new(shared, &cfg, None));
+        let api = Arc::new(Api::new(shared, &cfg));
         let (status, v, _) = post(
             api,
             &body("meshcore", "dmb", json!({"secret_b64": KEY32})),
@@ -2238,9 +2234,9 @@ token = "fixture-token"
     // Who may write a key.
     // ---------------------------------------------------------------------
 
-    /// The gate is about the *peer*, not the token: a token authenticates without
-    /// encrypting, so on a run that listens beyond loopback a key posted from the
-    /// network has already crossed it in cleartext.
+    /// The gate is about the *peer*, not the credential: a password over cleartext
+    /// authenticates without encrypting, so on a run that listens beyond loopback
+    /// a key posted from the network has already crossed it in cleartext.
     #[tokio::test]
     async fn a_network_peer_may_not_write_a_key_to_a_loopback_run() {
         let run = Run::new(WIDE);
@@ -2283,10 +2279,10 @@ token = "fixture-token"
     }
 
     /// `[web] key_edits = "any"` is the operator saying the trade is acceptable.
-    /// It requires a token, so this also proves the bearer gate is real: without
-    /// the header the request never reaches the write.
+    /// It requires a credential, so this also proves the password gate is real:
+    /// without the header the request never reaches the write.
     #[tokio::test]
-    async fn key_edits_any_lets_a_network_peer_write_and_still_asks_for_the_token() {
+    async fn key_edits_any_lets_a_network_peer_write_and_still_asks_for_the_password() {
         let run = Run::new(ANY);
         let (status, v, _) = post(
             run.api(),

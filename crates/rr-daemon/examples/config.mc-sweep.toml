@@ -93,7 +93,7 @@ adverts = false
 enabled = true
 name = "rustrepeater bench"
 type = "repeater"
-interval_s = 7200
+interval_s = 43200                  # 12 h, the default for every scheduled broadcast
 key = "~/.config/rustrepeater/mc-identity.key"
 slot = "mc-910-sf7"
 
