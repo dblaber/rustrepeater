@@ -2714,6 +2714,7 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
         mc_fwd: st.mc_fwd,
         dup: st.dup,
         skip: st.skipped,
+        relay_cancelled: st.relay_cancelled,
         relayed: st.relayed,
         tx_err: st.tx_err,
         crc_err: st.crc_err,
