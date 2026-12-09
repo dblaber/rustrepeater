@@ -47,16 +47,18 @@ Every real gap is in one of three places:
    gap 12 (both hash bytes in the row, the log line and the viewer). What is left
    is AEAD (10) and the responder gaps.
 
-**State as of 2026-12-07, after every gap in this document: 26 of the 29
-landed** (1–20, 22, 25–29), one kept deliberate (21), and **two open**: `24`,
+**State as of 2026-12-09, after every gap in this document: 28 of the 31
+landed** (1–20, 22, 25–31), one kept deliberate (21), and **two open**: `24`,
 the ACK half — which shares 26's machinery but is not built — and `23`, the
 multipart-ACK dedup key (trivial, no operational effect, ~10 min if ever
 wanted). Every row below carries its own status; *landed* means the code and the
 grade named in that row exist and pass (`cargo test --workspace`, 19 suites),
 with the commit named. Three grades have a half still un-run, and say so in the
 row: gap 4's and gap 15's *sim* shapes and gap 3's *live* witness. P0 and P1 are
-closed; the remaining ~4½–5½ days of effort is almost all decode coverage and
-the responder gaps (24, 26, 29) — both fidelity bugs are closed.
+closed; what is left of the original estimate is the ACK responder (24) and the
+two decode-coverage items (10, 23). Every relay-policy gap is closed, and 30 —
+the missing broadcast clause — turned out to be the reason the two trace gaps
+could never be *observed* on air even after 27 and 28 landed their rewrites.
 
 Nothing found contradicts a verified-hardware fact in AGENTS.md. **Three** of our
 own statements about upstream were wrong and are listed in
@@ -280,8 +282,8 @@ remaining work is comparable to what was quoted.
   review of `rebroadcast_verdict`; only a trace on air tells them apart.
 - P1: **~4–5 h — closed**, including the two security-shaped gates (3's advert
   signature, 8's RX validation).
-- P2: **~2.5–3.5 d** estimated; **20 of 22 landed** (10, 12–20, 22, 25, 27, 28,
-  29, 30, 31), **21 kept deliberate**, **2 open** (23, 24). The AEAD item
+- P2: **~2.5–3.5 d** estimated; **19 of 22 landed** (10–20, 22, 25–31), **21 kept
+  deliberate**, **2 open** (23, 24). The AEAD item
   (10) is over half of what remains and is the only open gap that adds a *new
   decode capability*. **Both fidelity bugs are now closed**: a relayed
   Meshtastic trace carries our hop, and a MeshCore trace through us is

@@ -2511,15 +2511,15 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   table. Read it before touching `rr-ch341`/`rr-sx1262`/`rr-radio`; update
   it when you learn something new (probe it in `rr-spike` first).
 - `docs/protocol-adherence.md` (committed, 2026-12-06, statuses updated
-  2026-12-07): the audit of our Meshtastic and MeshCore codecs against
+  2026-12-09): the audit of our Meshtastic and MeshCore codecs against
   `references/firmware` and `references/meshcore`, cited line-by-line to those
-  checkouts. Every one of its 29 gaps carries a **Status** column: **18 landed,
-  1 kept deliberate (21), 10 open**, with the commit named for each landed one.
-  P0 and P1 are closed. Read it before changing a codec constant, a relay gate,
-  or a TX frame size — and note its *Verified correct* list, which is the part
-  that saves re-auditing. What is left is almost all decode coverage: AEAD
-  channels (10), the MeshCore payload framings (11–13), the two traceroute
-  fidelity bugs (27, 28) and the responders (24, 26, 29). Three landed gaps have
+  checkouts. Every one of its 31 gaps carries a **Status** column: **28 landed,
+  1 kept deliberate (21), 2 open (23, 24)**, with the commit named for each
+  landed one. P0, P1 and the whole relay-policy block are closed. Read it before
+  changing a codec constant, a relay gate, or a TX frame size — and note its
+  *Verified correct* list, which is the part that saves re-auditing. What is
+  left is the ACK responder (24) and two decode-coverage items (AEAD channels
+  10, the multipart-ACK dedup key 23). Three landed gaps have
   a *half*-grade un-run and say so in the row (4's and 15's sim shapes, 3's live
   witness) — do not claim those proven. It also corrects three claims our own
   comments made about upstream (no PKCS#7 in firmware's CTR path; firmware's
