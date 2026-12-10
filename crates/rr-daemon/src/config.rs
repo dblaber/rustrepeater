@@ -2097,14 +2097,19 @@ pub struct Slot {
 /// The role names `[relay] role` and a slot's `role` accept. One list so the
 /// config error, the startup banner and the API's slot views cannot drift from
 /// what [`rr_meshtastic::role::Role::parse`] accepts.
-pub const ROLE_CHOICES: &[&str] = &["client", "router", "router_late"];
+pub const ROLE_CHOICES: &[&str] = &["client", "client_mute", "router", "router_late"];
 
 /// The same roles as a picker's rows: name plus the one line that says when to
-/// pick it (firmware's three `DeviceConfig` roles, AGENTS fact 33).
+/// pick it (firmware's `DeviceConfig` roles, AGENTS fact 33; `CLIENT_MUTE` is the
+/// one that never rebroadcasts, `FloodingRouter.cpp:167-170`).
 pub const ROLE_CHOICES_SHOWN: &[(&str, &str)] = &[
     (
         "client",
         "late window; cancels a relay another node already sent",
+    ),
+    (
+        "client_mute",
+        "never rebroadcasts: hears and decodes, puts nothing back on air",
     ),
     ("router", "early window; always keeps its own pending relay"),
     (

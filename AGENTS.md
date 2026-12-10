@@ -965,11 +965,16 @@ present the armed value as the edit. The route refuses to arm a copy with no
 stamp: no `path_hash` plus an enabled `[mc_advertise]` writes `"auto"` beside the
 bit and says so in `warnings`, and a one-slot plan with `same_slot = false` gets a
 warning naming `same_slot` (the route never makes a direction decision).
-**Meshtastic has no per-protocol mute in this daemon**: `[relay] role` is
-`client`/`router`/`router_late`, and firmware's `CLIENT_MUTE` — confirmed at
-`FloodingRouter.cpp:169`, "does not rebroadcast" — is not ported. The only way to
-stop Meshtastic rebroadcast today is the whole-run `monitor` mode; adding a fourth
-role is a code change, not a GUI setting.
+**Meshtastic mute is a role now, not just `monitor` (2026-12-10).**
+`client_mute` is the fourth `[relay] role` / slot-role spelling
+(`ROLE_CHOICES`), ported from `FloodingRouter::isRebroadcaster()`
+(`:167-170`) and the upgrade gate that is false for it (`:74`): a muted slot
+hears, records the seen entry, and stops before the queue — unlike `monitor`,
+which keeps no relay state at all. `rr-meshtastic::identity::role_number` maps it
+to firmware's `CLIENT_MUTE = 1`, so nodeinfo reports mute rather than client. The
+`/slots` picker is server-driven (`role_choices`), so the option appears without a
+UI code change; graded by `a_client_mute_role_hears_the_frame_and_airs_nothing`
+against a `role = "client"` contrast.
 **The published default keys are a separate read-only card**
 (`effective.default_channel`, from `config_api::default_channel_view`), because they
 are armed but not editable: it names each built-in RX row, the hash it answers,

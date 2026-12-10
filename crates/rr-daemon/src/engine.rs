@@ -3662,6 +3662,41 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
             let hearing = run
                 .seen
                 .record(h.from, h.id, now, unix_now(), Some(h.hop_limit));
+            // `CLIENT_MUTE` hears and decodes but never rebroadcasts:
+            // `FloodingRouter::isRebroadcaster()` is false for it
+            // (`fw:src/mesh/FloodingRouter.cpp:167-170`), and the upgrade path
+            // that swaps a queued relay is gated on the same test (`:74`). The
+            // hearing is recorded in the seen ring above, so copies of a muted
+            // frame count as dupes, not as fresh traffic — that is the whole
+            // difference from a `monitor` run, which also never relays but keeps
+            // no relay state at all.
+            if !slot_role.rebroadcasts() {
+                if !hearing.fresh {
+                    run.stats.dup += 1;
+                }
+                run.stats.skipped += 1;
+                if let Some(s) = sink {
+                    let mut e = sn;
+                    e.dup = !hearing.fresh;
+                    let seq = s.push_snoop(e);
+                    note_frame_cursor(
+                        run,
+                        &mt_id(h.from),
+                        seq,
+                        node_user.as_ref().map(|u| (h.from, u)),
+                        node_pos,
+                    );
+                }
+                emit(
+                    sink,
+                    "rx-mt",
+                    format!(
+                        "    skip from={:08X} id={:08X} — role client_mute stops a rebroadcast",
+                        h.from, h.id
+                    ),
+                );
+                return;
+            }
             if !hearing.fresh {
                 run.stats.dup += 1;
                 // Firmware tests for an upgrade **before** the dupe path
@@ -3770,7 +3805,12 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                     Some("originator retransmit — relay already queued".to_string())
                 } else {
                     match slot_role {
-                        rr_meshtastic::role::Role::Router => None,
+                        // `ClientMute` never reaches this arm (the mute gate
+                        // above returns before anything is queued); grouping it
+                        // with the roles that keep a pending relay is the only
+                        // honest answer for a dupe with no queue to act on.
+                        rr_meshtastic::role::Role::Router
+                        | rr_meshtastic::role::Role::ClientMute => None,
                         rr_meshtastic::role::Role::Client => {
                             let n = run.queue.cancel_relays(pred);
                             run.stats.relay_cancelled += n as u64;
@@ -9562,6 +9602,106 @@ path = "{state_s}"
             .expect("the scan loop")
             .expect("the scan loop ran cleanly to the stop request");
         std::fs::remove_file(&state).ok();
+    }
+
+    /// `CLIENT_MUTE` ported from firmware (`FloodingRouter::isRebroadcaster`,
+    /// `:167-170`): the frame is heard and recorded in the seen ring, and the
+    /// hop-upgrade path (`:74`) is skipped with it, but nothing is queued. The
+    /// contrast run with `role = "client"` is the point — a gate that simply
+    /// heard nothing would pass the first half alone.
+    #[test]
+    fn a_client_mute_role_hears_the_frame_and_airs_nothing() {
+        fn run_role(tag: &str, role: &str) -> (usize, usize) {
+            let dir = std::env::temp_dir();
+            let state = dir.join(format!("{tag}.json"));
+            let state_s = state.to_string_lossy().into_owned();
+            let _ = std::fs::remove_file(&state);
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+[device]
+name = "sim-{tag}"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 4000
+
+[relay]
+role = "{role}"
+backoff_ms = 0
+
+[state]
+path = "{state_s}"
+"#
+            ))
+            .expect("parses");
+            cfg.validate().expect("validates");
+            let air = rr_sim::medium(tag);
+            let stop = Stop::default();
+            let handle = {
+                let stop = stop.clone();
+                thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+            };
+            assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+            let h = RadioHeader {
+                to: 0xFFFF_FFFF,
+                from: 0x9D21_1C4E,
+                id: 0x1234_5678,
+                hop_limit: 3,
+                hop_start: 3,
+                channel_hash: 0x08,
+                want_ack: false,
+                via_mqtt: false,
+                next_hop: 0,
+                relay_node: 0x4E,
+            };
+            let mut frame = h.encode().to_vec();
+            frame.extend_from_slice(&[0u8; 8]); // sealed payload; the header decides
+            assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+            assert!(until(|| air.rx_count(0) > 0), "the frame was never heard");
+
+            if role == "client" {
+                assert!(
+                    until(|| !air.aired(0).is_empty()),
+                    "the contrast client did not relay"
+                );
+            } else {
+                // Long enough for a queued SF11 frame to complete: an
+                // in-flight transmit that never lands is the bug this grades.
+                thread::sleep(Duration::from_millis(2500));
+                assert_eq!(
+                    air.aired(0).len(),
+                    0,
+                    "role = client_mute put a frame back on the air"
+                );
+            }
+
+            let rx = air.rx_count(0);
+            stop.request();
+            handle.join().expect("scan loop").expect("clean stop");
+            let _ = std::fs::remove_file(&state);
+            (rx, air.aired(0).len())
+        }
+
+        let (rx_mute, aired_mute) = run_role("rr-mute-role", "client_mute");
+        assert!(rx_mute > 0, "the mute run never heard the frame");
+        assert_eq!(aired_mute, 0);
+
+        let (rx_client, aired_client) = run_role("rr-client-role", "client");
+        assert!(rx_client > 0);
+        assert!(aired_client > 0, "a client run must relay the same frame");
     }
 
     /// Gap 28 through the **scan loop**: a direct TRACE whose collected path

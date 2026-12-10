@@ -3,8 +3,11 @@
 //! Ports `RadioInterface` (`computeSlotTimeMsec`, `getTxDelayMsecWeighted`,
 //! `getTxDelayMsecWeightedWorst`, `getCWsize`, `shouldRebroadcastEarlyLikeRouter`)
 //! and the dupe handling in `FloodingRouter::perhapsCancelDupe` from
-//! `references/firmware` (Meshtastic 2.x): three roles — CLIENT, ROUTER,
-//! ROUTER_LATE — with the same slot-time math, CW sizing and early/late window.
+//! `references/firmware` (Meshtastic 2.x): four roles — CLIENT, CLIENT_MUTE,
+//! ROUTER, ROUTER_LATE — with the same slot-time math, CW sizing and early/late
+//! window. `CLIENT_MUTE` is the one that does not rebroadcast at all
+//! (`FloodingRouter::isRebroadcaster`, `:167-170`), so it has no delay of its
+//! own; the engine records the hearing and stops before the queue.
 //!
 //! Deviations from firmware (documented, behavioural):
 //! - `getCWsize` clamps its result to `[CW_MIN, CW_MAX]`. Firmware applies no
@@ -31,6 +34,13 @@ pub enum Role {
     /// Default. Delays in the late window; cancels a pending relay when a
     /// duplicate copy arrives (another node already rebroadcast it).
     Client,
+    /// Firmware's `CLIENT_MUTE`: it hears and decodes, but **never puts a heard
+    /// frame back on air**. `FloodingRouter::isRebroadcaster()` returns false for
+    /// this role (`fw:src/mesh/FloodingRouter.cpp:167-170`), and the upgrade path
+    /// that swaps a queued relay for a better copy is gated on the same test
+    /// (`:74`). There is therefore no rebroadcast window to compute; the engine
+    /// records the hearing (so copies stay dupes) and queues nothing.
+    ClientMute,
     /// Rebroadcasts early: `random(0, 2 * CWsize)` slots after hearing.
     /// Never cancels a pending relay on a dupe.
     Router,
@@ -42,11 +52,13 @@ pub enum Role {
 
 impl Role {
     /// Case-insensitive role name from `[relay] role = "..."`. Accepted:
-    /// `client`, `router`, `router_late`, `router-late`, `routerlate`.
+    /// `client`, `client_mute`, `router`, `router_late`, `router-late`,
+    /// `routerlate` (separators are ignored, so `Client-Mute` works too).
     pub fn parse(s: &str) -> Option<Role> {
         let n = s.trim().to_ascii_lowercase().replace(['-', '_'], "");
         match n.as_str() {
             "client" => Some(Role::Client),
+            "clientmute" | "mute" => Some(Role::ClientMute),
             "router" => Some(Role::Router),
             "routerlate" => Some(Role::RouterLate),
             _ => None,
@@ -57,9 +69,17 @@ impl Role {
     pub fn name(&self) -> &'static str {
         match self {
             Role::Client => "client",
+            Role::ClientMute => "client_mute",
             Role::Router => "router",
             Role::RouterLate => "router_late",
         }
+    }
+
+    /// Whether a role may queue a rebroadcast at all. The one gate the engine
+    /// needs: `CLIENT_MUTE` records the hearing and stops there
+    /// (`FloodingRouter.cpp:167-170`).
+    pub fn rebroadcasts(&self) -> bool {
+        !matches!(self, Role::ClientMute)
     }
 }
 
@@ -115,6 +135,9 @@ pub fn cw_size_for_snr(snr_db: f32) -> u8 {
 /// - [`Role::Router`]: `random(0, 2 * CWsize) * slotTime` (early window).
 /// - [`Role::Client`] / [`Role::RouterLate`]: `2 * CW_MAX * slotTime +
 ///   random(0, 2 ^ CWsize) * slotTime` (late window).
+/// - [`Role::ClientMute`]: no rebroadcast, so no window. It shares the late
+///   arithmetic only so the function stays total for a caller that asks anyway;
+///   the engine never reaches a delay for this role.
 pub fn tx_delay_ms(
     role: Role,
     snr_db: Option<f32>,
@@ -135,7 +158,7 @@ pub fn tx_delay_ms(
             let n = 2 * u32::from(cw);
             (roll(n) as f32 * slot_ms) as u64
         }
-        Role::Client | Role::RouterLate => {
+        Role::Client | Role::ClientMute | Role::RouterLate => {
             let base = 2.0 * f32::from(CW_MAX);
             let n = 1u32 << cw;
             (base * slot_ms + roll(n) as f32 * slot_ms) as u64
@@ -315,6 +338,12 @@ mod tests {
         assert_eq!(Role::parse("Router"), Some(Role::Router));
         assert_eq!(Role::parse("router_late"), Some(Role::RouterLate));
         assert_eq!(Role::parse("Router-Late"), Some(Role::RouterLate));
+        assert_eq!(Role::parse("client_mute"), Some(Role::ClientMute));
+        assert_eq!(Role::parse("Client-Mute"), Some(Role::ClientMute));
+        assert_eq!(Role::parse("mute"), Some(Role::ClientMute));
+        assert_eq!(Role::ClientMute.name(), "client_mute");
+        assert!(!Role::ClientMute.rebroadcasts());
+        assert!(Role::Client.rebroadcasts() && Role::Router.rebroadcasts());
         assert_eq!(Role::parse("CLIENT_BASE"), None);
         assert_eq!(Role::parse("bogus"), None);
         assert_eq!(Role::parse(""), None);

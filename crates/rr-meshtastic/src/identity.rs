@@ -400,7 +400,8 @@ pub fn verify_ed25519(public: &[u8; PUBLIC_LEN], msg: &[u8], sig: &[u8; SIGNATUR
 }
 
 /// `meshtastic_Config_DeviceConfig_Role` numbers for our [`crate::role::Role`],
-/// from `config.pb.h`: `CLIENT = 0`, `ROUTER = 2`, `ROUTER_LATE = 11`.
+/// from `config.pb.h`: `CLIENT = 0`, `CLIENT_MUTE = 1`, `ROUTER = 2`,
+/// `ROUTER_LATE = 11`.
 ///
 /// The enum is not contiguous and the near-miss is a trap: `4` is `REPEATER`, a
 /// different role with different firmware behaviour, and `ROUTER_LATE` sits past
@@ -411,6 +412,7 @@ pub fn role_number(role: crate::role::Role) -> u32 {
     use crate::role::Role;
     match role {
         Role::Client => 0,
+        Role::ClientMute => 1,
         Role::Router => 2,
         Role::RouterLate => 11,
     }
@@ -1229,6 +1231,7 @@ mod tests {
     fn role_numbers_are_the_firmware_enum_not_our_own_ordering() {
         use crate::role::Role;
         assert_eq!(role_number(Role::Client), 0);
+        assert_eq!(role_number(Role::ClientMute), 1);
         assert_eq!(role_number(Role::Router), 2);
         // 4 is REPEATER; ROUTER_LATE is 11. Pinned because the enum is not
         // contiguous and a guessed 4 would publish a role we do not behave as.
