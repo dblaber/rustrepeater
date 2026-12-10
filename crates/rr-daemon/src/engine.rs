@@ -10242,9 +10242,11 @@ path = "{state_s}"
     }
     /// Gap 11 on air: a transport-scoped group text heard by a repeater whose
     /// `[mc_relay] transport_codes` does not name that scope is **not**
-    /// forwarded, while the same payload on a plain flood is. The pair of
-    /// assertions is the point — a gate that refuses everything would pass the
-    /// first alone.
+    /// forwarded — but a wildcard-scoped one (`codes[0] == 0`) is, because
+    /// `findMatch` resolves it to the wildcard region and shipped repeaters
+    /// relay it. The last assertion is the 2026-12-10 regression: the gate used
+    /// to drop the wildcard case too, which silently stopped relaying every
+    /// scoped client frame on the net.
     #[test]
     fn a_scoped_meshcore_flood_is_not_forwarded_when_the_scope_is_unknown() {
         let dir = std::env::temp_dir();
@@ -10348,6 +10350,25 @@ path = "{state_s}"
             "an unscoped flood should still be forwarded"
         );
         assert_eq!(grp_fwds(&air).len(), 1, "exactly one copy");
+
+        // 3. A **wildcard**-scoped flood ([0, 0]) IS forwarded: upstream
+        //    resolves it to the wildcard region, whose shipped flags allow
+        //    flooding (`RegionMap.cpp:191`), so dropping it is a relay bug that
+        //    only shows on a net whose clients scope their sends.
+        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "wildcard", 0);
+        let wildcard = rr_meshcore::build_transport_flood_frame(
+            rr_meshcore::PT_GRP_TXT,
+            [0x0000, 0x0000],
+            &payload,
+        );
+        assert!(
+            air.inject_as(0, &wildcard, MC_AIRFRAME),
+            "node 0 is not open"
+        );
+        assert!(
+            until(|| grp_fwds(&air).len() >= 2),
+            "a wildcard-scoped flood should be forwarded"
+        );
 
         stop.request();
         let _ = run.join();

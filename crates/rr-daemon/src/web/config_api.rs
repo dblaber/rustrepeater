@@ -1746,13 +1746,12 @@ transport_codes = [[0x1234, 0x5678]]
             json!(["0x1234:0x5678"]),
             "the view names the declared scope as a hex pair"
         );
-        // The view is the gate's own table: the pair it names is relayable, and
-        // a pair sharing neither half is not.
+        // The view is the gate's own table: the first code it names is
+        // relayable (`findMatch` matches `transport_codes[0]` only), and a
+        // scope with another first code is not.
         assert!(cfg.mc_relay.transport_allowed(Some([0x1234, 0x5678])));
-        assert!(
-            !cfg.mc_relay.transport_allowed(Some([0x1234, 0x9999])),
-            "half a match is not a scope"
-        );
+        assert!(cfg.mc_relay.transport_allowed(Some([0x1234, 0x9999])));
+        assert!(!cfg.mc_relay.transport_allowed(Some([0x9999, 0x5678])));
         // An empty table is a real answer, served as `[]` — never null, never
         // absent, because a page that cannot see the table cannot tell "none
         // declared" from "the field does not exist".
@@ -1778,7 +1777,11 @@ cr = 5
         );
         assert!(
             !bare.mc_relay.transport_allowed(Some([0x1234, 0x5678])),
-            "and the default admits no scoped flood"
+            "the default admits no specific scope"
+        );
+        assert!(
+            bare.mc_relay.transport_allowed(Some([0x0000, 0x0000])),
+            "the wildcard region is flood-allowed"
         );
     }
 

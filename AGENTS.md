@@ -951,7 +951,12 @@ is **read-only in the GUI**: `mc_relay.transport_codes` is served as hex pairs
 with an empty array (never absent) when nothing is declared, and the config page
 prints `scopes <list>|none`; writing it is still `POST /api/config/apply` or a
 hand edit, because a list-of-pairs editor for one rarely-used setting is more
-surface than it is worth.
+surface than it is worth. An empty table still relays a **wildcard-scoped**
+flood (`codes[0] == 0`), because `findMatch` maps it to the flood-allowed
+wildcard region — the first gate refused it too, which silently stopped
+relaying scoped clients' frames on air until it was corrected 2026-12-10.
+A specific scope is relayed only when the table names its **first** code;
+`codes[1]` is the sender's return-region hint and never gates a forward.
 **The published default keys are a separate read-only card**
 (`effective.default_channel`, from `config_api::default_channel_view`), because they
 are armed but not editable: it names each built-in RX row, the hash it answers,
