@@ -6,7 +6,7 @@ import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
 import { MqttPanel } from "./MqttPanel";
 import { PageTitle } from "./PageTitle";
-import { freqMHz } from "../format";
+import { freqMHz, msTrim } from "../format";
 import "../styles/config.css";
 import { RunControls } from "./RunControls";
 import { PasswordCard } from "./PasswordCard";
@@ -52,7 +52,7 @@ interface EffectivePlan {
   position?: PositionFileView | null;
   bridge: { enabled: boolean; mt_shift: boolean; mt_require_channel: boolean; mc_shift: boolean };
   state_path: string;
-  server_port: number;
+  server_port: number | null;
   web_listen: string | null;
   authenticated: boolean;
 }
@@ -192,13 +192,12 @@ export function ConfigPage() {
         help={
           <>
             <p>
-              The plan is what the radio is actually told. The file below is the text it was
-              derived from.
+              The plan is what the radio is actually told; the file below is what it was derived
+              from.
             </p>
             <p>
-              Secrets are never served: <b>{data?.redacted.length ?? 0}</b> field(s) are redacted.
-              A config pasted below must carry the real keys itself — applying one that drops a
-              secret the running config holds is refused.
+              Secrets are never served. A pasted config must carry the real keys itself; one that
+              drops a held secret is refused.
             </p>
           </>
         }
@@ -209,7 +208,7 @@ export function ConfigPage() {
             title={
               eff.authenticated
                 ? "This listener asks for the admin password, and this page presented one it accepted."
-                : "No credential is configured, so the API answers anyone who can reach the port — a loopback bench is fine; a LAN bind is not."
+                : "No credential — anyone who can reach the port can use the API; fine on a loopback bench."
             }
           >
             {eff.authenticated ? <Lock size={12} /> : <ShieldAlert size={12} />}
@@ -240,7 +239,7 @@ export function ConfigPage() {
           k="CAD plan"
           v={
             eff.cad.fits
-              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${Math.round(eff.cad.cycle_ms)} ms · fits (${eff.cad.shortest_preamble_ms} ms preamble)`
+              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${Math.round(eff.cad.cycle_ms)} ms · fits (${msTrim(eff.cad.shortest_preamble_ms)} ms preamble)`
               : `does not fit: ${eff.cad.report}`
           }
           mono
@@ -293,7 +292,7 @@ export function ConfigPage() {
           <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
         ) : null}
         <Row k="State file" v={eff.state_path} mono />
-        <Row k="Server" v={`127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
+        <Row k="Server" v={eff.server_port === null ? `web ${eff.web_listen ?? "disabled"}` : `127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
       </Section>
 
       {/* The credential belongs to this page because this page owns `[web]`, and it
@@ -342,9 +341,8 @@ export function ConfigPage() {
 
       <Section title="Candidate editor" open={open.editor} onToggle={() => toggle("editor")}>
         <p className="n" style={{ marginTop: 0 }}>
-          Paste candidate TOML to check or apply it. Applying rewrites the file on disk; the
-          running loop keeps what it armed until it is restarted (the Run card switches
-          mode; the Slots page offers the restart after a write).
+          Paste a candidate config to check or apply it. Apply rewrites the file; the running loop
+          keeps what it armed until restart (the Slots page offers it).
         </p>
         <div className="notice" style={{ marginBottom: 12 }}>
           <FileText size={16} />

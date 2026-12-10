@@ -54,8 +54,8 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
       key: "credential",
       title: eff.authenticated ? "Admin password is armed" : "Set an admin password",
       body: eff.authenticated
-        ? "One credential opens this API, and this page presented one the listener accepted."
-        : `This listener answers on ${eff.web_listen}, so anyone who can reach that port can put a carrier on this radio. The password is the only credential it has.`,
+        ? "One password opens this API — this page presented one the listener accepted."
+        : `Anyone who can reach ${eff.web_listen} can put a carrier on this radio — the password is the only credential.`,
       done: eff.authenticated,
       to: "/config",
       cta: eff.authenticated ? "Review credential" : "Set a password",
@@ -69,7 +69,7 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
         ? `${armed.length} key${armed.length === 1 ? "" : "s"} decode${armed.length === 1 ? "s" : ""} (${armed
             .map((c) => c.name)
             .join(", ")}).`
-        : "Without a key the receiver hears frames it cannot open — the snoop feed shows them as unreadable.",
+        : "Without a key, heard frames cannot be opened — the snoop feed marks them unreadable.",
     done: armed.length > 0,
     to: "/channels",
     cta: armed.length > 0 ? "Review channels" : "Add a channel",
@@ -82,7 +82,7 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
         ? `${eff.slots.length} slot${eff.slots.length === 1 ? "" : "s"} armed: ${eff.slots
             .map((s) => `${s.name} ${(s.freq_hz / 1e6).toFixed(3)} MHz SF${s.sf}/${s.bw_khz}k`)
             .join(" · ")}.`
-        : "The plan decides which frequency, spreading factor and bandwidth this radio listens to. A slot is a starting point, not a live setting.",
+        : "The plan sets which frequency, spreading factor and bandwidth this radio listens to.",
     done: eff.slots.length > 0,
     to: "/slots",
     cta: eff.slots.length > 0 ? "Review plan" : "Build a plan",
@@ -91,8 +91,8 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
     key: "mode",
     title: monitor ? "Switch out of RX only" : "Relaying is armed",
     body: monitor
-      ? "This run is monitoring: it decodes but repeats nothing. Switch it to relay in the Run card (on a phone: More ▸ Run)."
-      : "A heard frame can leave by another slot. Send one from the Transmit page to see the TX lamp answer.",
+      ? "This run is monitoring — it decodes but repeats nothing; switch to relaying in the Run card (More ▸ Run)."
+      : "A heard frame can leave by another slot — send one from the Transmit page to see the TX lamp answer.",
     done: !monitor,
     to: "/config",
     cta: monitor ? "Why RX only" : "Review config",

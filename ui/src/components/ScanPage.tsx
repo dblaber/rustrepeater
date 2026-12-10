@@ -88,14 +88,14 @@ function floorBadge(p: SurveyPreset) {
   return p.above_floor ? (
     <span
       className="badge blue"
-      title={`Its ${p.hits} hit(s) in ${p.visits} visits are more than this radio's ${p.floor_pct}% false-arm rate can account for`}
+      title={`More hits than this radio's ${p.floor_pct}% false-arm rate predicts`}
     >
       above noise floor
     </span>
   ) : (
     <span
       className="badge amber"
-      title={`CAD false-arms at ${p.floor_pct}% on this radio with nothing transmitting; ${p.hits} hit(s) in ${p.visits} visits is not more than that predicts`}
+      title={`CAD false-arms at ${p.floor_pct}% with nothing transmitting; this row's hits fit that`}
     >
       within noise floor
     </span>
@@ -222,7 +222,7 @@ export function ScanPage() {
     <>
       <PageTitle
         title="Scan"
-        summary="Which presets show activity near this radio, and what could you try? A scan is receiver-only: nothing transmits."
+        summary="Which presets show activity near this radio — receiver-only, nothing transmits."
       >
         <span className={`badge ${scanning ? "teal" : "dim"}`}>
           <Radar size={13} />
@@ -235,15 +235,16 @@ export function ScanPage() {
         <div className="scan-run card pad">
           <div className="scan-run-line">
             <div>
-              <b>Scanning.</b>{" "}
               {view?.until ? (
                 <>
-                  Window closes <b>{countdown(view.until, Date.now() / 1000) ?? "soon"}</b>.
+                  <b>Scanning</b> — window closes <b>{countdown(view.until, Date.now() / 1000) ?? "soon"}</b>
+                  {view?.resumes ? <> · relaying resumes to <code>{view.resumes}</code></> : null}.
                 </>
               ) : (
-                <>No end set — started by hand.</>
-              )}{" "}
-              {view?.resumes ? <>Relaying returns to <code>{view.resumes}</code> on its own.</> : null}
+                <>
+                  <b>Scanning</b> — started by hand, no end set.
+                </>
+              )}
             </div>
             <button
               type="button"
@@ -271,9 +272,7 @@ export function ScanPage() {
         <div className="scan-run card pad">
           <div className="scan-run-line">
             <div>
-              <b>Look for presets</b> — a receiver-only pass over this radio's band, one
-              (frequency, SF, bandwidth) combination at a time. Relaying pauses and resumes
-              itself when the window closes.
+              <b>Look for presets</b> — one (frequency, SF, bandwidth) combination at a time.
             </div>
             <div className="scan-pick" role="group" aria-label="how long">
               {DURATIONS.map(([m, label]) => (
@@ -348,14 +347,13 @@ export function ScanPage() {
 
             {allNoise ? (
               <p className="n">
-                CAD false-arms on this radio&rsquo;s own noise, and no row here has more hits than
-                the rate it measures on its baseline frequency can account for. None of this is
-                evidence of traffic — a preset is only heard when a frame decodes.
+                CAD false-arms on this radio&rsquo;s own noise — no row here beats that rate, and a
+                frame only counts when it decodes.
               </p>
             ) : null}
 
             {found.length === 0 ? (
-              <p className="n">{emptyFound(scanning, presets)}</p>
+              <p className="n">{emptyFound(presets)}</p>
             ) : (
               <ul className="scan-hits">
                 {found.map((p) => (
@@ -378,7 +376,7 @@ export function ScanPage() {
                       {p.last_rssi_dbm !== null ? (
                         <span
                           className="chip"
-                          title="The GetRssiInst level the arm landed on — the noise floor at that moment, not the level of whatever caused the detection (fact 46)"
+                          title="GetRssiInst level the arm landed on — the noise floor, not a frame level"
                         >
                           armed at {rssiDba(p.last_rssi_dbm)}
                         </span>
@@ -465,7 +463,7 @@ export function ScanPage() {
                         <th className="num">Decoded</th>
                         <th className="num">CRC / hdr</th>
                         <th className="num">Timeouts</th>
-                        <th className="num" title="The GetRssiInst level the arm landed on — the noise floor at that moment, not a frame level (fact 46)">
+                        <th className="num" title="GetRssiInst level the arm landed on — the noise floor, not a frame level">
                           Armed at
                         </th>
                       </tr>
@@ -483,30 +481,17 @@ export function ScanPage() {
         </>
       ) : null}
 
-      <footer className="page-foot">
-        <CircleAlert size={13} />
-        <span>
-          A quiet result is this run&rsquo;s sampling — never proof a preset is unused.
-        </span>
-      </footer>
     </>
   );
 }
 
-/** Why "preset activity" is empty — and the three reasons are not the same fact, so
- * the page does not round them into one. Nothing sampled is not the same
- * sentence as sampled-and-quiet. */
-function emptyFound(scanning: boolean, presets: SurveyPreset[]): string {
+/** Why "preset activity" is empty — two reasons that are not the same fact:
+ * nothing to join, or nothing heard this run. */
+function emptyFound(presets: SurveyPreset[]): string {
   if (presets.length === 0) {
-    return "This daemon answered no preset table, so this page has nothing to join — the raw combinations are still below.";
+    return "This daemon answered no preset table — the raw combinations are still below.";
   }
-  if (scanning) {
-    return "Nothing detected yet. The loop is still walking the band; rows fill as it goes.";
-  }
-  if (presets.every((p) => p.visits === 0)) {
-    return "No preset has been sampled yet — start a scan to walk the band. Until then nothing here is a verdict on what is out there.";
-  }
-  return "Every preset this run visited was quiet. That is this run's sample, not a verdict on what is out there — start a scan over a wider band before concluding anything.";
+  return "Nothing heard this run — this run's sample, not a verdict on what is out there.";
 }
 
 function Row({ r }: { r: SurveyRow }) {

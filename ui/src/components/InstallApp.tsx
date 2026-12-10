@@ -28,7 +28,7 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
       <button
         type="button"
         className="btn sm ghost install-btn"
-        title="Install rustrepeater as its own window: no browser chrome, one click from the dock or taskbar"
+        title="Opens as its own window — no browser chrome"
         onClick={() => void installPrompt()}
       >
         <Download size={13} />
@@ -40,7 +40,7 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
   if (installed) {
     return (
       <p className="install-say">
-        <b>Installed.</b> This window is running as the app — no browser chrome, straight onto the console.
+        <b>Installed.</b> This window is the app.
       </p>
     );
   }
@@ -51,7 +51,7 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
           <Download size={15} />
           Install app
         </button>
-        <p className="install-say">Its own window and icon, opened with one tap. The daemon keeps serving it.</p>
+        <p className="install-say">Its own window and icon, one tap.</p>
       </div>
     );
   }
@@ -66,16 +66,16 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
       </p>
     ) : (
       <p className="install-say">
-        <b>Install:</b> this page is served over plain <code>http</code>, and a browser refuses a service worker
-        there — so it cannot be installed from this address. Put it behind <code>https</code> (a TLS proxy, or a
-        terminator in front of the daemon) and the install control appears.
+        <b>Install:</b> a plain <code>http</code> address cannot register the
+        service worker an install needs. Behind <code>https</code>, the control
+        appears.
       </p>
     );
   }
   return (
     <p className="install-say">
-      No install prompt from this browser yet. Chrome's menu ▸ <b>Install rustrepeater</b> works once the daemon
-      answers on <code>https</code> or <code>localhost</code>.
+      No install prompt yet. Chrome's menu ▸ <b>Install rustrepeater</b> works
+      on <code>https</code> or <code>localhost</code>.
     </p>
   );
 }
@@ -99,7 +99,7 @@ export function Logout({ auth }: { auth: AuthApi }) {
       type="button"
       className="btn sm ghost"
       style={{ justifyContent: "flex-start" }}
-      title="Log out: drop the credential this browser holds and sign in again"
+      title="Drop the password this browser holds"
       onClick={() => auth.forget()}
     >
       <LogOut size={13} />

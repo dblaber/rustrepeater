@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus, Trash2, RefreshCw, ShieldCheck, Save, AlertTriangle, CheckCircle2,
-  AlertCircle, Eraser, Layers, FileWarning, ChevronUp, ChevronDown, Power,
+  AlertCircle, Eraser, FileWarning, ChevronUp, ChevronDown, Power,
 } from "lucide-react";
 import {
   ApiError, getSlots, postSlots, getPresets, getConfigState, postRestart,
@@ -70,8 +70,6 @@ function renderedDiffLines(diff: string): Array<{ text: string; kind: "add" | "d
       return { text: l, kind: "ctx" as const };
     });
 }
-
-const LIMIT_NOTE = "Nothing is written until you apply — the diff shows the exact file change, and the apply writes it and asks the daemon to restart.";
 
 /** The restart button's life: idle while the notice offers it, `sending` while
  * the POST is in flight, `polling` while the re-exec'd daemon is awaited,
@@ -164,7 +162,7 @@ function regionOfMatch(presets: PresetsData | null, d: SlotDraft): string {
  * For MeshCore it is the absence of one, said rather than left as a blank. */
 function regionLine(proto: string, r: RadioRegion): string {
   if (proto !== "meshtastic") {
-    return `${r.label} · MeshCore publishes no band or duty limit — these numbers are the net's own settings.`;
+    return `${r.label} · MeshCore publishes no band/duty limits`;
   }
   const duty =
     r.duty_percent === undefined
@@ -349,7 +347,6 @@ export function SlotsPage() {
   // list of what a role means, or it could offer a role the daemon refuses.
   const roleChoices = data?.effective?.role_choices ?? [];
   const planRole = data?.effective?.role ?? null;
-  const source = data?.source ?? null;
   const isPendingRestart = matchesRunning === false;
 
   const fileSnapshotCurrent = useMemo(() => {
@@ -508,7 +505,7 @@ export function SlotsPage() {
       <PageTitle
         title="Slots"
         summary="The scan plan, edited as drafts."
-        help="Nothing is written until you apply — the diff shows exactly what would change."
+        help="Nothing is written until Apply — only slots are rewritten."
       >
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {fabric ? <span className="badge violet">fabric</span> : null}
@@ -528,11 +525,10 @@ export function SlotsPage() {
         <div className="notice">
           <CheckCircle2 size={16} />
           <span>
-            Draft from this browser (localStorage) — it is not applied yet. Use <b>Preview</b> to see the diff, or{" "}
+            Draft from this browser — not applied yet.{" "}
             <button type="button" className="btn ghost sm" style={{ padding: "2px 8px", verticalAlign: "middle" }} onClick={discardDraft}>
               <Eraser size={12} /> Discard draft
-            </button>{" "}
-            to drop it and reload the file.
+            </button>
           </span>
         </div>
       ) : null}
@@ -544,7 +540,7 @@ export function SlotsPage() {
         <section className="starters" aria-label="start from a common plan">
           <div className="section-title"><h2>Start from</h2><span className="rule" /></div>
           <p className="n" style={{ marginTop: 4 }}>
-            One click fills the slots below. Nothing is written until Apply.
+            One click fills the slots below.
           </p>
           <div className="starter-row">
             {data!.starters!.map((st) => (
@@ -564,12 +560,7 @@ export function SlotsPage() {
             ))}
           </div>
           {data!.starters!.some((st) => st.added?.length) ? (
-            <p className="n" style={{ marginTop: 6 }}>
-              These plans keep what this file needs: {data!.starters!
-                .flatMap((st) => st.added ?? [])
-                .filter((v, i, all) => all.indexOf(v) === i)
-                .join("; ")}.
-            </p>
+            <p className="n" style={{ marginTop: 6 }}>These plans keep what this file needs.</p>
           ) : null}
           {data!.starter_notes?.length ? (
             <p className="n" style={{ marginTop: 4 }}>{data!.starter_notes.join(" ")}</p>
@@ -579,9 +570,13 @@ export function SlotsPage() {
 
       {radios.length > 0 ? (
         <div className="chips" aria-label="radios in this config">
-          {radios.map((r) => (
-            <span key={r.name} className="chip"><b>{r.name}</b>{r.primary ? " · primary" : ""}</span>
-          ))}
+          {radios
+            // A nameless config's derived radio is "a" — a 1-char word is noise,
+            // the same rule the Overview subtitle uses.
+            .filter((r) => r.name.trim().length > 2)
+            .map((r) => (
+              <span key={r.name} className="chip"><b>{r.name}</b>{r.primary ? " · primary" : ""}</span>
+            ))}
           <span className="chip"><b>{drafts.length}</b> slot(s)</span>
           {presets ? (
             // The legend for the picker's only marker: state is never carried by
@@ -660,8 +655,7 @@ export function SlotsPage() {
         <section className="card pad" aria-label="preview hint">
           <div className="empty">
             <div className="big">◉</div>
-            <p>Pick a starting plan above, or edit a slot, then press <b>Apply</b> — it writes the file and asks for a restart.</p>
-            <p className="n">{LIMIT_NOTE}</p>
+            <p>Pick a starting plan above, or edit a slot, then press <b>Apply</b>.</p>
           </div>
         </section>
       )}
@@ -717,6 +711,9 @@ export function SlotsPage() {
             "draft differs — preview to see the diff"
           )}
         </div>
+        <span style={{ fontSize: 11, color: "var(--dim)", alignSelf: "center", whiteSpace: "nowrap" }}>
+          Nothing is written until Apply.
+        </span>
         <button type="button" className="btn ghost sm" onClick={reloadFromFile} title="drop the draft and reload the file">
           <RefreshCw size={13} /> Reload
         </button>
@@ -728,10 +725,6 @@ export function SlotsPage() {
         </button>
       </div>
 
-      <footer className="page-foot">
-        <Layers size={13} />
-        <span>{source ?? "no config file"} · slots are the only keys this page rewrites — other tables stay untouched</span>
-      </footer>
     </>
   );
 }
@@ -881,7 +874,7 @@ function SlotCard({
               className="input"
               value={regionKey}
               onChange={(e) => setPickedRegion(e.target.value)}
-              title="Filters the preset menu to one region, as the official clients do. Meshtastic's regions are firmware's; MeshCore's are the community picker's."
+              title="Filters presets to one region — Meshtastic's are firmware's, MeshCore's the community picker's."
             >
               <option value="all">All regions — {presetsFor(presets).length} presets</option>
               {(["meshtastic", "meshcore"] as const).map((proto) => {
@@ -909,7 +902,7 @@ function SlotCard({
                 const hit = visible.find((p) => p.id === e.target.value);
                 if (hit) onChange(presetPatch(hit));
               }}
-              title="A preset fills frequency, bandwidth, SF and CR only; the preamble, sync word, LDRO and dwell re-derive from the protocol and SF"
+              title="Fills freq, BW, SF and CR only — preamble, sync word, LDRO and dwell re-derive."
             >
               <option value="custom">
                 {matched

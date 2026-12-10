@@ -73,7 +73,7 @@ export function SlotCard({ slot }: { slot: SlotRow }) {
         {hasSignal ? (
           <SignalHistogram hist={signal.rssi_hist} />
         ) : (
-          <div className="hist-label">no readings yet — passive: no sweep is run to get one</div>
+          <div className="hist-label">no readings yet — passive: no sweep runs</div>
         )}
       </div>
     </div>

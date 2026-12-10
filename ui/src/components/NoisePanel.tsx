@@ -39,25 +39,25 @@ const SOURCES: Record<string, { label: string; tone: string; qualifier: string }
   rssi_inst: {
     label: "idle-air read",
     tone: "teal",
-    qualifier: "median of the GetRssiInst reads taken while this slot sat in RX with no frame pending",
+    qualifier: "median GetRssiInst reads while the slot sat in RX, no frame pending",
   },
   heard_frames: {
     label: "bound from heard frames",
     tone: "amber",
     qualifier:
-      "10th percentile of the RSSI of frames this slot heard — the quietest thing that ARRIVED, so an upper bound on the floor, not the idle-air level",
+      "10th percentile of the RSSI of frames this slot heard — quietest arrival, an upper bound on the floor, not the idle-air level",
   },
   unavailable: {
     label: "no measurement",
     tone: "red",
-    qualifier: "nothing was measured on this slot inside the window; the daemon's own sentences say why",
+    qualifier: "nothing was measured on this slot in the window — the daemon's own caveats say why",
   },
 };
 
 const UNKNOWN_SOURCE = {
   label: "unknown source",
   tone: "dim",
-  qualifier: "this answer names a floor source this page does not know, so the value and the caveats are printed without characterising it",
+  qualifier: "an unknown floor source — value and caveats printed without characterising it",
 };
 
 const isNum = (v: number | undefined | null): v is number =>
@@ -252,7 +252,7 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
       <div className="noise-block-head">
         <Timer size={13} aria-hidden="true" />
         <h3>Cadence</h3>
-        <span className="badge dim" title="every hearing this slot's PHY reported inside the window, CRC failures included — not only frames that decoded">
+        <span className="badge dim" title="every hearing this slot's PHY reported in the window, CRC failures included">
           {formatNumber(row.frames)} heard
         </span>
       </div>
@@ -348,7 +348,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
             isNum(row.cad_probes)
               ? "CAD probes on this slot in the window"
               : scanMode === "cad"
-                ? "this plan does CAD-probe, but no probe had been counted for this slot inside the window"
+                ? "this plan CAD-probes, but no probe was counted for this slot in the window"
                 : "a dwell scan issues no CAD probes"
           }
         />
@@ -432,11 +432,12 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
       <details className="inline-help noise-about">
         <summary>About these numbers</summary>
         <p className="n">
-          Floor = <code>GetRssiInst</code> read at most 1/s while the slot sits in RX with no frame
-          pending — not a packet's RSSI (that is the <b>Signal of arriving frames</b> column in the
-          table above); both share one dBm grid. Cadence = gaps between frames <em>this slot
-          heard</em>, CRC failures included. Use = CAD probes that found a preamble (or aired ÷
-          watched on a dwell scan).
+          Floor = <code>GetRssiInst</code> while the slot sits in RX, no frame pending — not a packet&rsquo;s
+          RSSI (that is the <b>Signal of arriving frames</b> column above); both share one dBm grid.
+        </p>
+        <p className="n">
+          Cadence = gaps between frames <em>this slot heard</em>, CRC failures included. Use = CAD probes
+          that found a preamble, or aired ÷ watched on a dwell scan.
         </p>
       </details>
 

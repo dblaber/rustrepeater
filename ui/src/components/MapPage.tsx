@@ -237,8 +237,6 @@ export function MapPage() {
     [plotted, nodes, selected],
   );
 
-  const shownRule = RULES.find((r) => r.key === rule) ?? RULES[0];
-
   return (
     <>
       <PageTitle
@@ -272,10 +270,8 @@ export function MapPage() {
           <div>
             <strong>The tiles did not load.</strong>
             <p className="n">
-              The browser could not fetch tiles from <code>tile.openstreetmap.org</code>. The
-              markers are still there — the map, not the tiles, is what the daemon answers — so this
-              is a route to that host from <em>the machine showing this page</em>, not a problem
-              with the radio. Tiles can be switched off below.
+              The browser could not reach <code>tile.openstreetmap.org</code> — a route from this
+              machine, not a radio problem. Markers still show; tiles can be switched off below.
             </p>
           </div>
         </div>
@@ -336,10 +332,7 @@ export function MapPage() {
           <div className="mp-map" ref={holder} role="region" aria-label="Map of heard nodes" />
 
           <p className="n mp-note">
-            Asking the daemon for <b>{shownRule.blurb}</b> — the same rule <code>/nodes</code> uses,
-            stored under the same key, so the two pages cannot disagree about what &ldquo;direct&rdquo;
-            was asked for. Tiles are fetched by this browser from OpenStreetMap; the daemon fetches
-            nothing, and with tiles off the same markers sit on a plain grid.
+            Tiles are fetched by this browser from OpenStreetMap (a third-party origin) — the daemon fetches nothing.
           </p>
         </div>
 
@@ -363,12 +356,8 @@ export function MapPage() {
                   <div className="big">◎</div>
                   Nothing to plot.
                   <p className="n">
-                    {d
-                      ? `These rows are, in the daemon’s words, ${d.direct_rule}. `
-                      : "The daemon has not answered this table yet. "}
-                    A node has to have published a position — a Meshtastic{" "}
-                    <code>POSITION_APP</code> packet or a MeshCore advert with lat/lon — before it
-                    can appear here.
+                    A node needs a published position — a Meshtastic <code>POSITION_APP</code> or
+                    a MeshCore advert with lat/lon.
                   </p>
                 </div>
               ) : null}
@@ -381,10 +370,7 @@ export function MapPage() {
                 {formatNumber(homeless.length)} {homeless.length === 1 ? "node" : "nodes"} heard
                 without a position
               </h3>
-              <p className="n">
-                Not drawn. A node that has never published coordinates is not at <code>0, 0</code>,
-                so this page lists them instead of inventing a place for them.
-              </p>
+              <p className="n">Not drawn — never invented as a place at <code>0, 0</code>.</p>
               <ul>
                 {homeless.slice(0, 40).map((n) => (
                   <li key={n.id}>
@@ -497,7 +483,7 @@ function NodePlace({
           ) : null}
         </Fact>
 
-        <Fact k="Name source">{n.name ? nameShort(n.name_source) : "never named"}</Fact>
+        <Fact k="Name source">{n.name ? nameSourceFact(n.name_source) : "never named"}</Fact>
         <Fact k="Carried by">{n.pos_via ?? "never published a position"}</Fact>
         <Fact k="Position heard">
           {n.pos_ts ? `${relative(n.pos_ts, now)} · ${clock(n.pos_ts)}` : "—"}
@@ -523,10 +509,9 @@ function NodePlace({
       <details className="inline-help mp-help">
         <summary>How to read a position</summary>
         <p className="n">
-          A marker is the node&rsquo;s own statement, kept until it says otherwise. A relayed copy is
-          drawn where its origin said it was, and its RSSI belongs to the repeater that forwarded it.
-          A frame that is no longer in the ring cannot be opened, though the position it carried
-          still stands.
+          A marker is the node&rsquo;s own claim — kept until it says otherwise; a relayed copy is
+          drawn at its origin&rsquo;s position, with the repeater&rsquo;s RSSI. A frame aged out of
+          the ring cannot be opened, though the position it carried still stands.
         </p>
       </details>
 
@@ -547,7 +532,7 @@ function NodePlace({
           <ScrollText size={15} /> Open packet
         </button>
       ) : hasPos ? (
-        <p className="n mp-sub">That frame has aged out of the ring; the position stands.</p>
+        <p className="n mp-sub">Frame aged out of the ring — position stands.</p>
       ) : null}
 
       {lastPacket && lastPacket.seq !== posPacket?.seq ? (
@@ -573,15 +558,16 @@ function byteHex(b: number): string {
   return `0x${b.toString(16).padStart(2, "0")}`;
 }
 
-/** The claim behind a name, in one sentence that names the message it came from. */
-function nameShort(source: string | null | undefined): string {
+/** The one way this page reports where a name came from: a short fragment naming
+ * the message the claim arrived in. */
+function nameSourceFact(source: string | null | undefined): string {
   switch ((source ?? "").toLowerCase().replace(/[-_]/g, "")) {
     case "mtnodeinfo":
     case "meshtasticnodeinfo":
-      return "NodeInfo packet";
+      return "Meshtastic NodeInfo";
     case "mcadvert":
     case "meshcoreadvert":
-      return "Advert (unsigned)";
+      return "MeshCore advert (unsigned)";
     case "mqtt":
       return "MQTT bridge";
     case "":

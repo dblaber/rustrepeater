@@ -97,7 +97,7 @@ function unicast(e: SnoopEntry): string | null {
  * channel": the published default of this airframe was tried and did not open it
  * either. It is only ever true when that key is armed. */
 function whyNotText(e: SnoopEntry): string {
-  const also = e.tried_default ? ", and the published default key does not open it either" : "";
+  const also = e.tried_default ? ", and the default key didn't open it either" : "";
   // The protocol's own label for this frame when it got far enough to have one,
   // else the bucket: the sentence names what it is, never "unparseable" when the
   // daemon parsed it and read no text out of it.
@@ -263,7 +263,7 @@ function SnoopRow({
       className={`srow snoop-open${e.dup ? " dup" : ""}${e.decoded ? " open" : ""}`}
       role="button"
       tabIndex={0}
-      title="Open this frame: what the daemon recorded at this cursor, and its own reading of it"
+      title="Open this frame: what the daemon recorded and how it read it"
       onClick={(ev) => {
         // A reader finishing a text selection with the mouse is not asking for a
         // dialog. The selection is what they came for; let it stand.
@@ -393,16 +393,16 @@ export function SnoopPage() {
       <>
       <PageTitle
         title="Snoop"
-        summary="Every frame heard, on every slot. Open a row for the frame."
+        summary="Every frame heard on every slot — open a row to see it."
         help={
           <>
             <p>
-              Updates live; it holds still while you read and there is nothing to refresh.
+              Updates live and holds still while you read — nothing to refresh. The ring fills as
+              frames arrive on armed slots.
             </p>
             <p>
-              A row opens the frame: what the daemon recorded and how it read it, undecryptable rows
-              included. Text appears only where a key opened it. A MeshCore text carries no sender
-              identity, and an advert's name is the sender's claim.
+              A row opens what the daemon recorded, undecryptable rows included. A MeshCore text
+              carries no sender identity; an advert's name is the sender's claim.
             </p>
           </>
         }
@@ -460,9 +460,9 @@ export function SnoopPage() {
             onClick={follow.toggle}
             title={
               follow.following
-                ? "The list is at the newest row. Scroll away to read a row without the list moving under you, or click to park it here."
+                ? "Following — scroll away to read without the list moving, or click to park."
                 : missed > 0
-                  ? `${missed} new row${missed === 1 ? "" : "s"} above the view — go to the newest and keep following`
+                  ? `${missed} new row${missed === 1 ? "" : "s"} above — jump to the newest and keep following`
                   : "Keep the list at the newest row"
             }
           >
@@ -493,8 +493,8 @@ export function SnoopPage() {
         <div className="notice warn">
           <AlertTriangle size={16} />
           <span>
-            The snoop stream is reconnecting. The list is what was last delivered and will not grow
-            until it is live again; <b>Re-read</b> pulls whatever arrived meanwhile.
+            Reconnecting — the list is what was last delivered and won't grow; <b>Re-read</b> pulls
+            whatever arrived meanwhile.
           </span>
         </div>
       ) : null}
@@ -503,23 +503,15 @@ export function SnoopPage() {
         <div className="notice err">
           <AlertTriangle size={16} />
           <span>
-            The stream fell behind {snoop.lagged}× and the ring had already evicted{" "}
-            {snoop.truncated}×. Rows are re-read by cursor, so a gap only exists when the daemon
-            forgot the rows first.
+            Stream fell behind {snoop.lagged}× and the ring evicted {snoop.truncated}× — rows are
+            re-read by cursor, so a gap means the daemon forgot them.
           </span>
         </div>
       ) : null}
 
       <div className="section-title">
         <h2>Heard traffic</h2>
-        <span className="hist-label">
-          newest first · {rows.length} in view · {decoded} decrypted
-          {follow.following
-            ? null
-            : missed
-              ? ` · ${missed} new above the view`
-              : " · view parked"}
-        </span>
+        <span className="hist-label">newest first · {rows.length} in view · {decoded} decrypted</span>
         <span className="rule" />
       </div>
 
@@ -542,13 +534,8 @@ export function SnoopPage() {
           <div className="empty">
             <div className="big">◉</div>
             {rows.length === 0 && snoop.heard === 0
-              ? "Nothing heard since the daemon started."
-              : "No row matches these filters."}
-            <p className="n">
-              The ring fills as frames arrive on any armed slot. Before concluding the air is
-              silent, clear the filters — and remember silence on one side of a link is not
-              evidence.
-            </p>
+              ? "Nothing heard yet — silence on one side is not evidence."
+              : "No row matches these filters — clear them to hear again."}
           </div>
         ) : (
           <>

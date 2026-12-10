@@ -437,7 +437,7 @@ export function MqttPanel({
               />
               {unparseable ? (
                 <span className="mqtt-key-note warn">
-                  not shown — unparseable. No password in the URL. No TLS.
+                  not shown — unparseable; no password in the URL, no TLS
                 </span>
               ) : (
                 <span className="mqtt-key-note">
@@ -494,7 +494,7 @@ export function MqttPanel({
               />
               <span className="mqtt-key-note">
                 {!dirty && !known.status_interval_s ? "not in file · " : null}
-                seconds · retained row + last will
+                seconds · retained + last will
               </span>
             </label>
 
@@ -758,12 +758,12 @@ export function MqttPanel({
             <summary>About this card</summary>
             <div className="page-help-body">
               <p>
-                <b>Save</b> rewrites <code>[mqtt]</code> in the config file; running publishers
-                keep their connections until restart.
+                <b>Save</b> rewrites <code>[mqtt]</code> in the config file; running publishers keep
+                their connections.
               </p>
               <p>
-                Fields tagged <code>not in file</code> stay blank, and only what you changed is
-                sent. The broker password is written here, never read back.
+                Fields tagged <code>not in file</code> stay blank, only what you changed is sent,
+                and the broker password is written here, never read back.
               </p>
             </div>
           </details>

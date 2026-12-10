@@ -279,7 +279,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
             className="btn sm ghost run-btn"
             onClick={() => setRestartArmed(true)}
             disabled={busy !== null || pending !== null}
-            title="Re-read the config from disk: the loop exits cooperatively (state flush, MQTT good-bye) and the process re-execs with the same argv"
+            title="Re-read the config: cooperative exit, then re-exec"
           >
             <RefreshCw size={13} />
             Restart daemon…

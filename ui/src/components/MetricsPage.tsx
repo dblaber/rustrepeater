@@ -65,13 +65,13 @@ const NOISE_WINDOWS: Array<[number, string]> = [
 const PAGE_HELP = (
   <>
     <p>
-      Every series is a delta of the same minute counters, so a chart and a total cannot
-      disagree. A move spread over quiet minutes lands in the minute the engine saw it.
+      Every series is a delta of the same minute counters — a chart and a total cannot disagree;
+      a spike lands in the minute the engine saw it.
     </p>
     <p>
       <code>decoded</code> is counted where the decrypt happens; <code>neighbours</code> is a
-      gauge, not a delta. Nothing persists — a restart starts a new series. The condition
-      panel has its own window in seconds and prints it.
+      gauge. Counters poll every 5 s, the condition panel every 10 s — nothing persists, so a
+      restart starts a new series.
     </p>
   </>
 );
@@ -211,8 +211,8 @@ export function MetricsPage() {
         title="Metrics"
         summary={
           <>
-            One-minute buckets of the counters <code>ctl status</code> reports —
-            window <span className="mono">{span}</span>
+            Minute buckets of the counters <code>ctl status</code> reports — window{" "}
+            <span className="mono">{span}</span>
           </>
         }
         help={PAGE_HELP}
@@ -237,27 +237,39 @@ export function MetricsPage() {
           <StatCard
             k="Frames"
             v={summary.frames.toLocaleString()}
-            n={`${summary.active_minutes} of ${data.window.minutes} min active`}
+            n={
+              summary.active_minutes > 0
+                ? `${summary.active_minutes} of ${data.window.minutes} min active`
+                : "no minutes active"
+            }
             tone="teal"
             icon={<Activity size={13} />}
           />
           <StatCard
             k="Airframes"
             v={`${summary.mt.toLocaleString()} / ${summary.mc.toLocaleString()}`}
-            n={`Meshtastic / MeshCore · ${summary.crc.toLocaleString()} never parsed`}
+            n={
+              summary.mt === 0 && summary.mc === 0 && summary.crc === 0
+                ? "nothing heard yet"
+                : `Meshtastic / MeshCore · ${summary.crc.toLocaleString()} never parsed`
+            }
             icon={<Radio size={13} />}
           />
           <StatCard
             k="Decrypted"
             v={summary.decoded.toLocaleString()}
-            n="frames an armed channel opened"
+            n={summary.decoded > 0 ? "frames an armed channel opened" : "nothing decoded yet"}
             tone="blue"
             icon={<ShieldCheck size={13} />}
           />
           <StatCard
             k="Transmits"
             v={summary.tx.toLocaleString()}
-            n={`${summary.relayed.toLocaleString()} relayed, ${otherTx.toLocaleString()} advert or send`}
+            n={
+              summary.relayed === 0 && otherTx === 0
+                ? "nothing sent yet"
+                : `${summary.relayed.toLocaleString()} relayed, ${otherTx.toLocaleString()} advert or send`
+            }
             tone="amber"
             icon={<ArrowDownUp size={13} />}
           />
@@ -269,10 +281,9 @@ export function MetricsPage() {
         <div className="notice">
           <AlertTriangle size={16} />
           <span>
-            The ring holds <b>{data?.window.retained_minutes}</b> of the{" "}
-            <b>{data?.window.minutes}</b> minutes asked for (capacity{" "}
-            {data?.window.capacity_minutes}). The rest of the window is drawn as zeros — that is a
-            young run, not an hour that was quiet.
+            The ring holds <b>{data?.window.retained_minutes}</b> of <b>{data?.window.minutes}</b>{" "}
+            minutes (capacity {data?.window.capacity_minutes}) — the rest shows as zeros; that's
+            a young run, not quiet.
           </span>
         </div>
       ) : null}
@@ -284,6 +295,7 @@ export function MetricsPage() {
         <span className="rule" />
       </div>
 
+      <p className="n">A quiet chart is the counters&rsquo; story, not an empty air.</p>
       <div className="two-col">
         <ChartCard
           title="Frames per minute"
@@ -300,13 +312,11 @@ export function MetricsPage() {
             yLabel="frames"
           />
           <div className="chart-note">
-            <code>frames == mt + mc + crc</code> · peak {summary?.peak_frames_per_minute ?? 0}/min ·{" "}
-            {summary?.crc.toLocaleString() ?? 0} CRC-failed, not counted as an airframe. Repeats are
-            counted.
+            peak {summary?.peak_frames_per_minute ?? 0}/min · repeats counted
           </div>
         </ChartCard>
 
-        <ChartCard title="Opened by an armed channel" hint="decoder-driven">
+        <ChartCard title="Opened by an armed channel" hint="decrypted">
           <ColumnChart
             series={[{ name: "decrypted", color: TEAL, values: decoded.columns.map((c) => c[0]) }]}
             bins={decoded.bins}
@@ -315,7 +325,7 @@ export function MetricsPage() {
           />
           <div className="chart-note">
             {summary?.decoded.toLocaleString() ?? 0} of {summary?.frames.toLocaleString() ?? 0} frames
-            · repeats decrypt again.
+            · repeats decrypt again
           </div>
         </ChartCard>
       </div>
@@ -333,56 +343,6 @@ export function MetricsPage() {
             />
           )}
         </ChartCard>
-      </div>
-
-      <div className="section-title">
-        <h2>Sent</h2>
-        <span className="hist-label">what this radio put on air</span>
-        <span className="rule" />
-      </div>
-
-      <div className="two-col">
-        <ChartCard title="Transmits per minute" hint="relayed + adverts">
-          <ColumnChart
-            series={[
-              { name: "relayed", color: TEAL, values: txRelay.columns.map((c) => c[0]), stack: true },
-              {
-                name: "advert or operator send",
-                color: AMBER,
-                values: txRelay.columns.map((c) => c[1]),
-                stack: true,
-              },
-            ]}
-            bins={txRelay.bins}
-            minutesPerColumn={txRelay.minutesPerColumn}
-            yLabel="transmits"
-          />
-          <div className="chart-note">
-            {summary?.tx.toLocaleString() ?? 0} transmits · {summary?.relayed.toLocaleString() ?? 0} relayed ·{" "}
-            {otherTx.toLocaleString()} advert or send. <code>irq=0</code> in a log line means a
-            transmit that never happened.
-          </div>
-        </ChartCard>
-
-        <ChartCard title="TX airtime charged" hint="what duty spent">
-          <ColumnChart
-            series={[{ name: "airtime", color: AMBER, values: duty.columns.map((c) => c[0]) }]}
-            bins={duty.bins}
-            minutesPerColumn={duty.minutesPerColumn}
-            yLabel="ms"
-          />
-          <div className="chart-note">
-            the daemon&rsquo;s duty window now holds {ms(data?.duty.used_ms ?? 0)} of{" "}
-            {ms(data?.duty.budget_ms ?? 0)} (
-            {dutyPct(data?.duty.used_ms ?? 0, data?.duty.budget_ms ?? 0)}).
-          </div>
-        </ChartCard>
-      </div>
-
-      <div className="section-title">
-        <h2>Why a chart is quiet</h2>
-        <span className="hist-label">the counters that answer that</span>
-        <span className="rule" />
       </div>
 
       <div className="two-col">
@@ -413,15 +373,54 @@ export function MetricsPage() {
           </div>
         </ChartCard>
 
-        <ChartCard title="Neighbours known" hint="a gauge, end of each minute">
+        <ChartCard title="Neighbours known" hint="end of each minute">
           <StepChart
             values={neighbours.columns.map((c) => c[0])}
             bins={neighbours.bins}
             label="neighbours"
             minutesPerColumn={neighbours.minutesPerColumn}
           />
+        </ChartCard>
+      </div>
+
+      <div className="section-title">
+        <h2>Sent</h2>
+        <span className="hist-label">what this radio put on air</span>
+        <span className="rule" />
+      </div>
+
+      <div className="two-col">
+        <ChartCard title="Transmits per minute" hint="relayed + adverts">
+          <ColumnChart
+            series={[
+              { name: "relayed", color: TEAL, values: txRelay.columns.map((c) => c[0]), stack: true },
+              {
+                name: "advert or operator send",
+                color: AMBER,
+                values: txRelay.columns.map((c) => c[1]),
+                stack: true,
+              },
+            ]}
+            bins={txRelay.bins}
+            minutesPerColumn={txRelay.minutesPerColumn}
+            yLabel="transmits"
+          />
           <div className="chart-note">
-            the count at the end of each minute — not a count of events.
+            {summary?.tx.toLocaleString() ?? 0} transmits · {summary?.relayed.toLocaleString() ?? 0} relayed,{" "}
+            {otherTx.toLocaleString()} advert or send. <code>irq=0</code> in a log line means no transmit happened.
+          </div>
+        </ChartCard>
+
+        <ChartCard title="TX airtime charged" hint="what duty spent">
+          <ColumnChart
+            series={[{ name: "airtime", color: AMBER, values: duty.columns.map((c) => c[0]) }]}
+            bins={duty.bins}
+            minutesPerColumn={duty.minutesPerColumn}
+            yLabel="ms"
+          />
+          <div className="chart-note">
+            daemon duty window now {ms(data?.duty.used_ms ?? 0)} of {ms(data?.duty.budget_ms ?? 0)} (
+            {dutyPct(data?.duty.used_ms ?? 0, data?.duty.budget_ms ?? 0)})
           </div>
         </ChartCard>
       </div>
@@ -429,7 +428,7 @@ export function MetricsPage() {
       <div className="section-title">
         <h2>Slots</h2>
         <span className="hist-label">
-          armed plan and rebroadcast role · the window above, and since the run started
+          armed plan and rebroadcast role
         </span>
         <span className="rule" />
       </div>
@@ -538,18 +537,6 @@ export function MetricsPage() {
         askedS={noiseWin}
       />
 
-      <div className="page-foot">
-        {data ? (
-          <>
-            Since the run started: {data.totals.rx.toLocaleString()} RX,{" "}
-            {data.totals.relayed.toLocaleString()} relayed, {data.totals.mc_dup.toLocaleString()}{" "}
-            MeshCore duplicates, {data.totals.neighbours.toLocaleString()} neighbours · counters
-            polled every 5 s, channel condition every 10 s
-          </>
-        ) : (
-          "loading…"
-        )}
-      </div>
     </>
   );
 }

@@ -137,15 +137,14 @@ export function PositionCard({
         <span>
           {enabled
             ? "The coordinates this radio broadcasts, and how often."
-            : "This radio publishes no position — it is where the operator put it, not where a GPS says."}
+            : "This radio publishes no position — a place the operator put it, not where a GPS says."}
         </span>
         <details className="inline-help">
           <summary>How this works</summary>
           <p className="n">
-            A repeater has no GPS: the coordinates come from this file. Meshtastic gets a{" "}
-            <code>POSITION_APP</code> packet on a timer whose floor is firmware&rsquo;s stationary one; MeshCore
-            carries the same pair inside its signed advert app_data, which has no altitude field. Any edit takes
-            effect at the next restart.
+            A repeater has no GPS — the coordinates come from this file. Meshtastic sends{" "}
+            <code>POSITION_APP</code> on a timer; MeshCore carries the same pair inside its signed
+            advert app_data, which has no altitude field.
           </p>
         </details>
       </div>
@@ -335,9 +334,8 @@ export function PositionCard({
             </label>
           </div>
           <p className="muted-note">
-            Degrees, −90..90 and −180..180. <code>0,0</code> is refused — it is firmware&rsquo;s all-zero
-            &ldquo;no position&rdquo; and open water, not a fix. An interval under 21 960 s (6.1 h) is raised to it
-            for a stationary node.
+            Degrees: −90..90, −180..180. <code>0,0</code> is refused — firmware&rsquo;s all-zero
+            &ldquo;no position&rdquo;.
           </p>
           <div className="ident-actions">
             <button type="submit" className="btn primary" disabled={busy}>

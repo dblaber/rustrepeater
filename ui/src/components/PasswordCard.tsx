@@ -113,22 +113,21 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
         <p className="n">
           {configured ? (
             <>
-              One credential opens this API: this password, offered as HTTP Basic with the user{" "}
-              <code>admin</code>. A script uses the same one — <code>curl -u admin:…</code>.
+              One credential opens this API — HTTP Basic, user <code>admin</code>; scripts use{" "}
+              <code>curl -u admin:…</code>.
               {source === "env" ? (
                 <>
                   {" "}
-                  Right now an <b>environment variable</b> provides it; writing here puts a hash in
-                  the file, which <b>outranks</b> the variable at the next start — unset the
-                  variable or delete <code>admin_password_hash</code> to hand it back.
+                  An environment variable currently provides it — a write lands a hash in the file,
+                  which outranks the variable at next start. Unset the variable or delete{" "}
+                  <code>admin_password_hash</code> to hand it back.
                 </>
               ) : null}
             </>
           ) : (
             <>
               This listener answers anyone who can reach the port. Setting a password arms it from
-              this response on — <b>no restart</b> — and this tab will ask you to sign in again with
-              the new one.
+              this response on — <b>no restart</b> — and this tab will sign in with it.
             </>
           )}
         </p>
@@ -198,7 +197,7 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
         {tooShort || mismatch ? (
           <p className="n pw-hint">
             {tooShort
-              ? `${MIN_LEN} characters is the floor this route accepts — a shorter one is a mistake on a listener that can be bound to every interface.`
+              ? `The route refuses anything under ${MIN_LEN} characters — the listener can be bound to every interface.`
               : "The two do not match yet."}
           </p>
         ) : null}
@@ -209,9 +208,9 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
 
         {open ? (
           <p className="n pw-where">
-            Writes <code>[web] admin_password_hash</code> — the Argon2id hash, never the password —
-            through the same write path as every other config edit: a <code>.bak</code>, a{" "}
-            <code>0600</code> file, and a refusal that leaves the file byte-identical.
+            Writes the Argon2id hash to <code>[web] admin_password_hash</code> — never the
+            password — with the same <code>.bak</code> and <code>0600</code> receipt as every edit; a
+            refusal leaves the file byte-identical.
           </p>
         ) : null}
       </div>

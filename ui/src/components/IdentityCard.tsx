@@ -134,9 +134,9 @@ function describe(res: IdentityWriteResult): Outcome {
  * schedule and is not one. Each cause is named, because "not armed" without a
  * reason is the same dead end as a blank cell. */
 function notArmedReason(monitor: boolean, fabric: boolean): string {
-  if (monitor) return "On in the file. Not armed: a monitor run never transmits.";
-  if (fabric) return "On in the file. Not armed: this radio in the fabric is not the one that slot schedules.";
-  return "On in the file. Not armed on this run.";
+  if (monitor) return "On in the file — a monitor run never transmits.";
+  if (fabric) return "On in the file — another board in the fabric owns this slot.";
+  return "On in the file — not armed on this run.";
 }
 
 /** `0x78`, from the number the API answers (`120`). */
@@ -277,8 +277,8 @@ export function IdentityCard({
         <details className="inline-help ident-help">
           <summary>How this works</summary>
           <p className="n">
-            Both are config: enabling one edits the file and takes effect at the next restart. The
-            timers and node ids are this run&rsquo;s own.
+            Enabling an air writes the file — it takes effect at the next restart. The timers
+            and node ids are this run&rsquo;s own.
           </p>
         </details>
       </div>
@@ -331,7 +331,7 @@ export function IdentityCard({
                 <p className="muted-note">
                   {deviceName
                     ? "Starts from [device] name — edit it if the on-air name should differ."
-                    : "No [device] name to start from — type the name peers will see."}
+                    : "No [device] name — type the name peers will see."}
                   {" "}MeshCore drops a nameless advert, so the server refuses one.
                 </p>
                 {nameProblem ? <p className="muted-note">Name: {nameProblem}.</p> : null}
@@ -607,7 +607,7 @@ function Half({
 
       {!side ? (
         <p className="muted-note">
-          This run reports the file only, so there is no node id or timer to show yet.
+          file only — no node id or timer yet.
         </p>
       ) : enabled && !armed ? (
         <p className="muted-note">{notArmedReason(monitor, fabric)}</p>
@@ -707,8 +707,8 @@ function Half({
 
       {slotMoved ? (
         <p className="muted-note">
-          The file now names <code>slot = "{ownSlot}"</code>, but this run leaves on{" "}
-          <b>{slot}</b>: a pending write, armed at the next start.
+          The file names <code>slot = "{ownSlot}"</code>, but this run leaves on{" "}
+          <b>{slot}</b> — a pending write, armed at the next start.
         </p>
       ) : null}
 
@@ -763,7 +763,7 @@ function Half({
                 ) : (
                   // The row exists; only its hash is unavailable, which is a
                   // different fact from having no row at all.
-                  <span className="ident-absent"> — no hash until the channel key decodes</span>
+                  <span className="ident-absent"> — no hash until the key decodes</span>
                 )}
               </>
             )}
@@ -773,7 +773,7 @@ function Half({
             {mcFile ? (
               <>
                 <span className="mono">{mcFile.type}</span>
-                <span className="ident-absent"> — MeshCore calls this a type, not a role</span>
+                <span className="ident-absent"> — a type, not a role</span>
               </>
             ) : (
               // `effective.mc_advertise` is an object on every daemon that knows the
@@ -795,7 +795,7 @@ function Half({
               // carry the spelling, so show what there is instead of nothing.
               <>
                 <b>role {side.role}</b>
-                <span className="ident-absent"> — the run reports the number, not the name</span>
+                <span className="ident-absent"> — reports the number, not the name</span>
               </>
             ) : (
               <span className="ident-absent">not known yet</span>
@@ -827,7 +827,7 @@ function Half({
               why={
                 monitor
                   ? "a monitor run never transmits — switch to relaying first"
-                  : "not armed in this run (for example, this radio's slots belong to another board in a fabric)"
+                  : "not armed in this run — e.g. another board in the fabric owns its slots"
               }
               reload={reload}
             />

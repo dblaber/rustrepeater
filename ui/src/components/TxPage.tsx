@@ -214,62 +214,17 @@ export function TxPage() {
       }
     : null;
 
-  /** One disclosure body, four true answers — because the two airframes'
-   *  published keys do different things and the file changes both.
-   *
-   *  Meshtastic's *unnamed* default (PSK #1, hash `02`) is a fallback tried
-   *  against any hash no row covers, so it is never a transmit row and the
-   *  named `LongFast` (`08`) is the only published key a send leaves under.
-   *  MeshCore's `Public` (`11`) is not a fallback at all: its hash derives from
-   *  the key alone, so it is one addressable channel like any other, and while
-   *  the file names no `[[mc_channels]]` row it holds the transmit default. */
-  const pubNote = () => {
-    const builtIn = rows.find((r) => r.builtin);
-    if (protocol === "meshcore") {
-      if (!builtIn) {
-        return (
-          <>
-            Your file already has a <code>[[mc_channels]]</code> row whose secret <i>is</i>
-            MeshCore's published group key, so that row is the public channel under your own name.
-          </>
-        );
-      }
-      return (
-        <>
-          <b>Public</b> (<code>0x11</code>) is the group channel every MeshCore client ships. A
-          MeshCore hash derives from the key alone, so there is no "any hash" fallback on this
-          airframe — it is one addressable channel, and{" "}
-          {builtIn.is_tx_default
-            ? "your file names no [[mc_channels]] row, so it is what a MeshCore send signs with."
-            : "your [[mc_channels]] rows hold the transmit default; pick Public above to send on " +
-              "it anyway."}
-        </>
-      );
-    }
-    if (builtIn) {
-      return (
-        <>
-          <b>LongFast</b> (PSK #1, <code>0x08</code>) is firmware's public channel and the only
-          published key this radio may transmit under on this airframe. The unnamed default channel
-          (<code>0x02</code>) stays <b>RX only</b>.
-        </>
-      );
-    }
-    if (effective.data?.default_channel?.meshtastic?.name === "LongFast") {
-      return (
-        <>
-          Your <code>[channel]</code> already is firmware's LongFast (<code>0x08</code>), so it is
-          the row above. The unnamed default channel (<code>0x02</code>) stays <b>RX only</b>.
-        </>
-      );
-    }
-    return (
-      <>
-        Published default keys are armed for <b>RX only</b> on this airframe. A send never leaves
-        under a key this daemon did not hold.
-      </>
-    );
-  };
+  /** One disclosure for both airframes, covering the built-in rows:
+   * LongFast is TX-capable, the unnamed default is RX-only, and MeshCore's
+   * Public is one addressable channel. */
+  const pubNote = (
+    <>
+      Meshtastic&rsquo;s built-in <b>LongFast</b> (<code>0x08</code>) is TX-capable; the unnamed
+      default (<code>0x02</code>) stays <b>RX only</b>. MeshCore&rsquo;s built-in <b>Public</b>{" "}
+      (<code>0x11</code>) is one addressable channel — with no <code>[[mc_channels]]</code> row it
+      is the transmit default.
+    </>
+  );
 
   const txTotal = (status?.slots ?? []).reduce((n, s) => n + s.tx, 0);
 
@@ -461,9 +416,7 @@ export function TxPage() {
         {monitor ? (
           <div className="notice warn" style={{ marginTop: 12 }}>
             <Radio size={16} />
-            <span>
-              <b>RX only</b> — the server refuses sends with <code>409</code>. Switch to relaying in the Run card (More ▸ Run on a phone).
-            </span>
+            <span><b>RX only</b> — sends are refused (<code>409</code>); switch to relaying in the Run card.</span>
           </div>
         ) : null}
 
@@ -506,17 +459,11 @@ export function TxPage() {
                 </dd>
               </dl>
               {receipt.got === null ? (
-                <p className="n">
-                  The reply carried no channel: the running loop holds an empty armed table for this
-                  protocol, so any named row would have been refused.
-                </p>
+                <p className="n">The running loop holds no armed row for this protocol — the reply names no channel.</p>
               ) : !receipt.agreed ? (
-                <p className="n">
-                  A channel write edits the file, not the run — until a restart the loop can hold a
-                  row the page has not seen. The frame leaves under the hash the reply names.
-                </p>
+                <p className="n">A channel write edits the file, not the run — the loop can hold a row this page has not seen until restart.</p>
               ) : null}
-              <p className="n">Queued is not sent yet: the queue drains between dwells, and TX flashes in the console when it does.</p>
+              <p className="n">Queued is not sent yet.</p>
             </div>
           </div>
         ) : null}
@@ -545,21 +492,12 @@ export function TxPage() {
             </div>
           </div>
         </div>
-
-        {/* The disclosure sits at the card's foot, after the act it qualifies:
-            between the channel row and Transmit it split the form from the
-            button that submits it, and the reader who wants it is reading. */}
-        {/* One disclosure, two airframes, because the two rules genuinely
-            differ. Meshtastic's unnamed default (0x02) is a fallback tried
-            against any unclaimed hash and therefore never a transmit row;
-            MeshCore's `Public` (0x11) is one channel whose hash comes from the
-            key alone, so it is listed above like any other row — and with no
-            `[[mc_channels]]` in the file it is the transmit default. */}
+        {/* The disclosure sits at the card's foot, after the act it qualifies: between the channel row and Transmit it split the form from the button that submits it, and the reader who wants it is reading. */}
         {effective.data?.default_channel?.armed ? (
           <details className="inline-help txp-help">
             <summary>About the published default channel</summary>
             <p className="n">
-              {pubNote()}
+              {pubNote}
             </p>
           </details>
         ) : null}

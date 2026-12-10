@@ -69,6 +69,13 @@ function trim(n: number): string {
   return String(Math.round(n * 10) / 10);
 }
 
+/** A millisecond figure the daemon computed as a float (a CAD preamble is
+ * 131.1000010351562 ms in the JSON and 131.1 ms on the page). Same rounding as
+ * `trim`: a duration is a rounded thing, and a raw float reads as a bug. */
+export function msTrim(n: number | null | undefined): string | null {
+  return n == null ? null : String(Math.round(n * 10) / 10);
+}
+
 export function snrDba(snr4: number): string {
   return `${(snr4 / 4).toFixed(1)} dB`;
 }

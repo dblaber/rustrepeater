@@ -64,7 +64,8 @@ export function Dashboard() {
         title="Overview"
         summary={
           <>
-            {data.radio} · {data.mode === "survey" ? "scanning" : data.monitor ? "monitoring" : "relaying"} · up{" "}
+            {data.radio && data.radio.trim().length > 2 ? `${data.radio} · ` : ""}
+            {data.mode === "survey" ? "scanning" : data.monitor ? "monitoring" : "relaying"} · up{" "}
             {uptime(data.started, now)}
           </>
         }
@@ -95,7 +96,7 @@ export function Dashboard() {
           tone="teal"
           icon={<Radio size={13} />}
         />
-        <StatCard k="RX" v={formatNumber(stats.rx)} n={`${stats.mc_raw} MeshCore · ${Math.max(0, stats.rx - stats.mc_raw)} Meshtastic`} icon={<Antenna size={13} />} />
+        <StatCard k="RX" v={formatNumber(stats.rx)} n={stats.mc_raw + Math.max(0, stats.rx - stats.mc_raw) > 0 ? `${stats.mc_raw} MeshCore · ${Math.max(0, stats.rx - stats.mc_raw)} Meshtastic` : "nothing heard yet"} icon={<Antenna size={13} />} />
         {/* The number is frames *on air*; the caption is the rest of the funnel,
             because hearing 977 frames and transmitting 244 is the question the
             card has to answer without a terminal. A relay withdrawn because
@@ -105,7 +106,7 @@ export function Dashboard() {
         <StatCard
           k="TX"
           v={formatNumber(stats.relayed)}
-          n={`${stats.tx_err} failed · ${stats.relay_cancelled ?? 0} yielded to another node · ${stats.dup} duplicates · ${stats.skip} not ours to repeat`}
+          n={stats.tx_err + (stats.relay_cancelled ?? 0) + stats.dup + stats.skip > 0 ? `${stats.tx_err} failed · ${stats.relay_cancelled ?? 0} yielded to another node · ${stats.dup} duplicates · ${stats.skip} not ours to repeat` : "nothing on air yet"}
           tone="amber"
           icon={<ArrowDownUp size={13} />}
         />
@@ -220,7 +221,7 @@ function Policy({
               }
               note={
                 effective.scan === "cad"
-                  ? "a CAD hit arms the known-good RX path; a miss costs one probe"
+                  ? "CAD hit arms the RX path; a miss costs one probe"
                   : "each slot listens for its dwell in turn"
               }
             />
@@ -242,7 +243,7 @@ function Policy({
             <Fact
               k="RX window"
               v={effective.rx_timeout_s === 0 ? "continuous" : `${effective.rx_timeout_s} s per arm`}
-              note="the loop re-arms after each window expires"
+              note="re-arms after each window expires"
             />
             <Fact
               k="MeshCore relay"
@@ -257,8 +258,8 @@ function Policy({
                 relay?.enabled
                   ? relay.path_hash
                     ? `path stamp ${relay.path_hash} — peers resolve it to this node's id`
-                    : "no path stamp configured, so forwards are dropped"
-                  : "MeshCore frames are decoded and counted, never re-transmitted"
+                    : "no path stamp — forwards are dropped"
+                  : "decoded and counted, never re-transmitted"
               }
             />
             <Fact
@@ -271,9 +272,9 @@ function Policy({
               note={
                 advert?.enabled
                   ? advert.slot
-                    ? `from slot ${advert.slot} · the card above is the switch`
-                    : "from the first MeshCore slot in the plan · the card above is the switch"
-                  : "an un-advertised relay is counted by peers but never named"
+                    ? `from slot ${advert.slot}`
+                    : "first MeshCore slot in the plan"
+                  : "counted by peers but never named"
               }
             />
             <Fact
@@ -290,7 +291,7 @@ function Policy({
                       .join(", ")
                   : "none"
               }
-              note="a frame on any other channel hash is counted but not decrypted"
+              note="other channel hashes are counted, not decrypted"
             />
             {effective.fabric && effective.bridge ? (
               <Fact
@@ -334,7 +335,11 @@ function Policy({
             ) : null}
             <Fact
               k="Reachable at"
-              v={`${effective.web_listen ?? "no web listener"} · companion 127.0.0.1:${effective.server_port}`}
+              v={
+                effective.server_port === null
+                  ? (effective.web_listen ?? "no web listener")
+                  : `${effective.web_listen ?? "no web listener"} · companion 127.0.0.1:${effective.server_port}`
+              }
               note={`state ${effective.state_path}${
                 effective.monitor_only ? " · monitor run: every transmit is refused" : ""
               }`}
@@ -401,7 +406,7 @@ function roleSummary(eff: Effective): { v: string; note: string } {
   const pinned =
     eff.backoff_ms != null
       ? `relay delay pinned to ${eff.backoff_ms} ms`
-      : "rebroadcast delay drawn from the role's window and the SNR the frame arrived with";
+      : "rebroadcast delay from the role's window and the arrival SNR";
   const mt = eff.slots.filter((s) => s.role);
   if (mt.length === 0)
     return {
@@ -416,7 +421,7 @@ function roleSummary(eff: Effective): { v: string; note: string } {
     };
   return {
     v: `${plan} except ${differ.map((s) => `${s.name} ${s.role!.replace(/_/g, " ")}`).join(", ")}`,
-    note: `per-slot role is set on /slots · ${pinned}`,
+    note: `per-slot role set on /slots · ${pinned}`,
   };
 }
 

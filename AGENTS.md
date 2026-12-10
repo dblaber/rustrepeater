@@ -1078,6 +1078,34 @@ Three halves that must not drift apart, and one that cannot be merged:
   manifest is the only way to move it — not worth a second document for one
   splash screen).
 
+**The wording sweep landed 2026-12-09 (operator ask: "audit the entire UI,
+wording and sentences … nothing is wordy").** `docs/ui-audit.md` is the audit;
+the rules it settled are now the repo's copy contract, and `tools/ui-copy-lint.mjs`
+counts them (before: 5 page-footers / 37 strings over 25 words; after: 0 / 13):
+**one sentence per element** (head summary ≤12 words, tooltips ≤15);
+**a rule is stated once per page** (ChannelsPage said "a key is write-only" seven
+times, SlotsPage said "nothing is written until Apply" five — each now lives in
+one place, the sticky Apply bar carrying the slots one); **the page-footer
+reader-note paragraph is deleted** (it existed on five pages, ~35 sentences);
+**nulls are short chips** (`not measured`, `unknown`, `off`), a full sentence
+only where the user is blocked — with the two documented exceptions kept
+deliberate (IdentityCard's node-id absence line ≤10 words, ThemePicker's
+resolved word); **multi-term funnel captions zero-collapse** (the TX card
+printed `0 failed · 0 yielded to another node · 0 duplicates · 0 not ours to
+repeat` at zero; it now says `nothing on air yet`, and the full funnel appears
+only when a term is nonzero). The audit's two confirmed render bugs are fixed:
+`server_port: null` rendered **`127.0.0.1:null`** on /config (the row now
+omits the companion socket when there is none) — and the same null in the
+Overview's `Reachable at` row (`0.0.0.0:8099 · companion 127.0.0.1:null` →
+the companion clause is dropped) — and the CAD row printed
+**`131.1000010351562 ms`** (`format.ts::msTrim`). The radio-name rule: a
+nameless config's derived radio is `"a"`, which rendered as `a · relaying` in
+the Overview subtitle and as an `a · primary` chip on /slots; both omit the
+name at ≤2 chars. What must NOT change is the audit's *What works well*:
+daemon refusals shown verbatim, "written, not applied" semantics, honesty
+notes (silence-is-not-evidence once per page, names/positions are claims once,
+the OSM third-party-tiles line once on /map, `tried_default` ≠ "no armed key").
+
 Two more conventions this round settled, both learned from the operator reading the
 real screen at 900 px:
 - **A disclosure carries a word, never a lone glyph.** `.page-help`'s summary is a
@@ -2622,6 +2650,14 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   false dupe, not a false recompute) — all three now applied in the code, and a
   fourth, the audit's own gap-5 clause, which read firmware's RX-edge
   `hop_start == 0` nulling as a TX stamp rule.
+- `docs/ui-audit.md` (committed, 2026-12-09): the full UI/wording audit — every
+  user-facing string in `ui/src/` inventoried, all 11 routes rendered at
+  1440×900 and 390×844, two confirmed render bugs (null companion port,
+  unrounded CAD preamble float) and the sweep's copy rules: one sentence per
+  element, nulls as chips not sentences, no footer reader-notes, each rule
+  stated once per page, zero-collapsed captions. Read its *What works well*
+  before trimming anything — the verbatim-refusal and null-honesty invariants
+  there must not be weakened.
 - `tools/mc-advert-oracle/` (committed, our own C): compiles the ed25519 from
   `references/meshcore/lib/ed25519` at build time (nothing vendored) and asks the
   question our Rust tests cannot — does *MeshCore's* verifier accept the advert

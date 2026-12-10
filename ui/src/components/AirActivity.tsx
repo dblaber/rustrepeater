@@ -91,8 +91,7 @@ export function AirActivity() {
   const pad = TRAIL - trail.length;
   const staleNote = streaming
     ? ""
-    : `stream ${link} — no new events reaching this page, so the lamps stay dark`;
-  const litNote = `lit for ${LIT_S} s after a frame; this bench's air delivers one every 8-20 s`;
+    : `stream ${link} — no new events, lamps stay dark`;
 
   return (
     <section className="air-activity card" aria-label="Live activity">
@@ -107,7 +106,7 @@ export function AirActivity() {
             className={`air-led rx${lit(totals.lastRx) ? " hot" : ""}`}
             title={
               streaming
-                ? `rx-mt, rx-mc, dec-mt, dec-mc — a frame this radio heard. ${litNote}`
+                ? "rx-mt, rx-mc, dec-mt, dec-mc — frames heard, again on decrypt"
                 : `${link}: no frames reaching the page`
             }
           >
@@ -122,7 +121,7 @@ export function AirActivity() {
             className={`air-led tx${lit(totals.lastTx) ? " hot" : ""}`}
             title={
               streaming
-                ? `tx, mc-adv, nodeinfo, position — the frame left this radio (a decision to repeat is not yet that). ${litNote}`
+                ? "tx, mc-adv, nodeinfo, position — the frame left this radio"
                 : `${link}: no transmits reaching the page`
             }
           >
@@ -138,7 +137,7 @@ export function AirActivity() {
           <span>
             decoded <b>{formatNumber(totals.decoded)}</b>
           </span>
-          <span className="air-when" title="the last frame this page heard on any slot">
+          <span className="air-when" title="the last frame this page heard">
             last heard {relative(totals.lastRx, now)}
           </span>
           <span className="air-when" title="the last frame this radio put on the air">
@@ -150,10 +149,10 @@ export function AirActivity() {
         <span
           className="air-trail"
           role="img"
-          title={`the last ${TRAIL} frames since this page opened, newest at the right: a tall solid mark was heard, a short outlined one is ours`}
+          title={`last ${TRAIL} frames since this page opened — solid = heard, outlined = ours`}
           aria-label={`Air trace, newest at the right: ${
             trail.filter((m) => m === "rx").length
-          } heard and ${trail.filter((m) => m === "tx").length} sent, of the last ${TRAIL} frames.`}
+          } heard, ${trail.filter((m) => m === "tx").length} sent, of the last ${TRAIL} frames.`}
         >
           {Array.from({ length: TRAIL }, (_, i) => {
             const mark = i < pad ? null : trail[i - pad];
@@ -172,14 +171,14 @@ export function AirActivity() {
         <summary>About this card</summary>
         <div className="page-help-body">
           <p>
-            RX flashes on a frame the radio heard, again when one decrypts. TX flashes only on the{" "}
-            <code>on air</code> receipt and on an advert that left — a decision to repeat does not
-            light it. A lamp goes dark {LIT_S} s after its frame, so a quiet air reads quiet.
+            RX flashes when a frame is heard, again when it decrypts; TX flashes only when the{" "}
+            <code>on air</code> receipt and an advert leave — a decision to repeat does not light it.
+            A lamp goes dark {LIT_S} s after its frame, so a quiet air reads quiet.
           </p>
           <p>
-            Everything here is what this page watched since it opened; the cards above are the run&rsquo;s
-            totals, so they do not match. The noise rows are the daemon&rsquo;s own window over every
-            slot — a value it did not measure reads &ldquo;—&rdquo;, never 0 dBm.
+            Counts are this page&rsquo;s own, from when it opened — the cards above are the run&rsquo;s
+            totals. Noise rows are the daemon&rsquo;s window over every slot; an unmeasured value
+            reads &ldquo;—&rdquo;, never 0 dBm.
           </p>
         </div>
       </details>

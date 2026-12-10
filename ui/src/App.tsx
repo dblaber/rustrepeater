@@ -41,9 +41,8 @@ function AuthGate() {
         <img src="/favicon.svg" alt="" className="auth-logo" />
         <h1>Connect to rustrepeater</h1>
         <p className="n">
-          The daemon refused this page. Enter its <b>admin password</b> (user{" "}
-          <code>admin</code>). It lives in this tab only: close the tab and this
-          browser forgets it.
+          Enter the daemon's <b>admin password</b> (user <code>admin</code>). Held
+          in this tab only.
         </p>
         <form
           className="auth-form"
@@ -79,7 +78,7 @@ function AuthGate() {
                 setPassword("");
               }}
             >
-              Forget what this browser holds
+              Forget password
             </button>
           </div>
         ) : null}

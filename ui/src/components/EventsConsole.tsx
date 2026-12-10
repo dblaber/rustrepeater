@@ -97,9 +97,8 @@ export function EventsConsole() {
               restored tail is listed but never counted.
             </p>
             <p>
-              Scrolling up from the bottom parks the view; <em>Follow live</em> jumps back. Clear
-              hides the rows and restarts the strip's clock. Chip counts are rows in the list, not
-              the run's totals.
+              Scrolling up parks the view; <em>Follow live</em> jumps back. Clear hides the rows and
+              restarts the strip — chip counts are the current view, not the run's totals.
             </p>
           </>
         }
@@ -138,9 +137,9 @@ export function EventsConsole() {
             onClick={follow.toggle}
             title={
               follow.following
-                ? "The view is pinned to the newest event. Scroll up to read without being moved, or click to park it here."
+                ? "View pinned to the newest event — scroll up to park it, or click to park."
                 : missed > 0
-                  ? `${missed} event${missed === 1 ? "" : "s"} below the view — jump to the newest and follow it`
+                  ? `${missed} new event${missed === 1 ? "" : "s"} below — jump to the newest and follow`
                   : "Follow the newest event"
             }
           >
@@ -269,7 +268,7 @@ function ConsoleLive() {
         </span>
         <span className="live-seed">
           {history > 0
-            ? `${formatNumber(history)} earlier row${history === 1 ? "" : "s"} in the list are history, not counted`
+            ? `${formatNumber(history)} earlier row${history === 1 ? "" : "s"} in the list, not counted`
             : "no history in the list"}
         </span>
         <span className="live-last">
@@ -319,7 +318,7 @@ function ConsoleLive() {
             </>
           ) : (
             <div className="live-quiet">
-              No live rows yet — everything in the list below is history the daemon had already logged.
+              No live rows yet — the list below is history.
             </div>
           )}
         </div>

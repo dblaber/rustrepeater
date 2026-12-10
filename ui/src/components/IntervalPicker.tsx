@@ -204,27 +204,24 @@ export function IntervalPicker({
             <>Any value is accepted; the default is {period(default_s)}. </>
           ) : (
             <>
-              {period(min_s)} is the floor this route refuses anything under; the
-              default is {period(default_s)}.{" "}
+              {period(min_s)} is the floor this route refuses anything under; the default is{" "}
+              {period(default_s)}.{" "}
             </>
           )}
           {willRise ? (
             <>
-              This one is below the stationary floor, so it goes on air as{" "}
-              <b>{period(floor_s as number)}</b> — every receiver drops a repeated
-              fixed position, which is firmware&rsquo;s own raise, not a refusal.
+              Below the stationary floor — it goes on air as <b>{period(floor_s as number)}</b>.
+              Receivers drop a repeated fixed position; firmware&rsquo;s own raise, not a refusal.{" "}
             </>
           ) : (
-            <>
-              Writes <code>{table} interval_s</code>; it arms at the next restart.
-            </>
+            <>Writes <code>{table} interval_s</code>. </>
           )}
           {runningInterval != null &&
           fileInterval != null &&
           runningInterval !== fileInterval ? (
             <>
               {" "}
-              This run is on <b>{period(runningInterval)}</b> until then.
+              This run is on <b>{period(runningInterval)}</b>.
             </>
           ) : null}
         </p>
