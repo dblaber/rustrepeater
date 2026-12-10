@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Info, Radio, ScrollText, X } from "lucide-react";
+import { AlertTriangle, Radio, ScrollText, X } from "lucide-react";
 import { usePoll } from "../hooks/usePoll";
 import {
   getNodes,
@@ -86,10 +86,10 @@ function nameSourceText(source: string | null | undefined, node: string | undefi
   switch ((source ?? "").toLowerCase().replace(/[-_]/g, "")) {
     case "mtnodeinfo":
     case "meshtasticnodeinfo":
-      return `A Meshtastic NodeInfo packet on air named it${who}.`;
+      return `Named by a Meshtastic NodeInfo packet${who}.`;
     case "mcadvert":
     case "meshcoreadvert":
-      return `A MeshCore advert on air named it${who} — a claim that arrived with a signature we did not check.`;
+      return `Named by a MeshCore advert${who} — a signature we did not check.`;
     case "":
       return "No packet we have decoded has named this id.";
     default:
@@ -144,8 +144,8 @@ const mtRoleText = (role: number | null | undefined): string => {
   if (role === null) return "no role field in its last NodeInfo";
   const named = MT_ROLE_NAMES[role];
   return named
-    ? `role ${role} — ${named}, the name the daemon’s own reader gives that number`
-    : `role ${role} — a number with no name in this daemon’s table, printed as it arrived`;
+    ? `role ${role} — ${named}`
+    : `role ${role} — no name in this daemon’s table`;
 };
 
 /**
@@ -156,27 +156,23 @@ const mtRoleText = (role: number | null | undefined): string => {
 const hwModelText = (model: number | null | undefined): string => {
   if (model === undefined) return "no hardware model answered";
   if (model === null) return "no hardware model in its last NodeInfo";
-  return `hardware model field ${model} — the number the packet carried; nothing here names hardware models`;
+  return `hardware model ${model} — the number the packet carried; nothing here names hardware`;
 };
 
 /**
- * Why the `direct` verdict and "this node has been in range" are two sentences.
- * Printed wherever they sit near each other, because a reader who is not told
- * collapses them — the confusion the daemon's own field documentation warns
- * about.
+ * The `direct` verdict and "last heard directly" are two sentences: one is the
+ * daemon's call about the last frame, the other is the separate fact of when a
+ * node was last heard with no relay in front of it.
  */
 const DIRECT_VS_EVER =
-  "“Direct” is the daemon’s verdict about the last frame only. “Last heard directly” is the separate fact of when this node was last heard with no relay in front of it: a node that is usually in range and is not now is not the same node as one only ever heard through somebody else.";
-
-const CLAIM_NOTE =
-  "A name, a position, a hardware model and a role field are all things a sender said about itself. None of them is verified here, and none of them is derived here: the page prints the value the packet carried.";
+  "“Direct” is the daemon’s call on the last frame only — “last heard directly” is the separate fact of the last zero-relay hear.";
 
 /**
  * What the relay table is, and what it is not. A byte matching the end of a node
  * id is a claim about a header field, not a proof of who forwarded what.
  */
 const RELAY_NOTE =
-  "This is who has been repeating in front of this antenna. It is not a route: a byte matching a node id says a flood path carried that byte, not that the node it matches forwarded anything.";
+  "Who repeats in front of this antenna — not a route: a byte match says a flood path carried it, not that the matched node forwarded it.";
 
 /* ------------------------------------------------------------------ formatting --- */
 
@@ -206,38 +202,37 @@ interface Sort {
   directFirst: boolean;
 }
 
-/** Label, plus the order and tie-break the page then prints in its subtitle — a
- *  table whose order is invisible reads as arbitrary. */
+/** Label, plus the short order the page prints in its subtitle. */
 const SORTS: Array<{ key: SortKey; label: string; order: string }> = [
   {
     key: "last_seen",
     label: "Recently heard",
-    order: "newest hear first, most hearings as the tie-break",
+    order: "Newest hear first",
   },
   {
     key: "direct_seen",
     label: "Recently direct",
-    order: "newest direct hear first, never-direct last",
+    order: "Newest direct first",
   },
   {
     key: "snr",
     label: "Best SNR",
-    order: "strongest signal-to-noise first, heard as the tie-break",
+    order: "Best SNR first",
   },
   {
     key: "rssi",
     label: "Strongest RSSI",
-    order: "loudest last frame first, heard as the tie-break",
+    order: "Strongest RSSI first",
   },
   {
     key: "heard",
     label: "Most heard",
-    order: "most frames first, newest hear as the tie-break",
+    order: "Most heard first",
   },
   {
     key: "name",
     label: "Name",
-    order: "alphabetically, unnamed nodes after the named ones, newest hear as the tie-break",
+    order: "Alphabetical",
   },
 ];
 
@@ -297,7 +292,7 @@ function directVerdict(n: NodeInfo): {
       word: "not answered",
       tone: "unknown",
       mark: "—",
-      title: "This daemon did not answer `direct`: it predates the field, so nothing is known.",
+      title: "This daemon did not answer `direct` — nothing is known.",
     };
   }
   if (n.hops === null || n.hops === undefined) {
@@ -305,7 +300,7 @@ function directVerdict(n: NodeInfo): {
       word: "unknown",
       tone: "unknown",
       mark: "?",
-      title: "No frame from this node carried a hop count we could read, so there is no verdict to report.",
+      title: "No frame from this node carried a readable hop count — no verdict.",
     };
   }
   return n.direct
@@ -313,13 +308,13 @@ function directVerdict(n: NodeInfo): {
         word: "direct",
         tone: "direct",
         mark: "●",
-        title: "The last frame from this node arrived with no relay in front of it.",
+        title: "The last frame arrived with no relay in front of it.",
       }
     : {
         word: "relayed",
         tone: "relayed",
         mark: "◇",
-        title: "The last frame from this node arrived as somebody else’s copy.",
+        title: "The last frame arrived as somebody else’s copy.",
       };
 }
 
@@ -338,7 +333,7 @@ function hopsText(hops: number | null | undefined): string {
  */
 function matchedText(matched: Candidate["matched"]): string {
   if (typeof matched !== "string") {
-    return "matched in a way this page has no word for, so the daemon’s answer is printed rather than guessed at";
+    return "no word for this match — the daemon’s answer, printed";
   }
   switch (matched.toLowerCase().replace(/[^a-z]/g, "")) {
     case "prefix":
@@ -377,10 +372,10 @@ function noCandidateText(protocol: string): string {
 function positionsNote(protocol: string): string {
   const base = "0 is the entry nearest the origin";
   if (protocol === PROTO_MC) {
-    return `${base} — a MeshCore flood path gives us every entry`;
+    return `${base} — every entry given`;
   }
   if (protocol === PROTO_MT) {
-    return `${base} — a Meshtastic header names only the last entry, at position hops − 1`;
+    return `${base} — only the last entry, at hops − 1`;
   }
   return base;
 }
@@ -403,7 +398,7 @@ function viewerFor(n: NodeInfo, which: "name" | "last"): ViewerTarget | null {
       (which === "name"
         ? "the frame this node’s name arrived in"
         : "the last frame heard from this node") +
-      (ref.decoded ? "" : " · not decrypted: the bytes are there, the payload is not"),
+      (ref.decoded ? "" : " · not decrypted"),
   };
 }
 
@@ -555,15 +550,8 @@ export function NodesPage() {
     <>
       <PageTitle
         title="Nodes"
-        summary={
-          <>
-            {d?.direct_rule ?? "The daemon has not answered the rule this list was taken under."}
-            {" — "}
-            ordered {order}
-            {sort.directFirst ? ", direct nodes first" : ""}.
-          </>
-        }
-        help="A name is what a sender said about itself; the frame it arrived in is named on the node."
+        summary={`${order}${sort.directFirst ? " · direct first" : ""}`}
+        help="Positions, names and hardware models are claims a sender made in a packet — never verified here."
       >
         <span className="nd-live" role="status">
           <span className="nd-live-dot" />
@@ -587,7 +575,7 @@ export function NodesPage() {
             <select
               value={airframe}
               onChange={(ev) => pickAirframe(ev.target.value as AirframeRule)}
-              title="Narrow the table to one protocol — the daemon applies it and reports the whole table's split beside it"
+              title="Narrow to one protocol — the daemon applies it"
             >
               {AIRFRAMES.map((a) => (
                 <option key={a.key} value={a.key}>
@@ -601,7 +589,7 @@ export function NodesPage() {
             <select
               value={rule}
               onChange={(ev) => pickRule(ev.target.value as DirectRule)}
-              title="Which nodes to ask the daemon for — it applies the rule and says so in the subtitle"
+              title="Which nodes to ask the daemon for"
             >
               {RULES.map((r) => (
                 <option key={r.key} value={r.key} title={r.blurb}>
@@ -633,21 +621,21 @@ export function NodesPage() {
               <>
                 <span
                   className="badge teal mono"
-                  title="count is the rows this answer carries; total is how many rows the daemon's rule matched before the cap"
+                  title="Rows this answer carries · total is what the rule matched"
                 >
                   {count(d.count)} of {count(d.total)} nodes, rule {shownRule.key}
                 </span>
                 {d.by_airframe ? (
                   <span
                     className="badge dim mono"
-                    title="the whole table split by airframe — this count never filters, whatever the dropdowns say"
+                    title="Whole table by airframe — not filtered by the dropdowns"
                   >
                     table {formatNumber(d.by_airframe.meshtastic)} MT · {formatNumber(d.by_airframe.meshcore)} MC
                   </span>
                 ) : null}
                 <span
                   className="badge dim mono"
-                  title="known is the whole neighbour table this run has built, whatever rule the rows below were filtered by"
+                  title="Whole neighbour table this run has built"
                 >
                   {count(d.known)} known
                 </span>
@@ -668,16 +656,14 @@ export function NodesPage() {
         </div>
 
         <p className="n nd-note">
-          Asking the daemon for <b>{shownRule.blurb}</b>
+          Asking for <b>{shownRule.blurb}</b>
           {airframe !== "all" ? (
             <>
               {" · "}
               <b>{d?.airframe_rule ?? (airframe === "meshtastic" ? "Meshtastic rows only" : "MeshCore rows only")}</b>
             </>
           ) : null}
-          . Both filters are the daemon&rsquo;s, not this page&rsquo;s: the route applies them and
-          answers with these rows, so nothing is hidden from the table by a test written in the
-          browser.
+          — both filters are the daemon&rsquo;s; these rows are its answer.
         </p>
 
         {d?.truncated ? (
@@ -688,8 +674,8 @@ export function NodesPage() {
                 The daemon answered {count(d.count)} of the {count(d.total)} nodes its rule matched.
               </strong>
               <p className="n">
-                The answer is capped, so a node missing from this table may simply be past the cap
-                rather than unheard. Every tally above counts the rows shown, not the air.
+                The answer is capped — a missing node may be past the cap, not unheard. Tallies
+                count rows shown.
               </p>
             </div>
           </div>
@@ -697,8 +683,7 @@ export function NodesPage() {
 
         {sort.directFirst && d && table.length > 0 && directCount === 0 ? (
           <p className="n nd-note">
-            Direct first is on and no row here reads direct, so the order below is the
-            sort&rsquo;s alone. The daemon&rsquo;s rule for these rows: {d.direct_rule}
+            Direct first is on but no row here reads direct — the order is the sort&rsquo;s alone.
           </p>
         ) : null}
 
@@ -706,16 +691,15 @@ export function NodesPage() {
           <summary>How to read these rows</summary>
           <div className="page-help-body">
             <p>
-              <b>Direct</b> is the daemon&rsquo;s verdict on a node&rsquo;s <em>last</em> frame: a
-              Meshtastic header whose <em>hop_limit</em> had not moved from <em>hop_start</em>, or a
+              <b>Direct</b> is the daemon&rsquo;s verdict on a node&rsquo;s <em>last</em> frame — a
+              Meshtastic header whose <em>hop_limit</em> never moved from <em>hop_start</em>, or a
               MeshCore advert with an empty flood path. Every other row is a repeater&rsquo;s copy,
-              so its RSSI describes the repeater. {DIRECT_VS_EVER}
+              so its RSSI describes the repeater.
             </p>
-            <p>{CLAIM_NOTE}</p>
+            <p>{DIRECT_VS_EVER}</p>
             <p>
-              Every number is the daemon&rsquo;s: <code>GET /api/nodes</code> answers rows already
-              sorted with its own verdicts and counters, and the rule sentence above is{" "}
-              <code>direct_rule</code> quoted.
+              Every number is the daemon&rsquo;s — <code>GET /api/nodes</code> answers rows already
+              sorted, with its own verdicts and counters. Nothing here re-derives one.
             </p>
           </div>
         </details>
@@ -727,11 +711,13 @@ export function NodesPage() {
             <div className="big">◎</div>
             Nothing matches this rule.
             <p className="n">
-              {d
-                ? `In the daemon’s words, these rows are ${d.direct_rule}. `
-                : "The daemon has not answered this table yet. "}
-              Before concluding the air is silent, ask for <b>All nodes</b> — and remember silence
-              on one side of a link is not evidence.
+              {d ? (
+                <>
+                  Ask for <b>All nodes</b> — silence on one side of a link is not evidence.
+                </>
+              ) : (
+                "The daemon has not answered this table yet."
+              )}
             </p>
           </div>
         ) : (
@@ -768,13 +754,12 @@ export function NodesPage() {
           Relay bytes
         </h2>
         <p className="n">
-          Relay bytes this run has seen, with the ids they match — leading byte for MeshCore,
-          low byte for Meshtastic. {RELAY_NOTE}
+          Relay bytes this run has seen — leading byte for MeshCore, low byte for Meshtastic.{" "}
+          {RELAY_NOTE}
         </p>
         {relays.length === 0 ? (
           <p className="n nd-note">
-            {d?.relays_note ??
-              "The daemon answered no relay table and no sentence explaining it, so nothing is claimed here."}
+            {d?.relays_note ?? "The daemon answered no relay table — nothing is claimed here."}
           </p>
         ) : (
           <div className="table-wrap">
@@ -799,14 +784,6 @@ export function NodesPage() {
           </div>
         )}
       </div>
-
-      <footer className="page-foot">
-        <Info size={13} />
-        <span>
-          A node is something this radio heard, not a device it spoke to — names are claims from
-          packets {d ? `· the daemon’s rule for these rows: ${d.direct_rule}` : ""}
-        </span>
-      </footer>
 
       {detail ? (
         <NodeDetailDialog
@@ -1088,7 +1065,6 @@ function NodeDetailDialog({
                 ? `position ${pos.text} — stated in a packet, not measured here (the packet carried ${pos.raw})`
                 : "that node has stated no position",
             ]}
-            foot={CLAIM_NOTE}
           />
 
           <Fact
@@ -1107,16 +1083,13 @@ function NodeDetailDialog({
                 ? `relay bytes its frames have carried, in the order first seen: ${via.map(byteHex).join(" ")}`
                 : "no relay byte has ever been seen in front of this node’s frames",
             ]}
-            foot={DIRECT_VS_EVER}
           />
 
           <Fact
             label="Levels and times"
             lines={[
               n.rssi === null || n.rssi === undefined
-                ? "no RSSI on this row — the daemon keeps no level rather than record a failed " +
-                  "packet-status read as 0 dBm, and a failed read never replaces a level it did " +
-                  "read, so an absent one is not a level of zero"
+                ? "No RSSI — an absent read stays absent, never 0 dBm"
                 : `RSSI ${rssiDba(n.rssi)} on the last frame only`,
               `last-frame SNR ${level(n.snr_last4, snrDba)}`,
               `best SNR ever heard from it ${level(n.snr4, snrDba)}`,
@@ -1133,8 +1106,8 @@ function NodeDetailDialog({
             <PacketLink which="name" n={n} now={now} onOpen={onOpenPacket} />
             <PacketLink which="last" n={n} now={now} onOpen={onOpenPacket} />
             <p className="n">
-              A frame marked <b>not decrypted</b> opened no armed key: its bytes are on air and are
-              in the viewer, but its payload was not read, so nothing inside it is known.
+              A frame marked <b>not decrypted</b> opened no armed key — its bytes are on air and in
+              the viewer, but its payload was not read.
             </p>
           </section>
         </div>
@@ -1143,7 +1116,7 @@ function NodeDetailDialog({
   );
 }
 
-function Fact({ label, lines, foot }: { label: string; lines: string[]; foot?: string }) {
+function Fact({ label, lines }: { label: string; lines: string[] }) {
   return (
     <section className="nd-fact">
       <h3 className="nd-title">{label}</h3>
@@ -1152,7 +1125,6 @@ function Fact({ label, lines, foot }: { label: string; lines: string[]; foot?: s
           <li key={i}>{l}</li>
         ))}
       </ul>
-      {foot ? <p className="n">{foot}</p> : null}
     </section>
   );
 }

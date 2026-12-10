@@ -210,7 +210,7 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
         : row.protocol === "meshcore" && unicast
           ? `unicast ${unicast} (hashes, not addresses)`
           : row.protocol === "meshcore"
-            ? "MeshCore group frame — no sender identity in this frame type"
+            ? "MeshCore group frame — no sender identity"
             : (row.from ?? row.id ?? "no sender address");
   // Position as the wire counts it. A Meshtastic header counts `hop_limit`
   // down from `hop_start`, so the row's `hops` is the *remaining* ttl budget
@@ -301,6 +301,7 @@ function Interpretation({ row }: { row: PacketDetail }) {
   return (
     <section className="pv-block">
       <h3 className="section-title">Interpretation</h3>
+      <p className="n">The daemon&rsquo;s reading — never re-decoded here.</p>
       <p className="pv-summary">{view.summary ?? "The daemon answered no summary for this frame."}</p>
       {caveats.length > 0 && (
         <ul className="pv-caveats">
@@ -316,8 +317,8 @@ function Interpretation({ row }: { row: PacketDetail }) {
         <Fields entries={rest} />
       ) : (
         <p className="n">
-          The daemon answered no fields beyond the summary for this frame — it is not a frame this
-          decoder interprets further, which is not the same as a frame it failed to read.
+          The daemon added no fields beyond the summary — not a failed read, just nothing further
+          to say.
         </p>
       )}
     </section>
@@ -442,8 +443,8 @@ function Bytes({
       </summary>
       {!row.raw_hex && !row.plain_hex && (
         <p className="n">
-          This run recorded no bytes for this frame. A row pushed by an older daemon, or a PHY
-          hearing with nothing behind the header, is what an absent buffer looks like here.
+          This run recorded no bytes — an older daemon, or a header-only hearing, leaves nothing
+          behind to show.
         </p>
       )}
       {row.raw_hex && (
@@ -451,7 +452,7 @@ function Bytes({
           <p className="pv-bytes-label">
             As the daemon recorded it ({row.raw_hex.length / 2} bytes)
             {row.protocol === "meshtastic"
-              ? " — for a Meshtastic frame this is the encrypted part, after the 16-byte radio header"
+              ? " — Meshtastic: the encrypted part, after the 16-byte radio header"
               : ""}
           </p>
           <pre className="pv-bytes">{hexLines(row.raw_hex)}</pre>
@@ -467,7 +468,7 @@ function Bytes({
       ) : (
         row.raw_hex && (
           <p className="n">
-            No plaintext: this frame was not decrypted, so there is nothing to show under it.
+            No plaintext — the frame was not decrypted.
           </p>
         )
       )}
