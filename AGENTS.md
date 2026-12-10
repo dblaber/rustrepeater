@@ -957,6 +957,19 @@ wildcard region — the first gate refused it too, which silently stopped
 relaying scoped clients' frames on air until it was corrected 2026-12-10.
 A specific scope is relayed only when the table names its **first** code;
 `codes[1]` is the sender's return-region hint and never gates a forward.
+**The MeshCore relay switch is a write, on `/config` (2026-12-10).**
+`POST /api/config/mc_relay {"enabled":bool}` moves that one key through the one
+write path and answers `restart_required`; `McRelayToggle.tsx` shows the **file**
+value (the armed run's value until restart is a badge away), so a page cannot
+present the armed value as the edit. The route refuses to arm a copy with no
+stamp: no `path_hash` plus an enabled `[mc_advertise]` writes `"auto"` beside the
+bit and says so in `warnings`, and a one-slot plan with `same_slot = false` gets a
+warning naming `same_slot` (the route never makes a direction decision).
+**Meshtastic has no per-protocol mute in this daemon**: `[relay] role` is
+`client`/`router`/`router_late`, and firmware's `CLIENT_MUTE` — confirmed at
+`FloodingRouter.cpp:169`, "does not rebroadcast" — is not ported. The only way to
+stop Meshtastic rebroadcast today is the whole-run `monitor` mode; adding a fourth
+role is a code change, not a GUI setting.
 **The published default keys are a separate read-only card**
 (`effective.default_channel`, from `config_api::default_channel_view`), because they
 are armed but not editable: it names each built-in RX row, the hash it answers,

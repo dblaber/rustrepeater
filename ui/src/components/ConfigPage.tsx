@@ -5,6 +5,7 @@ import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
 import { MqttPanel } from "./MqttPanel";
+import { McRelayToggle } from "./McRelayToggle";
 import { PageTitle } from "./PageTitle";
 import { freqMHz, msTrim } from "../format";
 import "../styles/config.css";
@@ -80,6 +81,9 @@ interface ConfigDoc {
     admin_password_env?: unknown;
     admin_password?: unknown;
   };
+  /** The file's own `[mc_relay]` block, as `/api/config` serves it redacted.
+   * Read for the switch's target value; the derived half is `effective`. */
+  mc_relay?: { enabled?: unknown };
 }
 
 function passwordSource(config: ConfigDoc | undefined): string | null {
@@ -183,6 +187,15 @@ export function ConfigPage() {
 
   const eff = data?.effective;
   if (!eff) return null;
+  // The switch's target is the **file's** value, not this run's: a write answers
+  // `restart_required`, so `eff.mc_relay.enabled` stays at the armed value until
+  // the next start — which is what the "restart to arm" badge contrasts.
+  const fileMcRelay = data?.source ? data.config?.mc_relay?.enabled === true : false;
+  const relayDetail = `${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${
+    eff.mc_relay.contention ? "on" : "off"
+  } · path ${eff.mc_relay.path_hash ?? "unset"} · scopes ${
+    eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "none"
+  }`;
 
   return (
     <>
@@ -248,11 +261,14 @@ export function ConfigPage() {
         <Row
           k="MeshCore relay"
           v={
-            eff.mc_relay.enabled
-              ? `on · ${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${eff.mc_relay.contention ? "on" : "off"} · path ${eff.mc_relay.path_hash ?? "unset"} · scopes ${eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "none"}`
-              : "off"
+            <McRelayToggle
+              armed={eff.mc_relay.enabled}
+              file={fileMcRelay}
+              hasFile={!!data?.source}
+              detail={relayDetail}
+              onWritten={refresh}
+            />
           }
-          mono
         />
         {/* All three scheduled broadcasts in one row, plus where they are
             actually written. These are the values this section always reports —

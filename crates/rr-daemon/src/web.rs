@@ -22,6 +22,7 @@ mod assets;
 mod channels_api;
 pub(crate) mod config_api;
 mod live;
+mod mc_relay_api;
 mod metrics_api;
 mod mqtt_api;
 mod noise_api;
@@ -134,6 +135,10 @@ pub const ROUTES: &[(&str, Method)] = &[
     // this route is peer-gated like the channel writer. No endpoint here serves
     // a credential — the file is the only place the password lands.
     ("/api/config/mqtt", Method::POST),
+    // The one bit that decides whether a heard MeshCore frame may leave at all.
+    // It carries no secret, so it is not gated; it writes one key and answers
+    // `restart_required` like every other file edit the scan loop arms later.
+    ("/api/config/mc_relay", Method::POST),
     // The credential itself. The one write here that takes effect without a
     // restart, because a password belongs to the listener and not to the scan
     // loop — and therefore the one write that has to check the password it is
@@ -401,6 +406,11 @@ pub fn router(api: Arc<Api>) -> Router {
         // this route is peer-gated like the channel writer. No endpoint here serves
         // a credential — the file is the only place the password lands.
         .route("/config/mqtt", post(mqtt_api::post_mqtt))
+        // MeshCore relay: one key, written through the same file path and
+        // validated by the same startup check. No secret in the body, so no
+        // peer gate: `key_edits` exists to keep a PSK/broker credential off a
+        // cleartext link, and this route carries neither.
+        .route("/config/mc_relay", post(mc_relay_api::post_mc_relay))
         .route_layer(auth);
     Router::new()
         .route("/", get(index))

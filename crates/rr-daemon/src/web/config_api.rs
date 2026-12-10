@@ -235,6 +235,27 @@ pub async fn get_config(State(api): State<Arc<Api>>) -> Response {
     .into_response()
 }
 
+/// One view of `[mc_relay]`. `/api/config` serves it and `POST /api/config/mc_relay`
+/// answers it, so the two can never describe the same table differently.
+pub(crate) fn mc_relay_view(rl: &crate::config::McRelay) -> Value {
+    json!({
+        "enabled": rl.enabled,
+        "same_slot": rl.same_slot,
+        "contention": rl.contention,
+        "max_hops": rl.max_hops,
+        "path_hash": rl.path_hash.as_deref().map(hex_or_auto),
+        // Gap 11: the scopes this node will forward. An *empty* list is a
+        // real answer (no scoped flood is relayed), so it is served as an
+        // empty array rather than hidden — a page that cannot see the table
+        // cannot tell "none declared" from "the field does not exist".
+        "transport_codes": rl
+            .transport_codes
+            .iter()
+            .map(|[hi, lo]| format!("{hi:#06x}:{lo:#06x}"))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// What the config *means* after derivation: dwell, preamble, sync word,
 /// coverage, the CAD plan, the duty budget, which channels are armed. The file
 /// says `sf = 7`; this says what the radio will be told.
@@ -488,23 +509,7 @@ pub fn summary(cfg: &Config) -> Value {
         "slots": slots,
         "channels": channels,
         "default_channel": default_channel,
-        "mc_relay": {
-            "enabled": cfg.mc_relay.enabled,
-            "same_slot": cfg.mc_relay.same_slot,
-            "contention": cfg.mc_relay.contention,
-            "max_hops": cfg.mc_relay.max_hops,
-            "path_hash": cfg.mc_relay.path_hash.as_deref().map(hex_or_auto),
-            // Gap 11: the scopes this node will forward. An *empty* list is a
-            // real answer (no scoped flood is relayed), so it is served as an
-            // empty array rather than hidden — a page that cannot see the table
-            // cannot tell "none declared" from "the field does not exist".
-            "transport_codes": cfg
-                .mc_relay
-                .transport_codes
-                .iter()
-                .map(|[hi, lo]| format!("{hi:#06x}:{lo:#06x}"))
-                .collect::<Vec<_>>(),
-        },
+        "mc_relay": mc_relay_view(&cfg.mc_relay),
         "mc_advertise": {
             "enabled": cfg.mc_advertise.enabled,
             "name": cfg.mc_advertise.name,

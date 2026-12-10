@@ -595,6 +595,11 @@ curl -s -u admin:oldpass -X POST localhost:8080/api/config/password \
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
      -d '{"enabled":true,"url":"mqtt://10.0.1.9:1883","meshtastic":{"topic_root":"msh/US/NY"}}' \
      | jq '.data | {changed, restart_required, effective}'
+
+# MeshCore relay on/off — the one bit that decides whether a heard MeshCore
+# frame may leave this radio (see *MeshCore relay* below).
+curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application/json' \
+     -d '{"enabled":true}' | jq '.data | {enabled, changed, restart_required, warnings}'
 ```
 
 * **Body** is raw TOML (`--data-binary @file.toml`) or `{"text": "<toml>"}`. A
@@ -726,6 +731,42 @@ not this endpoint's call.
   rewritten, but the diff is still against the **file on disk**, because that is
   what `apply` will overwrite: a stale buffer shows up as the change it would make
   to the file, not as a no-op.
+
+### MeshCore relay — `POST /api/config/mc_relay`
+
+```sh
+curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application/json' \
+     -d '{"enabled":true}'   # or {"enabled":false}
+```
+
+`[mc_relay] enabled` is the one bit that decides whether a MeshCore frame the scan
+loop heard may be forwarded. It is small and easy to get wrong silently: with
+`enabled = false` the loop returns before the relay decision is logged, so RX
+looks healthy (a decoded frame, a snoop row) and TX stays at zero with no refusal
+line to explain it — the dashboard's `/config` row is the switch.
+
+The body moves **only** `enabled`; `same_slot`, `contention`, `max_hops` and
+`transport_codes` stay as the file states them, and an unknown key is a 400, not
+ignored. The route is not gated by `[web] key_edits`: it carries no credential,
+and `new_toml`/`diff` go through the channel scrubber so a neighbouring PSK
+cannot leak through diff context.
+
+Two things are answered rather than assumed:
+
+* **A missing stamp.** A relayed copy must carry this node's flood-path hash. If
+  the file has no `path_hash` and arms `[mc_advertise]`, the same write puts
+  `path_hash = "auto"` beside the bit (the identity the engine can resolve it
+  from) and says so in `warnings`. A file with no enabled advert is refused by
+  the startup validator instead — 400 with `new_toml` and `diff`, file untouched.
+* **A one-radio plan.** `enabled = true` with `same_slot = false` has no egress
+  slot for a MeshCore forward. The route does not change that direction for the
+  operator; the answer carries a `warnings` line naming `same_slot`.
+
+Base, refusals and flags are the other config writers' rules: the file on disk is
+the base, a file that no longer parses is refused before any value rule, the
+candidate goes through `Config::validate`, and a no-op write moves no byte. The
+answer is `restart_required` — the scan loop arms the new bit at its next start;
+this run keeps relaying exactly as it did until then.
 
 ### Radio presets
 

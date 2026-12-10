@@ -99,3 +99,36 @@
   line-height: 1.5;
   color: var(--muted);
 }
+
+/* The MeshCore relay switch: this row's value is a control, so it stacks the
+   state word, the button and the derived detail instead of a run-on. */
+.mc-relay {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mc-relay-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mc-relay-detail {
+  color: var(--dim);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.mc-relay-note {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.mc-relay-note.ok { color: var(--ok-ink); }
+.mc-relay-note.err { color: var(--err-ink); }
+
+.mc-relay-warn { color: var(--warn-ink); }

@@ -1529,6 +1529,50 @@ export async function postMqtt(body: MqttWrite): Promise<MqttWriteResult> {
   return unwrap(parsed) as MqttWriteResult;
 }
 
+/** The body of `POST /api/config/mc_relay`: one bit, because the rest of the
+ * table (`same_slot`, `contention`, `max_hops`, `transport_codes`) is a file
+ * edit this route deliberately does not make. */
+export interface McRelayWrite {
+  enabled: boolean;
+}
+
+/** What `POST /api/config/mc_relay` did. */
+export interface McRelayWriteResult {
+  /** The value the file now carries. */
+  enabled: boolean;
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean | null;
+  /** The `[mc_relay]` table as the file holds it after the write — the same
+   * shape `GET /api/config` serves. */
+  mc_relay_file: {
+    enabled: boolean;
+    same_slot: boolean;
+    contention: boolean;
+    max_hops: number;
+    path_hash: string | null;
+    transport_codes: string[];
+  };
+  warnings?: string[];
+  note?: string;
+  new_toml?: string;
+  diff?: string;
+}
+
+/** `POST /api/config/mc_relay` — turn MeshCore relay on or off in the file.
+ * Answers `restart_required`; the running scan loop arms it on its next start. */
+export async function postMcRelay(
+  body: McRelayWrite,
+): Promise<McRelayWriteResult> {
+  const parsed = await raw("/api/config/mc_relay", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return unwrap(parsed) as McRelayWriteResult;
+}
+
 /* ------------------------------------------------------------------ noise --- */
 
 /**

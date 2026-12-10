@@ -813,6 +813,37 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}}),
         ),
         (
+            "/api/config/mc_relay",
+            json!({"post": {
+            "summary": "Turn MeshCore relay on or off — the one bit that lets a heard MeshCore frame leave this radio",
+            "description": "`[mc_relay] enabled` decides whether a MeshCore frame the scan loop heard may be forwarded. It is small and it is invisible when wrong: `enabled = false` returns before any relay decision is logged, so RX looks healthy (a decoded frame, a snoop row) and TX stays at zero with no refusal line. This route moves **one key**, `enabled`, and nothing else: `same_slot`, `contention`, `max_hops` and `transport_codes` stay exactly as the file states them. Two consequences are answered, not hidden. (a) If the body turns relay on and the file's `path_hash` is absent while `[mc_advertise]` is enabled, the route also writes `path_hash = \"auto\"` — the only stamp this node can derive — and says so in `warnings`; a file that does not arm an identity is refused by the startup validator instead, because `enabled = true` with no resolvable hash is exactly what `Config::validate` rejects. (b) A one-slot MeshCore plan with `same_slot = false` arms relay but has no egress slot; the answer carries a warning naming `same_slot`, because that direction is the operator's decision, not this route's. The base is the file on disk (not `api.running_text`), a file that no longer parses is refused before any value rule, and a candidate `Config::validate` refuses is a 400 that still carries `new_toml` and `diff` — the text to fix — leaving the file untouched. The write goes through the one write path (`.bak`, mode, one rename) and answers `restart_required`: a scan loop arms the new bit at its next start, while this run keeps relaying exactly as it did until then. Not gated by `[web] key_edits`: the body carries no credential or PSK, and `new_toml`/`diff` are scrubbed so the neighbouring `[channel]` key cannot leak through diff context.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "required": ["enabled"],
+                "additionalProperties": false,
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "True arms MeshCore relay on the next start; false turns it off. Unknown keys are refused, not ignored: `same_slot` and the rest are file edits."}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "enabled": {"type": "boolean", "description": "Echoed, so a client that sent no action can see what the file now says."},
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The config path, or null when nothing moved."},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "The `.bak` the one write path kept; null with no write."},
+                    "changed": {"type": "boolean", "description": "False when the file already said this: no write, no backup, no diff line."},
+                    "restart_required": {"type": "boolean", "examples": [true], "description": "The scan loop arms this on its next start; a no-op is false unless the file was already ahead of the run."},
+                    "matches_running": {"type": "boolean", "description": "Whether the file still says what the live run armed with. False is a pending restart."},
+                    "mc_relay_file": {"type": "object", "description": "The `[mc_relay]` table as the file now holds it — the same shape `GET /api/config` serves, including `transport_codes` as hex pairs (empty array, never absent)."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "What the edit wrote besides the bit: the `path_hash = \"auto\"` repair, a one-radio plan with no egress (`same_slot = false`), or a tightened file mode from the write path."},
+                    "note": {"type": "string", "description": "What happened next, in one line: a write is armed on restart; a no-op needs none."},
+                    "new_toml": {"type": "string", "description": "The candidate with every secret the document holds removed."},
+                    "diff": {"type": "string", "description": "Unified diff against the file on disk, scrubbed the same way."}
+                }})),
+                "400": {"description": "The body is not `{\"enabled\": bool}`, or the candidate `Config::validate` refuses — most often `enabled = true` with no resolvable `path_hash` and no enabled `[mc_advertise]` to derive one from. The answer carries `new_toml` and `diff` anyway and leaves the file untouched.", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "This run has no config file to write, or the file on disk no longer parses — answered before any value rule", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
             "/api/config/password",
             json!({"post": {
             "summary": "Change the admin password, and arm it in the running listener",
