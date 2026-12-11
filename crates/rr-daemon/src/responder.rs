@@ -246,6 +246,7 @@ pub(crate) fn offer(
         // not a Meshtastic relay we eavesdropped).
         hops: Some(hop),
         redraw: false,
+        tag: 0,
     });
     None
 }
@@ -353,6 +354,7 @@ pub(crate) fn offer_trace(
         snr4,
         hops: Some(h.hop_start),
         redraw: false,
+        tag: 0,
     });
     Some(())
 }

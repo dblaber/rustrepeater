@@ -41,6 +41,10 @@ pub struct Config {
     pub duty: Duty,
     #[serde(default)]
     pub relay: Relay,
+    /// Relay retries and overheard directed-packet stand-ins (`[retry]`).
+    /// Off by default — see [`Retry`].
+    #[serde(default)]
+    pub retry: Retry,
     /// Optional channel used by `tx-test` (kept in local, gitignored configs
     /// when it carries a PSK).
     #[serde(default)]
@@ -2364,6 +2368,99 @@ impl Default for Relay {
     }
 }
 
+/// Relay retries and overhear stand-ins (`[retry]`) — **opt-in, off by
+/// default**.
+///
+/// Ported from the reference firmware's flood-retry rule: a relayed frame is
+/// sent again after an echo window until a copy further along is heard (a
+/// downstream relay repeated it), or the attempts run out. Every retry is a
+/// transmit **attempt**, never a delivery, and the counters say so.
+///
+/// `mode = "off"` (the default) tracks nothing and changes no run's air
+/// behaviour: the whole table is inert until a mode is named.
+///
+/// **Deliberately absent** from this port (the reference has them; this
+/// daemon has no machinery for any of them): `direct` (directed retries —
+/// needs a next-hop table), `unicast` (unicast retries — same), `defer` /
+/// `defer_n` (leaving a flood to named relays), `detour` (rewriting a
+/// directed frame's path around a silent hop — the overhear stand-in covers
+/// the standing-in half), `until` / `alt` / `last` (named relays, alternate
+/// next hops, destination-as-next-hop), and the `echo` mode (the reference
+/// could not select it either: alone it gained nothing in simulation for more
+/// airtime).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Retry {
+    /// Delay/stop policy: `"off"` (default), `"keymind"`, `"heard"`,
+    /// `"backbone"` or `"auto"`. See [`crate::retry::RetryMode`] for what
+    /// each stops on; `"echo"` is refused (not selectable).
+    pub mode: String,
+    /// Attempts after the first send. Absent: 2 when the mode is on, 0 when
+    /// it is off. At most 15.
+    pub count: Option<u8>,
+    /// Most hops taken (ours included) for a frame to be retried; `255`
+    /// (the default) is any. `auto` tightens this itself for MeshCore
+    /// floods, which carry no hop budget.
+    pub path: u8,
+    /// Attempts for a frame every relaying neighbour already has (a leaf):
+    /// `255` (the default) gives it `count`, as KeymindCascade does; 1-15
+    /// arms the edge rule, which needs a client heard within `client_min`.
+    pub edge: u8,
+    /// Edge attempts only while a client was heard within this many minutes;
+    /// `360` (the default), 0 for always.
+    pub client_min: u16,
+    /// No retries while the relaying neighbours heard are at or above this
+    /// percent of their slow baseline (a ducting event); `0` (the default)
+    /// never stops.
+    pub duct: u8,
+    /// MeshCore: stand in at once for overheard **directed** packets that do
+    /// not name us, by a way known to work (a hash further down the path, a
+    /// proven link, or a learned route — never an invented one; `no_route`
+    /// is a counted outcome). Off by default. Needs a MeshCore slot and a
+    /// path hash to route by.
+    pub overhear: bool,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            mode: "off".into(),
+            count: None,
+            path: crate::retry::PATH_ANY,
+            edge: crate::retry::EDGE_OFF,
+            client_min: 360,
+            duct: 0,
+            overhear: false,
+        }
+    }
+}
+
+impl Retry {
+    /// The pure state machine's config. An absent `count` means 2 when the
+    /// mode is on and 0 when it is off; `validate` refuses a mode that does
+    /// not parse, so the expect here is the same contract `[relay] role`
+    /// makes.
+    pub fn config(&self) -> crate::retry::RetryConfig {
+        let mode = crate::retry::RetryMode::parse(&self.mode)
+            .expect("config::validate parses the retry mode");
+        crate::retry::RetryConfig {
+            mode,
+            count: self
+                .count
+                .unwrap_or(if mode == crate::retry::RetryMode::Off {
+                    0
+                } else {
+                    2
+                }),
+            path: self.path,
+            edge: self.edge,
+            client: self.client_min,
+            duct: self.duct,
+            overhear: self.overhear,
+        }
+    }
+}
+
 impl Duty {
     pub fn budget(&self) -> (Duration, u8) {
         (Duration::from_secs(self.window_s), self.budget_pct)
@@ -3031,6 +3128,62 @@ impl Config {
                 "[relay] lbt_force_ms must be > 0 (seconds of continuous busy before the \
                  transmit is forced; yayrf uses 4000)"
             );
+        }
+        // `[retry]`: every value refused here rather than clamped, because a
+        // silently-retuned retry policy is air behaviour the operator did not
+        // ask for. `mode = "off"` (the default) makes the rest inert.
+        {
+            let rt = &self.retry;
+            match rt.mode.as_str() {
+                "off" | "keymind" | "heard" | "backbone" | "auto" => {}
+                "echo" => anyhow::bail!(
+                    "[retry] mode \"echo\" is not selectable: the echo window alone (stopped \
+                     only by a copy with fewer hops left) gained nothing in simulation for \
+                     more airtime — want \"heard\" (any copy after our send stops it), \
+                     \"backbone\" (only a backbone neighbour's copy) or \"auto\""
+                ),
+                other => anyhow::bail!(
+                    "[retry] mode {other:?} unknown — want off | keymind | heard | backbone \
+                     | auto"
+                ),
+            }
+            if let Some(c) = rt.count {
+                anyhow::ensure!(
+                    c <= crate::retry::MAX_COUNT,
+                    "[retry] count {c} is above the maximum of {}",
+                    crate::retry::MAX_COUNT
+                );
+            }
+            if rt.edge != crate::retry::EDGE_OFF {
+                anyhow::ensure!(
+                    rt.edge <= crate::retry::MAX_COUNT,
+                    "[retry] edge {} is above the maximum of {} (or 255 for \"every frame \
+                     gets count\")",
+                    rt.edge,
+                    crate::retry::MAX_COUNT
+                );
+            }
+            if rt.overhear {
+                let mc_slots: Vec<&str> = self
+                    .scan_plan()
+                    .iter()
+                    .filter(|s| s.protocol == "meshcore")
+                    .map(|s| s.name.as_str())
+                    .collect();
+                anyhow::ensure!(
+                    !mc_slots.is_empty(),
+                    "[retry] overhear stands in for MeshCore directed packets, but no slot \
+                     has protocol = \"meshcore\": there would be no air to stand in on"
+                );
+                let hash = self.mc_relay.parsed_path_hash().is_some()
+                    || (self.mc_relay.path_hash_is_auto() && self.mc_advertise.enabled);
+                anyhow::ensure!(
+                    hash,
+                    "[retry] overhear routes a stand-in by our path hash, but none resolves: \
+                     set [mc_relay] path_hash (hex), or path_hash = \"auto\" with \
+                     [mc_advertise] enabled to take it from the identity"
+                );
+            }
         }
         // `[survey]` is checked whether or not this run ever enters the
         // survey mode: a table that parses but names an impossible frequency
@@ -3721,6 +3874,100 @@ path_hash = "0xa7c3f1"
         assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0xA7, 0xC3, 0xF1]));
         // Still off by default.
         assert!(!parse("").mc_relay.enabled);
+    }
+
+    /// `[retry]` defaults to off, and off means off: the resolved config has
+    /// no attempts, so no existing run's air behaviour changes. An enabled
+    /// mode with no `count` gets the documented default of 2.
+    #[test]
+    fn retry_defaults_to_off_and_resolves_count_by_mode() {
+        let rt = parse("").retry;
+        assert_eq!(rt.mode, "off");
+        assert_eq!(rt.path, crate::retry::PATH_ANY);
+        assert_eq!(rt.edge, crate::retry::EDGE_OFF);
+        assert_eq!(rt.client_min, 360);
+        assert_eq!(rt.duct, 0);
+        assert!(!rt.overhear);
+        let c = rt.config();
+        assert_eq!(c.mode, crate::retry::RetryMode::Off);
+        assert_eq!(c.count, 0, "off resolves to no attempts");
+        assert!(!c.eligible(1, 3), "and nothing is ever eligible");
+
+        let heard = parse("\n[retry]\nmode = \"heard\"\n").retry.config();
+        assert_eq!(
+            (heard.mode, heard.count),
+            (crate::retry::RetryMode::Heard, 2)
+        );
+        let off_explicit = parse("\n[retry]\nmode = \"off\"\ncount = 5\n")
+            .retry
+            .config();
+        assert_eq!(
+            off_explicit.count, 5,
+            "an explicit count is kept even when off"
+        );
+        assert!(!off_explicit.eligible(1, 3), "but the mode still gates it");
+    }
+
+    /// Unknown values are refused, not clamped — including `echo`, which the
+    /// reference could not select either.
+    #[test]
+    fn retry_refuses_unknown_modes_and_out_of_range_counts() {
+        for (extra, want) in [
+            ("\n[retry]\nmode = \"echo\"\n", "not selectable"),
+            ("\n[retry]\nmode = \"nonsense\"\n", "unknown"),
+            ("\n[retry]\ncount = 16\n", "maximum"),
+        ] {
+            let cfg: Config = toml::from_str(&format!("{BASE}{extra}")).expect("parses");
+            let err = cfg.validate().unwrap_err();
+            assert!(err.to_string().contains(want), "{extra} -> {err}");
+        }
+        // An edge above the maximum is refused; 255 (off) is not.
+        let cfg: Config =
+            toml::from_str(&format!("{BASE}\n[retry]\nmode = \"heard\"\nedge = 16\n"))
+                .expect("parses");
+        assert!(cfg.validate().unwrap_err().to_string().contains("edge"));
+        parse("\n[retry]\nmode = \"heard\"\nedge = 255\n");
+    }
+
+    /// Overhear stands in on MeshCore air: it needs a MeshCore slot and a
+    /// path hash to route by, and both refusals name the remedy.
+    #[test]
+    fn retry_overhear_needs_meshcore_air_and_a_path_hash() {
+        // No MeshCore slot (BASE is Meshtastic-only).
+        let cfg: Config =
+            toml::from_str(&format!("{BASE}\n[retry]\noverhear = true\n")).expect("parses");
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("meshcore"), "{err}");
+        // A MeshCore slot but no path hash.
+        let mc = |extra: &str| {
+            let text = format!(
+                r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[retry]
+overhear = true
+{extra}
+"#
+            );
+            let cfg: Config = toml::from_str(&text).expect("parses");
+            cfg.validate()
+        };
+        let err = mc("").unwrap_err();
+        assert!(err.to_string().contains("path hash"), "{err}");
+        // An explicit hash validates; so does "auto" with the identity armed.
+        mc("\n[mc_relay]\npath_hash = \"0x7d1b09\"\n").expect("validates");
+        mc("\n[mc_relay]\npath_hash = \"auto\"\n[mc_advertise]\nenabled = true\nname = \"x\"\n")
+            .expect("validates");
+        // "auto" without the identity is still no hash.
+        let err = mc("\n[mc_relay]\npath_hash = \"auto\"\n").unwrap_err();
+        assert!(err.to_string().contains("path hash"), "{err}");
     }
 
     /// When a forward goes on air is a repeater-timing question, not a latency

@@ -278,6 +278,37 @@ pub struct StatsView {
     pub budget_drops: u64,
     pub slot_switches: u64,
     pub neighbours: u64,
+    /// `[retry]`: relay retry attempts queued after a send. Every retry is a
+    /// transmit **attempt** waiting for a copy further along to prove the
+    /// first one was heard — never a delivery, and never counted as one.
+    pub retry_queued: u64,
+    /// `[retry]`: retry sends that reached the air (attempts after the
+    /// first).
+    pub retry_sent: u64,
+    /// `[retry]`: queued retry copies pulled out of the queue because a copy
+    /// further along (or a named relay's) was heard.
+    pub retry_cancelled: u64,
+    /// `[retry]`: tracked frames the stop rule ended — an echo or a named
+    /// relay's copy heard. `retry_cancelled` counts the subset that also
+    /// pulled a queued copy; the rest stopped before one was queued, or the
+    /// attempts ran out unheard (`exhausted` is inside the tracker).
+    pub retry_stopped: u64,
+    /// `[retry] overhear`: directed packets heard that we could stand in
+    /// for.
+    pub overhear_candidates: u64,
+    /// Of those, with no way known — a valid, counted outcome: a stand-in
+    /// is routed by a hash further down the path, a proven link or a learned
+    /// route, and the daemon does not invent one.
+    pub overhear_no_route: u64,
+    /// Stand-in sends queued.
+    pub overhear_queued: u64,
+    /// Stand-in sends that reached the air (attempts, never deliveries).
+    pub overhear_sent: u64,
+    /// Cancelled before sending: a copy further along was heard.
+    pub overhear_cancelled: u64,
+    /// Sent, and then a copy further along was heard: the packet may not
+    /// have needed us.
+    pub overhear_late: u64,
     /// Multi-radio fabric only: frames offered to the bridge, and shifts from
     /// another radio that this radio transmitted (or dropped for duty budget).
     pub bridge_offer: u64,

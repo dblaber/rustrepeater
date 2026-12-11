@@ -73,6 +73,15 @@ pub struct TxItem {
     ///   re-drawing it would silently retune a config whose whole point is a
     ///   deterministic delay.
     pub redraw: bool,
+
+    /// The retry/overhear tracker's tag for this item, `0` when it is not
+    /// tracked (every plain relay, every originated frame, every bridge
+    /// shift). A tracked item's tag lets an echo heard later, or a copy
+    /// further along, pull **this exact queued copy** out of the queue
+    /// (`cancel_relays` on the tag) without touching any other packet's
+    /// relay — the same job `mt_from`/`mt_id` do for the Meshtastic dupe
+    /// path, but keyed to one tracked frame rather than to a packet identity.
+    pub tag: u16,
 }
 
 #[derive(Debug)]
@@ -264,6 +273,7 @@ mod tests {
             snr4: None,
             hops: None,
             redraw: true,
+            tag: 0,
         }
     }
 
@@ -322,6 +332,7 @@ mod tests {
             snr4: None,
             hops: None,
             redraw: true,
+            tag: 0,
         });
         assert!(q.pop_ready(Instant::now()).is_none());
         assert!(q.pop_ready(later).is_some());
