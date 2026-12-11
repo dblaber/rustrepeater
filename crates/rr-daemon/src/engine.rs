@@ -24,7 +24,7 @@ use rr_meshtastic::{
 };
 use rr_sx1262::{
     is_rx_mode, CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
-    IRQ_HEADER_VALID, IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
+    IRQ_HEADER_VALID, IRQ_PREAMBLE_DETECT, IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
 };
 
 use crate::bridge::{mt_key, Proto};
@@ -263,6 +263,17 @@ fn rx_timeout_ms(cfg: &Config) -> u32 {
             .saturating_mul(1000)
             .min(u32::MAX as u64) as u32
     }
+}
+
+/// Wake mode: a frame heard on — or a transmit sent from — the wake slot
+/// extends the *woken* window, until which the slot is probed every
+/// `wake_active_ms` instead of `wake_probe_ms` (yayrf's `note_wake_rx`, which
+/// its `transmit_inner` also calls on a successful send: a reply is expected
+/// there). Each call restarts the timeout from now, so a quiet slot falls
+/// back to the idle cadence `wake_timeout_s` after its last frame.
+fn extend_wake(active_until: &mut Option<Instant>, timeout_s: u16) {
+    let until = Instant::now() + Duration::from_secs(u64::from(timeout_s));
+    *active_until = Some(active_until.map_or(until, |t| t.max(until)));
 }
 
 /// Does this error mean the **transport** itself is gone — the adapter was
@@ -1209,8 +1220,42 @@ pub fn relay_run_view(
     // inside the shortest preamble; `coverage` above describes the dwell it
     // replaces, this prints the cycle it gets instead.
     let cad_mode = multi && cfg.relay.scan == "cad";
+    // Wake-slot / idle-probe mode (yayrf's `wake.*`): a variant of the CAD
+    // scan with exactly two slots — the named slot is probed with one CAD per
+    // cadence while the *other* stays in continuous RX. `Config::validate`
+    // guarantees the shape (two slots, a name that resolves, `scan = "cad"`);
+    // the engine re-derives it here so a run that skipped validation degrades
+    // to the plain CAD scan instead of guessing at a split.
+    let wake_idx: Option<usize> = if cad_mode && plan.len() == 2 {
+        cfg.relay
+            .wake_slot
+            .as_deref()
+            .and_then(|n| cfg.slot_index_named(n))
+    } else {
+        None
+    };
+    let wake_mode = wake_idx.is_some();
+    let wake_idx = wake_idx.unwrap_or(0);
+    // The continuously received slot is the other one (exactly two slots when
+    // wake mode is on, so this cannot underflow).
+    let main_idx = 1 - wake_idx;
+    // The wake probe's CAD symbols: the per-SF default, not the planner's
+    // halved ones — wake mode has no round-robin cycle to fit, and a probe
+    // that runs alone can afford the more sensitive probe.
+    let wake_symbols = crate::cad::symbols_for(plan[wake_idx].sf);
     let cad_plan = crate::cad::plan(&plan);
-    if cad_mode {
+    if wake_mode {
+        println!(
+            "{}",
+            crate::cad::wake_report(
+                plan[main_idx],
+                plan[wake_idx],
+                cfg.relay.wake_probe_ms,
+                cfg.relay.wake_active_ms,
+                cfg.relay.wake_timeout_s,
+            )
+        );
+    } else if cad_mode {
         println!("{}", cad_plan.report());
         if !cad_plan.fits {
             eprintln!(
@@ -1221,10 +1266,12 @@ pub fn relay_run_view(
             );
         }
     }
-    let mut idx = 0usize;
+    let mut idx = if wake_mode { main_idx } else { 0usize };
     // Dwell mode keeps RX armed continuously; CAD mode is at standby between
-    // probes and only arms RX for a detected preamble.
-    let mut rx_armed = !cad_mode;
+    // probes and only arms RX for a detected preamble. Wake mode is the third
+    // shape: the main slot stays armed continuously while the wake slot is
+    // probed on a timer, so it arms like dwell.
+    let mut rx_armed = !(cad_mode && !wake_mode);
     // RX-arm bookkeeping for the mode check below: when the current window was
     // armed, when the chip's mode was last read, and how many consecutive reads
     // have said it is not in RX.
@@ -1256,6 +1303,15 @@ pub fn relay_run_view(
     // header window; set once per visit so the extension cannot loop.
     let mut cad_ext = false;
     let mut rx_deadline = Instant::now();
+    // Wake-mode state (yayrf's `idle_probe`): when the next probe of the wake
+    // slot is due, until which instant the slot counts as *woken* (probed at
+    // `wake_active_ms` instead of `wake_probe_ms` after a frame), the instant
+    // a deferred probe started waiting out an arriving main-slot frame, and
+    // the extra preamble airtime a detection's RX window has to wait out.
+    let mut wake_next = Instant::now() + Duration::from_millis(u64::from(cfg.relay.wake_probe_ms));
+    let mut wake_active_until: Option<Instant> = None;
+    let mut wake_deferred: Option<Instant> = None;
+    let mut wake_rx_extra_ms: u64 = 0;
     // The transport's own state (AGENTS fact 48): `lost` once a bus call
     // says the adapter is gone, and the loop's reopen bookkeeping while it
     // stays lost. The published half lives in `Shared` (every surface reads
@@ -1264,7 +1320,23 @@ pub fn relay_run_view(
     // command is the same loss as one inside the loop, and the run must not
     // die over it.
     let mut link = LinkState::new();
-    if cad_mode {
+    if wake_mode {
+        // Wake mode arms the *main* slot continuously — the same path the
+        // dwell scan uses, on the slot that is not the wake slot.
+        match apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms)
+            .context("enter main slot")
+        {
+            Ok(()) => rx_armed_at = Instant::now(),
+            Err(e) => {
+                // A loss at startup is the same loss as inside the loop:
+                // enter the loop in the lost state and let its top block
+                // reopen the adapter.
+                if !check_link(&mut link, shared, &e) {
+                    return Err(e);
+                }
+            }
+        }
+    } else if cad_mode {
         radio.standby_rc().ok();
     } else if multi {
         match apply_slot(&mut radio, rxen_pin, plan[0], rx_timeout_ms).context("enter slot 0") {
@@ -1293,9 +1365,16 @@ pub fn relay_run_view(
     let mut slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms());
     // After a transmit: dwell mode goes back to continuous RX, CAD mode goes
     // back to standby and lets the next iteration probe the slot with CAD —
-    // a reply is caught by that probe, not by sitting in RX.
+    // a reply is caught by that probe, not by sitting in RX. Wake mode goes
+    // back to the continuous *main* slot whichever slot the transmit left
+    // from (yayrf's `idle_probe` resumes `rx_on(&listen)` after every
+    // command): a reply on the wake slot is caught by the next probe within
+    // one cadence, and the TX paths extend the woken window themselves when
+    // the send left from the wake slot.
     let arm_after_tx = |radio: &mut rr_radio::Radio| -> bool {
-        if cad_mode {
+        if wake_mode {
+            apply_slot(radio, rxen_pin, plan[main_idx], rx_timeout_ms).is_ok()
+        } else if cad_mode {
             radio.standby_rc().ok();
             false
         } else {
@@ -1311,7 +1390,7 @@ pub fn relay_run_view(
     // does is ask for status, and on a quiet band the loop may not push views
     // for minutes. A dashboard should see the duty budget and the active slot
     // from the first request, not zeros until something is heard.
-    push_views(shared, &plan, &mut run, 0);
+    push_views(shared, &plan, &mut run, idx);
     // Set when a parked restart or scan request breaks the loop: the
     // cooperative exit below still runs (state flush, MQTT goodbye), and `main`
     // re-execs afterwards — as the same argv, or as the scan the request asked
@@ -1379,7 +1458,24 @@ pub fn relay_run_view(
                     // has no plan, no RX window and no slot. Any failure
                     // here keeps the link lost (the adapter went again, or
                     // the chip is wedged) and counts as an attempt.
-                    let armed = if cad_mode {
+                    let armed = if wake_mode {
+                        // Wake mode re-arms the way startup does: the main
+                        // slot, continuously.
+                        match apply_slot(&mut fresh, rxen_pin, plan[main_idx], rx_timeout_ms) {
+                            Ok(()) => {
+                                radio = fresh;
+                                true
+                            }
+                            Err(e) => {
+                                let line = format!(
+                                    "  radio reopened but not armed: {e:#} — still treating \
+                                     the link as lost"
+                                );
+                                eprintln!("{line}");
+                                false
+                            }
+                        }
+                    } else if cad_mode {
                         radio = fresh;
                         radio.standby_rc().ok();
                         true
@@ -1405,13 +1501,20 @@ pub fn relay_run_view(
                         }
                     };
                     if armed {
-                        rx_armed = !cad_mode;
+                        rx_armed = !(cad_mode && !wake_mode);
                         rx_armed_at = Instant::now();
                         slot_deadline = Instant::now() + Duration::from_millis(plan[0].dwell_ms());
                         cad_ext = false;
                         rx_deadline = Instant::now();
                         lbt_busy_since = None;
-                        idx = 0;
+                        idx = if wake_mode { main_idx } else { 0 };
+                        // The wake schedule starts over on a fresh board: the
+                        // first probe one idle cadence out, nothing woken.
+                        wake_next = Instant::now()
+                            + Duration::from_millis(u64::from(cfg.relay.wake_probe_ms));
+                        wake_active_until = None;
+                        wake_deferred = None;
+                        wake_rx_extra_ms = 0;
                         link.lost = false;
                         publish_up(&link, shared);
                         push_views(shared, &plan, &mut run, idx);
@@ -1494,6 +1597,9 @@ pub fn relay_run_view(
             match &line {
                 Ok((l, slot)) => {
                     idx = *slot;
+                    if wake_mode && *slot == wake_idx {
+                        extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
+                    }
                     if let Some(s) = shared {
                         s.push_tx("tx", l);
                     }
@@ -1519,6 +1625,11 @@ pub fn relay_run_view(
             if rx_armed {
                 rx_armed_at = Instant::now();
                 slot_deadline += Duration::from_millis(500);
+            }
+            if wake_mode {
+                // The re-arm put the chip back on the continuous main slot;
+                // `idx` follows the chip, not the transmit.
+                idx = main_idx;
             }
             push_views(shared, &plan, &mut run, idx);
             continue;
@@ -1557,6 +1668,12 @@ pub fn relay_run_view(
                             ) {
                                 Ok((l, s)) => {
                                     idx = s;
+                                    if wake_mode && s == wake_idx {
+                                        extend_wake(
+                                            &mut wake_active_until,
+                                            cfg.relay.wake_timeout_s,
+                                        );
+                                    }
                                     ni.note_sent();
                                     if let Some(book) = run.ni.as_mut() {
                                         book.last_id = ni.last_id();
@@ -1619,6 +1736,12 @@ pub fn relay_run_view(
                             ) {
                                 Ok((l, s)) => {
                                     idx = s;
+                                    if wake_mode && s == wake_idx {
+                                        extend_wake(
+                                            &mut wake_active_until,
+                                            cfg.relay.wake_timeout_s,
+                                        );
+                                    }
                                     adv.note_sent();
                                     if let Some(book) = run.adv.as_mut() {
                                         book.last_ts = ts;
@@ -1670,6 +1793,11 @@ pub fn relay_run_view(
                 rx_armed_at = Instant::now();
                 slot_deadline += Duration::from_millis(500);
             }
+            if wake_mode {
+                // The re-arm put the chip back on the continuous main slot;
+                // `idx` follows the chip, not the transmit.
+                idx = main_idx;
+            }
             push_views(shared, &plan, &mut run, idx);
             continue;
         }
@@ -1694,6 +1822,9 @@ pub fn relay_run_view(
                     match emit_frame(cfg, &mut radio, rxen_pin, &mut run, slot, &frame, &line) {
                         Ok((l, s)) => {
                             idx = s;
+                            if wake_mode && s == wake_idx {
+                                extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
+                            }
                             adv.note_sent();
                             if let Some(book) = run.adv.as_mut() {
                                 book.last_ts = ts;
@@ -1762,6 +1893,11 @@ pub fn relay_run_view(
                 rx_armed_at = Instant::now();
                 slot_deadline += Duration::from_millis(500);
             }
+            if wake_mode {
+                // The re-arm put the chip back on the continuous main slot;
+                // `idx` follows the chip, not the transmit.
+                idx = main_idx;
+            }
             push_views(shared, &plan, &mut run, idx);
             continue;
         }
@@ -1795,6 +1931,9 @@ pub fn relay_run_view(
                     ) {
                         Ok((l, s)) => {
                             idx = s;
+                            if wake_mode && s == wake_idx {
+                                extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
+                            }
                             ni.note_sent();
                             if let Some(book) = run.ni.as_mut() {
                                 book.last_id = ni.last_id();
@@ -1855,6 +1994,11 @@ pub fn relay_run_view(
                 rx_armed_at = Instant::now();
                 slot_deadline += Duration::from_millis(500);
             }
+            if wake_mode {
+                // The re-arm put the chip back on the continuous main slot;
+                // `idx` follows the chip, not the transmit.
+                idx = main_idx;
+            }
             push_views(shared, &plan, &mut run, idx);
             continue;
         }
@@ -1891,6 +2035,9 @@ pub fn relay_run_view(
                     ) {
                         Ok((l, s)) => {
                             idx = s;
+                            if wake_mode && s == wake_idx {
+                                extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
+                            }
                             p.note_sent();
                             // The same rule the two identity branches hold: a
                             // frame that really left must move the counters
@@ -1959,6 +2106,11 @@ pub fn relay_run_view(
             if rx_armed {
                 rx_armed_at = Instant::now();
                 slot_deadline += Duration::from_millis(500);
+            }
+            if wake_mode {
+                // The re-arm put the chip back on the continuous main slot;
+                // `idx` follows the chip, not the transmit.
+                idx = main_idx;
             }
             push_views(shared, &plan, &mut run, idx);
             continue;
@@ -2095,14 +2247,20 @@ pub fn relay_run_view(
                                     }
                                     // Back to listening while the item waits out
                                     // its retry delay: the scan must not stop.
-                                    if cad_mode {
+                                    // Wake mode re-arms the continuous main
+                                    // slot (the item re-tunes when it actually
+                                    // transmits, and the wake probe resumes on
+                                    // its own timer); dwell re-arms the item's
+                                    // own slot; plain CAD drops to standby.
+                                    let rearm_slot = if wake_mode { main_idx } else { idx };
+                                    if cad_mode && !wake_mode {
                                         radio.standby_rc().ok();
                                         rx_armed = false;
                                     } else {
                                         if let Err(e) = apply_slot(
                                             &mut radio,
                                             rxen_pin,
-                                            plan[idx],
+                                            plan[rearm_slot],
                                             rx_timeout_ms,
                                         ) {
                                             // A re-arm that died on a *lost
@@ -2115,12 +2273,18 @@ pub fn relay_run_view(
                                                 push_views(shared, &plan, &mut run, idx);
                                                 continue;
                                             }
-                                            eprintln!("lbt re-arm slot {}: {e:#}", plan[idx].name);
+                                            eprintln!(
+                                                "lbt re-arm slot {}: {e:#}",
+                                                plan[rearm_slot].name
+                                            );
                                         }
                                         rx_armed = true;
                                         rx_armed_at = Instant::now();
                                         slot_deadline = Instant::now()
-                                            + Duration::from_millis(plan[idx].dwell_ms());
+                                            + Duration::from_millis(plan[rearm_slot].dwell_ms());
+                                        if wake_mode {
+                                            idx = main_idx;
+                                        }
                                     }
                                     run.queue.push(again);
                                     push_views(shared, &plan, &mut run, idx);
@@ -2139,6 +2303,12 @@ pub fn relay_run_view(
                 match tx_frame(&mut radio, irq_pin, rxen_pin, &item.frame, item.airtime) {
                     Ok(rep) => {
                         lbt_busy_since = None;
+                        // A relay that left from the wake slot expects a
+                        // reply there (yayrf's `transmit_inner`): extend the
+                        // woken window before the re-arm below.
+                        if wake_mode && idx == wake_idx {
+                            extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
+                        }
                         run.stats.relayed += 1;
                         let c = &mut run.counts[idx];
                         c.tx += 1;
@@ -2188,6 +2358,11 @@ pub fn relay_run_view(
                         + item.airtime
                         + Duration::from_millis(cfg.relay.backoff_ms.unwrap_or(200));
                 }
+                if wake_mode {
+                    // The re-arm put the chip back on the continuous main
+                    // slot; `idx` follows the chip, not the transmit.
+                    idx = main_idx;
+                }
                 // Firmware re-times the packet still waiting at the front of
                 // the queue after every transmit, so a relay whose backoff
                 // lapsed during this burst waits a fresh draw of the window it
@@ -2198,11 +2373,206 @@ pub fn relay_run_view(
             continue;
         }
 
+        // Wake mode (yayrf's `idle_probe`): the main slot sits in continuous
+        // RX, and every `wake_probe_ms` — every `wake_active_ms` while the
+        // slot is woken — the loop leaves it for one CAD probe of the wake
+        // slot and comes back. A detection arms the proven RX path on the
+        // wake slot (fact 35: CAD is the trigger, `set_rx` the receive), and
+        // the header deadline waits out the long cooperative preamble a
+        // sender on a wake slot is expected to use.
+        if wake_mode && !rx_armed {
+            // A standby with no probe in flight means a re-arm failed (a
+            // transmit, a probe error): the run must not sit deaf on the main
+            // slot, so re-arm here — the same rule fact 37's dropout probe
+            // enforces from the other side.
+            match apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms) {
+                Ok(()) => {
+                    rx_armed = true;
+                    rx_armed_at = Instant::now();
+                    idx = main_idx;
+                }
+                Err(e) => {
+                    if check_link(&mut link, shared, &e) {
+                        continue;
+                    }
+                    eprintln!("wake re-arm: {e:#}");
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            }
+        }
+        if wake_mode && rx_armed && idx == main_idx && Instant::now() >= wake_next {
+            // Back to the idle cadence once the wake slot has been quiet for
+            // `wake_timeout_s` (yayrf's `expire_wake`).
+            if wake_active_until.is_some_and(|t| Instant::now() >= t) {
+                wake_active_until = None;
+                emit(
+                    shared,
+                    "phy",
+                    format!(
+                        "  wake timeout: probing {} every {} ms",
+                        plan[wake_idx].name, cfg.relay.wake_probe_ms
+                    ),
+                );
+            }
+            let every = if wake_active_until.is_some() {
+                cfg.relay.wake_active_ms
+            } else {
+                cfg.relay.wake_probe_ms
+            };
+            // A frame arriving on the main slot outranks the probe: a latch
+            // defers it for up to one maximum frame's airtime (yayrf's
+            // `arriving` guard in `idle_probe`). A latch that outlives that
+            // budget is stale — a truncated frame that never completed — and
+            // the probe clears it rather than stay hostage to it.
+            let st = radio.irq_status().unwrap_or(0);
+            let arriving = st
+                & (IRQ_RX_DONE
+                    | IRQ_CRC_ERROR
+                    | IRQ_HEADER_ERROR
+                    | IRQ_HEADER_VALID
+                    | IRQ_PREAMBLE_DETECT
+                    | IRQ_SYNC_WORD_VALID)
+                != 0;
+            let mut probe = true;
+            if arriving {
+                let since = *wake_deferred.get_or_insert_with(Instant::now);
+                let budget = Duration::from_millis(plan[main_idx].frame_airtime_ms(255) + 100);
+                if since.elapsed() < budget {
+                    wake_next = Instant::now() + Duration::from_millis(30);
+                    probe = false;
+                } else {
+                    radio.clear_irq(IRQ_ALL).ok();
+                    wake_deferred = None;
+                }
+            } else {
+                wake_deferred = None;
+            }
+            if probe {
+                match cad_visit(&mut radio, rxen_pin, plan[wake_idx], wake_symbols) {
+                    Ok(true) => {
+                        // The probe is the channel-usage measurement, as in
+                        // the CAD scan: a probe that *errored* is in neither
+                        // tally (a failed command is not evidence of a busy
+                        // channel).
+                        if let Some(s) = shared {
+                            s.note_cad(wake_idx, true);
+                        }
+                        // An 8-symbol probe window plus
+                        // `SetStopRxTimerOnPreambleDetect` — the CAD scan's
+                        // shape (fact 35): a false alarm costs the probe
+                        // window, a real preamble stops the timer and keeps
+                        // the chip listening for the frame.
+                        let sym =
+                            crate::config::symbol_us(plan[wake_idx].sf, plan[wake_idx].bw_khz);
+                        let probe_ms = (sym * 8 / 1000).max(40) as u32;
+                        radio.set_stop_rx_timer_on_preamble(true).ok();
+                        if let Err(e) = enter_rx(&mut radio, rxen_pin, probe_ms).context("wake rx")
+                        {
+                            if check_link(&mut link, shared, &e) {
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        rx_armed = true;
+                        cad_ext = false;
+                        rx_armed_at = Instant::now();
+                        idx = wake_idx;
+                        // The header deadline waits out the longest preamble
+                        // this scheme allows — a cooperative sender on a wake
+                        // slot uses `wake_preamble` symbols — plus the header's
+                        // own symbols. A frame that completes raises RX_DONE
+                        // first; the deadline only decides when a detection
+                        // that produced no frame is given up on.
+                        let wp = crate::cad::wake_preamble(sym, plan[wake_idx].preamble(), every);
+                        wake_rx_extra_ms =
+                            u64::from(wp.saturating_sub(plan[wake_idx].preamble())) * sym / 1000;
+                        rx_deadline = Instant::now()
+                            + Duration::from_micros(sym * (u64::from(wp) + 14))
+                            + Duration::from_millis(50);
+                        emit(
+                            shared,
+                            "phy",
+                            format!(
+                                "  wake hit slot={} probe={}ms mode={}",
+                                plan[wake_idx].name,
+                                every,
+                                if wake_active_until.is_some() {
+                                    "active"
+                                } else {
+                                    "probe"
+                                }
+                            ),
+                        );
+                        if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                            let m = radio.get_status().unwrap_or(0) & 0x70;
+                            println!(
+                                "  wake probe slot {} ({} sym) -> rx mode={m:#04x}",
+                                plan[wake_idx].name, wake_symbols
+                            );
+                        }
+                        continue;
+                    }
+                    Ok(false) => {
+                        if let Some(s) = shared {
+                            s.note_cad(wake_idx, false);
+                        }
+                        // Back to the continuous main slot; the next probe
+                        // comes at the cadence now in effect.
+                        if let Err(e) =
+                            apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms)
+                        {
+                            if check_link(&mut link, shared, &e) {
+                                continue;
+                            }
+                            return Err(e).context("wake re-arm");
+                        }
+                        rx_armed = true;
+                        rx_armed_at = Instant::now();
+                        idx = main_idx;
+                        cad_ext = false;
+                        wake_rx_extra_ms = 0;
+                        wake_next = Instant::now() + Duration::from_millis(u64::from(every));
+                        continue;
+                    }
+                    Err(e) => {
+                        // A probe that died on a *lost transport* ends the
+                        // loop's touch of the chip here like everywhere else
+                        // (AGENTS fact 48); a probe that merely failed keeps
+                        // the run alive: log, re-arm the main slot (the run
+                        // must not sit deaf), and try again at the next
+                        // cadence.
+                        if check_link(&mut link, shared, &e) {
+                            continue;
+                        }
+                        eprintln!("wake probe slot {}: {e:#}", plan[wake_idx].name);
+                        radio.standby_rc().ok();
+                        if let Err(e2) =
+                            apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms)
+                        {
+                            if check_link(&mut link, shared, &e2) {
+                                continue;
+                            }
+                            eprintln!("wake re-arm after probe error: {e2:#}");
+                        } else {
+                            rx_armed = true;
+                            rx_armed_at = Instant::now();
+                            idx = main_idx;
+                        }
+                        cad_ext = false;
+                        wake_rx_extra_ms = 0;
+                        wake_next = Instant::now() + Duration::from_millis(u64::from(every));
+                        continue;
+                    }
+                }
+            }
+        }
+
         // CAD scan: no RX on this slot is armed, so probe it with one CAD.
         // A hit arms the known-good RX path and sets a header deadline; an
         // empty probe rotates to the next slot in one CAD window, which is
         // the scan cycle the planner printed above.
-        if cad_mode && !rx_armed {
+        if cad_mode && !wake_mode && !rx_armed {
             match cad_visit(&mut radio, rxen_pin, plan[idx], cad_plan.symbols[idx]) {
                 Ok(true) => {
                     // The probe itself is the channel-usage measurement in CAD
@@ -2306,15 +2676,47 @@ pub fn relay_run_view(
             // RX window expired / stray timeout bits (§1.3-12); clear. In CAD
             // mode this is the probe window closing with no preamble: the
             // detection was noise, so rotate at once rather than paying the
-            // whole header window (fact 10: mask bit 9 first).
+            // whole header window (fact 10: mask bit 9 first). Wake mode does
+            // not rotate: the main slot's window is re-armed by the mode
+            // probe below, and a wake probe window that closed with no
+            // preamble latch is a false alarm — `0x9F` holds the window for a
+            // real preamble — so it returns to the main slot at once instead
+            // of sitting in standby until the header deadline, which would
+            // leave the continuous slot deaf. A TIMEOUT glued onto a frame
+            // event (fact 10) is not taken here: the frame paths below own
+            // it, and the slot it lands on is the one the visit was on.
             radio.clear_irq(IRQ_TIMEOUT).ok();
-            if cad_mode {
+            if cad_mode && !wake_mode {
                 radio.standby_rc().ok();
                 rx_armed = false;
                 cad_ext = false;
                 run.stats.slot_switches += 1;
                 idx = (idx + 1) % plan.len();
                 std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            if wake_mode
+                && idx == wake_idx
+                && irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0
+            {
+                let every = if wake_active_until.is_some() {
+                    cfg.relay.wake_active_ms
+                } else {
+                    cfg.relay.wake_probe_ms
+                };
+                radio.standby_rc().ok();
+                if let Err(e) = apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms) {
+                    if check_link(&mut link, shared, &e) {
+                        continue;
+                    }
+                    return Err(e).context("wake re-arm");
+                }
+                rx_armed = true;
+                rx_armed_at = Instant::now();
+                idx = main_idx;
+                cad_ext = false;
+                wake_rx_extra_ms = 0;
+                wake_next = Instant::now() + Duration::from_millis(u64::from(every));
                 continue;
             }
         }
@@ -2339,7 +2741,14 @@ pub fn relay_run_view(
         // falls back to the clock instead of re-arming every iteration. The
         // elapsed-window test stays regardless: it is also the periodic refresh
         // of the RX gain boost, which every standby drops (§1.3-8).
-        if !cad_mode && rx_armed && irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0 {
+        //
+        // Wake mode runs this only while the main slot is the one armed: the
+        // wake slot's short probe window is owned by the deadline mechanism
+        // below, and re-arming it here would stretch it to the full RX window.
+        if (!cad_mode || (wake_mode && idx == main_idx))
+            && rx_armed
+            && irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0
+        {
             let window_over = rx_armed_at.elapsed() >= Duration::from_millis(rx_timeout_ms as u64);
             let mut fell_out = false;
             if !window_over && rx_mode_at.elapsed() >= RX_MODE_PROBE {
@@ -2361,12 +2770,21 @@ pub fn relay_run_view(
             }
             if window_over || fell_out {
                 rx_away = 0;
-                // Standby first: SetRx is only valid from standby, the same mode
-                // rule that made a SetTx issued from RX vanish in fact 32.
-                if radio.standby_rc().is_ok() {
-                    enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+                if wake_mode {
+                    // Re-arm through the full slot path: a probe may have
+                    // left the chip on the wake frequency, and re-arming RX
+                    // there would make the wake slot the continuous one.
+                    if apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms).is_ok() {
+                        rx_armed_at = Instant::now();
+                    }
+                } else {
+                    // Standby first: SetRx is only valid from standby, the same mode
+                    // rule that made a SetTx issued from RX vanish in fact 32.
+                    if radio.standby_rc().is_ok() {
+                        enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+                    }
+                    rx_armed_at = Instant::now();
                 }
-                rx_armed_at = Instant::now();
             }
         }
         if irq & (IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0 {
@@ -2448,7 +2866,12 @@ pub fn relay_run_view(
                 flush_state(cfg, &mut run, shared);
             }
             if cad_mode {
-                if Instant::now() >= rx_deadline {
+                // In wake mode this machinery owns the wake slot's window
+                // only: the main slot is armed continuously and its window is
+                // refreshed by the mode probe above, so a stale `rx_deadline`
+                // must not fire while the main slot is the one armed.
+                let deadline_due = Instant::now() >= rx_deadline && (!wake_mode || idx == wake_idx);
+                if deadline_due {
                     let seen = radio.irq_status().unwrap_or(0);
                     // A header latch is what separates a frame from a CAD
                     // false alarm: a false alarm never produces one. The
@@ -2459,7 +2882,11 @@ pub fn relay_run_view(
                     if !cad_ext && seen & IRQ_HEADER_VALID != 0 {
                         cad_ext = true;
                         let full = plan[idx].frame_airtime_ms(255);
-                        rx_deadline = Instant::now() + Duration::from_millis(full + 250);
+                        // A wake frame's sender may have used a longer
+                        // preamble than the slot's own; the extension covers
+                        // that too.
+                        let extra = if wake_mode { wake_rx_extra_ms } else { 0 };
+                        rx_deadline = Instant::now() + Duration::from_millis(full + extra + 250);
                         if std::env::var("RR_DEBUG_IRQ").is_ok() {
                             println!(
                                 "  cad header slot {} irq={seen:#06X} -> full frame ({full} ms)",
@@ -2476,10 +2903,33 @@ pub fn relay_run_view(
                         );
                     }
                     radio.standby_rc().ok();
-                    rx_armed = false;
                     cad_ext = false;
-                    run.stats.slot_switches += 1;
-                    idx = (idx + 1) % plan.len();
+                    if wake_mode {
+                        // The probe window closed with no frame: back to the
+                        // continuous main slot at the cadence now in effect.
+                        let every = if wake_active_until.is_some() {
+                            cfg.relay.wake_active_ms
+                        } else {
+                            cfg.relay.wake_probe_ms
+                        };
+                        if let Err(e) =
+                            apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms)
+                        {
+                            if check_link(&mut link, shared, &e) {
+                                continue;
+                            }
+                            return Err(e).context("wake re-arm");
+                        }
+                        rx_armed = true;
+                        rx_armed_at = Instant::now();
+                        idx = main_idx;
+                        wake_rx_extra_ms = 0;
+                        wake_next = Instant::now() + Duration::from_millis(u64::from(every));
+                    } else {
+                        rx_armed = false;
+                        run.stats.slot_switches += 1;
+                        idx = (idx + 1) % plan.len();
+                    }
                 }
             } else if multi && Instant::now() >= slot_deadline {
                 // Time-sliced dwell: switch on dwell expiry while the slot is
@@ -2636,13 +3086,62 @@ pub fn relay_run_view(
             // spurious edge (glitch during standby) — ignore.
         }
         if cad_mode {
-            // The visit is over: one frame handled (or a PHY error). yayrf
-            // moves to the next slot on the same round-robin, and so do we.
-            radio.standby_rc().ok();
-            rx_armed = false;
-            cad_ext = false;
-            run.stats.slot_switches += 1;
-            idx = (idx + 1) % plan.len();
+            if wake_mode && idx == wake_idx {
+                // The wake slot delivered. A clean frame is *the wake*:
+                // extend the woken window (yayrf's `note_wake_rx`, called
+                // from `deliver` on a parsed frame only — a CRC failure is
+                // a hearing, not a frame, and does not wake the slot).
+                let frame = irq & IRQ_RX_DONE != 0 && irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) == 0;
+                if frame {
+                    if wake_active_until.is_none() {
+                        emit(
+                            shared,
+                            "phy",
+                            format!(
+                                "  wake on {} — probing it every {} ms for {} s",
+                                plan[wake_idx].name,
+                                cfg.relay.wake_active_ms,
+                                cfg.relay.wake_timeout_s
+                            ),
+                        );
+                    }
+                    extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
+                }
+                // Back to the continuous main slot; the next probe comes
+                // at the cadence now in effect.
+                if let Err(e) = apply_slot(&mut radio, rxen_pin, plan[main_idx], rx_timeout_ms) {
+                    if check_link(&mut link, shared, &e) {
+                        continue;
+                    }
+                    return Err(e).context("wake re-arm");
+                }
+                rx_armed = true;
+                rx_armed_at = Instant::now();
+                idx = main_idx;
+                cad_ext = false;
+                wake_rx_extra_ms = 0;
+                let every = if wake_active_until.is_some() {
+                    cfg.relay.wake_active_ms
+                } else {
+                    cfg.relay.wake_probe_ms
+                };
+                wake_next = Instant::now() + Duration::from_millis(u64::from(every));
+            } else if wake_mode {
+                // A frame on the continuous main slot: nothing about the
+                // wake schedule moves; re-arm main and keep the probe timer
+                // as it is.
+                enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
+                rx_armed_at = Instant::now();
+            } else {
+                // The visit is over: one frame handled (or a PHY error).
+                // yayrf moves to the next slot on the same round-robin, and
+                // so do we.
+                radio.standby_rc().ok();
+                rx_armed = false;
+                cad_ext = false;
+                run.stats.slot_switches += 1;
+                idx = (idx + 1) % plan.len();
+            }
         } else {
             enter_rx(&mut radio, rxen_pin, rx_timeout_ms).ok();
             rx_armed_at = Instant::now();
@@ -8075,6 +8574,367 @@ rx_timeout_s = 10
         run.join()
             .expect("scan loop exits on Stop")
             .expect("scan loop returns Ok");
+    }
+
+    /// Wake-slot / idle-probe mode (yayrf's `wake.*`) end to end on a
+    /// simulated board: the main slot (`mt`) sits in continuous RX while the
+    /// wake slot (`mc`) is probed with one CAD per cadence.
+    ///
+    /// A MeshCore group frame injected on the wake slot must be delivered by
+    /// a probe — and the snoop row's *slot name* is the proof, because only
+    /// the wake-probe branch attributes a frame to the wake slot. A
+    /// Meshtastic frame injected on the main slot must still be heard while
+    /// wake mode runs, which is the whole point of the split.
+    ///
+    /// Each frame is offered once the board is open, and the assertions are
+    /// `>=`-style polls: the sim re-parks a frame whose airframe changed
+    /// mid-flight instead of losing it, so a probe overlapping an arrival
+    /// delays the frame rather than eating it (AGENTS fact 25's caution,
+    /// read against this sim's park semantics). The main slot's window is
+    /// infinite (`rx_timeout_s = 0`) because under `[radio.sim] speed` the
+    /// chip's timers are compressed and the host's are not — a finite window
+    /// would expire far faster than the mode probe re-arms it (fact 37), and
+    /// this test would be grading the sim's clock, not the wake path.
+    #[test]
+    fn a_wake_scan_probes_the_wake_slot_and_hears_the_main_slot_too() {
+        let tag = "wake-scan-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[relay]
+scan = "cad"
+wake_slot = "mc"
+wake_probe_ms = 100
+wake_active_ms = 50
+rx_timeout_s = 0
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.relay.wake_slot.as_deref(), Some("mc"));
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let shared = Arc::new(server::Shared::new("wake-test", Vec::new()));
+        let run = {
+            let stop = stop.clone();
+            let shared = shared.clone();
+            thread::spawn(move || relay_run_view(&cfg, false, None, stop, Some(shared)))
+        };
+        let snoop = || -> Vec<server::SnoopEntry> {
+            shared
+                .snoop_rows(&server::SnoopFilter {
+                    n: 64,
+                    ..Default::default()
+                })
+                .0
+        };
+
+        // The wake slot's frame: a group text under the published Public
+        // secret, so the built-in RX channel decodes it. Injected while the
+        // board sits in continuous RX on the main slot, it rides the park
+        // until a wake probe arms the wake airframe and detects it.
+        let payload = rr_meshcore::channel::build_group_txt(
+            &rr_meshcore::channel::PUBLIC_SECRET,
+            "peer",
+            "wake test",
+            0,
+        );
+        let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+        let mut injected = false;
+        assert!(
+            until(&mut || {
+                if air.inject_as(0, &frame, MC_AIRFRAME) {
+                    injected = true;
+                }
+                injected
+            }),
+            "the simulated board never opened"
+        );
+        assert!(
+            until(&mut || {
+                snoop()
+                    .iter()
+                    .any(|r| r.protocol == "meshcore" && r.slot == "mc" && r.decoded)
+            }),
+            "the wake probe never delivered the MeshCore frame \
+             (board received {} frame(s), aired {})",
+            air.rx_count(0),
+            air.aired(0).len()
+        );
+        // The radio-level receipt beside the decode: the frame really was
+        // pulled off the air by the wake slot's arm.
+        assert!(
+            air.received(0).iter().any(|f| f == &frame),
+            "the wake slot never handed the frame up from the chip"
+        );
+
+        // The main slot's frame, while wake mode is running: the continuous
+        // slot must still hear its own air.
+        let mt = mt_frame(3);
+        assert!(air.inject_as(0, &mt, MT_AIRFRAME), "node 0 is not open");
+        assert!(
+            until(&mut || {
+                snoop()
+                    .iter()
+                    .any(|r| r.protocol == "meshtastic" && r.slot == "mt")
+            }),
+            "the continuous main slot went deaf while wake mode ran \
+             (board received {} frame(s))",
+            air.rx_count(0)
+        );
+
+        stop.request();
+        run.join()
+            .expect("wake loop exits on Stop")
+            .expect("wake loop returns Ok");
+    }
+
+    /// A wake probe that false-arms must not leave the radio deaf. The
+    /// harness's busy-channel hook makes every CAD probe on this board
+    /// detect while nothing is ever delivered — the probe window closes with
+    /// no preamble latch, which under `0x9F` (a real preamble holds the
+    /// window) can only mean noise, so the visit closes at once and the run
+    /// comes straight back to the continuous main slot instead of sitting in
+    /// standby until the header deadline.
+    ///
+    /// This is a liveness and coverage test rather than a timing one: the
+    /// sim's re-park semantics would eventually deliver the frame either
+    /// way, so what it pins is that a stream of false alarms neither wedges
+    /// the loop nor deafens the main slot — a Meshtastic frame injected into
+    /// that stream is still heard, and the run still exits cleanly.
+    #[test]
+    fn a_false_alarmed_wake_probe_returns_to_the_main_slot() {
+        let tag = "wake-false-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[relay]
+scan = "cad"
+wake_slot = "mc"
+wake_probe_ms = 100
+wake_active_ms = 50
+rx_timeout_s = 0
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let shared = Arc::new(server::Shared::new("wake-false", Vec::new()));
+        let run = {
+            let stop = stop.clone();
+            let shared = shared.clone();
+            thread::spawn(move || relay_run_view(&cfg, false, None, stop, Some(shared)))
+        };
+
+        // The busy hook: from now on every CAD probe on this board detects,
+        // and RX never sees a frame from it. Set once the board is open.
+        let mut busy = false;
+        assert!(
+            until(&mut || {
+                if air.set_channel_busy(0, true) {
+                    busy = true;
+                }
+                busy
+            }),
+            "the simulated board never opened"
+        );
+
+        // Let the false alarms flow for a moment, then offer a main-slot
+        // frame: it must still be heard through the stream.
+        thread::sleep(Duration::from_millis(300));
+        let mt = mt_frame(3);
+        assert!(air.inject_as(0, &mt, MT_AIRFRAME), "node 0 is not open");
+        assert!(
+            until(&mut || {
+                shared
+                    .snoop_rows(&server::SnoopFilter {
+                        n: 64,
+                        ..Default::default()
+                    })
+                    .0
+                    .iter()
+                    .any(|r| r.protocol == "meshtastic" && r.slot == "mt")
+            }),
+            "the main slot went deaf under a stream of false wake alarms"
+        );
+
+        stop.request();
+        run.join()
+            .expect("wake loop exits on Stop under false alarms")
+            .expect("wake loop returns Ok");
+    }
+
+    /// The wake mode's transmit half: a MeshCore relay that leaves from the
+    /// *wake* slot goes out stamped, and the board comes back to the
+    /// continuous main slot afterwards — a Meshtastic frame injected after
+    /// the forward is still heard, which is what `arm_after_tx` re-arming
+    /// the main slot (and `idx` following the chip) buys.
+    ///
+    /// The stamp is a literal path hash, so the test needs no identity file;
+    /// `same_slot = true` is what lets a one-slot MeshCore air forward at
+    /// all (the copy leaves by the air it came from).
+    #[test]
+    fn a_wake_mode_relay_leaves_from_the_wake_slot_and_main_stays_live() {
+        let tag = "wake-tx-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[relay]
+scan = "cad"
+wake_slot = "mc"
+wake_probe_ms = 100
+wake_active_ms = 50
+rx_timeout_s = 0
+backoff_ms = 0
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "7dbbbb"
+adverts = false
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        // A fresh group text on the wake slot's air: the probe delivers it,
+        // the relay queue stamps it, and the copy leaves from the wake slot.
+        let payload = rr_meshcore::channel::build_group_txt(
+            &rr_meshcore::channel::PUBLIC_SECRET,
+            "peer",
+            "wake relay",
+            0,
+        );
+        let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+        let mut injected = false;
+        assert!(
+            until(&mut || {
+                if air.inject_as(0, &frame, MC_AIRFRAME) {
+                    injected = true;
+                }
+                injected
+            }),
+            "the simulated board never opened"
+        );
+        let want = rr_meshcore::relay::forward_for_relay(&frame, &[0x7d, 0xbb, 0xbb])
+            .expect("the fixture is forwardable");
+        assert!(
+            until(&mut || !grp_copies(&air, 0).is_empty()),
+            "the wake-mode relay never went out; the board heard {} frame(s)",
+            air.rx_count(0)
+        );
+        let got = grp_copies(&air, 0);
+        assert_eq!(got.len(), 1, "exactly one copy, not a burst");
+        assert_eq!(
+            got[0], want,
+            "the copy is the frame a repeater builds, byte for byte"
+        );
+        let out = rr_meshcore::Frame::parse(&got[0]).expect("the copy parses");
+        assert_eq!(
+            out.path,
+            &[0x7d][..],
+            "the stamp is the configured path hash"
+        );
+        assert_eq!(out.path_hops(), 1, "and the count aged with it");
+
+        // After the forward, the continuous main slot must be live again:
+        // a Meshtastic frame on it is still heard.
+        let mt = mt_frame(3);
+        assert!(air.inject_as(0, &mt, MT_AIRFRAME), "node 0 is not open");
+        let mut heard = false;
+        assert!(
+            until(&mut || {
+                // The radio-level receipt: the main slot's arm handed the
+                // frame up. (No snoop ring here — `relay_run_stop` builds
+                // its own view — and the receipt is the fact under test.)
+                if air.received(0).iter().any(|f| f == &mt) {
+                    heard = true;
+                }
+                heard
+            }),
+            "the main slot did not come back after a wake-slot transmit"
+        );
+
+        stop.request();
+        run.join()
+            .expect("wake loop exits on Stop")
+            .expect("wake loop returns Ok");
     }
 
     /// The fixed position is a real frame on the air, not a struct this loop

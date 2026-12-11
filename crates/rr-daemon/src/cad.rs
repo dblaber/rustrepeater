@@ -38,6 +38,27 @@ pub fn symbols_for(sf: u8) -> u8 {
     }
 }
 
+/// Longest preamble a wake-up probe waits out, in symbols — yayrf's
+/// `WAKE_PREAMBLE_MAX` (their scanner allows 800; the helper keeps a margin).
+pub const WAKE_PREAMBLE_MAX: u16 = 790;
+
+/// Preamble symbols a frame needs to be caught by a receiver that probes its
+/// slot every `every_ms` — yayrf's `wake_preamble`: one probe interval, plus
+/// a probe's postponement and CAD (about 10 ms), plus symbols for the receiver
+/// to lock after the CAD. Never shorter than the slot's own preamble, and
+/// capped at [`WAKE_PREAMBLE_MAX`].
+///
+/// This is a *sender-side* number: a node transmitting on a wake slot must use
+/// a preamble at least this long, or a frame starting between two probes is
+/// missed. The daemon is the receiver here, and the number sizes the wake
+/// probe's header deadline — the wait a detection affords before a frame that
+/// never produced a header is given up on.
+pub fn wake_preamble(symbol_us: u64, preamble: u16, every_ms: u16) -> u16 {
+    let sym = symbol_us.max(1);
+    let n = (u64::from(every_ms) * 1000 + 10_000).div_ceil(sym) + 12;
+    (n.min(WAKE_PREAMBLE_MAX as u64) as u16).max(preamble)
+}
+
 /// Cost of one visit to `slot` with `symbols` CAD symbols, in milliseconds.
 pub fn visit_ms(slot: &Slot, symbols: u8) -> f32 {
     let sym = symbol_us(slot.sf, slot.bw_khz) as f32 / 1000.0;
@@ -89,6 +110,34 @@ impl Plan {
             verdict
         )
     }
+}
+
+/// The startup banner line for wake mode: both roles, the probe's shape and
+/// the cadence in force. Wake mode replaces the round-robin cycle with one
+/// continuously received slot, so this prints instead of [`Plan::report`].
+pub fn wake_report(
+    main: &Slot,
+    wake: &Slot,
+    probe_ms: u16,
+    active_ms: u16,
+    timeout_s: u16,
+) -> String {
+    format!(
+        "scan wake: continuous {}@{} SF{}/{}k, probe {}@{} SF{}/{}k ({} cad sym) \
+         every {} ms (active {} ms, timeout {} s)",
+        main.name,
+        main.freq_hz,
+        main.sf,
+        main.bw_khz,
+        wake.name,
+        wake.freq_hz,
+        wake.sf,
+        wake.bw_khz,
+        symbols_for(wake.sf),
+        probe_ms,
+        active_ms,
+        timeout_s
+    )
 }
 
 /// yayrf's `plan_cad`: start from the per-SF default and halve the costliest
@@ -225,6 +274,55 @@ mod tests {
             (visit_ms(&mc, 1) - 16.3).abs() < 2.5,
             "{}",
             visit_ms(&mc, 1)
+        );
+    }
+
+    /// yayrf's own vector, ported: SF10/500 kHz has 2.048 ms symbols, so a
+    /// 100 ms interval needs 66 symbols and a 1000 ms one 506.
+    #[test]
+    fn wake_preamble_covers_the_probe_interval() {
+        let sym = symbol_us(10, 500);
+        assert_eq!(sym, 2048);
+        assert_eq!(wake_preamble(sym, 16, 100), 66);
+        assert!(u64::from(wake_preamble(sym, 16, 100)) * sym > 110_000);
+        assert_eq!(wake_preamble(sym, 16, 1000), 506);
+        // Capped where the probe stops waiting; never under the slot's own.
+        assert_eq!(wake_preamble(sym, 16, 5000), WAKE_PREAMBLE_MAX);
+        assert_eq!(wake_preamble(symbol_us(12, 125), 16, 50), 16);
+    }
+
+    /// The bench's MeshCore wake slot: SF7/62.5k has 2.048 ms symbols and a
+    /// 32-symbol preamble, so the idle (1000 ms) and active (200 ms) cadences
+    /// size the wait differently, and the active one stays above the slot's
+    /// own preamble.
+    #[test]
+    fn wake_preamble_on_the_bench_meshcore_slot() {
+        let sym = symbol_us(7, 62);
+        assert_eq!(sym, 2048);
+        let idle = wake_preamble(sym, 32, 1000);
+        let active = wake_preamble(sym, 32, 200);
+        assert_eq!(idle, 506);
+        assert_eq!(active, 115);
+        assert!(
+            active > 32,
+            "the active window still covers a stock preamble"
+        );
+        assert!(idle > active);
+        // A slot whose own preamble is longer than the computed wait keeps it.
+        assert_eq!(wake_preamble(sym, 600, 50), 600);
+    }
+
+    /// The banner names both roles and the cadence — the one line an operator
+    /// reads to learn which slot is which.
+    #[test]
+    fn wake_report_names_both_roles() {
+        let (mt, mc) = bench();
+        let line = wake_report(&mt, &mc, 1000, 200, 60);
+        assert!(line.starts_with("scan wake: continuous mt"), "{line}");
+        assert!(line.contains("probe mc@910525000 SF7/62k"), "{line}");
+        assert!(
+            line.contains("every 1000 ms (active 200 ms, timeout 60 s)"),
+            "{line}"
         );
     }
 }
