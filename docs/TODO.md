@@ -935,6 +935,17 @@ button, which is indistinguishable from "this feature does not exist".
 * **Rule for the repo:** a secret needs its own button. A row in a grid whose Save
   belongs to other fields is not a control.
 
+The live bench then caught the card's **verb**: the title keyed on
+`pwStated || pwEnv`, so this bench's file — `password_env = "RR_MQTT_PASSWORD"`, no
+`password`, and that variable never exported into the container — read *"Change the
+broker password"* with a placeholder promising to *replace* a value nothing holds.
+The summary's note was already honest ("names `RR_MQTT_PASSWORD` and holds no
+password"), so the title contradicted its own card. The verb follows the file's own
+`password` line now; the badge (`env var` / `password set` / `env + file` / `no
+password`) carries where a credential would come from, which is all the card can
+know — it cannot see the daemon's environment. The placeholder says `store one here`
+while nothing is stored, and the removal control is not offered then.
+
 **Graded** over CDP on a `backend = "sim"` run against mosquitto 2.0.22 with
 `allow_anonymous false`: password-only write → `Config updated`, file gains
 `password` and loses the dead `password_env`, both sessions `publishing` after the

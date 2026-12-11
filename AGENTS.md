@@ -2595,6 +2595,21 @@ and removing the password leaves the bus honestly saying `broker refused the con
 credentials are valid but not allowed to connect` until it is typed back. No horizontal
 overflow at 360 px.
 
+**The live bench then showed the card lying about the operator's own file**, which was a
+copy bug, not a missing control: the title was keyed on `pwStated || pwEnv`, so the
+deployed config — `password_env = "RR_MQTT_PASSWORD"`, no `password`, and that variable
+never exported into the container — read **"Change the broker password"** over a file that
+holds no password, and the field's placeholder promised `type to replace` what there is
+nothing to replace. The verb now follows the file's **own `password` line** (`pwStated`) and
+the badge carries the other half — where a credential would come from — because the card
+cannot know whether a named variable is set; the note under the summary already said *names
+`RR_MQTT_PASSWORD` and holds no password*, so the title and the placeholder now agree with
+it (`store one here` when nothing is stored). Two grading traps from the same pass: the
+card's `Restart daemon` child exists **only after a write** (by design — it is that write's
+second half), so a browser grader that wants to restart must write first, and it must
+scope the query to the card, because a page-wide `/Restart/` match lands on the sidebar's
+`Restart daemon…`, which is a two-step arm and does nothing on one click.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

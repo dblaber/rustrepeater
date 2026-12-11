@@ -87,6 +87,9 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
     }
   };
 
+  // The title follows the file's own `password` line — a file that names a
+  // variable this daemon never saw holds nothing, so its verb is *set*. The badge
+  // is the other half: where a credential would come from.
   const badge = pwEnv ? (pwStated ? "env + file" : "env var") : pwStated ? "password set" : "no password";
 
   return (
@@ -98,7 +101,7 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
       <summary className="pw-sum">
         <KeyRound size={12} aria-hidden="true" />
         <span className="pw-title">
-          {pwStated || pwEnv ? "Change the broker password" : "Set the broker password"}
+          {pwStated ? "Change the broker password" : "Set the broker password"}
         </span>
         <span className={`badge ${pwStated || pwEnv ? "teal" : "amber"}`}>{badge}</span>
       </summary>
@@ -131,7 +134,7 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
               autoComplete="new-password"
               value={next}
               onChange={(e) => setNext(e.target.value)}
-              placeholder={pwStated || pwEnv ? "type to replace" : "not set"}
+              placeholder={pwStated ? "type to replace" : "store one here"}
               required
             />
           </label>
