@@ -17,7 +17,9 @@ use aes::Aes128;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
+pub mod links;
 pub mod presets;
+pub mod routes;
 
 pub use presets::{preamble_for_sf, Preset};
 
@@ -1590,6 +1592,40 @@ pub mod relay {
         append_path(raw, f.path_hash_size as usize, own)
     }
 
+    /// Rebuild `f`'s frame bytes with `new_path` substituted for its path —
+    /// the rewrite an overhear stand-in needs (route around a silent next
+    /// hop, `[retry] overhear`). Header, transport codes and payload travel
+    /// verbatim; only the `path_len` byte's count and the path bytes change,
+    /// at the frame's own hash size.
+    ///
+    /// Returns `None` when the new path does not fit: a count field is six
+    /// bits (63 entries), and the bytes must stay within [`MAX_PATH_BYTES`],
+    /// the same ceiling [`append_path`] enforces. A stand-in is never longer
+    /// than the path it replaces, so this only refuses a caller that asked
+    /// for more than MeshCore itself would carry.
+    pub fn rewrite_path(f: &Frame<'_>, new_path: &[u8]) -> Option<Vec<u8>> {
+        let hs = f.path_hash_size as usize;
+        if hs == 0 || !new_path.len().is_multiple_of(hs) {
+            return None;
+        }
+        let count = new_path.len() / hs;
+        if count > 63 || count * hs > MAX_PATH_BYTES {
+            return None;
+        }
+        let mut out = Vec::with_capacity(1 + 4 + 1 + new_path.len() + f.payload.len());
+        out.push(f.header);
+        if let Some(t) = f.transport {
+            out.extend_from_slice(&t[0].to_le_bytes());
+            out.extend_from_slice(&t[1].to_le_bytes());
+        }
+        // path_len byte: ((size-1) << 6) | count — the same encoding
+        // `Frame::path_len_byte` reads back.
+        out.push((((hs - 1) as u8) << 6) | count as u8);
+        out.extend_from_slice(new_path);
+        out.extend_from_slice(f.payload);
+        Some(out)
+    }
+
     /// What a repeater's copy of a **direct-routed TRACE** carries
     /// (`mc:src/Mesh.cpp:42-68`, audit gap 28).
     ///
@@ -1874,7 +1910,9 @@ pub mod relay {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::{build_flood_frame, packet_hash, PT_GRP_TXT, ROUTE_DIRECT, ROUTE_FLOOD};
+        use crate::{
+            build_flood_frame, packet_hash, PT_GRP_TXT, PT_TXT_MSG, ROUTE_DIRECT, ROUTE_FLOOD,
+        };
 
         fn unhex(s: &str) -> Vec<u8> {
             (0..s.len())
@@ -2086,6 +2124,51 @@ pub mod relay {
             wide.extend_from_slice(&[0x99u8; 66]);
             wide.extend_from_slice(b"x");
             assert!(forward_for_relay(&wide, &own).is_none());
+        }
+
+        #[test]
+        fn rewrite_path_swaps_the_path_and_keeps_everything_else() {
+            // A 2-byte-hash direct frame: N1, N2, then the payload.
+            let mut raw = vec![(PT_TXT_MSG << 2) | ROUTE_DIRECT, (1 << 6) | 2];
+            raw.extend_from_slice(&[0xA0, 0xA1, 0xB0, 0xB1]);
+            raw.extend_from_slice(b"direct text");
+            let f = Frame::parse(&raw).unwrap();
+            // Stand in with only N2 left: the frame re-parses with the new
+            // path, the same header, and the payload byte for byte.
+            let out = rewrite_path(&f, &[0xB0, 0xB1]).unwrap();
+            let g = Frame::parse(&out).unwrap();
+            assert_eq!(g.path, &[0xB0, 0xB1]);
+            assert_eq!(g.path_hops(), 1);
+            assert_eq!(g.path_hash_size, 2);
+            assert_eq!(g.header, f.header);
+            assert_eq!(g.payload, f.payload);
+            // A shorter path is fine; the dedup hash excludes the path for
+            // every type but TRACE, so the stand-in and the original share it.
+            assert_eq!(g.dedup_hash(), f.dedup_hash());
+            // Empty path (the next hop is the destination) is legal.
+            let out = rewrite_path(&f, &[]).unwrap();
+            assert_eq!(Frame::parse(&out).unwrap().path_hops(), 0);
+            // Refusals: a partial entry, too many bytes for MAX_PATH_BYTES,
+            // and a count field past six bits.
+            assert!(rewrite_path(&f, &[0xB0]).is_none(), "a partial entry");
+            let wide = vec![0x99u8; 66]; // 22 entries of 3 bytes = 66 B > 64
+            let wide_raw = {
+                let mut v = vec![(PT_TXT_MSG << 2) | ROUTE_DIRECT, (2 << 6) | 1];
+                v.extend_from_slice(&[0xA0, 0xA1, 0xA2]);
+                v.extend_from_slice(b"p");
+                v
+            };
+            let wide_f = Frame::parse(&wide_raw).unwrap();
+            assert!(rewrite_path(&wide_f, &wide).is_none(), "66 path bytes");
+            let many = vec![0x99u8; 64]; // 64 entries of 1 byte: over the count field
+            let fo_raw = {
+                let mut v = vec![(PT_TXT_MSG << 2) | ROUTE_DIRECT, 0x05];
+                v.extend_from_slice(&[0u8; 5]);
+                v.extend_from_slice(b"p");
+                v
+            };
+            let fo = Frame::parse(&fo_raw).unwrap();
+            assert!(rewrite_path(&fo, &many).is_none());
         }
 
         #[test]

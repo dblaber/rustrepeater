@@ -32,6 +32,7 @@ use crate::config::{Config, Slot};
 use crate::fabric::{IngressFrame, Link};
 use crate::hex;
 use crate::neighbours::{mc_id, mt_id, Table as Neighbours};
+use crate::retry::Jitter as _;
 use crate::server;
 use crate::state::unix_now;
 use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
@@ -71,6 +72,15 @@ pub struct Stats {
     /// trace through this hop short by one entry. Counted rather than silent:
     /// an incomplete trace is the one thing that rewrite exists to prevent.
     pub trace_rewrites_refused: u64,
+    /// `[retry]`: relay retry attempts queued after a send. Every retry is a
+    /// transmit **attempt** waiting for a copy further along to prove the
+    /// first one was heard — never a delivery, and never counted as one.
+    pub retry_queued: u64,
+    /// `[retry]`: queued retry copies pulled out of the queue because a copy
+    /// further along (or a named relay's) was heard. The mirror of
+    /// [`Stats::relay_cancelled`] for the retry tracker: that one cancels a
+    /// relay decision, this one cancels an attempt already made.
+    pub retry_cancelled: u64,
 }
 
 /// Per-slot traffic counters, reported through the companion socket and the
@@ -787,6 +797,18 @@ pub(crate) struct Run {
     /// which never probe with CAD and so have no adaptation to report.
     /// Run-local — see [`CadAdapt`]; never written to `[state]`.
     pub(crate) cad_adapt: Option<CadAdapt>,
+    /// `[retry]`: the resolved settings every decision reads (the file's
+    /// values; `auto` is resolved per frame by [`crate::retry::RetryConfig::resolved`]).
+    pub(crate) retry_cfg: crate::retry::RetryConfig,
+    /// `[retry]`: tracked relay frames and their echo state.
+    pub(crate) retries: crate::retry::Retries,
+    /// `[retry] overhear`: watched stand-in sends (MeshCore directed).
+    pub(crate) overhear: crate::overhear::Watches,
+    /// `[retry] overhear`: links proven by flood paths (`rr_meshcore::links`).
+    pub(crate) mc_links: rr_meshcore::links::Links,
+    /// `[retry] overhear`: routes learned the way we would send
+    /// (`rr_meshcore::routes`).
+    pub(crate) mc_routes: rr_meshcore::routes::Routes,
 }
 
 /// Fixed-window counter, ported from the reference repeater's [`RateLimiter`]:
@@ -895,6 +917,11 @@ impl Run {
             last_reply_id: 0,
             discover: DiscoverLimit::default(),
             cad_adapt: None,
+            retry_cfg: cfg.retry.config(),
+            retries: crate::retry::Retries::default(),
+            overhear: crate::overhear::Watches::default(),
+            mc_links: rr_meshcore::links::Links::default(),
+            mc_routes: rr_meshcore::routes::Routes::default(),
         }
     }
 
@@ -1343,8 +1370,27 @@ pub fn relay_run_view(
     // the public channel and a client on its own, and a banner that printed the
     // plan-wide value for both would misreport the window each relay waits in.
     let slot_role = cfg.slot.role(run.mt_role);
+    // `[retry]` says so at startup like the role does: a run that retransmits
+    // unheard frames is a different run from one that does not, and the banner
+    // is where the run's shape is read. `off` — the default — prints nothing,
+    // so every existing run's banner is unchanged.
+    let retry_note = if run.retry_cfg.mode != crate::retry::RetryMode::Off {
+        let c = &run.retry_cfg;
+        format!(
+            " — retry {} up to {}×, path {}",
+            c.mode.name(),
+            c.count,
+            if c.path == crate::retry::PATH_ANY {
+                "any".to_string()
+            } else {
+                c.path.to_string()
+            }
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — role {}{}{}, budget {}%/{} s{}",
+        "[{}] {} MHz SF{}/{}k CR{} sw={:#06X} pre{} — role {}{}{}, budget {}%/{} s{}{}",
         cfg.slot.name,
         mhz(cfg.slot.freq_hz),
         cfg.slot.sf,
@@ -1364,6 +1410,7 @@ pub fn relay_run_view(
         },
         pct,
         cfg.duty.window_s,
+        retry_note,
         if monitor { " [monitor]" } else { "" }
     );
     if multi {
@@ -2641,6 +2688,11 @@ pub fn relay_run_view(
                                 hex_head(&item.frame, 8),
                             ),
                         );
+                        // The retry tracker's turn: a tracked item that just
+                        // reached the air gets its next attempt queued (or its
+                        // sequence ended), and a stand-in send is counted by
+                        // the overhear watch. Both are no-ops for tag 0.
+                        retry_on_air(cfg, &mut run, &item, shared);
                     }
                     Err(e) => {
                         run.stats.tx_err += 1;
@@ -3637,6 +3689,8 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
         run.budgets.total_budget_ms(),
     );
     let st = &run.stats;
+    let rs = &run.retries.stats;
+    let os = &run.overhear.stats;
     s.set_stats(server::StatsView {
         rx: st.rx,
         mc_raw: st.mc_raw,
@@ -3650,10 +3704,23 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
         crc_err: st.crc_err,
         budget_drops: st.budget_drops,
         slot_switches: st.slot_switches,
+        neighbours: run.neighbours.len() as u64,
+        // The retry and overhear counters read from the trackers themselves:
+        // one source of truth, and the engine's own `Stats` holds only what
+        // it counts (queued and cancelled copies).
+        retry_queued: st.retry_queued,
+        retry_sent: u64::from(rs.sent),
+        retry_cancelled: st.retry_cancelled,
+        retry_stopped: u64::from(rs.echoed.saturating_add(rs.held)),
+        overhear_candidates: u64::from(os.candidates),
+        overhear_no_route: u64::from(os.no_route),
+        overhear_queued: u64::from(os.queued),
+        overhear_sent: u64::from(os.sent),
+        overhear_cancelled: u64::from(os.cancelled),
+        overhear_late: u64::from(os.late),
         bridge_offer: st.bridge_offer,
         bridge_tx: st.bridge_tx,
         bridge_drop: st.bridge_drop,
-        neighbours: run.neighbours.len() as u64,
     });
     // Cloning the whole table on every RX event is pointless when nobody
     // has been heard yet.
@@ -4262,6 +4329,37 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
             snr_s(snr4),
         ),
     );
+    // `[retry]` echo, before the dupe gate: an echo of a packet we retried
+    // *is* a duplicate by (from, id), and the seen ring below would swallow
+    // the evidence. A monitor run keeps no relay state, so nothing is tracked
+    // in it and this stays inert there too.
+    if run.retry_cfg.mode != crate::retry::RetryMode::Off && !monitor {
+        let now = crate::retry::now_ms();
+        let rcfg = run.retry_cfg.resolved(true, false);
+        let key = mt_retry_key(h.from, h.id);
+        // A copy with fewer hops left than our queued copy carried: a relay
+        // further on repeated it. On Meshtastic an equal limit from a relay
+        // that is not the upstream one (and not ours) counts too — a
+        // downstream relay may not decrement.
+        let relay_byte = (h.relay_node != 0).then_some(h.relay_node);
+        if let Some(tag) = run.retries.heard(key, h.hop_limit, relay_byte) {
+            retry_stop(run, tag, "echo", sink);
+        }
+        if h.relay_node != 0 {
+            // A copy its origin sent (relay byte its own) is not a relay.
+            let relayed = h.hop_start > h.hop_limit && h.relay_node != h.from as u8;
+            if let Some(tag) = run
+                .retries
+                .heard_from(&rcfg, key, h.relay_node, relayed, now)
+            {
+                retry_stop(run, tag, "held", sink);
+            }
+        }
+        // Zero hops taken: the origin is a client (the edge rule's count).
+        if h.hop_start > 0 && h.hop_start == h.hop_limit && h.from != run.my_id.unwrap_or(0) {
+            run.retries.heard_client(Some(h.from as u8), now);
+        }
+    }
     let mut decoded: Option<(u32, MtSnoop)> = None;
     let mut decoded_bytes: Option<Vec<u8>> = None;
     let mut decoded_data: Option<Vec<u8>> = None;
@@ -4909,6 +5007,391 @@ fn rewrite_trace(
     ))
 }
 
+/// The engine's jitter source for retry delays: the OS, drawn per attempt
+/// (the reference draws the same way from its seeded xorshift; a run's exact
+/// jitter is not reproducible and need not be — the *bounds* are what the
+/// tests pin).
+struct OsJitter;
+
+impl crate::retry::Jitter for OsJitter {
+    fn next_below(&mut self, n: u32) -> u32 {
+        use rand_core::RngCore;
+        if n == 0 {
+            0
+        } else {
+            rand_core::OsRng.next_u32() % n
+        }
+    }
+}
+
+/// MeshCore's flood budget: the most path entries a flood may carry before
+/// the net refuses it (the reference's `flood_max` default, and the byte
+/// ceiling [`rr_meshcore::MAX_PATH_BYTES`] states for 1-byte hashes). A
+/// MeshCore flood carries no hop field — the path length *is* the budget — so
+/// a copy with more path entries than ours is a copy a relay further on
+/// stamped, which is the echo the retry tracker waits for.
+const MC_FLOOD_MAX: u8 = 64;
+
+/// Retry key of a Meshtastic packet: sender and packet id (the reference's
+/// `mt_retry_key`).
+fn mt_retry_key(from: u32, id: u32) -> u64 {
+    (u64::from(from)) << 32 | u64::from(id)
+}
+
+/// Retry key of a MeshCore packet: its dedup hash. The hash covers type and
+/// payload with the flood path **excluded**, which is exactly what a retry key
+/// needs: every copy of one packet — ours, a sibling's, the echo further on —
+/// shares it (fact 20), so one key names the packet across all of them.
+fn mc_retry_key(f: &rr_meshcore::Frame) -> u64 {
+    u64::from_le_bytes(f.dedup_hash())
+}
+
+/// The first byte of a node heard originating a zero-hop flood directly, for
+/// the edge rule's client count (the reference's `mc_client_id`): the source
+/// hash for the addressing types, the advertiser's key prefix for a
+/// chat/sensor advert, `Some(None)` for a group text (a client, but one that
+/// does not name itself), `None` for a type that says nothing.
+fn mc_client_id(f: &rr_meshcore::Frame) -> Option<Option<u8>> {
+    use rr_meshcore::relay::{parse_advert, ADV_TYPE_CHAT, ADV_TYPE_SENSOR};
+    use rr_meshcore::{
+        PT_ADVERT, PT_ANON_REQ, PT_GRP_DATA, PT_GRP_TXT, PT_PATH, PT_REQ, PT_TXT_MSG,
+    };
+    match f.payload_type() {
+        PT_ADVERT => {
+            let a = parse_advert(f.payload)?;
+            matches!(a.adv_type, ADV_TYPE_CHAT | ADV_TYPE_SENSOR).then_some(Some(a.pubkey[0]))
+        }
+        // Destination hash, then the source hash (or key).
+        PT_TXT_MSG | PT_REQ | PT_ANON_REQ | PT_PATH => Some(f.payload.get(1).copied()),
+        PT_GRP_TXT | PT_GRP_DATA => Some(None),
+        _ => None,
+    }
+}
+
+/// A stop rule fired for a tracked frame: pull its queued retry copy (if one
+/// is still queued) and say which rule fired. `n == 0` means the copy was
+/// already gone — sent, or dropped for duty — and the stop stands on its own.
+fn retry_stop(run: &mut Run, tag: u16, why: &str, sink: Option<&server::Shared>) {
+    let n = run.queue.cancel_relays(|i| i.tag == tag);
+    run.stats.retry_cancelled += n as u64;
+    emit(
+        sink,
+        "tx",
+        format!(
+            "    retry stopped (tag={tag}: {why}){} — a copy further along is on the air",
+            if n > 0 {
+                format!(
+                    ", {n} queued {} dropped",
+                    if n == 1 { "copy" } else { "copies" }
+                )
+            } else {
+                String::new()
+            }
+        ),
+    );
+}
+
+/// A tracked item reached the air: tell the retry tracker and the overhear
+/// watch, and queue the next retry attempt when the mode says there is one.
+///
+/// The retry is the **exact frame** just sent, on the same slot, after the
+/// echo window the mode drew — same queue, so the duty budget and LBT apply
+/// to it like any relay. Every retry is a transmit *attempt* waiting for a
+/// copy further along to prove the first one was heard; the log line says so
+/// because a retry is not a new relay and must not be read as one.
+fn retry_on_air(cfg: &Config, run: &mut Run, item: &TxItem, sink: Option<&server::Shared>) {
+    if item.tag == 0 {
+        return;
+    }
+    let now = crate::retry::now_ms();
+    // A stand-in send is counted by the watch; the retry tracker ignores tags
+    // it does not know (a stand-in's tag is not a tracked flood).
+    run.overhear.on_sent(item.tag);
+    let slot = &cfg.scan_plan()[item.slot];
+    let rcfg = run
+        .retry_cfg
+        .resolved(slot.protocol != "meshcore", run.retries.sparse(now));
+    let spec = cfg.slot_radio_spec(slot);
+    let air_ms = item.airtime.as_millis() as u64;
+    // Keymind's "full frame": 255 B on this slot's air, the same shape the
+    // reference prices (`MAX_TRANS_UNIT`).
+    let full_ms = airtime_of(&spec, 255).as_millis() as u64;
+    let slot_ms = rr_meshtastic::slot_time_ms(slot.sf, slot.bw_khz) as u64;
+    let mut jitter = OsJitter;
+    let was_retry = run.retries.attempt_of(item.tag) > 0;
+    let next = run
+        .retries
+        .on_sent(&rcfg, item.tag, now, air_ms, full_ms, slot_ms, &mut jitter);
+    if let Some((delay_ms, tag)) = next {
+        let now_i = Instant::now();
+        if !run.budgets.try_consume(item.slot, item.airtime, now_i) {
+            run.stats.budget_drops += 1;
+            emit(
+                sink,
+                "tx",
+                format!(
+                    "    retry slot {} dropped (duty budget) — the attempt is not queued",
+                    slot.name
+                ),
+            );
+            return;
+        }
+        run.stats.retry_queued += 1;
+        run.queue.push(TxItem {
+            priority: Priority::Relay,
+            frame: item.frame.clone(),
+            airtime: item.airtime,
+            not_before: now_i + Duration::from_millis(delay_ms),
+            slot: item.slot,
+            mt_from: item.mt_from,
+            mt_id: item.mt_id,
+            snr4: item.snr4,
+            hops: item.hops,
+            // The delay is the echo window the tracker drew, not a role-model
+            // contention window: re-drawing it would compress the wait an echo
+            // needs to be heard inside.
+            redraw: false,
+            tag,
+        });
+        emit(
+            sink,
+            "tx",
+            format!(
+                "    retry queued slot {} tag={tag} in {delay_ms} ms{} — a retransmit of a \
+                 frame already on air, waiting for a copy further along (attempt, not delivery)",
+                slot.name,
+                if was_retry { " (retry)" } else { "" }
+            ),
+        );
+    }
+}
+
+/// `[retry] overhear`: learn who hears whom and which way works, from the
+/// frames that pass by. A flood's path lists its relays in order, so the
+/// entries after our own hash are chains that worked in the direction we
+/// would send; a directed packet's path from our hash on (or from a hop a
+/// link proves hears us) is the same kind of evidence, chosen by its sender
+/// from an exchange that worked. TRACE teaches nothing (its path is a level
+/// list, not an identity list).
+fn learn_links_routes(run: &mut Run, f: &rr_meshcore::Frame, now_ms: u64) {
+    let Some(own3) = run.own_path_hash else {
+        return;
+    };
+    let hs = f.path_hash_size as usize;
+    // 1-byte hashes name about one repeater in 256: nothing is learned from
+    // or rewritten for them (the reference's rule, same as `links`).
+    if !(2..=3).contains(&hs) || own3.len() < hs {
+        return;
+    }
+    let own = &own3[..hs];
+    let now_s = (now_ms / 1000) as u32;
+    let path = f.path;
+    let m = f.path_hops();
+    let entry = |i: usize| &path[i * hs..(i + 1) * hs];
+    if f.is_flood() {
+        run.mc_links
+            .note_path(path, hs, own, mc_retry_key(f) as u32, now_s);
+        // A flood path after our own hash: each relay after us heard the one
+        // before it.
+        let at = (0..m).rev().find(|&i| entry(i) == own);
+        if let Some(k) = at {
+            run.mc_routes.note_forward(&path[(k + 1) * hs..], hs, now_s);
+        }
+    } else if f.payload_type() != rr_meshcore::PT_TRACE {
+        // A directed path from our own hash on, or from a hop on it that a
+        // link proves hears us.
+        let at = (0..m).rev().find(|&i| entry(i) == own);
+        let from = at
+            .map(|k| k + 1)
+            .or_else(|| (0..m).find(|&i| run.mc_links.good(own, entry(i), now_s).is_some()));
+        if let Some(i) = from {
+            run.mc_routes.note_forward(&path[i * hs..], hs, now_s);
+        }
+    }
+}
+
+/// A copy of a directed packet was heard: cancel our queued stand-in when the
+/// copy is further along, or count it late when ours already went out. What
+/// counts as further along: for a queued stand-in, a copy with fewer hashes
+/// than the one we heard (the next hop forwarded it) or the same count with a
+/// different path (a hop passed it on another way); for one sent, a copy past
+/// our stand-in's own position but not the whole way — the packet may have
+/// gone on without us.
+fn overheard_copy(run: &mut Run, f: &rr_meshcore::Frame, sink: Option<&server::Shared>) {
+    let key = mc_retry_key(f);
+    let c = f.path_hops() as u8;
+    let sig = crate::overhear::path_sig(f.path);
+    let seen_before = run
+        .overhear
+        .stats
+        .cancelled
+        .wrapping_add(run.overhear.stats.late);
+    if let Some(tag) = run.overhear.heard(key, |w| {
+        if w.sent {
+            c >= w.ours && c < w.left
+        } else {
+            c < w.left || (c == w.left && sig != w.sig)
+        }
+    }) {
+        let n = run.queue.cancel_relays(|i| i.tag == tag);
+        emit(
+            sink,
+            "tx",
+            format!(
+                "    mc overhear stand-in dropped (tag={tag}){} — a copy further along is on \
+                 the air",
+                if n > 0 { "" } else { " (already gone)" }
+            ),
+        );
+    }
+    if seen_before
+        != run
+            .overhear
+            .stats
+            .cancelled
+            .wrapping_add(run.overhear.stats.late)
+    {
+        run.overhear.note_cause(c, sig);
+    }
+}
+
+/// `[retry] overhear`: stand in at once for directed packet `f` (as heard:
+/// the path its sender chose, `N1, ..., Nm`) that does not name us. The ways,
+/// fewest hops first:
+///
+/// - our hash further down the path: on from there;
+/// - straight to N2 when it hears us ([`rr_meshcore::links`]);
+/// - our route to a later Nj ([`rr_meshcore::routes`]), then the rest of the
+///   path.
+///
+/// A stand-in is never longer than the path it replaces and never goes through
+/// the silent first hop — and when no way is known, `no_route` is the counted
+/// answer: the daemon does not invent a route. Sends contend, fewer hops left
+/// going first; a copy further along cancels ours before it goes, and one
+/// after it went counts late.
+fn mc_overhear(
+    cfg: &Config,
+    run: &mut Run,
+    slot: usize,
+    f: &rr_meshcore::Frame<'_>,
+    now: u64,
+    sink: Option<&server::Shared>,
+) {
+    let (hs, m) = (f.path_hash_size as usize, f.path_hops());
+    let key = mc_retry_key(f);
+    if hs < 2 || m == 0 || run.overhear.blocks(key, m as u8) {
+        return;
+    }
+    let Some(own3) = run.own_path_hash else {
+        return;
+    };
+    let own = &own3[..hs];
+    let now_s = (now / 1000) as u32;
+    let path = f.path;
+    let entry = |i: usize| &path[i * hs..(i + 1) * hs];
+    // Our hash at the head is our own delivery, not an overhear.
+    let us_at = (0..m).find(|&i| entry(i) == own);
+    if us_at == Some(0) {
+        return;
+    }
+    run.overhear.candidate();
+    let mut best: Option<(Vec<u8>, usize)> = None;
+    let mut consider = |head: &[u8], from: usize| {
+        let count = head.len() / hs + (m - from);
+        if count > m || (count + 1) * hs > rr_meshcore::MAX_PATH_BYTES {
+            return;
+        }
+        if best.as_ref().is_none_or(|(_, c)| count < *c) {
+            let mut v = head.to_vec();
+            v.extend_from_slice(&path[from * hs..]);
+            best = Some((v, count));
+        }
+    };
+    if let Some(k) = us_at {
+        consider(&[], k + 1);
+    }
+    if m >= 2 && run.mc_links.good(own, entry(1), now_s).is_some() {
+        consider(&[], 1);
+    }
+    for j in 1..m {
+        if let Some(r) = run.mc_routes.to(entry(j), hs, now_s) {
+            let head: Vec<u8> = r
+                .path
+                .chunks(r.size as usize)
+                .flat_map(|h| h[..hs].to_vec())
+                .collect();
+            // Never through the silent first hop.
+            if !head.chunks(hs).any(|h| h == entry(0)) {
+                consider(&head, j + 1);
+            }
+        }
+    }
+    let Some((way, count)) = best else {
+        run.overhear.no_route();
+        return;
+    };
+    // The stand-in frame: the heard bytes with the new path. The dedup hash
+    // excludes the path for every type but TRACE, so the stand-in and the
+    // original are the same packet as far as every node's seen table.
+    let Some(out) = rr_meshcore::relay::rewrite_path(f, &way) else {
+        return;
+    };
+    let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
+    let airtime = airtime_of(&spec, out.len());
+    let now_i = Instant::now();
+    if !run.budgets.try_consume(slot, airtime, now_i) {
+        run.stats.budget_drops += 1;
+        return;
+    }
+    // Sends contend, fewer hops left going first: the rank is a contention
+    // grid position (the reference's `count*air/2 + rand(0..air)`), so two
+    // stand-ins for different packets rarely leave together.
+    let mut jitter = OsJitter;
+    let rank = count as u64 * airtime.as_millis() as u64 / 2
+        + u64::from(jitter.next_below(airtime.as_millis() as u32 + 1));
+    let tag = run.retries.fresh_tag();
+    let w = crate::overhear::Watch {
+        key,
+        tag,
+        left: m as u8,
+        ours: count as u8,
+        sig: crate::overhear::path_sig(path),
+        at: now,
+        ..Default::default()
+    };
+    if run.overhear.add(w) {
+        let out_len = out.len();
+        run.queue.push(TxItem {
+            priority: Priority::Relay,
+            frame: out,
+            airtime,
+            not_before: now_i + Duration::from_millis(rank),
+            slot,
+            mt_from: None,
+            mt_id: None,
+            snr4: None,
+            hops: None,
+            redraw: false,
+            tag,
+        });
+        emit(
+            sink,
+            "tx",
+            format!(
+                "    mc overhear {} -> slot {} len={} way={} hash{} left of {} — a stand-in \
+                 for a directed packet that does not name us, delay={rank} ms (attempt, not \
+                 delivery)",
+                f.type_name(),
+                cfg.scan_plan()[slot].name,
+                out_len,
+                count,
+                if count == 1 { "" } else { "es" },
+                m
+            ),
+        );
+    }
+}
+
 /// Build and queue the relay copy of a Meshtastic frame: the header rewrite,
 /// the duty gate, and the role-derived delay. One function because there are
 /// two callers — a fresh packet, and an originator retransmit whose queued copy
@@ -4977,6 +5460,36 @@ fn queue_mt_relay(
         run.stats.budget_drops += 1;
         return;
     }
+    // `[retry]`: track the relay copy so an echo can stop it. The key is the
+    // packet identity (sender, id); the budget is the hop limit **this queued
+    // frame carries**, and the hops taken include ours — a frame with no
+    // budget left is never tracked, because no relay can repeat it and there
+    // is no echo to wait for. Meshtastic floods carry a hop budget, so `auto`
+    // resolves to any distance for them (the reference's rule).
+    let tag = if run.retry_cfg.mode != crate::retry::RetryMode::Off {
+        let now_ms = crate::retry::now_ms();
+        let rcfg = run.retry_cfg.resolved(true, false);
+        let key = mt_retry_key(h.from, h.id);
+        let hops = h.hop_start.saturating_sub(relay.hop_limit);
+        let tag = run.retries.track(
+            &rcfg,
+            now_ms,
+            key,
+            hops,
+            relay.hop_limit,
+            crate::retry::MAX_COUNT,
+        );
+        if tag != 0 {
+            // An equal hop limit from a relay that is not the one that sent
+            // it to us, and not ours, is the echo too (a downstream relay
+            // that does not decrement — frictionless, or a favourite router).
+            run.retries
+                .set_upstream(tag, h.relay_node, run.my_id.map_or(0, |id| id as u8));
+        }
+        tag
+    } else {
+        0
+    };
     // The relay delay: a fixed pin (lab escape hatch), or the role
     // model — firmware's `getTxDelayMsecWeighted` with the SNR this
     // frame arrived with. A frame without a measured SNR (offline
@@ -5017,6 +5530,7 @@ fn queue_mt_relay(
         // `[relay] backoff_ms`, so it is re-drawn exactly as firmware re-times
         // a queued relay (a pinned delay stays pinned — `TxItem::redraw`).
         redraw: cfg.relay.backoff_ms.is_none(),
+        tag,
     });
     emit(
         sink,
@@ -5265,6 +5779,7 @@ fn mc_discover_reply(
         snr4: Some(snr4),
         hops: None,
         redraw: false,
+        tag: 0,
     });
     run.stats.mc_fwd += 1;
     emit(
@@ -5371,6 +5886,7 @@ fn mc_trace_relay(
             // upgrade can never match it.
             hops: None,
             redraw: false,
+            tag: 0,
         });
         sent += 1;
         run.stats.mc_fwd += 1;
@@ -5516,6 +6032,84 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                     repeated_by.join("+")
                 ),
             );
+        }
+    }
+    // `[retry]` echo and `[retry] overhear` bookkeeping, **before the
+    // seen-ring gate**: an echo of a packet we retried, or a copy of a
+    // directed packet we stood in for, *is* a duplicate by packet hash (the
+    // path is not part of it, fact 20), and the gate below would swallow the
+    // evidence. A monitor run keeps no relay state at all, so neither hook
+    // runs in it.
+    let retries_on = run.retry_cfg.mode != crate::retry::RetryMode::Off && !monitor;
+    let overhear_on = cfg.retry.overhear && !monitor;
+    if retries_on || overhear_on {
+        let now = crate::retry::now_ms();
+        let key = mc_retry_key(&f);
+        if f.is_flood() {
+            if retries_on {
+                let rcfg = run.retry_cfg.resolved(false, run.retries.sparse(now));
+                // A copy with less budget than ours: a relay further on
+                // stamped it. MeshCore floods carry no hop field — the path
+                // length *is* the budget, against MeshCore's flood max.
+                let budget = MC_FLOOD_MAX.saturating_sub(f.path_hops() as u8);
+                if let Some(tag) = run.retries.heard(key, budget, None) {
+                    retry_stop(run, tag, "echo", sink);
+                }
+                if f.path_hops() > 0 {
+                    // The last path entry is the node that sent it to us.
+                    let relay = f.path_entries().last().and_then(|e| e.first().copied());
+                    if let Some(r) = relay {
+                        if let Some(tag) = run.retries.heard_from(&rcfg, key, r, true, now) {
+                            retry_stop(run, tag, "held", sink);
+                        }
+                    }
+                    // The backbone score: every node on this path stands
+                    // next to the ones beside it.
+                    let ids: Vec<u8> = f
+                        .path_entries()
+                        .filter_map(|e| e.first().copied())
+                        .collect();
+                    for &id in &ids {
+                        if let Some(tag) = run.retries.held_by(key, id) {
+                            retry_stop(run, tag, "held by path", sink);
+                        }
+                    }
+                    if let Some(own) = run.own_path_hash {
+                        run.retries.note_path(&ids, own[0], now);
+                    }
+                }
+            }
+            if overhear_on {
+                learn_links_routes(run, &f, now);
+            }
+            if retries_on && f.path_hops() == 0 {
+                // A client originating directly (the edge rule's count).
+                if let Some(id) = mc_client_id(&f) {
+                    run.retries.heard_client(id, now);
+                }
+            }
+        } else if overhear_on && !matches!(pt, rr_meshcore::PT_TRACE | rr_meshcore::PT_MULTIPART) {
+            // A copy of a directed packet: cancel or count late the stand-in
+            // we may have queued for it.
+            overheard_copy(run, &f, sink);
+            learn_links_routes(run, &f, now);
+            // And consider standing in for it, when it does not name us: a
+            // packet addressed to us is our delivery to make (which this
+            // daemon does not make), not an overhear.
+            let names_us = run.own_path_hash.is_some_and(|own| {
+                f.payload.first() == Some(&own[0])
+                    && matches!(
+                        pt,
+                        rr_meshcore::PT_ANON_REQ
+                            | rr_meshcore::PT_REQ
+                            | rr_meshcore::PT_TXT_MSG
+                            | rr_meshcore::PT_PATH
+                            | rr_meshcore::PT_RESPONSE
+                    )
+            });
+            if !names_us {
+                mc_overhear(cfg, run, slot, &f, now, sink);
+            }
         }
     }
     // Packet-hash seen-ring = upstream `_tables->wasSeen(pkt)`: suppress
@@ -5764,8 +6358,50 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         skip("path full", run);
         return;
     };
+    // `[retry]`: track the stamped copy so an echo can stop it. One tag for
+    // every egress slot the copy leaves from (the common case is one); a
+    // heard echo cancels the queued copies by tag. The budget is MeshCore's
+    // flood max less our copy's path length — a flood carries no hop field,
+    // the path length *is* the budget, so a copy with a longer path is a copy
+    // a relay further on stamped. MeshCore floods carry no hop budget of
+    // their own, so `auto` resolves to the near-origin path limit. Only when
+    // there is air to forward to: a tracked frame that never queues would
+    // only expire.
+    let egress_slots = cfg.mc_egress_slots(slot);
+    let tag = if run.retry_cfg.mode != crate::retry::RetryMode::Off && !egress_slots.is_empty() {
+        let now_ms = crate::retry::now_ms();
+        let rcfg = run.retry_cfg.resolved(false, run.retries.sparse(now_ms));
+        let key = mc_retry_key(&f);
+        let hops = (f.path_hops() + 1) as u8;
+        let budget = MC_FLOOD_MAX.saturating_sub(hops);
+        let cap = if run.retry_cfg.mode == crate::retry::RetryMode::Keymind {
+            // KeymindCascade's per-type cap: group text in full, direct text
+            // and path returns twice, requests and adverts never.
+            crate::retry::keymind_mc_cap(f.payload_type())
+        } else {
+            crate::retry::MAX_COUNT
+        };
+        // The nodes our copy's path carries: the heard path's bytes, then
+        // ours. The one before ours is the relay that sent it to us — it has
+        // the packet and will not repeat it, so where few relays hear us it
+        // does not count among the relays whose copy stops ours.
+        let ids: Vec<u8> = f
+            .path_entries()
+            .filter_map(|e| e.first().copied())
+            .collect();
+        let from = ids.last().copied().unwrap_or(0);
+        let tag = run
+            .retries
+            .track_from(&rcfg, now_ms, key, hops, budget, cap, from);
+        // A backbone neighbour anywhere on our copy's path (minus ours) holds
+        // the packet: the edge rule decides its attempts.
+        run.retries.seen_by(&rcfg, tag, &ids, now_ms);
+        tag
+    } else {
+        0
+    };
     let now = Instant::now();
-    for eg in cfg.mc_egress_slots(slot) {
+    for eg in egress_slots {
         let spec = cfg.slot_radio_spec(cfg.scan_plan()[eg]);
         let airtime = airtime_of(&spec, egress.len());
         if !run.budgets.try_consume(eg, airtime, now) {
@@ -5795,6 +6431,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             // draw from a second time: the forward keeps what `forward_delay`
             // computed for it.
             redraw: false,
+            tag,
         });
         run.stats.mc_fwd += 1;
         emit(
@@ -5991,6 +6628,7 @@ fn queue_shifts(
             // radio never heard the frame) role grid — so the answer is the same
             // test, with the MeshCore case excluded for the reason above.
             redraw: sh.mc_key.is_none() && cfg.relay.backoff_ms.is_none(),
+            tag: 0,
         });
         run.stats.bridge_tx += 1;
         emit(
@@ -8714,6 +9352,7 @@ cr = 5
             snr4,
             hops: Some(2),
             redraw,
+            tag: 0,
         }
     }
 
@@ -12153,5 +12792,292 @@ cr = 5
         );
         assert_eq!(reply.snr_towards.len(), rd.route.len() + 1);
         assert!(reply.route_back.is_empty(), "{:?}", reply.route_back);
+    }
+
+    // ---- [retry] and [retry] overhear ------------------------------------
+    //
+    // The tracker is driven the way the scan loop drives it: `hear` hands a
+    // frame to `handle_rx` (the relay is queued and tracked), and
+    // `retry_on_air` is the scan loop's own TX hook — what a *successful*
+    // `tx_frame` calls. Nothing here asserts a simulated frame was heard:
+    // every stop rule is fed a frame this test injects, and every send is a
+    // call the loop itself makes.
+
+    /// An instant past every echo window the modes can draw (the widest is
+    /// the four-times-doubled window, ~2 minutes at SF11/250).
+    fn far_future() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    /// A directed MeshCore frame with 2-byte path hashes: the header, the
+    /// `path_len` byte, the path, then `dest`, `src` and an opaque body (the
+    /// overhear path reads the header and the path, never the body).
+    fn mc_direct_frame(dest: u8, src: u8, path: &[[u8; 2]]) -> Vec<u8> {
+        let mut f = vec![
+            (rr_meshcore::PT_TXT_MSG << 2) | rr_meshcore::ROUTE_DIRECT,
+            (1 << 6) | path.len() as u8,
+        ];
+        for h in path {
+            f.extend_from_slice(h);
+        }
+        f.push(dest);
+        f.push(src);
+        f.extend_from_slice(&[0xAA; 12]);
+        f
+    }
+
+    /// A flood with 2-byte path hashes and the given payload.
+    fn mc_flood_path(path: &[[u8; 2]], payload: &[u8]) -> Vec<u8> {
+        let mut f = vec![
+            (rr_meshcore::PT_GRP_TXT << 2) | rr_meshcore::ROUTE_FLOOD,
+            (1 << 6) | path.len() as u8,
+        ];
+        for h in path {
+            f.extend_from_slice(h);
+        }
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// One MeshCore slot with an explicit path hash and overhear on. The
+    /// flood forwarder stays off: a stand-in is not a flood forward, and this
+    /// keeps the queue's contents unambiguous.
+    fn mc_overhear_cfg() -> Config {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+[mc_relay]
+path_hash = "0x7d1b09"
+[retry]
+overhear = true
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    /// (a) A queued relay with `[retry] mode = "heard"` is retried when
+    /// nothing is heard — the exact frame, same slot, after the echo window —
+    /// and never past `count`.
+    #[test]
+    fn a_tracked_relay_is_retried_once_when_nothing_is_heard_and_never_past_count() {
+        let cfg = mt_cfg("\n[relay]\nbackoff_ms = 0\n[retry]\nmode = \"heard\"\ncount = 1\n");
+        let mut run = Run::new(&cfg);
+        let frame = mt_frame(3);
+        hear(&cfg, &frame, &mut run);
+        assert_eq!(run.queue.len(), 1, "the relay is queued");
+        let tag = run.queue.front().unwrap().tag;
+        assert_ne!(tag, 0, "and tracked for retries");
+        // The first send reaches the air: the tracker queues one retry.
+        let item = run.queue.pop_ready(Instant::now()).unwrap();
+        retry_on_air(&cfg, &mut run, &item, None);
+        assert_eq!(run.queue.len(), 1, "one retry queued");
+        {
+            let r = run.queue.front().unwrap();
+            assert_eq!(r.tag, tag, "the retry carries the tracked tag");
+            assert_eq!(r.frame, item.frame, "the retry is the exact frame");
+            assert_eq!(r.slot, item.slot, "on the same slot");
+            assert_eq!(r.priority, Priority::Relay);
+            assert!(r.not_before > Instant::now(), "after the echo window");
+        }
+        assert_eq!(run.stats.retry_queued, 1);
+        // The retry reaches the air: `count` is spent, the sequence ends.
+        let item2 = run.queue.pop_ready(far_future()).unwrap();
+        retry_on_air(&cfg, &mut run, &item2, None);
+        assert!(run.queue.is_empty(), "count = 1: no retry past the count");
+        assert!(run.retries.is_empty(), "the sequence ended");
+        assert_eq!(run.stats.retry_queued, 1, "no second attempt was queued");
+        assert_eq!(run.retries.stats.sent, 1, "one retry reached the air");
+        assert_eq!(run.retries.stats.exhausted, 1, "and it ran out unheard");
+        // A stale tag does not resurrect it.
+        let stale = TxItem {
+            tag,
+            ..item2.clone()
+        };
+        retry_on_air(&cfg, &mut run, &stale, None);
+        assert!(run.queue.is_empty());
+    }
+
+    /// (b) A copy with fewer hops left heard after our send is a relay
+    /// further on: the pending retry is pulled from the queue by its tag —
+    /// by the retry tracker, not by the role's dupe rule.
+    #[test]
+    fn a_copy_with_fewer_hops_left_stops_the_pending_retry() {
+        let cfg = mt_cfg("\n[relay]\nbackoff_ms = 0\n[retry]\nmode = \"keymind\"\ncount = 2\n");
+        let mut run = Run::new(&cfg);
+        // Heard at hop 3: our copy carries hop 2, the budget the echo rule
+        // compares against.
+        hear(&cfg, &mt_frame(3), &mut run);
+        let item = run.queue.pop_ready(Instant::now()).unwrap();
+        retry_on_air(&cfg, &mut run, &item, None);
+        assert_eq!(run.queue.len(), 1, "the first retry is pending");
+        let tag = item.tag;
+        // A copy at hop 1: a relay further on repeated it.
+        hear(&cfg, &mt_frame(1), &mut run);
+        assert!(run.queue.is_empty(), "the pending retry is pulled");
+        assert_eq!(
+            run.stats.retry_cancelled, 1,
+            "counted as a cancelled attempt"
+        );
+        assert_eq!(run.retries.stats.echoed, 1, "the echo rule stopped it");
+        assert!(run.retries.is_empty(), "the frame is no longer tracked");
+        assert_eq!(
+            run.stats.relay_cancelled, 0,
+            "the role's dupe rule found nothing: the retry tracker acted, \
+             keyed to the tag, before the dupe gate"
+        );
+        // The stopped sequence does not resurrect on the next send of a
+        // stale tag.
+        let stale = TxItem {
+            tag,
+            ..item.clone()
+        };
+        retry_on_air(&cfg, &mut run, &stale, None);
+        assert!(run.queue.is_empty());
+    }
+
+    /// (c) An overheard directed packet that does not name us gets a
+    /// stand-in by a way known to work — here our hash further down the
+    /// path — carrying the path after it and the same payload.
+    #[test]
+    fn an_overhear_stand_in_carries_the_path_after_our_hash() {
+        let cfg = mc_overhear_cfg();
+        let mut run = Run::new(&cfg);
+        let us = [0x7D, 0x1B];
+        let n1 = [0xA0, 0xA1];
+        let n3 = [0xC0, 0xC1];
+        let orig = mc_direct_frame(0x42, 0x51, &[n1, us, n3]);
+        hear(&cfg, &orig, &mut run);
+        assert_eq!(run.queue.len(), 1, "a stand-in is queued");
+        let item = run.queue.pop_ready(far_future()).unwrap();
+        assert_ne!(item.tag, 0, "and watched under a fresh tag");
+        let g = rr_meshcore::Frame::parse(&item.frame).expect("the stand-in parses");
+        let fo = rr_meshcore::Frame::parse(&orig).expect("the original parses");
+        assert!(g.is_direct());
+        assert_eq!(g.path, n3, "the path is what remains after our hash");
+        assert_eq!(g.path_hops(), 1);
+        assert_eq!(g.payload, fo.payload, "the payload is untouched");
+        assert_eq!(g.dedup_hash(), fo.dedup_hash(), "the same packet");
+        let o = &run.overhear.stats;
+        assert_eq!((o.candidates, o.queued, o.no_route), (1, 1, 0));
+        // The stand-in is an attempt, not a delivery: nothing else moved.
+        assert_eq!(run.stats.relayed, 0, "nothing has transmitted yet");
+    }
+
+    /// (c, cont.) A copy further along cancels a queued stand-in; one heard
+    /// after the send counts late. The watch stays either way, so the packet
+    /// is not taken on again.
+    #[test]
+    fn a_copy_further_along_cancels_a_queued_stand_in_and_counts_a_sent_one_late() {
+        let cfg = mc_overhear_cfg();
+        let us = [0x7D, 0x1B];
+        let n1 = [0xA0, 0xA1];
+        let n3 = [0xC0, 0xC1];
+        let orig = mc_direct_frame(0x42, 0x51, &[n1, us, n3]);
+        // The forwarded copy: N1 dropped its own hash, the packet went on.
+        let fwd = mc_direct_frame(0x42, 0x51, &[us, n3]);
+
+        // Cancelled before the send.
+        let mut run = Run::new(&cfg);
+        hear(&cfg, &orig, &mut run);
+        assert_eq!(run.queue.len(), 1);
+        hear(&cfg, &fwd, &mut run);
+        assert!(run.queue.is_empty(), "a copy further along cancels it");
+        assert_eq!(run.overhear.stats.cancelled, 1);
+        assert_eq!(run.overhear.stats.late, 0);
+        assert!(
+            run.overhear
+                .has(mc_retry_key(&rr_meshcore::Frame::parse(&orig).unwrap())),
+            "the watch stays"
+        );
+        // A second copy changes nothing: the packet is not taken on again.
+        hear(&cfg, &fwd, &mut run);
+        assert!(run.queue.is_empty());
+        assert_eq!(run.overhear.stats.cancelled, 1, "counted once");
+
+        // Counted late after the send.
+        let mut run = Run::new(&cfg);
+        hear(&cfg, &orig, &mut run);
+        let item = run.queue.pop_ready(far_future()).unwrap();
+        retry_on_air(&cfg, &mut run, &item, None);
+        assert_eq!(run.overhear.stats.sent, 1, "the stand-in went out");
+        hear(&cfg, &fwd, &mut run);
+        assert_eq!(
+            run.overhear.stats.late, 1,
+            "and a copy further along followed"
+        );
+        assert_eq!(
+            run.overhear.stats.cancelled, 0,
+            "nothing was left to cancel"
+        );
+        assert!(run.queue.is_empty(), "the late copy queues nothing");
+    }
+
+    /// (c, cont.) A packet with no known way is `no_route` — a counted,
+    /// valid outcome — and a packet addressed to us is never an overhear.
+    /// The daemon does not invent a route.
+    #[test]
+    fn overhear_counts_no_route_and_never_stands_in_for_its_own_packets() {
+        let cfg = mc_overhear_cfg();
+        let mut run = Run::new(&cfg);
+        let n1 = [0xA0, 0xA1];
+        let n2 = [0xB0, 0xB1];
+        // No hash of ours in the path, no link, no route: no way known.
+        let orphan = mc_direct_frame(0x42, 0x51, &[n1, n2]);
+        hear(&cfg, &orphan, &mut run);
+        assert!(run.queue.is_empty(), "no way known: nothing is queued");
+        assert_eq!(run.overhear.stats.no_route, 1, "counted as no_route");
+        assert_eq!(run.overhear.stats.candidates, 1);
+        // Addressed to us (the destination hash is our leading byte): our
+        // delivery to make, not an overhear — not even a candidate.
+        let to_us = mc_direct_frame(0x7D, 0x51, &[n1, n2]);
+        hear(&cfg, &to_us, &mut run);
+        assert!(run.queue.is_empty());
+        assert_eq!(
+            run.overhear.stats.candidates, 1,
+            "not counted as a candidate"
+        );
+        assert_eq!(run.overhear.stats.no_route, 1, "and not as no_route either");
+    }
+
+    /// (c, cont.) Links and routes are learned from the floods that pass by:
+    /// two sightings of `us -> B` in flood paths prove B hears us, and a
+    /// direct packet whose first hop is silent can then skip to B. The
+    /// stand-in is built from what was seen, never from a guess.
+    #[test]
+    fn overhear_learns_the_way_from_flood_paths_and_skips_a_proven_link() {
+        let cfg = mc_overhear_cfg();
+        let mut run = Run::new(&cfg);
+        let us = [0x7D, 0x1B];
+        let b = [0xC0, 0xC1];
+        // A -> us -> B, twice, in two different floods: the link `us -> B`
+        // is seen twice (LINK_MIN), and the chain after us routes to B.
+        let f1 = mc_flood_path(&[[0xA0, 0xA1], us, b], b"first flood");
+        let f2 = mc_flood_path(&[[0xA5, 0xA6], us, b], b"second flood");
+        hear(&cfg, &f1, &mut run);
+        hear(&cfg, &f2, &mut run);
+        assert!(run.queue.is_empty(), "a flood forwards nothing here");
+        assert_eq!(run.mc_links.entries().len(), 1, "one link: us -> B");
+        assert_eq!(run.mc_links.good(&us, &b, 0), Some(2));
+        assert!(run.mc_routes.to(&b, 2, 0).is_some(), "a route to B");
+        // A direct packet past a silent first hop N1: N2 (B) hears us, so
+        // the stand-in skips N1.
+        let n1 = [0xD0, 0xD1];
+        let direct = mc_direct_frame(0x42, 0x51, &[n1, b]);
+        hear(&cfg, &direct, &mut run);
+        assert_eq!(run.queue.len(), 1, "the stand-in is queued");
+        let item = run.queue.pop_ready(far_future()).unwrap();
+        let g = rr_meshcore::Frame::parse(&item.frame).unwrap();
+        assert_eq!(g.path, b, "the silent hop is skipped for a proven link");
+        assert_eq!(g.path_hops(), 1, "one hash left of the original two");
     }
 }
