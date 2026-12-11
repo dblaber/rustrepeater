@@ -143,6 +143,52 @@
   font-size: 12px;
 }
 
+/* CAD false-alarm accounting: three numbers in columns — a card's numbers live
+   in columns, not a run-on — each with its qualifier on hover and the
+   denominator rule in the legend under them. The hairline on the left of every
+   cell draws the group apart from the probe fractions above it. */
+.noise-false {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.noise-false-cols {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.noise-false-c {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+  padding-left: 8px;
+  color: var(--dim);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-weight: 600;
+  cursor: help;
+}
+
+.noise-false-c b {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* A value the daemon did not send: an em dash in the dim, never a 0. */
+.noise-false-c b.na {
+  color: var(--dim);
+  font-weight: 500;
+}
+
 /* Floor histogram: the same 16-bucket / 4 dB / −124 dBm grid the packet-RSSI
    histogram uses, so both can sit on one axis without a second scale. */
 .noise-hist-wrap {

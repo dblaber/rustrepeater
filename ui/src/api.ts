@@ -1661,6 +1661,13 @@ export interface CadenceRow {
  * How much of the window the slot was busy. In `"dwell"` mode `busy_pct` is a
  * lower bound and the CAD fields are absent; `cad_probes`/`cad_busy` exist only
  * when `basis` is `"cad"`.
+ *
+ * The false-alarm fields grade the probes under the same `"cad"` basis:
+ * `cad_false_hits` are detections whose probe window closed with no header,
+ * `cad_false_pre` the subset whose `PREAMBLE_DETECTED` bit was latched, and
+ * `cad_late` the CAD commands that never confirmed — not probes, and excluded
+ * from both fractions' denominators. All four are **absent** (not 0) when the
+ * window holds no probes to grade; a measured 0 is a fact and prints as one.
  */
 export interface UsageRow {
   basis: string;
@@ -1669,6 +1676,11 @@ export interface UsageRow {
   listened_ms: number;
   cad_probes?: number;
   cad_busy?: number;
+  cad_false_hits?: number;
+  cad_false_pre?: number;
+  cad_late?: number;
+  /** `cad_false_hits / cad_probes * 100`; the caveat names the denominator. */
+  false_pct?: number;
   caveats: string[];
 }
 

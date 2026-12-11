@@ -550,6 +550,16 @@ pub struct SlotMinute {
     /// Fraction of that minute the air was busy, on the same basis as
     /// [`UsageRow::busy_pct`] (a lower bound under a dwell scan).
     pub busy_pct: Option<f64>,
+    /// Minute sums of the slot's CAD false-alarm counters — the same three
+    /// `/api/noise` reports over a window, bucketed per minute. **Deltas of
+    /// counters** (the minute's share of a lifetime total), never gauges like
+    /// `neighbours` and never distributions like the three above. `null` when
+    /// the minute holds no CAD observation — a dwell run never notes one — or
+    /// the ring does not reach back that far: the same "the daemon does not
+    /// know" statement `noise_dbm` makes, on the same terms.
+    pub cad_false_hits: Option<u64>,
+    pub cad_false_pre: Option<u64>,
+    pub cad_late: Option<u64>,
 }
 
 /// One aggregated minute. Everything except `decoded` and `neighbours` is a
@@ -862,6 +872,18 @@ struct CondSec {
     frames: u32,
     cad_probes: u32,
     cad_busy: u32,
+    /// CAD detections whose probe window closed with no header: the detector
+    /// answered when nothing had locked (yayrf's `false_hits`).
+    cad_false_hits: u32,
+    /// The subset of `cad_false_hits` whose `PREAMBLE_DETECTED` bit was
+    /// latched — noise that looked enough like a preamble to stop the chip's
+    /// RX timer, and nothing more (yayrf's `false_pre`).
+    cad_false_pre: u32,
+    /// CAD commands that never produced `CAD_DONE` within the visit's budget
+    /// (yayrf's `late`). Not probes: the visit measured nothing, so it joins
+    /// neither the probe nor the busy tally, and it is not a false alarm —
+    /// a late CAD is not a frame and a false hit is not "noise floor".
+    cad_late: u32,
 }
 
 /// What one slot has been seeing, as bounded rings of timestamped rows.
@@ -968,6 +990,29 @@ impl ChannelCondition {
         sec.cad_probes += 1;
         if busy {
             sec.cad_busy += 1;
+        }
+    }
+
+    /// One CAD visit whose command never produced `CAD_DONE` within the
+    /// visit's budget. Not a probe: the visit measured nothing, so it joins
+    /// neither the probe nor the busy tally — and not a false alarm either,
+    /// because a late CAD is not a frame's opposite, it is no verdict at all
+    /// (yayrf's `late`, counted apart from both).
+    pub fn note_cad_late(&mut self) {
+        let epoch = self.epoch();
+        self.sec(epoch).cad_late += 1;
+    }
+
+    /// One CAD detection whose probe window closed with no header: the
+    /// detection was a false alarm (yayrf's `false_hits`). `pre` is the
+    /// `PREAMBLE_DETECTED` bit the chip latched — the detector saw a preamble
+    /// shape that never became a header (`false_pre`).
+    pub fn note_cad_false(&mut self, pre: bool) {
+        let epoch = self.epoch();
+        let sec = self.sec(epoch);
+        sec.cad_false_hits += 1;
+        if pre {
+            sec.cad_false_pre += 1;
         }
     }
 
@@ -1241,6 +1286,9 @@ impl ChannelCondition {
         let watched = self.watched_ms(from);
         let probes: u64 = rows.iter().map(|s| u64::from(s.cad_probes)).sum();
         let busy_probes: u64 = rows.iter().map(|s| u64::from(s.cad_busy)).sum();
+        let false_hits: u64 = rows.iter().map(|s| u64::from(s.cad_false_hits)).sum();
+        let false_pre: u64 = rows.iter().map(|s| u64::from(s.cad_false_pre)).sum();
+        let late: u64 = rows.iter().map(|s| u64::from(s.cad_late)).sum();
 
         if cad && probes > 0 {
             return UsageRow {
@@ -1250,6 +1298,13 @@ impl ChannelCondition {
                 listened_ms: watched,
                 cad_probes: Some(probes),
                 cad_busy: Some(busy_probes),
+                // Measured, so zero is answerable here: probes happened and the
+                // ring graded them. A run with no probes takes the fallback
+                // branch below, where these stay absent.
+                cad_false_hits: Some(false_hits),
+                cad_false_pre: Some(false_pre),
+                cad_late: Some(late),
+                false_pct: Some(round2(false_hits as f64 * 100.0 / probes as f64)),
                 caveats: vec![
                     format!(
                         "busy_pct is the CAD busy fraction: {busy_probes} of {probes} probes on \
@@ -1261,6 +1316,13 @@ impl ChannelCondition {
                         "occupied_ms ({occupied_ms} ms) is the airtime of frames that actually \
                          completed in RX during the {window_s}s window and is a separate \
                          measurement from the probe fraction, not its numerator"
+                    ),
+                    format!(
+                        "false_pct is the false-alarm fraction: {false_hits} of {probes} \
+                         probes ({false_pre} of them with the preamble bit latched) found \
+                         nothing by the header deadline. The denominator is the probes that \
+                         completed; the {late} CAD commands that produced no CAD_DONE in \
+                         budget are cad_late and join neither tally"
                     ),
                 ],
             };
@@ -1295,6 +1357,14 @@ impl ChannelCondition {
             listened_ms: watched,
             cad_probes: None,
             cad_busy: None,
+            // No probes in the window, so nothing graded them: the false-alarm
+            // figures are absent, never a measured zero. (A late visit is not a
+            // probe either, and a false hit cannot exist without a detection to
+            // grade — the caveat below says the CAD fraction is not available.)
+            cad_false_hits: None,
+            cad_false_pre: None,
+            cad_late: None,
+            false_pct: None,
             caveats,
         }
     }
@@ -1344,6 +1414,9 @@ impl ChannelCondition {
         let occupied: u64 = rows.iter().map(|s| s.busy_ms).sum();
         let probes: u64 = rows.iter().map(|s| u64::from(s.cad_probes)).sum();
         let busy_probes: u64 = rows.iter().map(|s| u64::from(s.cad_busy)).sum();
+        let false_hits: u64 = rows.iter().map(|s| u64::from(s.cad_false_hits)).sum();
+        let false_pre: u64 = rows.iter().map(|s| u64::from(s.cad_false_pre)).sum();
+        let late: u64 = rows.iter().map(|s| u64::from(s.cad_late)).sum();
         // Same precedence as the windowed view: a CAD plan reports the probe
         // fraction, because that is the fraction of the air it actually looked at.
         let busy_pct = if probes > 0 {
@@ -1355,6 +1428,13 @@ impl ChannelCondition {
         } else {
             None
         };
+        // The false-alarm counters are sums over the minute's rows, and they are
+        // answered only when the minute holds a CAD observation: a dwell run
+        // never notes one (so the column stays `null`, which is "the daemon does
+        // not know", not "zero false alarms"), and a CAD minute with no visits
+        // graded nothing either. `false_pre` cannot exceed `false_hits`, so the
+        // false term alone gates it.
+        let cad_seen = probes > 0 || false_hits > 0 || late > 0;
         CondMinute {
             noise_dbm: if floors.is_empty() {
                 None
@@ -1367,6 +1447,9 @@ impl ChannelCondition {
                 Some(u64::from(median(&gaps)))
             },
             busy_pct,
+            cad_false_hits: cad_seen.then_some(false_hits),
+            cad_false_pre: cad_seen.then_some(false_pre),
+            cad_late: cad_seen.then_some(late),
         }
     }
 }
@@ -1377,6 +1460,16 @@ pub struct CondMinute {
     pub noise_dbm: Option<i16>,
     pub median_gap_ms: Option<u64>,
     pub busy_pct: Option<f64>,
+    /// Minute **sums** of the per-second CAD rows: detections whose probe
+    /// window closed with no header, the subset with the preamble bit latched,
+    /// and CAD commands that never answered. These are deltas of counters — the
+    /// minute's share of a lifetime total — never gauges and never
+    /// distributions like the three above, and the three kinds are not mixed.
+    /// `None` when the minute holds no CAD observation at all (a dwell run
+    /// never notes one, and a quiet minute of a CAD run graded nothing).
+    pub cad_false_hits: Option<u64>,
+    pub cad_false_pre: Option<u64>,
+    pub cad_late: Option<u64>,
 }
 
 /// The row for slot `n`, grown on demand.
@@ -1485,6 +1578,27 @@ pub struct UsageRow {
     pub cad_probes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad_busy: Option<u64>,
+    /// CAD mode only: detections whose probe window closed with no header. A
+    /// false hit is not "noise floor" and not a frame — it is the detector
+    /// answering when nothing had locked. A measured zero is a fact; the field
+    /// is absent, never zero, when the run made no probes to grade.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cad_false_hits: Option<u64>,
+    /// CAD mode only: the subset of `cad_false_hits` whose `PREAMBLE_DETECTED`
+    /// bit was latched — noise that stopped the chip's RX timer without ever
+    /// becoming a header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cad_false_pre: Option<u64>,
+    /// CAD mode only: CAD commands that never produced `CAD_DONE` within the
+    /// visit's budget. Not probes — the visit measured nothing — so they are
+    /// counted apart and join neither `false_pct`'s denominator nor `busy_pct`'s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cad_late: Option<u64>,
+    /// `cad_false_hits / cad_probes * 100`, to two decimals. The caveat names
+    /// the denominator: late visits are excluded from it, and a run with no
+    /// probes has no fraction to answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub false_pct: Option<f64>,
     pub caveats: Vec<String>,
 }
 
@@ -2434,6 +2548,9 @@ impl Shared {
                     s.noise_dbm = m.noise_dbm;
                     s.median_gap_ms = m.median_gap_ms;
                     s.busy_pct = m.busy_pct;
+                    s.cad_false_hits = m.cad_false_hits;
+                    s.cad_false_pre = m.cad_false_pre;
+                    s.cad_late = m.cad_late;
                 }
             }
         }
@@ -2762,6 +2879,24 @@ impl Shared {
     pub fn note_cad(&self, slot: usize, busy: bool) {
         let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
         cond_row(&mut rows, slot).note_cad(busy);
+    }
+
+    /// One CAD visit on this slot whose command never produced `CAD_DONE`
+    /// within the visit's budget. Not a probe — the visit measured nothing —
+    /// so it joins neither the probe nor the busy tally, and it is not a false
+    /// alarm: a late CAD is no verdict at all. See
+    /// [`ChannelCondition::note_cad_late`].
+    pub fn note_cad_late(&self, slot: usize) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_cad_late();
+    }
+
+    /// One CAD detection on this slot whose probe window closed with no
+    /// header; `pre` is the `PREAMBLE_DETECTED` bit the chip latched. See
+    /// [`ChannelCondition::note_cad_false`].
+    pub fn note_cad_false(&self, slot: usize, pre: bool) {
+        let mut rows = self.conditions.lock().unwrap_or_else(|p| p.into_inner());
+        cond_row(&mut rows, slot).note_cad_false(pre);
     }
 
     /// The oldest unix second any condition ring still holds, or `None` when no
@@ -3719,6 +3854,113 @@ mod tests {
             minute.frames,
             "three terms of one counter, not three totals"
         );
+    }
+
+    #[test]
+    fn cad_false_alarms_are_counted_apart_from_probes_and_late_visits() {
+        // The three CAD verdicts are three facts (yayrf's `Acc` keeps them
+        // apart for the same reason): a probe that found nothing, a detection
+        // that never became a header, and a command the chip never confirmed.
+        // None may join another's tally — a late CAD is not a frame and a
+        // false hit is not "noise floor" — and a dwell view must not invent
+        // any of them.
+        let mut c = ChannelCondition::default();
+        c.note_cad(false);
+        c.note_cad(false);
+        c.note_cad(true);
+        c.note_cad_false(true);
+        c.note_cad_false(false);
+        c.note_cad_late();
+
+        let v = c.view(unix_now(), 60, true, 250);
+        let u = &v.usage;
+        assert_eq!(u.basis, "cad");
+        assert_eq!(u.cad_probes, Some(3), "a late visit is not a probe");
+        assert_eq!(u.cad_busy, Some(1));
+        assert_eq!(u.cad_false_hits, Some(2));
+        assert_eq!(
+            u.cad_false_pre,
+            Some(1),
+            "only the latched one is false_pre"
+        );
+        assert_eq!(u.cad_late, Some(1));
+        assert_eq!(u.false_pct, Some(round2(2.0 / 3.0 * 100.0)));
+
+        // The same ring read as a dwell run: the block falls back to heard
+        // frames and every CAD field is absent, never zero.
+        let d = c.view(unix_now(), 60, false, 250);
+        assert_eq!(d.usage.basis, "heard_frames");
+        assert!(d.usage.cad_false_hits.is_none());
+        assert!(d.usage.cad_false_pre.is_none());
+        assert!(d.usage.cad_late.is_none());
+        assert!(d.usage.false_pct.is_none());
+    }
+
+    #[test]
+    fn a_measured_zero_and_an_ungraded_minute_are_different_answers() {
+        // Probes happened and graded nothing: 0 is a fact and is reported as
+        // one, with its denominator. A minute with no CAD observation holds
+        // `None`, because "the daemon did not look" and "it looked and found
+        // nothing" are different sentences — the rule the whole ring is built
+        // under, applied to the three new counters.
+        let mut c = ChannelCondition::default();
+        c.note_cad(false);
+        let v = c.view(unix_now(), 60, true, 250);
+        assert_eq!(v.usage.cad_false_hits, Some(0));
+        assert_eq!(v.usage.cad_false_pre, Some(0));
+        assert_eq!(v.usage.cad_late, Some(0));
+        assert_eq!(v.usage.false_pct, Some(0.0));
+
+        let m = c.minute(unix_now() / 60);
+        assert_eq!(
+            m.cad_false_hits,
+            Some(0),
+            "the minute holds a probe: measured zero"
+        );
+        assert_eq!(m.cad_late, Some(0));
+
+        let empty = ChannelCondition::default();
+        let m = empty.minute(unix_now() / 60);
+        assert!(
+            m.cad_false_hits.is_none(),
+            "no observation: absent, never 0"
+        );
+        assert!(m.cad_false_pre.is_none());
+        assert!(m.cad_late.is_none());
+    }
+
+    #[test]
+    fn the_minute_sums_the_cad_rows_and_gates_on_any_cad_observation() {
+        // The aggregation rule the metrics series pins: the three counters are
+        // **sums of the minute's per-second rows** — the minute's delta of a
+        // lifetime counter, never a gauge — and they answer only when the
+        // minute holds a CAD observation. A late-only minute still answers:
+        // late visits are observations, just not probes.
+        let mut c = ChannelCondition::default();
+        let minute = unix_now() / 60;
+        c.note_cad(true);
+        c.note_cad_false(true);
+        c.note_cad(false);
+        c.note_cad_false(false);
+        c.note_cad_late();
+        let m = c.minute(minute);
+        assert_eq!(
+            (m.cad_false_hits, m.cad_false_pre, m.cad_late),
+            (Some(2), Some(1), Some(1))
+        );
+
+        let mut only_late = ChannelCondition::default();
+        only_late.note_cad_late();
+        let m = only_late.minute(minute);
+        assert_eq!(
+            (m.cad_false_hits, m.cad_late),
+            (Some(0), Some(1)),
+            "a late visit is an observation: the measured zeros travel with it"
+        );
+
+        let quiet = ChannelCondition::default();
+        let m = quiet.minute(minute);
+        assert!(m.cad_false_hits.is_none() && m.cad_late.is_none());
     }
 
     #[test]
