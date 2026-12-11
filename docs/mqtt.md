@@ -257,11 +257,17 @@ would fill a client's `2/e/` subscription with envelopes its own PSK cannot open
    own* `channels[]` array. A gateway holding one key cannot know the sender's array, and
    a made-up index is a fact about a device we are not. Consumers select on
    `channel_id`, which is the string in the topic anyway. A decoder reads it as `0`.
-2. **The channel level is a name we cannot always use.** `topic_safe` refuses anything
-   MQTT itself refuses or splits — an empty name, whitespace, `#`, `+`, `/`, NUL — and
-   falls back to `0xhh` of the on-air channel hash. Firmware's `getGlobalId` returns a
-   preset display name or `Custom` for an unnamed channel, so the two only diverge for a
-   name that would break the topic.
+2. **The channel level is a name we can more often recover than the key row's label.**
+   `topic_safe` refuses anything MQTT itself refuses or splits — an empty name,
+   whitespace, `#`, `+`, `/`, NUL — and falls back to `0xhh` of the on-air channel hash.
+   A frame opened by firmware's **published** default key is not in that position: its
+   header hash *is* the factory primary channel's own hash, so
+   `presets::channel_name_for_hash` recovers the preset name (`0x08` → `LongFast`) and the
+   topic carries the level every stock gateway writes, not `0x08`. The fallback is only
+   for a hash no preset claims (an unnamed default, `0x02`) or a name that would break the
+   topic. Before that resolution the key row's `default #1` label won the name and the
+   uplink went to `0x08` — the split channel a malla view showed beside every stock
+   gateway's `LongFast`.
 3. **MeshCore frames never reach this tree.** There is no `ServiceEnvelope` for
    them; they are the MeshCore session's JSON rows, under its own root, and a
    session only uplinks its own airframe's hearings.

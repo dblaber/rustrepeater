@@ -807,6 +807,28 @@ pub const ALL: &[Preset] = &[
     },
 ];
 
+/// The firmware channel name a **published** default key proves for a heard
+/// frame's header hash.
+///
+/// A Meshtastic channel hash is `XOR(name bytes) ^ XOR(PSK bytes)` over the whole
+/// name and key ([`crate::crypto::channel_hash`]), and firmware's PSK #1 ships in
+/// every build. That is the only key a passive receiver may spend against a hash
+/// its own rows do not claim, and with it a header hash **is a factory primary
+/// channel name** — `0x08` is `LongFast`. Renaming a channel moves the hash, and
+/// this cannot recover that name: it returns `None` rather than guessing, which
+/// is what keeps the MQTT fallback (`0x<hh>`) honest for a renamed channel.
+///
+/// The scan loop uses this for a frame the built-in default key opened: the
+/// frame's own header hash names the channel it travelled on, and that name is
+/// what a firmware gateway writes as `ServiceEnvelope.channel_id` and its
+/// `2/e/<channel>/` topic level — not the local key row's label.
+pub fn channel_name_for_hash(hash: u8) -> Option<&'static str> {
+    let psk = crate::crypto::default_psk(crate::crypto::DEFAULT_PSK_INDEX)?;
+    ALL.iter()
+        .find(|p| crate::crypto::channel_hash(p.firmware_name.as_bytes(), &psk) == hash)
+        .map(|p| p.firmware_name)
+}
+
 /// What this table does not cover, in the operator's words rather than ours.
 ///
 /// The endpoint's `note` explains the missing *keys*; this explains the missing
@@ -896,6 +918,24 @@ mod tests {
     /// the menu cannot advertise a band the frequencies were not derived from.
     fn band(region: &str) -> &'static RegionInfo {
         RegionInfo::find(region).unwrap_or_else(|| panic!("no band modelled for {region}"))
+    }
+
+    /// The hash of firmware's own named public channel resolves back to that
+    /// name, and the unnamed default resolves to nothing — the two halves that
+    /// let the scan loop name a `LongFast` hearing without inventing a name for
+    /// an unnamed channel.
+    #[test]
+    fn a_public_hash_names_the_preset_channel() {
+        assert_eq!(
+            channel_name_for_hash(crate::crypto::default_public_channel_hash()),
+            Some("LongFast"),
+            "PSK #1 + `LongFast` is the 0x08 hash this bench hears"
+        );
+        assert_eq!(
+            channel_name_for_hash(crate::crypto::default_channel_hash()),
+            None,
+            "the unnamed default is not a preset channel"
+        );
     }
 
     /// `RadioInterface.cpp:985-1000` — djb2, over the primary channel's name,

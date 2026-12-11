@@ -4460,7 +4460,21 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                             k.name
                         ),
                     );
-                    channel_name = Some(k.name.clone());
+                    // A published default key that opened a frame on a hash it
+                    // does not itself produce was sent on a *named* factory
+                    // channel: the header hash names that channel. Firmware puts
+                    // that name — not the local key row's `default #1` label —
+                    // in its uplink topic and `ServiceEnvelope.channel_id`
+                    // (`MQTT.cpp:815`, `channels.getGlobalId()`), so the MQTT
+                    // session does too. A hash no preset claims falls back to the
+                    // key label, and `mqtt::channel_level` then says `0x<hh>`.
+                    channel_name = Some(if k.builtin {
+                        rr_meshtastic::presets::channel_name_for_hash(h.channel_hash)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| k.name.clone())
+                    } else {
+                        k.name.clone()
+                    });
                     decoded = Some((portnum, info));
                     decoded_bytes = Some(payload);
                     decoded_data = Some(data);
@@ -5453,10 +5467,16 @@ fn queue_mt_relay(
         // look like somebody else's (gap 5).
         relay_node: run.my_id.map_or(0, |id| id as u8),
         next_hop: 0,
-        // Everything else travels verbatim — including `want_ack` and
-        // `via_mqtt` now that the header decodes them (gap 4): a frame a
-        // gateway injected over MQTT must still look injected downstream, or
-        // `config.lora.ignore_mqtt` has nothing to drop on.
+        // Firmware strips `want_ack` from **every broadcast it puts on air**,
+        // relayed or originated (`Router.cpp:528-531`), and a relay that hands a
+        // receiver a broadcast asking for an ACK makes it answer traffic it
+        // otherwise ignores — pure airtime for nothing. A unicast relay keeps
+        // the bit: it is the sender's request for delivery against a real ACK.
+        want_ack: h.want_ack && !h.is_broadcast(),
+        // Everything else travels verbatim — including `via_mqtt` now that the
+        // header decodes it (gap 4): a frame a gateway injected over MQTT must
+        // still look injected downstream, or `config.lora.ignore_mqtt` has
+        // nothing to drop on.
         ..*h
     };
     out[..HEADER_LEN].copy_from_slice(&relay.encode());
@@ -11681,6 +11701,108 @@ path = "{state_s}"
             Some(&me),
             "our node number closes the path, the way every firmware repeater's does"
         );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        std::fs::remove_file(&state).ok();
+    }
+
+    /// Firmware strips `want_ack` from **every broadcast it puts on air**
+    /// (`Router.cpp:528-531`). A relay copy that keeps the bit tells every
+    /// receiver to ACK traffic it should ignore, which is airtime spent for no
+    /// delivery. The same copy is the one every peer sees, so the test grades the
+    /// full shape: `hop_limit - 1`, our last byte stamped, and no ACK request.
+    #[test]
+    fn a_relayed_broadcast_strips_want_ack_and_keeps_the_hop_shape() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-relay-wantack";
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&state);
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-wantack"
+node_id = "0badf00d"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+dwell_ms = 4000
+
+[relay]
+backoff_ms = 0
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let me = cfg.node_id().expect("our id");
+
+        let air = rr_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let h = RadioHeader {
+            to: BROADCAST,
+            from: 0x9D21_1C4E,
+            id: 0x51F0_0D01,
+            hop_limit: 3,
+            hop_start: 3,
+            channel_hash: 0x08,
+            want_ack: true,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0x4E,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(b"opaque-public-air");
+        assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
+
+        let aired = until(|| {
+            air.aired(0).iter().any(|f| {
+                RadioHeader::decode(f).is_some_and(|x| x.id == h.id && x.hop_limit < h.hop_limit)
+            })
+        });
+        assert!(
+            aired,
+            "the broadcast drew no relay copy (rx={})",
+            air.rx_count(0)
+        );
+        let copy = air
+            .aired(0)
+            .iter()
+            .find_map(|f| {
+                RadioHeader::decode(f).filter(|x| x.id == h.id && x.hop_limit < h.hop_limit)
+            })
+            .expect("no hop-decremented copy aired");
+        assert_eq!(copy.hop_limit, h.hop_limit - 1, "one hop spent on us");
+        assert_eq!(copy.relay_node, me as u8, "stamped with our last byte");
+        assert!(
+            !copy.want_ack,
+            "firmware strips want_ack from a broadcast on the air, relayed included"
+        );
+        assert_eq!(copy.to, BROADCAST, "a broadcast relay stays a broadcast");
+        assert_eq!(copy.from, h.from, "a relay never rewrites the sender");
 
         stop.request();
         run.join()

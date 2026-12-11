@@ -821,7 +821,12 @@ seen_ttl_s = 600
         let rows = s.snoop(10);
         let row = rows.last().expect("the frame is in the snoop ring");
         assert!(row.decoded);
-        assert_eq!(row.channel.as_deref(), Some("default #1"));
+        // `0x08` is PSK #1 with the name `LongFast`, so the hash names the
+        // channel even though the name never travelled. Labelling it with the
+        // key row's `default #1` label would make the MQTT uplink answer a
+        // channel no Meshtastic client subscribes to (`0x08`), which is how the
+        // malla view ended up showing our gateway's hear as a different channel.
+        assert_eq!(row.channel.as_deref(), Some("LongFast"));
         assert_eq!(
             row.channel_hash,
             Some(0x08),
@@ -831,6 +836,27 @@ seen_ttl_s = 600
             !row.tried_default,
             "it opened, so there is nothing to say about it"
         );
+    }
+
+    /// The other half of the rule: an **unnamed** default channel hashes to
+    /// `0x02`, which no preset channel claims, so the row keeps the key label
+    /// and the uplink honestly falls back to `0x02`. This is graded beside the
+    /// `LongFast` case so a future "name every hash" change cannot silently
+    /// invent a channel for a frame whose name it cannot know.
+    #[test]
+    fn an_unnamed_default_channel_keeps_the_key_label() {
+        use rr_meshtastic::crypto::DEFAULTPSK;
+        let mut s = Session::new(cfg_mt("")).unwrap();
+        let frame = mt_frame(&DEFAULTPSK, b"", "unnamed default");
+        let lines = s.inject(0, "mt", &frame);
+        assert!(
+            lines.iter().any(|l| l.contains("dec portnum=1")),
+            "{lines:#?}"
+        );
+        let rows = s.snoop(10);
+        let row = rows.last().expect("a snoop row");
+        assert_eq!(row.channel.as_deref(), Some("default #1"));
+        assert_eq!(row.channel_hash, Some(0x02));
     }
 
     /// The other half of that decision, and the one that keeps a secret a secret:

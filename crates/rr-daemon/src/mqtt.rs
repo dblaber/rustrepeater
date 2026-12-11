@@ -1819,6 +1819,20 @@ cr = 5
         }
     }
 
+    /// Firmware's channel id is the channel **name** (`channels.getGlobalId`,
+    /// `MQTT.cpp:815`). A frame heard on the public air is `LongFast`; the engine
+    /// names it from the header hash (`presets::channel_name_for_hash`), not from
+    /// the local default key's `default #1` label, so this topic level and
+    /// `ServiceEnvelope.channel_id` match every stock gateway instead of a
+    /// `0x08` channel no Meshtastic client subscribes to.
+    #[test]
+    fn a_named_public_channel_is_the_topic_level() {
+        let mut row = snoop_row(Some("public air"));
+        row.channel = Some(rr_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME.into());
+        row.channel_hash = Some(rr_meshtastic::crypto::default_public_channel_hash());
+        assert_eq!(channel_level(&row).as_deref(), Some("LongFast"));
+    }
+
     #[test]
     fn the_private_part_of_a_heard_frame_stays_off_the_bus() {
         // Everything else in the row is already on the air in the clear; the

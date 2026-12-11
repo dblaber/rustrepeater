@@ -2456,6 +2456,35 @@ All in PLAN.md §1.3; highlights that bite hardest:
     peer echo stopping a retry, and a MeshCore stand-in accepted by shipped
     firmware remain on-air witnesses we have not made yet (fact 21).
 
+**The malla view's "different packets" were the MQTT uplink's channel identity,
+not a radio relay (2026-12-11, operator report).** Two independent audits of
+`references/firmware` against `engine.rs` and `rr-meshtastic` found the relay copy
+conformant: same `to`/`from`/`id`; `hop_limit − 1` on the TX copy only; `hop_start`
+untouched; `relay_node` = our node number's low byte; `next_hop` 0 on the flood
+path; ciphertext byte-for-byte (a traceroute's payload rewritten in place, as
+firmware does); and firmware's eligibility set (`!isToUs && !isFromUs`,
+`hop_limit > 0`, `id != 0`, `to != 1`, `next_hop == 0 || == us`, plus the
+`hop_start == 0` legacy exemption). So a relay can never look like an originator
+retransmit (`hop_start == hop_limit`) and dedup stays keyed on `(from, id)` — no
+storm shape, no extra air. What *was* different is the **MQTT uplink's channel
+identity**: a frame opened by the built-in published key was named with the key
+row's `default #1` label, so `channel_level` refused it as a topic level and
+published `0x08`, while every stock gateway published the *same hearing* as
+`LongFast`. Malla (MQTT-ingesting) then held one `mesh_packet_id` under two channel
+ids (3148969/3148970 is one pair), which reads as "rustrepeater repeating
+differently". `rr_meshtastic::presets::channel_name_for_hash` now resolves a
+published key's header hash to firmware's own factory channel name (`0x08 →
+LongFast`; no name for the unnamed `0x02`), the scan loop uses it, and a relayed
+**broadcast** drops `want_ack` the way `Router.cpp:528-531` does (a unicast keeps
+it). Graded by `the_published_default_key_reads_a_channel_we_could_not_predict`
+(now `LongFast`), `an_unnamed_default_channel_keeps_the_key_label`,
+`a_relayed_broadcast_strips_want_ack_and_keeps_the_hop_shape`, and
+`a_named_public_channel_is_the_topic_level`; `cargo test --workspace` 895 green,
+clippy `-D warnings` clean. Remaining relay deviations are feature gaps, not
+malformed frames: no favorite-router hop preservation, no next-hop re-resolution
+for a directed unicast, no `rebroadcast_mode`/favorites/auth gates, and
+`id as u8` where firmware maps a `0x00` low byte to `0xFF`.
+
 **A write confirmation is a title, one clause and the paths (2026-12-11, operator
 screenshot: the MQTT card's `Written` notice was a tall wall of prose).** Three
 causes, three fixes. (1) Every config-write `note` is now **one short clause**
