@@ -587,12 +587,11 @@ usable key.
 `restart` parks the request exactly like `send` and `shutdown`: the answer is
 immediate — `queued: true`, the radio's name and the note `restarting — the loop
 flushes state, then re-execs` — and the request itself never kills the process.
-The scan loop acts on the parked flag at the top of its next iteration: a
-single-radio run exits
-cooperatively — state flush + MQTT goodbye — and the process re-execs itself
-with the same argv; a `[[radios]]` fabric run refuses it with a clear message
-instead of re-execing a process that serves every radio. Auth is like every
-other POST.
+The scan loop acts on the parked flag at the top of its next iteration:
+a single-radio run exits cooperatively — state flush + MQTT goodbye — and the
+process re-execs itself with the same argv; a `[[radios]]` fabric run refuses
+it with a clear message instead of re-execing a process that serves every
+radio. Auth is like every other POST.
 
 ## Config endpoints
 
