@@ -2459,14 +2459,24 @@ All in PLAN.md §1.3; highlights that bite hardest:
 **A write confirmation is a title, one clause and the paths (2026-12-11, operator
 screenshot: the MQTT card's `Written` notice was a tall wall of prose).** Three
 causes, three fixes. (1) Every config-write `note` is now **one short clause**
-(`restart to start the schedule` / `stop the schedule` / `arm what changed`,
+(`restart to start broadcasting` / `stop broadcasting` / `apply what changed`,
 `restart to apply`, `the file already said this`), because `restart_required`,
 `changed` and `matches_running` are the fields that carry those facts and a note
 that restates them has to be read past to reach what is new; the two notes that
 pasted `last_error` beside a card that already prints it were deleted, and the
 companion-socket notes moved the same way (`queued — the loop sends it between
-dwells`). (2) `ui/src/components/WriteOutcome.tsx` is the one box every page uses —
-two-word past-tense title, one line, ≤2 details, `warnings` verbatim, `wrote` and
+dwells`). The vocabulary is the card's, not the scheduler's — a second operator
+report the same day (`Written [nodeinfo]` / `restart to stop the schedule — next
+frame due in 641 s` / `broadcasts no nodeinfo` = "confusing, what does this even
+mean") killed the table-name title and the `due in N s` clause that read as a
+contradiction: the identity and position boxes now title with **what the operator
+touched and the state it is in** (`Meshtastic nodeinfo off`, `MeshCore adverts
+on`, `Position updated`), the planned-table bullet only appears on a write that
+arms something (`after restart: nodeinfo every 12 h as "…"`), and a disable's
+countdown is phrased as a consequence of not restarting yet (`restart to stop
+broadcasting — until then, the next frame goes out in 641 s`). (2)
+`ui/src/components/WriteOutcome.tsx` is the one box every page uses —
+a short past-tense title, one line, ≤2 details, `warnings` verbatim, `wrote` and
 `backup` as chips, and the Restart button as its **child** — because `.notice` is
 `display: flex`, so every direct `<p>`/`<ul>` child was a narrow flex column, and a
 page-level `display: block` cannot fix that: `main.tsx` imports the component sheets

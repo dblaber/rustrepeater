@@ -28,6 +28,7 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "Add a way to configure advert thresholds … defaults 1 every twelve hours. Position … one every 12 hours" (2026-12-09) | **done and verified on air 2026-12-09** — three things. (1) `BROADCAST_DEFAULT_INTERVAL_S` = **43200 s (12 h)** is now the `interval_s` default for `[mc_advertise]`, `[nodeinfo]` **and** `[position]`, replacing three numbers no operator chose (advert 7200, nodeinfo 14 400, position 3600); a file's own value still outranks it, so the bench's explicit `interval_s = 7200` is untouched. The floors are unchanged and per table (advert 60 s, nodeinfo 3600 s, and firmware's 21 960 s stationary-position **raise** for `[position]`, which lifts rather than refuses), ceiling `MAX_INTERVAL_S` 30 d. (2) The range is **served**, not copied: `GET /api/config/effective` answers `interval_min_s` / `interval_max_s` / `interval_default_s` per table from the same constants the routes validate against, and `[position]` adds `interval_floor_s` (21 960) beside `effective_interval_s` — its `interval_min_s` is **1** on purpose, because the write is legal and the air raises it. (3) `effective` grew `mc_advertise_file` / `nodeinfo_file` / `position_file` — the file's half, which is the editor's subject, because every identity write is a file write and an editor that re-read the armed table shows the operator no change at all (`channels_file`/`mqtt_file` already worked this way; the identity tables had not). Measured on air: `[mc_advertise] interval_s = 60` put adverts at `t=0.000 s` and `t=60.002 s` with `ts` 60 apart and `mode=0x20 irq=0x0001` on both; `[nodeinfo] interval_s = 3600` sent at t=28 s; `[position] interval_s = 60` armed and announced as `every 21960 s` and still transmitted at t=0.106 s. Plus **`POST /api/config/password`** — the dashboard can now set its own credential (see the auth round in AGENTS.md and *Changing the admin password* in `docs/web-api.md`) |
 
 | — | "Fix the UI feedback when changes are applied/restarted — quick and simple, not wordy" (2026-12-11, with a screenshot of the MQTT card) | **done, browser-graded 2026-12-11** — the notice the operator photographed was three sentences saying one thing, and it was drawn as three narrow columns because `.notice` is `display: flex`. One box now (`ui/src/components/WriteOutcome.tsx`): a two-word past-tense title, one clause, at most two short details, the daemon's `warnings` verbatim, the paths as chips, and the Restart button as the box's own child. Every server `note` was cut to one short clause (`restart to start the schedule`, `restart to apply`, `the file already said this`), because `restart_required` / `changed` / `matches_running` are the fields that carry those facts. See *Write confirmations* below |
+| — | "This is confusing and not clear … simplify this and make it easier to understand what this even means" — the identity card's `[nodeinfo]` box (2026-12-11, pasted in full) | **done** — the box said `Written [nodeinfo]` / `restart to stop the schedule — next frame due in 641 s` / `broadcasts no nodeinfo`: a TOML key as the title, a countdown that read as a contradiction of the clause beside it, and a fragment restating the title. The title now names what the operator touched and the state it is in (`Meshtastic nodeinfo off`, `MeshCore adverts on`, `Position updated`), the note's vocabulary is the card's own (`restart to stop broadcasting`), a disable's countdown is phrased as a consequence of not restarting yet (`until then, the next frame goes out in 641 s`), and the planned bullet only appears on a write that arms something (`after restart: nodeinfo every 12 h as "…"`). See *Write confirmations, round two* below |
 
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
@@ -78,6 +79,62 @@ the no-op box is 470×70, `/channels` and `/slots` measure `scrollWidth ==
 clientWidth` at 360 px. Rust side `cargo test --workspace` green (614 in
 `rr-daemon`), `cargo clippy --workspace --all-targets -D warnings` clean,
 `tools/ui-verify.sh` OK, `tools/ui-copy-lint.mjs` unchanged at 13 long strings.
+
+## Write confirmations, round two — the operator's words (2026-12-11)
+
+The operator's second report the same day was the identity card's box:
+
+```
+Written [nodeinfo]
+restart to stop the schedule — next frame due in 641 s
+broadcasts no nodeinfo
+wrote /etc/rustrepeater/config.toml
+backup /etc/rustrepeater/config.toml.bak
+```
+
+— *"This is confusing and not clear … simplify this and make it easier to
+understand what this even means."* Three defects, all in the wording, none in
+the facts the box carried:
+
+1. **The title was a TOML key.** `Written [nodeinfo]` named the table, not the
+   control the operator pressed. The title now names what was touched and the
+   state it is in — `Meshtastic nodeinfo off`, `MeshCore adverts on`,
+   `Position updated`, `… unchanged` — from the card's own half titles
+   (`IdentityCard.tsx::TABLE_LABELS`, `PositionCard.tsx::describe`). The
+   planned table's `enabled` wins over the action, so a `set` carrying
+   `enabled = false` still reads as "off".
+2. **The note read as a contradiction.** "restart to stop the schedule — next
+   frame due in 641 s" promised two opposite things in one line. The truth is
+   that the write only moves the file and the *running* schedule sends one more
+   frame until the restart; the note now says that as a consequence —
+   `restart to stop broadcasting — until then, the next frame goes out in
+   641 s` — and the vocabulary is the card's own (`start/stop broadcasting`,
+   `apply what changed`; never "the schedule"). `advert_api.rs::Action::verb`
+   and `note_after_write`; the position route's three verbs moved with it.
+3. **A bullet restating the title.** "broadcasts no nodeinfo" said "off" in
+   fragment form. The planned line now appears only on a write that arms
+   something, and says what comes after the restart: `after restart: nodeinfo
+   every 12 h as "rustrepeater" from slot longfast`.
+
+The paths stay as chips (the established shape), and the no-op note lost its
+redundant subject: `already off — the file has no [mc_advertise] block`. The
+three note tests were updated in place (they pin the strings, so they pin the
+new wording too). Graded in Chrome for Testing 158 over CDP (1440×900,
+`Page.captureScreenshot` after `scrollIntoView`) against a `backend = "sim"`
+run, across three restarts so each box was graded in the state the file really
+held: **`Meshtastic nodeinfo off`** / `restart to stop broadcasting — until
+then, the next frame goes out in 43089 s` (the operator's own case, the
+countdown being the run's), **`MeshCore adverts off`** (same shape),
+**`Meshtastic nodeinfo on`** / `restart to start broadcasting; nothing is
+scheduled in this run` + `after restart: nodeinfo every 12 h as "sim bench"
+from slot meshtastic-1`, **`MeshCore adverts on`** (same shape), **`Position
+off`** / `restart to stop broadcasting the position`, and **`Position on`** —
+the form-submit-into-an-off-table case, which the pre-write state turns into
+"on" rather than "updated". Every box: title, one line, path chips, no fragment
+bullet. One behaviour worth knowing while grading: after a disable the card's
+button keeps saying "Disable" until the restart, because the button follows the
+**armed** run (which really is still broadcasting) — the file's half moves, the
+run's does not, and that is the same split every other identity surface states.
 
 ## Reliability round — four gaps ported from `yaymesh-firmware` (2026-12-11)
 

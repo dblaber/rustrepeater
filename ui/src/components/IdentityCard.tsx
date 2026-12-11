@@ -68,30 +68,55 @@ function advertNameProblem(name: string): string | null {
   return null;
 }
 
+/** The operator's word for each table. The confirmation's title names what the
+ * operator touched — the card's own half titles — not the TOML key they touched
+ * it through; `Written [nodeinfo]` was the round of 2026-12-11 that read as
+ * jargon, and the state word after it is what the button actually moved. */
+const TABLE_LABELS: Record<IdentityWriteResult["table"], string> = {
+  mc_advertise: "MeshCore adverts",
+  nodeinfo: "Meshtastic nodeinfo",
+};
+
+/** What a write leaves the table as, in one word. The planned table's own
+ * `enabled` wins over the action, because `set` can carry `enabled = false` and
+ * the end state is still "off" however the body spelled it. */
+function writeState(res: IdentityWriteResult): string {
+  if (!res.changed) return "unchanged";
+  if (res.planned && res.planned.enabled === false) return "off";
+  switch (res.action) {
+    case "enable":
+      return "on";
+    case "disable":
+      return "off";
+    default:
+      return "updated";
+  }
+}
+
 /** What the file will arm once the run restarts, in as few words as the facts
  * allow: the interval, the name, the slot. The only view that knows about a
- * write this run has not loaded, because `effective` is the armed config. */
+ * write this run has not loaded, because `effective` is the armed config. A
+ * switch-off gets no line: the title already says off, and the note says what
+ * the running schedule does until the restart — the old "broadcasts no
+ * nodeinfo" bullet restated the title in fragment form. */
 function plannedLine(res: IdentityWriteResult): string | null {
+  if (res.action === "disable") return null;
   if (res.table === "mc_advertise") {
     const adv = res.planned;
-    if (!adv) return null;
-    return adv.enabled
-      ? `advert every ${period(adv.interval_s)} as “${adv.name ?? "?"}” from ${
-          adv.slot ? `slot ${adv.slot}` : "the MeshCore slot"
-        }`
-      : "advertises nothing";
+    if (!adv || !adv.enabled) return null;
+    return `after restart: advert every ${period(adv.interval_s)} as “${adv.name ?? "?"}” from ${
+      adv.slot ? `slot ${adv.slot}` : "the MeshCore slot"
+    }`;
   }
   const ni = res.planned;
-  if (!ni) return null;
-  return ni.enabled
-    ? `nodeinfo every ${period(ni.interval_s)} as “${ni.long_name}” from ${
-        ni.slot_resolved ? `slot ${ni.slot_resolved}` : "the Meshtastic slot"
-      }`
-    : "broadcasts no nodeinfo";
+  if (!ni || !ni.enabled) return null;
+  return `after restart: nodeinfo every ${period(ni.interval_s)} as “${ni.long_name}” from ${
+    ni.slot_resolved ? `slot ${ni.slot_resolved}` : "the Meshtastic slot"
+  }`;
 }
 
 function describe(res: IdentityWriteResult): WriteOutcomeProps {
-  const label = res.table === "mc_advertise" ? "[mc_advertise]" : "[nodeinfo]";
+  const label = TABLE_LABELS[res.table];
   // What the *file* now says is the one fact this answer adds over the card's
   // own armed row, so it is the detail; the restart and the paths are the line
   // and the chips.
@@ -104,7 +129,7 @@ function describe(res: IdentityWriteResult): WriteOutcomeProps {
   const pending = res.matches_running === false && line.startsWith("the file already said this");
   return {
     kind: "ok",
-    title: res.changed ? `Written ${label}` : `${label} unchanged`,
+    title: `${label} ${writeState(res)}`,
     line,
     details: [planned, pending ? "a restart was already pending" : null],
     warnings: res.warnings ?? [],

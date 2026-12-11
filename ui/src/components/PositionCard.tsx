@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { MapPin } from "lucide-react";
 import {
   ApiError,
@@ -58,6 +58,13 @@ export function PositionCard({
   const raised = onAir != null && file?.interval_s != null && onAir !== file.interval_s;
   const enabled = position?.enabled ?? file?.enabled ?? false;
   const armed = position?.armed ?? false;
+  // The state word needs the table's state *before* a write: a `set` carrying
+  // `enabled: true` into an off table is an enable — the form's own comment says
+  // a pair typed into an off table is the operator's whole point — and the box
+  // should say "on", not "updated". A ref, because the write callback must not
+  // close over a stale `enabled`.
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
   // A write is in flight. This used to be a constant `false`, which left every
   // control on the card clickable during a write, so a double-click wrote the file
   // twice and a picker could be re-fired mid-round-trip.
@@ -77,10 +84,11 @@ export function PositionCard({
     async (body: PositionWrite) => {
       setOutcome(null);
       setBusy(true);
+      const wasEnabled = enabledRef.current;
       try {
         const res = await postPosition(body);
         reloadRef();
-        setOutcome(describe(res));
+        setOutcome(describe(res, wasEnabled));
         setEditing(false);
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error).message;
@@ -364,10 +372,23 @@ export function PositionCard({
   );
 }
 
-function describe(res: IdentityWriteResult): WriteOutcomeProps {
+/** The same shape as the identity card's box: the title names what the operator
+ * touched and the state it is now in — `Position off` — because `Written
+ * [position]` named a TOML key and said nothing about what moved. `wasEnabled`
+ * is the table's state before the write, so a `set` that enabled an off table
+ * reads as "on" rather than "updated". */
+function describe(res: IdentityWriteResult, wasEnabled: boolean): WriteOutcomeProps {
+  const plannedOff = res.planned && res.planned.enabled === false;
+  const state = !res.changed
+    ? "unchanged"
+    : plannedOff || res.action === "disable"
+      ? "off"
+      : res.action === "enable" || (!wasEnabled && res.action === "set")
+        ? "on"
+        : "updated";
   return {
     kind: "ok",
-    title: res.changed ? "Written [position]" : "[position] unchanged",
+    title: `Position ${state}`,
     line:
       res.note ?? (res.changed ? restartLine(res.restart_required) : "the file already said this"),
     warnings: res.warnings ?? [],

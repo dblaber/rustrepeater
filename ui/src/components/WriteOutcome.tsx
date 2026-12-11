@@ -9,7 +9,9 @@ export function restartLine(restartRequired: boolean): string {
 
 export interface WriteOutcomeProps {
   kind: "ok" | "warn" | "err";
-  /** Two words, past tense: `Written`, `Removed`, `Refused`. */
+  /** Short and past tense: `Written`, `Removed`, `Refused` — or, where the
+   * page knows which control moved, what the operator touched and the state
+   * it is now in (`MeshCore adverts off`). */
   title: string;
   /** One clause — the daemon's own `note` when it answered with one. */
   line?: string | null;

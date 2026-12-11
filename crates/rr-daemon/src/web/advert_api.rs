@@ -209,11 +209,16 @@ impl Action {
     }
 
     /// The operator-facing consequence, for the note that follows a write.
+    ///
+    /// The words are the operator's, not the scheduler's: "the schedule" is a
+    /// word for this codebase, and the 2026-12-11 round of operator feedback
+    /// was that `restart to stop the schedule — next frame due in 641 s` read
+    /// as a contradiction. "Broadcasting" is what the card's own buttons say.
     fn verb(self) -> &'static str {
         match self {
-            Self::Enable => "start the schedule",
-            Self::Disable => "stop the schedule",
-            Self::Set => "arm what changed",
+            Self::Enable => "start broadcasting",
+            Self::Disable => "stop broadcasting",
+            Self::Set => "apply what changed",
         }
     }
 }
@@ -381,8 +386,7 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
                     "diff": "",
                     "warnings": [],
                     "note": format!(
-                        "{} is already off: the file has no [{}] block",
-                        target.label(),
+                        "already off — the file has no [{}] block",
                         target.table()
                     ),
                     "planned": summary(&api.running)
@@ -532,9 +536,9 @@ fn note_after_write(api: &Api, target: Target, action: Action) -> String {
             return format!(
                 "restart to {}",
                 match action {
-                    Action::Enable => "start position broadcasts",
-                    Action::Disable => "stop position broadcasts",
-                    Action::Set => "arm the position",
+                    Action::Enable => "start broadcasting the position",
+                    Action::Disable => "stop broadcasting the position",
+                    Action::Set => "apply the new position",
                 }
             );
         }
@@ -548,13 +552,19 @@ fn note_after_write(api: &Api, target: Target, action: Action) -> String {
     let mut note = format!("restart to {}", action.verb());
     // Only a switch-off has a frame to name, and the countdown is the run's own
     // (`next_epoch` against the same clock `/api/status` prints `now` from, so
-    // the two surfaces cannot disagree about what "due in 52 s" means).
+    // the two surfaces cannot disagree about what "due in 52 s" means). The
+    // clause is phrased as a consequence of *not* restarting yet, because the
+    // old `— next frame due in 52 s` beside `stop the schedule` read as the
+    // daemon promising two opposite things in one line.
     if action == Action::Disable {
         match side.next_epoch {
             Some(next) => {
                 let now = crate::state::unix_now();
                 if next > now {
-                    note.push_str(&format!(" — next frame due in {} s", next - now));
+                    note.push_str(&format!(
+                        " — until then, the next frame goes out in {} s",
+                        next - now
+                    ));
                 } else {
                     note.push_str(" — this run's next frame is already due");
                 }
@@ -1769,14 +1779,14 @@ cr = 5
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], json!(true), "{v}");
         let note = v["data"]["note"].as_str().unwrap();
-        assert!(note.contains("restart to stop the schedule"), "{note}");
+        assert!(note.contains("restart to stop broadcasting"), "{note}");
         assert!(
             !note.contains("nothing is scheduled"),
             "a run that has advertised three times is scheduled: {note}"
         );
         // The countdown is the run's own timer, and only the switch-off has a
         // frame to name — an `enable` cannot promise a next epoch it did not set.
-        assert!(note.contains("due in 4"), "countdown missing: {note}");
+        assert!(note.contains("goes out in 4"), "countdown missing: {note}");
     }
 
     /// The same route on a run with no scheduler behind it (a monitor run, or a
@@ -1793,7 +1803,7 @@ cr = 5
         assert_eq!(status, StatusCode::OK, "{v}");
         let note = v["data"]["note"].as_str().unwrap();
         assert!(note.contains("nothing is scheduled in this run"), "{note}");
-        assert!(note.contains("stop the schedule"), "{note}");
+        assert!(note.contains("stop broadcasting"), "{note}");
 
         // And an armed `enable` gets the schedule sentence without a countdown.
         let run = Run::new(BASE);
@@ -1814,7 +1824,10 @@ cr = 5
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let note = v["data"]["note"].as_str().unwrap();
-        assert!(note.contains("restart to start the schedule"), "{note}");
-        assert!(!note.contains("due in"), "no frame to count down: {note}");
+        assert!(note.contains("restart to start broadcasting"), "{note}");
+        assert!(
+            !note.contains("goes out in"),
+            "no frame to count down: {note}"
+        );
     }
 }
