@@ -524,6 +524,13 @@ struct Answer<'a> {
 /// the file; the schedule this run armed with keeps running until restart, so…"):
 /// `restart_required` is the field for it, and the operator had to read the same
 /// sentence three times before reaching the part that was about *their* run.
+///
+/// And what it stopped carrying on 2026-12-11's second pass is the unarmed
+/// clause: `; nothing is scheduled in this run` was operator-reported as "does
+/// not help the user", because on a write pending a restart it is the state the
+/// restart exists to change, and on a monitor run the card's not-armed badge and
+/// the startup banner already say it. An unarmed run now gets the same one
+/// clause as an armed one.
 fn note_after_write(api: &Api, target: Target, action: Action) -> String {
     let side = match target {
         Target::McAdvertise => api.shared.identity().meshcore,
@@ -543,20 +550,15 @@ fn note_after_write(api: &Api, target: Target, action: Action) -> String {
             );
         }
     };
-    if !side.armed {
-        return format!(
-            "restart to {}; nothing is scheduled in this run",
-            action.verb()
-        );
-    }
     let mut note = format!("restart to {}", action.verb());
-    // Only a switch-off has a frame to name, and the countdown is the run's own
-    // (`next_epoch` against the same clock `/api/status` prints `now` from, so
-    // the two surfaces cannot disagree about what "due in 52 s" means). The
-    // clause is phrased as a consequence of *not* restarting yet, because the
-    // old `— next frame due in 52 s` beside `stop the schedule` read as the
-    // daemon promising two opposite things in one line.
-    if action == Action::Disable {
+    // Only a switch-off has a frame to name, and only a run that armed a
+    // schedule has one at all. The countdown is the run's own (`next_epoch`
+    // against the same clock `/api/status` prints `now` from, so the two
+    // surfaces cannot disagree about what "due in 52 s" means), phrased as a
+    // consequence of *not* restarting yet, because the old `— next frame due in
+    // 52 s` beside `stop the schedule` read as the daemon promising two opposite
+    // things in one line.
+    if action == Action::Disable && side.armed {
         match side.next_epoch {
             Some(next) => {
                 let now = crate::state::unix_now();
@@ -1790,10 +1792,13 @@ cr = 5
     }
 
     /// The same route on a run with no scheduler behind it (a monitor run, or a
-    /// fabric radio whose slots belong to another board): *that* is when "nothing
-    /// is scheduled" is the truth, and it is still what gets said.
+    /// fabric radio whose slots belong to another board): the note says only
+    /// what to do. The "; nothing is scheduled in this run" clause that used to
+    /// hang off it was operator-reported on 2026-12-11 as "does not help the
+    /// user" — on a write pending a restart it is the state the restart exists
+    /// to change, and the card's not-armed badge carries the fact elsewhere.
     #[tokio::test]
-    async fn a_disable_on_a_run_with_no_scheduler_says_so() {
+    async fn a_disable_on_a_run_with_no_scheduler_says_only_what_to_do() {
         let armed =
             format!("{BASE}\n[mc_advertise]\nenabled = true\nname = \"bench\"\ninterval_s = 900\n");
         let run = Run::new(&armed);
@@ -1802,10 +1807,9 @@ cr = 5
         let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"disable"}"#).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let note = v["data"]["note"].as_str().unwrap();
-        assert!(note.contains("nothing is scheduled in this run"), "{note}");
-        assert!(note.contains("stop broadcasting"), "{note}");
+        assert_eq!(note, "restart to stop broadcasting", "{note}");
 
-        // And an armed `enable` gets the schedule sentence without a countdown.
+        // And an armed `enable` gets the same clause, without a countdown.
         let run = Run::new(BASE);
         let api = run.api();
         api.shared.set_identity(IdentityView {

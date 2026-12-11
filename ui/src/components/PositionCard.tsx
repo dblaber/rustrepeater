@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { MapPin } from "lucide-react";
 import {
   ApiError,
@@ -11,7 +11,8 @@ import {
 import { countdown, latLon, period, relative } from "../format";
 import "../styles/position.css";
 import { IntervalPicker } from "./IntervalPicker";
-import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { RestartButton } from "./RestartButton";
+import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 
 /**
  * `[position]`: the fixed coordinates this radio broadcasts.
@@ -58,13 +59,6 @@ export function PositionCard({
   const raised = onAir != null && file?.interval_s != null && onAir !== file.interval_s;
   const enabled = position?.enabled ?? file?.enabled ?? false;
   const armed = position?.armed ?? false;
-  // The state word needs the table's state *before* a write: a `set` carrying
-  // `enabled: true` into an off table is an enable — the form's own comment says
-  // a pair typed into an off table is the operator's whole point — and the box
-  // should say "on", not "updated". A ref, because the write callback must not
-  // close over a stale `enabled`.
-  const enabledRef = useRef(enabled);
-  enabledRef.current = enabled;
   // A write is in flight. This used to be a constant `false`, which left every
   // control on the card clickable during a write, so a double-click wrote the file
   // twice and a picker could be re-fired mid-round-trip.
@@ -84,11 +78,10 @@ export function PositionCard({
     async (body: PositionWrite) => {
       setOutcome(null);
       setBusy(true);
-      const wasEnabled = enabledRef.current;
       try {
         const res = await postPosition(body);
         reloadRef();
-        setOutcome(describe(res, wasEnabled));
+        setOutcome(describe(res, reloadRef));
         setEditing(false);
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error).message;
@@ -372,28 +365,23 @@ export function PositionCard({
   );
 }
 
-/** The same shape as the identity card's box: the title names what the operator
- * touched and the state it is now in — `Position off` — because `Written
- * [position]` named a TOML key and said nothing about what moved. `wasEnabled`
- * is the table's state before the write, so a `set` that enabled an off table
- * reads as "on" rather than "updated". */
-function describe(res: IdentityWriteResult, wasEnabled: boolean): WriteOutcomeProps {
-  const plannedOff = res.planned && res.planned.enabled === false;
-  const state = !res.changed
-    ? "unchanged"
-    : plannedOff || res.action === "disable"
-      ? "off"
-      : res.action === "enable" || (!wasEnabled && res.action === "set")
-        ? "on"
-        : "updated";
+/** The confirmation box, as the operator asked for it on 2026-12-11: two
+ * things — `Config updated` and a button that makes it live. The card above
+ * carries the state (which coordinates, which cadence, what the run arms), so
+ * the box confirms the write and offers the restart, and nothing else. */
+function describe(res: IdentityWriteResult, reload: () => void): WriteOutcomeProps {
   return {
     kind: "ok",
-    title: `Position ${state}`,
-    line:
-      res.note ?? (res.changed ? restartLine(res.restart_required) : "the file already said this"),
+    title: res.changed ? "Config updated" : "Config unchanged",
+    line: null,
+    details: [],
     warnings: res.warnings ?? [],
     wrote: res.written ?? null,
     backup: res.backup ?? null,
+    children:
+      res.changed && res.restart_required ? (
+        <RestartButton onDone={reload} />
+      ) : null,
   };
 }
 

@@ -2474,7 +2474,20 @@ touched and the state it is in** (`Meshtastic nodeinfo off`, `MeshCore adverts
 on`, `Position updated`), the planned-table bullet only appears on a write that
 arms something (`after restart: nodeinfo every 12 h as "…"`), and a disable's
 countdown is phrased as a consequence of not restarting yet (`restart to stop
-broadcasting — until then, the next frame goes out in 641 s`). (2)
+broadcasting — until then, the next frame goes out in 641 s`). The same day the
+operator came back twice more — *"Can't we just say Config updated, and a restart
+button next to it to restart the daemon?"* and *"'restart to start the schedule;
+nothing is scheduled in this run' does not help the user, please remove that"* —
+and the box became two things: **`Config updated` / `Config unchanged` plus a
+`Restart daemon` button** (`ui/src/components/RestartButton.tsx`: `POST
+/api/restart`, then poll `/api/status` until the daemon answers again, because
+the reply and the exit race). The per-table state sentence, the `after restart:
+…` bullet and the note line all left the box — the card above it carries the
+state — and the unarmed `; nothing is scheduled in this run` clause left the
+daemon's note entirely (an unarmed run now gets the same one clause as an armed
+one; the countdown stays, gated on `armed`). The /slots box keeps its own richer
+phase UI (title `Restarted`, sticky-bar text); this is the same contract in the
+smaller shape. (2)
 `ui/src/components/WriteOutcome.tsx` is the one box every page uses —
 a short past-tense title, one line, ≤2 details, `warnings` verbatim, `wrote` and
 `backup` as chips, and the Restart button as its **child** — because `.notice` is

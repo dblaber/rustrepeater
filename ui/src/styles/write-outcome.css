@@ -74,6 +74,13 @@
   align-items: center;
 }
 
+/* The restart offer's own failure words, beside its button. */
+.wo-restart-msg {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+
 /* A path is the fact a chip carries, so it is mono and breakable — a long
    config path must not widen the box. */
 .wo-chips code {

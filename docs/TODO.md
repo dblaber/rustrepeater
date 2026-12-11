@@ -136,6 +136,39 @@ button keeps saying "Disable" until the restart, because the button follows the
 **armed** run (which really is still broadcasting) — the file's half moves, the
 run's does not, and that is the same split every other identity surface states.
 
+## Write confirmations, round three — "Config updated" and a button (2026-12-11)
+
+The operator's follow-ups, in their words: *"experience is still just not great,
+Can't we just say Config updated, and a restart button next to it to restart the
+daemon?"* and *"'restart to start the schedule; nothing is scheduled in this
+run' does not help the user, please remove that"*. The box is now two things:
+
+- **`Config updated`** (or **`Config unchanged`** when the file already said
+  it) — no line, no bullets. Everything the box used to recite (which table
+  moved, what the run arms after the restart, the armed run's countdown) is on
+  the card **above** the box, where it belongs: the box confirms the write, the
+  card reports the run.
+- **A `Restart daemon` button** inside the box (`ui/src/components/
+  RestartButton.tsx`), offered only when the write answers `restart_required`:
+  `POST /api/restart`, then poll `/api/status` until the daemon answers again —
+  the reply and the daemon's exit race, so a bare reply would claim a restart
+  that is still under way. It becomes `Restarting…` then `Restarted`, and
+  re-reads the page. The /slots box keeps its own richer phase UI; same
+  contract, smaller shape.
+
+And the daemon's note lost its unarmed clause: an unarmed run (a monitor run, a
+fabric radio whose slots belong to another board) now gets the same one clause
+as an armed one — `restart to stop broadcasting`, full stop. The countdown
+clause stays, gated on `armed`, because it is the run's own fact. Pinned by
+`a_disable_on_a_run_with_no_scheduler_says_only_what_to_do`, which now asserts
+the note **equals** the one clause.
+
+Graded in Chrome for Testing 158 over CDP on a `backend = "sim"` run: the
+disable box is `Config updated` + `Restart daemon` + the path chips and nothing
+else; clicking the button restarts the daemon and the box reads `Restarted`
+while the card above re-reads the armed schedule; the position card's box is the
+same shape.
+
 ## Reliability round — four gaps ported from `yaymesh-firmware` (2026-12-11)
 
 Requested after the MeshCore relay investigation: make relay reliable and
