@@ -2359,6 +2359,64 @@ All in PLAN.md §1.3; highlights that bite hardest:
     operator to originate one from a peer (a node never repeats its own, fact
     29).
 
+50. **Four reliability gaps from `yaymesh-firmware` are ported as opt-in
+    behaviour, never as a silent change to this bench's air** (2026-12-11,
+    operator ask). Each is off by default or reproduces the old byte at offset
+    0, so an existing `bench-hw.toml` runs exactly as it did; every new surface
+    is additive.
+    - **Wake-slot / idle-probe (`[relay] wake_slot`, `wake_probe_ms` = 1000,
+      `wake_timeout_s` = 60, `wake_active_ms` = 200).** A two-slot CAD plan may
+      name one slot as the *probed* wake slot: the other stays in continuous RX,
+      a CAD hit arms RX, a frame heard on the wake slot extends the active
+      cadence, and a quiet `wake_timeout_s` returns to the idle cadence.
+      Validation refuses a one-slot plan, a name that resolves to nothing,
+      `scan = "dwell"`, zero cadences, a cadence shorter than one probe cycle,
+      and any fabric; `wake_slot` absent (the default) is byte-for-byte the old
+      plan. The CAD mechanics are the bench's proven ones (fact 35), but the
+      cadence/long-preamble/false-alarm close are graded on `rr-sim` only — the
+      first `wake_slot` run on the bench is the real test (fact 21).
+    - **Adaptive CAD detection peak (`CadAdapt`, gap 2).** False detections
+      above 5 % of a 10 s window raise that slot's `detPeak` one step (cap +8);
+      six consecutive windows below 1 % lower it (floor 0). The byte programmed
+      is `sf + 13 + peak_adj`, so **offset 0 reproduces the pre-adaptive byte
+      exactly** and fact 44's measured air results stand. Run-local, never in
+      `[state]`; `SlotRow.peak_adj` is `Some(learned)` only for a CAD run and
+      `None` for dwell. The raise on real noise stays hardware-graded because
+      `rr-sim`'s CAD detects frames and peers, never noise.
+    - **False-hit accounting (`cad_false_hits`, `cad_false_pre`, `cad_late`).**
+      The scanner's three CAD verdicts are kept apart instead of folded into
+      silence: a probe that found nothing, a detection whose probe window
+      closed with no header (with `PREAMBLE_DETECTED` counting as `false_pre`),
+      and a CAD command that never produced `CAD_DONE` (`late`). A failed
+      `GetIRQ` read still ends in `Err` so fact 48's link check rides that arm;
+      a late visit is not a probe and joins neither tally. `/api/noise`'s usage
+      block carries the three plus `false_pct` with its denominator and caveat;
+      `/api/metrics` carries per-minute **sums** (deltas, never gauges), `null`
+      when the minute holds no CAD observation; `/metrics` renders the three
+      columns beside the Use block. A dwell run answers no CAD fields rather
+      than a measured zero.
+    - **Relay retries and overhear route learning (`[retry]`, `retry.rs` /
+      `overhear.rs` / `rr_meshcore::{links,routes}.rs`).** `mode = "off"` is the
+      default; the reference firmware's flood retry family is ported as
+      `off | keymind | heard | backbone | auto` (`echo` deliberately refused by
+      name), with `count`, `path`, `edge`, `client_min` and `duct`. MeshCore
+      overhear stand-ins are opt-in (`overhear = true`), need a MeshCore slot
+      and a resolvable path hash, are never longer than the original and never
+      route through the silent first hop; a further copy before send cancels
+      the stand-in (`late` after send). The retry queue reuses the same
+      `TxQueue`/LBT path (`tag` on `TxItem`), so budget and role windows still
+      apply. `/api/status` gains `retry_*` and `overhear_*` counters, each
+      documented as an **attempt, never a delivery**; the log lines say the
+      same. No retry or overhear state is persisted (per-run by design).
+    **Graded:** `cargo test --workspace` **874 passed, 0 failed** after the four
+    branches were merged, `cargo clippy --workspace --all-targets -D warnings`
+    clean. What is **not** graded: the wake cadence, a real-noise peak raise,
+    a peer's echo stopping a retry, and a MeshCore stand-in being accepted by
+    shipped firmware — all need on-air witnesses. Deployment to fadeface was
+    blocked by the dev host's root/`docker`-only socket at the time of writing;
+    the merged tree is committed on `main` but the running container is still
+    the previous image.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is
@@ -2690,9 +2748,14 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
 
 ## Workflow rules
 
-- Keep the todo list updated as progress happens (mark items completed
-  immediately after the work is verified, not in bulk at the end) — the
-  user explicitly asked for this.
+- **Use the `todowrite` tool for session task tracking (operator instruction,
+  2026-12-11).** For any task with three or more distinct steps, create the
+  list with `todowrite` before starting and send the full list on every call.
+  Mark an item `in_progress` when its work starts and `completed` the moment
+  it is verified, not in a batch at the end. This is the session-visible
+  working plan; the project's own `docs/TODO.md` stays the durable repo
+  record, and `todowrite` never replaces it. `todowrite` is enabled by
+  `experimental.todo: true` (or `OPENCODE_FLAGS=todo`) in the OpenCode config.
 - Commit small, push to `origin` (https://git.app.da4.org/dmb/rustrepeater.git)
   after every verified milestone — the user asked for regular pushes.
 - **After every verified featureset, restart the bench daemon so the operator

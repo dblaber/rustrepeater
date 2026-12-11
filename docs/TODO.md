@@ -31,6 +31,35 @@ Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
 and the whole of `ui/` are the second attempt at those.
 
+## Reliability round — four gaps ported from `yaymesh-firmware` (2026-12-11)
+
+Requested after the MeshCore relay investigation: make relay reliable and
+observable, not just "the wire format is correct". All four landed on `main`
+as opt-in behaviour; an existing file keeps its old bytes unless it names the
+new keys.
+
+| Gap | What landed | Status |
+|---|---|---|
+| 1 | `[relay] wake_slot` + `wake_probe_ms` / `wake_timeout_s` / `wake_active_ms`: one slot continuously received, the named slot probed; a hit extends the active cadence | code + `rr-sim` tests; **not on air** |
+| 2 | Adaptive CAD `detPeak` per slot (`peak_adj`, 10 s window, >5 % raises, six <1 % windows lower, offset 0 = old byte) | pure/unit/sim tests; real-noise raise **not on air** |
+| 3 | `false_hits` / `false_pre` / `late` kept apart per slot, in `/api/noise`, `/api/metrics` (minute sums) and `/metrics` | unit + API + sim tests |
+| 4 | `[retry]` modes (off default) + MeshCore overhear stand-ins; same queue/LBT path; `/api/status` retry/overhear attempt counters | unit + sim tests; peer echo and firmware acceptance **not on air** |
+
+`cargo test --workspace`: **874 passed, 0 failed**; clippy clean. Durable
+design notes live in AGENTS.md fact 50, `config.wake.toml` is the wake
+example, and `[retry]` is documented in `retry.rs`'s module doc.
+
+**Deploy is the open item.** The merged code is on `main`, but the fadeface
+container still runs the previous image: this dev host's Docker socket is
+root/`docker`-group only and `dmb` is not in that group, so the ARM64
+cross-build could not be started from this session. Once Docker access is
+granted (`sudo usermod -aG docker dmb` + re-login, or an ACL on
+`/var/run/docker.sock`), the remaining steps are: build `linux/arm64` on the
+dev host, `docker save | ssh root@fadeface 'docker load'`, retag, recreate
+the radio profile, and ask the operator for a few MeshCore sends to grade
+`mc fwd` / MeshCore slot `tx > 0`.
+
+
 ## 0 — MeshCore relaying (diagnosis, recorded so nobody re-debug it)
 
 The running demo was `rustrepeater monitor /tmp/opencode/demo-app.toml`.
@@ -662,3 +691,35 @@ read — a dropped packet id that peer dedup then silences.
   burst in the daemon log; five refusals (half a pair, `0,0`, out-of-range, precision
   33, interval 0) each leave the file byte-identical, and `disable`/`enable` write one
   hunk apiece with the coordinates preserved.
+
+## 2026-12-11 — four yayrf reliability gaps (subagent round)
+
+Requested by the operator after the MeshCore "secondary air" diagnosis: port
+the four levers `yaymesh-firmware`/`yayrf` has that this daemon does not.
+Source of truth is `/home/dmb/Projects/yaymesh-firmware` at `e359a11`.
+Each gap is implemented in an isolated worktree by one subagent
+(`litellm/llm3/fastasfuck-qwen4-35b-a3b`), then merged here.
+
+| # | Task | Worktree | Status |
+|---|---|---|---|
+| 0 | Set up four isolated git worktrees + task register | — | **done** 2026-12-11 |
+| 1 | Wake-slot / idle-probe mode: `[relay] wake_slot` + `wake_probe_ms` / `wake_timeout_s` / `wake_active_ms`; one air received continuously, the other CAD-probed | `gap-wake` | **running** |
+| 2 | Adaptive CAD detection peak: per-slot `peak_adj` (`0..=8`) raised on >5 % false hits per 10 s window, stepped down after 6 windows <1 %; feed `detPeak = sf + 13 + peak_adj` | `gap-peak` | **running** |
+| 3 | False-alarm accounting: per-slot `false_hits` / `false_pre` / `late` + `peak_adj` in `ScanStat`, `/api/noise`, `/api/status`, and the dashboard | `gap-false` | **running** |
+| 4 | Relay retries / overhear: echo-window retry (`retry` modes `off`/`keymind`/`heard`/`backbone`/`auto`) and `retry.overhear` stand-ins for MeshCore directed packets | `gap-retry` | **running** |
+| 5 | Merge the four branches, resolve conflicts, `cargo fmt` + `cargo clippy --workspace` + `cargo test --workspace` + UI build | — | **pending** |
+| 6 | Cross-build `linux/arm64`, transfer to fadeface, load, retag, recreate container without building there | — | **pending** |
+| 7 | Verify live: banner, `/api/config`, `/api/status`, relay counters; MeshCore on-air relay needs an operator send | — | **pending** |
+| 8 | Update AGENTS.md / PLAN.md / docs and push the commits | — | **pending** |
+
+**Design rules this round must respect**
+
+- The scan loop owns the radio; every new knob is read from config on the
+  loop's own thread. No HTTP route may touch the chip.
+- A value the daemon did not measure stays absent (`null`), never `0`.
+- A new relay/detection number that changes air behaviour is opt-in; the
+  committed examples keep working unchanged.
+- `yayrf` shape is the starting point, but the CH341/TCXO cost model is ours
+  (`cad::VISIT_FIXED_MS`, fact 35) — do not copy their nRF52 constants blindly.
+- A wake slot must not be added to a one-slot plan; validate it against the
+  scan plan and refuse a name that does not exist.
