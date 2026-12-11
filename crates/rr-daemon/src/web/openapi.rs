@@ -791,13 +791,13 @@ pub fn doc(claims: &[Credential]) -> Value {
                         "client_id": {"type": "string", "description": "Defaults to `rustrepeater-<radio>-mc`; a fabric appends `-{radio}` per member."}
                     }},
                     "username": {"type": "string", "description": "Broker user. `\"\"` removes it. Unlike the password this is answered back."},
-                    "password": {"type": "string", "writeOnly": true, "description": "Broker credential. Omitted keeps the file's value, `\"\"` removes it, non-empty writes it. Never in any answer; `password_env` wins over it while its variable is set — and a write behind a variable that is **not** in this daemon's environment removes the name in the same write and says so in `warnings`, because the name would otherwise outrank this value at every startup."},
-                    "password_env": {"type": "string", "description": "Name of an environment variable holding the credential — a name, not a secret, and `/api/status` prints it. The variable wins when it is set. Naming one that is unset is refused **when no password is stored** (the publisher refuses rather than connecting anonymously); with one stored, the write proceeds and the run falls back to the file's password, saying so, until the variable is exported."},
+                    "password": {"type": "string", "writeOnly": true, "description": "Broker credential. Omitted keeps the file's value, `\"\"` removes it, non-empty writes it. Never in any answer; `password_env` wins over it while its variable is set — and a write behind a variable that is **not** in this daemon's environment removes the name in the same write, because the name would otherwise outrank this value at every startup."},
+                    "password_env": {"type": "string", "description": "Name of an environment variable holding the credential — a name, not a secret, and `/api/status` prints it. The variable wins when it is set. Naming one that is unset is refused **when no password is stored** (the publisher refuses rather than connecting anonymously); with one stored, the write proceeds and the run falls back to the file's password, until the variable is exported."},
                     "qos": {"type": "integer", "enum": [0, 1], "description": "0 is fire and forget; 1 waits for the PubAck. 2 is refused rather than published at 1 while claiming 2."},
                     "keepalive_s": {"type": "integer", "minimum": 0, "maximum": 65535},
                     "status_interval_s": {"type": "integer", "minimum": 1, "description": "The retained `status` row's refresh; must be > 0, because the Last Will already says this node is offline once it stops."},
                     "metrics_interval_s": {"type": "integer", "minimum": 0, "description": "0 turns the `metrics` topic off; `/api/metrics` on this host is unaffected."},
-                    "plaintext": {"type": "boolean", "description": "Include the decoded payload as text in this project's own JSON rows. Only the MeshCore session can carry it (the firmware envelope has no field for it), and it is warned about: any host that can reach the broker can subscribe to it."},
+                    "plaintext": {"type": "boolean", "description": "Include the decoded payload as text in this project's own JSON rows. Only the MeshCore session can carry it (the firmware envelope has no field for it): any host that can reach the broker can subscribe to it."},
                 }
             }}}},
             "responses": {
@@ -875,7 +875,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "matches_running": {"type": ["boolean", "null"], "description": "File vs the text this run loaded, unchanged in meaning from every other writer — so `false` after a real write, with the password itself already live."},
                     "new_toml": {"type": "string", "description": "The candidate with every secret in it replaced, this write's hash included."},
                     "diff": {"type": "string"},
-                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "The tightened file mode, the cleartext line removed, and an `admin_password_env` the new hash now outranks."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "The tightened file mode and the cleartext line removed."},
                     "note": {"type": "string"}
                 }})),
                 "400": {"description": "A body that is not this shape, an unknown field (`new_password` would otherwise read as a change that happened), a password under six characters, a `current` offered to a daemon that has no password to confirm, or a candidate the config validator refuses — which still carries `new_toml` and `diff`, the text to fix, with the file untouched.", "content": {"application/json": {"schema": error}}},

@@ -2542,7 +2542,7 @@ takes `password` (an empty string **removes** the stored one; there is no
 **only when the body carries a secret** (a topic root and a variable *name* carry none),
 never serves the value back (`new_toml` and `diff` answer `password = "[redacted]"`), and
 a write that stores a password **removes a `password_env` line naming a variable absent
-from this daemon's environment**, with a warning, because a dead name would outrank the
+from this daemon's environment**, silently, because a dead name would outrank the
 password just typed. That is half of a precedence footgun; the other half is
 `Mqtt::resolve_password()`, which now **falls back to the file's `password` when the named
 variable is unset** (the variable still wins while set, and a variable set to the *empty

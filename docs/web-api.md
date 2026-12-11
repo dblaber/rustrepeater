@@ -1416,7 +1416,7 @@ curl -s -u admin:first-secret -X POST localhost:8080/api/config/password \
 | `restart_required` | `false`, always: the credential belongs to the listener, and the listener was moved |
 | `matches_running` | file vs the text this run loaded — `false` after a real change, `null` with no file behind the run |
 | `new_toml`, `diff` | the candidate and its unified diff, with the hash line as `[redacted]` |
-| `warnings` | what `check` found in the candidate, then the write's own notes: a tightened file mode, a cleartext `admin_password` line removed, or that `admin_password_env` is still in the file and the new hash now **outranks** it (delete `admin_password_hash` to hand the credential back to the variable) |
+| `warnings` | what `check` found in the candidate, then the write's own notes: a tightened file mode, or a cleartext `admin_password` line removed |
 | `note` | one clause: a write answers `the running listener checks the new password now — sign in again with it` — which is also why `matches_running` is `false` without anything being pending; a no-op answers `{the config file's path} already held this password` |
 
 | status | when |
