@@ -1,11 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  AlertTriangle,
-  Info,
-  Radio,
-  RotateCcw,
-  Save,
-} from "lucide-react";
+import { Info, Radio, Save } from "lucide-react";
 import {
   ApiError,
   get,
@@ -19,6 +13,7 @@ import {
   type MqttWriteResult,
   type Status,
 } from "../api";
+import { MqttPasswordCard } from "./MqttPasswordCard";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
@@ -50,15 +45,16 @@ import "../styles/mqtt.css";
  * actually moved go in the body, because an absent field keeps the file's value —
  * which is the only way a password the file already holds stays alone.
  *
- * The broker password is the one value this page writes and never reads: a
- * `password` input, no autofill, nothing in `localStorage`, cleared on submit and
- * on unmount. `POST /api/config/mqtt` gates a body that carries one by
- * `[web] key_edits` for exactly that reason — a password typed into a browser
- * over cleartext is readable on the path — so a refused write repeats the
- * server's remedy instead of a bare 403. `new_toml` and `diff` come back from
- * the route and are deliberately **not** rendered, as on `/channels`: the page
- * must not paint server text that contains the key line on the assumption the
- * server masked it.
+ * **This form holds no password field.** The broker password is a card of its own
+ * (`MqttPasswordCard`), because a secret written on its own needs a button of its
+ * own: as a field in this grid it was saved by a Save button that only appeared
+ * once some other field had moved. What stays here is the credential *state* —
+ * file, variable, or neither — which is not a secret and is what the operator
+ * reads to know whether the bus can dial at all.
+ *
+ * `new_toml` and `diff` come back from the route and are deliberately **not**
+ * rendered, as on `/channels`: a page must not paint server text on the assumption
+ * the server masked the secret line.
  */
 
 /** The shared keys' form fields: text for everything numeric or free-form (an
@@ -229,8 +225,6 @@ export function MqttPanel({
   const [draftMt, setDraftMt] = useState<AirDraft>(initialMt);
   const [draftMc, setDraftMc] = useState<AirDraft>(initialMc);
   const [dirty, setDirty] = useState(false);
-  const [password, setPassword] = useState("");
-  const [clearPassword, setClearPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
 
@@ -244,10 +238,6 @@ export function MqttPanel({
       setDraftMc(initialMc);
     }
   }, [initial, initialMt, initialMc, dirty]);
-
-  // The password exists only inside this mounted card, and leaving the page must
-  // not leave it behind in a closed panel or a closed tab's memory.
-  useEffect(() => () => setPassword(""), []);
 
   const unparseable = typeof file?.url === "object" && file.url !== null;
   const pwStated = file?.password?.set === true;
@@ -283,8 +273,6 @@ export function MqttPanel({
     if (mt) b.meshtastic = mt;
     const mc = airBody(draftMc, initialMc, "meshcore");
     if (mc) b.meshcore = mc;
-    if (clearPassword) b.password = "";
-    else if (password !== "") b.password = password;
     return b;
   }
 
@@ -341,18 +329,9 @@ export function MqttPanel({
         // The daemon's words, verbatim: a refusal is the one prose this page
         // never rephrases.
         line: err.message ?? "the write failed",
-        details:
-          err.code === "not_loopback"
-            ? [
-                "Nothing was written.",
-                "Gated by [web] key_edits: use ssh -L 8080:127.0.0.1:8080 <host>, or set key_edits = \"any\" (a password is readable over cleartext).",
-              ]
-            : ["Nothing was written."],
+        details: ["Nothing was written."],
       });
     } finally {
-      // Either way: the value has been sent or abandoned, and stays neither.
-      setPassword("");
-      setClearPassword(false);
       setBusy(false);
     }
   };
@@ -362,8 +341,6 @@ export function MqttPanel({
     setDraftMt(initialMt);
     setDraftMc(initialMc);
     setDirty(false);
-    setPassword("");
-    setClearPassword(false);
     setOutcome(null);
   };
 
@@ -394,6 +371,11 @@ export function MqttPanel({
         </div>
       ) : (
         <>
+          {/* The secret's own card, and the first thing under the live rows: the
+              row that says `the publisher did not start` and the control that
+              answers it should not be a page apart. */}
+          <MqttPasswordCard file={file} onWritten={reloadFile} />
+
           <label className="mqtt-toggle">
             <input
               type="checkbox"
@@ -636,67 +618,21 @@ export function MqttPanel({
             </div>
           </section>
 
-          <div className="mqtt-pw">
-            <label className="field">
-              <span>
-                Broker password
-                <em
-                  className="mqtt-unstated"
-                  title={
-                    pwEnv
-                      ? "the file names an environment variable"
-                      : pwStated
-                        ? "the file holds one; it is never shown"
-                        : "the file has no password"
-                  }
-                >
-                  {pwEnv ? "env" : pwStated ? "set" : "unset"}
-                </em>
-              </span>
-              <input
-                className="input mono"
-                type="password"
-                autoComplete="new-password"
-                // Blank whether or not the file holds one: no endpoint serves a
-                // password, so this field cannot show a value it does not have.
-                value={password}
-                placeholder={pwEnv || pwStated ? "type to replace" : "not set"}
-                onChange={(e) => setPassword(e.target.value)}
-              />
-              {/* The three states, in words, and never a value or a length: a
-                  stored password is named as existing, an env var as the mechanism
-                  that wins while it is set, and nothing between them claims more
-                  than the daemon said. */}
-              <span className="mqtt-key-note">
-                {pwEnv
-                  ? pwStated
-                    ? `${pwEnv} wins when set — the file's password is the fallback`
-                    : `${pwEnv} is named — export it before a restart, or store a password`
-                  : pwStated
-                    ? "stored in the file · never read back"
-                    : "the broker sees an anonymous connect"}
-              </span>
-            </label>
-            <div className="mqtt-pw-side">
-              {pwStated && !clearPassword ? (
-                <button type="button" className="btn sm ghost" onClick={() => setClearPassword(true)}>
-                  <RotateCcw size={13} />
-                  Remove password
-                </button>
-              ) : null}
-              {clearPassword ? (
-                <div className="notice warn" role="status">
-                  <AlertTriangle size={16} />
-                  <span>
-                    Removes <b>[mqtt] password</b> — the broker may refuse after restart.{" "}
-                    <button type="button" className="btn sm ghost" onClick={() => setClearPassword(false)}>
-                      Keep it
-                    </button>
-                  </span>
-                </div>
-              ) : null}
-            </div>
-          </div>
+          <p className="mqtt-cred-state">
+            {/* Where the credential comes from, in words and never a value: the
+                file's stored password, an environment variable that outranks it
+                while it is set, or neither. The card above this form is what
+                writes it — this card keeps no password field, because the field
+                and the Save it needed were two different things. */}
+            {pwEnv
+              ? pwStated
+                ? `Credential: ${pwEnv} while it is set, the file's stored password otherwise.`
+                : `Credential: ${pwEnv}, and no password is stored beside it.`
+              : pwStated
+                ? "Credential: the password stored in the file — never read back."
+                : "Credential: none, so the broker sees an anonymous connect."}{" "}
+            Set it in the card above.
+          </p>
 
           <div className="mqtt-foot">
             <span className="mqtt-sub">
@@ -734,8 +670,8 @@ export function MqttPanel({
                 their connections.
               </p>
               <p>
-                Fields tagged <code>not in file</code> stay blank, only what you changed is sent,
-                and the broker password is written here, never read back.
+                Fields tagged <code>not in file</code> stay blank and only what you changed is
+                sent, so a key the file already holds survives an unrelated save.
               </p>
             </div>
           </details>

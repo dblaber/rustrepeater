@@ -893,7 +893,7 @@ was built in a subagent round and merged here after review.
 | 2 | Rename "Airframe" → "Mesh protocol" | **done as copy, not vocabulary** — pages print *Mesh protocol* (field label), *Protocol* (table header / compact fact key) and *protocol* in prose; `AirframeRule`, the `airframe` JSON fields, the CSS classes and `rustrepeater.nodes.airframe` stay, because renaming a `localStorage` key resets every browser's saved view. Daemon strings printed **verbatim** moved with it (the sync-word refusal, `mqtt::start`'s no-slot note, the channels route's refusal), and the two `slots_api/tests.rs` assertions that quote them moved too |
 | 3 | The mode-switch button is unclear, and it vanishes during a scan | **done** — **Switch to monitor mode** / **Switch to relay mode**, and in a survey the control becomes **Stop scan now** (`POST /api/scan/stop`) instead of disappearing: a control that vanishes answers nothing about the run the reader is looking at |
 | 4 | "Move the less-used settings to Advanced" | **done** — `/config` is **Effective plan** (MeshCore relay toggle + `Broadcasts` pointer stay inside it), **Slots**, **Message bus**, **Admin credential** open, and one closed **Advanced — editor, plan detail, sockets**. The page's `Section` returns `null` when closed, so a closed section cannot paint the way a `<details>` does; hit-tested over the rendered DOM |
-| 5 | "Set the MQTT broker password from the config screen — the bus refuses to start" | **done, and the refusal had two causes** — (a) the seed named `password_env = "RR_MQTT_PASSWORD"`, compose passed the bare name through, the host exported nothing, so the run had no credential and said so; (b) there was no way to put a password in the file from the browser. `POST /api/config/mqtt` now takes `password` / `password_env` / `clear_password`, peer-gated by `[web] key_edits` **only when the body carries a secret**, never serves the value (`new_toml`/`diff` answer `password = "[redacted]"`), and a stored password removes a `password_env` naming a variable this daemon never saw. `Mqtt::resolve_password()` now **falls back to the file's password when the named variable is unset** — the variable wins while set, an *empty* one is still a hard refusal. See the round's paragraph in AGENTS.md |
+| 5 | "Set the MQTT broker password from the config screen — the bus refuses to start" | **done, and the refusal had two causes** — (a) the seed named `password_env = "RR_MQTT_PASSWORD"`, compose passed the bare name through, the host exported nothing, so the run had no credential and said so; (b) there was no way to put a password in the file from the browser. `POST /api/config/mqtt` now takes `password` (an empty string **removes** the stored one) and `password_env`, peer-gated by `[web] key_edits` **only when the body carries a secret**, never serves the value (`new_toml`/`diff` answer `password = "[redacted]"`), and a stored password removes a `password_env` naming a variable this daemon never saw. `Mqtt::resolve_password()` now **falls back to the file's password when the named variable is unset** — the variable wins while set, an *empty* one is still a hard refusal. See the round's paragraph in AGENTS.md |
 
 **What the operator has to do** (nothing in code can): on the bench container,
 either export `RR_MQTT_PASSWORD` in `/root/Projects/rustrepeater/.env` and
@@ -907,3 +907,40 @@ at baseline (5 page footers 0, long strings 13), and a CDP pass on a
 scan start/stop, the `/nodes` and `/snoop` protocol filters' requests, the
 closed-Advanced hit test, and a live `POST /api/config/mqtt {"password":…}`
 whose response contained no password anywhere.
+
+### Follow-up the same evening — the route existed, the control did not
+
+> "I asked to build something so user can set the mqtt password from UI please,
+> just as we can change the password today for the UI. Please fix this."
+
+Item 5 shipped the *endpoint* and a password **input** — and the input belonged to
+a form whose **Save button only became live after some other field had moved**. An
+operator who typed a password into an untouched panel got a filled field and no
+button, which is indistinguishable from "this feature does not exist".
+
+* `ui/src/components/MqttPasswordCard.tsx` — the secret's own card, same shape as
+  the admin credential's: summary names the state, badge says which credential the
+  file holds, two masked fields + Show + mismatch guard, one write carrying
+  `password` and nothing else, `Config updated` / `Config unchanged` with a
+  **`Restart daemon`** button (the bus reads the credential at startup, so this one
+  cannot be hot-swapped like the admin password can), removal behind
+  `Remove the stored password` → `Remove it` / `Keep it`.
+* `MqttPanel` keeps **no** password field — only the credential *state* line
+  (`the password stored in the file` / `RR_MQTT_PASSWORD while it is set, the file's
+  stored password otherwise` / `none, so the broker sees an anonymous connect`),
+  which is not a secret and is what tells the operator whether the bus can dial.
+  Its `not_loopback` remedy branch left with the field: a body with no secret is
+  never gated, and the card prints the daemon's refusal verbatim anyway — that
+  sentence already names `ssh -L` and `key_edits`.
+* **Rule for the repo:** a secret needs its own button. A row in a grid whose Save
+  belongs to other fields is not a control.
+
+**Graded** over CDP on a `backend = "sim"` run against mosquitto 2.0.22 with
+`allow_anonymous false`: password-only write → `Config updated`, file gains
+`password` and loses the dead `password_env`, both sessions `publishing` after the
+card's restart, and the typed value in no response and nowhere in the DOM; mismatch
+disables Save; re-typing the same value answers `Config unchanged` and offers no
+restart; `Keep it` writes nothing; removing it leaves the bus honestly reporting
+`broker refused the connection: credentials are valid but not allowed to connect`
+until it is typed back. No horizontal overflow at 360 px. Copy-lint improved to
+**footers 0, long strings 11**.

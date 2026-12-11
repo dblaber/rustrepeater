@@ -530,7 +530,14 @@ The dashboard reads these rows on the overview's **Runtime policy** table
 no claim either row has not been given: with no `mqtt` block at all neither row is
 rendered, and a row never names a broker, an uptime or a frame count it was not
 told. The `/config` page's message-bus card renders both sessions' live state the
-same way, one strip per session.
+same way, one strip per session, and above the settings form it carries
+**`Broker password`** (`ui/src/components/MqttPasswordCard.tsx`): the secret's own
+disclosure, which writes `{"password": …}` and nothing else (`{"password": ""}`
+removes it), never reads a value back, and ends in a `Restart daemon` button —
+unlike the admin credential, this one is read once at startup by each publisher
+thread, so the restart is the write's second half rather than a footnote. What the
+file holds is reported as a **state** (`env var` / `password set` / `no password`)
+and never as a value or a length.
 
 No credential can appear in this block. `broker` is a host and port the config file
 already carries, `client_id` is in every CONNECT on that bus, and `last_error` is
@@ -632,6 +639,13 @@ curl -s -u admin:oldpass -X POST localhost:8080/api/config/password \
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
      -d '{"enabled":true,"url":"mqtt://10.0.1.9:1883","meshtastic":{"topic_root":"msh/US/NY"}}' \
      | jq '.data | {changed, restart_required, effective}'
+
+# The broker credential on its own — the card's whole body. `""` removes the stored
+# password. A body that carries a secret is gated by `[web] key_edits`; a variable
+# *name* is not a secret, and `new_toml`/`diff` answer `password = "[redacted]"`.
+curl -s -u admin:pass -X POST localhost:8080/api/config/mqtt \
+     -H 'content-type: application/json' -d '{"password":"hunter2"}' \
+     | jq '.data | {changed, restart_required, warnings, new_toml}'
 
 # MeshCore relay on/off — the one bit that decides whether a heard MeshCore
 # frame may leave this radio (see *MeshCore relay* below).

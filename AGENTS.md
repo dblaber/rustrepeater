@@ -2536,7 +2536,9 @@ plan detail, sockets** for the paste-a-candidate box, the model readouts and the
 the page's `Section` returns `null` when closed rather than hiding children, so a closed
 section cannot paint the way a `<details>` does (graded by a DOM hit-test).
 (5) **`[mqtt] password` is writable from the config screen**: `POST /api/config/mqtt`
-takes `password` / `password_env` / `clear_password`, is peer-gated by `[web] key_edits`
+takes `password` (an empty string **removes** the stored one; there is no
+ `clear_password` field, and a page that invented one would be refused by
+ `deny_unknown_fields`) and `password_env`, is peer-gated by `[web] key_edits`
 **only when the body carries a secret** (a topic root and a variable *name* carry none),
 never serves the value back (`new_toml` and `diff` answer `password = "[redacted]"`), and
 a write that stores a password **removes a `password_env` line naming a variable absent
@@ -2560,6 +2562,38 @@ CDP-graded on a `backend = "sim"` run: the run card's wording in all three modes
 the relay card retitling per protocol (3 relay rows → 1 MeshCore with its candidate → 2
 Meshtastic → 3), the closed Advanced section painting nothing, and the bus panel writing a
 password that no response ever returned.
+
+**The same ask came back the next day — "I asked to build something so user can set the
+mqtt password from UI, just as we can change the password today for the UI" — and the
+answer was that the route existed and the *control* did not** (2026-12-11). The password
+was one `type="password"` input inside `MqttPanel`, and that panel's **Save button only
+became live once some other field had moved**: a form the operator had not touched had
+nothing to save, so a filled-in password sat beside a dead button and read as "no such
+feature". `ui/src/components/MqttPasswordCard.tsx` is now the secret's own surface, on the
+same terms as `PasswordCard` for the admin credential — a closed `details.pw` whose summary
+names the state (`Set the broker password` / `Change the broker password`, badge `no
+password` / `env var` / `env + file` / `password set`), two masked fields with a Show
+toggle and a mismatch guard, **one write, one key** (`{"password": …}`, `{"password": ""}`
+to remove, nothing else in the body), the daemon's `warnings` verbatim, `Config updated` /
+`Config unchanged` and a `Restart daemon` child (the bus reads the credential at startup,
+so unlike the admin password this one cannot be hot-swapped), and the removal behind a
+two-step `Remove the stored password` → `Remove it` / `Keep it`. `MqttPanel` holds **no
+password field** any more — only the credential *state* line (file / variable / neither),
+which is not a secret and is what tells an operator whether the bus can dial at all — and
+its `not_loopback` branch went with it, because a body with no secret is never gated. Two
+rules worth keeping: a **secret needs its own button**, not a row in a grid whose Save
+belongs to other fields; and the **restart is the write's second half** here, so the card
+ends in the button rather than a sentence about restarting. Graded over CDP on a
+`backend = "sim"` run against a mosquitto that refuses anonymous connects: the card's
+summary and badge, a password-only change with an enabled `Save broker password` (the
+bug), `Config updated` + wrote/backup chips, `Confirm`-free one-click restart, the file
+gaining `password` and **losing a `password_env` naming a variable this host never
+exported**, both sessions `publishing` afterwards with no value in any response or in the
+DOM; then the reverse — mismatch disables Save (`The two do not match yet.`), re-typing the
+same value answers `Config unchanged` with no restart offered, `Keep it` writes nothing,
+and removing the password leaves the bus honestly saying `broker refused the connection:
+credentials are valid but not allowed to connect` until it is typed back. No horizontal
+overflow at 360 px.
 
 ## The operator round of 2026-11-29 (five features)
 

@@ -194,8 +194,7 @@
 /* A label that wraps a control uppercases everything inside it (`label.field`),
    so the value you type is reset to normal casing here rather than in the field. */
 .mqtt-grid .field input,
-.mqtt-grid .field select,
-.mqtt-pw .field input {
+.mqtt-grid .field select {
   text-transform: none;
   letter-spacing: 0;
   font-size: 14px;
@@ -203,12 +202,21 @@
   min-height: 44px;
 }
 
-.mqtt-grid .field > span:first-child,
-.mqtt-pw .field > span:first-child {
+.mqtt-grid .field > span:first-child {
   text-transform: uppercase;
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* Which credential the bus will dial with, as one line, under the card that
+   writes it. It states no value and no length: the file's password, a variable
+   that outranks it while it is set, or neither. */
+.mqtt-cred-state {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .mqtt-key-note {
@@ -261,31 +269,11 @@
   color: var(--text);
 }
 
-/* The password row is its own strip: the one value this page writes and never
-   reads should not sit in the same grid as the fields it can be read back in. */
-.mqtt-pw {
-  display: grid;
-  grid-template-columns: minmax(0, 320px) minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-  padding: 14px 16px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-}
-
-.mqtt-pw .field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.mqtt-pw-side {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  align-items: flex-start;
-  padding-top: 22px;
+/* The card's first element is the secret's own disclosure (`MqttPasswordCard`,
+   sharing `password.css` with the admin credential's card); the form starts
+   below it. */
+.mqtt-card > .pw {
+  margin-bottom: 14px;
 }
 
 .mqtt-foot {
@@ -320,14 +308,6 @@
   .mqtt-grid {
     grid-template-columns: 1fr;
     grid-auto-rows: auto;
-  }
-
-  .mqtt-pw {
-    grid-template-columns: 1fr;
-  }
-
-  .mqtt-pw-side {
-    padding-top: 0;
   }
 }
 
