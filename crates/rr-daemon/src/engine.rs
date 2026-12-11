@@ -24,7 +24,7 @@ use rr_meshtastic::{
 };
 use rr_sx1262::{
     is_rx_mode, CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
-    IRQ_HEADER_VALID, IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
+    IRQ_HEADER_VALID, IRQ_PREAMBLE_DETECT, IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
 };
 
 use crate::bridge::{mt_key, Proto};
@@ -111,15 +111,43 @@ fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, timeout_ms: u32) 
     enter_rx(radio, rxen, timeout_ms).context("slot rx")
 }
 
+/// What one CAD visit answered — or that it answered nothing in time.
+///
+/// The three outcomes stay apart because they mean different things (yayrf
+/// `scanner.rs`'s `Acc` counts the same three): a **late** visit measured
+/// nothing and is evidence about neither the channel nor the detector, a
+/// **hit** is a detection the probe window then grades into a frame or a
+/// false alarm, and a **clear** visit is the only one that says the channel
+/// was quiet when we looked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadOutcome {
+    /// `CAD_DONE` arrived within the visit's budget and no preamble was
+    /// detected: the channel was clear when we looked.
+    Clear,
+    /// `CAD_DONE` arrived with `CAD_DETECTED`: something was on the air.
+    /// Whether it was a frame or a false alarm is the probe window's
+    /// verdict, not the visit's.
+    Hit,
+    /// The CAD command never produced `CAD_DONE` within the visit's budget.
+    /// Not a probe — nothing was measured — and not a hit, not a clear, and
+    /// not an error: the chip simply did not confirm the command in time.
+    Late,
+}
+
 /// One CAD visit to a slot: retune, program CAD (exit `0x00`), wait for
-/// `CAD_DONE`, and report whether a preamble was detected.
+/// `CAD_DONE`, and report what the detector said.
 ///
 /// This is the scanner's *decision* step, not its receive path. On a hit the
 /// caller arms RX through the normal [`enter_rx`], because `CAD_RX`
 /// (`exit_mode 0x01`) leaves this clone in RX without the `0x88/0x11/0x0736`
-/// re-arm and never delivers a frame (AGENTS fact 35). An empty probe returns
-/// `false` in one CAD window; that is the whole scan cycle.
-fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Result<bool> {
+/// re-arm and never delivers a frame (AGENTS fact 35). A clear visit returns
+/// in one CAD window; that is the whole scan cycle. A visit whose command
+/// never confirmed is [`CadOutcome::Late`], **not** an `Err`: a command that
+/// failed is a different fact from one that went out and was not confirmed,
+/// and only the first is evidence of a broken transport — which is why failed
+/// `GetIRQ` reads still end in `Err` here (AGENTS fact 48's link check rides
+/// that arm).
+fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Result<CadOutcome> {
     // The FEM must be in RX for the detector to see anything: RXEN is LOW
     // outside RX/TX by design (`open_radio` starts it low and only
     // `enter_rx` raises it), and a CAD run with the front end disabled
@@ -160,17 +188,36 @@ fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Re
     let budget = Duration::from_millis(crate::cad::visit_ms(s, symbols).ceil() as u64 + 60);
     let deadline = Instant::now() + budget;
     let mut irq = 0u16;
+    // A read that fails is not a read that answered "nothing": it is the
+    // transport going quiet, and the difference decides whether this visit
+    // ends in `Late` (the chip did not confirm) or `Err` (we could not ask).
+    let mut reads_failed = false;
     while Instant::now() < deadline {
-        irq = radio.irq_status().unwrap_or(0);
-        if irq & IRQ_CAD_DONE != 0 {
-            break;
+        match radio.irq_status() {
+            Ok(v) => {
+                irq = v;
+                if irq & IRQ_CAD_DONE != 0 {
+                    break;
+                }
+            }
+            Err(_) => reads_failed = true,
         }
     }
     radio.clear_irq(IRQ_ALL).ok();
     if irq & IRQ_CAD_DONE == 0 {
-        anyhow::bail!("CAD_DONE did not arrive within {budget:?}");
+        if reads_failed {
+            anyhow::bail!("CAD_DONE did not arrive within {budget:?} and GetIRQ reads failed");
+        }
+        // The command went out and the chip never confirmed it. Not a probe
+        // (nothing was measured), not a hit, not an error — yayrf's `late`,
+        // which the scanner counts apart from every verdict.
+        return Ok(CadOutcome::Late);
     }
-    Ok(irq & IRQ_CAD_DETECTED != 0)
+    Ok(if irq & IRQ_CAD_DETECTED != 0 {
+        CadOutcome::Hit
+    } else {
+        CadOutcome::Clear
+    })
 }
 
 /// How often the scan loop reads GetStatus to ask whether the radio is still in
@@ -2042,7 +2089,7 @@ pub fn relay_run_view(
                 if cfg.relay.lbt {
                     let symbols = crate::cad::symbols_for(plan[idx].sf);
                     match cad_visit(&mut radio, rxen_pin, plan[idx], symbols) {
-                        Ok(false) => {
+                        Ok(CadOutcome::Clear) => {
                             lbt_busy_since = None;
                             if std::env::var("RR_DEBUG_IRQ").is_ok() {
                                 println!(
@@ -2051,7 +2098,7 @@ pub fn relay_run_view(
                                 );
                             }
                         }
-                        Ok(true) => {
+                        Ok(CadOutcome::Hit) => {
                             let at = Instant::now();
                             let seq = LBT_SEQ.fetch_add(1, Ordering::Relaxed);
                             match lbt_decide(true, lbt_busy_since, at, cfg.relay.lbt_force_ms, seq)
@@ -2133,6 +2180,19 @@ pub fn relay_run_view(
                             // command error is not evidence the channel is busy.
                             eprintln!("lbt slot {}: {e:#}", plan[idx].name);
                         }
+                        Ok(CadOutcome::Late) => {
+                            // The command went out and the chip never confirmed
+                            // it: not evidence the channel is busy, so the same
+                            // contract as an errored probe — say so, keep the
+                            // episode, and let the item through rather than
+                            // deferring on a shrug. Not counted as a scan probe:
+                            // LBT visits never joined the probe tally.
+                            eprintln!(
+                                "lbt slot {}: CAD_DONE late within the visit budget — \
+                                 no verdict on the channel",
+                                plan[idx].name
+                            );
+                        }
                     }
                 }
                 let queued_for = now.saturating_duration_since(item.not_before);
@@ -2204,7 +2264,7 @@ pub fn relay_run_view(
         // the scan cycle the planner printed above.
         if cad_mode && !rx_armed {
             match cad_visit(&mut radio, rxen_pin, plan[idx], cad_plan.symbols[idx]) {
-                Ok(true) => {
+                Ok(CadOutcome::Hit) => {
                     // The probe itself is the channel-usage measurement in CAD
                     // mode: "was the air carrying something when we looked" is a
                     // probe fraction, not a frame count. A probe that *errored* is
@@ -2253,11 +2313,29 @@ pub fn relay_run_view(
                     }
                     continue;
                 }
-                Ok(false) => {
+                Ok(CadOutcome::Clear) => {
                     if let Some(s) = shared {
                         s.note_cad(idx, false);
                     }
                     run.stats.slot_switches += 1;
+                    cad_ext = false;
+                    idx = (idx + 1) % plan.len();
+                    continue;
+                }
+                Ok(CadOutcome::Late) => {
+                    // The CAD command never confirmed: not a probe (nothing was
+                    // measured, so it joins neither the probe nor the busy
+                    // tally) and not evidence the air was busy or quiet. Counted
+                    // apart from both — yayrf's `late` — and the visit rotates
+                    // like an errored one, minus the error: there was none.
+                    if let Some(s) = shared {
+                        s.note_cad_late(idx);
+                    }
+                    if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                        println!("  cad late slot {} — no CAD_DONE in budget", plan[idx].name);
+                    }
+                    radio.standby_rc().ok();
+                    std::thread::sleep(Duration::from_millis(20));
                     cad_ext = false;
                     idx = (idx + 1) % plan.len();
                     continue;
@@ -2309,6 +2387,23 @@ pub fn relay_run_view(
             // whole header window (fact 10: mask bit 9 first).
             radio.clear_irq(IRQ_TIMEOUT).ok();
             if cad_mode {
+                // The probe window closed without locking a header: this
+                // detection was a false alarm (yayrf's `false_hits`), and the
+                // latched `PREAMBLE_DETECTED` bit — if the word carried it —
+                // says whether the detector even saw a preamble shape
+                // (`false_pre`). A word that also carries a header or a frame
+                // bit is evidence of an arrival the poll glued (fact 10), not
+                // of a false alarm, and a visit that already latched a header
+                // (`cad_ext`) is a frame that failed to complete; neither is
+                // counted here.
+                if !cad_ext
+                    && irq & (IRQ_HEADER_VALID | IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR)
+                        == 0
+                {
+                    if let Some(s) = shared {
+                        s.note_cad_false(idx, irq & IRQ_PREAMBLE_DETECT != 0);
+                    }
+                }
                 radio.standby_rc().ok();
                 rx_armed = false;
                 cad_ext = false;
@@ -2449,7 +2544,9 @@ pub fn relay_run_view(
             }
             if cad_mode {
                 if Instant::now() >= rx_deadline {
-                    let seen = radio.irq_status().unwrap_or(0);
+                    let seen_read = radio.irq_status();
+                    let readable = seen_read.is_ok();
+                    let seen = seen_read.unwrap_or(0);
                     // A header latch is what separates a frame from a CAD
                     // false alarm: a false alarm never produces one. The
                     // header is also not the end of the frame — at SF11/250
@@ -2467,6 +2564,27 @@ pub fn relay_run_view(
                             );
                         }
                         continue;
+                    }
+                    // The deadline passed with no header and no frame bit: the
+                    // detection never locked anything, so it was a false alarm
+                    // (yayrf's `false_hits`), counted with the preamble bit if
+                    // the chip latched it — noise that stopped the RX timer
+                    // (`SetStopRxTimerOnPreambleDetect`) without ever becoming
+                    // a header is exactly this case, and it is why the chip-side
+                    // TIMEOUT never arrived. A visit that latched a header
+                    // (`cad_ext`) is a frame that failed to complete, not a
+                    // false alarm; a re-read carrying a frame bit is an arrival
+                    // this verdict missed; a re-read that *failed* is no
+                    // evidence at all. None of the three is counted.
+                    if readable
+                        && !cad_ext
+                        && seen
+                            & (IRQ_HEADER_VALID | IRQ_RX_DONE | IRQ_CRC_ERROR | IRQ_HEADER_ERROR)
+                            == 0
+                    {
+                        if let Some(s) = shared {
+                            s.note_cad_false(idx, seen & IRQ_PREAMBLE_DETECT != 0);
+                        }
                     }
                     if std::env::var("RR_DEBUG_IRQ").is_ok() {
                         let m = radio.get_status().unwrap_or(0) & 0x70;
@@ -8071,6 +8189,140 @@ rx_timeout_s = 10
             "CAD scan never armed RX for the detected frame"
         );
 
+        stop.request();
+        run.join()
+            .expect("scan loop exits on Stop")
+            .expect("scan loop returns Ok");
+    }
+
+    /// A false alarm is an accounted fact, not a blank: with a foreign carrier
+    /// on the board's channel, CAD keeps detecting while RX receives nothing,
+    /// so every detection's probe window expires ungraded and the loop must
+    /// count it as a false hit — beside the frames it did **not** hear, and
+    /// never mixed into them. This is the integration half of the accounting:
+    /// `server.rs` and `web/noise_api.rs` unit-test the ring's arithmetic, and
+    /// this proves the scan loop reaches the verdict code at all. A late CAD
+    /// is the third fact and the sim never produces one here (its CAD always
+    /// resolves), so it stays a measured zero rather than an absence.
+    #[test]
+    fn a_cad_scan_grades_false_alarms_apart_from_the_frames_it_never_heard() {
+        let tag = "cad-false-sim";
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[relay]
+scan = "cad"
+rx_timeout_s = 10
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        assert_eq!(cfg.relay.scan, "cad");
+
+        let stop = Stop::default();
+        let view = std::sync::Arc::new(server::Shared::with_stop(
+            "cad-false-sim",
+            Vec::new(),
+            stop.clone(),
+        ));
+        let air = rr_sim::medium(tag);
+        let run = {
+            let stop = stop.clone();
+            let view = view.clone();
+            let cfg = cfg.clone();
+            thread::spawn(move || relay_run_view(&cfg, true, None, stop, Some(view)))
+        };
+        // The board has to be open before the carrier can be put on its
+        // channel: CAD reports busy, RX receives nothing (the hook's whole
+        // point — a detection without a frame).
+        assert!(
+            until(|| air.set_channel_busy(0, true)),
+            "the simulated board never opened"
+        );
+
+        // Every detection arms the short probe window, which expires with no
+        // header: a false hit. `>=`, never `==` (fact 25): by the time the
+        // poll lands the loop may already have counted more, and an exact
+        // count steps over between polls.
+        let graded = until_ms(
+            || {
+                view.condition_view(COND_WINDOW_S)
+                    .slots
+                    .iter()
+                    .any(|s| s.usage.cad_false_hits.unwrap_or(0) >= 1)
+            },
+            10_000,
+        );
+        let cond = view.condition_view(COND_WINDOW_S);
+        assert!(graded, "the loop never graded a false alarm: {cond:?}");
+        assert_eq!(cond.scan_mode, server::SCAN_MODE_CAD);
+        let graded_rows: Vec<_> = cond
+            .slots
+            .iter()
+            .filter(|s| s.usage.cad_false_hits.unwrap_or(0) >= 1)
+            .collect();
+        assert!(
+            !graded_rows.is_empty(),
+            "no row carries a false hit: {cond:?}"
+        );
+        for row in &graded_rows {
+            let u = &row.usage;
+            assert_eq!(u.basis, "cad", "a graded slot answers on the cad basis");
+            assert!(
+                u.cad_probes.unwrap_or(0) >= 1,
+                "a false hit grades a probe that completed: {u:?}"
+            );
+            // The sim's timeout word is clean (it latches no preamble bit), so
+            // these are false hits *without* the preamble latch — and a
+            // measured zero is a fact here, not an absence.
+            assert_eq!(
+                u.cad_false_pre,
+                Some(0),
+                "a clean timeout latches no preamble: {u:?}"
+            );
+            assert!(
+                u.false_pct.is_some(),
+                "the fraction travels with the counts"
+            );
+            // A false hit is not a frame, and the ring says so for both: the
+            // carrier was never delivered as traffic.
+            assert_eq!(
+                row.cadence.frames, 0,
+                "a detection is not a hearing: {row:?}"
+            );
+        }
+        // A late CAD is the third fact: the sim's CAD always resolves, so a
+        // slot that probed answers a measured zero — never the absence a
+        // dwell run shows.
+        for row in &cond.slots {
+            if row.usage.cad_probes.is_some() {
+                assert_eq!(row.usage.cad_late, Some(0), "{row:?}");
+            }
+        }
+
+        air.set_channel_busy(0, false);
         stop.request();
         run.join()
             .expect("scan loop exits on Stop")

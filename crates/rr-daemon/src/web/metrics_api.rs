@@ -18,12 +18,15 @@
 //! - `decoded` is counted where the decrypt happens ([`Shared::push_snoop`])
 //!   because no engine counter tracks it, and `neighbours` is a gauge, not a
 //!   delta: it is how many nodes were known at the end of the minute.
-//! - Each per-slot row also carries the three channel-condition columns
-//!   (`noise_dbm`, `median_gap_ms`, `busy_pct`) from the rings `GET /api/noise`
-//!   reads. Those rings are ~15 minutes of per-second rows against this
-//!   endpoint's 12 hours of buckets, so minutes older than `condition.oldest_epoch`
-//!   carry `null` — the daemon saying it does not know, which is a different
-//!   statement from a floor of 0 dBm or an idle channel.
+//! - Each per-slot row also carries the channel-condition columns
+//!   (`noise_dbm`, `median_gap_ms`, `busy_pct`, and under a CAD run the
+//!   `cad_false_hits` / `cad_false_pre` / `cad_late` counter sums) from the
+//!   rings `GET /api/noise` reads. Those rings are ~15 minutes of per-second
+//!   rows against this endpoint's 12 hours of buckets, so minutes older than
+//!   `condition.oldest_epoch` carry `null` — the daemon saying it does not
+//!   know, which is a different statement from a floor of 0 dBm or an idle
+//!   channel. The three CAD columns are deltas of counters, never gauges, and
+//!   `null` on a minute that holds no CAD observation at all.
 //!
 //! History is not persisted. The counters are since-start, so buckets across a
 //! restart would subtract one process's totals from another's and print a
@@ -111,7 +114,8 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
             "caveats": [
                 "the per-slot noise_dbm, median_gap_ms and busy_pct columns come from the same rings GET /api/noise reads, and reach back about 15 minutes — a minute older than `oldest_epoch` carries null, which is the daemon saying it does not know, not that the floor was 0 dBm or the air was idle",
                 "busy_pct is a LOWER BOUND under a scan_mode of \"dwell\": a frame that starts while another slot is being dwelt on is never counted. Under \"cad\" it is the fraction of probes that found a preamble",
-                "noise_dbm is a median of GetRssiInst reads taken while that slot sat in RX with no frame pending; a run whose clone does not answer opcode 0x15 has no such reads and so no column — GET /api/noise says which case this is"
+                "noise_dbm is a median of GetRssiInst reads taken while that slot sat in RX with no frame pending; a run whose clone does not answer opcode 0x15 has no such reads and so no column — GET /api/noise says which case this is",
+                "the cad_false_hits, cad_false_pre and cad_late columns are minute sums of the per-second CAD counter rows — deltas of a counter, never gauges — and carry null when the minute holds no CAD observation, which a dwell run never does; cad_late counts CAD commands that never confirmed, which are not probes and join neither fraction's denominator"
             ],
         },
         "totals": stats,
@@ -127,9 +131,11 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
 mod tests {
     use super::*;
     use crate::server::StatsView;
+    use crate::state::unix_now;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::routing::get;
+    use std::time::{Duration, Instant};
     use tower::ServiceExt;
 
     /// Shared with the other endpoint tests: a run with views to read and no
@@ -230,6 +236,66 @@ mod tests {
         assert_eq!(last["slots"][0]["rx"], 18, "30 − 12 on this slot");
         assert_eq!(last["slots"][0]["tx"], 5);
         assert_eq!(d["slot_order"].as_array().unwrap(), &vec!["longfast-us"]);
+    }
+
+    #[tokio::test]
+    async fn the_condition_columns_sum_cad_counters_and_stay_null_when_nothing_was_graded() {
+        // The aggregation rule the series pins: `cad_false_hits`,
+        // `cad_false_pre` and `cad_late` are **sums of the minute's per-second
+        // counter rows** — the minute's delta of a lifetime counter, never a
+        // gauge like `neighbours` and never a distribution like `noise_dbm` —
+        // and they are `null` exactly when the minute holds no CAD observation.
+        // A dwell run never notes one, so null there means "the daemon does not
+        // know", not "zero false alarms".
+        let api = shared();
+        api.shared.set_slots(vec![slot("longfast-us", 0, 0)]);
+
+        let v = read(&api, "/api/metrics?minutes=5").await;
+        let s = &v["data"]["series"].as_array().unwrap().last().unwrap()["slots"][0];
+        assert_eq!(s["cad_false_hits"], serde_json::Value::Null);
+        assert_eq!(s["cad_false_pre"], serde_json::Value::Null);
+        assert_eq!(s["cad_late"], serde_json::Value::Null);
+
+        // A CAD run: three detections graded into false alarms (two of them
+        // preamble-latched) and one late CAD sum into the minute's row. The
+        // ring only vouches for minutes it reaches back into, so a frame at
+        // 70 s old parks the oldest row in the previous minute — the same
+        // `Stamp` the noise tests use to move a ring's clock.
+        api.shared.set_scan_mode(crate::server::SCAN_MODE_CAD);
+        api.shared.note_frame(
+            0,
+            crate::server::Stamp {
+                epoch: unix_now() - 70,
+                at: Instant::now() - Duration::from_secs(70),
+            },
+            None,
+            0,
+        );
+        for _ in 0..3 {
+            api.shared.note_cad(0, true);
+        }
+        api.shared.note_cad_false(0, true);
+        api.shared.note_cad_false(0, true);
+        api.shared.note_cad_false(0, false);
+        api.shared.note_cad_late(0);
+        let v = read(&api, "/api/metrics?minutes=5").await;
+        let s = &v["data"]["series"].as_array().unwrap().last().unwrap()["slots"][0];
+        assert_eq!(
+            s["cad_false_hits"], 3,
+            "the minute sums the per-second rows"
+        );
+        assert_eq!(s["cad_false_pre"], 2);
+        assert_eq!(s["cad_late"], 1);
+
+        // Deltas of counters, so a second batch in the same minute adds to the
+        // same row instead of replacing it.
+        api.shared.note_cad_false(0, false);
+        api.shared.note_cad_late(0);
+        let v = read(&api, "/api/metrics?minutes=5").await;
+        let s = &v["data"]["series"].as_array().unwrap().last().unwrap()["slots"][0];
+        assert_eq!(s["cad_false_hits"], 4);
+        assert_eq!(s["cad_false_pre"], 2);
+        assert_eq!(s["cad_late"], 2);
     }
 
     fn slot(name: &str, rx: u64, tx: u64) -> crate::server::SlotRow {

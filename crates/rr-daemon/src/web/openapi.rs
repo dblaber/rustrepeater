@@ -979,14 +979,17 @@ pub fn doc(claims: &[Credential]) -> Value {
             },
             "SlotMinute": {
                 "type": "object",
-                "description": "One slot's contribution to a minute. The three condition columns are `null` when the rings do not reach back or nothing plausible was measured — never 0.",
+                "description": "One slot's contribution to a minute. The condition columns are `null` when the rings do not reach back or nothing plausible was measured — never 0. `cad_false_hits` / `cad_false_pre` / `cad_late` are minute **sums of per-second counter rows** — deltas of a counter, never gauges — and are `null` when the minute holds no CAD observation, which a dwell run never does.",
                 "properties": {
                     "name": {"type": "string"},
                     "rx": {"type": "integer", "description": "Every hearing the PHY reported, CRC failures included"},
                     "tx": {"type": "integer"},
                     "noise_dbm": {"type": ["integer", "null"], "description": "Median `GetRssiInst` floor in that minute"},
                     "median_gap_ms": {"type": ["integer", "null"], "description": "Median gap between frames this slot heard"},
-                    "busy_pct": {"type": ["number", "null"], "description": "Air busy fraction on the same basis as `/api/noise`'s `usage.busy_pct`; a lower bound under a dwell scan"}
+                    "busy_pct": {"type": ["number", "null"], "description": "Air busy fraction on the same basis as `/api/noise`'s `usage.busy_pct`; a lower bound under a dwell scan"},
+                    "cad_false_hits": {"type": ["integer", "null"], "description": "Minute sum of CAD detections whose probe window closed with no header"},
+                    "cad_false_pre": {"type": ["integer", "null"], "description": "Minute sum of those false hits whose PREAMBLE_DETECTED bit was latched"},
+                    "cad_late": {"type": ["integer", "null"], "description": "Minute sum of CAD commands that never produced CAD_DONE within budget — not probes, and no verdict about the air"}
                 }
             },
             "ConditionSlot": {
@@ -1035,7 +1038,7 @@ pub fn doc(claims: &[Credential]) -> Value {
             },
             "UsageBlock": {
                 "type": "object",
-                "description": "How much of the time we were watching the air was busy. `basis` decides what the denominator is, and under a dwell scan the answer is a **lower bound**.",
+                "description": "How much of the time we were watching the air was busy. `basis` decides what the denominator is, and under a dwell scan the answer is a **lower bound**. Under a `cad` basis the false-alarm columns grade the probes: `cad_false_hits` are detections whose probe window closed with no header, `cad_false_pre` the subset whose `PREAMBLE_DETECTED` bit was latched, and `cad_late` the CAD commands that never confirmed — not probes, and excluded from both fractions' denominators. All four are absent when the window holds no probes: absence is not 0.",
                 "properties": {
                     "basis": {"type": "string", "enum": ["heard_frames", "cad"]},
                     "busy_pct": {"type": ["number", "null"], "description": "Absent when nothing was watched in the window — 0 % and \"unmeasured\" are different answers"},
@@ -1043,6 +1046,10 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "listened_ms": {"type": "integer", "description": "Time this slot was being watched: RX-armed under a dwell scan, CAD-probing under a CAD one"},
                     "cad_probes": {"type": ["integer", "null"], "description": "`cad` basis only"},
                     "cad_busy": {"type": ["integer", "null"], "description": "`cad` basis only: probes that found a preamble"},
+                    "cad_false_hits": {"type": ["integer", "null"], "description": "`cad` basis only: detections whose probe window closed with no header. A measured zero is a fact; the field is absent when there were no probes to grade"},
+                    "cad_false_pre": {"type": ["integer", "null"], "description": "`cad` basis only: the subset of `cad_false_hits` whose PREAMBLE_DETECTED bit was latched — noise that stopped the chip's RX timer without becoming a header"},
+                    "cad_late": {"type": ["integer", "null"], "description": "`cad` basis only: CAD commands that never produced CAD_DONE within the visit's budget. Not a probe and not a false alarm — no verdict — and excluded from both fractions' denominators"},
+                    "false_pct": {"type": ["number", "null"], "description": "`cad_false_hits / cad_probes * 100`, to two decimals; the caveat names the denominator"},
                     "caveats": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["basis", "occupied_ms", "listened_ms", "caveats"]

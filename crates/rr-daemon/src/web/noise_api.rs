@@ -369,6 +369,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_cad_row_reports_false_alarms_with_their_denominator() {
+        // False hits, preamble-latched false hits and late CADs are three
+        // different facts and the row keeps them apart: a late CAD is not a
+        // frame, a false hit is not "noise floor", and neither joins the
+        // other's tally. The denominator travels in the caveat.
+        let api = api();
+        api.shared.set_scan_mode(SCAN_MODE_CAD);
+        for _ in 0..9 {
+            api.shared.note_cad(1, false);
+        }
+        api.shared.note_cad(1, true);
+        api.shared.note_cad_false(1, true);
+        api.shared.note_cad_false(1, true);
+        api.shared.note_cad_false(1, false);
+        api.shared.note_cad_late(1);
+        api.shared.note_cad_late(1);
+
+        let v = read(&api, "/api/noise").await;
+        let u = &v["data"]["slots"][1]["usage"];
+        assert_eq!(u["cad_probes"], 10);
+        assert_eq!(u["cad_busy"], 1);
+        assert_eq!(u["cad_false_hits"], 3);
+        assert_eq!(
+            u["cad_false_pre"], 2,
+            "two of the three had the preamble bit"
+        );
+        assert_eq!(u["cad_late"], 2);
+        assert_eq!(
+            u["false_pct"], 30.0,
+            "3 of 10 probes found nothing by the deadline"
+        );
+        assert_eq!(u["busy_pct"], 10.0, "the two fractions are not complements");
+        let caveats = text(&u["caveats"]);
+        assert!(
+            caveats.contains("3 of 10 probes"),
+            "the caveat names the denominator: {caveats}"
+        );
+        assert!(
+            caveats.contains("cad_late") && caveats.contains("join neither tally"),
+            "late visits are stated as excluded from both fractions: {caveats}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cad_run_with_probes_but_no_false_alarms_reports_a_measured_zero() {
+        // The difference the absence rule exists for: probes happened and the
+        // ring graded them, so 0 is a *measured* fact and is printed as one —
+        // with the denominator beside it, not as a bare absence.
+        let api = api();
+        api.shared.set_scan_mode(SCAN_MODE_CAD);
+        for _ in 0..40 {
+            api.shared.note_cad(0, false);
+        }
+        let v = read(&api, "/api/noise").await;
+        let u = &v["data"]["slots"][0]["usage"];
+        assert_eq!(u["cad_probes"], 40);
+        assert_eq!(u["cad_false_hits"], 0);
+        assert_eq!(u["cad_false_pre"], 0);
+        assert_eq!(u["cad_late"], 0);
+        assert_eq!(u["false_pct"], 0.0);
+        let caveats = text(&u["caveats"]);
+        assert!(
+            caveats.contains("0 of 40 probes"),
+            "the denominator travels with the zero: {caveats}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_false_alarm_fields_exist_only_where_cad_probes_graded_something() {
+        // A dwell run never issues a probe, so the fields are absent — absence
+        // is not 0. And a CAD run whose window holds no probe says the same:
+        // a null there is "the daemon did not look", never "it looked and
+        // found nothing".
+        let dwell = api();
+        let v = read(&dwell, "/api/noise").await;
+        let u = &v["data"]["slots"][0]["usage"];
+        assert_eq!(u["basis"], "heard_frames");
+        for f in [
+            "cad_probes",
+            "cad_false_hits",
+            "cad_false_pre",
+            "cad_late",
+            "false_pct",
+        ] {
+            assert!(u.get(f).is_none(), "{f} must be absent on a dwell run: {u}");
+        }
+
+        let cad = api();
+        cad.shared.set_scan_mode(SCAN_MODE_CAD);
+        let v = read(&cad, "/api/noise").await;
+        let u = &v["data"]["slots"][0]["usage"];
+        for f in [
+            "cad_probes",
+            "cad_false_hits",
+            "cad_false_pre",
+            "cad_late",
+            "false_pct",
+        ] {
+            assert!(u.get(f).is_none(), "{f} must be absent with no probes: {u}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_frame_with_no_signal_level_adds_no_rssi_to_anything() {
         // §1.3-16: `GetPacketStatus` does fail on this bridge, and a failed read
         // recorded as 0 dBm would put a 0 dBm bar on a noise-floor histogram.

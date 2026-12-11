@@ -353,6 +353,49 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
           }
         />
       </dl>
+      {/* The false-alarm accounting: three numbers in columns, each with its
+          qualifier on hover and the denominator rule in the legend under them.
+          A late CAD is no verdict and a false hit is not the noise floor, so
+          the three never share a column with the probe fractions above. Only
+          a daemon that grades probes sends them; an older one hides the group. */}
+      {cad && (isNum(row.cad_false_hits) || isNum(row.cad_false_pre) || isNum(row.cad_late)) ? (
+        <div className="noise-false">
+          <div className="noise-false-cols" role="group" aria-label="CAD false-alarm accounting">
+            <span
+              className="noise-false-c"
+              title="CAD detections whose probe window closed with no header — a false alarm is neither a frame nor the noise floor"
+            >
+              <b className={isNum(row.cad_false_hits) ? undefined : "na"}>
+                {isNum(row.cad_false_hits) ? formatNumber(row.cad_false_hits) : "—"}
+              </b>
+              false hits
+            </span>
+            <span
+              className="noise-false-c"
+              title="false hits whose PREAMBLE_DETECTED bit was latched — noise that stopped the chip's RX timer without becoming a header"
+            >
+              <b className={isNum(row.cad_false_pre) ? undefined : "na"}>
+                {isNum(row.cad_false_pre) ? formatNumber(row.cad_false_pre) : "—"}
+              </b>
+              false pre
+            </span>
+            <span
+              className="noise-false-c"
+              title="CAD commands that produced no CAD_DONE within the visit's budget — not probes, and no verdict about the air"
+            >
+              <b className={isNum(row.cad_late) ? undefined : "na"}>
+                {isNum(row.cad_late) ? formatNumber(row.cad_late) : "—"}
+              </b>
+              late
+            </span>
+          </div>
+          <p className="noise-legend">
+            Of the probes that completed
+            {isNum(row.false_pct) ? ` · ${row.false_pct.toFixed(1)} % false` : ""} · a late CAD is no
+            verdict
+          </p>
+        </div>
+      ) : null}
       <Caveats whose="channel use" items={row.caveats} />
     </div>
   );
