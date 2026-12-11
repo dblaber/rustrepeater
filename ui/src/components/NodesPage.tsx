@@ -542,6 +542,15 @@ export function NodesPage() {
   const relayedCount = table.length - directCount - unknownCount;
   const namedCount = table.filter((n) => n.name).length;
   const relays = d?.relays ?? [];
+  // The daemon narrows the relay table with the same protocol filter as the
+  // rows, so the card names the protocol it is showing — and claims no filter
+  // when the answer says `all` (or an older daemon answered no such field).
+  const relayTitle =
+    d?.airframe === "meshcore"
+      ? "MeshCore relay bytes"
+      : d?.airframe === "meshtastic"
+        ? "Meshtastic relay bytes"
+        : "Relay bytes";
 
   const order = SORTS.find((s) => s.key === sort.key)?.order ?? "";
   const shownRule = RULES.find((r) => r.key === rule) ?? RULES[0];
@@ -571,7 +580,7 @@ export function NodesPage() {
       <div className="card pad">
         <div className="nodes-bar">
           <label className="field nd-field-airframe">
-            <span>Airframe</span>
+            <span>Mesh protocol</span>
             <select
               value={airframe}
               onChange={(ev) => pickAirframe(ev.target.value as AirframeRule)}
@@ -628,7 +637,7 @@ export function NodesPage() {
                 {d.by_airframe ? (
                   <span
                     className="badge dim mono"
-                    title="Whole table by airframe — not filtered by the dropdowns"
+                    title="Whole table by protocol — not filtered by the dropdowns"
                   >
                     table {formatNumber(d.by_airframe.meshtastic)} MT · {formatNumber(d.by_airframe.meshcore)} MC
                   </span>
@@ -751,7 +760,7 @@ export function NodesPage() {
       <div className="card pad nd-relays">
         <h2 className="nd-title">
           <Radio size={14} />
-          Relay bytes
+          {relayTitle}
         </h2>
         <p className="n">
           Relay bytes this run has seen — leading byte for MeshCore, low byte for Meshtastic.{" "}

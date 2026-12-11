@@ -39,10 +39,13 @@
 //! ## The password is why this route is gated like a key writer
 //!
 //! `[mqtt] password` is a broker credential and this route accepts it in a JSON
-//! body, so `[web] key_edits` gates it exactly as it gates a channel key: loopback
-//! by default, `"any"` only with a token and a startup warning. A credential typed
-//! into a browser over a cleartext link is readable by anyone on the path — the
-//! same trade the `/channels` page documents, and the same remedy is offered.
+//! body, so `[web] key_edits` gates a body that **carries one** exactly as it
+//! gates a channel key `set`: loopback by default, `"any"` only with a credential
+//! and a startup warning. A credential typed into a browser over a cleartext link
+//! is readable by anyone on the path — the same trade the `/channels` page
+//! documents, and the same remedy is offered. A body that carries no secret stays
+//! ungated, the reading [`super::mc_relay_api`] is built on: the gate exists to
+//! keep a credential off a cleartext link, and a topic root has none.
 //!
 //! `password` is **write-only**, like every secret in this API: no endpoint serves
 //! one, and this one puts it in nothing it answers. `new_toml` and `diff` go
@@ -55,9 +58,15 @@
 //! * `""` → the key is **removed** ("unset this" has to be expressible);
 //! * non-empty → written.
 //!
-//! `password_env` still wins over it ([`Mqtt::resolve_password`]), and a write that
-//! lands behind a set `password_env` says so — otherwise the page has just offered
-//! to fix a credential that the daemon will never read.
+//! `password_env` still wins over it while its variable is set
+//! ([`Mqtt::resolve_password`]), and a write that lands behind a set variable says
+//! so. A password written behind a variable that is **not** in this daemon's
+//! environment removes the name in the same write and says so in `warnings`: the
+//! name would keep outranking the value at every startup, and a `restart_required`
+//! for a credential the run never reads is the dead button with a green
+//! checkmark. The fallback itself ([`Mqtt::resolve_password`] using a stored
+//! password when the variable is unset, and saying so at startup) is for files
+//! that already hold the combination; the route does not write one.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -181,12 +190,17 @@ pub async fn post_mqtt(
         }
     };
 
-    // The body may carry a broker credential in cleartext, so the peer rule is the
-    // channel key's rule, and it runs before anything reads or writes the file.
-    if let Some(refused) =
-        channels_api::peer_gate(&api, peer.map(|Extension(ci)| ci), "broker password")
-    {
-        return refused;
+    // Only a body that carries the credential is gated, and the gate is the
+    // channel key's: a secret typed into a browser over a cleartext link is
+    // readable by anyone on the path, and it runs before anything reads or
+    // writes the file. A body with no secret stays ungated — `key_edits` exists
+    // to keep a credential off a cleartext link, and a topic root has none.
+    if req.password.as_deref().is_some_and(|pw| !pw.is_empty()) {
+        if let Some(refused) =
+            channels_api::peer_gate(&api, peer.map(|Extension(ci)| ci), "broker password")
+        {
+            return refused;
+        }
     }
 
     let Some(path) = api.running.source.clone() else {
@@ -483,7 +497,10 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
     }
     if let Some(env) = req.password_env.as_deref() {
         // A variable *name*, not a secret: `/api/status` prints it (fact 42), which
-        // is exactly why an operator can read it here too.
+        // is exactly why an operator can read it here too. Whether the variable is
+        // in this daemon's environment is judged once, in the merged block at the
+        // end, because the honest answer depends on what the file will hold as
+        // well as on the name.
         let env = env.trim();
         if env.is_empty() {
             removals.insert("password_env");
@@ -493,13 +510,6 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
                  `{env}` is not one"
             ));
         } else {
-            if std::env::var_os(env).is_none() {
-                return Err(format!(
-                    "{env} is not in this daemon's environment: `password_env` that names an \
-                     unset variable does not fall back to an anonymous connect — it disables the \
-                     publisher and says why. Export it in the daemon's environment first."
-                ));
-            }
             set("password_env", Tv::from(env.to_string()));
         }
     }
@@ -606,6 +616,29 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
     }
 
     // The precedence that surprises people, said once rather than debugged.
+    //
+    // First the removal rule: a password written in this body behind a
+    // `password_env` the file already names, whose variable is **not** in this
+    // daemon's environment. The name outranks the value at every startup, so
+    // leaving it would answer `restart_required` for a credential the run never
+    // reads — a dead button with a green checkmark — and the route removes it in
+    // the same write, through the one write path, with a warning naming both
+    // facts. A body that sets or removes the name itself is the operator's own
+    // decision and is not touched here; when the variable *is* set the name stays
+    // (it is the preferred mechanism) and the warning below says the file's value
+    // will not be used.
+    let pw_written = req.password.as_deref().is_some_and(|pw| !pw.is_empty());
+    if pw_written && req.password_env.is_none() {
+        if let Some(env) = file("password_env") {
+            if std::env::var_os(&env).is_none() {
+                removals.insert("password_env");
+                warnings.push(format!(
+                    "password_env = {env:?} removed: it outranks the password you just set \
+                     and is not in this environment"
+                ));
+            }
+        }
+    }
     let env_after = match req.password_env.as_deref() {
         Some(v) => (!v.trim().is_empty()).then(|| v.trim().to_string()),
         None if removals.contains("password_env") => None,
@@ -617,11 +650,34 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
         None if removals.contains("password") => None,
         None => file("password"),
     };
-    if let (Some(env), Some(_)) = (&env_after, &pw_after) {
+    // The merged credential state, in the shapes an operator can act on: the
+    // variable set (it wins, the file's value is ignored), named and unset with a
+    // password stored (the run falls back to it and says so at startup), or named
+    // and unset with nothing stored (a refusal, and only when this body is what
+    // named the variable — a file that already holds that state is the startup
+    // refusal's business, not every unrelated edit's).
+    if let Some(env) = &env_after {
         if std::env::var_os(env).is_some() {
+            if pw_after.is_some() {
+                warnings.push(format!(
+                    "{env} is set in this daemon's environment and `password_env` wins over \
+                     `password`: the password in the file will not be used"
+                ));
+            }
+        } else if pw_after.is_some() {
             warnings.push(format!(
-                "{env} is set in this daemon's environment and `password_env` wins over \
-                 `password`: the password in the file will not be used"
+                "{env} is not in this daemon's environment: the run uses the file's stored \
+                 [mqtt] password and says so at startup"
+            ));
+        } else if req
+            .password_env
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Err(format!(
+                "{env} is not in this daemon's environment and no [mqtt] password is stored: \
+                 the publisher refuses rather than connecting anonymously. Export {env} before \
+                 the restart, or set the broker password on the config screen."
             ));
         }
     }
@@ -1185,4 +1241,466 @@ fn bus_effective(cfg: &Config) -> Value {
 /// The flat error envelope the other config writers use.
 fn error(status: StatusCode, msg: impl AsRef<str>) -> Response {
     advert_api::error(status, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Graded on the same three promises the channel writer's tests hold, plus
+    //! the two this route adds: a password write **removes a `password_env` name
+    //! the environment does not carry** (so the write it answers `restart_required`
+    //! for can actually work), and **no answer byte carries the submitted value**.
+    //! Every credential here is synthetic.
+
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt;
+
+    use crate::config::Config;
+    use crate::server::Shared;
+    use crate::web::router;
+
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A bench with a bus that names a variable nobody exported — the ticket's
+    /// shape: `configured: true`, `connected: false`, and a password the config
+    /// screen is about to set.
+    const BASE: &str = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "mqtt-api-base"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[relay]
+role = "client"
+
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+username = "meshdev"
+password_env = "RR_MQTT_PW_PIN_UNSET"
+qos = 1
+
+[web]
+listen = "127.0.0.1:0"
+"#;
+
+    /// The same bench on a file with a stored password already.
+    const WITH_PW: &str = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "mqtt-api-pw"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[relay]
+role = "client"
+
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+password = "already-stored"
+
+[web]
+listen = "127.0.0.1:0"
+"#;
+
+    /// A listener that leaves the host, with the default `key_edits` and a
+    /// credential, so the peer gate is exercised for real.
+    const WIDE: &str = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "mqtt-api-wide"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[relay]
+role = "client"
+
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+
+[web]
+listen = "10.0.0.1:8090"
+admin_password = "fixture-password"
+"#;
+
+    fn tmp_dir() -> PathBuf {
+        let preferred = PathBuf::from("/tmp/opencode");
+        if preferred.is_dir() {
+            preferred
+        } else {
+            std::env::temp_dir()
+        }
+    }
+
+    /// A run that really was started from a config file, as in the channel
+    /// writer's harness: `Api::new` reads `running_text` back from the file, and
+    /// this route writes that file.
+    struct Run {
+        path: PathBuf,
+    }
+
+    impl Run {
+        fn new(text: &str) -> Self {
+            let path = tmp_dir().join(format!(
+                "rr-mqtt-api-{}-{}.toml",
+                std::process::id(),
+                RUNS.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, text).expect("write the config file");
+            Self { path }
+        }
+
+        fn api(&self) -> Arc<Api> {
+            let cfg = crate::config::load(&self.path).expect("the file loads and validates");
+            let shared = Arc::new(Shared::new("web", vec![]));
+            shared.set_monitor(false);
+            Arc::new(Api::new(shared, &cfg))
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.path).expect("read the file back")
+        }
+        fn bytes(&self) -> Vec<u8> {
+            std::fs::read(&self.path).expect("read the file back")
+        }
+        fn backup(&self) -> PathBuf {
+            PathBuf::from(format!("{}.bak", self.path.display()))
+        }
+        fn set_mode(&self, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod the fixture");
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.backup());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn local() -> Option<SocketAddr> {
+        Some("127.0.0.1:5000".parse().expect("loopback"))
+    }
+    fn remote() -> Option<SocketAddr> {
+        Some("10.0.0.7:5000".parse().expect("a network peer"))
+    }
+
+    /// POST a body to the route, with the fixtures' admin credential unless
+    /// asked otherwise, and with the peer the real server would attach. The
+    /// third value is the **raw** body: "the password is not in the answer" is
+    /// a fact about bytes, not about a parsed `Value`.
+    async fn post(
+        api: Arc<Api>,
+        text: &str,
+        peer: Option<SocketAddr>,
+    ) -> (StatusCode, Value, String) {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode("admin:fixture-password");
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/config/mqtt")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Basic {b64}"))
+            .body(Body::from(text.to_string()))
+            .expect("build the request");
+        if let Some(addr) = peer {
+            request.extensions_mut().insert(ConnectInfo(addr));
+        }
+        let res = router(api).oneshot(request).await.expect("the router");
+        let status = res.status();
+        let bytes = res.collect().await.expect("the body collects").to_bytes();
+        let raw = String::from_utf8_lossy(&bytes).into_owned();
+        (
+            status,
+            serde_json::from_str(&raw).unwrap_or(Value::Null),
+            raw,
+        )
+    }
+
+    fn warnings_of(v: &Value) -> Vec<String> {
+        v["data"]["warnings"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|w| w.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // ---------------------------------------------------------------------
+    // The credential write: the dead name goes with it, and the value stays.
+    // ---------------------------------------------------------------------
+
+    /// The pin test for the precedence rule. The file names a variable the
+    /// environment does not carry; the body writes a password. After the write
+    /// the file holds **the password and no name** — the combination that would
+    /// otherwise answer `restart_required` for a credential the run never reads —
+    /// the warning names both facts, and the written text resolves to exactly
+    /// the submitted password with no environment set. That last assertion is
+    /// the one that makes the button honest.
+    #[tokio::test]
+    async fn a_password_write_removes_the_dead_password_env_and_says_so() {
+        assert!(
+            std::env::var_os("RR_MQTT_PW_PIN_UNSET").is_none(),
+            "the fixture's variable must not exist for this test to mean anything"
+        );
+        let run = Run::new(BASE);
+        let secret = "brand-new-secret";
+        let (status, v, raw) = post(
+            run.api(),
+            &serde_json::json!({ "password": secret }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data"]["changed"], true);
+        assert_eq!(
+            v["data"]["restart_required"], true,
+            "a credential is a new run"
+        );
+
+        let written = run.text();
+        assert!(
+            !written.contains("password_env"),
+            "the dead name must not survive the write: {written}"
+        );
+        assert!(
+            written.contains(&format!("password = \"{secret}\"")),
+            "the password must be the file's: {written}"
+        );
+        let warnings = warnings_of(&v);
+        assert!(
+            warnings.iter().any(|w| w.contains("RR_MQTT_PW_PIN_UNSET")
+                && w.contains("removed")
+                && w.contains("outranks")),
+            "the warning names both facts: {warnings:?}"
+        );
+
+        // The answer carries no credential: not the value in `new_toml` or the
+        // diff, not in the `mqtt_file` view (a presence and a length), not in a
+        // warning. The file on disk is the only place the value appears.
+        assert!(
+            !raw.contains(secret),
+            "the submitted password is in the answer: {raw}"
+        );
+        assert_eq!(v["data"]["mqtt_file"]["password"]["set"], true);
+        assert!(v["data"]["mqtt_file"]["password_env"].is_null());
+
+        // And the written text resolves to the submitted password: the run that
+        // picks this file up connects with it, with no environment set.
+        let cfg: Config = toml::from_str(&written).expect("the written file parses");
+        assert_eq!(
+            cfg.mqtt.resolve_password().unwrap().as_deref(),
+            Some(secret)
+        );
+    }
+
+    /// The write path is the one write path: a file that gains a password is
+    /// tightened to `0600` and says so, as a channel key's write does.
+    #[tokio::test]
+    async fn a_password_write_tightens_the_file_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = Run::new(WITH_PW);
+        run.set_mode(0o644);
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "password": "another-secret" }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let mode = std::fs::metadata(&run.path)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "a file holding a secret is 0600");
+        assert!(
+            warnings_of(&v)
+                .iter()
+                .any(|w| w.contains("tightened the file mode")),
+            "and the answer says so: {:?}",
+            warnings_of(&v)
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // The gate: the credential is what is refused off-host, not the route.
+    // ---------------------------------------------------------------------
+
+    /// A password crossing this network in cleartext is the trade `[web]
+    /// key_edits` exists to refuse: `403 not_loopback`, the SSH remedy, and the
+    /// file byte-identical afterwards.
+    #[tokio::test]
+    async fn a_network_peer_may_not_write_a_broker_password_to_a_loopback_run() {
+        let run = Run::new(WIDE);
+        let before = run.bytes();
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "password": "over-the-wire" }).to_string(),
+            remote(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["code"], "not_loopback");
+        let err = v["error"].as_str().expect("a reason");
+        assert!(err.contains("ssh -L"), "and the way to do it anyway: {err}");
+        assert!(
+            err.contains("key_edits"),
+            "and the flag that would allow it: {err}"
+        );
+        assert_eq!(run.bytes(), before, "a refused peer writes nothing");
+    }
+
+    /// The same body from loopback is a write, and a body that carries **no
+    /// secret** is not gated at all: the gate exists to keep a credential off a
+    /// cleartext link, and a QoS change has none.
+    #[tokio::test]
+    async fn a_secret_free_write_is_not_gated_and_a_password_write_still_is() {
+        let run = Run::new(WIDE);
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "qos": 0 }).to_string(),
+            remote(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a secret-free write is ungated: {v}"
+        );
+        assert_eq!(v["data"]["changed"], true);
+
+        let run = Run::new(WIDE);
+        let before = run.bytes();
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "password": "over-the-wire" }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "loopback carries the credential: {v}"
+        );
+        assert_eq!(v["data"]["changed"], true);
+        assert!(run.text().contains("password"));
+        assert_ne!(run.bytes(), before, "the loopback write landed");
+    }
+
+    // ---------------------------------------------------------------------
+    // The merged credential state: fallback, refusal, and the no-op.
+    // ---------------------------------------------------------------------
+
+    /// A body that names an unset variable behind a stored password is honest:
+    /// the run falls back to the file's password and says so at startup, so the
+    /// write proceeds with a warning instead of a refusal.
+    #[tokio::test]
+    async fn naming_an_unset_variable_behind_a_stored_password_warns_and_writes() {
+        let run = Run::new(WITH_PW);
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "password_env": "RR_MQTT_PW_FALLBACK_UNSET" }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true);
+        assert!(
+            run.text()
+                .contains("password_env = \"RR_MQTT_PW_FALLBACK_UNSET\""),
+            "the name the operator asked for is what got written"
+        );
+        assert!(
+            warnings_of(&v)
+                .iter()
+                .any(|w| w.contains("RR_MQTT_PW_FALLBACK_UNSET")
+                    && w.contains("not in this daemon's environment")),
+            "and the fallback is said: {:?}",
+            warnings_of(&v)
+        );
+    }
+
+    /// The same name with nothing stored is the refusal: the publisher would
+    /// refuse at startup rather than connect anonymously, so the route says so
+    /// and names both fixes.
+    #[tokio::test]
+    async fn naming_an_unset_variable_with_no_password_is_refused() {
+        let run = Run::new(BASE);
+        let before = run.bytes();
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "password_env": "RR_MQTT_PW_REFUSE_UNSET" }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let err = v["error"].as_str().expect("a reason");
+        assert!(err.contains("RR_MQTT_PW_REFUSE_UNSET"), "{err}");
+        assert!(err.contains("Export"), "the first fix: {err}");
+        assert!(err.contains("config screen"), "the second: {err}");
+        assert_eq!(run.bytes(), before, "a refusal writes nothing");
+    }
+
+    /// `restart_required` is true for a real change and false for a no-op that
+    /// says the file already held the value.
+    #[tokio::test]
+    async fn restart_required_tracks_the_write() {
+        let run = Run::new(BASE);
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "url": "mqtt://127.0.0.1:1883" }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], false);
+        assert_eq!(v["data"]["restart_required"], false, "a no-op arms nothing");
+        assert!(v["data"]["written"].is_null());
+        assert_eq!(v["data"]["note"], "the file already said this");
+
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "qos": 0 }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true);
+        assert_eq!(v["data"]["restart_required"], true);
+        assert!(!v["data"]["written"].is_null());
+    }
 }

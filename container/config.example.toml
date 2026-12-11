@@ -199,12 +199,15 @@ live_capacity = 512
 # is not sitting in front of a dashboard can consume it. `docs/mqtt.md` is the
 # topic reference; `tools/mqtt-smoke/run.sh` grades a live broker end to end.
 #
-# The credential is an environment NAME, not a value: `password_env` is read at
-# startup and a named variable that is not set disables the publisher and prints
-# why (`mqtt publisher disabled: …`) rather than connecting anonymously. So a
-# `docker compose up` with no RR_MQTT_PASSWORD exported is a run that scans and
-# decodes and publishes nothing — and `GET /api/status`'s `mqtt` block says
-# exactly that, which is the whole reason that block exists.
+# The seed carries no credential, and it keeps the interlock that stops an
+# un-configured run dialing the broker with none: `password_env` names a variable,
+# and a run with neither that variable nor a stored `[mqtt] password` refuses to
+# publish and says why, rather than connecting anonymously. Set the broker password
+# on the config screen (it lands in the file you copied this into, written 0600, and
+# no endpoint serves it back — and that write removes this line, because a dead
+# variable name would outrank it), or export RR_MQTT_PASSWORD, which wins while it
+# is set. `GET /api/status`'s `mqtt` block says what the bus is doing either way,
+# which is the whole reason that block exists.
 [mqtt]
 enabled = true
 
@@ -226,12 +229,15 @@ url = "tcp://mqtt.patinhas.da4.org:1883"
 #
 # The per-airframe slices (`[mqtt.meshtastic]`, `[mqtt.meshcore]`, each with its
 # own `[mqtt.<airframe>.air]` table carrying `topic_root` and `client_id`) are below.
-# Broker user. The password is not here and never will be — see password_env.
+# Broker user. The seed carries no password: export the variable below, or set
+# the password on the config screen (which removes a name this host never exported).
 username = "meshdev"
 
 # Name of the environment variable that holds the password. Compose passes it
 # through from the host environment / ./.env; it is not in this file, not in the
-# image, and not served by any endpoint.
+# image, and not served by any endpoint. The variable wins while it is set; unset,
+# a `[mqtt] password` from the config screen is what the run carries, and with
+# neither the publisher refuses rather than connecting anonymously.
 password_env = "RR_MQTT_PASSWORD"
 
 # 0 = fire and forget, 1 = PUBACK. 2 is refused: nothing here implements the

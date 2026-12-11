@@ -457,7 +457,7 @@ export function ScanPage() {
                         <th>MHz</th>
                         <th>SF</th>
                         <th>BW</th>
-                        <th>Airframe</th>
+                        <th>Protocol</th>
                         <th className="num">Visits</th>
                         <th className="num">Hits</th>
                         <th className="num">Decoded</th>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CircleStop, Loader2, Power, Radio, RotateCcw } from "lucide-react";
+import { CircleOff, CircleStop, Loader2, Power, Radio, RotateCcw } from "lucide-react";
 import { RefreshCw } from "lucide-react";
 import { get, post, ApiError, type RunMode, type Status } from "../api";
 import { usePoll } from "../hooks/usePoll";
@@ -21,6 +21,12 @@ import "../styles/run.css";
  * `SCANNING` — and the card prints no explanatory sentence: the word is the
  * fact, and a clause under it was the crowding. Tooltips carry the nuance.
  *
+ * The one button beside the badge is named for what it does — **Switch to
+ * monitor mode** / **Switch to relay mode**, the operator's words, not
+ * "Monitor only" — and in a scan run there is no mode to switch to: relaying is
+ * off until the window closes, so that button is **Stop scan now**, which is the
+ * same cooperative exit through `POST /api/scan/stop` and brings relaying back.
+ *
  * Both writes are the daemon's **parked requests**, never this page's actions:
  * the scan loop owns the radio, leaves at the top of its next iteration
  * (state flush, MQTT good-bye) and, for a mode change, re-execs itself as
@@ -39,6 +45,14 @@ interface ModeReply {
   note: string;
 }
 
+/** `POST /api/scan/stop`'s answer: the window is closing and `resumes` names the
+ *  mode that comes back — `run` or `monitor`, which this run was before the scan. */
+interface ScanStopReply {
+  queued: boolean;
+  resumes: string;
+  note: string;
+}
+
 /** A switch this page asked for that has not landed yet. `from` is the mode the
  *  request was made in — the poll ends the pending state when the mode moves
  *  away from it, because a parked request answers the old mode for one dwell. */
@@ -54,7 +68,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
   const credential = useAuth().version();
   const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status"), 4000, [credential]);
   const [pending, setPending] = useState<Pending | null>(null);
-  const [busy, setBusy] = useState<Target | "stop" | "restart" | null>(null);
+  const [busy, setBusy] = useState<Target | "stop" | "restart" | "scan" | null>(null);
   const [note, setNote] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [armed, setArmed] = useState(false);
   const [restartArmed, setRestartArmed] = useState(false);
@@ -172,6 +186,27 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     }
   }, [credential, onQueued]);
 
+  /** Close a scan window early. A scan run has no mode to switch *to* — relaying
+   *  is off until the window closes — so this is the run control it does have.
+   *  `resumes` is what the daemon says comes back, so the pending state ends when
+   *  the mode moves away from `survey` into that mode. */
+  const stopScan = useCallback(async () => {
+    setBusy("scan");
+    setNote(null);
+    try {
+      const r = await post<ScanStopReply>("/api/scan/stop", null);
+      setNote({ kind: "ok", text: r.note });
+      setPending({ to: r.resumes === "monitor" ? "monitor" : "run", from: "survey" });
+      onQueued?.();
+      void refresh();
+    } catch (e) {
+      const text = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
+      setNote({ kind: "err", text });
+    } finally {
+      setBusy(null);
+    }
+  }, [refresh, onQueued]);
+
   const label = pending
     ? `→ ${pending.to}…`
     : mode === null
@@ -222,34 +257,43 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
         </p>
       ) : null}
 
-      <button
-        type="button"
-        className="btn sm run-btn"
-        disabled={!canSwitch || mode === "survey" || (toRelay ? mode !== "monitor" : mode !== "run")}
-        onClick={() => void switchMode(toRelay ? "run" : "monitor")}
-        title={
-          mode === "survey"
-            ? "Stop the scan first — the scan page's Stop button brings relaying back"
-            : toRelay
+      {mode === "survey" ? (
+        // No mode switch while a scan window is open: relaying is off until the
+        // window closes, so offering "Switch to relay mode" would be a promise
+        // the loop cannot keep mid-survey. Stopping the scan is the one honest
+        // run action here, and it is the same cooperative exit.
+        <button
+          type="button"
+          className="btn sm run-btn"
+          disabled={busy !== null || pending !== null}
+          onClick={() => void stopScan()}
+          title="Close the scan window now: the loop stops cooperatively and relaying comes back"
+        >
+          {pending || busy === "scan" ? <Loader2 size={13} className="spin" /> : <CircleOff size={13} />}
+          {pending || busy === "scan" ? "Stopping scan…" : "Stop scan now"}
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="btn sm run-btn"
+          disabled={!canSwitch || (toRelay ? mode !== "monitor" : mode !== "run")}
+          onClick={() => void switchMode(toRelay ? "run" : "monitor")}
+          title={
+            toRelay
               ? "Restart into a relay run: the loop stops cooperatively and re-execs as `run`"
               : "Restart into a monitor run: monitor only, every transmit refused"
-        }
-      >
-        {switching ? (
-          <Loader2 size={13} className="spin" />
-        ) : toRelay ? (
-          <Radio size={13} />
-        ) : (
-          <CircleStop size={13} />
-        )}
-        {switching
-          ? "Switching…"
-          : mode === "survey"
-            ? "Stop the scan on the Scan page"
-            : toRelay
-              ? "Start relaying"
-              : "Monitor only"}
-      </button>
+          }
+        >
+          {switching ? (
+            <Loader2 size={13} className="spin" />
+          ) : toRelay ? (
+            <Radio size={13} />
+          ) : (
+            <CircleStop size={13} />
+          )}
+          {switching ? "Switching…" : toRelay ? "Switch to relay mode" : "Switch to monitor mode"}
+        </button>
+      )}
 
       {restartArmed ? (
         <div className="run-confirm">

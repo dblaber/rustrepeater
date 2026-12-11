@@ -38,7 +38,7 @@ export function SidebarMetrics() {
       title: "Meshtastic / MeshCore frames of the RX count (frames == mt + mc + crc)",
     });
     counters.push({ k: "TX", v: formatNumber(stats.relayed), title: "relayed frames transmitted since the run started" });
-    counters.push({ k: "CRC", v: formatNumber(stats.crc_err), title: "hearings the PHY could not read — counted, never an airframe" });
+    counters.push({ k: "CRC", v: formatNumber(stats.crc_err), title: "hearings the PHY could not read — counted, not attributed to a protocol" });
     counters.push({
       k: "Duty",
       v: `${ms(s?.duty.used_ms ?? 0)}/${ms(s?.duty.budget_ms ?? 0)}`,

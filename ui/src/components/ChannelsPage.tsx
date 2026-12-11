@@ -982,7 +982,7 @@ function RenameDialog({
         <span className="rule" />
       </div>
 
-      <p className="n">The key is not touched. The two airframes differ:</p>
+      <p className="n">The key is not touched. The two protocols differ:</p>
 
       {isMt ? (
         <div className="notice warn">

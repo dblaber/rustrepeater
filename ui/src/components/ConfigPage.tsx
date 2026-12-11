@@ -141,7 +141,9 @@ export function ConfigPage() {
     { kind: "idle" | "ok" | "err"; title: string; line?: string; warnings?: string[]; wrote?: string | null; backup?: string | null }
   >({ kind: "idle", title: "" });
   const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
-  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, editor: true });
+  /** What the operator touches stays open; the set-once facts and the paste box
+   * fold into one Advanced disclosure (operator ask, 2026-12-11). */
+  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, advanced: false });
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
 
   const runValidate = async () => {
@@ -251,20 +253,23 @@ export function ConfigPage() {
       <Section title="Effective plan" open={open.plan} onToggle={() => toggle("plan")}>
         <Row k="Device" v={`${eff.device.name ?? "—"}${eff.device.node_id ? ` · ${eff.device.node_id}` : ""}`} />
         <Row k="Scan" v={`${eff.scan} · role ${eff.role}${eff.backoff_ms ? ` · backoff ${eff.backoff_ms} ms` : ""}`} mono />
-        <Row k="LBT on TX" v={eff.lbt ? `on (force after ${eff.lbt_force_ms} ms)` : "off"} />
-        <Row k="RX window" v={eff.rx_timeout_s > 0 ? `${eff.rx_timeout_s} s` : "infinite"} mono />
-        <Row k="Duty budget" v={`${eff.duty.budget_pct}% over ${eff.duty.window_s} s`} mono />
-        <Row k="Coverage model" v={`cycle ${eff.coverage.cycle_ms} ms · ${eff.coverage.frame_bytes} B frame`} mono />
         <Row
-          k="CAD plan"
+          k="Channels"
           v={
-            eff.cad.fits
-              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${Math.round(eff.cad.cycle_ms)} ms · fits (${msTrim(eff.cad.shortest_preamble_ms)} ms preamble)`
-              : `does not fit: ${eff.cad.report}`
+            <>
+              {eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash ?? "unreadable"}`).join(" · ") : "none"}{" "}
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => navigate("/channels")}
+                title="the Channels page writes the keys behind this row"
+              >
+                edit on Channels
+              </button>
+            </>
           }
           mono
         />
-        <Row k="Channels" v={eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash ?? "unreadable"}`).join(" · ") : "none"} mono />
         <Row
           k="MeshCore relay"
           v={
@@ -311,27 +316,21 @@ export function ConfigPage() {
           }
           mono
         />
-        {eff.fabric ? (
-          <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
-        ) : null}
-        <Row k="State file" v={eff.state_path} mono />
-        <Row k="Server" v={eff.server_port === null ? `web ${eff.web_listen ?? "disabled"}` : `127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
-      </Section>
-
-      {/* The credential belongs to this page because this page owns `[web]`, and it
-          is the one write on the dashboard that needs no restart: the route swaps
-          the running listener's verifier from its own response. The card writes its
-          own disclosure, so it sits in the section body rather than in a nested
-          `<details>`. */}
-      <Section title="Admin credential" open={open.web} onToggle={() => toggle("web")}>
-        <PasswordCard
-          configured={eff.authenticated}
-          source={passwordSource(data?.config)}
-          onWritten={refresh}
-        />
       </Section>
 
       <Section title="Slots" open={open.slots} onToggle={() => toggle("slots")}>
+        {/* The table is the plan as armed; the page that writes it is one click
+            away, the same shape as the Broadcasts row's Overview link. */}
+        <div className="cfg-jump">
+          <button
+            type="button"
+            className="btn sm ghost"
+            onClick={() => navigate("/slots")}
+            title="the Slots page writes the scan plan this table reads"
+          >
+            edit on Slots
+          </button>
+        </div>
         <div className="table-wrap">
           <table className="data">
             <thead>
@@ -362,7 +361,25 @@ export function ConfigPage() {
         <MqttPanel matchesRunning={data.matches_running} onWritten={refresh} />
       </Section>
 
-      <Section title="Candidate editor" open={open.editor} onToggle={() => toggle("editor")}>
+      {/* The credential belongs to this page because this page owns `[web]`, and it
+          is the one write on the dashboard that needs no restart: the route swaps
+          the running listener's verifier from its own response. The card writes its
+          own disclosure, so it sits in the section body rather than in a nested
+          `<details>`. */}
+      <Section title="Admin credential" open={open.web} onToggle={() => toggle("web")}>
+        <PasswordCard
+          configured={eff.authenticated}
+          source={passwordSource(data?.config)}
+          onWritten={refresh}
+        />
+      </Section>
+
+      {/* Everything set-once lives here: the paste box, the tuning and model
+          readouts, the state path and the socket row. None of these is the only
+          writer of a control — the relay switch, the credential and the bus all
+          stay above, open — so folding them gates nothing. */}
+      <Section title="Advanced — editor, plan detail, sockets" open={open.advanced} onToggle={() => toggle("advanced")}>
+        <div className="cfg-sub">Candidate editor</div>
         <p className="n" style={{ marginTop: 0 }}>
           Paste a candidate config to check or apply it. Apply rewrites the file; the running loop
           keeps what it armed until restart (the Slots page offers it).
@@ -418,6 +435,28 @@ export function ConfigPage() {
             {JSON.stringify(data?.config, null, 2)}
           </pre>
         </details>
+
+        <div className="cfg-sub">Plan detail</div>
+        <Row k="LBT on TX" v={eff.lbt ? `on (force after ${eff.lbt_force_ms} ms)` : "off"} />
+        <Row k="RX window" v={eff.rx_timeout_s > 0 ? `${eff.rx_timeout_s} s` : "infinite"} mono />
+        <Row k="Duty budget" v={`${eff.duty.budget_pct}% over ${eff.duty.window_s} s`} mono />
+        <Row k="Coverage model" v={`cycle ${eff.coverage.cycle_ms} ms · ${eff.coverage.frame_bytes} B frame`} mono />
+        <Row
+          k="CAD plan"
+          v={
+            eff.cad.fits
+              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${Math.round(eff.cad.cycle_ms)} ms · fits (${msTrim(eff.cad.shortest_preamble_ms)} ms preamble)`
+              : `does not fit: ${eff.cad.report}`
+          }
+          mono
+        />
+        {eff.fabric ? (
+          <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
+        ) : null}
+
+        <div className="cfg-sub">Paths and sockets</div>
+        <Row k="State file" v={eff.state_path} mono />
+        <Row k="Server" v={eff.server_port === null ? `web ${eff.web_listen ?? "disabled"}` : `127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
       </Section>
     </>
   );

@@ -36,7 +36,8 @@ Three rules, all of them ones this project already lives by.
 enabled = true
 url = "mqtt://127.0.0.1:1883"      # or tcp://host:port, or a bare host:port
 # username = "rustrepeater"
-# password_env = "RR_MQTT_PASSWORD"
+# password = "…"                    # stored in the file (written 0600); set it on the config screen
+# password_env = "MY_BROKER_PASSWORD"  # the variable wins while it is set
 qos = 0                            # 0 (fire and forget) or 1 (PUBACK)
 keepalive_s = 30
 status_interval_s = 30             # how often the retained status is refreshed
@@ -93,11 +94,18 @@ still leaves `/api/status`'s `mqtt` rows (both of them) naming the broker, clien
 id and topic root the file asked for, because a row that says "this run wants a
 bus" next to an empty broker reads as "no broker was configured" to anyone
 looking for the key to fix (`docs/web-api.md`). A malformed `url` stops the run
-at config load, in `Config::validate`; an unset `password_env` is answered by
-`mqtt::start`, on the calling thread and before the thread exists, as `mqtt
-publisher disabled: …`. Either way it is a message the operator sees, not a
-publisher that silently never connects. A run with `[mqtt] enabled = false`
-prints nothing at all.
+at config load, in `Config::validate`; the password is resolved by `mqtt::start`,
+on the calling thread and before the thread exists. A `password_env` whose
+variable is **not set** falls back to a stored `password` and prints
+
+```
+mqtt: password_env "RR_MQTT_PASSWORD" is not in the environment — using the file's [mqtt] password; export RR_MQTT_PASSWORD to switch back
+```
+
+— and with neither, the run prints `mqtt publisher disabled: …` naming both
+fixes. Either way it is a message the operator sees, not a publisher that
+silently never connects. A run with `[mqtt] enabled = false` prints nothing at
+all.
 
 `Config::validate` refuses, rather than repairing (the one row below that is
 `mqtt::start`'s says so):
@@ -111,7 +119,7 @@ prints nothing at all.
 | `qos = 2` | the codec *decodes* QoS 2 and nothing here implements the four-way handshake. Publishing at 1 while reporting 2 would put a weaker guarantee on the bus than the one configured |
 | `topic_root` empty, containing `+`/`#`, starting with `$`, or containing whitespace | a *published* topic may not contain a wildcard (those are subscription filters — the broker drops the message rather than the config), and `$SYS/…` is the broker's own namespace |
 | `status_interval_s = 0` | that topic is retained, so it has to be refreshed on a timer. `metrics_interval_s = 0` is fine: that one is not retained |
-| `password_env` naming an unset (or empty) variable | refused by `mqtt::start` at startup, not by `validate` — deliberately: `validate` runs on every candidate the API is handed, and a posted candidate is not this process's environment, so judging a variable name against it would refuse a file that is fine on the machine that boots it. Either way it is an error, not a silent downgrade to an anonymous connect — that failure would look like a wrong password, the last thing to suspect |
+| `password_env` naming an unset variable | the run **falls back to a stored `password`** and says so once (the line above); with none stored, `mqtt::start` refuses at startup naming both fixes — export the variable, or set the broker password on the config screen. A variable set to the **empty** string is refused outright: it exists and says nothing, which is its own mistake, not a licence to fall back. Never a silent downgrade to an anonymous connect — that failure would look like a wrong password, the last thing to suspect. All of it `mqtt::start`'s business, not `validate`'s: `validate` runs on every candidate the API is handed, and a posted candidate is not this process's environment, so judging a variable name against it would refuse a file that is fine on the machine that boots it. `POST /api/config/mqtt` does not leave the two keys in the fallback combination either: a password written behind a variable that is not in the environment removes the name in the same write (`docs/web-api.md`) |
 | a top-level `topic_root`, `client_id`, `encryption`, `gateway_id` or `format` | the bus is per airframe: those keys live in `[mqtt.meshtastic]` / `[mqtt.meshcore]` now. `deny_unknown_fields` refuses them at load rather than silently ignoring a key an operator just moved |
 | `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | `gateway_id` that is not a node number | it is the last level of every `2/e/` topic and the `gateway_id` a client reads as a node, so it has to be a node number: `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42`. `!notanode` would list a node no client can resolve |
@@ -624,6 +632,7 @@ from a broker:
 | `an_identity_side_on_the_bus_never_names_a_file` / `a_disabled_side_is_null_not_a_blank_row` | no key path on the bus, and an unconfigured side is `null` |
 | `a_shared_bus_names_everything_per_radio` | `<root>/<radio>` and a distinct client id per radio |
 | `tls_is_refused_rather_than_downgraded`, `the_url_forms_the_publisher_accepts`, `credentials_in_the_url_are_refused_not_stripped`, `a_named_password_env_that_is_unset_is_an_error`, `an_off_publisher_has_no_business_connecting` | the `[mqtt]` refusals, including that a disabled publisher never spawns |
+| `the_environment_outranks_the_stored_password`, `a_stored_password_is_the_fallback_when_the_named_variable_is_unset`, `a_stored_password_resolves_without_an_env_name` | the credential precedence: the variable wins when set, a stored password is the fallback when it is not, and with neither the refusal names both fixes |
 | `mqtt_proto`'s suite | every byte the codec writes, the remaining-length varint both ways, and the reserved-bit and length checks on the way in |
 
 The Last Will and the retained-offline ordering in *Broker behaviour* come from

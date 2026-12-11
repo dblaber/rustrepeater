@@ -101,30 +101,29 @@ slot = "sim-longfast"
 # A path in the state volume, created 0600 when missing.
 key = "/var/lib/rustrepeater/mt-identity.key"
 
-# The bus, configured but inert unless asked for. The compose `sim` profile
-# deliberately does NOT pass RR_MQTT_PASSWORD, so `password_env` names a variable
-# that is not set, the publisher disables itself, prints `mqtt publisher disabled:
-# …`, and the run keeps scanning — and `GET /api/status`'s `mqtt` block answers
-# `configured: true, connected: false` with that reason. That is the state a lab
-# run should be in: nothing on a shared broker from a laptop.
+# The bus is OFF in the lab seed: a lab run on a laptop must not put frames on
+# the shared broker under a placeholder node id, and the compose `sim` profile
+# deliberately passes no broker credential either, so there is nothing to
+# publish with by accident. `GET /api/status`'s `mqtt` block answers
+# `configured: false` with the reason, and the run keeps scanning.
 #
-# Export the password and this run DOES publish, so the topic root is its own
-# branch: a simulated board's frames must not land on the real
-# msh/rustrepeater/NY tree, and its gateway id is the placeholder node_id above
-# (`!deadbeef`), which is a phantom node on anybody's map.
+# To publish from a lab run anyway, flip `enabled = true`, set the broker
+# password on the config screen (or name a variable with `password_env`), and
+# keep the topic roots on their own branch below: a simulated board's frames
+# must not land on the real msh/rustrepeater/NY tree, and its gateway id is the
+# placeholder node_id above (`!deadbeef`), which is a phantom node on anybody's
+# map.
 [mqtt]
-enabled = true
+enabled = false
 
 # Cleartext TCP. A TLS scheme (`mqtts://`, `ssl://`, `tls://`) is refused at
 # startup rather than downgraded — this build has no TLS, and there is no `tls`
 # key because there is nothing behind it.
 url = "tcp://mqtt.patinhas.da4.org:1883"
 
-# Broker user; the password is never in this file.
+# Broker user; the seed carries no password — set it on the config screen, or
+# name a variable with `password_env`.
 username = "meshdev"
-
-# Environment variable to read the password from. Unset disables the publisher.
-password_env = "RR_MQTT_PASSWORD"
 
 # 0 = fire and forget, 1 = PUBACK; 2 is refused (no four-way handshake here).
 qos = 1

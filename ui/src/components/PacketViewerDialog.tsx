@@ -236,7 +236,7 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
     <section className="pv-block">
       <h3 className="section-title">Heard</h3>
       <dl className="pv-facts">
-        <Fact k="Airframe" v={row.protocol} />
+        <Fact k="Protocol" v={row.protocol} />
         <Fact k="Packet type" v={packet} mono />
         <Fact k="Slot" v={row.slot} />
         <Fact k="Channel" v={row.channel ?? (hash ? `hash ${hash}` : "not named by this frame")} />

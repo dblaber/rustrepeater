@@ -785,3 +785,31 @@ Each gap is implemented in an isolated worktree by one subagent
   (`cad::VISIT_FIXED_MS`, fact 35) — do not copy their nRF52 constants blindly.
 - A wake slot must not be added to a one-slot plan; validate it against the
   scan plan and refuse a name that does not exist.
+
+## Dashboard round — 2026-12-11 (five operator asks)
+
+Asked after the reliability round was deployed to the bench: two of the five
+were the same complaint ("quick and simple confirmations, not wordy") in new
+clothes, and one turned out to be a server bug wearing a UI costume. Each item
+was built in a subagent round and merged here after review.
+
+| # | Ask | Status |
+|---|---|---|
+| 1 | "I select MeshCore and I see Meshtastic" | **fixed server-side** — `GET /api/nodes`' `relays[]` ignored `?protocol=` while `nodes[]`, `/api/snoop` and the snoop stream honoured it, so the relay table printed every Meshtastic relay byte under one MeshCore node. `Airframe::matches_protocol` narrows it (a relay row carries the protocol as a **string**, not a node), the note names the protocol it counted, and `by_airframe` stays the whole-table split on purpose. The UI copy only ever names the protocol; it claims no filter it did not ask for. Pinned by `nodes_filters_by_airframe_and_breaks_the_table_down` and graded in a browser with three seeded neighbours and three relay bytes (3 rows → 1 MeshCore with its candidate → 2 Meshtastic → 3) |
+| 2 | Rename "Airframe" → "Mesh protocol" | **done as copy, not vocabulary** — pages print *Mesh protocol* (field label), *Protocol* (table header / compact fact key) and *protocol* in prose; `AirframeRule`, the `airframe` JSON fields, the CSS classes and `rustrepeater.nodes.airframe` stay, because renaming a `localStorage` key resets every browser's saved view. Daemon strings printed **verbatim** moved with it (the sync-word refusal, `mqtt::start`'s no-slot note, the channels route's refusal), and the two `slots_api/tests.rs` assertions that quote them moved too |
+| 3 | The mode-switch button is unclear, and it vanishes during a scan | **done** — **Switch to monitor mode** / **Switch to relay mode**, and in a survey the control becomes **Stop scan now** (`POST /api/scan/stop`) instead of disappearing: a control that vanishes answers nothing about the run the reader is looking at |
+| 4 | "Move the less-used settings to Advanced" | **done** — `/config` is **Effective plan** (MeshCore relay toggle + `Broadcasts` pointer stay inside it), **Slots**, **Message bus**, **Admin credential** open, and one closed **Advanced — editor, plan detail, sockets**. The page's `Section` returns `null` when closed, so a closed section cannot paint the way a `<details>` does; hit-tested over the rendered DOM |
+| 5 | "Set the MQTT broker password from the config screen — the bus refuses to start" | **done, and the refusal had two causes** — (a) the seed named `password_env = "RR_MQTT_PASSWORD"`, compose passed the bare name through, the host exported nothing, so the run had no credential and said so; (b) there was no way to put a password in the file from the browser. `POST /api/config/mqtt` now takes `password` / `password_env` / `clear_password`, peer-gated by `[web] key_edits` **only when the body carries a secret**, never serves the value (`new_toml`/`diff` answer `password = "[redacted]"`), and a stored password removes a `password_env` naming a variable this daemon never saw. `Mqtt::resolve_password()` now **falls back to the file's password when the named variable is unset** — the variable wins while set, an *empty* one is still a hard refusal. See the round's paragraph in AGENTS.md |
+
+**What the operator has to do** (nothing in code can): on the bench container,
+either export `RR_MQTT_PASSWORD` in `/root/Projects/rustrepeater/.env` and
+recreate, or set the password on the config screen — which writes
+`[mqtt] password` at `0600` and drops the `password_env` line that was outranking it.
+
+**Graded:** `cargo test --workspace` 885 green (625 in `rr-daemon`), clippy
+`-D warnings` clean, `tsc -b` + `check:tokens` clean, `tools/ui-copy-lint.mjs`
+at baseline (5 page footers 0, long strings 13), and a CDP pass on a
+`backend = "sim"` run for the run card in all three modes, a real
+scan start/stop, the `/nodes` and `/snoop` protocol filters' requests, the
+closed-Advanced hit test, and a live `POST /api/config/mqtt {"password":…}`
+whose response contained no password anywhere.

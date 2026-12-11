@@ -52,12 +52,13 @@ import "../styles/mqtt.css";
  *
  * The broker password is the one value this page writes and never reads: a
  * `password` input, no autofill, nothing in `localStorage`, cleared on submit and
- * on unmount. `POST /api/config/mqtt` is gated by `[web] key_edits` for exactly
- * that reason — a password typed into a browser over cleartext is readable on the
- * path — so a refused write repeats the server's remedy instead of a bare 403.
- * `new_toml` and `diff` come back from the route and are deliberately **not**
- * rendered, as on `/channels`: the page must not paint server text that contains
- * the key line on the assumption the server masked it.
+ * on unmount. `POST /api/config/mqtt` gates a body that carries one by
+ * `[web] key_edits` for exactly that reason — a password typed into a browser
+ * over cleartext is readable on the path — so a refused write repeats the
+ * server's remedy instead of a bare 403. `new_toml` and `diff` come back from
+ * the route and are deliberately **not** rendered, as on `/channels`: the page
+ * must not paint server text that contains the key line on the assumption the
+ * server masked it.
  */
 
 /** The shared keys' form fields: text for everything numeric or free-form (an
@@ -639,8 +640,17 @@ export function MqttPanel({
             <label className="field">
               <span>
                 Broker password
-                <em className="mqtt-unstated" title={pwStated ? "the file holds one; it is never shown" : "the file has no password"}>
-                  {pwStated ? "set" : pwEnv ? "env" : "unset"}
+                <em
+                  className="mqtt-unstated"
+                  title={
+                    pwEnv
+                      ? "the file names an environment variable"
+                      : pwStated
+                        ? "the file holds one; it is never shown"
+                        : "the file has no password"
+                  }
+                >
+                  {pwEnv ? "env" : pwStated ? "set" : "unset"}
                 </em>
               </span>
               <input
@@ -650,15 +660,21 @@ export function MqttPanel({
                 // Blank whether or not the file holds one: no endpoint serves a
                 // password, so this field cannot show a value it does not have.
                 value={password}
-                placeholder={pwStated ? "type to replace" : pwEnv ? "from env" : "not set"}
+                placeholder={pwEnv || pwStated ? "type to replace" : "not set"}
                 onChange={(e) => setPassword(e.target.value)}
               />
+              {/* The three states, in words, and never a value or a length: a
+                  stored password is named as existing, an env var as the mechanism
+                  that wins while it is set, and nothing between them claims more
+                  than the daemon said. */}
               <span className="mqtt-key-note">
                 {pwEnv
-                  ? `password_env = ${pwEnv} wins`
+                  ? pwStated
+                    ? `${pwEnv} wins when set — the file's password is the fallback`
+                    : `${pwEnv} is named — export it before a restart, or store a password`
                   : pwStated
-                    ? `${file?.password?.len ?? 0} bytes · never read back`
-                    : null}
+                    ? "stored in the file · never read back"
+                    : "the broker sees an anonymous connect"}
               </span>
             </label>
             <div className="mqtt-pw-side">
@@ -761,7 +777,7 @@ function BusLive({
         <span className="badge dim">
           <Radio size={12} /> bus
         </span>
-        <span className="mqtt-key-note">one publisher per airframe</span>
+        <span className="mqtt-key-note">one publisher per protocol</span>
       </div>
       <BusLiveRow air="Meshtastic" view={live.meshtastic} now={now} />
       <BusLiveRow air="MeshCore" view={live.meshcore} now={now} />

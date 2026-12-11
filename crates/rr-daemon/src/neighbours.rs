@@ -639,6 +639,21 @@ impl Airframe {
             Self::MeshCore => r.proto == PROTO_MC,
         }
     }
+
+    /// The same decision for a **relay byte**, which is a row of a different
+    /// table: it carries the protocol as a string, not as a node.
+    ///
+    /// A relay byte is a fact about one protocol's addressing (a Meshtastic
+    /// `relay_node` is the low byte of an id, a MeshCore path entry the leading
+    /// byte — fact 29), so a read narrowed to one protocol has no business
+    /// answering the other's relays beside it.
+    pub fn matches_protocol(self, proto: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Meshtastic => proto == PROTO_MT,
+            Self::MeshCore => proto == PROTO_MC,
+        }
+    }
 }
 
 /// What a packet announced about a node, from whichever decoder read it.

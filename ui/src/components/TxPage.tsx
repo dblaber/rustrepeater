@@ -239,7 +239,7 @@ export function TxPage() {
 
       <div className="card pad">
         <h2 className="txp-h">Message</h2>
-        <div className="txp-pick" role="group" aria-label="Airframe">
+        <div className="txp-pick" role="group" aria-label="Mesh protocol">
           <button
             type="button"
             className={`btn sm ghost${protocol === "meshtastic" ? " on" : ""}`}

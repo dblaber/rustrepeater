@@ -246,7 +246,7 @@ export function MetricsPage() {
             icon={<Activity size={13} />}
           />
           <StatCard
-            k="Airframes"
+            k="Protocols"
             v={`${summary.mt.toLocaleString()} / ${summary.mc.toLocaleString()}`}
             n={
               summary.mt === 0 && summary.mc === 0 && summary.crc === 0

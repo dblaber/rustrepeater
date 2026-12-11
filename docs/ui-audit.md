@@ -7,6 +7,17 @@
 
 **Status (2026-12-09): implemented.** All P1 items and the P2 sweep landed the same day; `tools/ui-copy-lint.mjs` measures the result (footers 5→0, >25-word strings 37→13, all remaining ones are multi-clause data readouts that earned their length). P1 fixes: null `server_port` row, `msTrim` on the CAD preamble, radio word omitted ≤2 chars, zero-collapsed funnel captions (Overview + Metrics). The per-page table below is the **as-audited** state, kept as the before-record; the contract the sweep applied is restated in AGENTS.md ("The wording sweep landed 2026-12-09").
 
+**Follow-up (2026-12-11): `/config` regrouped.** Operator ask: show only the
+settings they touch, fold the rest. Open: the plan rows they read (device,
+scan, channels, MeshCore relay, broadcasts), the Slots table, the bus, the
+credential — every control that is the only writer of its setting stays in
+the open group. One `Advanced — editor, plan detail, sockets` disclosure,
+closed by default, holds the paste-TOML editor, the tuning and model rows,
+the state path and the socket row. Nothing removed, no route moved; jump
+buttons now point at the pages that own slots and channels. Copy-lint holds
+at 13 long strings; the closed disclosure paints nothing and the page is
+overflow-free at 320/360/390 px (CDP, 2026-12-11).
+
 **Two bugs are confirmed and worth fixing first** (see P1). Everything else is copy discipline plus a few layout/usability wins.
 
 ---

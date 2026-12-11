@@ -514,9 +514,11 @@ deliberately not what you might expect:
   config in this repo does. To run with an identity, add the `[channel]` row to
   *your* `config/config.toml` (gitignored, not scanned) and flip the flag; the
   seed's comment block is the exact snippet.
-* **`[mqtt] enabled = true` with no credential in it.** `password_env` names a
-  variable, and a variable that is not set disables the publisher and prints why.
-  So a plain `up` publishes nothing and says so — see
+* **`[mqtt] enabled = true` with no credential in it.** That is not an anonymous
+  dial: `password_env` names a variable, and a run with neither that variable nor a
+  stored `[mqtt] password` refuses to publish and prints why. An unset variable
+  falls back to a password stored by the config screen (said once at startup), so a
+  plain `up` on a host that exported nothing publishes nothing and says so — see
   [Secrets](#secrets-honestly) and `docs/mqtt.md`.
 
 ### 4. Resolve the node, and start

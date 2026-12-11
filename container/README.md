@@ -149,11 +149,15 @@ echo "RR_RADIO_NODE=$(container/radio-node.sh --show | awk '/^node/{print $2}')"
 
 ## 4. The MQTT password, if this run should publish
 
-`[mqtt] password_env = "RR_MQTT_PASSWORD"` in the seed. Export it and the
-publisher connects; do not, and the run prints `mqtt publisher disabled: …`,
+The seed carries no credential but names one place to look: `[mqtt] password_env =
+"RR_MQTT_PASSWORD"`. Export it and the publisher connects — the variable wins while
+it is set. Set the broker password on the config screen instead and it writes
+`[mqtt] password` into `config/config.toml` at `0600`, never served back, and that
+write removes a variable name this host never exported (a dead name would outrank
+it). With neither, the publisher refuses rather than connecting anonymously, the run
 keeps scanning, and `GET /api/status`'s `mqtt` block says `configured: true,
-connected: false` with the reason. Unset is a supported state — an empty string
-is not the same thing (it is an empty password, and the broker refuses it):
+connected: false` with the reason. Unset is not the same thing as an empty string
+(that is an empty password, and the broker refuses it):
 
 ```sh
 printf 'RR_MQTT_PASSWORD=%s\n' "$BROKER_PASSWORD" >> .env    # to publish
@@ -161,8 +165,8 @@ docker compose --profile radio exec rustrepeater \
   sh -c 'test -n "${RR_MQTT_PASSWORD+set}" && echo "set" || echo "unset"'
 ```
 
-The `sim` profile deliberately does not pass this variable, so a lab run cannot
-put frames on the shared broker by accident.
+The `sim` profile ships `[mqtt] enabled = false` and passes no broker credential,
+so a lab run cannot put frames on the shared broker by accident.
 
 ## 5. Check it
 

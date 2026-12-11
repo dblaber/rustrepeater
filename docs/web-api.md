@@ -293,13 +293,22 @@ curl -s "localhost:8080/api/nodes?n=1" | jq '.data.relays[0]'
 | `direct_rule` | the rule in words, so a page never has to describe a filter it did not compute |
 | `truncated` | `total > count` |
 | `nodes[]` | the rows, below |
-| `relays[]` | the relay/path bytes heard on the air, with what they resolve to; `relays_note` replaces it when the table is empty, because "nothing has been repeated in front of this antenna" is an answer, not a gap |
+| `airframe`, `airframe_rule` | which protocol the rows were narrowed to, and that rule in words (`both protocols`, `MeshCore rows only`) so the page's subtitle cannot claim one the daemon did not apply |
+| `by_airframe` | the **whole table's** split, deliberately never filtered, so a page can print "255 Meshtastic · 1 MeshCore" beside a MeshCore-only list without counting rows `n` cut |
+| `relays[]` | the relay/path bytes heard on the air, with what they resolve to, **narrowed by `protocol` exactly as `nodes[]` is** — a relay byte is one protocol's addressing (fact 29), so a MeshCore read that answered thirty Meshtastic relays under one MeshCore node read as a filter that did not work. `relays_note` replaces it when the table is empty, because "nothing has been repeated in front of this antenna" is an answer, not a gap; under a filter it names the protocol it checked |
 
 `direct_only` accepts `all`, `0`, `1`, `true`, `yes`, `direct`, `last`, `ever`.
 `direct`/`1` is **`hops == 0` on the last frame** — what the Neighbours page's
 direct-first checkbox partitions on; `last` is the same rule; `ever` is
 `direct_seen > 0`, "we have heard it ourselves at some point". An unrecognised
 value is `all`, and the reply says which rule answered.
+
+`protocol` is the second axis and takes `meshtastic`/`mt`, `meshcore`/`mc`,
+`all`/`both`/absent. It narrows **both** tables — the node rows and the relay
+bytes — because a path byte means something only within one protocol's
+addressing. Over the companion socket an unrecognised spelling is treated as
+`all`; over REST it is a `400`, because a page that typed `protocl=meshcore`
+would otherwise be shown every node and told it was shown one protocol.
 
 #### The row
 
@@ -505,7 +514,9 @@ port.
 A run that never started a publisher gets a sentence, not a blank: `mqtt::start`
 answers `configured: false` with the reason it is off, and `configured: true` with
 `last_error` when the file asked for a bus and was refused before a socket opened (a
-URL this build will not open, or a `password_env` naming a variable that is not set).
+URL this build will not open, or a credential missing from both the environment and
+the file — a named `password_env` falls back to a stored `[mqtt] password`, so it is
+only a refusal when neither is there).
 `{connected: false}` with no `note` would be readable as "connected, zero rows",
 which is the opposite of the truth. A refused start still names the **broker, client
 id and topic root the file asked for**, derived through the same three calls
@@ -1224,6 +1235,18 @@ A page that round-tripped a whole table would have to be handed the password to
 preserve it, and this route is the one place in this API that is allowed to receive
 a credential.
 
+**A password write does not leave a dead `password_env` behind.** The variable
+wins while it is set — `password_env` outranks `password` — so a password written
+behind a name whose variable is **not** in this daemon's environment removes that
+name in the same write, through the one write path, and `warnings` says both
+facts: `password_env = "RR_X" removed: it outranks the password you just set and
+is not in this environment`. A body that sets or removes the name itself is left
+to the operator: naming an unset variable behind a stored password proceeds with
+`RR_X is not in this daemon's environment: the run uses the file's stored [mqtt]
+password and says so at startup` (the fallback the run itself makes), and with
+nothing stored it is a `400` that names both fixes. When the variable **is** set,
+the name stays and the answer says the file's value will not be used.
+
 **Everything the file does not state stays unstated.** The rewrite touches only
 keys the request carries, so posting back what `GET /api/config/effective` answered
 does not turn the build's defaults into operator-written keys. `encryption` is the
@@ -1242,12 +1265,16 @@ because a mistake here costs an operator the bus with no explanation:
 | empty / `+` / `#` / `$`-prefixed `topic_root` | those are not topic levels — one of them is a wildcard, one is reserved for the broker |
 | `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | a `gateway_id` that is not a node number | it is the last level of every uplink topic; a typo silently drops every frame into a topic nobody subscribes to |
+| a `password_env` naming a variable that is not in this daemon's environment, with no password stored | the publisher refuses at startup rather than connecting anonymously; the `400` names both fixes — export the variable, or set the broker password on the config screen |
 
-**`[web] key_edits` does gate this route**, unlike the two identity routes, because
-the body can carry a broker password. A non-loopback peer gets `403 not_loopback`
-and the remedy (`ssh -L`, or `key_edits = "any"` knowing what that means). A file
-that no longer parses is a `409` **before** any value rule, so a stale browser tab
-reads as a parse refusal instead of overwriting a hand edit.
+**`[web] key_edits` gates a body that carries a broker password**, unlike the two
+identity routes: a non-loopback peer posting `password` gets `403 not_loopback`
+and the remedy (`ssh -L`, or `key_edits = "any"` knowing what that means), and the
+file is untouched. A body that carries no secret is not gated — the reading
+`POST /api/config/mc_relay` is built on, because the gate exists to keep a
+credential off a cleartext link and a topic root has none. A file that no longer
+parses is a `409` **before** any value rule, so a stale browser tab reads as a
+parse refusal instead of overwriting a hand edit.
 
 **`GET /api/config/effective` answers `mqtt_file`**, the file's table read from disk
 for the same reason `channels_file` exists: the route writes and answers

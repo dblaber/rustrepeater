@@ -1191,6 +1191,46 @@ password_env = "RR_MQTT_PW"
         );
     }
 
+    /// The `[mqtt]` password on its own: the key-name rule redacts it, the env
+    /// var's *name* survives (fact 42 prints it), and `secret_paths` counts it —
+    /// that is the list `write_toml` tightens the mode for and `apply` refuses to
+    /// drop, so a file that gains a broker password through
+    /// `POST /api/config/mqtt` is treated as a file that holds a secret.
+    #[test]
+    fn an_mqtt_password_is_redacted_and_its_env_name_is_not() {
+        const MQTT_ONLY: &str = r#"
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+username = "meshdev"
+password = "hunter2"
+password_env = "RR_MQTT_PW"
+"#;
+        let mut doc = MQTT_ONLY.parse::<toml::Value>().unwrap();
+        let mut redacted = Vec::new();
+        redact(&mut doc, "", &mut redacted);
+        let json = serde_json::to_value(&doc).unwrap();
+        let text = json.to_string();
+        assert!(
+            !text.contains("hunter2"),
+            "the broker password must not appear: {text}"
+        );
+        assert_eq!(json["mqtt"]["password"]["redacted"], true);
+        assert_eq!(json["mqtt"]["password"]["len"], 7);
+        assert_eq!(
+            json["mqtt"]["password_env"], "RR_MQTT_PW",
+            "the variable's name is not the secret"
+        );
+        assert_eq!(json["mqtt"]["username"], "meshdev");
+        assert!(
+            redacted.contains(&"mqtt.password".to_string()),
+            "{redacted:?}"
+        );
+        // The same list drives `write_toml`'s 0600 tightening and `apply`'s
+        // secret-loss refusal: a stored broker password is a held secret.
+        assert!(secret_paths(MQTT_ONLY).contains("mqtt.password"));
+    }
+
     #[test]
     fn a_url_with_credentials_loses_them_and_keeps_the_host() {
         // `url` is not a secret-looking key name, so this is the one value the

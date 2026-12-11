@@ -344,9 +344,21 @@ fn direct_rule(d: &crate::neighbours::Direct) -> &'static str {
 /// companion of [`direct_rule`] on the protocol axis.
 fn airframe_rule(a: Option<crate::neighbours::Airframe>) -> &'static str {
     match a.unwrap_or_default() {
-        crate::neighbours::Airframe::All => "both airframes",
+        // The operator reads this. "Airframe" is our word for the axis, not
+        // theirs, so the unfiltered answer says "both protocols".
+        crate::neighbours::Airframe::All => "both protocols",
         crate::neighbours::Airframe::Meshtastic => "Meshtastic rows only",
         crate::neighbours::Airframe::MeshCore => "MeshCore rows only",
+    }
+}
+
+/// The protocol's own name, for a sentence that has to say which one a narrowed
+/// read looked at. `Airframe::as_str` is the wire spelling; this is the prose one.
+fn airframe_word(a: crate::neighbours::Airframe) -> &'static str {
+    match a {
+        crate::neighbours::Airframe::Meshtastic => "Meshtastic",
+        crate::neighbours::Airframe::MeshCore => "MeshCore",
+        crate::neighbours::Airframe::All => "either",
     }
 }
 
@@ -2055,9 +2067,10 @@ impl BusView {
 
     /// The same row when the run *did* ask to publish and was refused before a
     /// socket opened — a URL that will not resolve, or a `password_env` naming a
-    /// variable that is not set. `configured` becomes true because that is the
-    /// difference an operator acts on: the file wants a bus and has none, so the
-    /// symptom is missing rows, not a missing table.
+    /// variable that is not set with no stored `[mqtt] password` to fall back to.
+    /// `configured` becomes true because that is the difference an operator acts
+    /// on: the file wants a bus and has none, so the symptom is missing rows, not
+    /// a missing table.
     pub fn with_error(mut self, why: &str) -> Self {
         self.configured = true;
         self.last_error = Some(why.to_string());
@@ -2998,9 +3011,9 @@ impl Shared {
     /// Record what one airframe's publisher thread just observed. Written by
     /// that thread at each state change it actually sees — and once by the scan
     /// loop for the cases where there is no thread at all (`[mqtt]` absent, a
-    /// `password_env` that names an unset variable, or a plan with no slot of
-    /// that airframe). A reader never infers it. The bus is per airframe, so
-    /// the two sessions write two rows and never one.
+    /// credential missing from both the environment and the file, or a plan with
+    /// no slot of that airframe). A reader never infers it. The bus is per
+    /// airframe, so the two sessions write two rows and never one.
     pub fn set_bus(&self, air: BusAir, view: BusView) {
         let slot = self.bus_slot(air);
         *slot.lock().unwrap_or_else(|p| p.into_inner()) = view;
@@ -3395,14 +3408,13 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 Some(Value::Bool(_)) | Some(Value::Number(_)) => None,
                 _ => Some(crate::neighbours::Airframe::All),
             };
+            let want = airframe.unwrap_or_default();
             // Matched first, then cut to `n`: `total` and `truncated` answer
             // "how many rows does this rule match", and a count taken after the
             // `take` could only ever say the list was complete.
             let matched: Vec<_> = all
                 .iter()
-                .filter(|r| {
-                    direct.matches(&r.base) && airframe.unwrap_or_default().matches(&r.base)
-                })
+                .filter(|r| direct.matches(&r.base) && want.matches(&r.base))
                 .collect();
             let rows: Vec<_> = matched.iter().take(n).copied().collect();
             let nodes: Vec<Value> = rows
@@ -3443,7 +3455,17 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     v
                 })
                 .collect();
-            let relays = shared.relays();
+            // The relay table moves with the same filter as the rows. A relay
+            // byte is one protocol's addressing (fact 29), and the operator's
+            // "I select MeshCore and I see Meshtastic" was exactly this table:
+            // one MeshCore node above thirty Meshtastic relays, which reads as a
+            // filter that does not work rather than a second, unfiltered table.
+            let relays: Vec<Value> = shared
+                .relays()
+                .into_iter()
+                .filter(|r| want.matches_protocol(&r.protocol))
+                .filter_map(|r| serde_json::to_value(r).ok())
+                .collect();
             let mut data = json!({
                 "count": nodes.len(),
                 // Rows matched by the filter, before `n`; `known` is the whole
@@ -3468,10 +3490,19 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 // An empty relay table is a fact about this air, not a gap: it
                 // means nothing has been repeated in front of us since the run
                 // started, which is what the page says rather than a blank table.
-                data["relays_note"] = json!(
-                    "no frame this run has carried a relay byte: nothing has been \
-                     repeated in front of this antenna yet"
-                );
+                // Under a protocol filter it also names which protocol it looked
+                // at, or a narrowed read looks like a quiet air.
+                data["relays_note"] = json!(match want {
+                    crate::neighbours::Airframe::All =>
+                        "no frame this run has carried a relay byte: nothing has been \
+                         repeated in front of this antenna yet"
+                            .to_string(),
+                    f => format!(
+                        "no {} frame this run has carried a relay byte: nothing has been \
+                         repeated in front of this antenna yet",
+                        airframe_word(f)
+                    ),
+                });
             }
             json!({"ok": true, "data": data})
         }
@@ -4554,6 +4585,61 @@ mod tests {
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(ids, vec!["mc:b", "mc:a"]);
+
+        // The relay table moves with the rows. It is a second table — bytes, not
+        // nodes — and it used to answer every protocol's bytes underneath a
+        // filtered node list, which is precisely what the operator read as "I
+        // select MeshCore and I see Meshtastic".
+        let relay = |byte: &str, proto: &str| crate::neighbours::RelayView {
+            byte: byte.into(),
+            protocol: proto.into(),
+            heard: 3,
+            first_seen: 100,
+            last_seen: 300,
+            hops_positions: vec![1],
+            rssi: Some(-60),
+            snr4: Some(32),
+            candidates: vec![],
+            unnamed_matches: 0,
+        };
+        let bytes = |v: &serde_json::Value| -> Vec<String> {
+            v["data"]["relays"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["byte"].as_str().unwrap().to_string())
+                .collect()
+        };
+        s.set_relays(vec![
+            relay("b4", crate::neighbours::PROTO_MC),
+            relay("35", crate::neighbours::PROTO_MC),
+            relay("9d", crate::neighbours::PROTO_MT),
+        ]);
+        let v = dispatch(&s, json!({"cmd": "nodes", "protocol": "mc"}));
+        assert_eq!(
+            bytes(&v),
+            vec!["b4", "35"],
+            "a MeshCore read answers MeshCore bytes"
+        );
+        let v = dispatch(&s, json!({"cmd": "nodes", "protocol": "meshtastic"}));
+        assert_eq!(bytes(&v), vec!["9d"]);
+        let v = dispatch(&s, json!({"cmd": "nodes"}));
+        assert_eq!(bytes(&v).len(), 3);
+        assert!(
+            v["data"].get("relays_note").is_none(),
+            "a table with rows is not given a note"
+        );
+
+        // And a narrowed read that finds none says which protocol it checked,
+        // rather than an empty table that reads like a quiet air.
+        s.set_relays(vec![relay("9d", crate::neighbours::PROTO_MT)]);
+        let v = dispatch(&s, json!({"cmd": "nodes", "protocol": "mc"}));
+        assert!(bytes(&v).is_empty());
+        assert_eq!(
+            v["data"]["relays_note"].as_str().unwrap(),
+            "no MeshCore frame this run has carried a relay byte: nothing has been \
+             repeated in front of this antenna yet"
+        );
 
         // Both axes at once: direct ∩ Meshtastic.
         let v = dispatch(

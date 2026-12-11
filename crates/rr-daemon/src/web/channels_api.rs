@@ -505,7 +505,7 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
     let Some(protocol) = protocol else {
         return Err((
             format!(
-                "protocol must be one of {} — a channel belongs to one airframe",
+                "protocol must be one of {} — a channel belongs to one protocol",
                 PROTOCOLS.join(" | ")
             ),
             None,

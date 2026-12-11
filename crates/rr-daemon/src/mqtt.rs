@@ -160,8 +160,10 @@ fn is_on_air(kind: &str) -> bool {
 /// one arrived (MQTT-3.1.4-2), which looks like a broken publisher and is not.
 ///
 /// The broker address and the password are resolved **here**, on the calling
-/// thread, so a typo or a named-but-unset `password_env` is a startup refusal the
-/// operator sees rather than a publisher thread that silently never connects.
+/// thread, so a typo or a `password_env` with nothing behind it is a startup
+/// message the operator sees rather than a publisher thread that silently never
+/// connects: a named variable that is unset falls back to a stored `[mqtt]
+/// password` and says so once, and with neither the refusal names both fixes.
 ///
 /// Returns `Ok(None)` when `[mqtt]` is off: both rows are still pushed (the
 /// three kinds of "no bus" are different sentences an operator can act on), and
@@ -208,6 +210,19 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             return Err(e);
         }
     };
+    // The named variable was not here and a stored `[mqtt] password` is what the
+    // run will carry: say so once, plainly. The operator who typed a password on
+    // the config screen next to a variable nobody exported deserves to see which
+    // credential the run actually uses — and the precedence (env wins when set)
+    // means the file's two keys can quietly disagree about it.
+    if let (Some(name), Some(_)) = (cfg.mqtt.password_env.as_deref(), password.as_deref()) {
+        if std::env::var_os(name).is_none() {
+            eprintln!(
+                "mqtt: password_env {name:?} is not in the environment — using the file's \
+                 [mqtt] password; export {name} to switch back"
+            );
+        }
+    }
 
     let mut sessions = Vec::new();
     for air in Air::ALL {
@@ -222,7 +237,7 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             shared.set_bus(
                 air.as_bus_air(),
                 BusView::off(&format!(
-                    "the plan has no {} slot, so this airframe publishes nothing",
+                    "the plan has no {} slot, so this protocol publishes nothing",
                     air.as_str()
                 )),
             );
@@ -2362,6 +2377,57 @@ cr = 5
         m.password_env = Some("RR_MQTT_PASSWORD_DEFINITELY_UNSET".into());
         let err = m.resolve_password().unwrap_err().to_string();
         assert!(err.contains("RR_MQTT_PASSWORD_DEFINITELY_UNSET"), "{err}");
+        // The refusal names both fixes, not only the problem: the variable, or a
+        // password stored in the file (which is what the config screen writes).
+        assert!(err.contains("export"), "and the first fix: {err}");
+        assert!(
+            err.contains("config screen"),
+            "and the second, in the operator's own words: {err}"
+        );
+    }
+
+    /// The file's own key: `password` alone is the credential, with no env name.
+    #[test]
+    fn a_stored_password_resolves_without_an_env_name() {
+        let mut m = mqtt("mqtt://127.0.0.1:1883");
+        m.password = Some("file-stored-secret".into());
+        assert_eq!(
+            m.resolve_password().unwrap().as_deref(),
+            Some("file-stored-secret")
+        );
+    }
+
+    /// The environment outranks the file when its variable is set — fact 42's
+    /// design: the variable's *name* is the only credential the API may print,
+    /// so it is also the credential the run prefers.
+    #[test]
+    fn the_environment_outranks_the_stored_password() {
+        // A name no other test can collide with, removed again so a failing
+        // assert does not leak it into the next test.
+        let name = "RR_MQTT_OUTRANKS_TEST_ONLY";
+        std::env::set_var(name, "env-secret");
+        let mut m = mqtt("mqtt://127.0.0.1:1883");
+        m.password_env = Some(name.into());
+        m.password = Some("file-stored-secret".into());
+        let got = m.resolve_password();
+        std::env::remove_var(name);
+        assert_eq!(got.unwrap().as_deref(), Some("env-secret"));
+    }
+
+    /// The ticket's shape: the file names a variable the service manager never
+    /// exported, and a stored password is what the run carries instead of a dead
+    /// bus. The route keeps this combination from being *written* (a password
+    /// write removes the dead name), but a file that already holds both must not
+    /// stay down because of it.
+    #[test]
+    fn a_stored_password_is_the_fallback_when_the_named_variable_is_unset() {
+        let mut m = mqtt("mqtt://127.0.0.1:1883");
+        m.password_env = Some("RR_MQTT_PASSWORD_DEFINITELY_UNSET".into());
+        m.password = Some("file-stored-secret".into());
+        assert_eq!(
+            m.resolve_password().unwrap().as_deref(),
+            Some("file-stored-secret")
+        );
     }
 
     #[test]

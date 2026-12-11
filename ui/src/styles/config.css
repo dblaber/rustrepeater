@@ -86,6 +86,24 @@
 
 .section-body { padding: 0 18px 16px; }
 
+/* Sub-heads inside a section body — the Advanced group's three blocks. Scoped
+ * (multi-word, `cfg-` prefix) because the shared sheet's single-word classes
+ * are global; uppercase like `.section-name`, one step quieter, and the first
+ * one in a body hugs its top edge. Spacing in 4 px multiples. */
+.cfg-sub {
+  margin: 16px 0 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.cfg-sub:first-child { margin-top: 0; }
+
+/* The jump row above the Slots table: one ghost button and nothing else. */
+.cfg-jump { margin: 0 0 8px; }
+
 /* The redacted document, as served. Mono and quiet — it is reference text, not
    the thing being edited. */
 .cfg-pre {

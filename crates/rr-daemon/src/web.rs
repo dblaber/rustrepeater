@@ -402,9 +402,11 @@ pub fn router(api: Arc<Api>) -> Router {
         // current password from the body before it changes anything.
         .route("/config/password", post(password_api::post_password))
         .route("/advert", post(advert))
-        // The bus: `[mqtt]`'s scalars, including the broker password, which is why
-        // this route is peer-gated like the channel writer. No endpoint here serves
-        // a credential — the file is the only place the password lands.
+        // The bus: `[mqtt]`'s scalars, including the broker password. Only a body
+        // that actually carries one is peer-gated like the channel writer: the gate
+        // exists to keep a credential off a cleartext link, and a topic root or a
+        // variable *name* has none. No endpoint here serves a credential — the
+        // file is the only place the password lands.
         .route("/config/mqtt", post(mqtt_api::post_mqtt))
         // MeshCore relay: one key, written through the same file path and
         // validated by the same startup check. No secret in the body, so no
@@ -731,11 +733,13 @@ struct NodesQ {
     protocol: Option<String>,
 }
 
-/// `GET /api/nodes?n=&direct_only=` — the merged neighbour table: every node this
-/// run has heard, with the name it announced (and which packet announced it), the
-/// hardware and role it claimed, whether its last frame arrived at zero relays,
-/// and the relay bytes it was heard through. Plus `relays[]`: every relay byte this
-/// air has carried, with the named nodes each byte could be.
+/// `GET /api/nodes?n=&direct_only=&protocol=` — the merged neighbour table: every
+/// node this run has heard, with the name it announced (and which packet
+/// announced it), the hardware and role it claimed, whether its last frame
+/// arrived at zero relays, and the relay bytes it was heard through. Plus
+/// `relays[]`: every relay byte this air has carried, with the named nodes each
+/// byte could be. `protocol` narrows both tables — a relay byte means something
+/// only within one protocol's addressing (fact 29).
 async fn nodes(State(api): State<Arc<Api>>, Query(q): Query<NodesQ>) -> Response {
     let mut req = json!({"cmd": "nodes", "n": q.n.unwrap_or(200)});
     if let Some(d) = &q.direct_only {

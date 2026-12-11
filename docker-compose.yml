@@ -167,11 +167,14 @@ services:
       - RR_ADMIN_PASSWORD
       # The MQTT broker password, if `[mqtt] password_env` is to have one. Bare
       # on purpose: the value stays in the host environment / ./.env and never in
-      # this file or the image. Unset is a supported state — the publisher
-      # disables itself and says so at startup (`mqtt publisher disabled`) rather
-      # than failing the run — but note the difference between *unset* and *set to
-      # empty*: the daemon reads the variable, so an empty string is an empty
-      # password and the broker refuses it. Check what actually arrived with
+      # this file or the image. Unset is a supported state — the variable wins
+      # only while it is set, so an unset one falls back to a `[mqtt] password`
+      # the config screen stored (said once at startup), and with neither the
+      # publisher refuses rather than connecting anonymously and says so
+      # (`mqtt publisher disabled`) instead of failing the run. Note the
+      # difference between *unset* and *set to empty*: the daemon reads the
+      # variable, so an empty string is an empty password and the broker refuses
+      # it. Check what actually arrived with
       #   docker compose --profile radio exec rustrepeater \
       #     sh -c 'test -n "${RR_MQTT_PASSWORD+set}" && echo set || echo unset'
       # and if that prints `set` with an empty value, remove the variable rather

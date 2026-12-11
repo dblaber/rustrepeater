@@ -71,11 +71,15 @@ path = "mqtt-capture.hexl"
 # The remaining knobs are plain `[mqtt]` keys, shown commented so their defaults
 # stay visible:
 #
-# A broker that needs a password: name the variable, never write the secret here.
-# A named variable that is unset is a startup error, not an anonymous connect —
-# the failure looks like a wrong password, which is the last thing to suspect.
+# A broker that needs a password: set it on the config screen (it lands in the
+# file, written 0600, and no endpoint serves it back), or name the variable that
+# holds it. The variable wins while it is set; a named variable that is unset
+# falls back to a stored password and says so at startup, and with neither the
+# publisher refuses rather than connecting anonymously — that failure looks like
+# a wrong password, which is the last thing to suspect.
 # username = "rustrepeater"
-# password_env = "RR_MQTT_PASSWORD"
+# password = "…"
+# password_env = "MY_BROKER_PASSWORD"
 #
 # QoS 2 is refused by `validate`: four packets per message to deliver telemetry
 # that is superseded by the next frame seconds later.
@@ -97,7 +101,7 @@ url = "mqtt://127.0.0.1:1883"
 # would put cleartext on a path the operator believed was encrypted. Put stunnel
 # or a broker-side loopback listener in front and point this at that. Credentials
 # in the URL are refused for the same kind of reason — a URL gets quoted in error
-# lines, so use `username` and `password_env`.
+# lines, so use `username` and `password` / `password_env`.
 
 # Meshtastic's slice. `gateway_id` defaults to the node number this run
 # transmits as; the uplink topic and every envelope carry it.

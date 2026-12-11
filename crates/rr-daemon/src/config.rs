@@ -538,15 +538,18 @@ pub struct Mqtt {
     /// and `msh` plain otherwise. Set it to name the tree explicitly.
     pub region: Option<String>,
     pub username: Option<String>,
-    /// Broker password. A **secret**: redacted by `GET /api/config`, and a file
-    /// carrying one is written `0600`.
+    /// The broker password, stored in the file. A **secret**: redacted by
+    /// `GET /api/config`, and a file carrying one is written `0600`. This is
+    /// also what [`Mqtt::resolve_password`] falls back to when `password_env`
+    /// names a variable the environment does not carry.
     pub password: Option<String>,
-    /// Read the password from this environment variable instead of the file.
-    /// A named variable that is not set does **not** downgrade to an anonymous
-    /// connect: it disables the publisher, and the run prints why
-    /// (`mqtt publisher disabled: …`) and keeps scanning. A missing credential is
-    /// not evidence that none was wanted, and a bus that connects anonymously
-    /// because the environment was not exported is a silent behaviour change.
+    /// Read the password from this environment variable. The variable **wins
+    /// when it is set** — its name is the one credential the API may print
+    /// (fact 42), so the environment is the credential the run prefers. A
+    /// named variable that is **not** set falls back to a stored [`Mqtt::password`]
+    /// and the run says so once; with neither, the publisher refuses rather than
+    /// connecting anonymously — that failure would look like a wrong password,
+    /// the last thing to suspect — and the refusal names both fixes.
     pub password_env: Option<String>,
     /// QoS for every publish: `0` (fire and forget) or `1` (PUBACK). `2` is
     /// refused — the codec decodes it, nothing here implements the four-way
@@ -975,17 +978,38 @@ impl Mqtt {
     }
 
     /// The password to connect with, or `None` for an anonymous connect.
+    ///
+    /// `password_env` wins when its variable is set. A named variable that is
+    /// **not** set falls back to a stored `[mqtt] password` — that is the
+    /// operator who set the broker password on the config screen next to a
+    /// variable their service manager never exported, and refusing it there is
+    /// a dead button with a green checkmark; [`crate::mqtt::start`] says which
+    /// credential the run actually carries, once, plainly. With neither, the
+    /// refusal names both fixes: the variable stays a startup error rather than
+    /// an anonymous connect, because that failure would look like a wrong
+    /// password.
     pub fn resolve_password(&self) -> anyhow::Result<Option<String>> {
         if let Some(name) = &self.password_env {
-            let v = std::env::var(name).map_err(|_| {
-                anyhow::anyhow!(
-                    "[mqtt] password_env = {name:?} is set but {name} is not in the environment"
-                )
-            })?;
-            if v.is_empty() {
-                anyhow::bail!("[mqtt] password_env = {name:?} resolved to an empty password");
+            match std::env::var(name) {
+                Ok(v) if !v.is_empty() => return Ok(Some(v)),
+                // Named and set to the empty string: its own mistake, not a
+                // licence to fall back — the variable exists and says nothing.
+                Ok(_) => {
+                    anyhow::bail!("[mqtt] password_env = {name:?} resolved to an empty password")
+                }
+                Err(_) => {
+                    // The variable is not here. A stored password is the
+                    // fallback; without one, the refusal names both fixes.
+                    return match self.password.clone().filter(|p| !p.is_empty()) {
+                        Some(pw) => Ok(Some(pw)),
+                        None => anyhow::bail!(
+                            "[mqtt] password_env = {name:?} is set but {name} is not in the \
+                             environment, and the file has no [mqtt] password to fall back to: \
+                             export {name}, or set the broker password on the config screen"
+                        ),
+                    };
+                }
             }
-            return Ok(Some(v));
         }
         Ok(self.password.clone().filter(|p| !p.is_empty()))
     }
@@ -3107,7 +3131,7 @@ impl Config {
         if s.sync_word_is_wrong_for_protocol() {
             anyhow::bail!(
                 "{where_} {:?} (protocol {:?}) is armed with sync_word {:#06X}, which cannot \
-                 receive its own airframe — MeshCore transmits 0x1424 and Meshtastic 0x24B4, \
+                 receive its own protocol's frames — MeshCore transmits 0x1424 and Meshtastic 0x24B4, \
                  and the receiver drops everything else in silence. Remove the key to take \
                  the default for the protocol",
                 s.name,

@@ -753,9 +753,11 @@ stop` asks for the process to end.
 `[mqtt]` does **not** need `[web] listen` (an earlier note here said it did, which is
 wrong): the scan loop builds `server::Shared` for the companion socket anyway and hands
 that same view to the publisher, so `[mqtt]` with only `[server] port` publishes. A
-`password_env` naming an unset environment variable is the case that disables it, and
-it says so out loud — grep for `mqtt publisher disabled`, not just `mqtt:`, when a run
-publishes nothing. It also warns (once per connection) when a `[[radios]]` member has
+A credential missing from **both** the environment and the file is the case that
+disables it — `password_env` wins while its variable is set, and an unset one falls back
+to a stored `[mqtt] password` (fact 42, amended 2026-12-11) — and it says so out loud:
+grep for `mqtt publisher disabled`, not just `mqtt:`, when a run publishes nothing. It
+also warns (once per connection) when a `[[radios]]` member has
 no name of its own, because `[mqtt] client_id` is fabric-wide and MQTT-3.1.4-2 makes
 the broker drop one of two connections that share an identifier: the symptom is
 `broker closed the connection … a drop this soon after CONNECT is usually the
@@ -1927,9 +1929,10 @@ All in PLAN.md §1.3; highlights that bite hardest:
     reader cannot know what the thread is between; `publishes` is the one exception, an
     atomic on `Shared` that the publisher bumps once a PUBLISH has been written
     (`Shared::note_bus_publish`). When `mqtt::start` never spawns a thread (disabled, no
-    `url`, `password_env` unset) it answers the row itself:
+    `url`, or no credential in either the environment or the file) it answers the row itself:
     `bus_view_off(&Mqtt, radio, fabric)` takes the table, not a bool, so a **refused**
-    start is `configured: true` + `last_error` naming the unset env var — and it names
+    start is `configured: true` + `last_error` naming the credential that is missing —
+    and it names
     the broker, client id and topic root the file asked for, derived through the same
     `broker()`/`client_id_for()`/`root_for()` calls `Session::new` makes, because a row
     that says "this run wants a bus" beside an empty broker reads as "no broker was
@@ -2459,6 +2462,59 @@ no-op box 470×70. **Screenshot rule learned:** a `Page.captureScreenshot` clip
 outside the viewport photographs blank — `scrollIntoView` first (the first pass's
 676-byte PNG was that, not a broken card). Long form: *Write confirmations* in
 `docs/TODO.md`; `docs/web-api.md` quotes the new strings.
+
+**The protocol filter, one word for the protocol, a run control that says what it does,
+and the broker password as a field (2026-12-11, operator round of five UI asks).**
+(1) **`GET /api/nodes`' `relays[]` ignored `?protocol=` while `nodes[]`, `/api/snoop` and
+the snoop stream honoured it**, so a dashboard narrowed to MeshCore still printed every
+Meshtastic relay byte under one MeshCore node — the operator's "I select MeshCore and I
+see Meshtastic", and it was a server bug, not a filter that failed to apply. A relay row
+carries its protocol as a **string**, not as a node, so `Airframe::matches_protocol` is
+its own predicate and the same walk narrows both tables; `relays_note` names the protocol
+it counted, and `by_airframe` stays the **whole-table split on purpose** — it answers "how
+is this table divided", not "how is my filter doing" — with the All arm's word now
+`both protocols`. (2) **The rename is copy, not vocabulary**: a page prints *Mesh protocol*
+(a field label), *Protocol* (a table header or compact fact key) and *protocol* in prose,
+while `AirframeRule`, the `airframe` JSON fields and props, the CSS classes and
+`rustrepeater.nodes.airframe` stay, because renaming a `localStorage` key silently resets
+every browser's saved view. Daemon strings a page prints **verbatim** are in scope and
+moved with it — `Config::validate`'s sync-word refusal ("cannot receive its own
+protocol's frames"), `mqtt::start`'s no-slot note, the channels route's refusal — and
+`slots_api/tests.rs` asserts two of them, so those assertions moved too. (3) **A run
+control that disappears is not an answer**: during a survey the sidebar's button is
+**Stop scan now** (`POST /api/scan/stop`) and the mode switch spells itself out (**Switch
+to monitor mode** / **Switch to relay mode**), because the two mode words alone read as a
+label of the state the reader was already in. (4) `/config` is four open sections —
+**Effective plan** (which keeps the MeshCore relay toggle and the `Broadcasts` pointer),
+**Slots**, **Message bus**, **Admin credential** — and one closed **Advanced — editor,
+plan detail, sockets** for the paste-a-candidate box, the model readouts and the paths;
+the page's `Section` returns `null` when closed rather than hiding children, so a closed
+section cannot paint the way a `<details>` does (graded by a DOM hit-test).
+(5) **`[mqtt] password` is writable from the config screen**: `POST /api/config/mqtt`
+takes `password` / `password_env` / `clear_password`, is peer-gated by `[web] key_edits`
+**only when the body carries a secret** (a topic root and a variable *name* carry none),
+never serves the value back (`new_toml` and `diff` answer `password = "[redacted]"`), and
+a write that stores a password **removes a `password_env` line naming a variable absent
+from this daemon's environment**, with a warning, because a dead name would outrank the
+password just typed. That is half of a precedence footgun; the other half is
+`Mqtt::resolve_password()`, which now **falls back to the file's `password` when the named
+variable is unset** (the variable still wins while set, and a variable set to the *empty
+string* stays a hard refusal rather than buying a fallback). So fact 42's "a `password_env`
+naming an unset variable disables the publisher" is amended: it disables it only when there
+is no stored password either, which is what `bus_view_off` and `docs/web-api.md` now say,
+and `mqtt::start` prints which credential the run actually carries, once. The operator's
+own failure was the seed's `password_env = "RR_MQTT_PASSWORD"` line — compose passes a bare
+name, the host exported nothing, so both sessions answered `configured: true, connected:
+false` — and the radio seed **keeps** that line as the interlock that stops an
+un-configured run dialing the broker anonymously, while the sim seed ships
+`[mqtt] enabled = false`. **Graded:** `cargo test --workspace` **885 green** (625 in
+`rr-daemon`, one new: `nodes_filters_by_airframe_and_breaks_the_table_down`), clippy
+`-D warnings` clean, `tsc`/`check:tokens`/copy-lint at baseline (footers 0, long 13), and
+CDP-graded on a `backend = "sim"` run: the run card's wording in all three modes with
+**Stop scan now** in a real scan start/stop, `/nodes` requests carrying `protocol=` with
+the relay card retitling per protocol (3 relay rows → 1 MeshCore with its candidate → 2
+Meshtastic → 3), the closed Advanced section painting nothing, and the bus panel writing a
+password that no response ever returned.
 
 ## The operator round of 2026-11-29 (five features)
 

@@ -22,7 +22,7 @@ import "../styles/snoop.css";
 const RENDER_STEP = 150;
 
 const PROTOCOLS: Array<[string, string]> = [
-  ["", "any airframe"],
+  ["", "any protocol"],
   ["meshtastic", "Meshtastic"],
   ["meshcore", "MeshCore"],
 ];
@@ -415,7 +415,7 @@ export function SnoopPage() {
 
       <div className="card pad snoop-bar">
         <label className="field">
-          <span>Airframe</span>
+          <span>Mesh protocol</span>
           <select value={snoop.filters.protocol} onChange={(ev) => setProtocol(ev.target.value)}>
             {PROTOCOLS.map(([v, l]) => (
               <option key={v} value={v}>

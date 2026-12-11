@@ -391,7 +391,7 @@ fn a_plan_is_validated_by_the_same_check_the_config_endpoints_use() {
     let new = rewrite_slots(BASE, &drafts).expect("rewrite");
     let err = check(&new).expect_err("the wrong sync word is refused");
     assert!(
-        err.contains("sync_word") && err.contains("cannot receive its own airframe"),
+        err.contains("sync_word") && err.contains("cannot receive its own protocol's frames"),
         "{err}"
     );
 
@@ -1131,7 +1131,7 @@ async fn an_invalid_plan_is_400_with_the_file_and_the_derivation_still_shown() {
         v["error"]
             .as_str()
             .expect("error")
-            .contains("cannot receive its own airframe"),
+            .contains("cannot receive its own protocol's frames"),
         "Config::validate's rule, surfaced verbatim: {v}"
     );
     let proposed = v["new_toml"].as_str().expect("new_toml");
