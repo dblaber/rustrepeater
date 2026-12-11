@@ -130,7 +130,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     try {
       await post("/api/restart", null);
       onQueued?.();
-      setNote({ kind: "ok", text: "restarting — the run flushes state and re-execs; this page reconnects" });
+      setNote({ kind: "ok", text: "restarting…" });
       const deadline = Date.now() + 30_000;
       // Give it a beat to actually go down first, or the reply's own request can
       // make this look answered when the old image is still alive.
@@ -139,7 +139,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
         try {
           const s = await get<Status>("/api/status");
           if (s) {
-            setNote({ kind: "ok", text: "restarted — this run is answering again" });
+            setNote({ kind: "ok", text: "restarted" });
             void refresh();
             break;
           }
@@ -163,9 +163,9 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     try {
       await post("/api/shutdown", null);
       onQueued?.();
-      setNote({ kind: "ok", text: "stopping — the run flushes its state and exits" });
+      setNote({ kind: "ok", text: "stopping…" });
     } catch {
-      setNote({ kind: "err", text: "the daemon did not answer; it may already be gone" });
+      setNote({ kind: "err", text: "no answer — it may already be gone" });
       setArmed(false);
     } finally {
       setBusy(null);

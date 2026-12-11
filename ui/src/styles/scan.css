@@ -524,3 +524,9 @@
 /* The one row per table that decoded: an inset bar on the first cell, not a
    tint across the row — a tinted row is read as "selected". */
 tr.scan-air td:first-child { box-shadow: inset 3px 0 0 var(--teal); }
+
+/* The parked request's answer, under the run card. The shared box carries no
+   outer margin, so the page places it. */
+.scan-outcome {
+  margin-top: 12px;
+}

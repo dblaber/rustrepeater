@@ -278,7 +278,10 @@ export interface MqttAirWrite {
 
 /** What `POST /api/config/mqtt` did. */
 export interface MqttWriteResult {
-  written: boolean;
+  /** The path the route wrote, or null when it wrote nothing (a no-op, or a run
+   *  started from no file). It is a path, not a boolean — the field used to be
+   *  typed as one, which the chips ignored and the prose repeated. */
+  written: string | null;
   backup?: string;
   changed: boolean;
   restart_required: boolean;

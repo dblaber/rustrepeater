@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { RefreshCw, Power } from "lucide-react";
 import { ApiError, postMcRelay } from "../api";
+import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 
 interface Props {
   /** What the running scan loop armed with. */
@@ -23,20 +24,16 @@ interface Props {
  */
 export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props) {
   const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<{
-    kind: "ok" | "err";
-    text: string;
-    warnings?: string[];
-  } | null>(null);
+  const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
 
   if (!hasFile) {
     return (
-      <span className="mc-relay">
+      <div className="mc-relay">
         <span className="badge dim">no file</span>
         <span className="mc-relay-detail">
           no config file to write — relay follows the startup config
         </span>
-      </span>
+      </div>
     );
   }
 
@@ -47,18 +44,18 @@ export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props
       const res = await postMcRelay({ enabled: !file });
       setOutcome({
         kind: "ok",
-        text: res.changed
-          ? res.restart_required
-            ? "written — restart to arm"
-            : "written"
-          : "the file already said this",
+        title: res.changed ? "Written" : "Already set",
+        line: res.changed ? res.note ?? restartLine(res.restart_required) : res.note,
         warnings: res.warnings,
+        wrote: res.written,
+        backup: res.backup,
       });
       onWritten();
     } catch (e) {
       setOutcome({
         kind: "err",
-        text: e instanceof ApiError ? e.message : (e as Error).message,
+        title: "Refused",
+        line: e instanceof ApiError ? e.message : (e as Error).message,
       });
     } finally {
       setBusy(false);
@@ -66,7 +63,7 @@ export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props
   };
 
   return (
-    <span className="mc-relay">
+    <div className="mc-relay">
       <span className="mc-relay-line">
         <span className={`badge ${file ? "ok" : "dim"}`}>{file ? "on" : "off"}</span>
         <button
@@ -87,17 +84,7 @@ export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props
         ) : null}
       </span>
       <span className="mc-relay-detail mono">{detail}</span>
-      {outcome ? (
-        <span className={`mc-relay-note ${outcome.kind}`}>
-          {outcome.text}
-          {outcome.warnings?.map((w, i) => (
-            <span key={i} className="mc-relay-warn">
-              {" "}
-              · {w}
-            </span>
-          ))}
-        </span>
-      ) : null}
-    </span>
+      {outcome ? <WriteOutcome {...outcome} /> : null}
+    </div>
   );
 }

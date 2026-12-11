@@ -28,6 +28,7 @@ import { useRef, useState } from "react";
 import { KeyRound, Eye, EyeOff } from "lucide-react";
 import { ApiError, postPassword, type PasswordResult } from "../api";
 import { auth } from "../authStore";
+import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import "../styles/password.css";
 
 export interface PasswordCardProps {
@@ -52,7 +53,7 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
   const [confirm, setConfirm] = useState("");
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
   const closer = useRef<HTMLDetailsElement | null>(null);
 
   const mismatch = confirm.length > 0 && confirm !== next;
@@ -76,15 +77,18 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
       // The browser's own copy has to move with it, or this tab is logged out by
       // its own successful write — the response says so in as many words.
       if (res.now_enforced) auth.setPassword(next);
-      setOutcome({ kind: "ok", text: describe(res) });
+      setOutcome(describe(res));
       closer.current?.removeAttribute("open");
       onWritten();
     } catch (e) {
       // The daemon's sentence, verbatim: `bad_current` and `too_short` name the
       // field and the remedy, and paraphrasing loses which one to fix.
+      // The daemon's sentence, verbatim: `bad_current` and `too_short` name the
+      // field and the remedy, and paraphrasing loses which one to fix.
       setOutcome({
         kind: "err",
-        text: e instanceof ApiError ? e.message : (e as Error).message,
+        title: "Not written",
+        line: e instanceof ApiError ? e.message : (e as Error).message,
       });
     } finally {
       setBusy(false);
@@ -202,9 +206,7 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
           </p>
         ) : null}
 
-        {outcome ? (
-          <p className={`n pw-outcome ${outcome.kind}`}>{outcome.text}</p>
-        ) : null}
+        {outcome ? <WriteOutcome {...outcome} className="pw-outcome" /> : null}
 
         {open ? (
           <p className="n pw-where">
@@ -218,10 +220,32 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
   );
 }
 
-/** The closing sentence, built only from what the daemon answered. */
-function describe(res: PasswordResult): string {
-  if (!res.changed) return res.note ?? "The file already held this password: nothing was written.";
-  return res.now_enforced
-    ? `Written to ${res.written ?? "the config file"}. The running listener checks the new password now — sign in again with it in this tab and in any script.`
-    : `Written to ${res.written ?? "the config file"}; this listener still checks what it armed with until restart.`;
+/** The closing notice, built only from what the daemon answered.
+ *
+ * The one sentence this card must never drop is that there is **no restart**:
+ * this route swaps the running listener's verifier, which is why the shared
+ * `restartLine` is not what answers a successful write here. Everything else the
+ * old box said — that the file was written, that a `.bak` was taken — is in the
+ * chips or in `changed`. */
+function describe(res: PasswordResult): WriteOutcomeProps {
+  if (!res.changed) {
+    return {
+      kind: "ok",
+      title: "Already set",
+      line: res.note ?? "the file already held this password",
+      warnings: res.warnings ?? [],
+    };
+  }
+  return {
+    kind: "ok",
+    title: "Password set",
+    line:
+      res.note ??
+      (res.now_enforced
+        ? "checks now — no restart; this tab signs in with it"
+        : "written — this listener keeps checking the old one until restart"),
+    warnings: res.warnings ?? [],
+    wrote: res.written,
+    backup: res.backup,
+  };
 }

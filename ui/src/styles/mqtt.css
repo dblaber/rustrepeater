@@ -48,11 +48,6 @@
   overflow-wrap: anywhere;
 }
 
-.mqtt-live .n,
-.mqtt-outcome .n {
-  margin: 0;
-  max-width: 65ch;
-}
 
 .mqtt-skips {
   display: flex;
@@ -258,18 +253,7 @@
   text-transform: none;
 }
 
-/* The write result is a column of prose, not the icon+sentence flex row
-   `.notice` is: as a flex child its paragraphs collapsed to one word a line. */
-.mqtt-result {
-  display: block;
-}
-
-.mqtt-result > .mqtt-outcome {
-  margin-bottom: 4px;
-}
-
 .mqtt-key-note code,
-.mqtt-outcome code,
 .mqtt-live code,
 .mqtt-help code {
   font-family: var(--mono);
@@ -327,16 +311,6 @@
   text-transform: uppercase;
 }
 
-.mqtt-outcome {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.mqtt-chips {
-  margin-top: 8px;
-}
-
 .mqtt-help > .n {
   margin: 6px 0 0;
   max-width: 65ch;
@@ -361,4 +335,9 @@
   .mqtt-toggle:hover {
     filter: none;
   }
+}
+/* The write notice is the shared `WriteOutcome` box, placed under the bus
+   columns; the box itself carries no outer margin. */
+.mqtt-outcome {
+  margin-top: 14px;
 }

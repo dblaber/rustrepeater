@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
+import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
 import { get, post, ApiError, type ChannelRow, type McAdvertiseView, type NodeInfoView, type PositionFileView } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
@@ -7,6 +7,7 @@ import { useRoute } from "../router";
 import { MqttPanel } from "./MqttPanel";
 import { McRelayToggle } from "./McRelayToggle";
 import { PageTitle } from "./PageTitle";
+import { restartLine, WriteOutcome } from "./WriteOutcome";
 import { freqMHz, msTrim } from "../format";
 import "../styles/config.css";
 import { RunControls } from "./RunControls";
@@ -134,7 +135,11 @@ export function ConfigPage() {
   const { navigate } = useRoute();
   const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config"), 5000, [credential]);
   const [editor, setEditor] = useState("");
-  const [result, setResult] = useState<{ kind: "idle" | "ok" | "err"; title: string; msg?: string; warnings?: string[] }>({ kind: "idle", title: "" });
+  /** The editor's one answer, in the shape every write on this app answers:
+   * title, one clause, the paths as chips. */
+  const [result, setResult] = useState<
+    { kind: "idle" | "ok" | "err"; title: string; line?: string; warnings?: string[]; wrote?: string | null; backup?: string | null }
+  >({ kind: "idle", title: "" });
   const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, editor: true });
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
@@ -145,15 +150,10 @@ export function ConfigPage() {
     setResult({ kind: "idle", title: "" });
     try {
       const res = await post<ValidateOk>("/api/config/validate", editor);
-      setResult({
-        kind: "ok",
-        title: "Valid",
-        msg: res.warnings?.length ? `${res.warnings.length} warning(s)` : "no warnings",
-        warnings: res.warnings,
-      });
+      setResult({ kind: "ok", title: "Valid", line: "the candidate loads", warnings: res.warnings });
       void refresh();
     } catch (e) {
-      setResult({ kind: "err", title: "Invalid", msg: e instanceof ApiError ? e.message : (e as Error).message });
+      setResult({ kind: "err", title: "Invalid", line: e instanceof ApiError ? e.message : (e as Error).message });
     } finally {
       setBusy(null);
     }
@@ -165,10 +165,17 @@ export function ConfigPage() {
     setResult({ kind: "idle", title: "" });
     try {
       const res = await post<ApplyOk>("/api/config/apply", editor);
-      setResult({ kind: "ok", title: "Written — restart to apply", msg: `backup: ${res.backup}`, warnings: res.warnings });
+      setResult({
+        kind: "ok",
+        title: "Written",
+        line: res.note ?? restartLine(res.restart_required),
+        warnings: res.warnings,
+        wrote: res.written,
+        backup: res.backup,
+      });
       void refresh();
     } catch (e) {
-      setResult({ kind: "err", title: "Refused", msg: e instanceof ApiError ? e.message : (e as Error).message });
+      setResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
     } finally {
       setBusy(null);
     }
@@ -394,14 +401,15 @@ export function ConfigPage() {
         </div>
 
         {result.kind !== "idle" ? (
-          <div className={`notice ${result.kind === "ok" ? "ok" : "err"}`} style={{ marginTop: 12 }}>
-            {result.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-            <span>
-              <b>{result.title}</b>
-              {result.msg ? ` — ${result.msg}` : null}
-              {result.warnings?.map((w, i) => <div key={i} style={{ marginTop: 6, fontSize: 12.5 }}>· {w}</div>)}
-            </span>
-          </div>
+          <WriteOutcome
+            kind={result.kind}
+            title={result.title}
+            line={result.line}
+            warnings={result.warnings}
+            wrote={result.wrote}
+            backup={result.backup}
+            className="cfg-outcome"
+          />
         ) : null}
 
         <details style={{ marginTop: 14 }}>

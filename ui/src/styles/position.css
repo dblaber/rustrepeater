@@ -54,3 +54,9 @@
 .pos-form {
   margin-top: 16px;
 }
+
+/* The write notice between the card's head and its form; the box carries no
+   outer margin of its own. */
+.pos-outcome {
+  margin-top: 12px;
+}

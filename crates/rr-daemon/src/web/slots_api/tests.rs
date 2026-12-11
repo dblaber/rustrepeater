@@ -753,8 +753,8 @@ async fn post_answers_the_candidate_and_the_diff_and_writes_it() {
         v["data"]["note"]
             .as_str()
             .unwrap()
-            .contains("written to the file"),
-        "the response must say who owns the write: {v}"
+            .contains("restart to apply"),
+        "the response must say what the write has not done yet: {v}"
     );
     assert_eq!(v["data"]["written"], run.path.display().to_string());
     assert_eq!(

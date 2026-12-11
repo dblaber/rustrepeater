@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  CheckCircle2,
   Info,
   Radio,
   RotateCcw,
@@ -22,6 +21,7 @@ import {
 } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
+import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import "../styles/mqtt.css";
 
 /**
@@ -176,32 +176,16 @@ const SKIP_NOTES: Record<string, string> = {
   ring_wrap: "ring wrapped before the read",
 };
 
-/** The one notice every write ends in: a sentence per fact, so nothing about what
- * just happened is carried by the tint of the box. */
-interface Outcome {
-  kind: "ok" | "err";
-  title: string;
-  lines: string[];
-  warnings: string[];
-  chips: string[];
-}
-
-function describe(res: MqttWriteResult): Outcome {
-  const lines: string[] = [];
-  lines.push(res.changed ? "[mqtt] written." : "[mqtt] unchanged.");
-  // Why one clause and not three: `restart_required` already means exactly what
-  // it says, and a write that changed nothing is not a write with a footnote.
-  lines.push(res.restart_required ? "restart_required — the running bus keeps publishing." : "No restart needed.");
-  if (res.note) lines.push(res.note);
-  const chips: string[] = [];
-  if (res.written) chips.push(`wrote ${res.written}`);
-  if (res.backup) chips.push(`backup ${res.backup}`);
+/** The one notice every write ends in: the daemon's own clause, the paths in
+ *  chips, and its warnings as it wrote them. Nothing here restates a flag. */
+function describe(res: MqttWriteResult): WriteOutcomeProps {
   return {
     kind: "ok",
-    title: res.written ? "Written" : "Nothing changed",
-    lines,
+    title: res.changed ? "Written" : "Nothing written",
+    line: res.note ?? (res.changed ? restartLine(res.restart_required) : null),
     warnings: res.warnings ?? [],
-    chips,
+    wrote: res.written,
+    backup: res.backup ?? null,
   };
 }
 
@@ -247,7 +231,7 @@ export function MqttPanel({
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
 
   // Re-seed when the file's table changes underneath the page — after a write, or
   // after an operator who edited the file by hand. Never while the draft holds
@@ -350,19 +334,19 @@ export function MqttPanel({
       onWritten?.();
     } catch (e) {
       const err = e as ApiError;
-      const lines = [err.message ?? "the write failed"];
-      if (err.code === "not_loopback") {
-        lines.push(
-          "Gated by [web] key_edits: use ssh -L 8080:127.0.0.1:8080 <host>, or set key_edits = \"any\" (password readable over cleartext).",
-        );
-      }
-      lines.push("Nothing was written.");
       setOutcome({
         kind: "err",
         title: err.code ? `Refused · ${err.code}` : "Refused",
-        lines,
-        warnings: [],
-        chips: [],
+        // The daemon's words, verbatim: a refusal is the one prose this page
+        // never rephrases.
+        line: err.message ?? "the write failed",
+        details:
+          err.code === "not_loopback"
+            ? [
+                "Nothing was written.",
+                "Gated by [web] key_edits: use ssh -L 8080:127.0.0.1:8080 <host>, or set key_edits = \"any\" (a password is readable over cleartext).",
+              ]
+            : ["Nothing was written."],
       });
     } finally {
       // Either way: the value has been sent or abandoned, and stays neither.
@@ -724,35 +708,7 @@ export function MqttPanel({
             <span className="mqtt-key-note">Nothing to send · blank = keep file value</span>
           ) : null}
 
-          {outcome ? (
-            <section className={`notice mqtt-result ${outcome.kind === "ok" ? "ok" : "err"}`} aria-live="polite">
-              <div className="mqtt-outcome">
-                {outcome.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-                <b>{outcome.title}</b>
-              </div>
-              {outcome.lines.map((l, i) => (
-                <p className="n" key={i} style={{ marginTop: 6 }}>
-                  {l}
-                </p>
-              ))}
-              {outcome.warnings.length ? (
-                <ul className="confirm-list">
-                  {outcome.warnings.map((w) => (
-                    <li key={w}>{w}</li>
-                  ))}
-                </ul>
-              ) : null}
-              {outcome.chips.length ? (
-                <div className="chips mqtt-chips">
-                  {outcome.chips.map((c) => (
-                    <span className="chip mono" key={c}>
-                      {c}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-            </section>
-          ) : null}
+          {outcome ? <WriteOutcome {...outcome} className="mqtt-outcome" /> : null}
 
           <details className="inline-help mqtt-help">
             <summary>About this card</summary>

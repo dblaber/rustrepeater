@@ -122,13 +122,8 @@
   overflow-wrap: anywhere;
 }
 
-.mc-relay-note {
-  font-size: 12px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
+/* The editor's answer, under the Apply buttons. The shared box carries no outer
+   margin, so the page places it. */
+.cfg-outcome {
+  margin-top: 12px;
 }
-
-.mc-relay-note.ok { color: var(--ok-ink); }
-.mc-relay-note.err { color: var(--err-ink); }
-
-.mc-relay-warn { color: var(--warn-ink); }

@@ -27,9 +27,57 @@ has to respect, and where it landed when it landed.
 ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the operator has the table and has not picked a slice |
 | — | "Add a way to configure advert thresholds … defaults 1 every twelve hours. Position … one every 12 hours" (2026-12-09) | **done and verified on air 2026-12-09** — three things. (1) `BROADCAST_DEFAULT_INTERVAL_S` = **43200 s (12 h)** is now the `interval_s` default for `[mc_advertise]`, `[nodeinfo]` **and** `[position]`, replacing three numbers no operator chose (advert 7200, nodeinfo 14 400, position 3600); a file's own value still outranks it, so the bench's explicit `interval_s = 7200` is untouched. The floors are unchanged and per table (advert 60 s, nodeinfo 3600 s, and firmware's 21 960 s stationary-position **raise** for `[position]`, which lifts rather than refuses), ceiling `MAX_INTERVAL_S` 30 d. (2) The range is **served**, not copied: `GET /api/config/effective` answers `interval_min_s` / `interval_max_s` / `interval_default_s` per table from the same constants the routes validate against, and `[position]` adds `interval_floor_s` (21 960) beside `effective_interval_s` — its `interval_min_s` is **1** on purpose, because the write is legal and the air raises it. (3) `effective` grew `mc_advertise_file` / `nodeinfo_file` / `position_file` — the file's half, which is the editor's subject, because every identity write is a file write and an editor that re-read the armed table shows the operator no change at all (`channels_file`/`mqtt_file` already worked this way; the identity tables had not). Measured on air: `[mc_advertise] interval_s = 60` put adverts at `t=0.000 s` and `t=60.002 s` with `ts` 60 apart and `mode=0x20 irq=0x0001` on both; `[nodeinfo] interval_s = 3600` sent at t=28 s; `[position] interval_s = 60` armed and announced as `every 21960 s` and still transmitted at t=0.106 s. Plus **`POST /api/config/password`** — the dashboard can now set its own credential (see the auth round in AGENTS.md and *Changing the admin password* in `docs/web-api.md`) |
 
+| — | "Fix the UI feedback when changes are applied/restarted — quick and simple, not wordy" (2026-12-11, with a screenshot of the MQTT card) | **done, browser-graded 2026-12-11** — the notice the operator photographed was three sentences saying one thing, and it was drawn as three narrow columns because `.notice` is `display: flex`. One box now (`ui/src/components/WriteOutcome.tsx`): a two-word past-tense title, one clause, at most two short details, the daemon's `warnings` verbatim, the paths as chips, and the Restart button as the box's own child. Every server `note` was cut to one short clause (`restart to start the schedule`, `restart to apply`, `the file already said this`), because `restart_required` / `changed` / `matches_running` are the fields that carry those facts. See *Write confirmations* below |
+
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
-and the whole of `ui/` are the second attempt at those.
+and the whole of `ui/` are the second attempt at those. The 2026-12-11 confirmation
+round adds the other failure mode: a delegated doc session that reported changing
+five lines and deleting one it had invented, having actually edited one row and
+deleted nothing (`git diff` shows it). Same rule, same reason.
+
+## Write confirmations — one box, one clause (2026-12-11)
+
+The operator's screenshot was the MQTT card's `Written` notice: a tall stack that
+said *"this writes the file; the bus this run armed keeps running until restart"*,
+then *"restart to apply"*, then the same again in different words. Three causes,
+each fixed on its own terms:
+
+1. **The prose.** Every config-write `note` is now **one short clause**
+   (`restart to start the schedule` / `stop the schedule` / `arm what changed`,
+   `restart to apply`, `the file already said this`), because `restart_required`,
+   `changed` and `matches_running` already carry the restart and no-op facts, and
+   the two notes that pasted `last_error` in beside a card that prints it were
+   deleted. Companion-socket notes moved the same way (`queued — the loop sends it
+   between dwells`, `restarting — the loop flushes state, then re-execs`).
+2. **The layout.** `.notice` in `ui/src/styles.css` is `display: flex`, so every
+   direct `<p>`/`<ul>` child became a narrow flex column — three columns of prose
+   in a 65 `ch` box. A page-level `display: block` could not fix it: `main.tsx`
+   imports the component sheets before `./styles.css`, so the single-class
+   override loses the cascade. The box now has exactly **one** body element, so a
+   page cannot reproduce the shape.
+3. **The duplication.** Even in one column, the identity card said *"restart to arm
+   what changed"* and *"a restart was already pending"* in the same box. The page
+   now drops a detail whose fact the daemon's own line already states;
+   `matches_running === false` is a second fact only on a no-op write, where an
+   *earlier* write is the thing still pending.
+
+`WriteOutcome` (`kind: "ok" | "warn" | "err"`) is the one shape: title (≤2 words,
+past tense) + line (the daemon's note when it answered with one, else
+`restartLine()`) + ≤2 details + `warnings` verbatim + `wrote`/`backup` chips +
+optional action child. Ten surfaces use it — MQTT, the two identity tables,
+`[position]`, channels, the config editor, slots, password, scan, TX, MeshCore
+relay — and the refusal path still prints the daemon's `error` **verbatim**, mono.
+
+Graded in Chrome for Testing 145 over CDP (`Page.captureScreenshot` after
+`scrollIntoView` + `captureBeyondViewport: true` — a clip outside the viewport
+photographs blank, which is what the first pass's 676-byte PNG was) against a
+`backend = "sim"` run: every body column measured full width (`narrow: []`), the
+slots box with a real change is 470×187 with a 158×44 Restart button as its child,
+the no-op box is 470×70, `/channels` and `/slots` measure `scrollWidth ==
+clientWidth` at 360 px. Rust side `cargo test --workspace` green (614 in
+`rr-daemon`), `cargo clippy --workspace --all-targets -D warnings` clean,
+`tools/ui-verify.sh` OK, `tools/ui-copy-lint.mjs` unchanged at 13 long strings.
 
 ## Reliability round — four gaps ported from `yaymesh-firmware` (2026-12-11)
 

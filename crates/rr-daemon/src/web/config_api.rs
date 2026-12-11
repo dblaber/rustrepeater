@@ -968,7 +968,7 @@ pub async fn apply(
                         "backup": report.backup,
                         "restart_required": true,
                         "warnings": warnings,
-                        "note": "the scan loop keeps the config it armed with; restart to apply",
+                        "note": "restart to apply",
                     }
                 })),
             )

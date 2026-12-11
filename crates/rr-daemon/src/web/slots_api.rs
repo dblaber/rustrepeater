@@ -395,8 +395,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 "matches_running": matches,
                 "warnings": warnings,
                 "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-                "note": "the plan you sent is the plan this file already describes: nothing was \
-                         written",
+                "note": "the file already describes this plan",
             }})),
         )
             .into_response();
@@ -405,14 +404,14 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
     // one place decides the `.bak` and the file mode. The base is the file on
     // disk — `against` — never the startup text, because the disk is what the
     // operator edited and what the next restart arms.
-    let path = match api.running.source.as_deref() {
-        Some(p) => p,
-        // No file, so there is nothing to write: a run started from a `backend`
-        // config with no `config_file` (or the file deleted after load) still gets
-        // the candidate, and the answer says where it has to be written by hand
-        // rather than pretending this endpoint wrote it.
-        None => {
-            return (
+    let path =
+        match api.running.source.as_deref() {
+            Some(p) => p,
+            // No file, so there is nothing to write: a run started from a `backend`
+            // config with no `config_file` (or the file deleted after load) still gets
+            // the candidate, and the answer says where it has to be written by hand
+            // rather than pretending this endpoint wrote it.
+            None => return (
                 StatusCode::OK,
                 Json(json!({"ok": true, "data": {
                     "changed": true, "restart_required": true,
@@ -422,13 +421,12 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                     "warnings": warnings,
                     "new_toml": new_toml, "diff": diff, "slots": slots,
                     "effective": summary(&cfg),
-                    "note": "this run has no config file to write, so the plan is answered as \
-                             `new_toml`: write it yourself and restart",
+                    "note": "this run has no config file: the plan is in `new_toml` — write that \
+                             and restart",
                 }})),
             )
-                .into_response()
-        }
-    };
+                .into_response(),
+        };
     let report = match write_toml(std::path::Path::new(path), &new_toml, Some(against)) {
         Ok(r) => r,
         Err(e) => {
@@ -452,8 +450,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
             "backup": report.backup,
             "warnings": warnings,
             "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-            "note": "the plan is written to the file; the scan loop keeps the plan it armed \
-                     with until it restarts, because the scan loop owns the radio",
+            "note": "restart to apply",
         }})),
     )
         .into_response()

@@ -384,7 +384,7 @@ pub async fn post_channel(
     let key = plan.key.as_ref();
     let note = if changed {
         format!(
-            "nothing is armed yet: this writes the file; restart to {}",
+            "restart to {}",
             match plan.action {
                 Action::Set => "bind the new key",
                 Action::Rename => "bind the new name",
@@ -392,8 +392,7 @@ pub async fn post_channel(
             }
         )
     } else {
-        "the file already said this: nothing moved, and the run keeps the config it armed with"
-            .to_string()
+        "the file already said this".to_string()
     };
 
     (

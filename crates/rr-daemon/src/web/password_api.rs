@@ -212,11 +212,7 @@ pub(crate) async fn post_password(
                         "new_toml": super::advert_api::scrub_base(&base),
                         "diff": "",
                         "warnings": [],
-                        "note": format!(
-                            "{} already held this password: nothing was written, no `.bak`, and \
-                             the running listener checks it",
-                            path.display()
-                        ),
+                        "note": format!("{} already held this password", path.display()),
                     }
                 })),
             )
@@ -289,11 +285,7 @@ pub(crate) async fn post_password(
                     "new_toml": new_toml,
                     "diff": "",
                     "warnings": [],
-                    "note": format!(
-                        "{} already held this password: nothing was written, and the running \
-                         listener already checks it",
-                        path.display()
-                    ),
+                    "note": format!("{} already held this password", path.display()),
                 }
             })),
         )
@@ -358,11 +350,7 @@ pub(crate) async fn post_password(
                 "new_toml": new_toml,
                 "diff": diff,
                 "warnings": warnings,
-                "note": "the running listener checks the new password from this response on: no \
-                         restart. A page that was signed in with the old password must offer the \
-                         new one from here on — `matches_running` is false only because the file \
-                         now holds a line this run did not load, not because anything is \
-                         pending.",
+                "note": "the running listener checks the new password now — sign in again with it",
             }
         })),
     )

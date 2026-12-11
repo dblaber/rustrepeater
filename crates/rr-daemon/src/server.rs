@@ -3628,8 +3628,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             json!({"ok": true, "data": {
                 "queued": true,
                 "protocol": which,
-                "note": "the scan loop sends it between dwells — the next iteration, \
-                         not mid-read",
+                "note": "queued — the loop sends it between dwells",
             }})
         }
 
@@ -3649,8 +3648,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             json!({"ok": true, "data": {
                 "queued": true,
                 "radio": shared.radio,
-                "note": "the scan loop stops at the top of its next iteration, flushes \
-                         state and re-execs itself with the same argv",
+                "note": "restarting — the loop flushes state, then re-execs",
             }})
         }
         // A scan is a mode switch, and a mode switch here is a restart with a
@@ -3699,13 +3697,9 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 "from": from,
                 "to": to,
                 "note": if to == "monitor" {
-                    "the scan loop stops at the top of its next iteration, flushes state, says \
-                     good-bye on the bus and re-execs as `monitor`: RX only from then on, and \
-                     every transmit is refused"
+                    "switching to monitor — RX only, every transmit refused"
                 } else {
-                    "the scan loop stops at the top of its next iteration, flushes state, says \
-                     good-bye on the bus and re-execs as `run`: relaying armed, so every heard \
-                     frame can leave by another slot"
+                    "switching to relaying — a heard frame can leave by another slot"
                 },
             }})
         }
@@ -3748,9 +3742,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     // `format!`, not a bare string: an interpolated-looking note
                     // that never sees its argument is a `{resumes}` the operator reads.
                     "note": format!(
-                        "the scan loop stops at the top of its next iteration and re-execs as a \
-                         survey run: relaying is OFF for the duration and returns to `{resumes}` \
-                         when the window closes"
+                        "scanning for {mins} min — relaying off, back to `{resumes}` after"
                     ),
                 }})
             }
@@ -3778,10 +3770,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     "queued": true,
                     "radio": shared.radio,
                     "resumes": resumes,
-                    "note": format!(
-                        "the scan stops at the top of its next iteration, flushes state, and the \
-                         process resumes `{resumes}` with no window of its own"
-                    ),
+                    "note": format!("stopping the scan — resumes `{resumes}`"),
                 }})
             }
             other => json!({"ok": false, "error": format!(

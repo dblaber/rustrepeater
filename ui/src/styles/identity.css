@@ -240,3 +240,8 @@
 .ident-send .ident-send-msg.err {
   color: var(--err-ink);
 }
+
+/* The write notice sits under the two identity cards. */
+.ident-outcome {
+  margin-top: 16px;
+}

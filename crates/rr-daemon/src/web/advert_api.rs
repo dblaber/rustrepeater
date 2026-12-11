@@ -381,8 +381,7 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
                     "diff": "",
                     "warnings": [],
                     "note": format!(
-                        "{} is already off: the file has no [{}] block, and an absent block is \
-                         the default (disabled)",
+                        "{} is already off: the file has no [{}] block",
                         target.label(),
                         target.table()
                     ),
@@ -506,7 +505,8 @@ struct Answer<'a> {
     warnings: Vec<String>,
 }
 
-/// The consequence of a write, phrased against **this run's** schedule.
+/// The consequence of a write, phrased against **this run's** schedule — in one
+/// clause, because it is the line under a green checkmark.
 ///
 /// The first version of this sentence said "nothing is scheduled yet" for every
 /// write, which is false the moment the table being switched off is already
@@ -515,6 +515,11 @@ struct Answer<'a> {
 /// the same class of error as fact 38 — a surface asserting what the daemon
 /// never told it — so the note reads [`Shared::identity`], the very view
 /// `/api/status` answers, and says what that run is doing.
+///
+/// What it stopped carrying is the boilerplate around that fact ("this writes
+/// the file; the schedule this run armed with keeps running until restart, so…"):
+/// `restart_required` is the field for it, and the operator had to read the same
+/// sentence three times before reaching the part that was about *their* run.
 fn note_after_write(api: &Api, target: Target, action: Action) -> String {
     let side = match target {
         Target::McAdvertise => api.shared.identity().meshcore,
@@ -525,23 +530,22 @@ fn note_after_write(api: &Api, target: Target, action: Action) -> String {
         // the row's own `sent`/`next_epoch` answer that.
         Target::Position => {
             return format!(
-                "this writes the file; a fixed position is broadcast on its own timer, so \
-                 restart to {}",
-                action.verb()
-            )
+                "restart to {}",
+                match action {
+                    Action::Enable => "start position broadcasts",
+                    Action::Disable => "stop position broadcasts",
+                    Action::Set => "arm the position",
+                }
+            );
         }
     };
     if !side.armed {
         return format!(
-            "nothing is scheduled in this run: this writes the file; restart to {}",
+            "restart to {}; nothing is scheduled in this run",
             action.verb()
         );
     }
-    let mut note = format!(
-        "this writes the file; the schedule this run armed with keeps running until \
-         restart, so restart to {}",
-        action.verb()
-    );
+    let mut note = format!("restart to {}", action.verb());
     // Only a switch-off has a frame to name, and the countdown is the run's own
     // (`next_epoch` against the same clock `/api/status` prints `now` from, so
     // the two surfaces cannot disagree about what "due in 52 s" means).
@@ -550,15 +554,12 @@ fn note_after_write(api: &Api, target: Target, action: Action) -> String {
             Some(next) => {
                 let now = crate::state::unix_now();
                 if next > now {
-                    note.push_str(&format!(
-                        "; this run still has its own frame due in {} s",
-                        next - now
-                    ));
+                    note.push_str(&format!(" — next frame due in {} s", next - now));
                 } else {
-                    note.push_str("; this run's next frame is already due");
+                    note.push_str(" — this run's next frame is already due");
                 }
             }
-            None => note.push_str("; no frame has gone out in this run yet"),
+            None => note.push_str(" — nothing has gone out in this run yet"),
         }
     }
     note
@@ -580,8 +581,7 @@ fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Respons
     let note = if changed {
         note_after_write(api, target, action)
     } else {
-        "the file already said this: nothing moved, and the run keeps the config it armed with"
-            .to_string()
+        "the file already said this".to_string()
     };
     let (written, backup) = match report {
         Some((w, b)) => (json!(w), json!(b)),
@@ -1769,7 +1769,7 @@ cr = 5
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], json!(true), "{v}");
         let note = v["data"]["note"].as_str().unwrap();
-        assert!(note.contains("keeps running until restart"), "{note}");
+        assert!(note.contains("restart to stop the schedule"), "{note}");
         assert!(
             !note.contains("nothing is scheduled"),
             "a run that has advertised three times is scheduled: {note}"
@@ -1814,7 +1814,7 @@ cr = 5
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let note = v["data"]["note"].as_str().unwrap();
-        assert!(note.contains("keeps running until restart"), "{note}");
+        assert!(note.contains("restart to start the schedule"), "{note}");
         assert!(!note.contains("due in"), "no frame to count down: {note}");
     }
 }

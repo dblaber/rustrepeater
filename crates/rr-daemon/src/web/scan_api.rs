@@ -388,8 +388,7 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
             // "the scan was refused" would hide a change the operator finds in
             // the file later with no memory of making it.
             v["note"] = json!(format!(
-                "the [survey] grid was written to {} (backup {}), but the scan was not started; \
-                 the file now carries it",
+                "[survey] was written to {} (backup {}), but the scan did not start",
                 w["written"], w["backup"]
             ));
         }
@@ -424,7 +423,7 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
     if !base.contains("[web]") {
         data["note"] = json!(format!(
             "{} This file has no [web] listen, so the scan run serves no dashboard: this page \
-             will drop and only reconnect when the scan ends and `{}` resumes.",
+             drops and returns when the scan ends and `{}` resumes.",
             data["note"].as_str().unwrap_or_default(),
             data["resumes"].as_str().unwrap_or("run"),
         ));

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  AlertCircle, AlertTriangle, CheckCircle2, CircleSlash, Info, KeyRound, Pencil,
+  AlertCircle, AlertTriangle, CircleSlash, Info, KeyRound, Pencil,
   Plus, RefreshCw, Send, ShieldCheck, Trash2, WandSparkles,
 } from "lucide-react";
 import {
@@ -18,6 +18,7 @@ import {
 } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { PageTitle } from "./PageTitle";
+import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 
 /**
  * `/channels` — the config's channel tables, editable: **add, rekey, rename,
@@ -86,15 +87,6 @@ type WriteKind = "add" | "set" | "generate" | "rename" | "remove";
 
 /** The one notice every action ends in: a sentence per fact, so nothing is
  * carried by the tint of the box. */
-interface Outcome {
-  kind: "ok" | "err";
-  title: string;
-  lines: string[];
-  warnings: string[];
-  /** Where the write landed, as mono chips — paths, never key material. */
-  written: string | null;
-  backup: string | null;
-}
 
 /** The rows of one protocol, in file order — the order that decides which entry
  * a send signs with once another one is gone. */
@@ -102,88 +94,80 @@ function ofProtocol(rows: ChannelRow[], p: ChannelProtocol): ChannelRow[] {
   return rows.filter((r) => r.protocol === p).sort((a, b) => a.index - b.index);
 }
 
-/** Stated in words, from the table as it now reads: an operator must not have to
- * work out which row a send uses by noticing that another one disappeared. */
-function egressSentence(protocol: ChannelProtocol, after: ChannelRow[] | null): string {
+/** Stated in five words, from the table as it now reads: an operator must not have
+ * to work out which row a send uses by noticing that another one disappeared. */
+function egressClause(protocol: ChannelProtocol, after: ChannelRow[] | null): string {
   const def = ofProtocol(after ?? [], protocol).find((r) => r.is_tx_default) ?? null;
   if (!def) {
-    return `No ${protocolLabel(protocol)} channel is left, so a ${protocolLabel(protocol)} send is refused until a ${tableName(protocol)} entry exists.`;
+    return `no ${protocolLabel(protocol)} row left — sends are refused until one exists`;
   }
-  return `The default egress moved: a ${protocolLabel(protocol)} send now signs with ${def.name}${
-    def.hash ? ` (hash 0x${def.hash})` : " — key unreadable"
-  }.`;
+  return `${protocolLabel(protocol)} sends now sign with ${def.name}${
+    def.hash ? ` (0x${def.hash})` : " (key unreadable)"
+  }`;
 }
 
+/**
+ * The one notice every channel write ends in: title, the daemon's clause, at most
+ * two facts about what the write did to the air.
+ *
+ * The five actions used to answer in six sentences, and four of them were the
+ * same three facts in different order — that the file moved, that a restart
+ * applies it, and that the hash changed. Which row a send signs with and whether
+ * a hash moved are genuinely the operator's problem (peers stop decoding on a
+ * hash they do not have), so they stay; the sentences about the write itself do
+ * not, because `written`, `changed` and `restart_required` already say them.
+ */
 function describeOutcome(
   res: ChannelWriteResult,
   kind: WriteKind,
   row: ChannelRow,
   after: ChannelRow[] | null,
-): Outcome {
-  const lines: string[] = [];
+): WriteOutcomeProps {
+  const ch = res.channel ?? row;
+  const details: (string | null)[] = [];
   let title: string;
 
   if (kind === "rename") {
-    title = "Channel renamed";
-    const next = res.channel?.name ?? row.name;
-    lines.push(`${row.name} → ${next}. The key was not touched.`);
-    if (row.protocol === "meshtastic") {
-      const from = row.hash ? `0x${row.hash}` : "no readable hash";
-      const to = res.channel?.hash ?? null;
-      lines.push(
-        to
-          ? `The channel hash moved (name ⊕ key): ${from} → 0x${to}. Compare 0x${to} with the net's — frames on ${from} stop being decrypted here.`
-          : `The channel hash moved (name ⊕ key) from ${from}; the row above carries the new one.`,
-      );
-    } else {
-      lines.push("MeshCore's hash derives from the secret alone, so it did not move.");
-    }
-  } else if (kind === "remove") {
-    title = "Channel removed";
-    const gone = res.removed ?? { protocol: row.protocol, name: row.name, index: row.index };
-    lines.push(
-      `Removed ${gone.name} (${protocolLabel(gone.protocol)}, index ${gone.index}${
-        row.hash ? `, hash 0x${row.hash}` : ""
-      }) from the file. Its key went with it.`,
+    title = "Renamed";
+    details.push(`“${row.name}” → “${ch.name}”`);
+    details.push(
+      row.protocol === "meshtastic"
+        ? ch.hash
+          ? `hash ${row.hash ? `0x${row.hash} → ` : ""}0x${ch.hash} — peers must adopt it`
+          : `hash moved with the name — the row above carries the new one`
+        : `hash 0x${ch.hash ?? row.hash ?? "?"} unchanged (from the key alone)`,
     );
-    const left = ofProtocol(after ?? [], row.protocol).length;
-    lines.push(
-      left > 0
-        ? `${left} ${protocolLabel(row.protocol)} channel(s) left in ${tableName(row.protocol)}.`
-        : `No ${protocolLabel(row.protocol)} channel is left in ${tableName(row.protocol)}.`,
+  } else if (kind === "remove") {
+    const gone = res.removed ?? { protocol: row.protocol, name: row.name, index: row.index };
+    title = "Removed";
+    details.push(
+      `${gone.name} (${protocolLabel(gone.protocol)}${row.hash ? `, 0x${row.hash}` : ""}) left ${tableName(gone.protocol)}`,
     );
   } else {
-    // add / set / generate — all three put a key in the file.
-    const ch = res.channel ?? row;
-    title = kind === "add" ? "Channel added" : kind === "generate" ? "New key generated" : "Key written";
-    if (kind === "add") lines.push(`${ch.name} (${protocolLabel(ch.protocol)}) is in ${tableName(ch.protocol)} now.`);
-    if (ch.hash) {
-      lines.push(
-        `Channel hash is now 0x${ch.hash} — compare it with the net's; a frame on any other hash is counted, not decrypted.`,
-      );
-    } else {
-      lines.push(`The key that was written does not decode${ch.key?.error ? `: ${ch.key.error}` : ""} — fix it before restarting.`);
-    }
+    title =
+      kind === "add" ? "Added" : kind === "generate" ? "New key" : "Key written";
     const bytes = res.bytes ?? ch.key?.bytes ?? null;
-    if (bytes) {
-      lines.push(`${bytes} B key ${res.generated === true ? "minted by the daemon and " : ""}written to the file.`);
-    }
+    details.push(
+      ch.hash
+        ? `hash 0x${ch.hash}${bytes ? ` · ${bytes} B key` : ""}`
+        : `the key does not decode${ch.key?.error ? `: ${ch.key.error}` : ""} — fix it before restarting`,
+    );
     // Only true when there was a working key to lose: an add had none, and a row
     // whose key did not decode had no peers decoding it.
     if (kind !== "add" && row.hash) {
-      lines.push("Peers on the old key stop decoding until they adopt this one.");
+      details.push("peers on the old key stop decoding until they adopt this one");
     }
   }
 
-  if (res.tx_default_changed === true) lines.push(egressSentence(row.protocol, after));
-  if (res.note) lines.push(res.note);
+  if (res.tx_default_changed === true) details.push(egressClause(row.protocol, after));
 
   return {
     kind: "ok",
     title,
-    lines,
+    line: res.note ?? (res.changed ? restartLine(res.restart_required) : "the file already said this"),
+    details,
     warnings: res.warnings ?? [],
-    written: res.written ?? null,
+    wrote: res.written ?? null,
     backup: res.backup ?? null,
   };
 }
@@ -205,7 +189,7 @@ export function ChannelsPage() {
   const [defaults, setDefaults] = useState<DefaultChannel | null>(null);
   const [file, setFile] = useState<ConfigFileState | null>(null);
   const [loadError, setLoadError] = useState<Error | null>(null);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
   const [panel, setPanel] = useState<Panel>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
   /** The row whose write is in flight; a second one would race the same file. */
@@ -272,7 +256,7 @@ export function ChannelsPage() {
         // name is fixed in the panel that took it; a two-step confirm's refusal
         // belongs to the page notice.
         if (fromPanel) setPanelError(text);
-        else setOutcome({ kind: "err", title: "Not written", lines: [text], warnings: [], written: null, backup: null });
+        else setOutcome({ kind: "err", title: "Not written", line: text });
       } finally {
         setBusyRow(null);
       }
@@ -648,22 +632,7 @@ export function ChannelsPage() {
         />
       ) : null}
 
-      {outcome ? (
-        <section className={`notice ${outcome.kind === "ok" ? "ok" : "err"}`} aria-live="polite">
-          {outcome.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
-          <span>
-            <b>{outcome.title}</b>
-            {outcome.lines.map((l, i) => <div key={i} style={{ marginTop: 6 }}>{l}</div>)}
-            {outcome.warnings.map((w, i) => <div key={`w${i}`} style={{ marginTop: 6, fontSize: 12.5 }}>· {w}</div>)}
-            {outcome.written || outcome.backup ? (
-              <div className="chips" style={{ marginTop: 8 }}>
-                {outcome.written ? <span className="chip">wrote <b>{outcome.written}</b></span> : null}
-                {outcome.backup ? <span className="chip">backup <b>{outcome.backup}</b></span> : null}
-              </div>
-            ) : null}
-          </span>
-        </section>
-      ) : null}
+      {outcome ? <WriteOutcome {...outcome} className="wo-placed" /> : null}
 
     </>
   );

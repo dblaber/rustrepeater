@@ -585,9 +585,10 @@ so instead of answering "no channel is armed" about a run whose airframe ships a
 usable key.
 
 `restart` parks the request exactly like `send` and `shutdown`: the answer is
-immediate — `queued: true`, the radio's name and a note saying what happens
-next — and the request itself never kills the process. The scan loop acts on
-the parked flag at the top of its next iteration: a single-radio run exits
+immediate — `queued: true`, the radio's name and the note `restarting — the loop
+flushes state, then re-execs` — and the request itself never kills the process.
+The scan loop acts on the parked flag at the top of its next iteration: a
+single-radio run exits
 cooperatively — state flush + MQTT goodbye — and the process re-execs itself
 with the same argv; a `[[radios]]` fabric run refuses it with a clear message
 instead of re-execing a process that serves every radio. Auth is like every
@@ -641,8 +642,9 @@ curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application
   in every write answer put a sentence about `[web]` under a slot edit that
   never touched `[web]`.
 * **`apply`** validates, writes `<path>.bak`, then swaps the new file in
-  (same-directory temp + rename) and answers `restart_required: true`. It refuses
-  with `409 {"code":"secret_loss"}` when the candidate drops a secret the running
+  (same-directory temp + rename) and answers `restart_required: true` with the
+  note `restart to apply`. It refuses with `409 {"code":"secret_loss"}` when the
+  candidate drops a secret the running
   config holds — override with `?allow_secret_loss=true` if that is genuinely the
   intent. The backup is written `0600`, and a document that holds a key loses its
   group/other bits (`0644` → `0600`) with a `warnings` line saying so: keeping the
@@ -666,9 +668,9 @@ Three of its keys are the broadcast tables the routes below write —
 `effective.mc_advertise`, `effective.nodeinfo` and `effective.position` — and all
 three answer what **this run armed**, because that is what is scheduled. Beside
 each sits its `_file` twin (`mc_advertise_file`, `nodeinfo_file`, `position_file`),
-the same view shape with a different subject: the **file on disk**, which is what a
-restart arms and what an editor is actually editing. After a cadence write the two
-disagree on purpose until restart — that is the `channels_file` / `mqtt_file`
+the same view shape with a different subject: the **file on disk**, which is what
+the next start will arm and what an editor is actually editing. After a cadence
+write the two disagree on purpose until restart — that is the `channels_file` / `mqtt_file`
 convention extended to the identity tables, and it exists because every identity
 write is a file write: a page that re-read the armed table after posting a new
 cadence would show the operator the number they started with, which reads as a dead
@@ -743,19 +745,25 @@ not this endpoint's call.
   `sync_word = 0x24B4` is a **400** here and never a file — and the refusal still
   carries `new_toml`, `diff` and the per-slot view, because that is the text the
   operator has to fix.
-* It **writes nothing**. `apply` owns the `.bak`, the file mode and the
-  `restart_required` answer; a second writer would be a second set of those rules.
+* **This route is the write.** A plan that moved goes to the file through
+  `config_api::write_toml` — the one write path `apply` and the channel editor
+  use, so the `.bak`, the file mode and the refusal rules stay one set — and the
+  answer carries `written`, `backup` and the note `restart to apply`. `apply`
+  stays the writer for arbitrary pasted TOML; the slot plan no longer needs it.
 * `changed: false` means the file already says exactly this plan, and then
   `restart_required` is false too. Because an untouched key keeps the file's own
   text, that is a byte-for-byte no-op — `906_875_000` and `0x1424` are not turned
   into decimals. The one thing that does move itself is `ldro`: the driver knows
   only `auto|on|off` in lower case, so a file that wrote `"Auto"` gets that one
   line normalised, and the diff says so.
-* No config file behind the run (`--config` was not a file, or the run came from
-  the fabric's derived config) answers **409** — post the text you mean to edit as
-  `base_toml` and the same call works. A posted `base_toml` is the text that gets
-  rewritten, but the diff is still against the **file on disk**, because that is
-  what `apply` will overwrite: a stale buffer shows up as the change it would make
+* A run with **no config file** behind it (`--config` was not a file, or the run
+  came from the fabric's derived config) has nothing to write to: with no
+  `base_toml` posted the route answers **409** naming that, and with one posted it
+  answers the candidate instead — `written: null`, `changed: true` — with the note
+  ``this run has no config file: the plan is in `new_toml` — write that and
+  restart``. A posted `base_toml` is the text that gets rewritten, but when a
+  file exists the diff is still against the **file on disk**, because that is
+  what the write overwrites: a stale buffer shows up as the change it would make
   to the file, not as a no-op.
 
 ### MeshCore relay — `POST /api/config/mc_relay`
@@ -790,9 +798,11 @@ Two things are answered rather than assumed:
 
 Base, refusals and flags are the other config writers' rules: the file on disk is
 the base, a file that no longer parses is refused before any value rule, the
-candidate goes through `Config::validate`, and a no-op write moves no byte. The
-answer is `restart_required` — the scan loop arms the new bit at its next start;
-this run keeps relaying exactly as it did until then.
+candidate goes through `Config::validate`, and a no-op write moves no byte and
+answers `the file already says enabled = true` (or `false`). A write answers
+`restart_required` and a note naming the restart — `restart to arm the MeshCore
+relay`, or `restart to stop the MeshCore relay`; the scan loop arms the new bit
+at its next start, and this run keeps relaying exactly as it did until then.
 
 ### Radio presets
 
@@ -919,9 +929,12 @@ all, which is why this endpoint writes the file instead of handing text to
   that still carries `new_toml` and `diff`, and the file is untouched. Every
   other table keeps its bytes — a value is moved with `toml_edit` in place, not
   re-rendered, and a new block is appended as text.
-* It writes, and `restart_required` is true: the scan loop keeps the config it
-  armed with, so nothing is on air until a restart. `matches_running` is false
-  afterwards for the same reason.
+* It writes, and the note is one clause naming what the restart does —
+  `restart to bind the new key` (`set`), `restart to bind the new name`
+  (`rename`), `restart to drop the channel` (`remove`); a no-op answers `the
+  file already said this`. The running loop keeps the config it armed with until
+  a restart — nothing is on air before one — and `restart_required: true` with
+  `matches_running: false` afterwards are where that fact is answered.
 * The peer gate is `[web] key_edits` (see *Enabling it*) and covers all three
   actions: a `loopback` run refuses a network peer with `403 not_loopback` and
   names the SSH forward.
@@ -1159,7 +1172,7 @@ no-op path so the two cannot disagree about what their flags mean):
 | `matches_running` | that same comparison, `null` when the run has no file behind it |
 | `new_toml`, `diff` | the candidate and its unified diff — **scrubbed** of every secret either text contains |
 | `warnings` | one list, in the order it is built: what `check` found in the candidate (a dwell that blinds a slot), then what the action does to the air in the operator's terms (`action_warnings` — a moved key path, a slot the plan has no row for), then the write's own note (a tightened file mode) |
-| `note` | on a write, what **this run** is doing, read from the same `identity` view `/api/status` answers: `this writes the file; the schedule this run armed with keeps running until restart, so restart to <what the action does>` when the engine has a scheduler for that airframe — and a `disable` then adds that run's own countdown, `; this run still has its own frame due in 52 s`, because the write cannot stop the frame already timed. `nothing is scheduled in this run: this writes the file; restart to …` is for the other case, a monitor run or a fabric radio whose slots belong to another board. When nothing moved: `the file already said this: nothing moved, and the run keeps the config it armed with` |
+| `note` | **one short clause**, because `restart_required`, `changed` and `matches_running` are the fields a machine reads and a note that restates them has to be read past to reach what is new. On a write it names what the restart does: `restart to start the schedule` / `stop the schedule` / `arm what changed`, and for `[position]` `restart to arm the position` / `start position broadcasts` / `stop position broadcasts`. A `disable` of an airframe this run **is** broadcasting appends that run's own countdown — `— next frame due in 52 s`, `— this run's next frame is already due`, `— nothing has gone out in this run yet` — because the write cannot stop the frame already timed. A run with no scheduler for that airframe (a monitor run, a fabric radio whose slots belong to another board) says so instead: `restart to …; nothing is scheduled in this run`. When nothing moved: `the file already said this`, or, for a `disable` of a table the file never had, `[mc_advertise] is already off: the file has no [mc_advertise] block` |
 | `planned` | the table as this file will arm it after a restart — `config_api::summary`'s own view, not a second spelling of the same four facts |
 
 `new_toml` and `diff` are scrubbed because an appended block lands at the **end** of
@@ -1254,8 +1267,16 @@ The reply carries `effective` — per airframe, the file's table re-read after t
 write, with the derivation the form cannot do: `broker` as `host:port`, and on the
 Meshtastic row the `example_topic` a heard frame would go to and a `gateway`
 resolved through the fallback chain. `bus_now` is the **run's** two rows unchanged —
-proof the write did not touch them — and `note` is one sentence per session about
-what the run is still publishing.
+proof the write did not touch them — and the `note` is one short clause naming
+what the restart does: `restart to apply — this run publishes meshtastic +
+meshcore to 10.0.1.9:1883` (the connected sessions joined with ` + `, the first
+connected row's broker named), `restart to apply — this run asked for a meshcore
+bus and has none` (a configured session that is not connected), or `restart to
+apply — this run publishes nothing`, each extended `; Meshtastic still needs a
+gateway id` when the written table resolves no gateway id. A no-op answers `the
+file already said this`. **Why** a bus is down is not in the note: it is the
+`last_error` of the per-airframe `bus_now` row — kept through a reconnect — and
+`/api/status`'s `mqtt` block carries the same rows.
 
 ### Changing the admin password — `POST /api/config/password`
 
@@ -1284,9 +1305,10 @@ curl -s -u admin:first-secret -X POST localhost:8080/api/config/password \
   listener there is no old password to know, and a `current` there is a mistake
   rather than a formality — `400 no_current_needed`.
 * **It is the one config write here that answers `restart_required: false`.**
-  Every other writer can honestly say *restart to apply*, because a schedule, a
-  slot plan or a broker belongs to the scan loop. A password belongs to the
-  **listener**, and leaving the listener stale would either lock the operator out
+  Every other writer's note names what the restart does — `restart to apply`,
+  `restart to bind the new key`, `restart to start the schedule` — because a
+  schedule, a slot plan or a broker belongs to the scan loop. A password belongs
+  to the **listener**, and leaving the listener stale would either lock the operator out
   of a live daemon or leave it accepting a password the file says is gone. So the
   order is hash → validate the candidate → write the file → swap the verifier
   (`Api::set_admin`), and the swap happens only after the file says so: a crash
@@ -1326,12 +1348,12 @@ curl -s -u admin:first-secret -X POST localhost:8080/api/config/password \
 | `written`, `backup` | the file and its `.bak` (both `0600`), or `null` when nothing was written |
 | `changed` | whether the credential actually moved. `false` means no write and no `.bak` |
 | `password_set` | the file now states a password — true on every `200`, including the no-op |
-| `now_enforced` | the running listener checks the new value **from this response on** |
+| `now_enforced` | the running listener checks the new value **now**: the verifier was swapped in this same call, so nothing waits on a restart |
 | `restart_required` | `false`, always: the credential belongs to the listener, and the listener was moved |
 | `matches_running` | file vs the text this run loaded — `false` after a real change, `null` with no file behind the run |
 | `new_toml`, `diff` | the candidate and its unified diff, with the hash line as `[redacted]` |
 | `warnings` | what `check` found in the candidate, then the write's own notes: a tightened file mode, a cleartext `admin_password` line removed, or that `admin_password_env` is still in the file and the new hash now **outranks** it (delete `admin_password_hash` to hand the credential back to the variable) |
-| `note` | what just happened to the listener, and why `matches_running` is `false` without anything being pending |
+| `note` | one clause: a write answers `the running listener checks the new password now — sign in again with it` — which is also why `matches_running` is `false` without anything being pending; a no-op answers `{the config file's path} already held this password` |
 
 | status | when |
 | --- | --- |
@@ -1736,8 +1758,11 @@ Three things the answer warns about, because each one surprises someone:
   move *away from the mode the request was made in*, not for it to match the
   awaited mode.
 - **A file with no `[web] listen` serves no dashboard during the scan.** The
-  route appends that to its `note` when it can see it is true: the page will drop
-  and only reconnect when the run resumes.
+  route appends that to its `note` when it can see it is true: `This file has no
+  [web] listen, so the scan run serves no dashboard: this page drops and returns
+  when the scan ends and {resumes} resumes.` — the resumed mode interpolated —
+  onto the scan-start note it follows (`scanning for {mins} min — relaying off,
+  back to {resumes} after`).
 - **A signal ends the process; it does not pause the scan.** `docker stop`,
   `systemctl stop` and Ctrl-C park the cooperative stop (fact 41), and a scan that
   was asked to stop by a signal prints `not resuming 'run'` and exits instead of
@@ -2075,8 +2100,10 @@ scan plan as drafts and applies them through two calls.
   pressing Apply twice is safe. `POST /api/config/apply` remains the writer for
   arbitrary pasted TOML; the slot plan no longer needs it. The UI shows the diff
   before the write and drops the draft afterwards, because the file on disk is now
-  the draft. The scan loop keeps the plan it armed with until it restarts —
-  nothing here retunes a live radio.
+  the draft. A write answers `restart to apply` and a plan that did not move
+  answers `the file already describes this plan`; the running loop keeps the plan
+  it armed with until a restart, which is what `restart_required` and
+  `matches_running` answer — nothing here retunes a live radio.
 * **Start from.** The page opens with one button per `GET
   /api/config/slots`'s `starters` — `Meshtastic LongFast`, `MeshCore US
   standard`, `Meshtastic + MeshCore` — already resolved for *this* file, with `keeps 1

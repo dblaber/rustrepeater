@@ -1,15 +1,17 @@
 import { useCallback, useState } from "react";
-import { AlertCircle, CheckCircle2, MapPin } from "lucide-react";
+import { MapPin } from "lucide-react";
 import {
   ApiError,
   postPosition,
   type Effective,
+  type IdentityWriteResult,
   type PositionSide,
   type PositionWrite,
 } from "../api";
 import { countdown, latLon, period, relative } from "../format";
 import "../styles/position.css";
 import { IntervalPicker } from "./IntervalPicker";
+import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 
 /**
  * `[position]`: the fixed coordinates this radio broadcasts.
@@ -61,7 +63,7 @@ export function PositionCard({
   // twice and a picker could be re-fired mid-round-trip.
   const [busy, setBusy] = useState(false);
 
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
   const [editing, setEditing] = useState(false);
   const [lat, setLat] = useState("");
   const [lon, setLon] = useState("");
@@ -82,7 +84,7 @@ export function PositionCard({
         setEditing(false);
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error).message;
-        setOutcome({ kind: "err", title: "Not written", lines: [msg] });
+        setOutcome({ kind: "err", title: "Not written", line: msg });
       } finally {
         setBusy(false);
       }
@@ -108,7 +110,7 @@ export function PositionCard({
     const latN = Number(lat);
     const lonN = Number(lon);
     if (!Number.isFinite(latN) || !Number.isFinite(lonN)) {
-      setOutcome({ kind: "err", title: "Not written", lines: ["lat and lon must both be numbers."] });
+      setOutcome({ kind: "err", title: "Not written", line: "lat and lon must both be numbers" });
       return;
     }
     const body: PositionWrite = { action: "set", lat: latN, lon: lonN };
@@ -257,19 +259,7 @@ export function PositionCard({
         ) : null}
       </div>
 
-      {outcome ? (
-        <section className={`notice ${outcome.kind === "ok" ? "ok" : "err"}`} aria-live="polite">
-          {outcome.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
-          <span>
-            <b>{outcome.title}</b>
-            {outcome.lines.map((l, i) => (
-              <div key={i} style={{ marginTop: 6 }}>
-                {l}
-              </div>
-            ))}
-          </span>
-        </section>
-      ) : null}
+      {outcome ? <WriteOutcome {...outcome} className="pos-outcome" /> : null}
 
       {editing ? (
         <form className="pos-form" onSubmit={submit}>
@@ -374,24 +364,15 @@ export function PositionCard({
   );
 }
 
-interface Outcome {
-  kind: "ok" | "err";
-  title: string;
-  lines: string[];
-}
-
-function describe(res: {
-  written: string | null;
-  changed: boolean;
-  restart_required: boolean;
-}): Outcome {
+function describe(res: IdentityWriteResult): WriteOutcomeProps {
   return {
     kind: "ok",
-    title: res.changed ? "Config written" : "Nothing written",
-    lines: [
-      res.changed ? "Position written." : "Already said this — nothing written.",
-      res.restart_required ? "Takes effect at the next restart." : "Already in effect.",
-    ],
+    title: res.changed ? "Written [position]" : "[position] unchanged",
+    line:
+      res.note ?? (res.changed ? restartLine(res.restart_required) : "the file already said this"),
+    warnings: res.warnings ?? [],
+    wrote: res.written ?? null,
+    backup: res.backup ?? null,
   };
 }
 

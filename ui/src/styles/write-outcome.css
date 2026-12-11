@@ -1,0 +1,89 @@
+/* ── the write confirmation ─────────────────────────────────────────────── */
+/*
+ * One row: the icon, then one body column. `.notice` in styles.css is already
+ * `display: flex`, which is what turned the old outcome boxes into columns —
+ * every direct child was a flex item, so three `<p>`s became three narrow
+ * columns of wrapped prose under a green checkmark. The body is one element
+ * here so a page cannot do that by accident.
+ */
+
+.wo-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.wo-body {
+  /* `flex: 1` is the point. `.notice` is a flex row, so a body with no `flex`
+     sizes to its own content: a short confirmation drew a 188 px column of text
+     inside a 470 px tinted box, which is the same family of bug as the wall this
+     box replaced. */
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wo-title {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.wo-line {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.wo-facts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wo-facts li {
+  font-size: 12px;
+  line-height: 1.45;
+  padding-left: 11px;
+  position: relative;
+}
+
+.wo-facts li::before {
+  content: "·";
+  position: absolute;
+  left: 0;
+}
+
+/* The daemon's warnings, in its words. A `!` rather than a dot, so a warning is
+   not mistaken for a fact about what changed. */
+.wo-warnings li::before {
+  content: "!";
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.wo-chips,
+.wo-action {
+  margin-top: 2px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* A path is the fact a chip carries, so it is mono and breakable — a long
+   config path must not widen the box. */
+.wo-chips code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* A page with no stylesheet of its own (/channels) still needs the box placed. */
+.wo-placed {
+  margin-top: 14px;
+}

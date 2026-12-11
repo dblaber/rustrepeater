@@ -274,9 +274,7 @@ pub async fn post_mqtt(
                 new,
                 secrets: &secrets,
                 warnings,
-                note: "the file already said this: nothing moved, and the run keeps the bus it \
-                       armed with"
-                    .to_string(),
+                note: "the file already said this".to_string(),
             },
         );
     }
@@ -361,46 +359,52 @@ fn finish(api: &Api, cfg: &Config, got: Finish<'_>) -> Response {
 }
 
 /// What the write has not done yet, read from the publisher's own rows rather than
-/// asserted (fact 38's rule: the engine tells, the API never infers). A run that is
-/// connected keeps publishing what it was armed with until it restarts, and saying
-/// "restart required" without that leaves the operator guessing whether the bus
-/// they are watching is the old one or the new one.
+/// asserted (fact 38's rule: the engine tells, the API never infers) — and in one
+/// clause, because this is the sentence under a green checkmark, not a report.
+///
+/// Two things it deliberately does not repeat. *That* the write is only a file
+/// write: `restart_required` already answers that, and a confirmation that says it
+/// three times is a confirmation nobody reads. And *why* a bus is down:
+/// `bus_now`/`/api/status` carry `last_error` per airframe and the card prints it
+/// beside each row, so the note that once pasted it in twice (both airs share one
+/// unset `password_env`) only doubled the wall of text under the checkmark.
 fn note_after_write(api: &Api, cfg: &Config) -> String {
-    let mut note =
-        "this writes the file; the bus this run armed keeps running until restart".to_string();
-    let mut connected_any = false;
+    let mut publishing: Vec<&'static str> = Vec::new();
+    let mut asked: Vec<&'static str> = Vec::new();
+    let mut broker: Option<String> = None;
     for air in Air::ALL {
         let now = api.shared.bus(air.as_bus_air());
-        if now.configured && now.connected {
-            connected_any = true;
-            note.push_str(&format!(
-                " — this run is publishing {} now ({} frames written{})",
-                air.as_str(),
-                now.publishes,
-                now.broker
-                    .as_deref()
-                    .map(|b| format!(", to {b}"))
-                    .unwrap_or_default()
-            ));
-        } else if now.configured {
-            note.push_str(&format!(
-                " — this run asked for a {} bus and has none",
-                air.as_str()
-            ));
-            if let Some(err) = now.last_error {
-                note.push_str(&format!(" ({err})"));
+        if !now.configured {
+            continue;
+        }
+        if now.connected {
+            publishing.push(air.as_str());
+            if broker.is_none() {
+                broker = now.broker;
             }
+        } else {
+            asked.push(air.as_str());
         }
     }
-    if !connected_any {
-        note.push_str(" — this run publishes nothing");
-    }
+    let mut note = if !publishing.is_empty() {
+        format!(
+            "restart to apply — this run publishes {}{}",
+            publishing.join(" + "),
+            broker.map(|b| format!(" to {b}")).unwrap_or_default()
+        )
+    } else if !asked.is_empty() {
+        format!(
+            "restart to apply — this run asked for a {} bus and has none",
+            asked.join(" + ")
+        )
+    } else {
+        "restart to apply — this run publishes nothing".to_string()
+    };
+    // The one thing the write cannot answer and the card's chip can: a firmware
+    // bus with no gateway node id has no last topic level, so it stays silent
+    // however the table reads.
     if cfg.mqtt.gateway_id(cfg).is_none() {
-        note.push_str(
-            "; the Meshtastic uplink still needs a gateway node id \
-             ([mqtt.meshtastic] gateway_id, [device] node_id or a [nodeinfo] key) before \
-             heard frames go up",
-        );
+        note.push_str("; Meshtastic still needs a gateway id");
     }
     note
 }

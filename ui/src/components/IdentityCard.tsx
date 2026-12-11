@@ -1,8 +1,6 @@
 import { useCallback, useRef, useState, type ReactNode } from "react";
 import {
-  AlertCircle,
   AlertTriangle,
-  CheckCircle2,
   CircleSlash,
   Eye,
   EyeOff,
@@ -26,6 +24,7 @@ import {
 } from "../api";
 import { countdown, period, relative } from "../format";
 import { IntervalPicker } from "./IntervalPicker";
+import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import "../styles/identity.css";
 
 /**
@@ -69,63 +68,47 @@ function advertNameProblem(name: string): string | null {
   return null;
 }
 
-/** The one notice every write ends in: a sentence per fact, so nothing about what
- * just happened is carried by the tint of the box. */
-interface Outcome {
-  kind: "ok" | "err";
-  title: string;
-  lines: string[];
-  warnings: string[];
-  written: string | null;
-  backup: string | null;
-}
-
-/** What the file will arm once the run restarts — the only view that knows about
- * a write this run has not loaded, because `effective` is the armed config. */
+/** What the file will arm once the run restarts, in as few words as the facts
+ * allow: the interval, the name, the slot. The only view that knows about a
+ * write this run has not loaded, because `effective` is the armed config. */
 function plannedLine(res: IdentityWriteResult): string | null {
   if (res.table === "mc_advertise") {
     const adv = res.planned;
     if (!adv) return null;
     return adv.enabled
-      ? `The file will advertise every ${period(adv.interval_s)} as “${adv.name ?? "?"}” from ${
-          adv.slot ? `slot ${adv.slot}` : "the plan's MeshCore slot"
-        }.`
-      : "The file will advertise nothing.";
+      ? `advert every ${period(adv.interval_s)} as “${adv.name ?? "?"}” from ${
+          adv.slot ? `slot ${adv.slot}` : "the MeshCore slot"
+        }`
+      : "advertises nothing";
   }
   const ni = res.planned;
   if (!ni) return null;
   return ni.enabled
-    ? `The file will broadcast nodeinfo every ${period(ni.interval_s)} as “${ni.long_name}” from ${
-        ni.slot_resolved ? `slot ${ni.slot_resolved}` : "the plan's Meshtastic slot"
-      }.`
-    : "The file will broadcast no nodeinfo.";
+    ? `nodeinfo every ${period(ni.interval_s)} as “${ni.long_name}” from ${
+        ni.slot_resolved ? `slot ${ni.slot_resolved}` : "the Meshtastic slot"
+      }`
+    : "broadcasts no nodeinfo";
 }
 
-function describe(res: IdentityWriteResult): Outcome {
+function describe(res: IdentityWriteResult): WriteOutcomeProps {
   const label = res.table === "mc_advertise" ? "[mc_advertise]" : "[nodeinfo]";
-  const lines: string[] = [];
-  // The path is the chips' job below, exactly as on /channels — a sentence that
-  // quotes it too just makes the box longer.
-  lines.push(res.changed ? `${label} written.` : `${label} already said this — nothing written.`);
-  // The sentence the card must never leave out: a write is not a change on air.
-  lines.push(
-    res.restart_required
-      ? "Takes effect at the next restart."
-      : "Already in effect — no restart needed.",
-  );
-  if (res.matches_running === false) {
-    lines.push("A restart was already pending: the file is ahead of this run.");
-  }
-  if (res.note) lines.push(res.note);
+  // What the *file* now says is the one fact this answer adds over the card's
+  // own armed row, so it is the detail; the restart and the paths are the line
+  // and the chips.
   const planned = plannedLine(res);
-  if (planned) lines.push(planned);
-
+  const line = res.note ?? (res.changed ? restartLine(res.restart_required) : "the file already said this");
+  // `matches_running === false` on a write that itself needs a restart is the
+  // same fact as its own `restart to …` line, said twice in one box. It is only
+  // a second fact when this write was a no-op and an *earlier* write is still
+  // waiting for a restart — which is when the operator needs to be told.
+  const pending = res.matches_running === false && line.startsWith("the file already said this");
   return {
     kind: "ok",
-    title: res.changed ? "Config written" : "Nothing written",
-    lines,
+    title: res.changed ? `Written ${label}` : `${label} unchanged`,
+    line,
+    details: [planned, pending ? "a restart was already pending" : null],
     warnings: res.warnings ?? [],
-    written: res.written ?? null,
+    wrote: res.written ?? null,
     backup: res.backup ?? null,
   };
 }
@@ -192,7 +175,7 @@ export function IdentityCard({
 }) {
   /** The table whose write is in flight; a second one would race the same file. */
   const [busy, setBusy] = useState<IdentityTable | null>(null);
-  const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
   /** The MeshCore enable still waiting for a name. Not a secret, and still only
    * component state — nothing on this card is persisted. */
   const [nameDraft, setNameDraft] = useState<string | null>(null);
@@ -220,10 +203,7 @@ export function IdentityCard({
         setOutcome({
           kind: "err",
           title: "Not written",
-          lines: [msg],
-          warnings: [],
-          written: null,
-          backup: null,
+          line: msg,
         });
       } finally {
         setBusy(null);
@@ -368,38 +348,7 @@ export function IdentityCard({
         />
       </div>
 
-      {outcome ? (
-        <section className={`notice ${outcome.kind === "ok" ? "ok" : "err"}`} aria-live="polite" style={{ marginTop: 16 }}>
-          {outcome.kind === "ok" ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
-          <span>
-            <b>{outcome.title}</b>
-            {outcome.lines.map((l, i) => (
-              <div key={i} style={{ marginTop: 6 }}>
-                {l}
-              </div>
-            ))}
-            {outcome.warnings.map((w, i) => (
-              <div key={`w${i}`} style={{ marginTop: 6, fontSize: 12.5 }}>
-                · {w}
-              </div>
-            ))}
-            {outcome.written || outcome.backup ? (
-              <div className="chips" style={{ marginTop: 8 }}>
-                {outcome.written ? (
-                  <span className="chip">
-                    wrote <b>{outcome.written}</b>
-                  </span>
-                ) : null}
-                {outcome.backup ? (
-                  <span className="chip">
-                    backup <b>{outcome.backup}</b>
-                  </span>
-                ) : null}
-              </div>
-            ) : null}
-          </span>
-        </section>
-      ) : null}
+      {outcome ? <WriteOutcome {...outcome} className="ident-outcome" /> : null}
     </div>
   );
 }

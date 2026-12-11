@@ -11,6 +11,7 @@ import {
 import { useAuth } from "../context/AuthContext";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
+import { restartLine, WriteOutcome } from "./WriteOutcome";
 import "../styles/slots.css";
 
 /** The draft lives in localStorage between visits — a page reload must never
@@ -185,7 +186,23 @@ export function SlotsPage() {
   const [draftOrigin, setDraftOrigin] = useState<"storage" | "file" | "loading">("loading");
   const [preview, setPreview] = useState<SlotsPreview | null>(null);
   const [refused, setRefused] = useState<{ message: string; detail: SlotsErrorBody | null } | null>(null);
-  const [applyMsg, setApplyMsg] = useState<{ kind: "ok" | "err"; msg: string; warnings?: string[] } | null>(null);
+  /** The apply's answer: title, one clause, the paths as chips. The restart
+   * button is *part of the answer*, so it is the box's child, not a sibling.
+   * `changed` and `restartRequired` are kept because they decide the title and
+   * whether a restart is worth offering at all — a plan that already matched the
+   * file wrote nothing and arming it is not pending. */
+  const [applyMsg, setApplyMsg] = useState<
+    | {
+        kind: "ok" | "err";
+        line: string;
+        warnings?: string[];
+        wrote?: string | null;
+        backup?: string | null;
+        changed?: boolean;
+        restartRequired?: boolean;
+      }
+    | null
+  >(null);
   const [busy, setBusy] = useState<"preview" | "apply" | null>(null);
   // The restart the apply notice offers. `restartInFlight` stops a double
   // click from queueing two restarts; `restartSeq` is bumped on unmount so a
@@ -392,8 +409,12 @@ export function SlotsPage() {
       const res = await postSlots(drafts);
       setApplyMsg({
         kind: "ok",
-        msg: `${res.written ? `saved to ${res.written}` : "saved"}${res.backup ? ` · backup: ${res.backup}` : ""} — restart to arm it`,
+        line: res.note ?? restartLine(res.restart_required),
         warnings: res.warnings,
+        wrote: res.written ?? null,
+        backup: res.backup ?? null,
+        changed: res.changed,
+        restartRequired: res.restart_required,
       });
       // The file now holds the draft: drop the stored copy and re-read the plan.
       try { window.localStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ }
@@ -403,7 +424,7 @@ export function SlotsPage() {
       const d = await refresh();
       if (d) setFileDrafts(d.slots.map((s) => ({ ...s.draft })));
     } catch (e) {
-      setApplyMsg({ kind: "err", msg: e instanceof ApiError ? e.message : (e as Error).message });
+      setApplyMsg({ kind: "err", line: e instanceof ApiError ? e.message : (e as Error).message });
     } finally {
       setBusy(null);
     }
@@ -661,26 +682,37 @@ export function SlotsPage() {
       )}
 
       {applyMsg ? (
-        <div className={`notice ${applyMsg.kind === "ok" ? (restartPhase === "failed" ? "warn" : "ok") : "err"}`}>
-          {applyMsg.kind === "ok" && restartPhase !== "failed" ? (
-            <CheckCircle2 size={16} />
-          ) : (
-            <AlertTriangle size={16} />
-          )}
-          <span>
-            {applyMsg.kind === "ok" && restartPhase === "done" ? (
-              <><b>Restarted</b> — running the file on disk</>
-            ) : (
-              <>
-                <b>{applyMsg.kind === "ok" ? "Written" : "Not applied"}</b> — {applyMsg.msg}
-                {restartPhase === "failed" && restartMsg ? (
-                  <div style={{ marginTop: 4, fontSize: 12.5 }}>· {restartMsg}</div>
-                ) : null}
-              </>
-            )}
-            {applyMsg.warnings?.map((w, i) => <div key={i} style={{ marginTop: 4, fontSize: 12.5 }}>· {w}</div>)}
-          </span>
-          {applyMsg.kind === "ok" && restartPhase !== "done" ? (
+        <WriteOutcome
+          kind={applyMsg.kind === "err" ? "err" : restartPhase === "failed" ? "warn" : "ok"}
+          title={
+            restartPhase === "done"
+              ? "Restarted"
+              : applyMsg.kind === "err"
+                ? "Not applied"
+                : applyMsg.changed === false
+                  ? "Already saved"
+                  : "Written"
+          }
+          line={
+            restartPhase === "done"
+              ? "running the file on disk"
+              : applyMsg.line
+          }
+          details={
+            restartPhase === "failed" && restartMsg
+              ? [restartMsg]
+              : restartPhase === "sending" || restartPhase === "polling"
+                ? ["restarting…"]
+                : []
+          }
+          warnings={applyMsg.warnings}
+          wrote={applyMsg.wrote}
+          backup={applyMsg.backup}
+          className="slot-outcome"
+        >
+          {/* Offered only when arming it is actually pending: a plan that already
+              matched the file wrote nothing, and the run is already running it. */}
+          {applyMsg.kind === "ok" && restartPhase !== "done" && applyMsg.restartRequired ? (
             <button
               type="button"
               className="btn primary restart-btn"
@@ -691,7 +723,7 @@ export function SlotsPage() {
               <Power size={14} /> {restartBusy ? "Restarting…" : "Restart daemon"}
             </button>
           ) : null}
-        </div>
+        </WriteOutcome>
       ) : null}
 
       <div className="sticky-bar">
@@ -700,7 +732,13 @@ export function SlotsPage() {
             restartPhase === "done" ? "restarted — running the file on disk"
             : restartBusy ? "restarting the daemon…"
             : restartPhase === "failed" ? "written — restart did not confirm"
-            : applyMsg.kind === "ok" ? "written — restart to apply" : "apply refused"
+            : applyMsg.kind === "err"
+              ? "apply refused"
+              : applyMsg.changed === false
+                ? "the file already held this plan"
+                : applyMsg.restartRequired
+                  ? "written — restart to apply"
+                  : "written — the run already holds it"
           ) : preview ? (
             preview.changed ? "plan differs — review the diff" : "plan unchanged — nothing to apply"
           ) : refused ? (

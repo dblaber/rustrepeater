@@ -29,7 +29,7 @@
  * duration choice, and stops with the words "Stop and resume relaying".
  */
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, CircleAlert, Radar, Square } from "lucide-react";
+import { ArrowRight, Radar, Square } from "lucide-react";
 import {
   ApiError,
   fetchScan,
@@ -45,6 +45,7 @@ import { useRoute } from "../router";
 import { clock, countdown, formatNumber, rssiDba } from "../format";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
+import { WriteOutcome } from "./WriteOutcome";
 import "../styles/scan.css";
 
 /** The durations a first scan is offered as, in the unit a human picks one by. */
@@ -307,19 +308,18 @@ export function ScanPage() {
       )}
 
       {refused ? (
-        <div className="notice warn" role="alert">
-          <CircleAlert size={15} />
-          <span>The daemon refused: {refused} Nothing changed.</span>
-        </div>
+        <WriteOutcome kind="err" title="Refused" line={refused} className="scan-outcome" />
       ) : null}
       {result && !refused ? (
-        <div className="notice">
-          <span>
-            {result.minutes ? <>Scanning for {result.minutes} min, then back to <code>{result.resumes}</code>.</> : null}
-            {result.written ? <> Added <code>[survey]</code> to <code>{result.written}</code>.</> : null}
-            {result.warnings?.length ? <> {result.warnings.join(" · ")}</> : null}
-          </span>
-        </div>
+        <WriteOutcome
+          kind="ok"
+          title={result.minutes ? `Scanning ${result.minutes} min` : "Scan stopped"}
+          line={result.note}
+          warnings={result.warnings}
+          wrote={result.written}
+          backup={result.backup}
+          className="scan-outcome"
+        />
       ) : null}
       {poll.error && !view ? (
         <div className="card pad">

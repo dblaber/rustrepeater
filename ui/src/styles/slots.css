@@ -8,10 +8,11 @@
    the accent the Apply button uses and hugs the notice's right edge, staying
    centred against text that wraps. While the restart is in flight the label,
    not a colour, says what it is doing. */
+/* The offer that belongs to the write's own answer (the shared `WriteOutcome`
+   box), so it sits in that box's action row rather than being pushed to the
+   right edge of a flex `.notice` it no longer shares. */
 .restart-btn {
   flex: none;
-  align-self: center;
-  margin-left: auto;
 }
 
 /* Stored plans (`[[slot_groups]]`). One row per plan: a bordered block inside
@@ -96,4 +97,9 @@
 .btn.starter .n {
   font-size: 12px;
   opacity: 0.8;
+}
+
+/* The apply's answer under the preview card; the shared box has no outer margin. */
+.slot-outcome {
+  margin-top: 12px;
 }

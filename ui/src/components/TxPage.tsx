@@ -23,7 +23,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  CheckCircle2,
   Loader2,
   Radio,
   Send,
@@ -42,6 +41,7 @@ import {
 import { usePoll } from "../hooks/usePoll";
 import { useAuth } from "../context/AuthContext";
 import { formatNumber, uptime } from "../format";
+import { WriteOutcome } from "./WriteOutcome";
 import "../styles/tx.css";
 
 type Protocol = "meshtastic" | "meshcore";
@@ -421,51 +421,42 @@ export function TxPage() {
         ) : null}
 
         {error ? (
-          <div className="notice err" style={{ marginTop: 12 }} role="status">
-            <AlertTriangle size={16} />
-            <div>
-              <b>The daemon refused the send.</b>
-              <p className="txp-err-text">{error}</p>
-            </div>
-          </div>
+          <WriteOutcome kind="err" title="Refused" line={error} className="txp-outcome" />
         ) : null}
 
         {receipt ? (
-          <div
-            className={`notice ${receipt.agreed ? "ok" : "warn"}`}
-            style={{ marginTop: 12 }}
-            role="status"
-            aria-live="polite"
+          <WriteOutcome
+            kind={receipt.agreed ? "ok" : "warn"}
+            title={
+              receipt.got === null
+                ? `Queued for ${protocol}`
+                : receipt.agreed
+                  ? `Queued as “${receipt.got}”`
+                  : "Queued on another channel"
+            }
+            line="the loop sends it between dwells"
+            details={
+              receipt.got === null
+                ? ["the running loop holds no armed row for this protocol"]
+                : !receipt.agreed
+                  ? ["this page named another row — the loop's armed set is its startup's"]
+                  : []
+            }
+            className="txp-outcome"
           >
-            {receipt.agreed ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
-            <div>
-              <b>
-                {receipt.got === null
-                  ? `Queued for ${protocol} — the loop named no channel`
-                  : receipt.agreed
-                    ? `Queued as "${receipt.got}"`
-                    : "Queued under a different channel than this page named"}
-              </b>
-              <dl className="txp-receipt">
-                <dt>asked</dt>
-                <dd>
-                  {receipt.asked
-                    ? `${receipt.asked} · ${receipt.askedHash ? `0x${receipt.askedHash}` : "no hash"}`
-                    : "nothing — the loop picks"}
-                </dd>
-                <dt>reply</dt>
-                <dd>
-                  {receipt.got ?? "no channel"} · {receipt.gotHash ? `0x${receipt.gotHash}` : "no hash"}
-                </dd>
-              </dl>
-              {receipt.got === null ? (
-                <p className="n">The running loop holds no armed row for this protocol — the reply names no channel.</p>
-              ) : !receipt.agreed ? (
-                <p className="n">A channel write edits the file, not the run — the loop can hold a row this page has not seen until restart.</p>
-              ) : null}
-              <p className="n">Queued is not sent yet.</p>
-            </div>
-          </div>
+            <dl className="txp-receipt">
+              <dt>asked</dt>
+              <dd>
+                {receipt.asked
+                  ? `${receipt.asked} · ${receipt.askedHash ? `0x${receipt.askedHash}` : "no hash"}`
+                  : "nothing — the loop picks"}
+              </dd>
+              <dt>reply</dt>
+              <dd>
+                {receipt.got ?? "no channel"} · {receipt.gotHash ? `0x${receipt.gotHash}` : "no hash"}
+              </dd>
+            </dl>
+          </WriteOutcome>
         ) : null}
 
         <div className="txp-run">

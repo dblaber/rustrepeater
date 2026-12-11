@@ -2431,6 +2431,35 @@ All in PLAN.md §1.3; highlights that bite hardest:
     peer echo stopping a retry, and a MeshCore stand-in accepted by shipped
     firmware remain on-air witnesses we have not made yet (fact 21).
 
+**A write confirmation is a title, one clause and the paths (2026-12-11, operator
+screenshot: the MQTT card's `Written` notice was a tall wall of prose).** Three
+causes, three fixes. (1) Every config-write `note` is now **one short clause**
+(`restart to start the schedule` / `stop the schedule` / `arm what changed`,
+`restart to apply`, `the file already said this`), because `restart_required`,
+`changed` and `matches_running` are the fields that carry those facts and a note
+that restates them has to be read past to reach what is new; the two notes that
+pasted `last_error` beside a card that already prints it were deleted, and the
+companion-socket notes moved the same way (`queued — the loop sends it between
+dwells`). (2) `ui/src/components/WriteOutcome.tsx` is the one box every page uses —
+two-word past-tense title, one line, ≤2 details, `warnings` verbatim, `wrote` and
+`backup` as chips, and the Restart button as its **child** — because `.notice` is
+`display: flex`, so every direct `<p>`/`<ul>` child was a narrow flex column, and a
+page-level `display: block` cannot fix that: `main.tsx` imports the component sheets
+before `./styles.css`, so a single-class override loses the cascade. **One body
+element is the rule**, so a page cannot reproduce the shape, and `.wo-body` needs
+`flex: 1 1 auto` — without it the body sizes to its content and a short confirmation
+draws 188 px of text inside a 470 px tinted card (measured). (3) A page may not
+restate the daemon: the identity card dropped *"a restart was already pending"*
+beside a line that said `restart to …`; that detail is a second fact only on a no-op
+write, where an earlier write is what is still pending. Graded over CDP on a
+`backend = "sim"` run: full-width body columns on `/config` `/slots` `/` (the MQTT
+panel, the plan write, the advert picker), `scrollWidth == clientWidth` at 360 px on
+`/channels` and `/slots`, the slots box 470×187 with its 158×44 Restart action, the
+no-op box 470×70. **Screenshot rule learned:** a `Page.captureScreenshot` clip
+outside the viewport photographs blank — `scrollIntoView` first (the first pass's
+676-byte PNG was that, not a broken card). Long form: *Write confirmations* in
+`docs/TODO.md`; `docs/web-api.md` quotes the new strings.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

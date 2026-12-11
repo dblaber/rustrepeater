@@ -169,11 +169,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
             "",
             &new,
             warnings,
-            format!(
-                "the file already says enabled = {}: nothing moved, and the run keeps what it \
-                 armed with",
-                req.enabled
-            ),
+            format!("the file already says enabled = {}", req.enabled),
         );
     }
 
@@ -186,11 +182,9 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
         warnings.push(w);
     }
     let note = if cfg.mc_relay.enabled {
-        "wrote the file; MeshCore relay is armed on the next start, and this run keeps its \
-         current decision until then"
+        "restart to arm the MeshCore relay"
     } else {
-        "wrote the file; MeshCore relay is off on the next start, and this run keeps its current \
-         decision until then"
+        "restart to stop the MeshCore relay"
     };
     finish(
         &api,
