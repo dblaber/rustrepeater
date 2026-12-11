@@ -499,7 +499,54 @@ impl MqttAir {
     }
 }
 
-/// Telemetry to an MQTT broker (`[mqtt]`). Off unless `enabled` **and** `url`.
+/// A broker an airframe can reach **on its own**: the connection keys that
+/// override `[mqtt]`'s when one protocol talks to a different broker than the
+/// other. Embedded (flattened) into `[mqtt.meshtastic]` and `[mqtt.meshcore]`,
+/// so the keys sit beside `topic_root`/`client_id`/`encryption` rather than in
+/// a sub-table of their own.
+///
+/// The precedence rule is **shadowing, per chain**: an airframe whose slice
+/// names a `password` or a `password_env` resolves its credential from those
+/// two keys alone — the table's pair does not leak in — while `url` and
+/// `username` fall back to the table's field by field. That keeps the common
+/// shape (one broker, one credential, one airframe moved to a second broker
+/// with its own) doing exactly what the file says, and makes "which broker
+/// does MeshCore dial" a question with one answer per key.
+///
+/// Every key here is optional and means the same thing as its `[mqtt]`
+/// namesake: see [`Mqtt::url`] for the URL rules and
+/// [`Mqtt::resolve_password`] for the credential chain.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct MqttBroker {
+    /// This airframe's broker, `mqtt://host:port` / `tcp://host:port` / bare
+    /// `host:port` — the same shapes [`Mqtt::url`] accepts, with the same
+    /// refusals (no TLS, no credentials in the authority). `None` inherits
+    /// `[mqtt] url`.
+    pub url: Option<String>,
+    /// This airframe's broker user. `None` inherits `[mqtt] username`.
+    pub username: Option<String>,
+    /// This airframe's broker password — a **secret**, redacted like
+    /// [`Mqtt::password`]. Naming this key (or `password_env`) activates the
+    /// slice's own credential chain: the table's pair is not consulted for
+    /// this airframe.
+    pub password: Option<String>,
+    /// Read **this airframe's** password from this environment variable, with
+    /// the same wins-when-set / falls-back-when-unset chain
+    /// [`Mqtt::password_env`] has.
+    pub password_env: Option<String>,
+}
+
+/// Telemetry to an MQTT broker (`[mqtt]`). Off unless `enabled` **and** a url —
+/// the table's own or an airframe's.
+///
+/// **Each airframe can name its own broker.** `[mqtt.meshtastic] url` and
+/// `[mqtt.meshcore] url` (and their `username`/`password`/`password_env`)
+/// override the table's for that protocol's session alone, so one protocol can
+/// publish to a LAN gateway while the other publishes to a different host —
+/// the two sessions are separate connections with separate credentials
+/// ([`MqttBroker`]). With no slice url, both airframes share `[mqtt] url`
+/// exactly as before.
 ///
 /// The publisher is a **reader**, exactly like the HTTP API: it walks the same
 /// `server::Shared` views `rr-cli ctl` reads and never touches the radio. That
@@ -679,10 +726,16 @@ impl Air {
 }
 
 /// Meshtastic's slice of `[mqtt]`: the tree firmware's own clients subscribe
-/// to, and the keys that belong to that contract alone.
+/// to, the keys that belong to that contract alone, and — when this protocol
+/// talks to a broker of its own — the connection keys that override `[mqtt]`'s
+/// for this airframe only ([`MqttBroker`], flattened into the same table).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MqttMeshtastic {
+    /// This airframe's broker: its own `url`/`username`/`password`/
+    /// `password_env`, each inheriting `[mqtt]`'s when absent.
+    #[serde(flatten)]
+    pub broker: MqttBroker,
     /// The shared root and client id.
     pub air: MqttAir,
     /// Firmware's `encryption_enabled`, which the app labels **"Send encrypted
@@ -704,6 +757,7 @@ pub struct MqttMeshtastic {
 impl Default for MqttMeshtastic {
     fn default() -> Self {
         Self {
+            broker: MqttBroker::default(),
             air: MqttAir {
                 // `Default.h:80` — `#define default_mqtt_root "msh"`.
                 topic_root: "msh".into(),
@@ -717,10 +771,16 @@ impl Default for MqttMeshtastic {
 }
 
 /// MeshCore's slice of `[mqtt]`: this project's own JSON rows, because the
-/// MeshCore reference tree ships no MQTT to follow.
+/// MeshCore reference tree ships no MQTT to follow — plus, when this protocol
+/// talks to a broker of its own, the connection keys that override `[mqtt]`'s
+/// for this airframe only ([`MqttBroker`], flattened into the same table).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MqttMeshcore {
+    /// This airframe's broker: its own `url`/`username`/`password`/
+    /// `password_env`, each inheriting `[mqtt]`'s when absent.
+    #[serde(flatten)]
+    pub broker: MqttBroker,
     /// The shared root and client id.
     pub air: MqttAir,
 }
@@ -728,6 +788,7 @@ pub struct MqttMeshcore {
 impl Default for MqttMeshcore {
     fn default() -> Self {
         Self {
+            broker: MqttBroker::default(),
             air: MqttAir {
                 // Not firmware's `msh` on purpose: MeshCore has no firmware
                 // shape, and putting its rows under `msh/` would put them
@@ -782,6 +843,118 @@ fn url_for_log(raw: &str) -> String {
         Some((_, host)) => format!("{head}{sep}***@{host}"),
         None => raw.to_string(),
     }
+}
+
+/// Whether an airframe's slice holds a credential chain of its own: a
+/// non-empty `password` or a non-empty `password_env`. An empty string is
+/// "not stored" everywhere else in this file — the route's removal is `""`,
+/// and [`Mqtt::resolve_password`] filters it — so it does not activate a
+/// chain here either: a slice that says `password = ""` inherits the table's
+/// credential like every other absent key, rather than shadowing it with an
+/// anonymous connect nobody asked for.
+fn chain_stated(pw: Option<&String>, env: Option<&String>) -> bool {
+    pw.is_some_and(|p| !p.is_empty()) || env.is_some_and(|e| !e.trim().is_empty())
+}
+
+/// Parse one broker URL — the table's or an airframe's — into an address.
+/// `key` is what the refusals name (`"[mqtt] url"` or `"[mqtt.meshcore] url"`),
+/// because "which of the two urls is malformed" is the first question a
+/// per-airframe broker produces.
+fn parse_broker_url(raw: &str, key: &str) -> anyhow::Result<MqttAddr> {
+    let (scheme, rest) = match raw.find("://") {
+        Some(i) => (raw[..i].to_ascii_lowercase(), &raw[i + 3..]),
+        None => ("mqtt".to_string(), raw),
+    };
+    // What an error line may quote. A URL that carries credentials has to be
+    // reported with them gone: these refusals go to stderr and into bug
+    // reports, and a url with a password in it is exactly the case where the
+    // operator still needs to read the message.
+    let shown = url_for_log(raw);
+    if matches!(scheme.as_str(), "mqtts" | "ssl" | "tls" | "mqtt+tls") {
+        anyhow::bail!(
+            "{key} {shown:?} asks for TLS and this build has none. Point it at a local \
+             plaintext listener (mosquitto on loopback, or stunnel in front of the broker) — \
+             it will not silently downgrade a remote host to cleartext."
+        );
+    }
+    if !matches!(scheme.as_str(), "mqtt" | "tcp" | "mqtt+tcp") {
+        anyhow::bail!(
+            "{key} {shown:?} has scheme {scheme:?} — this publisher speaks MQTT 3.1.1 \
+             over TCP and understands `mqtt://`, `tcp://` or a bare host:port"
+        );
+    }
+    // Credentials in the URL are refused rather than stripped: a stripped
+    // password would still have been written into the config file, where any
+    // reader of it (and the redaction that serves `/api/config`) has to know
+    // that this one key is secret even though its name is not.
+    let (user_info, host_port) = match rest.rsplit_once('@') {
+        Some((ui, hp)) => (Some(ui), hp),
+        None => (None, rest),
+    };
+    if user_info.is_some() {
+        anyhow::bail!(
+            "{key} {shown:?} carries credentials; use username and password / password_env \
+             instead — a URL password ends up in the run log"
+        );
+    }
+    let host_port = host_port.trim_end_matches('/');
+    if host_port.contains('/') {
+        anyhow::bail!(
+            "{key} {shown:?} has a path; the topic prefix belongs in the airframe's \
+             `[mqtt.meshtastic.air] topic_root` / `[mqtt.meshcore.air] topic_root`"
+        );
+    }
+    // `::1:1883` is ambiguous, so the port is only taken from the last colon
+    // when what precedes it is a name or a bracketed literal.
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() || host_port.starts_with('[') => {
+            let port: u16 = p
+                .trim_matches(']')
+                .parse()
+                .map_err(|_| anyhow::anyhow!("{key} {shown:?} has a port that is not a number"))?;
+            (h.trim_matches(['[', ']']).to_string(), port)
+        }
+        _ => (host_port.to_string(), MQTT_PORT),
+    };
+    if host.is_empty() {
+        anyhow::bail!("{key} {shown:?} names no host");
+    }
+    Ok(MqttAddr { host, port })
+}
+
+/// The credential chain, for one table or one airframe's slice: `password_env`
+/// wins when its variable is set, a stored `password` is the fallback when the
+/// variable is not, and with neither the refusal names both fixes rather than
+/// connecting anonymously — that failure would look like a wrong password.
+/// `label` is what the refusals name (`"[mqtt]"` or `"[mqtt.meshcore]"`).
+fn resolve_chain(
+    password: Option<&String>,
+    password_env: Option<&String>,
+    label: &str,
+) -> anyhow::Result<Option<String>> {
+    if let Some(name) = password_env {
+        match std::env::var(name) {
+            Ok(v) if !v.is_empty() => return Ok(Some(v)),
+            // Named and set to the empty string: its own mistake, not a
+            // licence to fall back — the variable exists and says nothing.
+            Ok(_) => {
+                anyhow::bail!("{label} password_env = {name:?} resolved to an empty password")
+            }
+            Err(_) => {
+                // The variable is not here. A stored password is the fallback;
+                // without one, the refusal names both fixes.
+                return match password.cloned().filter(|p| !p.is_empty()) {
+                    Some(pw) => Ok(Some(pw)),
+                    None => anyhow::bail!(
+                        "{label} password_env = {name:?} is set but {name} is not in the \
+                         environment, and the file has no {label} password to fall back to: \
+                         export {name}, or set the broker password on the config screen"
+                    ),
+                };
+            }
+        }
+    }
+    Ok(password.cloned().filter(|p| !p.is_empty()))
 }
 
 impl Mqtt {
@@ -901,9 +1074,37 @@ impl Mqtt {
         format!("{root}/2/e/{channel}/{gateway}")
     }
 
-    /// Whether anything will be published.
+    /// Whether anything will be published: `enabled` **and** a broker url —
+    /// the table's own, or an airframe's. An airframe whose slice names no url
+    /// inherits the table's, so one url still arms both sessions.
     pub fn on(&self) -> bool {
-        self.enabled && self.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        self.enabled && self.any_url()
+    }
+
+    /// Whether any broker url is stated anywhere: `[mqtt] url` or either
+    /// airframe's own. This is what `enabled = true` needs to mean something.
+    pub fn any_url(&self) -> bool {
+        Air::ALL.iter().any(|a| self.url_for(*a).is_some())
+    }
+
+    /// The broker url this airframe's session uses: `[mqtt.<air>] url` when
+    /// the file names one for it, `[mqtt] url` otherwise. `None` when neither
+    /// does — which is a row an operator can act on, not a default to invent.
+    pub fn url_for(&self, air: Air) -> Option<&str> {
+        self.own_url(air)
+            .or_else(|| self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    }
+
+    /// This airframe's **own** broker url, when the file names one for it —
+    /// never the table's fallback. The editor answers it per slice so a field
+    /// can tell "names its own broker" from "inherits the shared one".
+    pub fn own_url(&self, air: Air) -> Option<&str> {
+        match air {
+            Air::Meshtastic => self.meshtastic.broker.url.as_deref(),
+            Air::Meshcore => self.meshcore.broker.url.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     }
 
     /// The broker address. Errors rather than defaulting a host: `[mqtt]
@@ -917,64 +1118,41 @@ impl Mqtt {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("[mqtt] url is required when [mqtt] enabled = true"))?;
-        let (scheme, rest) = match raw.find("://") {
-            Some(i) => (raw[..i].to_ascii_lowercase(), &raw[i + 3..]),
-            None => ("mqtt".to_string(), raw),
+        parse_broker_url(raw, "[mqtt] url")
+    }
+
+    /// The broker address **one airframe's session** dials: its own url when
+    /// the file names one, the table's otherwise. The refusal names whichever
+    /// key was actually read, because "which broker does MeshCore dial" is
+    /// exactly the question this answers.
+    pub fn broker_for(&self, air: Air) -> anyhow::Result<MqttAddr> {
+        let own = self.own_url(air);
+        let raw = own
+            .or_else(|| self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[mqtt.{}] has no broker url to publish to: set [mqtt.{}] url, or [mqtt] url \
+                     for both airframes to share",
+                    air.as_str(),
+                    air.as_str()
+                )
+            })?;
+        let key = if own.is_some() {
+            format!("[mqtt.{}] url", air.as_str())
+        } else {
+            "[mqtt] url".to_string()
         };
-        // What an error line may quote. A URL that carries credentials has to be
-        // reported with them gone: these refusals go to stderr and into bug
-        // reports, and `[mqtt] url` with a password in it is exactly the case
-        // where the operator still needs to read the message.
-        let shown = url_for_log(raw);
-        if matches!(scheme.as_str(), "mqtts" | "ssl" | "tls" | "mqtt+tls") {
-            anyhow::bail!(
-                "[mqtt] url {shown:?} asks for TLS and this build has none. Point it at a local \
-                 plaintext listener (mosquitto on loopback, or stunnel in front of the broker) — \
-                 it will not silently downgrade a remote host to cleartext."
-            );
-        }
-        if !matches!(scheme.as_str(), "mqtt" | "tcp" | "mqtt+tcp") {
-            anyhow::bail!(
-                "[mqtt] url {shown:?} has scheme {scheme:?} — this publisher speaks MQTT 3.1.1 \
-                 over TCP and understands `mqtt://`, `tcp://` or a bare host:port"
-            );
-        }
-        // Credentials in the URL are refused rather than stripped: a stripped
-        // password would still have been written into the config file, where any
-        // reader of it (and the redaction that serves `/api/config`) has to know
-        // that this one key is secret even though its name is not.
-        let (user_info, host_port) = match rest.rsplit_once('@') {
-            Some((ui, hp)) => (Some(ui), hp),
-            None => (None, rest),
-        };
-        if user_info.is_some() {
-            anyhow::bail!(
-                "[mqtt] url {shown:?} carries credentials; use [mqtt] username and [mqtt] password \
-                 / password_env instead — a URL password ends up in the run log"
-            );
-        }
-        let host_port = host_port.trim_end_matches('/');
-        if host_port.contains('/') {
-            anyhow::bail!(
-                "[mqtt] url {shown:?} has a path; the topic prefix belongs in the airframe's \
-                 `[mqtt.meshtastic.air] topic_root` / `[mqtt.meshcore.air] topic_root`"
-            );
-        }
-        // `::1:1883` is ambiguous, so the port is only taken from the last colon
-        // when what precedes it is a name or a bracketed literal.
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() || host_port.starts_with('[') => {
-                let port: u16 = p.trim_matches(']').parse().map_err(|_| {
-                    anyhow::anyhow!("[mqtt] url {shown:?} has a port that is not a number")
-                })?;
-                (h.trim_matches(['[', ']']).to_string(), port)
-            }
-            _ => (host_port.to_string(), MQTT_PORT),
-        };
-        if host.is_empty() {
-            anyhow::bail!("[mqtt] url {shown:?} names no host");
-        }
-        Ok(MqttAddr { host, port })
+        parse_broker_url(raw, &key)
+    }
+
+    /// This airframe's own broker url, parsed — `Err` when the slice names no
+    /// url of its own at all. The editor's per-slice answer, through the same
+    /// parser the run uses, so a preview cannot disagree with a refusal.
+    pub fn own_broker(&self, air: Air) -> anyhow::Result<MqttAddr> {
+        let raw = self.own_url(air).ok_or_else(|| {
+            anyhow::anyhow!("[mqtt.{}] names no broker url of its own", air.as_str())
+        })?;
+        parse_broker_url(raw, &format!("[mqtt.{}] url", air.as_str()))
     }
 
     /// The password to connect with, or `None` for an anonymous connect.
@@ -989,29 +1167,88 @@ impl Mqtt {
     /// an anonymous connect, because that failure would look like a wrong
     /// password.
     pub fn resolve_password(&self) -> anyhow::Result<Option<String>> {
-        if let Some(name) = &self.password_env {
-            match std::env::var(name) {
-                Ok(v) if !v.is_empty() => return Ok(Some(v)),
-                // Named and set to the empty string: its own mistake, not a
-                // licence to fall back — the variable exists and says nothing.
-                Ok(_) => {
-                    anyhow::bail!("[mqtt] password_env = {name:?} resolved to an empty password")
-                }
-                Err(_) => {
-                    // The variable is not here. A stored password is the
-                    // fallback; without one, the refusal names both fixes.
-                    return match self.password.clone().filter(|p| !p.is_empty()) {
-                        Some(pw) => Ok(Some(pw)),
-                        None => anyhow::bail!(
-                            "[mqtt] password_env = {name:?} is set but {name} is not in the \
-                             environment, and the file has no [mqtt] password to fall back to: \
-                             export {name}, or set the broker password on the config screen"
-                        ),
-                    };
-                }
-            }
+        resolve_chain(self.password.as_ref(), self.password_env.as_ref(), "[mqtt]")
+    }
+
+    /// The password **one airframe's session** connects with. The slice's own
+    /// chain when the file gives that airframe a `password` or a
+    /// `password_env` — shadowing, so the table's pair does not leak into a
+    /// broker the operator gave it a credential for — and the table's chain
+    /// otherwise, which is exactly [`Mqtt::resolve_password`]. The refusal
+    /// names the keys that were read.
+    pub fn resolve_password_for(&self, air: Air) -> anyhow::Result<Option<String>> {
+        let (pw, env, own) = self.credentials_for(air);
+        if own {
+            resolve_chain(pw, env, &format!("[mqtt.{}]", air.as_str()))
+        } else {
+            self.resolve_password()
         }
-        Ok(self.password.clone().filter(|p| !p.is_empty()))
+    }
+
+    /// The `(password, password_env)` pair one airframe's session resolves
+    /// from, and whether it is the slice's **own** chain: its slice's when the
+    /// slice holds one, the table's otherwise.
+    fn credentials_for(&self, air: Air) -> (Option<&String>, Option<&String>, bool) {
+        let (pw, env) = match air {
+            Air::Meshtastic => (
+                self.meshtastic.broker.password.as_ref(),
+                self.meshtastic.broker.password_env.as_ref(),
+            ),
+            Air::Meshcore => (
+                self.meshcore.broker.password.as_ref(),
+                self.meshcore.broker.password_env.as_ref(),
+            ),
+        };
+        if chain_stated(pw, env) {
+            (pw, env, true)
+        } else {
+            (self.password.as_ref(), self.password_env.as_ref(), false)
+        }
+    }
+
+    /// The key a notice or a refusal names for this airframe's credential
+    /// chain: `[mqtt.<air>]` when the slice holds one, `[mqtt]` otherwise —
+    /// because "which password does this session carry" is two questions now.
+    pub fn credential_label(&self, air: Air) -> String {
+        if self.credentials_for(air).2 {
+            format!("[mqtt.{}]", air.as_str())
+        } else {
+            "[mqtt]".to_string()
+        }
+    }
+
+    /// The environment variable name this airframe's credential would come
+    /// from, when one is named — for the startup notice that says which
+    /// credential the run actually carries. The slice's when the slice holds a
+    /// chain of its own, the table's otherwise.
+    pub fn password_env_for(&self, air: Air) -> Option<&str> {
+        let (_, env, _) = self.credentials_for(air);
+        env.map(|s| s.as_str()).filter(|s| !s.trim().is_empty())
+    }
+
+    /// This airframe's broker user: its slice's when named, the table's
+    /// otherwise.
+    pub fn username_for(&self, air: Air) -> Option<&str> {
+        let own = match air {
+            Air::Meshtastic => self.meshtastic.broker.username.as_deref(),
+            Air::Meshcore => self.meshcore.broker.username.as_deref(),
+        };
+        own.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+            self.username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    }
+
+    /// This airframe's stored broker password, for the write-only
+    /// `{set, len}` answer — never the value.
+    pub fn air_password(&self, air: Air) -> Option<&str> {
+        match air {
+            Air::Meshtastic => self.meshtastic.broker.password.as_deref(),
+            Air::Meshcore => self.meshcore.broker.password.as_deref(),
+        }
+        .filter(|s| !s.is_empty())
     }
 
     /// The airframe's slice of the table: root + client id for the Meshtastic
@@ -3736,17 +3973,31 @@ impl Config {
         // never told how to reach. The password is not resolved here — validate
         // runs on every API candidate too, and a candidate is not this process's
         // environment. `mqtt::start` resolves it at startup.
-        if self.mqtt.enabled && self.mqtt.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+        if self.mqtt.enabled && !self.mqtt.any_url() {
             anyhow::bail!(
-                "[mqtt] enabled but url is empty: name the broker (`url = \
-                 \"mqtt://127.0.0.1:1883\"`) or set enabled = false"
+                "[mqtt] enabled but no broker url: name the shared one (`url = \
+                 \"mqtt://127.0.0.1:1883\"`), an airframe's own (`[mqtt.meshtastic] url` / \
+                 `[mqtt.meshcore] url`), or set enabled = false"
             );
         }
         if self.mqtt.on() {
-            // Parses now so a typo is a startup refusal rather than a reconnect
-            // loop, including the TLS refusal: this build has no TLS and will
-            // not downgrade one silently.
-            self.mqtt.broker()?;
+            // Every url the file states parses now — the table's and each
+            // airframe's own — so a typo is a startup refusal rather than a
+            // reconnect loop, including the TLS refusal: this build has no TLS
+            // and will not downgrade one silently.
+            if self
+                .mqtt
+                .url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+            {
+                self.mqtt.broker()?;
+            }
+            for air in Air::ALL {
+                if self.mqtt.own_url(air).is_some() {
+                    self.mqtt.broker_for(air)?;
+                }
+            }
             if !matches!(self.mqtt.qos, 0 | 1) {
                 anyhow::bail!(
                     "[mqtt] qos {} is not supported — this publisher sends at 0 (fire and \
@@ -4773,6 +5024,135 @@ url = "mqtt://127.0.0.1:1883"
         let cfg: Config = toml::from_str(&format!("{TEST_TOML}{doc}")).expect("parses");
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("no name"), "{err}");
+    }
+
+    /// The per-airframe broker: `[mqtt.<air>] url` overrides `[mqtt] url` for
+    /// that protocol's session alone, and a slice's `password`/`password_env`
+    /// **shadows** the table's pair — the chain the file states for an airframe
+    /// is the chain that airframe resolves, and nothing leaks between them.
+    #[test]
+    fn an_airframe_can_name_its_own_broker() {
+        let cfg = test_config(
+            "[mqtt]\nenabled = true\nurl = \"mqtt://mt-broker:1883\"\nusername = \"shared\"\n\
+             password = \"shared-pw\"\n\
+             [mqtt.meshcore]\nurl = \"mqtt://mc-broker:1884\"\npassword_env = \"RR_MC_PW\"\n",
+        );
+        assert!(
+            cfg.validate().is_ok(),
+            "a slice url parses like the table's: {:?}",
+            cfg.validate().err()
+        );
+        // Each session dials the url its own slice resolves to, and the refusal
+        // names the key that was read.
+        let mt = cfg
+            .mqtt
+            .broker_for(Air::Meshtastic)
+            .expect("the table's broker");
+        assert_eq!((mt.host.as_str(), mt.port), ("mt-broker", 1883));
+        let mc = cfg
+            .mqtt
+            .broker_for(Air::Meshcore)
+            .expect("the slice's broker");
+        assert_eq!((mc.host.as_str(), mc.port), ("mc-broker", 1884));
+        // `url` and `username` fall back field by field …
+        assert_eq!(cfg.mqtt.username_for(Air::Meshtastic), Some("shared"));
+        assert_eq!(
+            cfg.mqtt.username_for(Air::Meshcore),
+            Some("shared"),
+            "the slice names no user, so the table's answers for it"
+        );
+        assert_eq!(
+            cfg.mqtt.own_url(Air::Meshcore),
+            Some("mqtt://mc-broker:1884")
+        );
+        assert_eq!(cfg.mqtt.own_url(Air::Meshtastic), None);
+        assert!(cfg.mqtt.own_broker(Air::Meshtastic).is_err());
+        // … but the credential shadows the whole chain: the slice named a
+        // variable that is not set here and stores no password of its own, so
+        // MeshCore's resolution is the refusal — not the table's password,
+        // which belongs to the broker the table names.
+        let err = cfg
+            .mqtt
+            .resolve_password_for(Air::Meshcore)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[mqtt.meshcore]") && err.contains("RR_MC_PW"),
+            "the refusal names the slice's keys: {err}"
+        );
+        assert_eq!(
+            cfg.mqtt
+                .resolve_password_for(Air::Meshtastic)
+                .unwrap()
+                .as_deref(),
+            Some("shared-pw"),
+            "Meshtastic names no chain of its own, so the table's answers"
+        );
+
+        // A slice that stores its own password resolves to it, and the table's
+        // pair still answers for the other airframe.
+        let with_pw = test_config(
+            "[mqtt]\nenabled = true\nurl = \"mqtt://mt-broker:1883\"\npassword = \"shared-pw\"\n\
+             [mqtt.meshcore]\nurl = \"mqtt://mc-broker:1884\"\npassword = \"mc-pw\"\n",
+        );
+        with_pw.validate().expect("a slice password validates");
+        assert_eq!(
+            with_pw
+                .mqtt
+                .resolve_password_for(Air::Meshcore)
+                .unwrap()
+                .as_deref(),
+            Some("mc-pw")
+        );
+        assert_eq!(
+            with_pw
+                .mqtt
+                .resolve_password_for(Air::Meshtastic)
+                .unwrap()
+                .as_deref(),
+            Some("shared-pw")
+        );
+
+        // `enabled` needs a broker *somewhere*, not everywhere: a slice-only url
+        // is a valid file, and the airframe without one answers a row saying so
+        // rather than dialling a stranger's broker.
+        let only_mc = test_config(
+            "[mqtt]\nenabled = true\n[mqtt.meshcore]\nurl = \"mqtt://mc-broker:1884\"\n",
+        );
+        assert!(
+            only_mc.validate().is_ok(),
+            "a slice url is a broker url: {:?}",
+            only_mc.validate().err()
+        );
+        assert!(only_mc.mqtt.on());
+        assert!(only_mc.mqtt.broker_for(Air::Meshcore).is_ok());
+        assert!(
+            only_mc.mqtt.broker_for(Air::Meshtastic).is_err(),
+            "Meshtastic has no url to dial, and its refusal names both keys"
+        );
+
+        // A slice url is held to the table's rules: a TLS scheme is refused
+        // with the slice's key named, not the table's.
+        let bad = test_config(
+            "[mqtt]\nenabled = true\nurl = \"mqtt://ok:1883\"\n\
+             [mqtt.meshcore]\nurl = \"mqtts://mc-broker:1884\"\n",
+        );
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("[mqtt.meshcore] url"),
+            "the refusal names the key that was read: {err}"
+        );
+
+        // An unknown key under a slice is still refused at parse: the flatten
+        // carries `MqttBroker`'s `deny_unknown_fields`, so a typo is a refusal
+        // rather than a key the file thinks it wrote.
+        let typo = toml::from_str::<Config>(
+            "[radio]\nbackend = \"sim\"\n[mqtt]\nenabled = true\n[mqtt.meshcore]\nbogus = 1\n",
+        );
+        assert!(
+            typo.is_err(),
+            "a typo under a slice must not deserialize silently"
+        );
     }
 
     /// Fact 23's scheduling rule: an identity every radio would advertise is not

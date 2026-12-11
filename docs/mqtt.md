@@ -8,6 +8,9 @@ two publisher sessions, two topic trees — Meshtastic's is firmware's contract
 (a binary `ServiceEnvelope` under `msh/<region>/2/e/…`, what a stock Meshtastic
 client or meshmonitor subscribes to), MeshCore's is this project's own JSON rows
 under its own root, because the MeshCore reference tree ships no MQTT to follow.
+Each airframe may also name **its own broker** — `[mqtt.meshtastic] url` /
+`[mqtt.meshcore] url` override `[mqtt] url` for that protocol's session alone
+(see *Two brokers*).
 
 Three rules, all of them ones this project already lives by.
 
@@ -50,10 +53,14 @@ topic_root = "msh"                 # + a region level from the plan (msh/US/…)
 [mqtt.meshtastic]
 encryption = true                  # heard frames go up as the ciphertext they arrived with
 # gateway_id = "!aabbccdd"         # who heard it; default [device] node_id
+# url = "mqtt://gateway.lan:1883"  # this airframe's own broker (see below)
 
 [mqtt.meshcore.air]                # this project's own JSON rows, own tree:
 topic_root = "rustrepeater/meshcore"
 # client_id = "rustrepeater-bench-mc"
+[mqtt.meshcore]
+# url = "mqtt://127.0.0.1:1884"    # this airframe's own broker (see below)
+# password_env = "MY_MC_BROKER_PASSWORD"  # shadows [mqtt]'s pair for this session
 ```
 
 There is no `format` key. The bus shape follows the airframe: Meshtastic always
@@ -93,26 +100,28 @@ A config that cannot publish is refused rather than half-tried — and a refusal
 still leaves `/api/status`'s `mqtt` rows (both of them) naming the broker, client
 id and topic root the file asked for, because a row that says "this run wants a
 bus" next to an empty broker reads as "no broker was configured" to anyone
-looking for the key to fix (`docs/web-api.md`). A malformed `url` stops the run
-at config load, in `Config::validate`; the password is resolved by `mqtt::start`,
-on the calling thread and before the thread exists. A `password_env` whose
-variable is **not set** falls back to a stored `password` and prints
+looking for the key to fix (`docs/web-api.md`). A malformed `url` — the table's
+or an airframe's — stops the run at config load, in `Config::validate`; the
+password is resolved by `mqtt::start`, on the calling thread and before the
+thread exists, **per airframe**. A `password_env` whose variable is **not set**
+falls back to the chain's stored `password` and prints
 
 ```
-mqtt: password_env "RR_MQTT_PASSWORD" is not in the environment — using the file's [mqtt] password; export RR_MQTT_PASSWORD to switch back
+mqtt[meshtastic]: password_env "RR_MQTT_PASSWORD" is not in the environment — using the file's stored [mqtt] password; export RR_MQTT_PASSWORD to switch back
 ```
 
-— and with neither, the run prints `mqtt publisher disabled: …` naming both
-fixes. Either way it is a message the operator sees, not a publisher that
-silently never connects. A run with `[mqtt] enabled = false` prints nothing at
-all.
+— and with neither, `mqtt::start` refuses **that airframe's** session, naming
+both fixes on that airframe's bus row and on stderr, while the other session
+still starts: one protocol's credential is not the other's silence. Either way
+it is a message the operator sees, not a publisher that silently never
+connects. A run with `[mqtt] enabled = false` prints nothing at all.
 
 `Config::validate` refuses, rather than repairing (the one row below that is
 `mqtt::start`'s says so):
 
 | config | refusal, and why |
 | --- | --- |
-| `enabled = true`, no `url` | `[mqtt] enabled but url is empty: name the broker (url = "mqtt://127.0.0.1:1883") or set enabled = false`. No host is ever defaulted in: a publisher that quietly connected somewhere else would put this run's traffic on a stranger's broker |
+| `enabled = true`, no `url` anywhere | `[mqtt] enabled but no broker url: name the shared one (url = "mqtt://127.0.0.1:1883"), an airframe's own ([mqtt.meshtastic] url / [mqtt.meshcore] url), or set enabled = false`. No host is ever defaulted in: a publisher that quietly connected somewhere else would put this run's traffic on a stranger's broker |
 | `url = "mqtts://…"` (or `ssl`/`tls`/`mqtt+tls`) | this build has no TLS, and it will not **downgrade** one. Point it at a local plaintext listener — mosquitto on loopback, or stunnel in front of the broker |
 | `url` with `user:pass@` in it | credentials belong in `username` / `password` / `password_env`. A URL gets quoted in error lines, in the run log and in bug reports, so every refusal quotes it with the userinfo replaced by `***` (`config::url_for_log`) |
 | `url` with a path | the topic prefix is `topic_root`, not a URL path |
@@ -123,6 +132,63 @@ all.
 | a top-level `topic_root`, `client_id`, `encryption`, `gateway_id` or `format` | the bus is per airframe: those keys live in `[mqtt.meshtastic]` / `[mqtt.meshcore]` now. `deny_unknown_fields` refuses them at load rather than silently ignoring a key an operator just moved |
 | `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | `gateway_id` that is not a node number | it is the last level of every `2/e/` topic and the `gateway_id` a client reads as a node, so it has to be a node number: `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42`. `!notanode` would list a node no client can resolve |
+
+## Two brokers
+
+One `[mqtt] url` serves both sessions — the normal deployment. But an airframe
+may name a broker of its own, and then its session dials that address with
+that slice's credential while the other airframe keeps the shared one:
+
+```toml
+[mqtt]
+enabled = true
+url = "mqtt://gateway.lan:1883"     # the shared broker: Meshtastic's, unless it names its own
+
+[mqtt.meshcore]
+url = "mqtt://mc-broker.lan:1884"   # MeshCore's session dials this one instead
+password_env = "RR_MQTT_MC_PASSWORD"
+```
+
+The precedence rule is **shadowing, per chain**, and it answers "which broker
+does MeshCore dial" with one answer per key:
+
+* `url` and `username` fall back to `[mqtt]`'s **field by field**: a slice that
+  names no url inherits the shared one, and a slice that names no user gets the
+  table's.
+* the credential **shadows the whole chain**: a slice holding a `password` or a
+  `password_env` resolves from those two keys alone — the table's pair does not
+  leak into a session the operator gave its own credential. A slice with
+  neither key inherits `[mqtt]`'s chain exactly.
+* `enabled = true` needs a broker **somewhere**, not everywhere: a file naming
+  only `[mqtt.meshcore] url` is valid, the MeshCore session publishes, and the
+  Meshtastic session answers its own bus row saying it has no broker url.
+  A slice url is held to the table's rules — same parser, same refusals, and a
+  refusal names the key it read (`[mqtt.meshcore] url …`).
+* everything else — `qos`, `keepalive_s`, the intervals, `plaintext`, the
+  topic roots, the client ids — stays table-wide or per-airframe as before.
+  Two sessions on two brokers are still two sessions: two client ids, two Last
+  Wills, two retained `status` topics, each on the broker that holds it.
+
+A refusal on one side is that side's row: `mqtt::start` resolves the broker and
+the password **per airframe**, so an unreachable or malformed broker for one
+protocol is a `last_error` on that protocol's bus row and a line on stderr —
+the other session still starts and still publishes. The startup banner prints
+each session's **own** address, and the fallback notice names the chain that
+was resolved:
+
+```
+mqtt[meshcore]: password_env "RR_MQTT_MC_PASSWORD" is not in the environment — using the file's stored [mqtt.meshcore] password; export RR_MQTT_MC_PASSWORD to switch back
+```
+
+`POST /api/config/mqtt` writes the slice keys (`"meshcore": {"url": …,
+"password": …}`), gates a slice `password` by `[web] key_edits` exactly like the
+table's, removes a dead slice `password_env` in the same write as the password
+that outranks it, and refuses a slice `password_env` naming an unset variable
+when the slice stores no password. The dashboard's Message-bus panel carries a
+Broker URL field per airframe, and the broker-password card writes whichever of
+the three credentials you pick.
+
+`crates/rr-daemon/examples/config.mqtt-split.toml` is the two-broker template.
 
 ## The firmware frame shape (the Meshtastic session)
 

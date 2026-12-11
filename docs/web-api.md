@@ -499,7 +499,7 @@ port.
 | --- | --- |
 | `configured` | this run **asked** for a bus: `[mqtt]` enabled with a URL. `configured: true` with `connected: false` is the row an operator acts on — the file wants a bus and has none |
 | `connected` | a CONNACK was accepted and the socket has not been reported closed. Not a promise about the next PUBLISH, and no evidence anything is subscribed |
-| `broker`, `client_id` | the `host:port` being written to and the identifier our CONNECT sends, so a reader can tell whether it is looking at the same broker, and can spot two runs sharing one identifier — which is what MQTT-3.1.4-2 makes evict each other, and the usual cause of a bus that shows nothing |
+| `broker`, `client_id` | the `host:port` **this session** is writing to — its slice's url when the file names one for that airframe, `[mqtt] url` otherwise — and the identifier our CONNECT sends, so a reader can tell whether it is looking at the same broker, and can spot two runs sharing one identifier — which is what MQTT-3.1.4-2 makes evict each other, and the usual cause of a bus that shows nothing |
 | `topic_root` | includes the per-radio level a `[[radios]]` fabric inserts, because that level is decided at start and is not written in the file |
 | `qos`, `plaintext` | what rows are sent at, and whether decoded message text goes out. `plaintext` is the one field here that changes what leaves the building, so it is stated rather than implicit |
 | `format` | `"firmware"` or `"json"` — which shape **this session's** frames take (`docs/mqtt.md`); the Meshtastic session is always `firmware`, the MeshCore session always `json`, because neither airframe has a shape to choose. Absent when the run never asked for a bus, so a run with no `[mqtt]` cannot look like it armed a format |
@@ -1231,6 +1231,10 @@ curl -s localhost:8080/api/config/effective | jq '.data.mqtt_file'
 # The Meshtastic slice only — the two sessions' per-airframe keys live here:
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
      -d '{"meshtastic":{"topic_root":"msh/US/NY"}}' | jq '.data | {changed, restart_required, diff, note}'
+# MeshCore on a broker of its own — the slice names its own url, and falls back
+# to the shared `[mqtt] url` when it sends `{"meshcore":{"url":""}}`:
+curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
+     -d '{"meshcore":{"url":"mqtt://mc-broker:1884"}}' | jq '.data.effective.meshcore.broker'
 ```
 
 The shared keys move here — `enabled`, `url`, `username`, `password`,
@@ -1242,6 +1246,18 @@ field for decoded text), `qos`, `keepalive_s`, `status_interval_s`,
 `400` that names the two slices. There is no `format` key any more: the bus shape
 follows the airframe, and a body that still names it is refused with the fix.
 
+**A slice may name its own broker.** `url`, `username`, `password` and
+`password_env` inside `"meshtastic"`/`"meshcore"` override `[mqtt]`'s for that
+protocol's session alone, with the same normalization and refusals as the
+table's — a bare `host` becomes `mqtt://host:1883`, TLS and credentials-in-the-
+authority are refused, and the refusal names the key it read
+(`[mqtt.meshcore] url …`). The credential rule is **shadowing**: a slice holding
+a `password` or a `password_env` resolves its own chain alone, and the table's
+pair never reaches that session; `url` and `username` fall back field by field.
+`enabled = true` needs a broker *somewhere*, not everywhere — a file naming only
+one slice's url is a coherent file, and the other airframe's `effective` row
+answers `broker: null` with a note saying so.
+
 **There is no `action`, and a key the body omits is a key the file keeps.** That is
 the whole shape of the route: `password` absent means the file's own password stays
 as it is, `password: ""` removes the key, and a body that moves nothing is a `400`.
@@ -1252,14 +1268,17 @@ a credential.
 **A password write does not leave a dead `password_env` behind.** The variable
 wins while it is set — `password_env` outranks `password` — so a password written
 behind a name whose variable is **not** in this daemon's environment removes that
-name in the same write, through the one write path, and `warnings` says both
-facts: `password_env = "RR_X" removed: it outranks the password you just set and
-is not in this environment`. A body that sets or removes the name itself is left
-to the operator: naming an unset variable behind a stored password proceeds with
-`RR_X is not in this daemon's environment: the run uses the file's stored [mqtt]
-password and says so at startup` (the fallback the run itself makes), and with
-nothing stored it is a `400` that names both fixes. When the variable **is** set,
-the name stays and the answer says the file's value will not be used.
+name in the same write, through the one write path, and says nothing: the card's
+own state line and the file are the receipt. A body that sets or removes the name
+itself is left to the operator: naming an unset variable behind a stored password
+proceeds (the run falls back to the stored password and says so at startup), and
+with nothing stored it is a `400` that names both fixes. When the variable **is**
+set, the name stays. The same two rules apply **per slice**: a
+`{"meshcore":{"password": …}}` write removes a dead `[mqtt.meshcore]
+password_env` in the same write, and a slice `password_env` naming an unset
+variable with no slice password stored is a `400` naming `[mqtt.meshcore]`'s keys
+— because a dead name behind a new password is the same dead button whichever
+broker it pointed at.
 
 **Everything the file does not state stays unstated.** The rewrite touches only
 keys the request carries, so posting back what `GET /api/config/effective` answered
@@ -1279,7 +1298,7 @@ because a mistake here costs an operator the bus with no explanation:
 | empty / `+` / `#` / `$`-prefixed `topic_root` | those are not topic levels — one of them is a wildcard, one is reserved for the broker |
 | `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | a `gateway_id` that is not a node number | it is the last level of every uplink topic; a typo silently drops every frame into a topic nobody subscribes to |
-| a `password_env` naming a variable that is not in this daemon's environment, with no password stored | the publisher refuses at startup rather than connecting anonymously; the `400` names both fixes — export the variable, or set the broker password on the config screen |
+| a `password_env` — the table's or a slice's — naming a variable that is not in this daemon's environment, with no password stored in that chain | the publisher refuses at startup rather than connecting anonymously; the `400` names both fixes and the chain's keys — export the variable, or set the broker password on the config screen |
 
 **`[web] key_edits` gates a body that carries a broker password**, unlike the two
 identity routes: a non-loopback peer posting `password` gets `403 not_loopback`
@@ -1301,16 +1320,21 @@ The two airframe slices answer as nested objects (`mqtt_file.meshtastic`,
 `mqtt_file.meshcore`), each carrying the keys the file states plus
 `topic_root` defaulting to what a restart would arm; `password_env` stays visible:
 it holds the *name* of a variable, which is the thing an operator needs in order to
-export it.
+export it. A slice that names **its own broker** answers `url` the same way the
+table's does — parsed, or `unparseable: true` — and `password` as `{set, len}` or
+`null`; an absent `url` is the answer for a slice that inherits the shared broker,
+never a filled-in default.
 
 The reply carries `effective` — per airframe, the file's table re-read after the
-write, with the derivation the form cannot do: `broker` as `host:port`, and on the
-Meshtastic row the `example_topic` a heard frame would go to and a `gateway`
-resolved through the fallback chain. `bus_now` is the **run's** two rows unchanged —
-proof the write did not touch them — and the `note` is one short clause naming
-what the restart does: `restart to apply — this run publishes meshtastic +
-meshcore to 10.0.1.9:1883` (the connected sessions joined with ` + `, the first
-connected row's broker named), `restart to apply — this run asked for a meshcore
+write, with the derivation the form cannot do: `broker` as `host:port` — **the
+broker that airframe's session would dial**, its slice's url when it names one and
+the table's otherwise — and on the Meshtastic row the `example_topic` a heard frame
+would go to and a `gateway` resolved through the fallback chain. `bus_now` is the
+**run's** two rows unchanged — proof the write did not touch them — and the `note`
+is one short clause naming what the restart does: `restart to apply — this run
+publishes meshtastic + meshcore to 10.0.1.9:1883` when the connected sessions
+share one broker, `… publishes meshtastic to 10.0.1.9:1883 + meshcore to
+10.0.2.5:1883` when they do not, `restart to apply — this run asked for a meshcore
 bus and has none` (a configured session that is not connected), or `restart to
 apply — this run publishes nothing`, each extended `; Meshtastic still needs a
 gateway id` when the written table resolves no gateway id. A no-op answers `the

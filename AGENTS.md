@@ -2610,6 +2610,48 @@ second half), so a browser grader that wants to restart must write first, and it
 scope the query to the card, because a page-wide `/Restart/` match lands on the sidebar's
 `Restart daemon…`, which is a two-step arm and does nothing on one click.
 
+**Each protocol can now dial its own MQTT broker (2026-12-11, operator ask: "separate
+mqtt broker for meshtastic vs meshcore").** The bus was already per airframe at the *topic*
+level (one `[mqtt]` table, two sessions, two trees); what was shared was the *connection*.
+Now `[mqtt.meshtastic] url` and `[mqtt.meshcore] url` (with their own `username`,
+`password`, `password_env`) override `[mqtt]`'s for that protocol's session alone — one
+protocol can publish to a LAN gateway while the other publishes elsewhere. The precedence
+rule is **shadowing, per chain**, and it exists so "which broker does MeshCore dial" has
+one answer per key: `url` and `username` fall back to the table's field by field, but a
+slice holding a `password` or a `password_env` resolves **its own chain alone** — the
+table's pair never leaks into a session the operator gave its own credential.
+`enabled = true` needs a broker *somewhere*, not everywhere: a slice-only-url file is
+valid, the other airframe answers a bus row saying it has no url, and a slice url is held
+to the table's parser and refusals with the refusal naming the key it read
+(`[mqtt.meshcore] url …`). `mqtt::start` resolves broker and password **per airframe**, so
+one protocol's unreachable broker is that protocol's `last_error` row and stderr line —
+the other session still starts; the startup banner prints each session's own address, and
+the `password_env` fallback notice names the chain that was resolved (`credential_label`).
+`connect()` dials `username_for(air)`, not the table's — a slice user would otherwise have
+been silently ignored. The route (`POST /api/config/mqtt`) takes the four keys inside the
+slice objects, gates a slice `password` by `[web] key_edits` exactly like the table's,
+removes a dead slice `password_env` in the same write as the password that outranks it
+(silently, as the table's does), refuses a slice `password_env` naming an unset variable
+with no slice password stored, and answers `mqtt_file.<air>.url` parsed (or
+`unparseable: true`) with `password` as `{set, len}` — a hand-written slice `password` was
+the one place the old slice loop would have served raw, and it is skipped like the table's.
+`bus_effective` answers each airframe's `broker` through `broker_for(air)`, and the write
+note names per-airframe brokers when they differ (`… publishes meshtastic to A + meshcore
+to B`). The dashboard's Message-bus panel carries a Broker URL field per airframe (blank =
+the shared broker; blanking a slice url is a real edit — it sends `""` and the airframe
+inherits, unlike the top-level field which cannot be cleared from the UI), and
+`MqttPasswordCard` grew a Default/Meshtastic/MeshCore target picker so a secret still gets
+its own card, its own button and its own write — switching target clears the typed fields,
+because a password typed for one broker must never be submittable to another.
+`examples/config.mqtt-split.toml` is the two-broker template; `docs/mqtt.md` gained the
+*Two brokers* section. Graded offline: `config::tests::an_airframe_can_name_its_own_broker`
+(resolution, shadowing, slice-only `enabled`, the TLS refusal naming the slice's key),
+`mqtt::tests::each_airframe_dials_the_broker_its_own_slice_names` (two stub brokers,
+`start`, both rows `connected` through their own CONNACK, both goodbyes landed, each stub
+ended on its own DISCONNECT), the slice-only bus-view row test, and three route tests
+(slice url write/view/removal, slice password gated + write-only + dead-env removal, slice
+env refusal) — `cargo test --workspace` green.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

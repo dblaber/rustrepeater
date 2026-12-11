@@ -159,15 +159,21 @@ fn is_on_air(kind: &str) -> bool {
 /// same client id and the broker closed both connections the instant the second
 /// one arrived (MQTT-3.1.4-2), which looks like a broken publisher and is not.
 ///
-/// The broker address and the password are resolved **here**, on the calling
-/// thread, so a typo or a `password_env` with nothing behind it is a startup
+/// The broker address and the password are resolved **per airframe**, here, on
+/// the calling thread: an airframe whose slice names its own `[mqtt.<air>] url`
+/// dials that broker with that slice's credential, and the rest inherit
+/// `[mqtt]`'s. A typo or a `password_env` with nothing behind it is a startup
 /// message the operator sees rather than a publisher thread that silently never
-/// connects: a named variable that is unset falls back to a stored `[mqtt]
-/// password` and says so once, and with neither the refusal names both fixes.
+/// connects — and it is a refusal for **that airframe's row**, not for both:
+/// the other session still starts, because one protocol's broken broker is not
+/// the other protocol's silence. A named variable that is unset falls back to
+/// the chain's stored password and says so once; with neither, the refusal
+/// names both fixes.
 ///
-/// Returns `Ok(None)` when `[mqtt]` is off: both rows are still pushed (the
-/// three kinds of "no bus" are different sentences an operator can act on), and
-/// there is nothing to finish.
+/// Returns `Ok(None)` when `[mqtt]` is off, or when every air this plan scans
+/// was refused (each refusal is its own row): both rows are still pushed in the
+/// off case (the three kinds of "no bus" are different sentences an operator can
+/// act on), and there is nothing to finish either way.
 pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Publisher>> {
     if !cfg.mqtt.on() {
         // Still rows, because "the bus shows nothing" has three different causes
@@ -181,50 +187,11 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
         }
         return Ok(None);
     }
-    let broker = match cfg.mqtt.broker() {
-        Ok(b) => b,
-        Err(e) => {
-            // Both rows get the error: the broker is the shared part of the
-            // table, so a refusal is a refusal for both airframes.
-            for air in Air::ALL {
-                shared.set_bus(
-                    air.as_bus_air(),
-                    bus_view_off(&cfg.mqtt, cfg, cfg.fabric, air).with_error(&e.to_string()),
-                );
-            }
-            return Err(e);
-        }
-    };
-    let addr = format!("{}:{}", broker.host, broker.port);
-    let password = match cfg.mqtt.resolve_password() {
-        Ok(p) => p,
-        Err(e) => {
-            // The message names the variable, never its value, which is why it is
-            // safe to put on a status surface at all.
-            for air in Air::ALL {
-                shared.set_bus(
-                    air.as_bus_air(),
-                    bus_view_off(&cfg.mqtt, cfg, cfg.fabric, air).with_error(&e.to_string()),
-                );
-            }
-            return Err(e);
-        }
-    };
-    // The named variable was not here and a stored `[mqtt] password` is what the
-    // run will carry: say so once, plainly. The operator who typed a password on
-    // the config screen next to a variable nobody exported deserves to see which
-    // credential the run actually uses — and the precedence (env wins when set)
-    // means the file's two keys can quietly disagree about it.
-    if let (Some(name), Some(_)) = (cfg.mqtt.password_env.as_deref(), password.as_deref()) {
-        if std::env::var_os(name).is_none() {
-            eprintln!(
-                "mqtt: password_env {name:?} is not in the environment — using the file's \
-                 [mqtt] password; export {name} to switch back"
-            );
-        }
-    }
 
-    let mut sessions = Vec::new();
+    // One entry per session that could resolve a broker and a credential: the
+    // session itself, the address its thread dials (this airframe's own when
+    // the file names one), and the password that thread carries.
+    let mut sessions: Vec<(Session, MqttAddr, Option<String>)> = Vec::new();
     for air in Air::ALL {
         // A session only for an air this plan actually scans: an air with no
         // slot has no hearings to publish, and a second connection to the same
@@ -243,13 +210,56 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             );
             continue;
         }
+        let broker = match cfg.mqtt.broker_for(air) {
+            Ok(b) => b,
+            Err(e) => {
+                // The message names the key that was read — `[mqtt] url` or
+                // `[mqtt.<air>] url` — because with per-airframe brokers the
+                // first question is which of the two is malformed.
+                shared.set_bus(
+                    air.as_bus_air(),
+                    bus_view_off(&cfg.mqtt, cfg, cfg.fabric, air).with_error(&e.to_string()),
+                );
+                eprintln!("mqtt[{}]: {e:#}", air.as_str());
+                continue;
+            }
+        };
+        let password = match cfg.mqtt.resolve_password_for(air) {
+            Ok(p) => p,
+            Err(e) => {
+                // The message names the variable, never its value, which is why
+                // it is safe to put on a status surface at all.
+                shared.set_bus(
+                    air.as_bus_air(),
+                    bus_view_off(&cfg.mqtt, cfg, cfg.fabric, air).with_error(&e.to_string()),
+                );
+                eprintln!("mqtt[{}]: {e:#}", air.as_str());
+                continue;
+            }
+        };
+        // The named variable was not here and a stored password is what the run
+        // will carry for this airframe: say so once, plainly. The operator who
+        // typed a password on the config screen next to a variable nobody
+        // exported deserves to see which credential the run actually uses — and
+        // the precedence (env wins when set) means the file's keys can quietly
+        // disagree about it.
+        if let (Some(name), Some(_)) = (cfg.mqtt.password_env_for(air), password.as_deref()) {
+            if std::env::var_os(name).is_none() {
+                eprintln!(
+                    "mqtt[{}]: password_env {name:?} is not in the environment — using the \
+                     file's stored {} password; export {name} to switch back",
+                    air.as_str(),
+                    cfg.mqtt.credential_label(air)
+                );
+            }
+        }
         let mut ses = Session::new(SessionArgs {
             mqtt: &cfg.mqtt,
             cfg,
             shared: shared.clone(),
             radio: &cfg.radio.name,
             shared_bus: cfg.fabric,
-            broker: addr.clone(),
+            broker: format!("{}:{}", broker.host, broker.port),
             stop: stop.clone(),
             // Resolved from the whole config, because the fallback chain is
             // `[mqtt.meshtastic] gateway_id` → `[device] node_id` → the node
@@ -282,11 +292,20 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             ses.shared
                 .set_bus(air.as_bus_air(), ses.bus_view(false, None));
         }
-        sessions.push(ses);
+        sessions.push((ses, broker, password));
     }
 
-    // One line per session, same words the old single-session banner used.
-    for ses in &sessions {
+    if sessions.is_empty() {
+        // Every air this plan scans was refused above, and each refusal is its
+        // own row with its own sentence: there is no session to run and no
+        // goodbye owed on a connection that was never made.
+        return Ok(None);
+    }
+
+    // One line per session, same words the old single-session banner used —
+    // with each session's **own** broker, because two airframes may now dial
+    // two different hosts.
+    for (ses, _, _) in &sessions {
         let metrics = if cfg.mqtt.metrics_interval_s > 0 {
             format!(", {}/metrics", ses.root)
         } else {
@@ -316,11 +335,10 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             (BusFormat::Json, _) => "plaintext off (decoded text stays in the daemon)".to_string(),
         };
         println!(
-            "mqtt[{}]: publishing to {host}:{port} as {client:?} — {frames}, {root}/status \
+            "mqtt[{}]: publishing to {} as {client:?} — {frames}, {root}/status \
              (retained), {root}/tx{metrics} · qos {qos} · {clear}",
             ses.air.as_str(),
-            host = broker.host,
-            port = broker.port,
+            ses.broker,
             client = ses.client_id,
             frames = frames,
             root = ses.root,
@@ -333,11 +351,9 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
     let sessions_n = sessions.len();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let mut handles = Vec::with_capacity(sessions_n);
-    for ses in sessions {
+    for (ses, broker, password) in sessions {
         let done_tx = done_tx.clone();
         let air = ses.air.as_str().to_string();
-        let broker = broker.clone();
-        let password = password.clone();
         handles.push(
             std::thread::Builder::new()
                 .name(format!("rr-mqtt-{air}"))
@@ -362,12 +378,13 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
 /// The row one airframe's run answers when it is not publishing.
 ///
 /// Three causes, three sentences, because an operator debugging "the bus shows
-/// nothing" needs the difference: `[mqtt] enabled = false`, `[mqtt] enabled` with
-/// no URL (which `Config::validate` refuses, so this is a hand-built config in a
+/// nothing" needs the difference: `[mqtt] enabled = false`, `[mqtt] enabled`
+/// with no broker url this airframe can reach (neither `[mqtt] url` nor its own
+/// — which `Config::validate` refuses, so this is a hand-built config in a
 /// test), and a run that never had the table at all.
 ///
 /// An enabled table also states what it states — broker, identity, topic root,
-/// QoS, the plaintext rule — through the same `broker()`/`client_id_for()`/
+/// QoS, the plaintext rule — through the same `broker_for()`/`client_id_for()`/
 /// `root_for()` calls [`Session::new`] makes, so the row a refused start leaves
 /// behind cannot disagree with the row that run would have published. A run
 /// refused at `password_env` answers `configured: true`, and a page reading that
@@ -375,17 +392,29 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
 /// names one: the contradiction is in the row, not in the page. A URL that names
 /// no host we can use still answers no broker, because there is none.
 ///
+/// The broker is resolved **per airframe**: a slice's own url when the file
+/// names one, the table's otherwise — so the row this leaves behind names the
+/// broker *this* airframe would have dialled, which is the only one of the two
+/// an operator debugging one protocol needs.
+///
 /// `connected` and `since_epoch` stay `false`/absent for one reason — no
 /// publisher thread was ever here to observe a CONNACK.
 pub(crate) fn bus_view_off(mqtt: &Mqtt, cfg: &Config, fabric: bool, air: Air) -> BusView {
     if !mqtt.enabled {
         return BusView::off("[mqtt] absent or enabled = false");
     }
-    if mqtt.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
-        return BusView::off("[mqtt] enabled, no broker url to publish to");
+    if mqtt.url_for(air).is_none() {
+        return BusView::off(&format!(
+            "[mqtt] enabled, but this airframe has no broker url: set [mqtt] url or \
+             [mqtt.{}] url",
+            air.as_str()
+        ));
     }
     BusView {
-        broker: mqtt.broker().ok().map(|b| format!("{}:{}", b.host, b.port)),
+        broker: mqtt
+            .broker_for(air)
+            .ok()
+            .map(|b| format!("{}:{}", b.host, b.port)),
         client_id: Some(mqtt.client_id_for(&cfg.radio.name, fabric, air)),
         topic_root: Some(mqtt.root_for(&cfg.radio.name, fabric, air, cfg)),
         qos: mqtt.qos,
@@ -468,6 +497,11 @@ struct Session {
     cfg: Mqtt,
     root: String,
     client_id: String,
+    /// The CONNECT's username: this airframe's own when the file names one for
+    /// its slice, the table's otherwise — resolved once here, because the
+    /// session dials one broker and one credential and both are the slice's
+    /// question now.
+    username: Option<String>,
     /// `host:port`, for the bus state this session reports into `Shared`. Set by
     /// [`start`] rather than parsed here: the URL is resolved once, on the thread
     /// that refuses a bad one out loud.
@@ -540,6 +574,7 @@ impl Session {
             cfg: a.mqtt.clone(),
             root: a.mqtt.root_for(&radio, a.shared_bus, a.air, a.cfg),
             client_id: a.mqtt.client_id_for(&radio, a.shared_bus, a.air),
+            username: a.mqtt.username_for(a.air).map(str::to_string),
             broker: a.broker,
             last_error: None,
             radio,
@@ -1425,7 +1460,7 @@ fn connect(
         // telemetry, and a broker that redelivered yesterday's RX rows after a
         // restart would put a stale account of the air on the bus.
         clean_session: true,
-        username: ses.cfg.username.as_deref(),
+        username: ses.username.as_deref(),
         password,
         will: Some(proto::Will {
             topic: &status_topic,
@@ -1571,6 +1606,154 @@ mod tests {
         assert!(junk.configured && !junk.connected);
     }
 
+    /// A file that names a broker for MeshCore only: the MeshCore row answers
+    /// that broker, and the Meshtastic row says there is no url for *it* — the
+    /// two sentences an operator debugging one protocol needs kept apart, since
+    /// with per-airframe brokers "no broker" is no longer one fact about the run.
+    #[test]
+    fn a_slice_only_url_answers_the_row_of_the_airframe_that_named_it() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+name = "primary"
+backend = "sim"
+
+[radio.sim]
+medium = "mqtt-view-test"
+node = 0
+
+[slot]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mqtt]
+enabled = true
+
+[mqtt.meshcore]
+url = "mqtt://mc-broker:1884"
+"#,
+        )
+        .expect("the test config parses");
+        let mc = bus_view_off(&cfg.mqtt, &cfg, false, Air::Meshcore);
+        assert_eq!(mc.broker.as_deref(), Some("mc-broker:1884"));
+        let mt = bus_view_off(&cfg.mqtt, &cfg, false, Air::Meshtastic);
+        assert_eq!(
+            mt.broker, None,
+            "Meshtastic names no broker, of its own or shared"
+        );
+        assert!(
+            mt.note
+                .as_deref()
+                .is_some_and(|n| n.contains("no broker url")
+                    && n.contains("[mqtt.meshtastic] url")
+                    && n.contains("[mqtt] url")),
+            "the row names both keys that could answer for it: {:?}",
+            mt.note
+        );
+    }
+
+    /// Two airframes, two brokers, end to end through [`start`]: each session
+    /// dials the url its own slice names — proven by each stub's socket seeing
+    /// the CONNACK — each row answers its own broker, and a clean stop leaves
+    /// both with their goodbye. One session's broker being unreachable would be
+    /// that session's row; the other still publishes, which is the whole point
+    /// of per-airframe brokers.
+    #[test]
+    fn each_airframe_dials_the_broker_its_own_slice_names() {
+        let l_mt = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let p_mt = l_mt.local_addr().expect("its address").port();
+        let l_mc = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let p_mc = l_mc.local_addr().expect("its address").port();
+        let mt_broker = stub_broker(l_mt);
+        let mc_broker = stub_broker(l_mc);
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+name = "primary"
+backend = "sim"
+
+[radio.sim]
+medium = "mqtt-split-test"
+node = 0
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:{p_mt}"
+
+[mqtt.meshcore]
+url = "mqtt://127.0.0.1:{p_mc}"
+"#
+        ))
+        .expect("the test config parses");
+
+        let shared = Arc::new(Shared::new("primary", Vec::new()));
+        let stop = Stop::default();
+        let publisher = crate::mqtt::start(&cfg, shared.clone(), stop.clone())
+            .expect("a start that resolves both brokers")
+            .expect("a publisher: both airs have a broker");
+
+        // `connected` is only ever set through a CONNACK on that session's own
+        // socket, so both rows being up is the proof each stub was dialled.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mt = shared.bus(crate::server::BusAir::Meshtastic);
+            let mc = shared.bus(crate::server::BusAir::Meshcore);
+            if mt.connected && mc.connected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the two sessions did not connect: mt={mt:?} mc={mc:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            shared
+                .bus(crate::server::BusAir::Meshtastic)
+                .broker
+                .as_deref(),
+            Some(format!("127.0.0.1:{p_mt}").as_str()),
+            "the Meshtastic row names the table's broker"
+        );
+        assert_eq!(
+            shared
+                .bus(crate::server::BusAir::Meshcore)
+                .broker
+                .as_deref(),
+            Some(format!("127.0.0.1:{p_mc}").as_str()),
+            "the MeshCore row names its slice's broker"
+        );
+
+        stop.request();
+        assert!(publisher.finish(GOODBYE_GRACE), "both goodbyes landed");
+        // Each stub ended on its own DISCONNECT — the right socket, not a
+        // cross-wired one: a session that dialled the other port would have
+        // left this stub waiting.
+        assert!(mt_broker.join().expect("the mt stub").saw_disconnect);
+        assert!(mc_broker.join().expect("the mc stub").saw_disconnect);
+    }
+
     fn mqtt(url: &str) -> Mqtt {
         Mqtt {
             enabled: true,
@@ -1669,6 +1852,7 @@ cr = 5
         let fw = |encryption: bool, gateway: Option<&str>| {
             let cfg = Mqtt {
                 meshtastic: crate::config::MqttMeshtastic {
+                    broker: Default::default(),
                     encryption,
                     air: crate::config::MqttAir {
                         topic_root: "shape".into(),
@@ -1803,6 +1987,7 @@ cr = 5
                         topic_root: "shape".into(),
                         client_id: None,
                     },
+                    ..Default::default()
                 },
                 ..mqtt(&format!("127.0.0.1:{port}"))
             };
@@ -2064,6 +2249,7 @@ cr = 5
                     topic_root: "gbye".into(),
                     client_id: None,
                 },
+                ..Default::default()
             },
             ..mqtt(&format!("127.0.0.1:{port}"))
         };

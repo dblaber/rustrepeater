@@ -22,9 +22,20 @@
 //! (`msh/<region>/2/e/<channel>/!<gateway>`, binary `ServiceEnvelope`),
 //! MeshCore's is this project's own JSON rows under `rustrepeater/meshcore`.
 //! So the body's per-airframe keys are **objects** (`"meshtastic": {...}`) and
-//! the shared keys (`url`, `qos`, `password`, …) sit at the top. `topic_root` and
+//! the shared keys (`qos`, `plaintext`, …) sit at the top. `topic_root` and
 //! `client_id` without an airframe name are refused with a 400 naming the two
 //! slices, rather than silently written into one of them.
+//!
+//! Each slice may also name **its own broker**: `url`, `username`, `password`
+//! and `password_env` inside `"meshtastic"`/`"meshcore"` override `[mqtt]`'s
+//! for that protocol's session alone, so one protocol can publish to a LAN
+//! gateway while the other publishes elsewhere. The credential rule is
+//! shadowing: a slice that holds a `password` or a `password_env` resolves its
+//! credential from those two keys alone; `url` and `username` fall back field
+//! by field. The table's two credential rules the slice gets too — the silent
+//! dead-`password_env` removal and the unset-variable refusal — because a dead
+//! name behind a new password is the same dead button whichever broker it
+//! pointed at.
 //!
 //! ## What this route does not do
 //!
@@ -59,14 +70,15 @@
 //! * non-empty → written.
 //!
 //! `password_env` still wins over it while its variable is set
-//! ([`Mqtt::resolve_password`]), and a write that lands behind a set variable says
-//! so. A password written behind a variable that is **not** in this daemon's
-//! environment removes the name in the same write and says so in `warnings`: the
-//! name would keep outranking the value at every startup, and a `restart_required`
-//! for a credential the run never reads is the dead button with a green
-//! checkmark. The fallback itself ([`Mqtt::resolve_password`] using a stored
-//! password when the variable is unset, and saying so at startup) is for files
-//! that already hold the combination; the route does not write one.
+//! ([`Mqtt::resolve_password`]). A password written behind a variable that is
+//! **not** in this daemon's environment removes the name in the same write,
+//! and says nothing: the name would keep outranking the value at every
+//! startup, and a `restart_required` for a credential the run never reads is
+//! the dead button with a green checkmark — but the card's own state line and
+//! the file are the receipt of the removal. The fallback itself
+//! ([`Mqtt::resolve_password`] using a stored password when the variable is
+//! unset, and saying so at startup) is for files that already hold the
+//! combination; the route does not write one.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -85,7 +97,9 @@ use crate::config::{node_id_form, Air, Config, Mqtt};
 use crate::web::{advert_api, channels_api, config_api, slots_api, Api};
 
 /// The `[mqtt]` keys this route may move, and only these. Shared keys sit at the
-/// top; the two airframes carry their own slice of root and client id.
+/// top; the two airframes carry their own slice — root, client id, and (since
+/// the per-airframe broker landed) the broker connection keys that override the
+/// table's for that protocol's session alone.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
@@ -127,11 +141,28 @@ struct Body {
     format: Option<String>,
 }
 
-/// One airframe's slice of the body: the two keys its `[mqtt.<air>]` table may
-/// move, plus Meshtastic's own two.
+/// One airframe's slice of the body: the keys its `[mqtt.<air>]` table may
+/// move — its own broker connection (so one protocol can dial a broker of its
+/// own), its root and client id, plus Meshtastic's own two.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AirBody {
+    /// This airframe's broker URL, overriding `[mqtt] url` for its session
+    /// alone. Same normalization and refusals as the top-level `url`; `""`
+    /// removes it and the airframe inherits the shared broker.
+    #[serde(default)]
+    url: Option<String>,
+    /// This airframe's broker user. `""` removes it.
+    #[serde(default)]
+    username: Option<String>,
+    /// This airframe's broker password — write-only, like the table's. `""`
+    /// removes it. Naming it (or `password_env`) gives the airframe its own
+    /// credential chain: the table's pair no longer reaches this session.
+    #[serde(default)]
+    password: Option<String>,
+    /// This airframe's credential environment variable name. `""` removes it.
+    #[serde(default)]
+    password_env: Option<String>,
     #[serde(default)]
     topic_root: Option<String>,
     #[serde(default)]
@@ -182,7 +213,8 @@ pub async fn post_mqtt(
                     "body must be JSON carrying any of \"enabled\", \"url\", \"username\", \
                      \"password\", \"password_env\", \"qos\", \"keepalive_s\", \
                      \"status_interval_s\", \"metrics_interval_s\", \"plaintext\", and the \
-                     per-airframe objects \"meshtastic\"/\"meshcore\" (each: \"topic_root\", \
+                     per-airframe objects \"meshtastic\"/\"meshcore\" (each: \"url\", \
+                     \"username\", \"password\", \"password_env\", \"topic_root\", \
                      \"client_id\", and for meshtastic only \"encryption\", \"gateway_id\"): \
                      {e}"
                 ),
@@ -195,7 +227,20 @@ pub async fn post_mqtt(
     // readable by anyone on the path, and it runs before anything reads or
     // writes the file. A body with no secret stays ungated — `key_edits` exists
     // to keep a credential off a cleartext link, and a topic root has none.
-    if req.password.as_deref().is_some_and(|pw| !pw.is_empty()) {
+    // An airframe's own `password` is the same secret as the table's, just
+    // aimed at a broker of its own, so it is gated the same way.
+    let carries_password = req.password.as_deref().is_some_and(|pw| !pw.is_empty())
+        || req
+            .meshtastic
+            .as_ref()
+            .and_then(|a| a.password.as_deref())
+            .is_some_and(|pw| !pw.is_empty())
+        || req
+            .meshcore
+            .as_ref()
+            .and_then(|a| a.password.as_deref())
+            .is_some_and(|pw| !pw.is_empty());
+    if carries_password {
         if let Some(refused) =
             channels_api::peer_gate(&api, peer.map(|Extension(ci)| ci), "broker password")
         {
@@ -383,29 +428,49 @@ fn finish(api: &Api, cfg: &Config, got: Finish<'_>) -> Response {
 /// beside each row, so the note that once pasted it in twice (both airs share one
 /// unset `password_env`) only doubled the wall of text under the checkmark.
 fn note_after_write(api: &Api, cfg: &Config) -> String {
-    let mut publishing: Vec<&'static str> = Vec::new();
+    let mut publishing: Vec<(&'static str, Option<String>)> = Vec::new();
     let mut asked: Vec<&'static str> = Vec::new();
-    let mut broker: Option<String> = None;
     for air in Air::ALL {
         let now = api.shared.bus(air.as_bus_air());
         if !now.configured {
             continue;
         }
         if now.connected {
-            publishing.push(air.as_str());
-            if broker.is_none() {
-                broker = now.broker;
-            }
+            publishing.push((air.as_str(), now.broker));
         } else {
             asked.push(air.as_str());
         }
     }
     let mut note = if !publishing.is_empty() {
-        format!(
-            "restart to apply — this run publishes {}{}",
-            publishing.join(" + "),
-            broker.map(|b| format!(" to {b}")).unwrap_or_default()
-        )
+        // Two airframes may now dial two different brokers, and "publishes X + Y
+        // to B" would be a lie about one of them: name each airframe's broker
+        // when they are not all the same one.
+        let one = publishing
+            .iter()
+            .all(|(_, b)| *b == publishing[0].1)
+            .then(|| publishing[0].1.clone())
+            .flatten();
+        match one {
+            Some(b) => format!(
+                "restart to apply — this run publishes {} to {b}",
+                publishing
+                    .iter()
+                    .map(|(air, _)| *air)
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            ),
+            None => format!(
+                "restart to apply — this run publishes {}",
+                publishing
+                    .iter()
+                    .map(|(air, b)| match b {
+                        Some(b) => format!("{air} to {b}"),
+                        None => (*air).to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            ),
+        }
     } else if !asked.is_empty() {
         format!(
             "restart to apply — this run asked for a {} bus and has none",
@@ -463,13 +528,6 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
             Some(u) => set("url", Tv::from(u)),
             None => {
                 removals.insert("url");
-                if file("url").is_some() {
-                    warnings.push(
-                        "the broker url was removed: with no url this run publishes nothing, \
-                         whether or not enabled is still true"
-                            .into(),
-                    );
-                }
             }
         }
     }
@@ -484,13 +542,6 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
     if let Some(pw) = req.password.as_deref() {
         if pw.is_empty() {
             removals.insert("password");
-            if file("password").is_some() {
-                warnings.push(
-                    "the stored broker password was removed; if the broker needs one, set \
-                     `password` or `password_env` again"
-                        .into(),
-                );
-            }
         } else {
             set("password", Tv::from(pw.to_string()));
         }
@@ -530,13 +581,6 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
                 u16::MAX
             ));
         }
-        if v == 0 {
-            warnings.push(
-                "keepalive_s = 0 asks the broker not to expect a PINGREQ and this client then \
-                 sends none; some managed brokers require 30–120"
-                    .into(),
-            );
-        }
         set("keepalive_s", Tv::from(v));
     }
     if let Some(v) = req.status_interval_s {
@@ -553,24 +597,10 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
         if v < 0 {
             return Err("metrics_interval_s is seconds and cannot be negative".into());
         }
-        if v == 0 {
-            warnings.push(
-                "metrics_interval_s = 0 turns the metrics topic off: /api/metrics on this host \
-                 is unaffected and keeps answering from the same counters"
-                    .into(),
-            );
-        }
         set("metrics_interval_s", Tv::from(v));
     }
     if let Some(v) = req.plaintext {
         set("plaintext", Tv::from(v));
-        if v {
-            warnings.push(
-                "plaintext = true puts decoded MeshCore text on a topic any host that can reach \
-                 the broker can subscribe to"
-                    .into(),
-            );
-        }
     }
 
     // The two airframes' slices.
@@ -601,41 +631,63 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
 
     // `enabled = true` with nothing to connect to is the one mistake that produces a
     // run that looks healthy and publishes nothing, so it is refused here by name
-    // rather than left to `validate`'s table-wide sentence.
+    // rather than left to `validate`'s table-wide sentence. An airframe's own url
+    // is a broker url too: a file that names one for MeshCore only is not "enabled
+    // with nothing to connect to" — the Meshtastic session then inherits nothing
+    // and answers its own row saying so, which `mqtt::start` says out loud.
     let enabled_after = req.enabled.unwrap_or_else(|| file_bool(base, "enabled"));
     let url_after = match req.url.as_deref() {
         Some(v) => normalize_url(v).map(|u| u.is_some())?,
         None => file("url").is_some(),
     };
-    if enabled_after && !url_after {
+    // A slice's url, read two tables down — `file_value` takes one level.
+    let file_slice_url = |air: &str| -> bool {
+        base.parse::<DocumentMut>()
+            .ok()
+            .and_then(|doc| {
+                let url = doc
+                    .get("mqtt")?
+                    .as_table_like()?
+                    .get(air)?
+                    .as_table_like()?
+                    .get("url")?
+                    .as_str()?;
+                Some(!url.trim().is_empty())
+            })
+            .unwrap_or(false)
+    };
+    let slice_url_after = |air: &str, body: &Option<AirBody>| -> Result<bool, String> {
+        match body.as_ref().and_then(|b| b.url.as_deref()) {
+            // `plan_air` has already normalized and refused this same value,
+            // so the error arm is for the shape the refusal above never saw.
+            Some(v) => Ok(normalize_url(v)?.is_some()),
+            None => Ok(file_slice_url(air)),
+        }
+    };
+    let mt_url = slice_url_after("meshtastic", &req.meshtastic)?;
+    let mc_url = slice_url_after("meshcore", &req.meshcore)?;
+    if enabled_after && !url_after && !mt_url && !mc_url {
         return Err(
-            "the file would be enabled with no broker url: name one (`url = \
-             \"mqtt://127.0.0.1:1883\"`) or send \"enabled\": false"
+            "the file would be enabled with no broker url: name the shared one (`url = \
+             \"mqtt://127.0.0.1:1883\"`), an airframe's own (`\"meshtastic\": {\"url\": …}` / \
+             `\"meshcore\": {\"url\": …}`), or send \"enabled\": false"
                 .into(),
         );
     }
 
-    // The precedence that surprises people, said once rather than debugged.
-    //
-    // First the removal rule: a password written in this body behind a
-    // `password_env` the file already names, whose variable is **not** in this
-    // daemon's environment. The name outranks the value at every startup, so
-    // leaving it would answer `restart_required` for a credential the run never
-    // reads — a dead button with a green checkmark — and the route removes it in
-    // the same write, through the one write path, with a warning naming both
-    // facts. A body that sets or removes the name itself is the operator's own
-    // decision and is not touched here; when the variable *is* set the name stays
-    // (it is the preferred mechanism) and the warning below says the file's value
-    // will not be used.
+    // A password written behind a `password_env` whose variable is **not** in
+    // this daemon's environment: the name outranks the value at every startup,
+    // so leaving it would answer `restart_required` for a credential the run
+    // never reads. The route removes the dead name in the same write, through
+    // the one write path, and says nothing — the card's own state line and the
+    // file are the receipt. A body that sets or removes the name itself is the
+    // operator's own decision and is not touched here; when the variable *is*
+    // set the name stays (it is the preferred mechanism).
     let pw_written = req.password.as_deref().is_some_and(|pw| !pw.is_empty());
     if pw_written && req.password_env.is_none() {
         if let Some(env) = file("password_env") {
             if std::env::var_os(&env).is_none() {
                 removals.insert("password_env");
-                warnings.push(format!(
-                    "password_env = {env:?} removed: it outranks the password you just set \
-                     and is not in this environment"
-                ));
             }
         }
     }
@@ -650,29 +702,19 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
         None if removals.contains("password") => None,
         None => file("password"),
     };
-    // The merged credential state, in the shapes an operator can act on: the
-    // variable set (it wins, the file's value is ignored), named and unset with a
-    // password stored (the run falls back to it and says so at startup), or named
-    // and unset with nothing stored (a refusal, and only when this body is what
-    // named the variable — a file that already holds that state is the startup
-    // refusal's business, not every unrelated edit's).
+    // The one merged shape that is refused rather than written: the body names
+    // a variable that is not in this daemon's environment and no password is
+    // stored, so the publisher would refuse at startup rather than connect
+    // anonymously. Only when this body is what named the variable — a file that
+    // already holds that state is the startup refusal's business, not every
+    // unrelated edit's.
     if let Some(env) = &env_after {
-        if std::env::var_os(env).is_some() {
-            if pw_after.is_some() {
-                warnings.push(format!(
-                    "{env} is set in this daemon's environment and `password_env` wins over \
-                     `password`: the password in the file will not be used"
-                ));
-            }
-        } else if pw_after.is_some() {
-            warnings.push(format!(
-                "{env} is not in this daemon's environment: the run uses the file's stored \
-                 [mqtt] password and says so at startup"
-            ));
-        } else if req
-            .password_env
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty())
+        if std::env::var_os(env).is_none()
+            && pw_after.is_none()
+            && req
+                .password_env
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
         {
             return Err(format!(
                 "{env} is not in this daemon's environment and no [mqtt] password is stored: \
@@ -690,7 +732,7 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
                                      // splitting them apart would split one plan.
 fn plan_air(
     api: &Api,
-    _base: &str,
+    base: &str,
     name: &'static str,
     air: Air,
     body: &AirBody,
@@ -698,8 +740,23 @@ fn plan_air(
     removals: &mut BTreeSet<&'static str>,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    // `_base` is the file's text, kept as the base of the rewrite; these edits go
-    // through `air_edits`, so nothing here reads it back.
+    // `base` is the file's text: the edits go through `air_edits`, but the
+    // credential rules below read what the file already holds for *this*
+    // airframe, because the merged answer is what an operator needs to hear.
+    // (A nested read — `file_value` takes one table level, and the slice's keys
+    // are two down from the document root.)
+    let file_value_in = |key: &str| -> Option<String> {
+        let doc = base.parse::<DocumentMut>().ok()?;
+        doc.get("mqtt")?
+            .as_table_like()?
+            .get(name)?
+            .as_table_like()?
+            .get(key)?
+            .as_str()
+            .map(str::to_string)
+    };
+    let file_pw = file_value_in("password");
+    let file_env = file_value_in("password_env");
     let mut set = |key: &'static str, value: Tv| {
         air_edits.push(AirEdit {
             air: name,
@@ -708,35 +765,108 @@ fn plan_air(
         });
     };
 
+    // The broker this airframe dials, when it dials one of its own. Same
+    // normalization and refusals as the table's `url`: a bare `host` becomes
+    // `mqtt://host:1883`, TLS and credentials-in-the-authority are refused,
+    // and `""` removes the key so the airframe inherits `[mqtt] url`.
+    if let Some(url) = body.url.as_deref() {
+        match normalize_url(url)? {
+            Some(u) => set("url", Tv::from(u)),
+            None => {
+                removals_air(removals, name, "url");
+            }
+        }
+    }
+    if let Some(username) = body.username.as_deref() {
+        let username = username.trim();
+        if username.is_empty() {
+            removals_air(removals, name, "username");
+        } else {
+            set("username", Tv::from(username.to_string()));
+        }
+    }
+    if let Some(pw) = body.password.as_deref() {
+        if pw.is_empty() {
+            removals_air(removals, name, "password");
+        } else {
+            set("password", Tv::from(pw.to_string()));
+        }
+    }
+    if let Some(env) = body.password_env.as_deref() {
+        // A variable *name*, not a secret — the same exemption the table's
+        // `password_env` gets, for the same reason (fact 42 prints the name).
+        let env = env.trim();
+        if env.is_empty() {
+            removals_air(removals, name, "password_env");
+        } else if !is_env_name(env) {
+            return Err(format!(
+                "[mqtt.{name}] password_env names an environment variable, so it must be a \
+                 shell name: `{env}` is not one"
+            ));
+        } else {
+            set("password_env", Tv::from(env.to_string()));
+        }
+    }
+
+    // This airframe's credential chain, merged with the file's. The one rule
+    // it shares with the table's chain is the removal: a password written in
+    // this body behind a slice `password_env` whose variable is **not** in this
+    // daemon's environment — the name outranks the value at every startup, so
+    // leaving it would answer `restart_required` for a credential the run never
+    // reads. The route removes the dead name in the same write and says nothing,
+    // as the table's does: the card's own state line and the file are the
+    // receipt. A body that sets or removes the name itself is the operator's own
+    // decision and is not touched here.
+    let pw_written = body.password.as_deref().is_some_and(|pw| !pw.is_empty());
+    if pw_written && body.password_env.is_none() {
+        if let Some(env) = &file_env {
+            if std::env::var_os(env).is_none() {
+                removals_air(removals, name, "password_env");
+            }
+        }
+    }
+    // The one merged shape that is refused rather than written, per airframe:
+    // the body names a variable that is not in this daemon's environment and
+    // the slice stores no password, so the publisher would refuse at startup
+    // rather than connect anonymously. Only when this body is what named the
+    // variable, and only when the slice holds a chain of its own — an
+    // all-absent slice resolves the table's chain, which `plan` refuses there.
+    let env_after = match body.password_env.as_deref() {
+        Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
+        // `""` removes the name — the operator's own decision, so nothing
+        // below re-adds or refuses it.
+        Some(_) => None,
+        None => file_env,
+    };
+    let pw_after = match body.password.as_deref() {
+        Some(v) if !v.is_empty() => Some(v.to_string()),
+        Some(_) => None,
+        None => file_pw,
+    };
+    if let Some(env) = &env_after {
+        if std::env::var_os(env).is_none()
+            && pw_after.is_none()
+            && body
+                .password_env
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Err(format!(
+                "[mqtt.{name}] password_env = {env:?} is not in this daemon's environment and \
+                 [mqtt.{name}] holds no password: the publisher refuses rather than connecting \
+                 anonymously. Export {env} before the restart, or set the broker password on \
+                 the config screen."
+            ));
+        }
+    }
+
     if let Some(root) = body.topic_root.as_deref() {
         let root = root.trim().trim_matches('/');
         if root.is_empty() {
-            let default = air.slice(&Mqtt::default()).topic_root.clone();
             removals_air(removals, name, "topic_root");
-            warnings.push(format!(
-                "[mqtt.{name}] topic_root falls back to the default {default:?} — that is the \
-                 first level of every topic this airframe publishes"
-            ));
         } else {
             check_root(root)?;
             set("topic_root", Tv::from(root.to_string()));
-            // Firmware's own root is `msh/<country>/<region | en|de>`; anything else
-            // is a legal topic and simply not what a Meshtastic client subscribes to,
-            // so it is a sentence and not a refusal. MeshCore's default is not under
-            // `msh/` on purpose — its rows are this project's own.
-            if air == Air::Meshtastic && !root.starts_with("msh/") {
-                warnings.push(format!(
-                    "[mqtt.meshtastic] topic_root {root:?} is not under `msh/`: a Meshtastic app \
-                     or meshmonitor will not find these frames. `msh/rustrepeater/NY` is the \
-                     staging root this project uses while its traffic is being checked."
-                ));
-            } else if air == Air::Meshtastic && root.split('/').count() != 3 {
-                warnings.push(format!(
-                    "[mqtt.meshtastic] {root:?} is not the three levels firmware uses \
-                     (`msh/<country>/<region | en|de>`), so a subscriber that counts levels \
-                     will read the last one as a region"
-                ));
-            }
         }
     }
     if let Some(id) = body.client_id.as_deref() {
@@ -767,15 +897,6 @@ fn plan_air(
     if air == Air::Meshtastic {
         if let Some(v) = body.encryption {
             set("encryption", Tv::from(v));
-            if !v {
-                warnings.push(
-                    "[mqtt.meshtastic] encryption = false uplinks only frames this radio \
-                     already decrypted — the `decoded` variant, as firmware's own \
-                     `encryption_enabled = false` does. Frames we cannot read publish nothing \
-                     either way, and are counted as skips."
-                        .into(),
-                );
-            }
         }
         if let Some(id) = body.gateway_id.as_deref() {
             let Some(node) = node_id_form(id) else {
@@ -805,10 +926,18 @@ fn plan_air(
 /// `client_id` without one erasing the other's.
 fn removals_air(removals: &mut BTreeSet<&'static str>, air: &'static str, key: &'static str) {
     match (air, key) {
+        ("meshtastic", "url") => removals.insert("mqtt.meshtastic.url"),
+        ("meshtastic", "username") => removals.insert("mqtt.meshtastic.username"),
+        ("meshtastic", "password") => removals.insert("mqtt.meshtastic.password"),
+        ("meshtastic", "password_env") => removals.insert("mqtt.meshtastic.password_env"),
         ("meshtastic", "topic_root") => removals.insert("mqtt.meshtastic.air.topic_root"),
         ("meshtastic", "client_id") => removals.insert("mqtt.meshtastic.air.client_id"),
         ("meshtastic", "encryption") => removals.insert("mqtt.meshtastic.encryption"),
         ("meshtastic", "gateway_id") => removals.insert("mqtt.meshtastic.gateway_id"),
+        ("meshcore", "url") => removals.insert("mqtt.meshcore.url"),
+        ("meshcore", "username") => removals.insert("mqtt.meshcore.username"),
+        ("meshcore", "password") => removals.insert("mqtt.meshcore.password"),
+        ("meshcore", "password_env") => removals.insert("mqtt.meshcore.password_env"),
         ("meshcore", "topic_root") => removals.insert("mqtt.meshcore.air.topic_root"),
         ("meshcore", "client_id") => removals.insert("mqtt.meshcore.air.client_id"),
         _ => unreachable!("the airframes carry exactly these keys"),
@@ -1044,15 +1173,20 @@ fn rewrite(
 
 /// The `[mqtt]` table as the file has it, for the editor to read back.
 ///
-/// Two keys are not answered as text. `password` is answered as `{set, len}` — the
-/// fact that a credential exists and how big it is, never the value — because no
-/// endpoint here serves secrets. `url` goes through the same userinfo-stripping
-/// helper the run log uses, so a file that still has the old `mqtt://user:pw@host`
-/// shape cannot print a password into a browser.
+/// Two keys are not answered as text — **at the table's level and inside each
+/// airframe's slice alike**. `password` is answered as `{set, len}` — the fact
+/// that a credential exists and how big it is, never the value — because no
+/// endpoint here serves secrets. `url` goes through the same parse (and the
+/// same userinfo-stripping helper the run log uses), so neither the table's nor
+/// a slice's url can print a password into a browser: a url that cannot be
+/// parsed is answered as `{unparseable: true}`, the shape a credential-in-the-
+/// authority url lands in.
 ///
-/// The two airframe slices are answered as nested objects, so an editor can render
-/// `mqtt_file.meshtastic.topic_root` and `mqtt_file.meshcore.topic_root` without
-/// re-deriving where each key lives.
+/// The two airframe slices are answered as nested objects, so an editor can
+/// render `mqtt_file.meshtastic.topic_root` and `mqtt_file.meshcore.url`
+/// without re-deriving where each key lives. A slice's `url` is answered only
+/// when the slice **names its own** broker: absent means the airframe inherits
+/// `[mqtt] url`, which the editor shows as the shared broker it is.
 ///
 /// `GET /api/config` and `/api/config/effective` answer this as `mqtt_file`, so an
 /// editor can render the broker the file names without a POST.
@@ -1100,6 +1234,29 @@ pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
                         let Some(value) = kv.as_value() else {
                             continue;
                         };
+                        let key = key.to_string();
+                        // The slice's own credential: presence and length,
+                        // never the value — the same rule the table's follows.
+                        if key.eq_ignore_ascii_case("password") {
+                            continue;
+                        }
+                        // The slice's own broker, parsed through the same
+                        // helper the run dials with. Absent is the answer for
+                        // a slice that names none: it inherits `[mqtt] url`.
+                        if key.eq_ignore_ascii_case("url") {
+                            match mqtt.own_broker(air) {
+                                Ok(b) => {
+                                    slice.insert(
+                                        key,
+                                        json!(format!("mqtt://{}:{}", b.host, b.port)),
+                                    );
+                                }
+                                Err(_) => {
+                                    slice.insert(key, json!({ "unparseable": true }));
+                                }
+                            }
+                            continue;
+                        }
                         let shown = match value {
                             Tv::String(s) => Value::String(s.value().to_string()),
                             Tv::Integer(i) => json!(i.value()),
@@ -1107,7 +1264,7 @@ pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
                             Tv::Boolean(b) => json!(b.value()),
                             other => json!(other.to_string()),
                         };
-                        slice.insert(key.to_string(), shown);
+                        slice.insert(key, shown);
                     }
                     // `topic_root` and `client_id` live one level down, in the
                     // `[mqtt.<air>.air]` sub-table (`MqttAir`); the editor answers
@@ -1135,6 +1292,21 @@ pub(crate) fn mqtt_view(text: &str, mqtt: &Mqtt) -> Value {
                 slice
                     .entry("topic_root".to_string())
                     .or_insert_with(|| Value::String(air.slice(&defaults).topic_root.clone()));
+                // The stored credential's presence and length, per airframe —
+                // `null` for the one the file does not hold, which is also the
+                // answer for a slice that inherits the table's.
+                slice.insert(
+                    "password".into(),
+                    match mqtt.air_password(air) {
+                        Some(pw) => {
+                            let mut m = serde_json::Map::new();
+                            m.insert("set".into(), json!(true));
+                            m.insert("len".into(), json!(pw.len()));
+                            Value::Object(m)
+                        }
+                        None => Value::Null,
+                    },
+                );
                 out.insert(name.into(), Value::Object(slice));
             }
         }
@@ -1189,7 +1361,9 @@ fn bus_effective(cfg: &Config) -> Value {
                 gateway.clone().map(Value::String).unwrap_or(Value::Null),
             );
             if let (Some(broker), Some(gw)) = (
-                mqtt.broker().ok().map(|b| format!("{}:{}", b.host, b.port)),
+                mqtt.broker_for(air)
+                    .ok()
+                    .map(|b| format!("{}:{}", b.host, b.port)),
                 gateway.as_deref(),
             ) {
                 obj.insert("broker".into(), json!(broker));
@@ -1204,7 +1378,7 @@ fn bus_effective(cfg: &Config) -> Value {
             }
         }
         if obj.get("broker").is_none() {
-            if let Ok(b) = mqtt.broker() {
+            if let Ok(b) = mqtt.broker_for(air) {
                 obj.insert("broker".into(), json!(format!("{}:{}", b.host, b.port)));
             }
         }
@@ -1466,11 +1640,12 @@ admin_password = "fixture-password"
     /// environment does not carry; the body writes a password. After the write
     /// the file holds **the password and no name** — the combination that would
     /// otherwise answer `restart_required` for a credential the run never reads —
-    /// the warning names both facts, and the written text resolves to exactly
-    /// the submitted password with no environment set. That last assertion is
-    /// the one that makes the button honest.
+    /// and the written text resolves to exactly the submitted password with no
+    /// environment set. That last assertion is the one that makes the button
+    /// honest. The write says nothing about the removal: the card's own state
+    /// line and the file are the receipt.
     #[tokio::test]
-    async fn a_password_write_removes_the_dead_password_env_and_says_so() {
+    async fn a_password_write_removes_the_dead_password_env() {
         assert!(
             std::env::var_os("RR_MQTT_PW_PIN_UNSET").is_none(),
             "the fixture's variable must not exist for this test to mean anything"
@@ -1499,13 +1674,6 @@ admin_password = "fixture-password"
         assert!(
             written.contains(&format!("password = \"{secret}\"")),
             "the password must be the file's: {written}"
-        );
-        let warnings = warnings_of(&v);
-        assert!(
-            warnings.iter().any(|w| w.contains("RR_MQTT_PW_PIN_UNSET")
-                && w.contains("removed")
-                && w.contains("outranks")),
-            "the warning names both facts: {warnings:?}"
         );
 
         // The answer carries no credential: not the value in `new_toml` or the
@@ -1626,10 +1794,10 @@ admin_password = "fixture-password"
     // ---------------------------------------------------------------------
 
     /// A body that names an unset variable behind a stored password is honest:
-    /// the run falls back to the file's password and says so at startup, so the
-    /// write proceeds with a warning instead of a refusal.
+    /// the run falls back to the file's password, so the write proceeds instead
+    /// of being refused — and says nothing about it.
     #[tokio::test]
-    async fn naming_an_unset_variable_behind_a_stored_password_warns_and_writes() {
+    async fn naming_an_unset_variable_behind_a_stored_password_writes() {
         let run = Run::new(WITH_PW);
         let (status, v, _) = post(
             run.api(),
@@ -1645,11 +1813,10 @@ admin_password = "fixture-password"
             "the name the operator asked for is what got written"
         );
         assert!(
-            warnings_of(&v)
+            !warnings_of(&v)
                 .iter()
-                .any(|w| w.contains("RR_MQTT_PW_FALLBACK_UNSET")
-                    && w.contains("not in this daemon's environment")),
-            "and the fallback is said: {:?}",
+                .any(|w| w.contains("RR_MQTT_PW_FALLBACK_UNSET")),
+            "the write says nothing about the fallback: {:?}",
             warnings_of(&v)
         );
     }
@@ -1702,5 +1869,190 @@ admin_password = "fixture-password"
         assert_eq!(v["data"]["changed"], true);
         assert_eq!(v["data"]["restart_required"], true);
         assert!(!v["data"]["written"].is_null());
+    }
+
+    // ---------------------------------------------------------------------
+    // The per-airframe broker: a slice names its own, and the file's two
+    // credential rules (the dead-name removal, the unset refusal) the table's
+    // gets, the slice's gets too.
+    // ---------------------------------------------------------------------
+
+    /// A slice's own url is written where the slice reads it, answered back
+    /// parsed (never raw), and the file's `enabled` is not refused for lacking
+    /// a table url when a slice names one. Removing it (`""`) puts the airframe
+    /// back on the shared broker.
+    #[tokio::test]
+    async fn a_slice_names_its_own_broker_and_gives_it_back() {
+        let run = Run::new(WITH_PW);
+        let (status, v, raw) = post(
+            run.api(),
+            &serde_json::json!({ "meshcore": { "url": "mc-broker" } }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let written = run.text();
+        assert!(
+            written.contains("url = \"mqtt://mc-broker:1883\""),
+            "the bare host is normalised into the slice's table: {written}"
+        );
+        // The editor's half answers the slice's own broker, parsed — and the
+        // run's two previews answer the broker each session would dial.
+        assert_eq!(
+            v["data"]["mqtt_file"]["meshcore"]["url"],
+            "mqtt://mc-broker:1883"
+        );
+        assert_eq!(
+            v["data"]["effective"]["meshcore"]["broker"],
+            "mc-broker:1883"
+        );
+        assert_eq!(
+            v["data"]["effective"]["meshtastic"]["broker"], "127.0.0.1:1883",
+            "the table's url still answers for Meshtastic"
+        );
+        // A url with no credential in it crosses no secret: the stored password
+        // is not in the answer, and the slice's own (absent) password is a
+        // presence-and-length shape, never a value.
+        assert!(
+            !raw.contains("already-stored"),
+            "the answer carries the file's password: {raw}"
+        );
+        assert!(v["data"]["mqtt_file"]["meshcore"]["password"].is_null());
+
+        // `""` removes it: the airframe inherits the shared broker again.
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "meshcore": { "url": "" } }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(
+            !run.text().contains("mc-broker"),
+            "the slice's url is gone: {}",
+            run.text()
+        );
+        assert_eq!(
+            v["data"]["effective"]["meshcore"]["broker"], "127.0.0.1:1883",
+            "and the airframe falls back to the table's broker"
+        );
+    }
+
+    /// A slice's credential is gated like the table's, written where the slice
+    /// reads it, never answered — and a slice `password_env` nobody exported
+    /// goes with the password that outranks it, in the same write.
+    #[tokio::test]
+    async fn a_slice_password_is_gated_write_only_and_drops_its_dead_env() {
+        // The gate first: a network peer may not write a broker password for
+        // any airframe, and a refused write leaves the file alone.
+        let run = Run::new(BASE);
+        let before = run.bytes();
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "meshcore": { "password": "over-the-wire" } }).to_string(),
+            remote(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["code"], "not_loopback");
+        assert_eq!(run.bytes(), before, "a refused peer writes nothing");
+
+        // The write, on a file whose slice names a variable nobody exported.
+        const DEAD_ENV: &str = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "mqtt-api-slice-env"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[relay]
+role = "client"
+
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+
+[mqtt.meshcore]
+url = "mqtt://127.0.0.1:1884"
+password_env = "RR_MQTT_SLICE_ENV_UNSET"
+
+[web]
+listen = "127.0.0.1:0"
+"#;
+        assert!(
+            std::env::var_os("RR_MQTT_SLICE_ENV_UNSET").is_none(),
+            "the fixture's variable must not exist for this test to mean anything"
+        );
+        let run = Run::new(DEAD_ENV);
+        let secret = "slice-secret-value";
+        let (status, v, raw) = post(
+            run.api(),
+            &serde_json::json!({ "meshcore": { "password": secret } }).to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let written = run.text();
+        assert!(
+            !written.contains("RR_MQTT_SLICE_ENV_UNSET"),
+            "the dead slice name must not survive the write: {written}"
+        );
+        assert!(
+            written.contains(&format!("password = \"{secret}\"")),
+            "the password is the slice's: {written}"
+        );
+        assert!(
+            !raw.contains(secret),
+            "the answer carries no credential: {raw}"
+        );
+        assert_eq!(v["data"]["mqtt_file"]["meshcore"]["password"]["set"], true);
+        // And the written file resolves to it: MeshCore connects with the
+        // slice's password, Meshtastic with the table's (anonymous here — the
+        // slice's chain does not leak into the other airframe).
+        let cfg: Config = toml::from_str(&written).expect("the written file parses");
+        assert_eq!(
+            cfg.mqtt
+                .resolve_password_for(Air::Meshcore)
+                .unwrap()
+                .as_deref(),
+            Some(secret)
+        );
+        assert_eq!(
+            cfg.mqtt.resolve_password_for(Air::Meshtastic).unwrap(),
+            None,
+            "the table's chain is untouched: anonymous for Meshtastic"
+        );
+    }
+
+    /// The slice's unset-variable refusal: a body that names a variable this
+    /// daemon does not carry, on a slice that stores no password, is refused —
+    /// the publisher would refuse at startup rather than connect anonymously,
+    /// and the route says so with the slice's key named.
+    #[tokio::test]
+    async fn a_slice_password_env_with_no_slice_password_is_refused() {
+        let run = Run::new(BASE);
+        let before = run.bytes();
+        let (status, v, _) = post(
+            run.api(),
+            &serde_json::json!({ "meshcore": { "password_env": "RR_MQTT_SLICE_REFUSE_UNSET" } })
+                .to_string(),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let err = v["error"].as_str().expect("a reason");
+        assert!(
+            err.contains("[mqtt.meshcore]") && err.contains("RR_MQTT_SLICE_REFUSE_UNSET"),
+            "the refusal names the slice's keys: {err}"
+        );
+        assert!(err.contains("Export"), "the first fix: {err}");
+        assert_eq!(run.bytes(), before, "a refusal writes nothing");
     }
 }

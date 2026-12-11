@@ -1,0 +1,80 @@
+# One radio, two brokers: `[mqtt] url` is the shared broker, and an airframe's
+# own `[mqtt.<air>] url` overrides it for that protocol's session alone — so
+# Meshtastic can publish to a LAN gateway (or a broker the Meshtastic apps
+# already subscribe to) while MeshCore publishes somewhere else. Copy this,
+# point the two urls at brokers you run, and serve it:
+#
+#   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.mqtt-split.toml
+#
+# The rule the table follows: `url` and `username` fall back to `[mqtt]`'s
+# field by field, but the credential **shadows** — a slice that names a
+# `password` or a `password_env` resolves its own chain alone, and the table's
+# pair never reaches that session. A slice with no broker url of its own
+# inherits the shared one; `enabled = true` needs a broker somewhere, not
+# everywhere, and an airframe with no slot simply publishes nothing.
+[device]
+name = "rustrepeater-split"
+# node_id = "0xDEADBEEF"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10
+
+[server]
+port = 7790
+
+[web]
+listen = "127.0.0.1:8080"
+
+# The shared broker: what the Meshtastic session dials when `[mqtt.meshtastic]`
+# names no url of its own — and what any airframe without a slice url inherits.
+[mqtt]
+enabled = true
+url = "mqtt://127.0.0.1:1883"
+# qos, keepalive_s, status_interval_s, metrics_interval_s and plaintext are
+# table-wide: both sessions share them. Only the connection is per airframe.
+# username = "meshdev"
+# password = "…"            # a secret: the file tightens to 0600, never served
+# password_env = "RR_MQTT_PASSWORD"
+
+# Meshtastic's session: firmware's `msh/<region>/2/e/…` contract. With no url
+# here it publishes to the broker above. Give it one to move it:
+# [mqtt.meshtastic]
+# url = "mqtt://gateway.lan:1883"
+
+# MeshCore's session: this project's own JSON rows, on a broker of its own.
+# Its credential chain is separate — `password`/`password_env` here replace
+# `[mqtt]`'s for this session alone.
+[mqtt.meshcore]
+url = "mqtt://127.0.0.1:1884"
+# password_env = "RR_MQTT_MC_PASSWORD"
+
+# The state file and the seen-cache: both sessions' cursors are per-session and
+# in-memory, so nothing here is per-broker.
+[state]
+path = "rustrepeater-split.json"
