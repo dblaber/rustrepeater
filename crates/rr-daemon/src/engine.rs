@@ -118,8 +118,21 @@ fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, timeout_ms: u32) 
 /// caller arms RX through the normal [`enter_rx`], because `CAD_RX`
 /// (`exit_mode 0x01`) leaves this clone in RX without the `0x88/0x11/0x0736`
 /// re-arm and never delivers a frame (AGENTS fact 35). An empty probe returns
-/// `false` in one CAD window; that is the whole scan cycle.
-fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Result<bool> {
+/// [`CadOutcome::Clear`] in one CAD window; that is the whole scan cycle.
+///
+/// `peak_adj` is the slot's learned detection-peak offset (see [`CadAdapt`]):
+/// the programmed detPeak is [`cad_det_peak`], the base `sf + 13` plus the
+/// offset. The scan loop passes what it has learned for `s`; the LBT probe
+/// passes 0, because yayrf's transmit path programs the base peak too
+/// (`apply` → `apply_with_peak(…, 0, …)`) and a listen-before-talk decision
+/// should keep the sensitivity it was measured with.
+fn cad_visit(
+    radio: &mut rr_radio::Radio,
+    rxen: u8,
+    s: &Slot,
+    symbols: u8,
+    peak_adj: u8,
+) -> Result<CadOutcome> {
     // The FEM must be in RX for the detector to see anything: RXEN is LOW
     // outside RX/TX by design (`open_radio` starts it low and only
     // `enter_rx` raises it), and a CAD run with the front end disabled
@@ -151,7 +164,7 @@ fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Re
         .enter_cad_from(
             CadStart::Current,
             code,
-            s.sf.saturating_add(13),
+            cad_det_peak(s.sf, peak_adj),
             10,
             0x00,
             0,
@@ -170,7 +183,232 @@ fn cad_visit(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, symbols: u8) -> Re
     if irq & IRQ_CAD_DONE == 0 {
         anyhow::bail!("CAD_DONE did not arrive within {budget:?}");
     }
-    Ok(irq & IRQ_CAD_DETECTED != 0)
+    Ok(if irq & IRQ_CAD_DETECTED != 0 {
+        CadOutcome::Hit
+    } else {
+        CadOutcome::Clear
+    })
+}
+
+/// What a CAD visit heard, as the scan loop's tally sees it. A probe that
+/// *errored* is deliberately not a variant: an `Err` from [`cad_visit`] is
+/// neither a probe nor a detection and the loop counts it in neither tally —
+/// a command that failed is not evidence of a clear channel (the same rule
+/// LBT applies to a CAD error), and fact 44's false-alarm floors are
+/// measurements of probes that *ran*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CadOutcome {
+    /// The CAD ran and heard nothing: the channel was clear.
+    Clear,
+    /// The CAD ran and latched `CadDetected`. Whether that was a frame is
+    /// decided by the probe window that follows (header or not), never here.
+    Hit,
+}
+
+/// The detPeak byte a CAD visit programs: the base `sf + 13` — AN1200.48's
+/// recommendation, yayrf's `det_peak`, and the offset fact 44 measured the
+/// survey's false-alarm floors at — plus the slot's learned adaptive offset.
+/// Saturating because the parameter is one byte: no valid SF comes near the
+/// ceiling (SF12 + 13 + 8 = 33), but a peak that cannot overflow is a peak
+/// that cannot wrap into deafness. At offset 0 this is exactly the byte every
+/// pre-adaptive run programmed, so measured air results stand.
+fn cad_det_peak(sf: u8, peak_adj: u8) -> u8 {
+    sf.saturating_add(13).saturating_add(peak_adj)
+}
+
+/// yayrf's adaptive detection-peak constants (`scanner.rs:36-51`), ported
+/// as-is. Why the adjustment exists, in yayrf's own words: false detections
+/// hold the radio for the 8-symbol receive timeout and stretch the scan
+/// cycle past the other slots' preambles; the base `sf + 13` was chosen on
+/// quiet public channels, where it caught strong packets that higher
+/// thresholds missed. Hence the capped raise and the six-quiet-windows
+/// fallback — a threshold only comes back down after a sustained quiet spell,
+/// and fact 44's floors (measured on air, per combo) say the base is already
+/// a compromise, not a setting to tune by ear.
+const CAD_STATS_WINDOW: Duration = Duration::from_secs(10);
+const PEAK_UP_PCT: u32 = 5;
+const PEAK_DOWN_PCT: u32 = 1;
+const PEAK_MAX: u8 = 8;
+/// Quiet windows in a row before the threshold steps back down.
+const PEAK_QUIET_WINDOWS: u8 = 6;
+
+/// The window's false-hit percentage, integer like yayrf's
+/// (`false_hits * 100 / cad_probes`): 5 % is not "> 5 %", and 1-in-100 is
+/// not "< 1 %". Clamped rather than wrapped: a tally that contradicts itself
+/// (more false hits than probes) must read as "very noisy", never as 0.
+fn false_hit_pct(cad_probes: u32, false_hits: u32) -> u32 {
+    u32::try_from(u64::from(false_hits) * 100 / u64::from(cad_probes)).unwrap_or(u32::MAX)
+}
+
+/// One step of the adaptive rule, kept pure so the constants and the
+/// direction can be tested without a radio (yayrf `maybe_stats`):
+///
+/// - false detections **> [`PEAK_UP_PCT`]** % of the window's CADs: one step
+///   up (capped at [`PEAK_MAX`]), quiet run cleared;
+/// - **< [`PEAK_DOWN_PCT`]** %: the quiet run counts, and after
+///   [`PEAK_QUIET_WINDOWS`] windows in a row one step down (floor 0), run
+///   cleared;
+/// - in between: the quiet run clears, the peak holds;
+/// - **no probes**: nothing moves at all — yayrf's `a.cad > 0` gate, and the
+///   reason an errored visit (counted in neither tally) cannot drift a
+///   threshold.
+///
+/// Returns `(peak, quiet, changed)`; `changed` is what the log line fires on.
+fn adapt_peak(peak: u8, quiet: u8, cad_probes: u32, false_hits: u32) -> (u8, u8, bool) {
+    if cad_probes == 0 {
+        return (peak, quiet, false);
+    }
+    let pct = false_hit_pct(cad_probes, false_hits);
+    if pct > PEAK_UP_PCT {
+        let new = if peak < PEAK_MAX { peak + 1 } else { peak };
+        (new, 0, new != peak)
+    } else if pct < PEAK_DOWN_PCT {
+        let quiet = quiet.saturating_add(1);
+        if peak > 0 && quiet >= PEAK_QUIET_WINDOWS {
+            (peak - 1, 0, true)
+        } else {
+            (peak, quiet, false)
+        }
+    } else {
+        (peak, 0, false)
+    }
+}
+
+/// One slot's adaptation for a closed statistics window, as the log line
+/// names it.
+struct PeakChange {
+    slot: usize,
+    probes: u32,
+    false_hits: u32,
+    pct: u32,
+    from: u8,
+    to: u8,
+}
+
+/// The scan loop's per-slot adaptive CAD state, ported from yayrf's
+/// `peak_adj`/`quiet` arrays and the accumulators behind them. **Run-local**:
+/// never written to `[state]`. The learned offset is a claim about this air
+/// under this plan — a config change (frequency, SF, the plan itself) is a
+/// restart, and a restarted run re-learns from the base `sf + 13` rather than
+/// inheriting a threshold measured on a different air. The plan is fixed for
+/// the loop's lifetime, so the state is built once at startup and reset on
+/// plan change exactly because a plan change *is* a new run.
+pub(crate) struct CadAdapt {
+    /// Learned detPeak offset per slot, 0..= [`PEAK_MAX`].
+    peak_adj: Vec<u8>,
+    /// Consecutive quiet windows per slot (yayrf's `quiet`).
+    quiet_windows: Vec<u8>,
+    /// CAD probes completed per slot in the current window. An errored visit
+    /// is not a probe (see [`CadOutcome`]).
+    cad_probes: Vec<u32>,
+    /// Detections per slot in the current window whose probe window closed
+    /// without a header — the cost the rule exists to bound.
+    false_hits: Vec<u32>,
+    /// When the current statistics window opened (yayrf's `window`). One
+    /// wall-clock window for the whole plan, like yayrf's; slots accumulate
+    /// into it independently.
+    window: Instant,
+}
+
+impl CadAdapt {
+    fn new(slots: usize) -> Self {
+        Self {
+            peak_adj: vec![0; slots],
+            quiet_windows: vec![0; slots],
+            cad_probes: vec![0; slots],
+            false_hits: vec![0; slots],
+            window: Instant::now(),
+        }
+    }
+
+    /// The offset [`cad_visit`] should program for `slot` right now.
+    fn peak_for(&self, slot: usize) -> u8 {
+        self.peak_adj.get(slot).copied().unwrap_or(0)
+    }
+
+    /// One CAD visit that **ran** on `slot`, clear or hit: the tally needs
+    /// probes, and whether a hit was false is decided by its window, never
+    /// here.
+    fn note_probe(&mut self, slot: usize) {
+        if let Some(v) = self.cad_probes.get_mut(slot) {
+            *v = v.saturating_add(1);
+        }
+    }
+
+    /// A detection on `slot` whose probe window closed with no header: the
+    /// radio was held for the window — yayrf's comment says it exactly —
+    /// which is what stretches the scan cycle past the other slots'
+    /// preambles.
+    fn note_false_hit(&mut self, slot: usize) {
+        if let Some(v) = self.false_hits.get_mut(slot) {
+            *v = v.saturating_add(1);
+        }
+    }
+
+    /// Close the statistics window (yayrf's `maybe_stats`): run
+    /// [`adapt_peak`] for every slot that probed, reset the accumulators,
+    /// reopen the window, and report what moved so the caller can log it. A
+    /// slot with no probes neither adapts nor clears its quiet run — the
+    /// `a.cad > 0` gate — and a slot at a ceiling or floor still gets its
+    /// quiet run cleared or counted by the rule.
+    fn close_window(&mut self) -> Vec<PeakChange> {
+        let mut changes = Vec::new();
+        for i in 0..self.peak_adj.len() {
+            let probes = std::mem::take(&mut self.cad_probes[i]);
+            let false_hits = std::mem::take(&mut self.false_hits[i]);
+            if probes == 0 {
+                continue;
+            }
+            let before = self.peak_adj[i];
+            let (peak, quiet, _) = adapt_peak(before, self.quiet_windows[i], probes, false_hits);
+            self.peak_adj[i] = peak;
+            self.quiet_windows[i] = quiet;
+            if peak != before {
+                changes.push(PeakChange {
+                    slot: i,
+                    probes,
+                    false_hits,
+                    pct: false_hit_pct(probes, false_hits),
+                    from: before,
+                    to: peak,
+                });
+            }
+        }
+        self.window = Instant::now();
+        changes
+    }
+}
+
+/// The loop's call site for the statistics window (yayrf's `maybe_stats`):
+/// close it if it is due, adapt every slot that probed, and log what moved.
+/// Once per iteration, and only while the link is up — a window that closes
+/// with no probes adapts nothing and reopens empty, and one that was open
+/// when the adapter went closes on the first iteration after it returns,
+/// carrying the pre-loss probes, which were real probes.
+fn adapt_window_due(run: &mut Run, plan: &[&Slot], shared: Option<&server::Shared>) {
+    let Some(adapt) = run.cad_adapt.as_mut() else {
+        return;
+    };
+    if adapt.window.elapsed() < CAD_STATS_WINDOW {
+        return;
+    }
+    for c in adapt.close_window() {
+        emit(
+            shared,
+            "cad",
+            format!(
+                "  cad peak slot {}: false detections {} of {} CADs ({}%) — detPeak {} \
+                 sf+{} → sf+{}",
+                plan[c.slot].name,
+                c.false_hits,
+                c.probes,
+                c.pct,
+                if c.to > c.from { "raised" } else { "lowered" },
+                c.from + 13,
+                c.to + 13,
+            ),
+        );
+    }
 }
 
 /// How often the scan loop reads GetStatus to ask whether the radio is still in
@@ -504,6 +742,11 @@ pub(crate) struct Run {
     /// A shared channel is why: several repeaters answer one request, so a
     /// repeater that answers every one of them doubles the air it needs.
     pub(crate) discover: DiscoverLimit,
+    /// The adaptive CAD detection peak (yayrf port), armed only by a CAD scan
+    /// plan: `None` for a dwell run, a single-slot plan and offline replay,
+    /// which never probe with CAD and so have no adaptation to report.
+    /// Run-local — see [`CadAdapt`]; never written to `[state]`.
+    pub(crate) cad_adapt: Option<CadAdapt>,
 }
 
 /// Fixed-window counter, ported from the reference repeater's [`RateLimiter`]:
@@ -611,6 +854,7 @@ impl Run {
             ni_suppress: crate::responder::Suppression::new(),
             last_reply_id: 0,
             discover: DiscoverLimit::default(),
+            cad_adapt: None,
         }
     }
 
@@ -1220,6 +1464,14 @@ pub fn relay_run_view(
                 cad_plan.budget_ms()
             );
         }
+        // The adaptive detection peak (yayrf port): per-slot learned detPeak
+        // offsets, starting at 0 — the base `sf + 13` every pre-adaptive run
+        // programmed — and the statistics window that adapts them. Run-local
+        // and built once: `plan` is fixed for this process's lifetime (a plan
+        // change is a restart — mode/scan switches re-exec), so a new run
+        // re-learns from the base instead of inheriting a threshold measured
+        // on a different air, and nothing here reaches `[state]`.
+        run.cad_adapt = Some(CadAdapt::new(plan.len()));
     }
     let mut idx = 0usize;
     // Dwell mode keeps RX armed continuously; CAD mode is at standby between
@@ -1428,6 +1680,12 @@ pub fn relay_run_view(
             }
             continue;
         }
+
+        // The adaptive detection peak's statistics window (yayrf's
+        // `maybe_stats`): close it when it is due, adapt every slot that
+        // probed, and log what moved. Only while the link is up — see
+        // [`adapt_window_due`].
+        adapt_window_due(&mut run, &plan, shared);
 
         // Credit the elapsed tick to the slot that was current when it started,
         // for the channel-usage denominator. `watch_idx` is the previous
@@ -2041,8 +2299,12 @@ pub fn relay_run_view(
                 // busy for `lbt_force_ms` is forced out (`TxForce`).
                 if cfg.relay.lbt {
                     let symbols = crate::cad::symbols_for(plan[idx].sf);
-                    match cad_visit(&mut radio, rxen_pin, plan[idx], symbols) {
-                        Ok(false) => {
+                    // The base detection peak: yayrf's transmit path programs
+                    // `apply` (peak 0) too, and a listen-before-talk decision
+                    // keeps the sensitivity the LBT retry/force numbers were
+                    // measured with. The learned offset is for scan visits.
+                    match cad_visit(&mut radio, rxen_pin, plan[idx], symbols, 0) {
+                        Ok(CadOutcome::Clear) => {
                             lbt_busy_since = None;
                             if std::env::var("RR_DEBUG_IRQ").is_ok() {
                                 println!(
@@ -2051,7 +2313,7 @@ pub fn relay_run_view(
                                 );
                             }
                         }
-                        Ok(true) => {
+                        Ok(CadOutcome::Hit) => {
                             let at = Instant::now();
                             let seq = LBT_SEQ.fetch_add(1, Ordering::Relaxed);
                             match lbt_decide(true, lbt_busy_since, at, cfg.relay.lbt_force_ms, seq)
@@ -2203,64 +2465,85 @@ pub fn relay_run_view(
         // empty probe rotates to the next slot in one CAD window, which is
         // the scan cycle the planner printed above.
         if cad_mode && !rx_armed {
-            match cad_visit(&mut radio, rxen_pin, plan[idx], cad_plan.symbols[idx]) {
-                Ok(true) => {
+            // The offset this slot has learned so far (0 until a window earns
+            // a raise): [`cad_det_peak`] turns it into the programmed byte.
+            let peak_adj = run.cad_adapt.as_ref().map_or(0, |a| a.peak_for(idx));
+            match cad_visit(
+                &mut radio,
+                rxen_pin,
+                plan[idx],
+                cad_plan.symbols[idx],
+                peak_adj,
+            ) {
+                Ok(outcome) => {
                     // The probe itself is the channel-usage measurement in CAD
                     // mode: "was the air carrying something when we looked" is a
                     // probe fraction, not a frame count. A probe that *errored* is
                     // in neither tally — a command that failed is not evidence of a
                     // clear channel (the same rule LBT applies to a CAD error).
                     if let Some(s) = shared {
-                        s.note_cad(idx, true);
+                        s.note_cad(idx, outcome == CadOutcome::Hit);
                     }
-                    // yayrf's CAD_RX trick, reproduced with the plain RX
-                    // path: a *short* probe window (8 symbols) plus
-                    // `SetStopRxTimerOnPreambleDetect`. A false alarm — most
-                    // CAD hits at 2 symbols above SF9 are (RadioLib wants 4
-                    // there, which the cycle cannot afford) — costs only the
-                    // probe window instead of a whole header window, while a
-                    // real preamble stops the timer and keeps listening for
-                    // the full frame. This clone's CAD_RX is unusable
-                    // (fact 35); the register bit is not.
-                    let probe_ms = (crate::config::symbol_us(plan[idx].sf, plan[idx].bw_khz) * 8
-                        / 1000)
-                        .max(40) as u32;
-                    radio.set_stop_rx_timer_on_preamble(true).ok();
-                    if let Err(e) = enter_rx(&mut radio, rxen_pin, probe_ms).context("cad rx") {
-                        if check_link(&mut link, shared, &e) {
+                    // The adaptive tally, same rule: a visit that *ran* is a
+                    // probe, hit or not. Whether this hit was false is decided
+                    // by the probe window below (header or not), never here.
+                    if let Some(a) = run.cad_adapt.as_mut() {
+                        a.note_probe(idx);
+                    }
+                    match outcome {
+                        CadOutcome::Hit => {
+                            // yayrf's CAD_RX trick, reproduced with the plain RX
+                            // path: a *short* probe window (8 symbols) plus
+                            // `SetStopRxTimerOnPreambleDetect`. A false alarm — most
+                            // CAD hits at 2 symbols above SF9 are (RadioLib wants 4
+                            // there, which the cycle cannot afford) — costs only the
+                            // probe window instead of a whole header window, while a
+                            // real preamble stops the timer and keeps listening for
+                            // the full frame. This clone's CAD_RX is unusable
+                            // (fact 35); the register bit is not.
+                            let probe_ms =
+                                (crate::config::symbol_us(plan[idx].sf, plan[idx].bw_khz) * 8
+                                    / 1000)
+                                    .max(40) as u32;
+                            radio.set_stop_rx_timer_on_preamble(true).ok();
+                            if let Err(e) =
+                                enter_rx(&mut radio, rxen_pin, probe_ms).context("cad rx")
+                            {
+                                if check_link(&mut link, shared, &e) {
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                            rx_armed = true;
+                            cad_ext = false;
+                            rx_armed_at = Instant::now();
+                            // A real preamble must yield a header in what is left of
+                            // it plus a few symbols (yayrf: preamble + 14 symbols);
+                            // a CAD probe that heard the tail of a frame, or noise,
+                            // will not (RadioLib wants 4 symbols above SF9; the
+                            // planner only affords 2 here, so false alarms happen).
+                            let sym = crate::config::symbol_us(plan[idx].sf, plan[idx].bw_khz);
+                            rx_deadline = Instant::now()
+                                + Duration::from_micros(
+                                    sym * (u64::from(plan[idx].preamble()) + 14),
+                                )
+                                + Duration::from_millis(50);
+                            if std::env::var("RR_DEBUG_IRQ").is_ok() {
+                                let m = radio.get_status().unwrap_or(0) & 0x70;
+                                println!(
+                                    "  cad hit slot {} ({} sym) -> rx mode={m:#04x}",
+                                    plan[idx].name, cad_plan.symbols[idx]
+                                );
+                            }
                             continue;
                         }
-                        return Err(e);
+                        CadOutcome::Clear => {
+                            run.stats.slot_switches += 1;
+                            cad_ext = false;
+                            idx = (idx + 1) % plan.len();
+                            continue;
+                        }
                     }
-                    rx_armed = true;
-                    cad_ext = false;
-                    rx_armed_at = Instant::now();
-                    // A real preamble must yield a header in what is left of
-                    // it plus a few symbols (yayrf: preamble + 14 symbols);
-                    // a CAD probe that heard the tail of a frame, or noise,
-                    // will not (RadioLib wants 4 symbols above SF9; the
-                    // planner only affords 2 here, so false alarms happen).
-                    let sym = crate::config::symbol_us(plan[idx].sf, plan[idx].bw_khz);
-                    rx_deadline = Instant::now()
-                        + Duration::from_micros(sym * (u64::from(plan[idx].preamble()) + 14))
-                        + Duration::from_millis(50);
-                    if std::env::var("RR_DEBUG_IRQ").is_ok() {
-                        let m = radio.get_status().unwrap_or(0) & 0x70;
-                        println!(
-                            "  cad hit slot {} ({} sym) -> rx mode={m:#04x}",
-                            plan[idx].name, cad_plan.symbols[idx]
-                        );
-                    }
-                    continue;
-                }
-                Ok(false) => {
-                    if let Some(s) = shared {
-                        s.note_cad(idx, false);
-                    }
-                    run.stats.slot_switches += 1;
-                    cad_ext = false;
-                    idx = (idx + 1) % plan.len();
-                    continue;
                 }
                 Err(e) => {
                     // A CAD visit that died on a *lost transport* ends the
@@ -2309,6 +2592,18 @@ pub fn relay_run_view(
             // whole header window (fact 10: mask bit 9 first).
             radio.clear_irq(IRQ_TIMEOUT).ok();
             if cad_mode {
+                // The adaptive peak's tally: a probe window that closed with
+                // no header held the radio for the window — exactly the cost
+                // the rule exists to bound. A header latched beside the stray
+                // bits (fact 10) is not a false hit: the air carried a frame.
+                // In CAD mode the window is only ever armed after a hit (the
+                // probe branch above `continue`s otherwise), so `rx_armed`
+                // says "this timeout belongs to a detection".
+                if rx_armed && irq & IRQ_HEADER_VALID == 0 {
+                    if let Some(a) = run.cad_adapt.as_mut() {
+                        a.note_false_hit(idx);
+                    }
+                }
                 radio.standby_rc().ok();
                 rx_armed = false;
                 cad_ext = false;
@@ -2467,6 +2762,17 @@ pub fn relay_run_view(
                             );
                         }
                         continue;
+                    }
+                    // The other half of the same sentence: a detection whose
+                    // window ran out with no header held the receiver to the
+                    // deadline — yayrf's `false_long` — and feeds the adaptive
+                    // peak. `cad_ext` means a header was seen earlier, so this
+                    // rotate is a finished (or lost) frame, never a false
+                    // alarm.
+                    if !cad_ext && seen & IRQ_HEADER_VALID == 0 {
+                        if let Some(a) = run.cad_adapt.as_mut() {
+                            a.note_false_hit(idx);
+                        }
                     }
                     if std::env::var("RR_DEBUG_IRQ").is_ok() {
                         let m = radio.get_status().unwrap_or(0) & 0x70;
@@ -2698,6 +3004,12 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
             row.duty_used_ms = run.budgets.used_ms(i, now);
             row.duty_budget_ms = run.budgets.budget_ms(i);
             row.signal = c.signal;
+            // The learned adaptive offset, when this run scans with CAD:
+            // `None` for a dwell plan, which has no adaptation to report.
+            row.peak_adj = run
+                .cad_adapt
+                .as_ref()
+                .and_then(|a| a.peak_adj.get(i).copied());
             row
         })
         .collect();
@@ -3016,6 +3328,9 @@ fn slot_row(s: &Slot, plan_role: rr_meshtastic::role::Role) -> server::SlotRow {
         role,
         role_source,
         signal: Default::default(),
+        // Filled by `push_views` from the run's adaptive state; a row built
+        // before the loop (or by a run that never probes) has none.
+        peak_adj: None,
     }
 }
 
@@ -8075,6 +8390,243 @@ rx_timeout_s = 10
         run.join()
             .expect("scan loop exits on Stop")
             .expect("scan loop returns Ok");
+    }
+
+    // --- The adaptive CAD detection peak (yayrf port) ---------------------
+    //
+    // The rule, the constants and the direction are pinned here; the byte on
+    // the wire is graded by [`cad_det_peak`] against the helper `cad_visit`
+    // programs from, and the wiring end-to-end by the two sim runs below.
+    // What no test here can grade is the *raise on real noise*: rr-sim's CAD
+    // detects injected frames and peers mid-TX, never noise (fact 35), so a
+    // simulated slot never earns a false hit. The false-alarm floors the
+    // constants were measured against are on-air measurements (fact 44), and
+    // the raise/lower half stays hardware-graded.
+
+    #[test]
+    fn adapt_peak_raises_above_five_percent_and_resets_quiet() {
+        // 6 of 100 = 6 % > 5 %: one step up, quiet cleared.
+        assert_eq!(adapt_peak(0, 3, 100, 6), (1, 0, true));
+        // Exactly 5 % is not above the line (yayrf: `pct > PEAK_UP_PCT`).
+        assert_eq!(adapt_peak(0, 0, 100, 5), (0, 0, false));
+        // A small denominator still raises: 1 of 3 is 33 %.
+        assert_eq!(adapt_peak(2, 0, 3, 1), (3, 0, true));
+    }
+
+    #[test]
+    fn adapt_peak_lowers_only_after_six_quiet_windows() {
+        // 0 of 1000 = 0 % < 1 %: the quiet run counts, nothing moves yet.
+        assert_eq!(adapt_peak(1, 4, 1000, 0), (1, 5, false));
+        // The sixth quiet window in a row steps back down and clears the run.
+        assert_eq!(adapt_peak(1, 5, 1000, 0), (0, 0, true));
+        // 1 % exactly is the neutral band (yayrf: `pct < PEAK_DOWN_PCT`):
+        // the quiet run resets instead of counting.
+        assert_eq!(adapt_peak(1, 5, 100, 1), (1, 0, false));
+    }
+
+    #[test]
+    fn adapt_peak_clamps_and_needs_probes_to_move() {
+        // PEAK_MAX: the raise is refused at 8, quiet still clears, nothing changed.
+        assert_eq!(adapt_peak(8, 4, 100, 90), (8, 0, false));
+        // The floor: a quiet window at 0 cannot go below, and the run keeps counting.
+        assert_eq!(adapt_peak(0, 200, 1000, 0), (0, 201, false));
+        // No CADs in the window: no adaptation at all (yayrf's `a.cad > 0`) —
+        // which is also why an errored visit, counted in neither tally, can
+        // never drift a threshold.
+        assert_eq!(adapt_peak(3, 5, 0, 0), (3, 5, false));
+    }
+
+    #[test]
+    fn cad_det_peak_is_the_base_plus_the_learned_offset() {
+        // The base is fact 44's measured `sf + 13`, and offset 0 must
+        // reproduce it exactly: every air result measured before this port
+        // stands (detPeak unchanged until a window earns a move).
+        assert_eq!(cad_det_peak(11, 0), 24);
+        assert_eq!(cad_det_peak(7, 0), 20);
+        // The learned byte rides on top.
+        assert_eq!(cad_det_peak(11, 8), 32);
+        assert_eq!(cad_det_peak(7, 3), 23);
+        // Saturating at the byte's ceiling: an offset can never wrap into
+        // deafness, whatever a future SF range does.
+        assert_eq!(cad_det_peak(250, 8), 255);
+    }
+
+    #[test]
+    fn a_window_of_false_hits_raises_the_slot_through_the_tally() {
+        let mut adapt = CadAdapt::new(2);
+        for _ in 0..100 {
+            adapt.note_probe(0);
+        }
+        for _ in 0..6 {
+            adapt.note_false_hit(0);
+        }
+        // Slot 1 never probed — an errored visit is not a probe (see
+        // [`CadOutcome`]) — and a slot with no probes neither adapts nor
+        // clears its quiet run.
+        let changes = adapt.close_window();
+        assert_eq!(changes.len(), 1);
+        let c = &changes[0];
+        assert_eq!((c.slot, c.probes, c.false_hits, c.pct), (0, 100, 6, 6));
+        assert_eq!((c.from, c.to), (0, 1));
+        assert_eq!(adapt.peak_adj, vec![1, 0]);
+        // The window reopened empty: closing again with nothing noted changes
+        // nothing, at any peak.
+        assert!(adapt.close_window().is_empty());
+        assert_eq!(adapt.peak_adj, vec![1, 0]);
+    }
+
+    #[test]
+    fn six_quiet_windows_lower_a_raised_slot_one_step() {
+        let mut adapt = CadAdapt::new(1);
+        adapt.peak_adj[0] = 2;
+        for i in 1..=5 {
+            adapt.note_probe(0);
+            assert!(
+                adapt.close_window().is_empty(),
+                "window {i} must not move the peak"
+            );
+            assert_eq!(adapt.quiet_windows[0], i, "the quiet run counts");
+            assert_eq!(adapt.peak_adj[0], 2);
+        }
+        adapt.note_probe(0);
+        let changes = adapt.close_window();
+        assert_eq!(changes.len(), 1, "the sixth quiet window steps down");
+        assert_eq!((changes[0].from, changes[0].to), (2, 1));
+        assert_eq!(adapt.quiet_windows[0], 0, "the run clears when it moves");
+        assert_eq!(adapt.peak_adj[0], 1);
+    }
+
+    #[test]
+    fn a_due_window_adapts_the_slot_and_logs_what_moved() {
+        let cfg: Config = toml::from_str(
+            r#"
+[radio]
+backend = "ch341"
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+        let plan = cfg.scan_plan();
+        let mut run = Run::new(&cfg);
+        run.cad_adapt = Some(CadAdapt::new(plan.len()));
+        {
+            let a = run.cad_adapt.as_mut().expect("armed");
+            // A window that is already due: the close is what this grades,
+            // not the wall clock.
+            a.window = Instant::now() - CAD_STATS_WINDOW - Duration::from_millis(1);
+            for _ in 0..100 {
+                a.note_probe(0);
+            }
+            for _ in 0..6 {
+                a.note_false_hit(0);
+            }
+        }
+        let sink = server::Shared::new("peak", Vec::new());
+        adapt_window_due(&mut run, &plan, Some(&sink));
+        let adapt = run.cad_adapt.as_ref().expect("still armed");
+        assert_eq!(
+            adapt.peak_adj,
+            vec![1, 0],
+            "6 of 100 = 6 % > 5 %: slot 0 steps up, slot 1 never probed"
+        );
+        assert_eq!(adapt.cad_probes, vec![0, 0], "the window reopened empty");
+        assert_eq!(adapt.false_hits, vec![0, 0]);
+        let (events, _) = sink.events_after(0, 10, Some("cad"));
+        assert_eq!(events.len(), 1, "one log line per slot that moved");
+        let line = &events[0].line;
+        assert!(line.contains("cad peak slot mt"), "{line}");
+        assert!(
+            line.contains("false detections 6 of 100 CADs (6%)"),
+            "{line}"
+        );
+        assert!(line.contains("raised sf+13 → sf+14"), "{line}");
+    }
+
+    /// Two config shapes for the publish test: the same two-slot plan, scanned
+    /// one way or the other, on its own named medium.
+    fn peak_plan_cfg(scan: &str, tag: &str) -> Config {
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "mt"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "mc"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[relay]
+scan = "{scan}"
+rx_timeout_s = 10
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    /// The adaptive offsets are published from the first push, and only where
+    /// they exist: a CAD run answers `Some(0)` — the base `sf + 13`, fact
+    /// 44's measured offset — because that is the byte the loop programs from
+    /// the first probe; a dwell run answers `None`, because a threshold the
+    /// loop never programs is not a measurement. The raise/lower half needs
+    /// real noise and stays hardware-graded (see the block comment above).
+    #[test]
+    fn a_cad_run_publishes_learned_offsets_and_a_dwell_run_publishes_none() {
+        for (scan, expect) in [("cad", Some(0u8)), ("dwell", None)] {
+            let tag = format!("peak-{scan}-sim");
+            let cfg = peak_plan_cfg(scan, &tag);
+            let _air = rr_sim::medium(&tag);
+            let stop = Stop::default();
+            let view =
+                std::sync::Arc::new(server::Shared::with_stop("peak", Vec::new(), stop.clone()));
+            let run = {
+                let stop = stop.clone();
+                let view = view.clone();
+                thread::spawn(move || relay_run_view(&cfg, true, None, stop, Some(view)))
+            };
+            assert!(
+                until_ms(|| view.slots().len() == 2, 5_000),
+                "the {scan} run never published its plan"
+            );
+            for r in &view.slots() {
+                assert_eq!(r.peak_adj, expect, "slot {} of a {scan} plan", r.name);
+            }
+            stop.request();
+            run.join()
+                .expect("scan loop exits on Stop")
+                .expect("scan loop returns Ok");
+        }
     }
 
     /// The fixed position is a real frame on the air, not a struct this loop

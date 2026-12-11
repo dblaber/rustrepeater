@@ -255,6 +255,13 @@ pub struct SlotRow {
     pub role_source: Option<String>,
     /// RSSI/SNR of what this slot has heard (chart data; see [`SignalView`]).
     pub signal: SignalView,
+    /// The adaptive CAD detection-peak offset this run has learned for the
+    /// slot (0 = the base `sf + 13`). `None` when the run does not scan with
+    /// CAD (`[relay] scan = "dwell"`, or a single-slot plan): there is no
+    /// adaptation to report, and a 0 there would claim a threshold the loop
+    /// never programmed. Run-local — never persisted, re-learned from the
+    /// base after every restart or plan change.
+    pub peak_adj: Option<u8>,
 }
 
 /// Stats mirror for `status` (engine's `Stats` counters).
@@ -3646,6 +3653,7 @@ mod tests {
             role: (protocol != "meshcore").then(|| "client".to_string()),
             role_source: (protocol != "meshcore").then(|| "relay".to_string()),
             signal: Default::default(),
+            peak_adj: None,
         }
     }
 

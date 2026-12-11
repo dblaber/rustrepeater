@@ -86,6 +86,7 @@ mod tests {
             role: Some("client".into()),
             role_source: Some("relay".into()),
             signal: Default::default(),
+            peak_adj: None,
         }
     }
 
