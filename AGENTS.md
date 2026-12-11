@@ -1268,6 +1268,15 @@ The CH341 on the dev host is VID:PID `1a86:5512` (currently bus 3, address
 3 — bus/address change on every replug/reboot, the tools auto-scan;
 `lsusb` to confirm).
 
+**The deployed bench's identities are not the repo's** (2026-12-11): the container on
+`fadeface` signs as Meshtastic **`!9d211c4e`** ("rustrepeater"/"RR") and MeshCore
+**`0225c4`** (so its flood stamp is `02`), because both keys are created inside the
+container's volume (`/var/lib/rustrepeater/{mc,mt}-identity.key`), not in this tree.
+The `7d1b09` / `path=7d` facts and `!150d024b` are the pre-migration x86 bench — that
+MeshCore key is still `~/.config/rustrepeater/mc-identity.key` and `rr-cli mc-advert`
+still signs as `7d1b09` — so a witness grep for `path=7d` on today's air finds nothing
+**by construction** (fact 21).
+
 ## Verified hardware facts (do not re-debug)
 
 All in PLAN.md §1.3; highlights that bite hardest:
@@ -2305,16 +2314,21 @@ All in PLAN.md §1.3; highlights that bite hardest:
     "traceroutes are still not working … I could see the tr message go out, and
     come back"). Two independent defects, both found by one capture
     (`malla` 4472551–4472553, 2026-12-09 00:53Z, a trace from `!9d211c4e`
-    "rustrepeater (RR)" to `!05ef4e9d` 🦊). **That RR is not this bench** — the
-    only two Meshtastic identities in this tree are `!150d024b`
+    "rustrepeater (RR)" to `!05ef4e9d` 🦊). **That RR is this bench — corrected
+    2026-12-11.** The claim below ("another operator's rustrepeater") was reasoned
+    from the repository, and the deployed identity is not in the repository: after
+    the 2026-12-06 device migration the container creates its own keys in its
+    volume, and `GET /api/status` on fadeface answers Meshtastic **`!9d211c4e`**
+    ("rustrepeater"/"RR") and MeshCore **`0225c4`** (so the flood stamp is `02`,
+    which is why fact 50's witnessed forward carries `path=b4 02`, not `7d`).
+    What the capture still is: a **reference** for a working trace, because the
+    unicast legs in it were relayed by *other* nodes (`route` grew `[dmbs]` →
+    `[dmbs, csbot]`) while our node was the trace's **originator** — so it does
+    not record our own relay behaviour, and the two defects below were still found
+    by reading firmware and a peer's frames, then checking our code against both.
+    (The two Meshtastic identities in this tree are `!150d024b`
     (`config/mt-identity.key`, what `bench-hw.toml` signs with) and `!c8939bc9`
-    (`/tmp/ui/mt-identity.key`, the sim bench), and `grep` finds `9d211c4e`
-    nowhere in the repository; it is another operator's rustrepeater, or a node
-    the operator named for ours. The capture is therefore a **reference** for
-    what a working trace looks like on this net, not a recording of our own
-    failure — which matters for how the two defects below were found: by reading
-    firmware and a peer's frames, then checking our code against both, not by
-    seeing our own bytes on the bus.
+    (`/tmp/ui/mt-identity.key`, the sim bench); neither is the deployed one.)
 
     - **`rebroadcast_verdict` required `h.is_broadcast()`.** Firmware's condition
       is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) and
