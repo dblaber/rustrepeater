@@ -49,15 +49,23 @@ new keys.
 design notes live in AGENTS.md fact 50, `config.wake.toml` is the wake
 example, and `[retry]` is documented in `retry.rs`'s module doc.
 
-**Deploy is the open item.** The merged code is on `main`, but the fadeface
-container still runs the previous image: this dev host's Docker socket is
-root/`docker`-group only and `dmb` is not in that group, so the ARM64
-cross-build could not be started from this session. Once Docker access is
-granted (`sudo usermod -aG docker dmb` + re-login, or an ACL on
-`/var/run/docker.sock`), the remaining steps are: build `linux/arm64` on the
-dev host, `docker save | ssh root@fadeface 'docker load'`, retag, recreate
-the radio profile, and ask the operator for a few MeshCore sends to grade
-`mc fwd` / MeshCore slot `tx > 0`.
+**Deploy is done 2026-12-11**, with the live container as the witness: the
+`linux/arm64` image was built on the dev host (default buildx +
+`qemu-aarch64`), `docker save`d, loaded on fadeface, retagged
+`rustrepeater:local`, and `docker compose --profile radio up --no-build
+--force-recreate` recreated the container at 17:26Z. The live `/api/status`
+carries the new `stats.retry_*` / `stats.overhear_*` fields and
+`slots[].peak_adj` (5 on `longfast`, 1 on `meshcore-us`), `/api/noise?window_s=120`
+answers live CAD-false-hit accounting (73/1159 = 6.3 % on `longfast`,
+18/1156 = 1.56 % on `meshcore-us`), and the log shows the adaptive
+`cad peak slot …` raises. **Still ungraded on air:** the MeshCore relay itself
+— the MeshCore slot is `rx=0`, so no third-party MeshCore frame has arrived
+yet. The next operator step is unchanged: send 5–8 fresh MeshCore messages
+(not repeats) on the `dmb` channel; then `mc fwd …` must appear and the
+MeshCore slot's `tx` must rise above 0. If the slot stays at `rx=0`, the
+new `cad_false_hits`/`cad_late` columns and the `cad peak slot` log distinguish
+noise-floor false alarms from a silent/wrong-frequency air instead of leaving
+a blank (fact 21/44).
 
 
 ## 0 — MeshCore relaying (diagnosis, recorded so nobody re-debug it)

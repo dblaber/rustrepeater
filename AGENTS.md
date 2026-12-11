@@ -2410,12 +2410,19 @@ All in PLAN.md §1.3; highlights that bite hardest:
       same. No retry or overhear state is persisted (per-run by design).
     **Graded:** `cargo test --workspace` **874 passed, 0 failed** after the four
     branches were merged, `cargo clippy --workspace --all-targets -D warnings`
-    clean. What is **not** graded: the wake cadence, a real-noise peak raise,
-    a peer's echo stopping a retry, and a MeshCore stand-in being accepted by
-    shipped firmware — all need on-air witnesses. Deployment to fadeface was
-    blocked by the dev host's root/`docker`-only socket at the time of writing;
-    the merged tree is committed on `main` but the running container is still
-    the previous image.
+    clean. **Deployed 2026-12-11 17:24Z**: built `linux/arm64` on the dev host
+    (default buildx + `qemu-aarch64`), loaded on fadeface, retagged
+    `rustrepeater:local`, and recreated `rustrepeater-rustrepeater-1`. The live
+    `/api/status` now proves the build: `stats.retry_*` / `stats.overhear_*`
+    are present (all 0, because `[retry]` is off) and `slots[].peak_adj` reads
+    5 on `longfast` / 1 on `meshcore-us` after the first 10 s windows;
+    `/api/noise?window_s=120` answers live `cad_false_hits` (73 of 1159 probes
+    = 6.3 % on `longfast`; 18 of 1156 = 1.56 % on `meshcore-us`) and the log
+    carries the adaptive `cad peak slot …` raises. What is **not** yet graded:
+    a MeshCore relay on this run (the MeshCore slot is `rx=0`, so no third-party
+    MeshCore frame has arrived yet), the wake cadence, a peer's echo stopping a
+    retry, and a MeshCore stand-in being accepted by shipped firmware — those
+    need on-air witnesses (fact 21).
 
 ## The operator round of 2026-11-29 (five features)
 
