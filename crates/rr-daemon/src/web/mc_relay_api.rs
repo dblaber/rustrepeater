@@ -153,9 +153,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
         .count();
     if cfg.mc_relay.enabled && !cfg.mc_relay.same_slot && mc_slots <= 1 {
         warnings.push(
-            "relay is on, but a one-slot MeshCore plan with [mc_relay] same_slot = false has no \
-             egress slot: set same_slot = true to carry the copy back out of the slot it arrived \
-             on (this route does not change that direction for you)"
+            "relay is on, but a one-slot MeshCore plan with same_slot = false has no egress slot"
                 .to_string(),
         );
     }
@@ -242,11 +240,7 @@ fn rewrite(base: &str, enabled: bool) -> Result<(String, Vec<String>), String> {
         if advert_on && hash_missing {
             let table = doc["mc_relay"].as_table_mut().expect("table");
             advert_api::put(table, "path_hash", &Tv::from("auto"));
-            warnings.push(
-                "also wrote path_hash = \"auto\": a relayed copy must carry this node's \
-                 flood-path hash, and [mc_advertise] supplies the identity it resolves to"
-                    .to_string(),
-            );
+            warnings.push("also wrote path_hash = \"auto\"".to_string());
         }
     }
 

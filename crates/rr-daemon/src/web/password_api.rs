@@ -311,23 +311,7 @@ pub(crate) async fn post_password(
         warnings.push(w);
     }
     if cleared_cleartext {
-        warnings.push(
-            "removed [web] admin_password from the file: the hash replaces the cleartext, and a \
-             file that states both is refused."
-                .to_string(),
-        );
-    }
-    if super::advert_api::file_value(&base, "web", "admin_password_env").is_some() {
-        // `resolve_admin_secret` puts the hash first, so writing one shadows the
-        // variable this file also names. That is the precedence the operator wants
-        // when they set a dashboard password, but it is silent, so it is not left
-        // unsaid: the way back to the variable is to delete the hash.
-        warnings.push(
-            "[web] admin_password_env is still in the file and the hash now outranks it: this \
-             password is the credential. Delete admin_password_hash to hand the credential back \
-             to the variable."
-                .to_string(),
-        );
+        warnings.push("removed [web] admin_password from the file".to_string());
     }
     (
         StatusCode::OK,

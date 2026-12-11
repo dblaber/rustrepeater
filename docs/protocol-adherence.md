@@ -217,7 +217,7 @@ was lost is therefore never re-flooded by us, and the originator exhausts its
 retries and shows `MAX_RETRANSMIT`. This is the most operator-visible of the
 policy gaps.
 
-### P2 — twenty landed, one kept deliberate, two open (the coverage block)
+### P2 — nineteen landed, one kept deliberate, two open (the coverage block)
 
 | # | Gap | Severity | Effort | Grade | Status |
 |---|---|---|---|---|---|
