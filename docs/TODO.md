@@ -58,14 +58,20 @@ carries the new `stats.retry_*` / `stats.overhear_*` fields and
 `slots[].peak_adj` (5 on `longfast`, 1 on `meshcore-us`), `/api/noise?window_s=120`
 answers live CAD-false-hit accounting (73/1159 = 6.3 % on `longfast`,
 18/1156 = 1.56 % on `meshcore-us`), and the log shows the adaptive
-`cad peak slot …` raises. **Still ungraded on air:** the MeshCore relay itself
-— the MeshCore slot is `rx=0`, so no third-party MeshCore frame has arrived
-yet. The next operator step is unchanged: send 5–8 fresh MeshCore messages
-(not repeats) on the `dmb` channel; then `mc fwd …` must appear and the
-MeshCore slot's `tx` must rise above 0. If the slot stays at `rx=0`, the
-new `cad_false_hits`/`cad_late` columns and the `cad peak slot` log distinguish
-noise-floor false alarms from a silent/wrong-frequency air instead of leaving
-a blank (fact 21/44).
+`cad peak slot …` raises. **MeshCore relay is now witnessed on air**
+(2026-12-11 ~17:30Z): the `meshcore-us` slot heard a third-party
+`mc GRP_TXT flood hops=1 len=38`, logged
+`mc fwd GRP_TXT -> slot meshcore-us len=39 hops=2 stamp=0225c4`, and a
+second later the receipt `on air slot meshcore-us GRP_TXT len=39 …
+mode=0x20 irq=0x0001 f=1502b4024d15e911`. The frame bytes are the
+fact-20/29 shape: path_len `02` with path `b4 02` — `b4` was the
+repeater that heard it first and `02` is our identity prefix appended
+by the forward. The MeshCore slot's `tx` rose `0 → 1`; `/api/status`
+reports `meshcore-us rx=2 tx=1`. `mc dup … path=35` is another
+repeater's copy of the original, not our copy, and no `mc tx-witness`
+came back in the same window, so the operator's app repeat count is
+still the peer-side confirmation. Wake cadence and a retry stopped by
+a peer echo remain ungraded on air.
 
 
 ## 0 — MeshCore relaying (diagnosis, recorded so nobody re-debug it)
