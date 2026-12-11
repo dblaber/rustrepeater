@@ -155,11 +155,19 @@ export type BusSkips = Record<string, number>;
  * file's text, and `password` is only ever a presence and a length.
  *
  * The bus is per airframe, so the two slices are nested objects with the same
- * shape the write body takes: `topic_root` and `client_id` for both, plus
- * Meshtastic's own `encryption` and `gateway_id`. */
+ * shape the write body takes: the broker keys (`url`, `username`, `password`,
+ * `password_env`) and `topic_root`/`client_id` for both, plus Meshtastic's own
+ * `encryption` and `gateway_id`. */
 export interface MqttAirSlice {
   topic_root?: string;
   client_id?: string;
+  /** The slice's own broker. Absent means the airframe inherits the top-level
+   * `[mqtt] url`. */
+  url?: string | { unparseable: boolean };
+  username?: string;
+  /** Presence and length, never the value; `null` when the slice stores none. */
+  password?: { set: boolean; len: number } | null;
+  password_env?: string;
   /** Meshtastic only. */
   encryption?: boolean;
   /** Meshtastic only — the node id the `2/e/` topics end with. */
@@ -270,6 +278,13 @@ export interface MqttWrite {
 export interface MqttAirWrite {
   topic_root?: string;
   client_id?: string;
+  /** The slice's own broker. `""` removes it and the airframe inherits the
+   * shared broker. */
+  url?: string;
+  username?: string;
+  /** Write-only. `""` removes it. */
+  password?: string;
+  password_env?: string;
   /** Meshtastic only. */
   encryption?: boolean;
   /** Meshtastic only; `""` removes the override. */

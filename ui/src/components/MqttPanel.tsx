@@ -69,9 +69,11 @@ interface Draft {
   metrics_interval_s: string;
 }
 
-/** One airframe's slice: the two keys its table may move, plus Meshtastic's own
- * two. Same rule as the shared draft — blank means the file does not state it. */
+/** One airframe's slice: the broker URL and the two keys its table may move,
+ * plus Meshtastic's own two. Same rule as the shared draft — blank means the
+ * file does not state it. */
 interface AirDraft {
+  url: string;
   topic_root: string;
   client_id: string;
   encryption: boolean;
@@ -123,6 +125,9 @@ function seed(file: MqttFile): Draft {
 
 function seedAir(slice: MqttAirSlice | undefined): AirDraft {
   return {
+    // Same convention as the shared `url`: `{unparseable: true}` seeds blank,
+    // and the field's own note says why.
+    url: typeof slice?.url === "string" ? slice.url : "",
     topic_root: slice?.topic_root ?? "",
     client_id: slice?.client_id ?? "",
     encryption: slice?.encryption !== false,
@@ -146,6 +151,7 @@ function stated(file: MqttFile): Record<keyof Draft, boolean> {
 
 function statedAir(slice: MqttAirSlice | undefined): Record<keyof AirDraft, boolean> {
   return {
+    url: slice?.url !== undefined,
     topic_root: slice?.topic_root !== undefined,
     client_id: slice?.client_id !== undefined,
     // `encryption` and `gateway_id` live in `[mqtt.meshtastic]`; a MeshCore slice
@@ -240,6 +246,10 @@ export function MqttPanel({
   }, [initial, initialMt, initialMc, dirty]);
 
   const unparseable = typeof file?.url === "object" && file.url !== null;
+  const unparseableMt =
+    typeof file?.meshtastic?.url === "object" && file?.meshtastic?.url !== null;
+  const unparseableMc =
+    typeof file?.meshcore?.url === "object" && file?.meshcore?.url !== null;
   const pwStated = file?.password?.set === true;
   const pwEnv = file?.password_env;
 
@@ -285,6 +295,14 @@ export function MqttPanel({
   ): MqttWrite["meshtastic"] | undefined {
     const out: NonNullable<MqttWrite["meshtastic"]> = {};
     let any = false;
+    if (d.url.trim() !== s.url.trim()) {
+      // A slice url that moved to blank is a real edit, not a keep: blank tells
+      // the route to remove the key and the airframe inherits the shared broker.
+      // The top-level `url` keeps its own blank guard — there, blank means
+      // "leave the file alone".
+      out.url = d.url.trim();
+      any = true;
+    }
     if (d.topic_root.trim() !== s.topic_root.trim()) {
       out.topic_root = d.topic_root.trim();
       any = true;
@@ -506,6 +524,30 @@ export function MqttPanel({
             </div>
             <div className="mqtt-grid">
               <label className="field">
+                {label("Broker URL")}
+                <input
+                  className="input mono"
+                  type="text"
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={draftMt.url}
+                  placeholder={PLACEHOLDER.url}
+                  onChange={(e) => setMt("url", e.target.value)}
+                />
+                {unparseableMt ? (
+                  <span className="mqtt-key-note warn">
+                    not shown — unparseable; no password in the URL, no TLS
+                  </span>
+                ) : (
+                  <span className="mqtt-key-note">
+                    {!dirty && !knownMt.url ? "not in file · " : null}
+                    blank = the shared broker above
+                  </span>
+                )}
+              </label>
+
+              <label className="field">
                 {label("Topic root")}
                 <input
                   className="input mono"
@@ -583,6 +625,30 @@ export function MqttPanel({
             </div>
             <div className="mqtt-grid">
               <label className="field">
+                {label("Broker URL")}
+                <input
+                  className="input mono"
+                  type="text"
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={draftMc.url}
+                  placeholder={PLACEHOLDER.url}
+                  onChange={(e) => setMc("url", e.target.value)}
+                />
+                {unparseableMc ? (
+                  <span className="mqtt-key-note warn">
+                    not shown — unparseable; no password in the URL, no TLS
+                  </span>
+                ) : (
+                  <span className="mqtt-key-note">
+                    {!dirty && !knownMc.url ? "not in file · " : null}
+                    blank = the shared broker above
+                  </span>
+                )}
+              </label>
+
+              <label className="field">
                 {label("Topic root")}
                 <input
                   className="input mono"
@@ -630,7 +696,7 @@ export function MqttPanel({
                 : `Credential: ${pwEnv}, and no password is stored beside it.`
               : pwStated
                 ? "Credential: the password stored in the file — never read back."
-                : "Credential: none, so the broker sees an anonymous connect."}{" "}
+                : "Credential: none."}{" "}
             Set it in the card above.
           </p>
 
