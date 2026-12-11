@@ -246,6 +246,32 @@ nowhere.
 A repeater with `role = router` keeps every pending relay and so reports
 `relay_cancelled: 0` forever — that field is a role fact, not a health fact.
 
+### Retries and overhear stand-ins — attempts, never deliveries
+
+The `[retry]` table is opt-in (`mode = "off"` is the default; the empty table
+adds nothing to the air) and is documented in `crates/rr-daemon/src/retry.rs`.
+Two counter families ride `/api/status` beside the relay funnel, and every
+field is an **attempt**, never a receipt — an echo proves a neighbour has the
+packet, and running out of attempts proves only that no echo was heard:
+
+| field | what it counts |
+| --- | --- |
+| `retry_queued` | retry copies queued after a first relay was sent |
+| `retry_sent` | retries that came back off the air as a `tx`-kind receipt |
+| `retry_cancelled` | queued retries removed because the packet was heard again first |
+| `retry_stopped` | tracked frames whose retry run ended without another send (echo heard, held, or exhausted) |
+| `overhear_candidates` | MeshCore directed frames watched for a possible stand-in send |
+| `overhear_no_route` | candidates with no route shorter than the original or through the silent first hop |
+| `overhear_queued` / `overhear_sent` | stand-ins queued and put on air |
+| `overhear_cancelled` | a stand-in removed because a further copy arrived before send |
+| `overhear_late` | a stand-in cancelled after send because a further copy appeared |
+
+No retry or overhear state is persisted: a restart starts a new run with a
+new echo expectation. The dashboard does not render these counters yet; they
+are served for a script or a later page, and `rr-cli ctl status` answers the
+same fields because it calls the same `server::dispatch`.
+
+
 ### Neighbours — `GET /api/nodes?n=&direct_only=`
 
 One route, one table: the rows are the scan loop's merged neighbour store

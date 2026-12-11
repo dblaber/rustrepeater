@@ -2968,15 +2968,21 @@ pub fn relay_run_view(
                     // mode: "was the air carrying something when we looked" is a
                     // probe fraction, not a frame count. A probe that *errored* is
                     // in neither tally — a command that failed is not evidence of a
-                    // clear channel (the same rule LBT applies to a CAD error).
-                    if let Some(s) = shared {
-                        s.note_cad(idx, outcome == CadOutcome::Hit);
-                    }
-                    // The adaptive tally, same rule: a visit that *ran* is a
-                    // probe, hit or not. Whether this hit was false is decided
-                    // by the probe window below (header or not), never here.
-                    if let Some(a) = run.cad_adapt.as_mut() {
-                        a.note_probe(idx);
+                    // clear channel (the same rule LBT applies to a CAD error) —
+                    // and a **late** visit measured nothing either: it joins
+                    // neither the probe nor the busy tally (yayrf's `late`), so
+                    // it must not reach `note_cad` or the adaptive peak's probe
+                    // count below.
+                    if !matches!(outcome, CadOutcome::Late) {
+                        if let Some(s) = shared {
+                            s.note_cad(idx, outcome == CadOutcome::Hit);
+                        }
+                        // The adaptive tally, same rule: a visit that *ran* is a
+                        // probe, hit or not. Whether this hit was false is decided
+                        // by the probe window below (header or not), never here.
+                        if let Some(a) = run.cad_adapt.as_mut() {
+                            a.note_probe(idx);
+                        }
                     }
                     match outcome {
                         CadOutcome::Hit => {
