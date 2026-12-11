@@ -167,7 +167,11 @@ Graded in Chrome for Testing 158 over CDP on a `backend = "sim"` run: the
 disable box is `Config updated` + `Restart daemon` + the path chips and nothing
 else; clicking the button restarts the daemon and the box reads `Restarted`
 while the card above re-reads the armed schedule; the position card's box is the
-same shape.
+same shape. **Deployed 2026-12-11**: the `linux/arm64` image was built on the
+dev host (`6cf5cf4f499e`), loaded on fadeface and retagged `rustrepeater:local`
+(the image it replaced kept as `rustrepeater:prev`), and the container
+recreated — healthy, on live air, serving `index-DuBT9yhD.js`, with the new
+note literal in the binary and the removed clause absent from it.
 
 ## Reliability round — four gaps ported from `yaymesh-firmware` (2026-12-11)
 
