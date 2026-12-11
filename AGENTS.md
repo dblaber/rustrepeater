@@ -1236,7 +1236,15 @@ where the sheet states the https/LAN boundary instead of offering a dead button.
 
 - **`--screenshot` in a headless browser races hydration** and photographs a blank
   page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has
-  mounted.
+  mounted. **The headless browser needs no paired browser** (verified 2026-12-11):
+  when the `browse` server's Brave is offline, run
+  `~/.hermes/tools/chromium-1254/chrome-linux64/chrome --headless=new
+  --no-sandbox --user-data-dir=<tmp> --remote-debugging-port=<port>` and drive raw
+  CDP from Node (built-in `WebSocket`, no dependencies) — `Target.attachToTarget`
+  + `flatten`, wait `Page.loadEventFired` + the SPA's mount, then
+  `Page.captureScreenshot`. Fresh profile = no logins; authenticate the dashboard
+  with the `?auth=<base64>` handshake param or CDP input events. The global
+  `~/.config/opencode/AGENTS.md` carries the full recipe.
 
 A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
 `bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that
