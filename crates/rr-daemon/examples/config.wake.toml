@@ -1,0 +1,83 @@
+# Wake-slot / idle-probe demo (`[relay] wake_slot`): a variant of the CAD
+# scan for a **two-slot** plan in which one slot is received continuously
+# and the other is only probed. This is yayrf's `wake.*` mode: the named
+# slot is the *wake* slot — probed with one CAD every `wake_probe_ms`, RX
+# armed on a detection — and the *other* slot stays in continuous RX, so
+# its air is never time-sliced away.
+#
+# The trade is honest and asymmetric: the main slot (here the Meshtastic
+# LongFast air) is heard at all times, while a frame on the wake slot
+# (here the MeshCore net) is heard within one probe cadence — unless its
+# sender uses a longer preamble. A sender that knows it is talking to a
+# wake-mode receiver should use a preamble of at least
+# `wake_preamble` symbols (one probe interval + ~10 ms + 12 symbols,
+# capped at 790); at the 1000 ms cadence below that is 506 symbols on the
+# SF7/62.5k slot. Stock MeshCore/Meshtastic senders use 32/16, so they are
+# caught by the probe only by luck of timing — the cadence, not the
+# preamble, is what bounds the wait.
+#
+# After a frame is heard on the wake slot, the slot stays *woken*: it is
+# probed every `wake_active_ms` until it has been quiet for
+# `wake_timeout_s`, then it falls back to the idle cadence.
+#
+# Rules the validator enforces: exactly two slots, the name resolves,
+# `scan = "cad"` (a dwell plan would silently change meaning), non-zero
+# cadences, and an idle cadence that spans one probe cycle. Wake mode is
+# refused on a `[[radios]]` fabric.
+#
+# The CAD mechanics are the proven ones (AGENTS fact 35): CAD exit `0x00`
+# is a *trigger*, the driver's own `set_rx()` receives (CAD_RX/`0x01` is a
+# dead end on this clone), RXEN stays high during the probe, and a
+# detection arms an 8-symbol probe window with
+# `SetStopRxTimerOnPreambleDetect` so a false alarm costs one window while
+# a real preamble keeps the chip listening for the frame.
+[device]
+name = "rustrepeater-wake"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+# The continuous main slot: received at all times while wake mode runs.
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+# The probed wake slot: one CAD per cadence, RX armed on a detection.
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10
+# Wake mode is a CAD-scan variant: this key is required next to wake_slot.
+scan = "cad"
+# The probed slot. The other slot ("longfast") is the continuous main.
+wake_slot = "meshcore-us"
+# Idle cadence: one probe per second. Must span one probe cycle of the
+# wake slot (~17 ms on SF7/62.5k — the validator refuses less).
+wake_probe_ms = 1000
+# Woken cadence: after a frame on the wake slot, probe it every 200 ms…
+wake_active_ms = 200
+# …until it has been quiet for 60 s, then back to the idle cadence.
+wake_timeout_s = 60
+# yayrf's listen-before-talk on the transmit path: one CAD probe on the
+# egress slot before a queued relay leaves. A busy channel defers the item
+# (120/240/360/480 ms retries) and forces it out after `lbt_force_ms`
+# (yayrf 4000) of continuous busy.
+lbt = true
+lbt_force_ms = 4000

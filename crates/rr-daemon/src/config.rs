@@ -2343,7 +2343,46 @@ pub struct Relay {
     /// (yayrf `CAD_FAIL_MAX_MS = 4000`). Lab configs shorten it to test the
     /// force path without waiting four seconds.
     pub lbt_force_ms: u64,
+    /// Wake-slot / idle-probe mode (yayrf's `wake.*`): with **exactly two**
+    /// slots, the named one is the *probed* wake slot — the other stays in
+    /// continuous RX while this one gets a single CAD probe every
+    /// [`wake_probe_ms`](Self::wake_probe_ms). A detection arms RX on it long
+    /// enough for a full frame, and once a frame is heard the slot keeps being
+    /// probed every [`wake_active_ms`](Self::wake_active_ms) until it has been
+    /// quiet for [`wake_timeout_s`](Self::wake_timeout_s). `None` (the
+    /// default) scans the plan the way `scan` says, so an existing file is
+    /// unchanged. A CAD-scan variant: it requires `scan = "cad"`, because a
+    /// dwell plan would silently change meaning.
+    #[serde(default)]
+    pub wake_slot: Option<String>,
+    /// Interval between probes of the wake slot while idle, milliseconds
+    /// (yayrf `WAKE_PROBE_DEFAULT_MS = 1000`).
+    #[serde(default = "wake_probe_default_ms")]
+    pub wake_probe_ms: u16,
+    /// Quiet time on the wake slot before it drops back to the idle cadence,
+    /// seconds (yayrf `WAKE_TIMEOUT_DEFAULT_S = 60`).
+    #[serde(default = "wake_timeout_default_s")]
+    pub wake_timeout_s: u16,
+    /// Probe interval while the wake slot is woken, milliseconds (yayrf
+    /// `WAKE_ACTIVE_DEFAULT_MS = 200`): the main slot is still received
+    /// between probes, so this trades its relaying for how fast the wake slot
+    /// is heard.
+    #[serde(default = "wake_active_default_ms")]
+    pub wake_active_ms: u16,
     pub queue_depth: usize,
+}
+
+/// yayrf's `WAKE_PROBE_DEFAULT_MS`.
+fn wake_probe_default_ms() -> u16 {
+    1000
+}
+/// yayrf's `WAKE_TIMEOUT_DEFAULT_S`.
+fn wake_timeout_default_s() -> u16 {
+    60
+}
+/// yayrf's `WAKE_ACTIVE_DEFAULT_MS`.
+fn wake_active_default_ms() -> u16 {
+    200
 }
 
 impl Default for Relay {
@@ -2359,6 +2398,10 @@ impl Default for Relay {
             scan: "dwell".into(),
             lbt: false,
             lbt_force_ms: 4000,
+            wake_slot: None,
+            wake_probe_ms: wake_probe_default_ms(),
+            wake_timeout_s: wake_timeout_default_s(),
+            wake_active_ms: wake_active_default_ms(),
             queue_depth: 16,
         }
     }
@@ -3026,6 +3069,64 @@ impl Config {
                  cad (probe each visit, arm RX on detection)"
             ),
         }
+        // Wake-slot / idle-probe mode (yayrf's `wake.*`): a variant of the CAD
+        // scan in which one slot is received continuously and the named one is
+        // probed. Every rule below exists because the mode's shape is fixed —
+        // two slots, one probed — and a config that does not match the shape
+        // would silently do something other than what it says.
+        if let Some(name) = self.relay.wake_slot.as_deref() {
+            anyhow::ensure!(
+                !self.is_fabric(),
+                "[relay] wake_slot {name:?} is refused on a [[radios]] fabric: each radio runs \
+                 its own scan loop, and the continuous-main/probe-wake split has not been \
+                 carried through the per-radio plans — run wake mode on a single radio"
+            );
+            anyhow::ensure!(
+                self.scan_plan().len() == 2,
+                "[relay] wake_slot {name:?} needs a two-slot plan (this one has {}): the named \
+                 slot is probed while the other stays in continuous RX, and a plan of any other \
+                 size has no unambiguous 'other' slot",
+                self.scan_plan().len()
+            );
+            anyhow::ensure!(
+                self.relay.scan == "cad",
+                "[relay] wake_slot {name:?} requires scan = \"cad\": wake mode is a CAD-scan \
+                 variant (one probe per cadence, RX armed on detection), and a dwell plan would \
+                 silently change meaning instead"
+            );
+            let Some(wake_idx) = self.slot_index_named(name) else {
+                let have: Vec<&str> = self.scan_plan().iter().map(|s| s.name.as_str()).collect();
+                anyhow::bail!(
+                    "[relay] wake_slot {name:?} names no slot in the plan (it has {})",
+                    have.join(", ")
+                );
+            };
+            let wake = self.scan_plan()[wake_idx];
+            anyhow::ensure!(
+                self.relay.wake_probe_ms > 0,
+                "[relay] wake_probe_ms must be > 0 (the idle probe cadence of slot {name:?})"
+            );
+            anyhow::ensure!(
+                self.relay.wake_active_ms > 0,
+                "[relay] wake_active_ms must be > 0 (the woken probe cadence; 0 would leave the \
+                 wake slot probed only at the idle cadence after a wake, which wake mode does not \
+                 do — yayrf's `wake.active 0` belongs to its control-slot hold, which has no \
+                 counterpart here)"
+            );
+            // The cadence must span one probe cycle: an interval shorter than
+            // the visit itself means the loop probes back to back and never
+            // rests on the main slot — the round-robin scan this mode exists to
+            // avoid. The visit is priced against the wake slot's own preamble
+            // so the message names the budget the probe has to fit.
+            let visit = crate::cad::visit_ms(wake, crate::cad::symbols_for(wake.sf));
+            anyhow::ensure!(
+                (self.relay.wake_probe_ms as f32) >= visit,
+                "[relay] wake_probe_ms {} ms is shorter than one probe cycle of slot {name:?} \
+                 ({visit:.0} ms — retune, standby, CAD and the 5 ms TCXO start); the cadence has \
+                 to span the visit, or the loop never leaves the probe",
+                self.relay.wake_probe_ms
+            );
+        }
         if self.relay.lbt && self.relay.lbt_force_ms == 0 {
             anyhow::bail!(
                 "[relay] lbt_force_ms must be > 0 (seconds of continuous busy before the \
@@ -3685,6 +3786,128 @@ cr = 5
         let cfg: Config = toml::from_str(&text).expect("parses");
         cfg.validate().expect("validates");
         cfg
+    }
+
+    /// The bench's second slot, for the two-slot plans the wake tests need.
+    const WAKE_SLOTS: &str = "\
+[[slots]]
+name = \"meshcore-us\"
+protocol = \"meshcore\"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+";
+
+    /// A config from `BASE` plus the MeshCore slot and a `[relay]` body — the
+    /// shape every wake-mode rule is checked against.
+    fn wake_cfg(relay: &str) -> Config {
+        toml::from_str(&format!("{BASE}{WAKE_SLOTS}[relay]\n{relay}")).expect("parses")
+    }
+
+    /// The wake keys default to yayrf's numbers, and a file that never names
+    /// them validates exactly as it did before the keys existed.
+    #[test]
+    fn wake_defaults_are_yayrfs_and_an_absent_key_changes_nothing() {
+        let cfg: Config = toml::from_str(BASE).expect("parses");
+        assert!(cfg.relay.wake_slot.is_none());
+        assert_eq!(cfg.relay.wake_probe_ms, 1000);
+        assert_eq!(cfg.relay.wake_timeout_s, 60);
+        assert_eq!(cfg.relay.wake_active_ms, 200);
+        cfg.validate()
+            .expect("a file with no wake keys still validates");
+        // The deserialised defaults and the struct's own Default agree, so the
+        // two cannot drift.
+        let d = Relay::default();
+        assert_eq!(d.wake_probe_ms, cfg.relay.wake_probe_ms);
+        assert_eq!(d.wake_timeout_s, cfg.relay.wake_timeout_s);
+        assert_eq!(d.wake_active_ms, cfg.relay.wake_active_ms);
+        assert!(d.wake_slot.is_none());
+    }
+
+    /// A valid wake config: two slots, the CAD scan, a name that resolves.
+    #[test]
+    fn wake_mode_accepts_a_two_slot_cad_plan() {
+        let cfg = wake_cfg("scan = \"cad\"\nwake_slot = \"meshcore-us\"\n");
+        cfg.validate()
+            .expect("a two-slot CAD plan with a resolvable name");
+        assert_eq!(cfg.relay.wake_slot.as_deref(), Some("meshcore-us"));
+    }
+
+    /// One slot has no unambiguous "other" slot to keep receiving.
+    #[test]
+    fn wake_slot_needs_two_slots() {
+        let err = toml::from_str::<Config>(&format!(
+            "{BASE}[relay]\nscan = \"cad\"\nwake_slot = \"longfast\"\n"
+        ))
+        .expect("parses")
+        .validate()
+        .unwrap_err();
+        assert!(err.to_string().contains("two-slot"), "{err}");
+    }
+
+    /// A name the plan does not hold is refused with the names it does.
+    #[test]
+    fn wake_slot_name_must_resolve() {
+        let err = wake_cfg("scan = \"cad\"\nwake_slot = \"nope\"\n")
+            .validate()
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("names no slot"), "{msg}");
+        assert!(msg.contains("meshcore-us"), "{msg}");
+    }
+
+    /// Wake mode is a CAD-scan variant: on a dwell plan it would silently
+    /// change the meaning of the scan, so it is refused.
+    #[test]
+    fn wake_slot_requires_the_cad_scan() {
+        let err = wake_cfg("scan = \"dwell\"\nwake_slot = \"meshcore-us\"\n")
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("requires scan"), "{err}");
+    }
+
+    /// A zero cadence probes back to back (or not at all); both are refused
+    /// with the reason, not silently clamped.
+    #[test]
+    fn wake_cadences_must_be_nonzero() {
+        let err = wake_cfg("scan = \"cad\"\nwake_slot = \"meshcore-us\"\nwake_probe_ms = 0\n")
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("wake_probe_ms"), "{err}");
+        let err = wake_cfg("scan = \"cad\"\nwake_slot = \"meshcore-us\"\nwake_active_ms = 0\n")
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("wake_active_ms"), "{err}");
+    }
+
+    /// The idle cadence must span one probe cycle of the wake slot: the
+    /// MeshCore SF7/62 visit is ~17 ms, so 10 ms is refused and 100 ms is in.
+    #[test]
+    fn wake_probe_must_span_one_probe_cycle() {
+        let err = wake_cfg("scan = \"cad\"\nwake_slot = \"meshcore-us\"\nwake_probe_ms = 10\n")
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("shorter than one probe cycle"),
+            "{err}"
+        );
+        // The default (1000 ms) and a lab-shortened 100 ms both pass.
+        wake_cfg("scan = \"cad\"\nwake_slot = \"meshcore-us\"\nwake_probe_ms = 100\n")
+            .validate()
+            .expect("100 ms spans the ~17 ms visit");
+    }
+
+    /// The per-radio plans of a fabric each run their own scan loop; the
+    /// continuous-main/probe-wake split has not been carried through them.
+    #[test]
+    fn wake_mode_is_refused_on_a_fabric() {
+        let err = wake_cfg(
+            "scan = \"cad\"\nwake_slot = \"meshcore-us\"\n[[radios]]\nname = \"r2\"\nbackend = \"ch341\"\n",
+        )
+        .validate()
+        .unwrap_err();
+        assert!(err.to_string().contains("fabric"), "{err}");
     }
 
     #[test]
