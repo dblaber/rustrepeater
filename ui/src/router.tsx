@@ -10,6 +10,7 @@ export type Route =
   | "/map"
   | "/tx"
   | "/slots"
+  | "/identities"
   | "/channels"
   | "/config";
 
@@ -23,6 +24,7 @@ const ROUTES: Route[] = [
   "/map",
   "/tx",
   "/slots",
+  "/identities",
   "/channels",
   "/config",
 ];
@@ -36,6 +38,7 @@ const ROUTE_LABELS: Record<Route, string> = {
   "/map": "Map",
   "/tx": "Transmit",
   "/slots": "Slots",
+  "/identities": "Identities",
   "/channels": "Channels",
   "/config": "Config",
 };

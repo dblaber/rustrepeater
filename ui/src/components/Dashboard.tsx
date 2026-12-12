@@ -2,8 +2,7 @@ import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch } fr
 import { StatCard } from "./StatCard";
 import { SlotCard } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
-import { IdentityCard } from "./IdentityCard";
-import { PositionCard } from "./PositionCard";
+import { IdentitySummary } from "./IdentitySummary";
 import { FirstRun } from "./FirstRun";
 import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
@@ -21,10 +20,13 @@ function Row({ label, hint }: { label: string; hint?: string }) {
 
 export function Dashboard() {
   const credential = useAuth().version();
-  const { data, error, refresh } = usePoll<Status>(() => get<Status>("/api/status"), 2000, [credential]);
+  // Neither poll needs a manual refresh any more: the identity cards that
+  // asked for one after a write are gone, and the run's truth arrives on the
+  // next tick of the same poll.
+  const { data, error } = usePoll<Status>(() => get<Status>("/api/status"), 2000, [credential]);
   // Fabric-ness is a config fact, not a runtime one — ask the config once per
   // poll window rather than infer it from a slot count or a zero-valued counter.
-  const { data: effective, refresh: refreshConfig } = usePoll<Effective>(
+  const { data: effective } = usePoll<Effective>(
     () => get<Effective>("/api/config/effective"),
     5000,
     [credential],
@@ -133,41 +135,18 @@ export function Dashboard() {
         {data.slots.map((slot) => <SlotCard key={slot.name} slot={slot} />)}
       </div>
 
-      <Row label="Configured identity" hint="the two frames this radio identifies with" />
-      <IdentityCard
+      {/* All three identities in one read-only card since the split: the two
+          identity frames and the fixed position, each answering with the run's
+          own truth. Editing lives on /identities. The position half keeps the
+          old gate — a daemon that answers neither half of the table gets no
+          half, rather than a heading dangling over nothing. */}
+      <Row label="Configured identity" hint="what this radio broadcasts as" />
+      <IdentitySummary
         identity={data.identity}
         effective={effective}
         monitor={data.monitor}
         now={clock}
-        reload={() => {
-          refresh();
-          refreshConfig();
-        }}
       />
-
-      {/* One broadcast table, armed or not. The gate used to be
-          `data.identity?.position`, which is the **armed** schedule — so a file
-          with no `[position]`, or one that is disabled, got no card, and the card
-          is the only surface that can write that table. The control that enables a
-          feature must not be gated on the feature already being on. What is left
-          here is the honest case for hiding it: a daemon that answers neither half
-          of the table at all, which is a daemon older than the view — and the row
-          heading moves with the card so it never dangles over nothing. */}
-      {data.identity?.position || effective?.position_file || effective?.position ? (
-        <>
-          <Row label="Fixed position" hint="where this radio says it is, and how often" />
-          <PositionCard
-            position={data.identity?.position}
-            effective={effective}
-            monitor={data.monitor}
-            now={clock}
-            reload={() => {
-              refresh();
-              refreshConfig();
-            }}
-          />
-        </>
-      ) : null}
 
       <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} />
     </>

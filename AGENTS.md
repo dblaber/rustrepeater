@@ -776,8 +776,17 @@ scan loop. `docs/web-api.md` is the endpoint reference.
 primitives; each page's own rules live in `ui/src/styles/<page>.css`, imported by
 the component that owns them),
 lucide-react icons, no component kit, no router library
-(ten routes over the history API, in nav order: `/` `/events` `/snoop` `/metrics`
-`/nodes` `/map` `/tx` `/slots` `/channels` `/config`). The one non-local asset is
+(twelve routes over the history API, in nav order: `/` `/events` `/snoop` `/scan`
+`/metrics` `/nodes` `/map` `/tx` `/slots` `/identities` `/channels` `/config`).
+**Identity is its own tab** (`/identities`, 2026-12-12): an identity is always
+tied to a slot, so the MeshCore advert (`[mc_advertise]`), the Meshtastic
+nodeinfo (`[nodeinfo]`) and the fixed position (`[position]`) each carry a slot
+picker beside their name/interval editors — repointing a slot is a file write,
+and a stale named slot is resolved instead of refusing the page. `Send now` only
+queues (`POST /api/advert`) and never claims a transmit. The Overview renders a
+read-only `IdentitySummary` that links back here, and `/slots` shows which
+identity each slot carries and warns — with a **Repoint it on Identity** link —
+when a draft removes or renames a slot a table names. The one non-local asset is
 the map's basemap: `/map` uses **Leaflet + OpenStreetMap raster tiles**, so the CSP
 in `web/assets.rs` names `https://tile.openstreetmap.org` in `img-src` and the page
 says out loud that the tiles come from there and are OSM's terms. **The same

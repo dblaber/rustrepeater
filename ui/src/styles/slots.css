@@ -103,3 +103,31 @@
 .slot-outcome {
   margin-top: 12px;
 }
+
+/* The identity row on a slot card: which scheduled broadcast leaves from this
+   slot. One chip per identity, or a short "no identity" — the association the
+   write routes refuse to orphan, shown on the card before the operator deletes
+   the slot. The row's own gap comes from `.slot-editor`'s column gap. */
+.slot-identities {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The warning a draft that removes or renames a used slot earns: one line per
+   identity, each carrying its own repoint action. Sentence and button are flex
+   items, so a wrapped sentence leaves the button on its own line rather than
+   hanging off a baseline. */
+.id-notice ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.id-notice li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 4px;
+}

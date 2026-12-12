@@ -15,6 +15,7 @@ import { NodesPage } from "./components/NodesPage";
 import { MapPage } from "./components/MapPage";
 import { TxPage } from "./components/TxPage";
 import { SlotsPage } from "./components/SlotsPage";
+import { IdentitiesPage } from "./components/IdentitiesPage";
 import { ChannelsPage } from "./components/ChannelsPage";
 import { ConfigPage } from "./components/ConfigPage";
 import { RunControls } from "./components/RunControls";
@@ -136,6 +137,7 @@ function Shell() {
       case "/map": return <MapPage />;
       case "/tx": return <TxPage />;
       case "/slots": return <SlotsPage />;
+      case "/identities": return <IdentitiesPage />;
       case "/channels": return <ChannelsPage />;
       case "/config": return <ConfigPage />;
     }

@@ -10,6 +10,7 @@
 
 import {
   ChartNoAxesGantt,
+  Fingerprint,
   KeyRound,
   Layers,
   LayoutDashboard,
@@ -46,6 +47,7 @@ export const NAV: readonly NavItem[] = [
   { to: "/map", label: "Map", short: "Map", icon: MapPin },
   { to: "/tx", label: "Transmit", short: "Transmit", icon: Send },
   { to: "/slots", label: "Slots", short: "Slots", icon: Layers },
+  { to: "/identities", label: "Identities", short: "Identity", icon: Fingerprint },
   { to: "/channels", label: "Channels", short: "Channels", icon: KeyRound },
   { to: "/config", label: "Config", short: "Config", icon: Settings },
 ];
