@@ -2790,10 +2790,10 @@ line is now what the lint measures: `tools/ui-copy-lint.mjs` counts the daemon s
 two buckets — **served** (`crates/rr-daemon/src/web/*`, `server.rs`, `viewer.rs`, the two
 `presets.rs`) and **log** (everything else) — because a startup `WARN:` about a config key
 is read once in a terminal and is worth its words, while a caveat on a phone is not. The
-ratchet is **footers 0 · UI strings over 25w 10 · served literals over 30w 5 · log
+ratchet is **footers 0 · UI strings over 25w 9 · served literals over 30w 4 · log
 literals 33**, from 15 UI / ~83 daemon before the sweep, and `UI_LINT_DETAIL=1` prints
-every one. The served five are the noise `no floor:` caveat, the TLS refusal, the survey
-join rule and the two preset-table caveats; the remaining mass is `config.rs`'s 21 startup
+every one. The served four are the TLS refusal, the survey join rule and the two
+preset-table caveats; the remaining mass is `config.rs`'s 21 startup
 warnings, named as backlog and deliberately not touched. (3) **Shortening may not lose a
 fact**: silence is never evidence an air is quiet (both preset caveats, the survey note),
 `floor_pct` is this run's own CAD false-arm rate, `verified: false` already says *this
@@ -2811,7 +2811,13 @@ closed `<details>` (a `getBoundingClientRect().height` test is **wrong** on mode
 which hides closed-details content with `content-visibility` and leaves the box sized:
 ask `innerText` and a hit-test instead), and only two rendered strings over 25 words,
 both daemon-served notes. **901 tests green**, clippy `-D warnings`, `tsc` and
-`check:tokens` clean. Long form: *"Everything should be just words"* in `docs/TODO.md`.
+`check:tokens` clean. One shortening also **corrected a claim**: the all-reads-rejected
+noise note used to say the rejections "point at the clone not implementing opcode 0x15",
+but fact 43 proved that opcode live on this chip (30/30 plausible `rr-spike --noise`
+reads) and fact 44's open item says it is the 62.5 kHz arms that answer `0xff` — so the
+note now says *the read failed, not the air*, which is what the evidence supports. A
+sweep that only counts words would have kept that sentence and its wrong diagnosis.
+Long form: *"Everything should be just words"* in `docs/TODO.md`.
 
 ## The operator round of 2026-11-29 (five features)
 

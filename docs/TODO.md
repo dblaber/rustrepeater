@@ -1131,9 +1131,17 @@ name and the position of a node are claims, `MeshCore's SF/BW/CR are owner setti
 and a wrong frequency reads as silence rather than an error. `docs/web-api.md`'s
 verbatim quotes moved with the strings.
 
+**Shortening caught one wrong claim.** The note a `/noise` slot answers when *every*
+`GetRssiInst` read was rejected used to say the rejections "point at the clone not
+implementing opcode 0x15". Fact 43 proved that opcode live on this chip (30 of 30
+plausible reads from `rr-spike --noise`), and fact 44's open item is that the 62.5 kHz
+arms answer `0xff`. The note now says the read failed, not the air — which is what the
+bench actually measured, and is shorter. A word-count sweep alone would have kept the
+sentence.
+
 **The copy budget is a ratchet, in four numbers now** (`tools/ui-copy-lint.mjs`):
-footers **0**, UI strings over 25 words **10** (was 15), daemon literals over 30 words
-split into **served 5** (was ~40) and **log 33** (was ~45) — measured on the same tree
+footers **0**, UI strings over 25 words **9** (was 15), daemon literals over 30 words
+split into **served 4** (was ~40) and **log 33** (was ~45) — measured on the same tree
 with the tool that now exists to measure it. `UI_LINT_DETAIL=1` prints every one of
 them, and the served five are the noise floor's `no floor:` caveat, the TLS refusal,
 the survey join rule, and the two preset-table caveats. The backlog with the most words
