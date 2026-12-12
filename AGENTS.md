@@ -2515,8 +2515,21 @@ exempt) so one MeshPacket id goes up once per gateway. Pinned by
 `cargo test --workspace` 898 green, clippy `-D warnings` clean, and
 `docs/mqtt.md` gained *One envelope per MeshPacket id*. The deployed daemon ran
 from 03:24:48 with MQTT on until an `exec` at 03:49:57 picked up the file's
-`[mqtt] enabled = false`, which is why `/api/status` now answers `publishes: 0`
-while malla still holds the rows from that 03:46–03:49 window.
+`[mqtt] enabled = false`, which is why `/api/status` answered `publishes: 0`
+while malla still held the rows from that 03:46–03:49 window. **Fixed image
+(`06793cc8b1be`) redeployed 2026-12-12 04:37Z with `[mqtt] enabled = true`
+(the prior deployed image is `rustrepeater:prev`, `2c02e4df94dc`). Verified two
+ways in the 04:40–04:44Z window:** malla's
+`GET /api/packets/data?gateway_id=!9d211c4e` returned **15 receptions, all
+`channel: "LongFast"`, 15 distinct `mesh_packet_id`s, zero duplicates** (the old
+window is still visible as 5–6 repeats per id under `0x9E`/`0xBA`/`0x55` —
+historical rows malla does not rewrite), while an independent broker capture of
+`msh/US/NY/2/e/+/!9d211c4e` held 12 `ServiceEnvelope`s, **all
+`…/2/e/LongFast/!9d211c4e`, 12 distinct `(from, id)`, none repeated** — each
+matching one of the malla rows. `/api/status` carried `skipped:
+{"not_decrypted": 2}`: the frames it should not upload are counted, not renamed.
+`enabled = true` is a UI-writable setting (`MqttPanel`), so an operator who wants
+the bus off again can turn it off without a shell.
 
 **A write confirmation is a title, one clause and the paths (2026-12-11, operator
 screenshot: the MQTT card's `Written` notice was a tall wall of prose).** Three
