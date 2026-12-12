@@ -2483,7 +2483,9 @@ it). Graded by `the_published_default_key_reads_a_channel_we_could_not_predict`
 clippy `-D warnings` clean. Remaining relay deviations are feature gaps, not
 malformed frames: no favorite-router hop preservation, no next-hop re-resolution
 for a directed unicast, no `rebroadcast_mode`/favorites/auth gates, and
-`id as u8` where firmware maps a `0x00` low byte to `0xFF`.
+`id as u8` where firmware maps a `0x00` low byte to `0xFF`. The deferred
+implementation list for those is tracked as **G1–G9** in `docs/TODO.md` under
+*Relay-policy gaps accepted at the 2026-12-11 malla audit*.
 
 **A write confirmation is a title, one clause and the paths (2026-12-11, operator
 screenshot: the MQTT card's `Written` notice was a tall wall of prose).** Three
