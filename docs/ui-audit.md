@@ -151,3 +151,35 @@ The TX stat caption is `"0 failed · 0 yielded to another node · 0 duplicates �
 - Rendered against live `backend = "sim"` daemon on `0.0.0.0:8099` (`rustrepeater bench (sim)`, 1 slot, 0 traffic). Screenshots of all 11 routes at 1440×900 and /, /events, /snoop, /nodes, /tx, /slots, /channels, /config, /scan, /metrics, /map.
 - Confirmed-in-browser defects (P1.1–P1.3): `config` page Server row and CAD row, Overview subtitle.
 - Known data quirks (not UI bugs): `radio: "a"`, `server_port: null`, `events: 10` (0 this run), `CAD shortest_preamble_ms: 131.1000010351562` — all reported as answers, not inferred.
+
+## Round of 2026-12-12 — the rules the operator set by name
+
+The ask was one sentence — *"audit everything and shorten everything: I prefer words
+instead of sentences"* — plus five named strings to delete or rewrite. What it settled,
+beyond the sweep rules above:
+
+| Rule | Why it is a rule and not a taste |
+| --- | --- |
+| **A setting that belongs to a protocol is labelled with the protocol, once, in the heading** — `Meshtastic` / `MeshCore`, not `Mesh protocol` on ten fields inside one card | Two cards with the same five fields are only distinguishable by their title; a field label repeating the card's name is the sentence the reader already read |
+| **A value the daemon is already using is shown, never blanked** — a field with no slice value is seeded from `mqtt_effective` | An empty input over a working value reads as "nothing is configured", which is the lie this UI's rules forbid; the *unset* case is shown in the chips of `Defaults both inherit` instead |
+| **A chip beats a sentence where the reader is not blocked** — `Encrypted on channel LongFast`, `no password`, `unknown`, `off` | The 2026-12-09 rule extended: the snoop feed and the bus card were still writing full clauses for facts a word carries |
+| **The daemon's own strings are copy too** — `default_channel.*.note` was the longest sentence on `/channels` and lives in `config_api.rs` | Shortening a page can end in a page that still prints the daemon's paragraph. The two notes are asserted **together** because their difference (tried on *any* unclaimed hash vs *one* hash) is the fact they exist to carry |
+| **A menu is not a limit** — presets start at 3 h, the typed field accepts from `interval_route_min_s` | A picker that offers 3 h and then refuses 900 s is a dead button, and a file that says 900 s is a *working* file. A file faster than the menu is stated once (`File says 15 m — faster than this picker.`) and nothing is pre-selected |
+| **Nothing on the page may imply a control exists that does not** — three URL fields became two, because the third wrote a key no protocol reads alone | The operator's "not three" was correct: the shared field was real, and its meaning ("both, unless a slice overrides") was a paragraph |
+
+**Deleted outright** (each had a heading, a badge or the field's own `placeholder`
+carrying the fact already): `Credential: the password stored in the file — never read
+back. Set it in the card above.`, `set by this block`, ` — a type, not a role`,
+`carried by the id above`, `blank = the shared broker`, `the floor this route refuses`,
+`The defaults both protocols share…` as a paragraph.
+
+**Grading traps worth repeating**: a page that renders nothing at `heard 0` cannot
+grade its own copy — grep the **shipped bundle** (`assets/index-*.js` served by the
+daemon) for the strings instead of the rendered DOM; and a screenshot taken with a CDP
+`clip` outside the viewport photographs blank, so `scrollIntoView` first (a 676-byte PNG
+is that bug, not a broken card).
+
+**Numbers**: `tools/ui-copy-lint.mjs` **footers 0, long strings 10** — from 5 footers
+and 37 long strings when the 2026-12-09 audit began. The remaining ten are regex false
+positives on `protocol === "meshtastic"`-style expressions, which the counter reads as
+prose.

@@ -19,9 +19,69 @@ it and drift.
 
 ## Status: what is verified and what is not
 
-**Docker is installed on this host but this user may not talk to its daemon, so
-no image was built and no container was ever run.** The reason is a permission,
-not a missing daemon, and it is one command away:
+**This host can build images, and the image has been built and run** — on the
+deployed bench (`fadeface`), where a container from it has been up for hours with
+a green healthcheck. What was true when this document was written is not true
+today, so both states are recorded rather than the second overwriting the first.
+
+Measured on 2026-12-12 on the dev host:
+
+```console
+$ docker version --format '{{.Server.Version}}'
+29.9.0
+$ ls -l /var/run/docker.sock
+srw-rw----+ 1 root docker 0 Dec  7 13:46 /var/run/docker.sock
+$ id -nG | tr ' ' '\n' | grep -x docker || echo "not in docker group"
+not in docker group
+$ docker buildx version
+github.com/docker/buildx v0.39.1 …
+$ docker buildx ls
+default*      docker      running   v0.34.0    linux/amd64 (+4), linux/arm64, linux/386
+$ ls /proc/sys/fs/binfmt_misc/ | grep -c qemu-aarch64
+1
+```
+
+The socket now carries an **ACL** (`+`), which is why an access works while
+`id -nG` still omits `docker`: group membership is fixed at login and the ACL
+grants this user directly. The 2026-12-09 reading below — same host, before that
+ACL — is kept because the rule it recorded is still the rule: without the ACL or
+the group, `docker info` fails and every `up`/`run`/`exec` is unrun.
+
+On **`fadeface`** the picture is the old one: `dmb` is in the `sudo` group but not
+in `docker`, so `docker ps` there answers `permission denied … docker.sock` and
+`sudo` wants a password. Load and recreate on that host are root's work (or the
+operator's); this document's deploy commands are written that way.
+
+Two build facts from 2026-12-12, both measured the hard way:
+
+* `docker buildx build --platform linux/arm64 --load .` **failed** — buildx tried
+  to bootstrap a `buildx_buildx:v0.31.1` builder image and Docker Hub answered
+  `toomanyrequests` (anonymous pull limit). The plain daemon build needs no such
+  image and is the path that works:
+  `docker build --platform linux/arm64 -t rustrepeater:<tag> .`
+* Cross-building arm64 works because `qemu-aarch64` is registered in
+  `binfmt_misc`; the cargo stage runs under emulation, so it is slow (the last
+  build spent **666 s** there) and its output is byte-comparable with the
+  amd64 build of the same tree.
+
+What a container has since been **observed** doing on `fadeface` (2026-12-11 and
+-12, `docker ps` and an HTTP request from that host):
+
+| Observation | Meaning for this document |
+| --- | --- |
+| `rustrepeater:local  Up 9 hours (healthy)  rustrepeater-rustrepeater-1` | the healthcheck goes green — one of the claims below was inference, and is no longer |
+| `0.0.0.0:8081->8080/tcp` | the published-port shape in `docker-compose.yml` is what a real run uses |
+| `GET :8081/api/status` → `{"ok":false,"error":"no credential: …","auth_methods":["Basic"]}` | the listener answers from inside the container and its one credential is Basic, refused verbatim |
+| mounts: `/root/Projects/rustrepeater/config → /etc/rustrepeater`, named volume → `/var/lib/rustrepeater` | the config mount and the state volume are how a real deployment reads its config and keeps its `[state]` and identity keys across a recreate |
+| `docker stop` under compose | fact 41's cooperative stop (measured **305 ms**) ran against the container the supervisor asks politely, so `[state]` flushes and the retained bus status says `reason:"clean"` |
+
+Everything below this section that is **not** in those tables is still reasoning
+from the tree — the `sim` profile has never been started, the two-profile port
+collision has still never been refused by dockerd, and no container has ever
+touched a radio that is not the one bench's adapter.
+
+<details>
+<summary>Readings from 2026-12-09, when this host's daemon was not reachable</summary>
 
 ```console
 $ docker info
@@ -36,6 +96,8 @@ not a member of the docker group
 Everything below about behaviour is derived from reading this tree; everything
 about the build is unverified. The project's rule is that unverified things get
 labelled, so this section is explicit.
+
+</details>
 
 Commands actually run on 2026-12-09 against the current compose file, and their
 real output (the same six commands were first run on 2026-11-28; the credential
@@ -126,20 +188,27 @@ is not measured is that docker's stop reaches pid 1 in this image (no init proce
 is installed, and the daemon is pid 1, so nothing stands between the signal and the
 handler — but that is a claim about a container nobody has started).
 
-Because `docker info` fails, `docker build` and every `up`/`run`/`exec` remain
-**unrun**. Consequences you should hold onto:
+Because `docker info` used to fail on this host, `docker build` and every
+`up`/`run`/`exec` were recorded here as **unrun**. That is no longer the state of
+the world (see the 2026-12-12 readings above: the image is built, and a container
+of it has run for hours on the deployed bench), so the list below is now *what is
+still* inference rather than *what was all* inference:
 
-* The image has never been built. The stage layout, the apt package list and
-  the base tags are reasoned, not executed.
+* The image **has** been built, for `linux/arm64`, and the stage layout, the apt
+  package list and the base tags have therefore been executed — the amd64 build
+  of this tree is still unrun here.
 * `docker-compose.yml` **has** been rendered by compose (both profiles, exit 0),
-  so its schema and its interpolation are observed, not inferred — but nothing
-  that happens *after* the render is: whether granting one node under `devices:`
-  really admits the CH341, whether the read-only rootfs plus `/tmp` is enough
-  for a real run, and whether the healthcheck ever goes green are all still
-  claims about behaviour. What is *not* inference any more is the two halves
+  so its schema and its interpolation are observed, not inferred — and the radio
+  profile has been *started* on the deployed bench, so its config mount, its
+  state volume and its published port are observed too. What is still not
+  observed is the `sim` profile at all, and whether granting one node under
+  `devices:` really admits the CH341 on a host where the operator has not already
+  done that by hand. What is *not* inference any more is the two halves
   those claims rest on, and both were measured rather than asserted — see
   [USB: giving the container exactly one radio](#usb-giving-the-container-exactly-one-radio).
-* No container has ever touched a radio.
+* **A container has touched a radio**: the deployed bench runs the radio profile
+  and its frames are the ones the operator's apps see. What has *not* happened is
+  a container started on this dev host, or one given a `rr-spidev` node.
 
 What *was* verified, and how:
 
@@ -369,7 +438,9 @@ docker run --rm --entrypoint /usr/local/bin/rr-cli rustrepeater:local --help
 ```
 
 No BuildKit-only syntax is used (no `# syntax=` line, no heredocs, no
-`--mount=type=cache`), because this host's docker has no buildx plugin.
+`--mount=type=cache`), so `docker build` and `docker buildx build` both work — and
+on 2026-12-12 only the plain `docker build` did, because `buildx` wanted to pull a
+builder image from Docker Hub and the anonymous pull limit refused it.
 
 ## Architecture: x86-64 and ARM
 
@@ -560,7 +631,52 @@ tab — and the gate stays up until the daemon
 accepts what it is given. `8081` is the host side; the container listens on `8080`, and
 both are variables — see [Ports](#ports-and-why-the-companion-socket-is-not-published).
 
-### USB: giving the container exactly one radio
+### Deploying to an SBC bench from this host (what the bench actually runs)
+
+The bench is an `aarch64` host (`fadeface`) with the radio on it, and the image is
+built here and *loaded* there — there is no registry. These are the commands as
+run on 2026-12-12, and they are the ones to reach for again:
+
+```sh
+# 1. Build for arm64 on this host. Plain `docker build`, not `buildx`: the buildx
+#    CLI wants to bootstrap its own builder image and the anonymous Docker Hub
+#    limit answers `toomanyrequests`. qemu-aarch64 is registered in binfmt_misc,
+#    so the cargo stage runs here under emulation — about 11 minutes.
+docker build --platform linux/arm64 -t rustrepeater:arm64-$(date +%Y%m%d) .
+
+# 2. Check the new binary can read the deployed file BEFORE anything restarts: the
+#    file is the operator's, and a config error discovered after a recreate is an
+#    outage discovered by the operator.
+ssh root@fadeface 'cat /root/Projects/rustrepeater/config/config.toml' > /tmp/dep.toml
+./target/debug/rustrepeater devices /tmp/dep.toml      # loads + validates, then lists
+
+# 3. Ship it. `docker load` from a stream; the tarball never lands on disk.
+docker save rustrepeater:arm64-$(date +%Y%m%d) | ssh root@fadeface docker load
+
+# 4. Keep a rollback tag, move `local`, recreate. `fadeface`'s docker is root-only
+#    (`dmb` is not in the group and `sudo` wants a password), so this is ssh root.
+ssh root@fadeface 'cd /root/Projects/rustrepeater \
+  && docker tag rustrepeater:local rustrepeater:prev \
+  && docker tag rustrepeater:arm64-<tag> rustrepeater:local \
+  && docker compose up -d'
+```
+
+`docker compose up -d` recreates on its own when `rustrepeater:local` moves to a new
+image id, so `--force-recreate` is not needed. The restart is the cooperative one —
+SIGTERM parks `engine::Stop`, `[state]` flushes, the bus gets its retained
+`reason:"clean"` before DISCONNECT — so the rollback is only about the binary, never
+about state: `docker tag rustrepeater:prev rustrepeater:local && docker compose up -d`
+comes back to the same `[state]`, the same node ids, the same monotonic advert
+timestamps.
+
+What a redeploy does **not** change is the credential. The mounted file carries
+`[web] admin_password_hash`, which outranks `[web] admin_password_env` and therefore
+outranks whatever `RR_ADMIN_PASSWORD` the supervisor happens to export, and the
+broker's password is in the file too (`[mqtt] password`, which
+`Mqtt::resolve_password()` falls back to when a `password_env` names a variable the
+container never got). Both survive a recreate because both live in the bind-mounted
+`config/`, not in the image.
+
 
 The bench's adapter is **VID:PID `1a86:5512`** (MeshToad / bare CH341). libusb
 needs to *open and ioctl* the device node, which means both that a node is

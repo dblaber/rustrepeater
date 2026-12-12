@@ -3024,10 +3024,16 @@ built around, in one line each:
   `[web] admin_password_env`, is **not** enforced by compose — `${VAR:?…}`
   broke the other profile, so the refusal lives in the daemon, which is the thing that
   reads it), and
-  `docs/containerization.md`. **The image has never been built or run**: the
-  verification host's docker daemon is reachable only to root and the `docker`
-  group, so all three files are labelled
-  unverified there rather than described as working.
+  `docs/containerization.md`. **The image is built and running** (2026-12-11 on):
+  `docker build --platform linux/arm64` on this host (qemu-aarch64 in `binfmt_misc`;
+  note `docker buildx build` fails here — it tries to pull a builder image and Docker
+  Hub answers `toomanyrequests`), loaded on `fadeface`, where the container is
+  `healthy` on `0.0.0.0:8081→8080` with the config mounted from
+  `/root/Projects/rustrepeater/config` and `[state]`/identity keys in a named volume.
+  The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
+  omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
+  `ssh root@fadeface` work. Still unrun: the `sim` profile, an amd64 image, `rr-spidev`
+  nodes in a container, and a fabric in a container.
 - `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
   airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`
   (alias `listen`) and `mc-listen` for RX (`listen --protocol mt|mc` is the
