@@ -1154,3 +1154,18 @@ and `warnings` read as served; eleven routes rendered in Chrome for Testing at 1
 360 px — `scrollWidth == clientWidth` on all eleven, nothing painted inside a closed
 `<details>`, and only two rendered strings over 25 words, both daemon notes. Rust
 901 tests green, clippy `-D warnings` clean, `tsc`/`check:tokens` clean.
+
+**Deployed 2026-12-12 15:44Z** as `rustrepeater:arm64-20261212b`, retagged `local`,
+container recreated on fadeface (`healthy`). The deploy is proved by the **served
+bundle**, not by the tag: `sha256` of `ui/dist/assets/index-*.js`, `index-*.css` and
+`index.html` equals what `curl http://127.0.0.1:8081/…` answers (three for three).
+`docker save | docker load` gives the same content a **different image id on each host**
+(here `c890689c70dd` on the dev host, `6c57e8921f1e` on fadeface), which is exactly why
+an id is not the check. Live: both MQTT sessions connected as `rustrepeater-a-mt` and
+`rustrepeater-a-mc` with the new banner line (`… one it could not open publishes nothing,
+as firmware does`), the retained `msh/US/NY/status` document is present and carries this
+run's counters, and an unauthenticated `/api/status` answers the swept 401 body with
+`x-auth-methods: Basic` and **no** `WWW-Authenticate` (fact 47). A 150 s broker capture on
+`msh/US/NY/2/e/+/!9d211c4e` took one row, named `LongFast`; the 230 s capture after it took
+none, which is the air being quiet and not the uplink being broken (fact 21) — the
+one-envelope-per-id rule stays verified by the 04:40–04:44Z window.
