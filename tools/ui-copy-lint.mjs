@@ -31,14 +31,14 @@ const LONG_WORDS = 25;
 const DAEMON_WORDS = 30;
 const BUDGET_FOOTERS = 0;
 // The 2026-12-12 sweep measured 15 UI strings and 83 daemon literals at HEAD,
-// and landed 10 and 55. The remaining UI hits are computed chip chains (the
+// and landed 9 UI / 4 served / 33 log. The remaining UI hits are computed chip chains (the
 // dashboard's TX funnel, the relay row's stats, the slots page's key facts),
 // where the words are values the page had to print; docs/ui-audit.md names them.
-const BUDGET_LONG = 10;
+const BUDGET_LONG = 9;
 // The daemon side is measured in two buckets: `served` is a string that can
 // reach a browser (a note, a caveat, a refusal the dashboard prints verbatim),
 // `log` is a startup warning or a run line. Same sweep, different bar.
-const BUDGET_DAEMON_SERVED = 5;
+const BUDGET_DAEMON_SERVED = 4;
 const BUDGET_DAEMON_LOG = 33;
 
 const DAEMON_DIRS = [

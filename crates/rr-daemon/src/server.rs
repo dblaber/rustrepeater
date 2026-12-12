@@ -1188,11 +1188,13 @@ impl ChannelCondition {
     /// Why there is no floor at all, in the terms this slot's counters support.
     ///
     /// Three different absences, and the prose must not claim the wrong one: no
-    /// read has ever been attempted, every read was rejected (the absent-opcode
-    /// signature), or reads exist and were plausible but none of them is inside
-    /// the window being asked about. The third is the one a naive note gets wrong
-    /// — it blames the chip for a window that is simply narrower than the slot's
-    /// last visit.
+    /// read has ever been attempted, every read was rejected (the read answered
+    /// the wrong thing — on this bench the BW62.5 arms do exactly that, which is
+    /// why the note says *the read failed* rather than blaming an absent opcode,
+    /// fact 43 having proved the opcode is live), or reads exist and were
+    /// plausible but none of them is inside the window being asked about. The
+    /// last is the one a naive note gets wrong — it blames the chip for a window
+    /// that is simply narrower than the slot's last visit.
     fn noise_absent_note(&self) -> String {
         if self.reads == 0 {
             if self.away > 0 {
@@ -1208,10 +1210,9 @@ impl ChannelCondition {
         }
         if self.rejected == self.reads {
             return format!(
-                "no floor: {}/{} GetRssiInst reads this run were rejected as \
-                     implausible (outside -125..=-20 dBm). They were taken in RX, so this \
-                     points at the clone not implementing opcode 0x15 (fact 7), not at a \
-                     slot that left RX — `rr-spike --noise` answers it",
+                "no floor: {}/{} GetRssiInst (opcode 0x15) reads this run were rejected as \
+                     implausible (outside -125..=-20 dBm) while the chip reported RX — the \
+                     read failed, not the air; `rr-spike --noise` answers it on this chip",
                 self.rejected, self.reads
             );
         }
