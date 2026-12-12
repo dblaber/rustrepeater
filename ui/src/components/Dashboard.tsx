@@ -38,7 +38,7 @@ export function Dashboard() {
           <div className="big">⚠</div>
           <b>Could not read the daemon</b>
           <p className="n">{error.message}</p>
-          <p className="n">Is the daemon running with <code>[web] listen</code>? Check the <b>Config</b> page.</p>
+          <p className="n">Check that the daemon runs with <code>[web] listen</code>.</p>
         </div>
       </div>
     );
@@ -90,7 +90,7 @@ export function Dashboard() {
           v={formatNumber(data.events_this_run ?? data.events)}
           n={
             data.events_this_run === undefined
-              ? "log lines since the daemon started, or earlier — this daemon only answers the cursor"
+              ? "log lines — may include earlier runs"
               : "log lines this run has written"
           }
           tone="teal"
@@ -119,8 +119,7 @@ export function Dashboard() {
         <div className="notice">
           <GitBranch size={16} />
           <span>
-            Fabric: this config runs multiple radios. Bridge offered{" "}
-            <b>{stats.bridge_offer ?? 0}</b> frames —{" "}
+            Fabric bridge: <b>{stats.bridge_offer ?? 0}</b> offered ·{" "}
             <b>{stats.bridge_tx ?? 0}</b> shifted · <b>{stats.bridge_drop ?? 0}</b> dropped.
           </span>
         </div>
@@ -212,23 +211,19 @@ function Policy({
                 effective.scan === "cad"
                   ? `CAD probe${
                       effective.cad
-                        ? ` — ${effective.cad.symbols.join("/")} symbols, cycle ${Math.round(
+                        ? ` · ${effective.cad.symbols.join("/")} sym · ${Math.round(
                             effective.cad.cycle_ms,
-                          )} ms (${effective.cad.fits ? "fits" : "too slow for"}) the shortest preamble`
+                          )} ms · ${effective.cad.fits ? "fits" : "too slow"}`
                         : ""
                     }`
                   : "time-sliced RX dwell"
               }
-              note={
-                effective.scan === "cad"
-                  ? "CAD hit arms the RX path; a miss costs one probe"
-                  : "each slot listens for its dwell in turn"
-              }
+              note={effective.scan === "cad" ? "hit arms RX; a miss costs one probe" : undefined}
             />
             <Fact
               k="Plan cycle"
-              v={`${effective.coverage?.cycle_ms ?? "—"} ms over ${effective.slots.length} slot(s)`}
-              note={`modelled on a ${effective.coverage?.frame_bytes ?? 128} B frame — per-slot coverage is on /slots`}
+              v={`${effective.coverage?.cycle_ms ?? "—"} ms over ${effective.slots.length} slot${effective.slots.length === 1 ? "" : "s"}`}
+              note={`modelled on a ${effective.coverage?.frame_bytes ?? 128} B frame`}
             />
             <Fact k="Role" v={roles.v} note={roles.note} />
             <Fact
@@ -236,8 +231,8 @@ function Policy({
               v={effective.lbt ? "on" : "off"}
               note={
                 effective.lbt
-                  ? `a busy channel defers the relay, forced after ${effective.lbt_force_ms} ms`
-                  : "a queued relay transmits without probing the air first"
+                  ? `busy defers the relay; forced after ${effective.lbt_force_ms} ms`
+                  : "relays transmit without probing"
               }
             />
             <Fact
@@ -249,16 +244,16 @@ function Policy({
               k="MeshCore relay"
               v={
                 relay?.enabled
-                  ? `on — up to ${relay.max_hops} hops, ${
-                      relay.same_slot ? "repeats on the air it heard" : "other slots only"
-                    }, ${relay.contention ? "contention grid" : "fixed delay"}`
+                  ? `on · up to ${relay.max_hops} hops · ${
+                      relay.same_slot ? "same air" : "other slots"
+                    } · ${relay.contention ? "contention" : "fixed delay"}`
                   : "off"
               }
               note={
                 relay?.enabled
                   ? relay.path_hash
-                    ? `path stamp ${relay.path_hash} — peers resolve it to this node's id`
-                    : "no path stamp — forwards are dropped"
+                    ? `stamp ${relay.path_hash}`
+                    : "no stamp — forwards are dropped"
                   : "decoded and counted, never re-transmitted"
               }
             />
@@ -284,8 +279,8 @@ function Policy({
                   ? effective.channels
                       .map(
                         (c) =>
-                          `${c.name} — ${c.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} ${
-                            c.hash ? `hash ${c.hash}` : "key unreadable"
+                          `${c.name} · ${c.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} ${
+                            c.hash ? `0x${c.hash}` : "unreadable"
                           }`,
                       )
                       .join(", ")
@@ -298,9 +293,9 @@ function Policy({
                 k="Cross-radio bridge"
                 v={
                   effective.bridge.enabled
-                    ? `on — Meshtastic ${effective.bridge.mt_shift ? "shifts" : "held"}${
-                        effective.bridge.mt_require_channel ? ", same channel only" : ", any channel"
-                      }; MeshCore ${effective.bridge.mc_shift ? "shifts" : "held"}`
+                    ? `on · Meshtastic ${effective.bridge.mt_shift ? "shifts" : "held"}${
+                        effective.bridge.mt_require_channel ? ", same channel" : ", any channel"
+                      } · MeshCore ${effective.bridge.mc_shift ? "shifts" : "held"}`
                     : "off"
                 }
                 note={`radios ${effective.radios.join(", ")}`}
@@ -405,23 +400,23 @@ function roleSummary(eff: Effective): { v: string; note: string } {
   const plan = eff.role.replace(/_/g, " ");
   const pinned =
     eff.backoff_ms != null
-      ? `relay delay pinned to ${eff.backoff_ms} ms`
-      : "rebroadcast delay from the role's window and the arrival SNR";
+      ? `delay pinned to ${eff.backoff_ms} ms`
+      : "delay from role window and SNR";
   const mt = eff.slots.filter((s) => s.role);
   if (mt.length === 0)
     return {
-      v: `${plan} — no Meshtastic air in this plan`,
-      note: "MeshCore has no device roles; its forward delay is [mc_relay]",
+      v: `${plan} — no Meshtastic slot`,
+      note: "MeshCore has no roles",
     };
   const differ = mt.filter((s) => s.role !== eff.role);
   if (differ.length === 0)
     return {
-      v: `${plan} — all ${mt.length} Meshtastic air${mt.length > 1 ? "s" : ""}`,
+      v: `${plan} — all ${mt.length} Meshtastic slot${mt.length > 1 ? "s" : ""}`,
       note: pinned,
     };
   return {
     v: `${plan} except ${differ.map((s) => `${s.name} ${s.role!.replace(/_/g, " ")}`).join(", ")}`,
-    note: `per-slot role set on /slots · ${pinned}`,
+    note: pinned,
   };
 }
 

@@ -1,24 +1,33 @@
 import { useEffect, useRef, useState } from "react";
 import { Eye, EyeOff, KeyRound, RotateCcw } from "lucide-react";
-import { ApiError, postMqtt, type MqttFile, type MqttWrite, type MqttWriteResult } from "../api";
+import {
+  ApiError,
+  postMqtt,
+  type BusAirName,
+  type MqttFile,
+  type MqttWrite,
+  type MqttWriteResult,
+} from "../api";
 import { RestartButton } from "./RestartButton";
-import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import "../styles/password.css";
 
 /**
- * The broker password — the shared one, or an airframe's own — as a card of its
- * own.
+ * One protocol's broker password, as a card of its own — **one card per
+ * protocol**, mounted inside that protocol's section of the bus panel with its
+ * target fixed by the `air` prop. There is no picker: the operator asked for the
+ * credential to be per broker, and a card that could be aimed at three
+ * credentials was how a password ended up written to the wrong one. The body is
+ * always `{ <air>: { password } }` — never a top-level password, which the route
+ * now refuses.
  *
- * It used to be one input inside the MQTT panel, and that panel's **Save button
- * only appeared once another field had moved** — so typing a password into a form
- * nobody had touched left the operator with a filled field and no button. The
- * admin credential has had its own card here for a while (`PasswordCard`), and the
- * broker password is the same kind of thing: one secret, written and never read.
- * The bus is per airframe, so the card writes one of three credentials — the
- * shared `[mqtt]` password or an airframe's slice — picked by a button row at the
- * top of the body.
+ * It is a card at all because a secret written on its own needs a button of its
+ * own: as a field in the section grid it was saved by a Save button that only
+ * appeared once some other field had moved. The admin credential has had its own
+ * card (`PasswordCard`) for a while, and this is the same kind of thing: one
+ * secret, written and never read.
  *
- * Three rules it keeps from that card, and one it cannot:
+ * Rules it keeps:
  *
  * * **The value never comes back.** No echo, no byte length, nothing in
  *   `localStorage`; the fields are cleared on submit and on unmount. The route's
@@ -28,29 +37,25 @@ import "../styles/password.css";
  * * **A refusal is the daemon's sentence, verbatim.** A peer the listener will not
  *   take a secret from (`[web] key_edits = "loopback"`) says which door to use;
  *   paraphrasing it loses the remedy.
- * * **One write, one key.** The body carries the target's `password` and nothing
- *   else — at the top level for the shared broker, inside its slice key for an
- *   airframe (`""` is the route's removal) — so this card can never carry an
+ * * **One write, one key.** The body carries this protocol's `password` and
+ *   nothing else (`""` is the route's removal), so the card can never carry an
  *   unrelated half-edited field into the file.
- * * **What it cannot keep is the no-restart answer**: unlike the admin password,
- *   which the running listener swaps in place, the credential is read once at
- *   startup by each publisher thread. So the confirmation ends in a
- *   `Restart daemon` button instead of "checks now".
+ * * **It needs the restart the admin password does not.** Each publisher thread
+ *   reads its credential once at startup, so the confirmation ends in a
+ *   `Restart daemon` button instead of "checks now" — said in a few words, not a
+ *   paragraph.
  */
 export interface MqttPasswordCardProps {
-  /** The file's `[mqtt]` table — the half this card writes. */
+  /** The protocol this card writes — fixed by the section that mounts it. */
+  air: BusAirName;
+  /** The file's `[mqtt]` table — the half this card reads and writes. */
   file?: MqttFile | null;
   /** Re-read it after a write, so the badge describes the file as it is now. */
   onWritten: () => void;
 }
 
-/** Which credential the card writes: the shared `[mqtt] password`, or one
- * airframe's own slice key. */
-type Target = "shared" | "meshtastic" | "meshcore";
-
-export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
+export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps) {
   const [open, setOpen] = useState(false);
-  const [target, setTarget] = useState<Target>("shared");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const [show, setShow] = useState(false);
@@ -68,35 +73,21 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
     [],
   );
 
-  // The credential state is the target's own: the shared table's keys, or the
-  // airframe's slice. An airframe with neither inherits the shared credential,
-  // and the body's sentence says so.
-  const air =
-    target === "meshtastic" ? file?.meshtastic : target === "meshcore" ? file?.meshcore : undefined;
-  const pwStated = (target === "shared" ? file?.password : air?.password)?.set === true;
-  const pwEnvRaw = target === "shared" ? file?.password_env : air?.password_env;
+  const name = air === "meshtastic" ? "Meshtastic" : "MeshCore";
+  // The credential state is this protocol's slice's own: its `password` line and
+  // the variable it names. What a slice with neither inherits is the badge's
+  // business, not a sentence here.
+  const slice = file?.[air];
+  const pwStated = slice?.password?.set === true;
+  const pwEnvRaw = slice?.password_env;
   const pwEnv = typeof pwEnvRaw === "string" ? pwEnvRaw : null;
   const mismatch = confirm.length > 0 && confirm !== next;
   const ready = next.length > 0 && next === confirm;
 
-  // A password typed for one broker must never be submittable to another, so
-  // switching clears the fields and the ask-clear step. The outcome stays.
-  const switchTarget = (t: Target) => {
-    setTarget(t);
-    setNext("");
-    setConfirm("");
-    setAskClear(false);
-    setShow(false);
-  };
-
-  /** The write's body: the password under the target's own key and nothing
-   * else — one write, one key, whichever credential it is. */
+  /** The write's body: this protocol's `password` and nothing else — one write,
+   * one key, never the top level. */
   const bodyFor = (password: string): MqttWrite =>
-    target === "shared"
-      ? { password }
-      : target === "meshtastic"
-        ? { meshtastic: { password } }
-        : { meshcore: { password } };
+    air === "meshtastic" ? { meshtastic: { password } } : { meshcore: { password } };
 
   const send = async (body: MqttWrite, mode: "set" | "clear") => {
     if (busy) return;
@@ -122,13 +113,12 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
     }
   };
 
-  // The title follows the target's own `password` line — a file that names a
+  // The title follows the slice's own `password` line — a file that names a
   // variable this daemon never saw holds nothing, so its verb is *set*. The badge
   // is the other half: where a credential would come from.
-  const name = target === "meshtastic" ? "Meshtastic" : target === "meshcore" ? "MeshCore" : "";
   const badge = pwEnv ? (pwStated ? "env + file" : "env var") : pwStated ? "password set" : "no password";
   /** The key this card writes, for the two lines that name it. */
-  const keyPath = target === "shared" ? "[mqtt] password" : `[mqtt.${target}] password`;
+  const keyPath = `[mqtt.${air}] password`;
 
   return (
     <details
@@ -139,48 +129,14 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
       <summary className="pw-sum">
         <KeyRound size={12} aria-hidden="true" />
         <span className="pw-title">
-          {pwStated ? "Change" : "Set"} the {name === "" ? "" : `${name} `}broker password
+          {pwStated ? "Change" : "Set"} the {name} password
         </span>
         <span className={`badge ${pwStated || pwEnv ? "teal" : "amber"}`}>{badge}</span>
       </summary>
 
       <div className="pw-body">
-        <div className="pw-row">
-          {(
-            [
-              ["shared", "Default"],
-              ["meshtastic", "Meshtastic"],
-              ["meshcore", "MeshCore"],
-            ] as const
-          ).map(([id, word]) => (
-            <button
-              key={id}
-              type="button"
-              className={`btn sm ${target === id ? "primary" : "ghost"}`}
-              aria-pressed={target === id}
-              onClick={() => switchTarget(id)}
-            >
-              {word}
-            </button>
-          ))}
-        </div>
-
         <p className="n">
-          {target === "shared" ? (
-            pwEnv
-              ? pwStated
-                ? `The file names ${pwEnv} and holds a password.`
-                : `The file names ${pwEnv} and holds no password.`
-              : pwStated
-                ? "The file holds a password."
-                : "No password is set."
-          ) : pwEnv ? (
-            `The file names ${pwEnv} for this protocol.`
-          ) : pwStated ? (
-            `The file holds a ${name} broker password.`
-          ) : (
-            `No ${name} broker password is stored — it inherits the shared one.`
-          )}
+          {pwEnv ? `from env ${pwEnv}` : pwStated ? "stored in the file" : "none stored"}
         </p>
 
         <form
@@ -225,11 +181,7 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
             </button>
             <button type="submit" className="btn sm primary" disabled={!ready || busy !== ""}>
               <KeyRound size={13} />
-              {busy === "set"
-                ? "Writing…"
-                : name === ""
-                  ? "Save broker password"
-                  : `Save ${name} password`}
+              {busy === "set" ? "Writing…" : `Save ${name} password`}
             </button>
           </div>
         </form>
@@ -270,7 +222,7 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
 
         {open ? (
           <p className="n pw-where">
-            Writes <code>{keyPath}</code> to the config file.
+            Writes <code>{keyPath}</code> — the bus reads it at startup.
           </p>
         ) : null}
       </div>
@@ -279,13 +231,15 @@ export function MqttPasswordCard({ file, onWritten }: MqttPasswordCardProps) {
 }
 
 /** The box every write ends in: `Config updated` and the button that makes it
- * live. Which credential is now in use is the card's own line above; the
- * daemon's `warnings` go in verbatim when there are any. */
+ * live — the publisher reads its credential at startup, so unlike the admin
+ * password this one is not hot-swapped. Which credential is now in use is the
+ * card's own line above; the daemon's `warnings` go in verbatim when there are
+ * any. */
 function describe(res: MqttWriteResult, reload: () => void): WriteOutcomeProps {
   return {
     kind: "ok",
     title: res.changed ? "Config updated" : "Config unchanged",
-    line: null,
+    line: res.note ?? (res.changed ? restartLine(res.restart_required) : null),
     details: [],
     warnings: res.warnings ?? [],
     wrote: res.written ?? null,

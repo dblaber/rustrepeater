@@ -5,13 +5,16 @@
  * (the histogram's `.empty` is the cautionary tale in AGENTS.md). Colours are the
  * tokens styles.css already defines; this file invents none.
  *
- * The card has two subjects and the layout keeps them visibly apart: the live
- * strip at the top is the **run** (what the publisher thread reported), the form
- * below is the **file** (what a restart will arm). A single surface for both is
- * how a page ends up implying that saving a field moved the socket.
+ * The card is one header row of the two switches that are one decision for both
+ * sessions, then two self-contained protocol sections. Inside a section the live
+ * strip is the **run** (what the publisher thread reported) and the form below
+ * it is the **file** (what a restart will arm) — two subjects, kept visibly
+ * apart, because a single surface for both implies that saving a field moved the
+ * socket.
  *
- * The form is a fixed-column grid, not `auto-fit`: the columns never re-flow
- * mid-page and the three boxes keep one row height each.
+ * A closed `<details>` is only hidden by the UA sheet, so every body here that
+ * carries a `display` is paired with a `details:not([open])` rule — the trap
+ * that bit `.intv-body` and `.pw-body` (AGENTS.md).
  */
 
 .mqtt-card {
@@ -20,55 +23,23 @@
   gap: 14px;
 }
 
-/* ── the run ─────────────────────────────────────────────────────────────── */
+/* ── the header row ─────────────────────────────────────────────────────── */
 
-.mqtt-live {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+/* The two shared switches side by side: one column each on a desk, one on a
+   phone. They span the full card width so they read as the gate above the
+   sections, not as fields inside one. */
+.mqtt-head {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+  gap: 12px;
 }
 
-.mqtt-live-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+/* A write is already pending a restart — one chip, never a sentence. */
+.mqtt-pending {
+  align-self: flex-start;
 }
 
-/* The topic root is the value an operator actually subscribes to, so it is set in
-   mono at reading size rather than shrunk into a badge. */
-.mqtt-topic {
-  font-family: var(--mono);
-  font-size: 12.5px;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-
-.mqtt-skips {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-}
-
-/* One airframe's live row: the badge line, the chips, and any sentences the
-   publisher carried. Two of these sit in the strip, one per session. */
-.mqtt-air-live + .mqtt-air-live {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-
-
-/* ── the file ────────────────────────────────────────────────────────────── */
-
-/* The master switch spans the full width so it reads as the gate above the
+/* The master switch spans its cell so it reads as the gate above the
    fields, not as a fourth field among them. */
 .mqtt-toggle {
   display: flex;
@@ -83,7 +54,7 @@
   transition: filter 160ms ease-out;
 }
 
-/* Label, tag and the one-line sub stack; the sub is prose, never an inline
+/* Label and the one-line sub stack; the sub is prose, never an inline
    run-on after the title. */
 .mqtt-toggle > span {
   display: flex;
@@ -108,8 +79,19 @@
   flex: none;
 }
 
+/* ── the shared defaults ────────────────────────────────────────────────── */
+
+/* Chips only — the route no longer writes the top level, so there is nothing
+   here to edit. `.chips` puts a `display` on this body, which the UA sheet's
+   closed state would otherwise not survive: hence the pairing rule. */
+.mqtt-defaults:not([open]) > .mqtt-defaults-body {
+  display: none;
+}
+
+/* ── the file: one protocol's fields ────────────────────────────────────── */
+
 /* One column per box: label (uppercase, via `label.field`), input, hint. The
-   tag/toggle boxes live in the same grid, so a row is three boxes tall and the
+   toggle box lives in the same grid, so a row is three boxes tall and the
    row heights match. */
 .mqtt-grid {
   display: grid;
@@ -133,12 +115,13 @@
 
 /* ── the per-airframe sections ───────────────────────────────────────────── */
 
-/* The bus is one table but two sessions, so the form groups its per-airframe
-   keys under a heading that names the airframe and its shape. The heading is a
-   sentence, not a caption: "Meshtastic — firmware's shape" answers which tree
-   the fields below it write without a help disclosure. */
+/* Each section is self-contained: its live row, its fields, its Advanced
+   tunables, its password card and its own Save. The flex column's gap is the
+   section's whole vertical rhythm — no child carries a margin of its own. */
 .mqtt-air {
-  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .mqtt-air-head {
@@ -146,7 +129,6 @@
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px 10px;
-  margin-bottom: 10px;
 }
 
 .mqtt-air-head b {
@@ -158,7 +140,7 @@
   font-size: 11.5px;
 }
 
-/* The airframe sections reuse `.mqtt-grid`, but their boxes are two or three
+/* The airframe sections reuse `.mqtt-grid`, but their boxes are four or six
    rather than five or six, so `auto-fit` would stretch one wide field across a
    row meant for four. Fixed columns keep every box the same width here too. */
 .mqtt-air .mqtt-grid {
@@ -209,15 +191,59 @@
   gap: 8px;
 }
 
-/* Which credential the bus will dial with, as one line, under the card that
-   writes it. It states no value and no length: the file's password, a variable
-   that outranks it while it is set, or neither. */
-.mqtt-cred-state {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12.5px;
-  line-height: 1.5;
+/* ── the live strip ─────────────────────────────────────────────────────── */
+
+/* One airframe's publisher row: the state badge and the written count on one
+   line, then the daemon's own `note` / `last_error` verbatim underneath. */
+.mqtt-air-live {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
 }
+
+.mqtt-air-live .n {
+  margin: 0;
+  font-size: 12px;
+}
+
+.mqtt-live-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ── the Advanced disclosure ────────────────────────────────────────────── */
+
+/* Four tunables, seeded from `mqtt_effective` so the box is never empty over a
+   connection that runs at a value. Short labels only — the daemon refuses the
+   values out of range and says so. */
+.mqtt-adv-body {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+  gap: 12px;
+  padding-top: 8px;
+}
+
+.mqtt-adv:not([open]) > .mqtt-adv-body {
+  display: none;
+}
+
+/* Same casing reset as the field grid: `label.field` uppercases the input's
+   value otherwise. */
+.mqtt-adv-body .field input {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 14px;
+  font-weight: 400;
+  min-height: 44px;
+}
+
+/* ── hints, keys, foot ──────────────────────────────────────────────────── */
 
 .mqtt-key-note {
   color: var(--dim);
@@ -239,69 +265,19 @@
   color: var(--amber);
 }
 
-/* "The file does not state this key." The tag is the difference between a value
-   the operator chose and one the build supplied, and a form that cannot say which
-   is a form that quietly rewrites the file on the next Save. */
-.mqtt-unstated {
-  display: inline-block;
-  /* In a flex column a block child stretches to the whole width, which made the
-     one-word tag paint as a rounded box the width of the input under it — i.e.
-     a field that looked filled with "not in file". It is a tag, so it sizes to
-     the word. */
-  align-self: flex-start;
-  flex: none;
-  padding: 1px 7px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  color: var(--dim);
-  font-family: var(--mono);
-  font-size: 9px;
-  font-style: normal;
-  letter-spacing: 0.06em;
-  text-transform: none;
-}
-
 .mqtt-key-note code,
-.mqtt-live code,
-.mqtt-help code {
+.mqtt-air-live code {
   font-family: var(--mono);
   font-size: 11px;
   color: var(--text);
 }
 
-/* The card's first element is the secret's own disclosure (`MqttPasswordCard`,
-   sharing `password.css` with the admin credential's card); the form starts
-   below it. */
-.mqtt-card > .pw {
-  margin-bottom: 14px;
-}
-
 .mqtt-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.mqtt-foot-group {
-  display: flex;
-  align-items: center;
+  justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.mqtt-foot .mqtt-sub,
-.mqtt-skips .mqtt-sub {
-  color: var(--dim);
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.mqtt-help > .n {
-  margin: 6px 0 0;
-  max-width: 65ch;
 }
 
 @media (max-width: 720px) {
@@ -315,9 +291,4 @@
   .mqtt-toggle:hover {
     filter: none;
   }
-}
-/* The write notice is the shared `WriteOutcome` box, placed under the bus
-   columns; the box itself carries no outer margin. */
-.mqtt-outcome {
-  margin-top: 14px;
 }

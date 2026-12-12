@@ -175,6 +175,7 @@ export function PositionCard({
               min_s={file.interval_min_s}
               max_s={file.interval_max_s}
               default_s={file.interval_default_s ?? 12 * 3600}
+              route_min_s={file.interval_route_min_s ?? 1}
               floor_s={file.interval_floor_s}
               table="[position]"
               busy={busy}

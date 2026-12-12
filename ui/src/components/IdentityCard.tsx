@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   Info,
+  Pencil,
   Send,
 } from "lucide-react";
 import {
@@ -22,8 +23,8 @@ import {
   type NodeInfoView,
   type NodeInfoWrite,
 } from "../api";
-import { countdown, period, relative } from "../format";
-import { IntervalPicker } from "./IntervalPicker";
+import { countdown, relative } from "../format";
+import { IntervalPicker, intervalLabel } from "./IntervalPicker";
 import { RestartButton } from "./RestartButton";
 import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import "../styles/identity.css";
@@ -55,18 +56,172 @@ import "../styles/identity.css";
 const ADVERT_NAME_MAX = 31;
 const BANNED_CHARS = "[]\\:,?*";
 
+/** Meshtastic's own maxima (`rr_meshtastic::identity::{LONG_NAME_MAX,
+ * SHORT_NAME_MAX}`), which the route checks the same way. A long name is a
+ * display name; the short one is what a crowded node list prints. */
+const LONG_NAME_MAX = 24;
+const SHORT_NAME_MAX = 4;
+
+const utf8 = (s: string) => new TextEncoder().encode(s).length;
+
 function advertNameProblem(name: string): string | null {
   const trimmed = name.trim();
-  if (!trimmed) return "an empty name is refused — MeshCore drops a nameless advert";
+  if (!trimmed) return "MeshCore drops a nameless advert";
   const banned = [...trimmed].filter((c) => BANNED_CHARS.includes(c));
-  if (banned.length) {
-    return `MeshCore forbids ${banned.join(" ")}: the advert would go out with them stripped, so the name you typed would not be the name peers see`;
-  }
-  const bytes = new TextEncoder().encode(trimmed).length;
-  if (bytes > ADVERT_NAME_MAX) {
-    return `at most ${ADVERT_NAME_MAX} UTF-8 bytes (this is ${bytes}) — MeshCore truncates the advertised name there, so the rest would be invisible`;
-  }
+  if (banned.length) return `MeshCore forbids ${banned.join(" ")} — it strips them on air`;
+  const bytes = utf8(trimmed);
+  if (bytes > ADVERT_NAME_MAX) return `at most ${ADVERT_NAME_MAX} bytes (this is ${bytes})`;
   return null;
+}
+
+/** Both Meshtastic names in one verdict, because the nodeinfo frame carries the
+ * pair and a form that let one through and refused the other would post a write
+ * the route sends back as a 400. */
+function mtNameProblem(long: string, short: string): string | null {
+  const l = long.trim();
+  const s = short.trim();
+  if (!l) return "a long name is required";
+  if (utf8(l) > LONG_NAME_MAX) return `long name: at most ${LONG_NAME_MAX} bytes (this is ${utf8(l)})`;
+  if (!s) return "a short name is required";
+  if (utf8(s) > SHORT_NAME_MAX) return `short name: at most ${SHORT_NAME_MAX} bytes (this is ${utf8(s)})`;
+  return null;
+}
+
+/** The name keys a `set` may carry, per airframe: MeshCore's advert takes
+ * `name`, Meshtastic's `long_name`/`short_name`. One shape because one form
+ * fills both, and the route refuses the other airframe's keys by name. */
+type NameBody = { long_name?: string; short_name?: string; name?: string };
+
+/** The name editor. One form for both airs, because the operator's question is
+ * one question — "what should this radio call itself" — and the two airs answer
+ * it with a different number of fields. Every value is prefilled from the
+ * **file's** table, so opening it and writing is a no-op rather than a rewrite.
+ */
+function RenameForm({
+  airframe,
+  longName,
+  shortName,
+  busy,
+  onSubmit,
+  onCancel,
+}: {
+  airframe: "meshtastic" | "meshcore";
+  longName: string;
+  shortName: string;
+  busy: boolean;
+  onSubmit: (body: NameBody) => void;
+  onCancel: () => void;
+}) {
+  const isMt = airframe === "meshtastic";
+  const [main, setMain] = useState(longName);
+  const [short, setShort] = useState(shortName);
+  const problem = isMt ? mtNameProblem(main, short) : advertNameProblem(main);
+
+  return (
+    <form
+      className="ident-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (problem || busy) return;
+        onSubmit(
+          isMt ? { long_name: main.trim(), short_name: short.trim() } : { name: main.trim() },
+        );
+      }}
+    >
+      <label className="field">
+        {isMt ? "Long name" : "Advert name"}
+        <input
+          className="input mono"
+          type="text"
+          autoComplete="off"
+          spellCheck={false}
+          maxLength={isMt ? LONG_NAME_MAX * 4 : ADVERT_NAME_MAX * 4}
+          value={main}
+          onChange={(e) => setMain(e.target.value)}
+        />
+      </label>
+      {isMt ? (
+        <label className="field">
+          Short name
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            maxLength={SHORT_NAME_MAX * 4}
+            value={short}
+            onChange={(e) => setShort(e.target.value)}
+          />
+        </label>
+      ) : null}
+      {problem ? <p className="muted-note">{problem}.</p> : null}
+      <div className="ident-actions">
+        <button type="submit" className="btn primary sm" disabled={!!problem || busy}>
+          <Send size={13} /> {busy ? "Writing…" : "Save name"}
+        </button>
+        <button type="button" className="btn ghost sm" onClick={onCancel} disabled={busy}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** The name editor as the cadence picker is: a closed disclosure whose summary
+ * names what it edits, seeding its fields when it opens — never from an
+ * abandoned half-edit — and a write the card posts, so the outcome box and its
+ * `Restart daemon` belong to the card, not to this form. */
+function NameDisclosure({
+  noun,
+  airframe,
+  longName,
+  shortName,
+  busy,
+  onWrite,
+}: {
+  noun: string;
+  airframe: "meshcore" | "meshtastic";
+  longName: string;
+  shortName: string;
+  busy: boolean;
+  onWrite: (body: NameBody) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const closer = useRef<HTMLDetailsElement | null>(null);
+
+  return (
+    <details
+      className="intv"
+      ref={closer}
+      onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
+    >
+      <summary className="intv-sum">
+        <Pencil size={12} aria-hidden="true" />
+        <span className="intv-n">{noun}</span>
+      </summary>
+      <div className="intv-body">
+        {/* Mounted only while open, so every opening re-seeds from the table's
+            current names: the file half when there is one, the armed value when
+            there is not — and an edit abandoned last time is never posted. */}
+        {open ? (
+          <RenameForm
+            airframe={airframe}
+            longName={longName}
+            shortName={shortName}
+            busy={busy}
+            onSubmit={(body) => {
+              // Closes on submit the way the cadence picker does: the card's
+              // outcome box carries the answer, and a failed write is retried
+              // from a form re-seeded with the file's own names.
+              onWrite(body);
+              closer.current?.removeAttribute("open");
+            }}
+            onCancel={() => closer.current?.removeAttribute("open")}
+          />
+        ) : null}
+      </div>
+    </details>
+  );
 }
 
 /** The confirmation box, as the operator asked for it on 2026-12-11: two
@@ -91,12 +246,13 @@ function describe(res: IdentityWriteResult, reload: () => void): WriteOutcomePro
 }
 
 /** Why `enabled: true` next to `armed: false` — the state that reads as a broken
- * schedule and is not one. Each cause is named, because "not armed" without a
- * reason is the same dead end as a blank cell. */
+ * schedule and is not one. The badge carries "on · not armed"; this line is only
+ * the cause, because "not armed" without a reason is the same dead end as a
+ * blank cell. */
 function notArmedReason(monitor: boolean, fabric: boolean): string {
-  if (monitor) return "On in the file — a monitor run never transmits.";
-  if (fabric) return "On in the file — another board in the fabric owns this slot.";
-  return "On in the file — not armed on this run.";
+  if (monitor) return "a monitor run never transmits";
+  if (fabric) return "another board in the fabric owns this slot";
+  return "not armed on this run";
 }
 
 /** `0x78`, from the number the API answers (`120`). */
@@ -197,6 +353,17 @@ export function IdentityCard({
     (body: NodeInfoWrite) => void run("nodeinfo", () => postNodeInfoWrite(body)),
     [run],
   );
+  /** The two name writes. Both are a plain `set` — no `action` — so only the name
+   * keys move and `enabled`, `interval_s` and `slot` keep the file's own text. */
+  const renameAdvert = useCallback(
+    (b: { name?: string }) => void run("mc_advertise", () => postAdvertWrite({ ...b })),
+    [run],
+  );
+  const renameNodeInfo = useCallback(
+    (b: { long_name?: string; short_name?: string }) =>
+      void run("nodeinfo", () => postNodeInfoWrite({ ...b })),
+    [run],
+  );
 
   const mc = identity?.meshcore ?? null;
   const mt = identity?.meshtastic ?? null;
@@ -230,12 +397,11 @@ export function IdentityCard({
       {/* One sentence: what the card is for. The mechanics belong in the
           disclosure, where a reader who wants them can open it. */}
       <div className="ident-intro">
-        <span>The name this radio broadcasts, and when it says it next.</span>
+        <span>Broadcast names and schedules.</span>
         <details className="inline-help ident-help">
-          <summary>How this works</summary>
+          <summary>Help</summary>
           <p className="n">
-            Enabling an air writes the file — it takes effect at the next restart. The timers
-            and node ids are this run&rsquo;s own.
+            Names and cadences write the file; a restart arms them.
           </p>
         </details>
       </div>
@@ -258,10 +424,9 @@ export function IdentityCard({
           onDisable={() => writeAdverts({ action: "disable" })}
           enableLabel={mcHasName ? "Enable adverts" : "Enable adverts…"}
           enableHint={
-            mcHasName
-              ? "writes enabled = true and nothing else"
-              : "the file has no name, so this asks for one first"
+            mcHasName ? "writes enabled = true" : "the file has no name, so this asks for one"
           }
+          onRename={renameAdvert}
           panel={
             nameDraft === null ? null : (
               <form
@@ -279,7 +444,7 @@ export function IdentityCard({
                     type="text"
                     autoComplete="off"
                     spellCheck={false}
-                    maxLength={ADVERT_NAME_MAX}
+                    maxLength={ADVERT_NAME_MAX * 4}
                     placeholder="the name peers will see"
                     value={nameDraft}
                     onChange={(e) => setNameDraft(e.target.value)}
@@ -287,11 +452,10 @@ export function IdentityCard({
                 </label>
                 <p className="muted-note">
                   {deviceName
-                    ? "Starts from [device] name — edit it if the on-air name should differ."
-                    : "No [device] name — type the name peers will see."}
-                  {" "}MeshCore drops a nameless advert, so the server refuses one.
+                    ? "Starts from [device] name — edit if it should differ."
+                    : "No [device] name — type one."}
                 </p>
-                {nameProblem ? <p className="muted-note">Name: {nameProblem}.</p> : null}
+                {nameProblem ? <p className="muted-note">{nameProblem}.</p> : null}
                 <div className="ident-actions">
                   <button type="submit" className="btn primary" disabled={!!nameProblem || busy !== null}>
                     <Send size={14} /> {busy === "mc_advertise" ? "Writing…" : "Advertise as this name"}
@@ -321,7 +485,8 @@ export function IdentityCard({
           onEnable={() => writeNodeInfo({ action: "enable" })}
           onDisable={() => writeNodeInfo({ action: "disable" })}
           enableLabel="Enable broadcasts"
-          enableHint="writes enabled = true and nothing else"
+          enableHint="writes enabled = true"
+          onRename={renameNodeInfo}
         />
       </div>
 
@@ -413,6 +578,7 @@ function Half({
   onDisable,
   enableLabel,
   enableHint,
+  onRename,
   reload,
   panel,
 }: {
@@ -433,6 +599,9 @@ function Half({
   onDisable: () => void;
   enableLabel: string;
   enableHint: string;
+  /** Post a name write. The disclosure that collects it is this half's; the
+   * outcome box and the restart belong to the card. */
+  onRename: (body: NameBody) => void;
   reload: () => void;
   panel?: ReactNode;
 }) {
@@ -452,6 +621,18 @@ function Half({
   // The name peers will see. The engine's copy wins: it is what went out.
   const name = side?.name ?? mtFile?.long_name ?? mcFile?.name ?? null;
   const fromDevice = mtFile?.name_from_device === true;
+  // A name write moves the file and not the run, so until the restart the two
+  // names disagree — the same pending-write fact the cadence picker states, and
+  // the reason the headline above keeps saying the armed one. The editor seeds
+  // from the file's table, and from the armed value only when there is no file
+  // half — which the form does not claim to know apart.
+  const armedName = side?.name?.trim() ?? "";
+  const fileName = (isMt ? mtFile?.long_name : mcFile?.name)?.trim() ?? "";
+  const namePending = !!side && !!armedName && !!fileName && fileName !== armedName;
+  const seedLong = isMt
+    ? (mtFile?.long_name ?? side?.name ?? "")
+    : (mcFile?.name ?? side?.name ?? "");
+  const seedShort = mtFile?.short_name ?? side?.short_name ?? "";
 
   const slot = side?.slot ?? null;
   const source = side?.slot_source ?? null;
@@ -470,6 +651,9 @@ function Half({
           min_s: file.interval_min_s,
           max_s: file.interval_max_s,
           default_s: file.interval_default_s ?? 12 * 3600,
+          // The route's floor, beside the picker's: a file cadence the menu would
+          // not offer — this bench's 900 s advert — still has to be writable.
+          route_min_s: file.interval_route_min_s ?? null,
         }
       : null;
   // The file's own `slot` key. It only earns a sentence when it disagrees with
@@ -517,19 +701,30 @@ function Half({
 
       <div>
         <div className="ident-name">
-          {name ? name : <span className="ident-absent">{nameAbsence(enabled, isMt)}</span>}
+          {name ? name : <span className="ident-absent">{nameAbsence(enabled)}</span>}
         </div>
         {/* Where the name came from, when the daemon told us. `name_from_device`
             is the difference between a name this table authored and `[device]
             name` standing in, and presenting the inherited one as authored is a
             claim the config never made. With no table view there is nothing to
             say, so nothing is said. */}
-        {name && fromDevice ? (
-          <div className="hist-label">inherited from [device] name</div>
-        ) : name && file ? (
-          <div className="hist-label">set by this block</div>
+        {name && fromDevice ? <div className="hist-label">from [device] name</div> : null}
+        {namePending ? (
+          <p className="muted-note">
+            File names <code>{fileName}</code> — this run airs <code>{armedName}</code> until
+            restart.
+          </p>
         ) : null}
       </div>
+
+      <NameDisclosure
+        noun={isMt ? "nodeinfo names" : "advert name"}
+        airframe={airframe}
+        longName={seedLong}
+        shortName={seedShort}
+        busy={busy}
+        onWrite={onRename}
+      />
 
       {!side ? (
         <p className="muted-note">
@@ -550,15 +745,16 @@ function Half({
             min_s={bounds.min_s}
             max_s={bounds.max_s}
             default_s={bounds.default_s}
+            route_min_s={bounds.route_min_s}
             table={table}
             busy={busy}
             onWrite={onInterval}
           />
         ) : interval !== null ? (
           // No served range (a daemon older than the picker), or no table at all:
-          // "every 0 s" would be a number the daemon never answered.
+          // a period the daemon never answered would be a number this page made up.
           <span className="chip">
-            every <b>{period(interval)}</b>
+            interval <b>{intervalLabel(interval)}</b>
           </span>
         ) : (
           <span className="chip">
@@ -633,8 +829,7 @@ function Half({
 
       {slotMoved ? (
         <p className="muted-note">
-          The file names <code>slot = "{ownSlot}"</code>, but this run leaves on{" "}
-          <b>{slot}</b> — a pending write, armed at the next start.
+          File names slot <code>{ownSlot}</code>; this run leaves on <b>{slot}</b> until restart.
         </p>
       ) : null}
 
@@ -647,13 +842,15 @@ function Half({
           )}
         </Line>
 
-        <Line k="public key">
-          {side?.public_key ? (
+        {/* The key is inside every frame this node signs, so this row is a
+            convenience rather than a fact about the run: when the daemon has not
+            read one yet the row is left out instead of printing a sentence about
+            its absence. */}
+        {side?.public_key ? (
+          <Line k="public key">
             <HexValue value={side.public_key} />
-          ) : (
-            <span className="ident-absent">{publicKeyAbsence(side, enabled, isMt)}</span>
-          )}
-        </Line>
+          </Line>
+        ) : null}
 
         <Line k="key path">
           {side?.key || file?.key ? (
@@ -697,10 +894,7 @@ function Half({
         ) : (
           <Line k="advert type">
             {mcFile ? (
-              <>
-                <span className="mono">{mcFile.type}</span>
-                <span className="ident-absent"> — a type, not a role</span>
-              </>
+              <span className="mono">{mcFile.type}</span>
             ) : (
               // `effective.mc_advertise` is an object on every daemon that knows the
               // table, so an absent one is an older daemon, not an absent block.
@@ -720,8 +914,8 @@ function Half({
               // The engine answers the number even when the config view does not
               // carry the spelling, so show what there is instead of nothing.
               <>
-                <b>role {side.role}</b>
-                <span className="ident-absent"> — reports the number, not the name</span>
+                <b>{side.role}</b>
+                <span className="ident-absent"> — number, not name</span>
               </>
             ) : (
               <span className="ident-absent">not known yet</span>
@@ -750,15 +944,10 @@ function Half({
             <SendNow
               protocol={airframe === "meshcore" ? "meshcore" : "meshtastic"}
               disabled={!armed || monitor}
-              why={
-                monitor
-                  ? "a monitor run never transmits — switch to relaying first"
-                  : "not armed in this run — e.g. another board in the fabric owns its slots"
-              }
+              why={monitor ? "a monitor run never transmits" : "not armed in this run"}
               reload={reload}
             />
           ) : null}
-          <span className="hist-label">writes the file · restart to arm it</span>
         </div>
       )}
     </section>
@@ -767,9 +956,8 @@ function Half({
 
 /* ── the sentences a null has to come with ─────────────────────────────────── */
 
-function nameAbsence(enabled: boolean, isMt: boolean): string {
-  if (!enabled) return "off — no name is broadcast";
-  return isMt ? "no name set" : "no name — MeshCore drops a nameless advert";
+function nameAbsence(enabled: boolean): string {
+  return enabled ? "no name set" : "off";
 }
 
 function slotAbsence(side: IdentitySide | null, enabled: boolean, armed: boolean, isMt: boolean): string {
@@ -791,15 +979,4 @@ function nodeIdAbsence(side: IdentitySide | null, enabled: boolean): string {
   if (!enabled) return "off";
   if (!side.armed) return "unknown until the next restart";
   return "not read yet";
-}
-
-function publicKeyAbsence(side: IdentitySide | null, enabled: boolean, isMt: boolean): string {
-  // MeshCore has no place that holds a key separately: the node id *is* the
-  // key's first bytes. So this row is never a gap there, and a page that prints
-  // "absent" would be wrong about a node that is signing fine.
-  if (!isMt) return "carried by the id above";
-  if (!side) return "this daemon does not report one";
-  if (!enabled) return "off";
-  if (!side.armed) return "unknown until the next restart";
-  return "not published";
 }

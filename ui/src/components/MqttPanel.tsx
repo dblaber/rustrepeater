@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Info, Radio, Save } from "lucide-react";
+import { Info, Save } from "lucide-react";
 import {
   ApiError,
   get,
@@ -8,158 +8,99 @@ import {
   type BusView,
   type Effective,
   type MqttAirSlice,
+  type MqttAirWrite,
   type MqttFile,
   type MqttWrite,
   type MqttWriteResult,
   type Status,
 } from "../api";
 import { MqttPasswordCard } from "./MqttPasswordCard";
+import { RestartButton } from "./RestartButton";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
-import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import "../styles/mqtt.css";
 
 /**
- * The `[mqtt]` card: the bus as the **file** has it, editable, beside the bus as
- * the **run** reports it.
+ * The `[mqtt]` card: two self-contained protocol sections on `/config`, one per
+ * broker, over the two switches that really are one decision for both sessions.
  *
- * Two subjects, kept visibly apart. The route writes a file and does not retune a
- * live publisher, so the form reads `effective.mqtt_file` and the strip above it
- * reads `GET /api/status`'s `mqtt`. Neither is inferred from the other: a card
- * that showed only the file would imply that saving moved a socket, and a card
- * that showed only the run cannot be edited.
+ * **A broker is per protocol.** Each section owns its broker URL, credential,
+ * tree and connection tunables, its live row, and its own Save — which posts
+ * only that protocol's slice, plus the two header switches when they moved. The
+ * top-level `[mqtt]` keys are the shared defaults an existing file holds: they
+ * are read-only here (the route no longer writes them) and collapse into one
+ * closed `Defaults both inherit` disclosure of chips.
  *
- * **The bus is per airframe.** One `[mqtt]` table, two publisher sessions, two
- * topic trees: Meshtastic's is firmware's contract (binary `ServiceEnvelope` on
- * `msh/<region>/2/e/<channel>/!<gateway>` — what a stock Meshtastic client or
- * `meshmonitor` subscribes to), MeshCore's is this project's own JSON rows under
- * `rustrepeater/meshcore`, because the MeshCore reference tree ships no MQTT to
- * follow. So the live strip renders one row per airframe and the form groups its
- * per-airframe keys into two sections; the shared keys (broker, credentials,
- * QoS, intervals, plaintext) stay one section because they really are one value.
+ * Two subjects stay visibly apart inside each section: the live strip reads
+ * `GET /api/status`'s `mqtt` row for that airframe (the **run**, pushed by the
+ * publisher thread), and the form reads `mqtt_file` / `mqtt_effective` from
+ * `GET /api/config/effective` (the **file**, which is what a Save rewrites).
+ * Neither is inferred from the other. The form seeds what it can from
+ * `mqtt_effective` — the file resolved for that protocol — so a field never
+ * sits empty while the connection will run at a value; only what moved goes in
+ * the body, because an absent field keeps the file's text.
  *
- * The form seeds from what the file **states**. A key the file omits is left blank
- * and tagged `not in the file`, not filled with a default copied into this
- * component: an input that displayed `msh` in a file that says nothing would make
- * an untouched Save claim a key the operator never wrote. Only fields whose text
- * actually moved go in the body, because an absent field keeps the file's value —
- * which is the only way a password the file already holds stays alone.
- *
- * **This form holds no password field.** The broker password is a card of its own
- * (`MqttPasswordCard`), because a secret written on its own needs a button of its
- * own: as a field in this grid it was saved by a Save button that only appeared
- * once some other field had moved. What stays here is the credential *state* —
- * file, variable, or neither — which is not a secret and is what the operator
- * reads to know whether the bus can dial at all.
- *
- * `new_toml` and `diff` come back from the route and are deliberately **not**
- * rendered, as on `/channels`: a page must not paint server text on the assumption
- * the server masked the secret line.
+ * **This form holds no password field.** Each section's credential is the card
+ * beneath it (`MqttPasswordCard`), because a secret written on its own needs a
+ * button of its own. `new_toml` and `diff` come back from the route and are
+ * deliberately **not** rendered, as on `/channels`: a page must not paint server
+ * text on the assumption the server masked the secret line.
  */
 
-/** The shared keys' form fields: text for everything numeric or free-form (an
- * empty string is "the file does not state this"), plus the plaintext switch. */
-interface Draft {
-  enabled: boolean;
-  url: string;
+/** One airframe's row from `effective.mqtt_effective`: the file's table
+ * resolved for this protocol through the publisher's own helpers. `Effective`
+ * in api.ts predates the field, so the shape is typed here — it is what
+ * `bus_effective` answers (a `BusView` row plus the four resolved tunables). */
+interface AirEffective {
+  /** The file asks for a bus at all. */
+  configured: boolean;
+  connected: boolean;
+  /** `host:port` — the slice's own broker when it names one, the shared `[mqtt]
+   * url` otherwise. Absent when neither resolves. */
+  broker?: string;
+  client_id?: string;
+  topic_root?: string;
+  qos: number;
+  keepalive_s: number;
+  status_interval_s: number;
+  metrics_interval_s: number;
   plaintext: boolean;
+  format?: string;
+  encryption?: boolean;
+  gateway?: string | null;
+  example_topic?: string;
+  note?: string;
+  publishes?: number;
+  publishes_note?: string;
+}
+
+type EffectiveWithBus = Effective & { mqtt_effective?: { meshtastic: AirEffective; meshcore: AirEffective } | null };
+
+/** One protocol's editable fields: its broker, credential-adjacent keys, tree,
+ * and the four tunables the Advanced disclosure holds. The tunables are seeded
+ * from `mqtt_effective` — what the session will actually run at — so the box is
+ * never empty over a connection that has a value; blank means "did not move". */
+interface AirDraft {
+  url: string;
+  username: string;
+  topic_root: string;
+  client_id: string;
+  encryption: boolean;
+  gateway_id: string;
   qos: string;
   keepalive_s: string;
   status_interval_s: string;
   metrics_interval_s: string;
 }
 
-/** One airframe's slice: the broker URL and the two keys its table may move,
- * plus Meshtastic's own two. Same rule as the shared draft — blank means the
- * file does not state it. */
-interface AirDraft {
-  url: string;
-  topic_root: string;
-  client_id: string;
-  encryption: boolean;
-  gateway_id: string;
-}
-
-/** Placeholders only, and only because the daemon's own refusals name these same
- * numbers. Never a `value`: that would turn an unstated key into one the operator
- * appears to have written. */
 const PLACEHOLDER = {
-  url: "mqtt://host:1883",
+  url: "tcp://host:1883",
   rootMt: "msh",
   rootMc: "rustrepeater/meshcore",
   idMt: "rustrepeater-<radio>-mt",
   idMc: "rustrepeater-<radio>-mc",
-  qos: "0",
-  keepalive_s: "30",
-  status_interval_s: "30",
-  metrics_interval_s: "60",
 } as const;
-
-const BLANK: Draft = {
-  enabled: false,
-  url: "",
-  plaintext: false,
-  qos: "",
-  keepalive_s: "",
-  status_interval_s: "",
-  metrics_interval_s: "",
-};
-
-/** The file's keys into form fields. An absent key stays absent; `encryption`
- * falls back to firmware's default because the switch has to show one thing, and
- * the tag beside it says the file does not state it. */
-function seed(file: MqttFile): Draft {
-  return {
-    enabled: file.enabled === true,
-    // `url` is answered as the parsed `mqtt://host:port`, or as `{unparseable:
-    // true}` when the file's URL cannot be read at all — a refusal waiting at
-    // startup, not a value to edit over. Blank in that case, and the field says why.
-    url: typeof file.url === "string" ? file.url : "",
-    plaintext: file.plaintext === true,
-    qos: file.qos === undefined ? "" : String(file.qos),
-    keepalive_s: file.keepalive_s === undefined ? "" : String(file.keepalive_s),
-    status_interval_s: file.status_interval_s === undefined ? "" : String(file.status_interval_s),
-    metrics_interval_s: file.metrics_interval_s === undefined ? "" : String(file.metrics_interval_s),
-  };
-}
-
-function seedAir(slice: MqttAirSlice | undefined): AirDraft {
-  return {
-    // Same convention as the shared `url`: `{unparseable: true}` seeds blank,
-    // and the field's own note says why.
-    url: typeof slice?.url === "string" ? slice.url : "",
-    topic_root: slice?.topic_root ?? "",
-    client_id: slice?.client_id ?? "",
-    encryption: slice?.encryption !== false,
-    gateway_id: slice?.gateway_id ?? "",
-  };
-}
-
-/** Which keys the file itself wrote, so an inherited default can be labelled as
- * one instead of looking like a choice the operator made. */
-function stated(file: MqttFile): Record<keyof Draft, boolean> {
-  return {
-    enabled: file.enabled !== undefined,
-    url: file.url !== undefined,
-    plaintext: file.plaintext !== undefined,
-    qos: file.qos !== undefined,
-    keepalive_s: file.keepalive_s !== undefined,
-    status_interval_s: file.status_interval_s !== undefined,
-    metrics_interval_s: file.metrics_interval_s !== undefined,
-  };
-}
-
-function statedAir(slice: MqttAirSlice | undefined): Record<keyof AirDraft, boolean> {
-  return {
-    url: slice?.url !== undefined,
-    topic_root: slice?.topic_root !== undefined,
-    client_id: slice?.client_id !== undefined,
-    // `encryption` and `gateway_id` live in `[mqtt.meshtastic]`; a MeshCore slice
-    // carrying either is refused by the route, so their tags are never shown.
-    encryption: slice?.encryption !== undefined,
-    gateway_id: slice?.gateway_id !== undefined,
-  };
-}
 
 function whole(text: string): number | undefined {
   const t = text.trim();
@@ -168,36 +109,57 @@ function whole(text: string): number | undefined {
   return Number.isFinite(n) ? Math.trunc(n) : undefined;
 }
 
-/** A skip reason in words an operator can act on. The daemon's keys are exact; an
- * unknown one prints as itself rather than being renamed by guesswork. */
-const SKIP_NOTES: Record<string, string> = {
-  meshcore: "no Meshtastic envelope to carry it",
-  no_gateway_id: "no gateway id, so no topic",
-  no_channel_name: "no channel name to resolve",
-  no_ciphertext: "ciphertext not kept",
-  not_decrypted: "frame could not be opened",
-  ring_wrap: "ring wrapped before the read",
-};
+/** A tunable's seed: what the session runs at, then the file's own text, then
+ * blank. `mqtt_effective` resolves slice-over-table, so an untouched field
+ * never posts and the file keeps whatever it said. */
+function tun(eff: number | undefined, slice: number | undefined, file: number | undefined): string {
+  const v = eff ?? slice ?? file;
+  return v === undefined ? "" : String(v);
+}
 
-/** The one notice every write ends in: the daemon's own clause, the paths in
- *  chips, and its warnings as it wrote them. Nothing here restates a flag. */
-function describe(res: MqttWriteResult): WriteOutcomeProps {
+function seedAir(file: MqttFile | null | undefined, eff: AirEffective | undefined, air: BusAirName): AirDraft {
+  const slice: MqttAirSlice | undefined = file?.[air];
+  return {
+    // A slice url is answered only when the slice names its own broker; an
+    // unparseable one seeds blank and the field's note says why.
+    url: typeof slice?.url === "string" ? slice.url : "",
+    username: slice?.username ?? "",
+    topic_root: slice?.topic_root ?? "",
+    client_id: slice?.client_id ?? "",
+    // `encryption` falls back to firmware's default because the switch has to
+    // show one thing; Meshtastic-only, and the MeshCore slice never carries it.
+    encryption: slice?.encryption !== false,
+    gateway_id: slice?.gateway_id ?? "",
+    qos: tun(eff?.qos, slice?.qos, file?.qos),
+    keepalive_s: tun(eff?.keepalive_s, slice?.keepalive_s, file?.keepalive_s),
+    status_interval_s: tun(eff?.status_interval_s, slice?.status_interval_s, file?.status_interval_s),
+    metrics_interval_s: tun(eff?.metrics_interval_s, slice?.metrics_interval_s, file?.metrics_interval_s),
+  };
+}
+
+/** The one notice every write ends in, in the dashboard's shared words: **Config
+ * updated** plus the button that makes it live (the bus reads its config at
+ * startup, so this write has a second half), the daemon's clause and paths, and
+ * its warnings exactly as it wrote them. Nothing here restates a flag. */
+function describe(res: MqttWriteResult, reload: () => void): WriteOutcomeProps {
   return {
     kind: "ok",
-    title: res.changed ? "Written" : "Nothing written",
-    line: res.note ?? (res.changed ? restartLine(res.restart_required) : null),
+    title: res.changed ? "Config updated" : "Config unchanged",
+    line: res.note ?? null,
     warnings: res.warnings ?? [],
     wrote: res.written,
     backup: res.backup ?? null,
+    children:
+      res.changed && res.restart_required ? <RestartButton onDone={reload} /> : null,
   };
 }
 
 /**
- * The `[mqtt]` card, mounted on `/config`. It reads its two subjects itself rather
+ * The `[mqtt]` card, mounted on `/config`. It reads its subjects itself rather
  * than being handed them, because they live on two endpoints that say different
- * things: `GET /api/config/effective`'s `mqtt_file` (the **file**, which is what
- * this card edits — the same half `/channels` reads for the same reason) and
- * `GET /api/status`'s `mqtt` (the **run**, as the publisher thread reported it).
+ * things: `GET /api/config/effective`'s `mqtt_file` / `mqtt_effective` (the
+ * **file**, which is what this card edits) and `GET /api/status`'s `mqtt` (the
+ * **run**, as each publisher thread reported it).
  */
 export function MqttPanel({
   matchesRunning,
@@ -219,126 +181,234 @@ export function MqttPanel({
   );
   const { data: status } = usePoll<Status>(() => get<Status>("/api/status"), 5000, [credential]);
   const file = effective?.mqtt_file;
+  const eff = (effective as EffectiveWithBus | undefined)?.mqtt_effective;
   const live = status?.mqtt;
-  const now = status?.now;
-  const initial = useMemo(() => (file ? seed(file) : BLANK), [file]);
-  const initialMt = useMemo(() => seedAir(file?.meshtastic), [file]);
-  const initialMc = useMemo(() => seedAir(file?.meshcore), [file]);
-  const known = useMemo(() => (file ? stated(file) : stated({})), [file]);
-  const knownMt = useMemo(() => statedAir(file?.meshtastic), [file]);
-  const knownMc = useMemo(() => statedAir(file?.meshcore), [file]);
-  const [draft, setDraft] = useState<Draft>(initial);
-  const [draftMt, setDraftMt] = useState<AirDraft>(initialMt);
-  const [draftMc, setDraftMc] = useState<AirDraft>(initialMc);
-  const [dirty, setDirty] = useState(false);
+
+  // The two switches that are one decision for both sessions, seeded from the
+  // file. The baseline moves only when the file does (and the switches are clean)
+  // or when a write has just carried them, so "moved" means what the next Save
+  // would post.
+  const swSeed = useMemo(
+    () => ({ enabled: file?.enabled === true, plaintext: file?.plaintext === true }),
+    [file],
+  );
+  const [sw, setSw] = useState(swSeed);
+  const [swBase, setSwBase] = useState(swSeed);
+  const dirtySw = sw.enabled !== swBase.enabled || sw.plaintext !== swBase.plaintext;
+  useEffect(() => {
+    if (!dirtySw) {
+      setSw(swSeed);
+      setSwBase(swSeed);
+    }
+    // Only the seed's arrival re-seeds: `dirtySw` is read, not a dependency, so
+    // a clean write's own baseline move cannot wipe the drafts below.
+  }, [swSeed]);
+
+  const set = (patch: Partial<typeof sw>) => setSw((s) => ({ ...s, ...patch }));
+
+  /** A write landed: re-read this card's half now, not on the next poll tick,
+   * and let the page behind re-read whatever it shows. Shared with the password
+   * cards, which write the same file. */
+  const afterWrite = () => {
+    reloadFile();
+    onWritten?.();
+  };
+
+  /** One section's Save: that protocol's slice, plus the two switches when they
+   * moved. The route refuses any top-level broker key, so none is ever sent. */
+  const submit = async (air: BusAirName, slice: MqttAirWrite): Promise<WriteOutcomeProps> => {
+    const body: MqttWrite = {};
+    if (air === "meshtastic") body.meshtastic = slice;
+    else body.meshcore = slice;
+    if (sw.enabled !== swBase.enabled) body.enabled = sw.enabled;
+    if (sw.plaintext !== swBase.plaintext) body.plaintext = sw.plaintext;
+    const res = await postMqtt(body);
+    afterWrite();
+    // The switches rode along when they moved, so the file now holds them.
+    setSwBase(sw);
+    return describe(res, afterWrite);
+  };
+
+  return (
+    <div className="mqtt-card">
+      {file === undefined ? (
+        <div className="notice">
+          <Info size={16} />
+          <span>Reading the config file's [mqtt] table…</span>
+        </div>
+      ) : file === null ? (
+        <div className="notice">
+          <Info size={16} />
+          <span>No readable config file — no <b>[mqtt]</b> table to edit.</span>
+        </div>
+      ) : (
+        <>
+          {/* The two switches that are one decision for both sessions. */}
+          <div className="mqtt-head">
+            <label className="mqtt-toggle">
+              <input
+                type="checkbox"
+                checked={sw.enabled}
+                onChange={(e) => set({ enabled: e.target.checked })}
+              />
+              <span>
+                <b>Publish to a broker</b>
+                <i>{sw.enabled ? "restart to connect" : "nothing leaves this host"}</i>
+              </span>
+            </label>
+            <label className="mqtt-toggle">
+              <input
+                type="checkbox"
+                checked={sw.plaintext}
+                onChange={(e) => set({ plaintext: e.target.checked })}
+              />
+              <span>
+                <b>MeshCore plaintext</b>
+                <i>{sw.plaintext ? "decoded text in its rows" : "off"}</i>
+              </span>
+            </label>
+          </div>
+
+          {matchesRunning === false ? (
+            <span className="badge amber mqtt-pending">restart pending</span>
+          ) : null}
+
+          <DefaultsDetails file={file} />
+
+          <AirSection
+            air="meshtastic"
+            file={file}
+            eff={eff?.meshtastic}
+            live={live?.meshtastic}
+            sharedDirty={dirtySw}
+            submit={submit}
+            afterWrite={afterWrite}
+          />
+          <AirSection
+            air="meshcore"
+            file={file}
+            eff={eff?.meshcore}
+            live={live?.meshcore}
+            sharedDirty={dirtySw}
+            submit={submit}
+            afterWrite={afterWrite}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The shared defaults an existing file holds, as chips and never as fields:
+ * the route no longer writes the top level, so there is nothing here to edit —
+ * only what both sessions inherit when their slice says nothing. */
+function DefaultsDetails({ file }: { file: MqttFile }) {
+  const chips: string[] = [];
+  if (typeof file.url === "string") chips.push(`broker ${file.url.replace(/^mqtt:\/\//, "")}`);
+  else if (file.url !== undefined) chips.push("broker unparseable");
+  if (file.username) chips.push(`user ${file.username}`);
+  if (file.password?.set) chips.push("password stored");
+  if (file.password_env) chips.push(`password env ${file.password_env}`);
+  if (file.qos !== undefined) chips.push(`qos ${file.qos}`);
+  if (file.keepalive_s !== undefined) chips.push(`keepalive ${file.keepalive_s} s`);
+  if (file.status_interval_s !== undefined) chips.push(`status ${file.status_interval_s} s`);
+  if (file.metrics_interval_s !== undefined) chips.push(`metrics ${file.metrics_interval_s} s`);
+  if (chips.length === 0) chips.push("nothing stated — build defaults");
+  return (
+    <details className="inline-help mqtt-defaults">
+      <summary>Defaults both inherit</summary>
+      <div className="chips mqtt-defaults-body">
+        {chips.map((c) => (
+          <span key={c} className="chip mono">
+            {c}
+          </span>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+/** One protocol's whole story: its live row, its fields, its Advanced tunables,
+ * its password card, and the Save that posts only its slice. */
+function AirSection({
+  air,
+  file,
+  eff,
+  live,
+  sharedDirty,
+  submit,
+  afterWrite,
+}: {
+  air: BusAirName;
+  file: MqttFile;
+  eff: AirEffective | undefined;
+  live: BusView | undefined;
+  /** A header switch moved, so this Save would post it even over a clean slice. */
+  sharedDirty: boolean;
+  submit: (air: BusAirName, slice: MqttAirWrite) => Promise<WriteOutcomeProps>;
+  /** Re-reads after a write — the password card writes the same file. */
+  afterWrite: () => void;
+}) {
+  const name = air === "meshtastic" ? "Meshtastic" : "MeshCore";
+  const seed = useMemo(() => seedAir(file, eff, air), [file, eff, air]);
+  const [d, setD] = useState(seed);
+  const [base, setBase] = useState(seed);
+  const dirty = useMemo(() => JSON.stringify(d) !== JSON.stringify(base), [d, base]);
+  useEffect(() => {
+    if (!dirty) {
+      setD(seed);
+      setBase(seed);
+    }
+    // Only the seed's arrival re-seeds — same rule as the parent's switches.
+  }, [seed]);
+
+  const set = <K extends keyof AirDraft>(key: K, value: AirDraft[K]) =>
+    setD((prev) => ({ ...prev, [key]: value }));
+
+  // The file's own text for this slice, which is what the field edits.
+  const slice = file[air];
+  const ownUrl = typeof slice?.url === "string";
+  const urlUnparseable = typeof slice?.url === "object" && slice.url !== null;
+  const sharedUrl = typeof file.url === "string";
+  const sharedUnparseable = file.url !== undefined && !sharedUrl;
+  // No broker anywhere for this protocol: the field is blank and nothing resolves.
+  const noBroker = !ownUrl && !urlUnparseable && !sharedUrl && !sharedUnparseable && !eff?.broker;
+
+  /** Only what moved, in the object form the route accepts. A slice url that
+   * moved to blank is a real edit: `""` removes the key and the protocol falls
+   * back to the shared default. */
+  function sliceBody(): MqttAirWrite {
+    const out: MqttAirWrite = {};
+    if (d.url.trim() !== base.url.trim()) out.url = d.url.trim();
+    if (d.username.trim() !== base.username.trim()) out.username = d.username.trim();
+    if (d.topic_root.trim() !== base.topic_root.trim()) out.topic_root = d.topic_root.trim();
+    if (d.client_id.trim() !== base.client_id.trim()) out.client_id = d.client_id.trim();
+    if (air === "meshtastic") {
+      if (d.encryption !== base.encryption) out.encryption = d.encryption;
+      // Blank gateway_id means "let the daemon resolve it again" — a file with
+      // no `gateway_id` at all, not a node id of `""`.
+      if (d.gateway_id.trim() !== base.gateway_id.trim()) out.gateway_id = d.gateway_id.trim();
+    }
+    for (const key of ["qos", "keepalive_s", "status_interval_s", "metrics_interval_s"] as const) {
+      if (d[key].trim() === base[key].trim()) continue;
+      const value = whole(d[key]);
+      if (value !== undefined) out[key] = value;
+    }
+    return out;
+  }
+
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
 
-  // Re-seed when the file's table changes underneath the page — after a write, or
-  // after an operator who edited the file by hand. Never while the draft holds
-  // unsent edits: those belong to the operator, and a poll does not own them.
-  useEffect(() => {
-    if (!dirty) {
-      setDraft(initial);
-      setDraftMt(initialMt);
-      setDraftMc(initialMc);
-    }
-  }, [initial, initialMt, initialMc, dirty]);
-
-  const unparseable = typeof file?.url === "object" && file.url !== null;
-  const unparseableMt =
-    typeof file?.meshtastic?.url === "object" && file?.meshtastic?.url !== null;
-  const unparseableMc =
-    typeof file?.meshcore?.url === "object" && file?.meshcore?.url !== null;
-  const pwStated = file?.password?.set === true;
-  const pwEnv = file?.password_env;
-
-  const set = <K extends keyof Draft>(key: K, value: Draft[K]) => {
-    setDraft((d) => ({ ...d, [key]: value }));
-    setDirty(true);
-  };
-  const setMt = <K extends keyof AirDraft>(key: K, value: AirDraft[K]) => {
-    setDraftMt((d) => ({ ...d, [key]: value }));
-    setDirty(true);
-  };
-  const setMc = <K extends keyof AirDraft>(key: K, value: AirDraft[K]) => {
-    setDraftMc((d) => ({ ...d, [key]: value }));
-    setDirty(true);
-  };
-
-  /** Only what moved. A field the operator did not touch is absent from the body,
-   * which is how the file's own text for it survives the rewrite. */
-  function body(): MqttWrite {
-    const b: MqttWrite = {};
-    if (draft.enabled !== initial.enabled) b.enabled = draft.enabled;
-    const url = draft.url.trim();
-    if (url !== initial.url.trim() && url !== "") b.url = url;
-    if (draft.plaintext !== initial.plaintext) b.plaintext = draft.plaintext;
-    for (const key of ["qos", "keepalive_s", "status_interval_s", "metrics_interval_s"] as const) {
-      if (draft[key].trim() === initial[key].trim()) continue;
-      const value = whole(draft[key]);
-      if (value !== undefined) b[key] = value;
-    }
-    const mt = airBody(draftMt, initialMt);
-    if (mt) b.meshtastic = mt;
-    const mc = airBody(draftMc, initialMc, "meshcore");
-    if (mc) b.meshcore = mc;
-    return b;
-  }
-
-  /** One airframe's slice of the body: only the keys that moved, and only the
-   * object form the route accepts (a top-level `topic_root` is a 400). */
-  function airBody(
-    d: AirDraft,
-    s: AirDraft,
-    air: BusAirName = "meshtastic",
-  ): MqttWrite["meshtastic"] | undefined {
-    const out: NonNullable<MqttWrite["meshtastic"]> = {};
-    let any = false;
-    if (d.url.trim() !== s.url.trim()) {
-      // A slice url that moved to blank is a real edit, not a keep: blank tells
-      // the route to remove the key and the airframe inherits the shared broker.
-      // The top-level `url` keeps its own blank guard — there, blank means
-      // "leave the file alone".
-      out.url = d.url.trim();
-      any = true;
-    }
-    if (d.topic_root.trim() !== s.topic_root.trim()) {
-      out.topic_root = d.topic_root.trim();
-      any = true;
-    }
-    if (d.client_id.trim() !== s.client_id.trim()) {
-      out.client_id = d.client_id.trim();
-      any = true;
-    }
-    if (air === "meshtastic") {
-      if (d.encryption !== s.encryption) {
-        out.encryption = d.encryption;
-        any = true;
-      }
-      if (d.gateway_id.trim() !== s.gateway_id.trim()) {
-        // Blank means "let the daemon resolve it again", which is a file with no
-        // `gateway_id` at all — not a node id of `""`.
-        out.gateway_id = d.gateway_id.trim();
-        any = true;
-      }
-    }
-    return any ? out : undefined;
-  }
-
-  const edits = body();
-  const nothingToSend = Object.keys(edits).length === 0;
-
-  const write = async () => {
+  const save = async () => {
     setBusy(true);
     setOutcome(null);
     try {
-      setOutcome(describe(await postMqtt(edits)));
-      setDirty(false);
-      // The file moved, so the card's own half must move with it now, not on the
-      // next poll tick; the page behind may also be showing the file's text.
-      reloadFile();
-      onWritten?.();
+      const written = d;
+      setOutcome(await submit(air, sliceBody()));
+      // The file now holds these values; adopting them as the baseline keeps
+      // the drafts from flashing the old seed while the re-read lands.
+      setBase(written);
     } catch (e) {
       const err = e as ApiError;
       setOutcome({
@@ -355,502 +425,222 @@ export function MqttPanel({
   };
 
   const discard = () => {
-    setDraft(initial);
-    setDraftMt(initialMt);
-    setDraftMc(initialMc);
-    setDirty(false);
+    setD(seed);
+    setBase(seed);
     setOutcome(null);
   };
 
-  /** A field label. The `not in the file` tag lives in the hint line instead:
-   *  it is one more fact about the value, and a row of them beside the labels
-   *  is what made the form hard to scan. */
-  const label = (text: string) => <span>{text}</span>;
+  const nothingToSend = Object.keys(sliceBody()).length === 0 && !sharedDirty;
 
   return (
-    <div className="mqtt-card">
-      <BusLive live={live} now={now} />
+    <section className="mqtt-air">
+      <div className="mqtt-air-head">
+        <b>{name}</b>
+        <span className="mqtt-air-sub">
+          {air === "meshtastic" ? "firmware envelope" : "JSON rows"}
+        </span>
+      </div>
 
-      {file === undefined ? (
-        <div className="notice">
-          <Info size={16} />
-          <span>
-            {effective
-              ? "No mqtt_file from this daemon — the strip above is all it can say."
-              : "Reading the config file's [mqtt] table from GET /api/config/effective…"}
-          </span>
-        </div>
-      ) : file === null ? (
-        <div className="notice">
-          <Info size={16} />
-          <span>
-            No readable config file, so no <b>[mqtt]</b> table to edit. Above is the run.
-          </span>
-        </div>
-      ) : (
-        <>
-          {/* The secret's own card, and the first thing under the live rows: the
-              row that says `the publisher did not start` and the control that
-              answers it should not be a page apart. */}
-          <MqttPasswordCard file={file} onWritten={reloadFile} />
+      <AirLive view={live} />
 
-          <label className="mqtt-toggle">
-            <input
-              type="checkbox"
-              checked={draft.enabled}
-              onChange={(e) => set("enabled", e.target.checked)}
-            />
-            <span>
-              <b>Publish to a broker</b>
-              {!dirty && !known.enabled ? <em className="mqtt-unstated">not in file</em> : null}
-              <i>{draft.enabled ? "publishes on restart" : "nothing leaves this host"}</i>
-            </span>
-          </label>
+      <div className="mqtt-grid">
+        <label className="field">
+          <span>Broker URL</span>
+          <input
+            className="input mono"
+            type="text"
+            inputMode="url"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.url}
+            placeholder={PLACEHOLDER.url}
+            onChange={(e) => set("url", e.target.value)}
+          />
+          {urlUnparseable ? (
+            <span className="mqtt-key-note warn">not shown — unparseable</span>
+          ) : noBroker ? (
+            <span className="mqtt-key-note warn">no broker url set</span>
+          ) : !ownUrl && sharedUrl ? (
+            <span className="mqtt-key-note">inherits shared default</span>
+          ) : !ownUrl && sharedUnparseable ? (
+            <span className="mqtt-key-note warn">shared broker unreadable</span>
+          ) : null}
+        </label>
 
-          <div className="mqtt-grid">
+        <label className="field">
+          <span>Username</span>
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.username}
+            placeholder="shared default"
+            onChange={(e) => set("username", e.target.value)}
+          />
+          {!d.username.trim() && file.username ? (
+            <span className="mqtt-key-note">inherits shared default</span>
+          ) : null}
+        </label>
+
+        <label className="field">
+          <span>Topic root</span>
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.topic_root}
+            placeholder={air === "meshtastic" ? PLACEHOLDER.rootMt : PLACEHOLDER.rootMc}
+            onChange={(e) => set("topic_root", e.target.value)}
+          />
+        </label>
+
+        <label className="field">
+          <span>Client id</span>
+          <input
+            className="input mono"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={d.client_id}
+            placeholder={air === "meshtastic" ? PLACEHOLDER.idMt : PLACEHOLDER.idMc}
+            onChange={(e) => set("client_id", e.target.value)}
+          />
+        </label>
+
+        {air === "meshtastic" ? (
+          <>
             <label className="field">
-              {label("Broker URL")}
+              <span>Gateway id</span>
               <input
                 className="input mono"
                 type="text"
-                inputMode="url"
                 autoComplete="off"
                 spellCheck={false}
-                value={draft.url}
-                placeholder={PLACEHOLDER.url}
-                onChange={(e) => set("url", e.target.value)}
+                value={d.gateway_id}
+                placeholder="from [device] / [nodeinfo]"
+                onChange={(e) => set("gateway_id", e.target.value)}
               />
-              {unparseable ? (
-                <span className="mqtt-key-note warn">
-                  not shown — unparseable; no password in the URL, no TLS
-                </span>
-              ) : (
-                <span className="mqtt-key-note">
-                  {!dirty && !known.url ? "not in file · " : null}
-                  no password in the URL
-                </span>
-              )}
-            </label>
-
-            <label className="field">
-              {label("QoS")}
-              <input
-                className="input mono"
-                type="text"
-                inputMode="numeric"
-                autoComplete="off"
-                value={draft.qos}
-                placeholder={PLACEHOLDER.qos}
-                onChange={(e) => set("qos", e.target.value)}
-              />
-              <span className="mqtt-key-note">
-                {!dirty && !known.qos ? "not in file · " : null}
-                0 or 1
-              </span>
-            </label>
-
-            <label className="field">
-              {label("Keepalive")}
-              <input
-                className="input mono"
-                type="text"
-                inputMode="numeric"
-                autoComplete="off"
-                value={draft.keepalive_s}
-                placeholder={PLACEHOLDER.keepalive_s}
-                onChange={(e) => set("keepalive_s", e.target.value)}
-              />
-              <span className="mqtt-key-note">
-                {!dirty && !known.keepalive_s ? "not in file · " : null}
-                seconds
-              </span>
-            </label>
-
-            <label className="field">
-              {label("Status every")}
-              <input
-                className="input mono"
-                type="text"
-                inputMode="numeric"
-                autoComplete="off"
-                value={draft.status_interval_s}
-                placeholder={PLACEHOLDER.status_interval_s}
-                onChange={(e) => set("status_interval_s", e.target.value)}
-              />
-              <span className="mqtt-key-note">
-                {!dirty && !known.status_interval_s ? "not in file · " : null}
-                seconds · retained + last will
-              </span>
-            </label>
-
-            <label className="field">
-              {label("Metrics every")}
-              <input
-                className="input mono"
-                type="text"
-                inputMode="numeric"
-                autoComplete="off"
-                value={draft.metrics_interval_s}
-                placeholder={PLACEHOLDER.metrics_interval_s}
-                onChange={(e) => set("metrics_interval_s", e.target.value)}
-              />
-              <span className="mqtt-key-note">
-                {!dirty && !known.metrics_interval_s ? "not in file · " : null}
-                seconds · 0 = off
-              </span>
             </label>
 
             <label className="mqtt-toggle">
               <input
                 type="checkbox"
-                checked={draft.plaintext}
-                onChange={(e) => set("plaintext", e.target.checked)}
+                checked={d.encryption}
+                onChange={(e) => set("encryption", e.target.checked)}
               />
               <span>
-                <b>Publish decoded text</b>
-                {!dirty && !known.plaintext ? <em className="mqtt-unstated">not in file</em> : null}
-                <i>MeshCore rows only</i>
+                <b>Send encrypted packets</b>
+                <i>{d.encryption ? "ciphertext as heard" : "decrypted only"}</i>
               </span>
             </label>
-          </div>
-
-          {/* ── Meshtastic: firmware's contract ─────────────────────────────── */}
-          <section className="mqtt-air">
-            <div className="mqtt-air-head">
-              <b>Meshtastic</b>
-              <span className="mqtt-air-sub">
-                firmware envelope · <code>root/2/e/…</code>
-              </span>
-            </div>
-            <div className="mqtt-grid">
-              <label className="field">
-                {label("Broker URL")}
-                <input
-                  className="input mono"
-                  type="text"
-                  inputMode="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftMt.url}
-                  placeholder={PLACEHOLDER.url}
-                  onChange={(e) => setMt("url", e.target.value)}
-                />
-                {unparseableMt ? (
-                  <span className="mqtt-key-note warn">
-                    not shown — unparseable; no password in the URL, no TLS
-                  </span>
-                ) : (
-                  <span className="mqtt-key-note">
-                    {!dirty && !knownMt.url ? "not in file · " : null}
-                    blank = the shared broker above
-                  </span>
-                )}
-              </label>
-
-              <label className="field">
-                {label("Topic root")}
-                <input
-                  className="input mono"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftMt.topic_root}
-                  placeholder={PLACEHOLDER.rootMt}
-                  onChange={(e) => setMt("topic_root", e.target.value)}
-                />
-                <span className="mqtt-key-note">
-                  {!dirty && !knownMt.topic_root ? "not in file · " : null}
-                  plain <code>msh</code> takes the region from the scan plan
-                </span>
-              </label>
-
-              <label className="field">
-                {label("Client id")}
-                <input
-                  className="input mono"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftMt.client_id}
-                  placeholder={PLACEHOLDER.idMt}
-                  onChange={(e) => setMt("client_id", e.target.value)}
-                />
-                <span className="mqtt-key-note">
-                  {!dirty && !knownMt.client_id ? "not in file · " : null}
-                  a fabric appends the radio name
-                </span>
-              </label>
-
-              <label className="field">
-                {label("Gateway node id")}
-                <input
-                  className="input mono"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftMt.gateway_id}
-                  placeholder="[device] node_id or [nodeinfo]"
-                  onChange={(e) => setMt("gateway_id", e.target.value)}
-                />
-                <span className="mqtt-key-note">
-                  {!dirty && !knownMt.gateway_id ? "not in file · " : null}
-                  blank = derived from <code>[device]</code>/<code>[nodeinfo]</code>
-                </span>
-              </label>
-
-              <label className="mqtt-toggle">
-                <input
-                  type="checkbox"
-                  checked={draftMt.encryption}
-                  onChange={(e) => setMt("encryption", e.target.checked)}
-                />
-                <span>
-                  <b>Send encrypted packets</b>
-                  {!dirty && !knownMt.encryption ? (
-                    <em className="mqtt-unstated">not in file</em>
-                  ) : null}
-                  <i>{draftMt.encryption ? "ciphertext as heard" : "decrypted only"}</i>
-                </span>
-              </label>
-            </div>
-          </section>
-
-          {/* ── MeshCore: this project's own rows ───────────────────────────── */}
-          <section className="mqtt-air">
-            <div className="mqtt-air-head">
-              <b>MeshCore</b>
-              <span className="mqtt-air-sub">
-                JSON rows · <code>rustrepeater/meshcore</code>
-              </span>
-            </div>
-            <div className="mqtt-grid">
-              <label className="field">
-                {label("Broker URL")}
-                <input
-                  className="input mono"
-                  type="text"
-                  inputMode="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftMc.url}
-                  placeholder={PLACEHOLDER.url}
-                  onChange={(e) => setMc("url", e.target.value)}
-                />
-                {unparseableMc ? (
-                  <span className="mqtt-key-note warn">
-                    not shown — unparseable; no password in the URL, no TLS
-                  </span>
-                ) : (
-                  <span className="mqtt-key-note">
-                    {!dirty && !knownMc.url ? "not in file · " : null}
-                    blank = the shared broker above
-                  </span>
-                )}
-              </label>
-
-              <label className="field">
-                {label("Topic root")}
-                <input
-                  className="input mono"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftMc.topic_root}
-                  placeholder={PLACEHOLDER.rootMc}
-                  onChange={(e) => setMc("topic_root", e.target.value)}
-                />
-                <span className="mqtt-key-note">
-                  {!dirty && !knownMc.topic_root ? "not in file · " : null}
-                  its own tree, never <code>msh</code>
-                </span>
-              </label>
-
-              <label className="field">
-                {label("Client id")}
-                <input
-                  className="input mono"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={draftMc.client_id}
-                  placeholder={PLACEHOLDER.idMc}
-                  onChange={(e) => setMc("client_id", e.target.value)}
-                />
-                <span className="mqtt-key-note">
-                  {!dirty && !knownMc.client_id ? "not in file · " : null}
-                  a fabric appends the radio name
-                </span>
-              </label>
-            </div>
-          </section>
-
-          <p className="mqtt-cred-state">
-            {/* Where the credential comes from, in words and never a value: the
-                file's stored password, an environment variable that outranks it
-                while it is set, or neither. The card above this form is what
-                writes it — this card keeps no password field, because the field
-                and the Save it needed were two different things. */}
-            {pwEnv
-              ? pwStated
-                ? `Credential: ${pwEnv} while it is set, the file's stored password otherwise.`
-                : `Credential: ${pwEnv}, and no password is stored beside it.`
-              : pwStated
-                ? "Credential: the password stored in the file — never read back."
-                : "Credential: none."}{" "}
-            Set it in the card above.
-          </p>
-
-          <div className="mqtt-foot">
-            <span className="mqtt-sub">
-              {matchesRunning === false ? "restart pending" : "file matches run"}
-            </span>
-            <div className="mqtt-foot-group">
-              {dirty ? (
-                <button type="button" className="btn ghost" disabled={busy} onClick={discard}>
-                  Discard
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="btn primary"
-                disabled={busy || nothingToSend}
-                onClick={() => void write()}
-              >
-                <Save size={15} />
-                {busy ? "Writing…" : "Save"}
-              </button>
-            </div>
-          </div>
-
-          {nothingToSend && dirty ? (
-            <span className="mqtt-key-note">Nothing to send · blank = keep file value</span>
-          ) : null}
-
-          {outcome ? <WriteOutcome {...outcome} className="mqtt-outcome" /> : null}
-
-          <details className="inline-help mqtt-help">
-            <summary>About this card</summary>
-            <div className="page-help-body">
-              <p>
-                <b>Save</b> rewrites <code>[mqtt]</code> in the config file; running publishers keep
-                their connections.
-              </p>
-              <p>
-                Fields tagged <code>not in file</code> stay blank and only what you changed is
-                sent, so a key the file already holds survives an unrelated save.
-              </p>
-            </div>
-          </details>
-        </>
-      )}
-    </div>
-  );
-}
-
-/** What the running publishers have told the daemon — the half the form cannot
- * know, because the form is a file and this is a socket. Every value here was
- * pushed by a publisher thread at CONNACK, at a failed connect or at a clean
- * DISCONNECT; nothing on this strip is derived on the page from a config value.
- * The bus is per airframe, so one compact row per session. */
-function BusLive({
-  live,
-  now,
-}: {
-  live: { meshtastic: BusView; meshcore: BusView } | undefined;
-  now: number | undefined;
-}) {
-  if (!live) {
-    return (
-      <div className="mqtt-live">
-        <div className="mqtt-live-head">
-          <span className="badge dim">
-            <Radio size={12} /> bus
-          </span>
-          <span className="mqtt-key-note">
-            no <code>mqtt</code> row from this daemon
-          </span>
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="mqtt-live">
-      <div className="mqtt-live-head">
-        <span className="badge dim">
-          <Radio size={12} /> bus
-        </span>
-        <span className="mqtt-key-note">one publisher per protocol</span>
-      </div>
-      <BusLiveRow air="Meshtastic" view={live.meshtastic} now={now} />
-      <BusLiveRow air="MeshCore" view={live.meshcore} now={now} />
-    </div>
-  );
-}
-
-/** One airframe's live row: state first, then the facts that explain it. */
-function BusLiveRow({
-  air,
-  view,
-  now,
-}: {
-  air: string;
-  view: BusView;
-  now: number | undefined;
-}) {
-  const since = view.since_epoch && now ? Math.max(0, now - view.since_epoch) : null;
-  const skips = Object.entries(view.skipped ?? {});
-  const badge = !view.configured ? "dim" : view.connected ? "teal" : "red";
-  const badgeText = !view.configured ? "no bus" : view.connected ? "publishing" : "not connected";
-  return (
-    <div className="mqtt-air-live">
-      <div className="mqtt-live-head">
-        <span className="badge dim">{air}</span>
-        <span className={`badge ${badge}`}>{badgeText}</span>
-        {/* A session the table does not configure has answered everything the
-            operator can ask about it in the badge and the note: printing
-            `no broker`, `no client id`, `qos 0` and `0 written` beside it is
-            four facts that all say the same nothing. */}
-        {view.configured ? (
-          <>
-            <span className="mqtt-topic">{view.topic_root ? `${view.topic_root}/…` : "no topic root"}</span>
-            {view.format ? <span className="badge dim">{view.format}</span> : null}
-            {view.encryption !== undefined ? (
-              <span className="badge dim">{view.encryption ? "encrypted as heard" : "decrypted only"}</span>
-            ) : null}
-            {view.plaintext ? <span className="badge amber">decoded text</span> : null}
           </>
         ) : null}
       </div>
-      {view.configured ? (
-        <div className="chips">
-          <span className="chip">{view.broker ?? "no broker"}</span>
-          <span className="chip">{view.client_id ?? "no client id"}</span>
-          <span className="chip">qos {view.qos}</span>
-          <span className="chip" title="not acknowledged unless qos = 1">
-            {view.publishes} written
-          </span>
-          {view.gateway ? (
-            <span className="chip mono">{view.gateway}</span>
-          ) : view.format === "firmware" ? (
-            <span className="chip">no gateway node id</span>
-          ) : null}
-          {since !== null ? <span className="chip">{since} s up</span> : null}
+
+      <details className="inline-help mqtt-adv">
+        <summary>Advanced</summary>
+        <div className="mqtt-adv-body">
+          <label className="field">
+            <span>QoS</span>
+            <input
+              className="input mono"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              value={d.qos}
+              onChange={(e) => set("qos", e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Keepalive s</span>
+            <input
+              className="input mono"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              value={d.keepalive_s}
+              onChange={(e) => set("keepalive_s", e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Status every s</span>
+            <input
+              className="input mono"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              value={d.status_interval_s}
+              onChange={(e) => set("status_interval_s", e.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span>Metrics every s</span>
+            <input
+              className="input mono"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              value={d.metrics_interval_s}
+              onChange={(e) => set("metrics_interval_s", e.target.value)}
+            />
+          </label>
         </div>
-      ) : null}
-      {view.note ? <p className="n">{view.note}</p> : null}
+      </details>
+
+      <MqttPasswordCard air={air} file={file} onWritten={afterWrite} />
+
+      <div className="mqtt-foot">
+        {dirty ? (
+          <button type="button" className="btn ghost" disabled={busy} onClick={discard}>
+            Discard
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="btn primary"
+          disabled={busy || nothingToSend}
+          onClick={() => void save()}
+        >
+          <Save size={15} />
+          {busy ? "Writing…" : `Save ${name}`}
+        </button>
+      </div>
+
+      {outcome ? <WriteOutcome {...outcome} /> : null}
+    </section>
+  );
+}
+
+/** One airframe's live row — what its publisher thread told the daemon, which
+ * the form cannot know: the form is a file and this is a socket. Every value
+ * was pushed at CONNACK, at a failed connect or at a clean DISCONNECT; nothing
+ * here is derived on the page from a config value. */
+function AirLive({ view }: { view: BusView | undefined }) {
+  if (!view) {
+    return (
+      <div className="mqtt-air-live">
+        <span className="badge dim">no bus row</span>
+      </div>
+    );
+  }
+  const state = !view.configured
+    ? "off"
+    : view.connected
+      ? "connected and publishing"
+      : "configured, not connected";
+  const tone = !view.configured ? "dim" : view.connected ? "teal" : "red";
+  return (
+    <div className="mqtt-air-live">
+      <div className="mqtt-live-head">
+        <span className={`badge ${tone}`}>{state}</span>
+        <span className="chip" title="not acknowledged unless qos = 1">
+          {view.publishes} frames written
+        </span>
+      </div>
       {view.last_error ? <p className="n">last error: {view.last_error}</p> : null}
-      {skips.length ? (
-        <div className="mqtt-skips">
-          <span className="mqtt-sub">skipped</span>
-          <div className="chips">
-            {skips.map(([reason, n]) => (
-              <span key={reason} className="chip" title={SKIP_NOTES[reason] ?? undefined}>
-                <span className="mono">{reason}</span> {n}
-              </span>
-            ))}
-          </div>
-        </div>
-      ) : null}
+      {view.note ? <p className="n">{view.note}</p> : null}
     </div>
   );
 }

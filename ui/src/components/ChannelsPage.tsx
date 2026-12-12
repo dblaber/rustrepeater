@@ -346,14 +346,8 @@ export function ChannelsPage() {
         summary="The tables this run decrypts with and signs with."
         help={
           <>
-            <p>
-              Add, rekey, rename, remove — every action is <code>POST /api/config/channels</code>
-              and rewrites the file. Rename and remove carry no key.
-            </p>
-            <p>
-              A key is write-only: a generated one never reaches this browser; a pasted one is sent
-              once and dropped.
-            </p>
+            <p>Add, rekey, rename, remove — every action rewrites the file.</p>
+            <p>A key is write-only: generated keys never reach this browser; pasted ones are sent once.</p>
           </>
         }
       >
@@ -378,7 +372,7 @@ export function ChannelsPage() {
         <div className="notice warn">
           <AlertTriangle size={16} />
           <span>
-            <b>Restart pending</b> — the file on disk is not what this run armed. Nothing new is on air until the daemon restarts.
+            <b>Restart pending</b> — the file on disk is not what this run armed.
           </span>
         </div>
       ) : null}
@@ -396,7 +390,7 @@ export function ChannelsPage() {
             <div className="big">◍</div>
             <p>This config has no <code>[channel]</code> and no <code>[[mc_channels]]</code> table.</p>
             <p className="n">
-              Add one — until then nothing is decrypted and sends are refused.
+              Add one — until then, sends are refused.
             </p>
             <button type="button" className="btn primary" style={{ marginTop: 12 }} onClick={() => openPanel({ kind: "add" })}>
               <Plus size={14} /> Add channel…
@@ -501,7 +495,7 @@ export function ChannelsPage() {
                           <Send size={11} /> default egress
                         </span>
                       ) : (
-                        <span className="hist-label">{egress ? `egress is ${egress.name}` : "no egress in this table"}</span>
+                        <span className="hist-label">{egress ? `egress: ${egress.name}` : "no egress"}</span>
                       )}
                     </td>
                     <td>
@@ -673,15 +667,12 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
         </span>
       </div>
       <p className="n" style={{ marginTop: 10 }}>
-        Firmware's own keys, not rows of your file — <code>[relay] default_channel</code> switches
-        them. Meshtastic's default only receives; MeshCore's <b>Public</b> signs a send when the file
-        names no <code>[[mc_channels]]</code> row.
+        Firmware's keys, not file rows — <code>[relay] default_channel</code> switches them.
       </p>
 
       {!armed ? (
         <p className="n" style={{ marginTop: 10 }}>
-          <code>[relay] default_channel = false</code> — this run decrypts only what the file arms;
-          frames on public channels are counted, not read.
+          <code>[relay] default_channel = false</code> — only the file's own channels are read.
         </p>
       ) : (
         <>
@@ -732,11 +723,11 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
                           className={row.is_tx_default ? "badge teal" : "badge dim"}
                           title={
                             row.is_tx_default
-                              ? "signs a MeshCore send while the file names no [[mc_channels]] row"
-                              : "the file's own rows sign every send this run makes"
+                              ? "signs MeshCore sends while the file has no [[mc_channels]] row"
+                              : "the file's own rows sign every send"
                           }
                         >
-                          {row.is_tx_default ? "signs a MeshCore send" : "receive only"}
+                          {row.is_tx_default ? "public TX row" : "RX only"}
                         </span>
                       </div>
                     </td>
@@ -748,11 +739,12 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
           <details className="inline-help">
             <summary>How the two default keys differ</summary>
             <p className="n">
-              A <b>Meshtastic</b> hash derives from name ⊕ key — tried against any hash nothing else
-              covers. A <b>MeshCore</b> hash is <code>sha256(secret)[0]</code>, one hash (
-              {value.meshcore ? <code>0x{value.meshcore.hash}</code> : "not armed"}). A frame neither
-              opens belongs to a key this daemon does not hold.
+              Meshtastic hash: name ⊕ key — tried on any hash no configured row covers.
             </p>
+            <p className="n">
+              MeshCore hash: <code>sha256(secret)[0]</code> — one addressable channel.
+            </p>
+            <p className="n">A frame neither opens uses a key this daemon does not hold.</p>
           </details>
         </>
       )}
@@ -807,10 +799,7 @@ function AddPanel({
         <span className="rule" />
       </div>
 
-      <p className="n">
-        The daemon writes the block into the file. Generate is the default — nothing to copy, nothing
-        to lose.
-      </p>
+      <p className="n">Add writes the block into the file; generate is the default.</p>
 
       <form
         className="key-form"
@@ -887,10 +876,9 @@ function AddPanel({
             <div className="notice warn">
               <AlertTriangle size={16} />
               <span>
-                <b>Meshtastic holds one <span className="mono">[channel]</span>.</b> This file names{" "}
-                <span className="mono">{mtRow.name}</span>
-                {mtRow.hash ? ` (hash 0x${mtRow.hash})` : ""} — a second one can't exist, and a new name would be a
-                rename in disguise. Use that row's actions below.
+                <b>Meshtastic holds one <span className="mono">[channel]</span></b> — this file names{" "}
+                <span className="mono">{mtRow.name}</span>; a new name would be a rename in disguise,
+                so use that row's actions below.
               </span>
             </div>
             <div className="key-form-row">
@@ -911,8 +899,8 @@ function AddPanel({
           <div className="notice warn">
             <AlertTriangle size={16} />
             <span>
-              <span className="mono">{dupe.name}</span> is already a {protocolLabel(protocol)} channel — adding doesn't
-              overwrite it. <b>Set key…</b> on that row is the honest action.
+              <span className="mono">{dupe.name}</span> is already a {protocolLabel(protocol)} channel —
+              adding can't overwrite it; use <b>Set key…</b> on that row.
             </span>
           </div>
         ) : null}
@@ -982,23 +970,22 @@ function RenameDialog({
         <span className="rule" />
       </div>
 
-      <p className="n">The key is not touched. The two protocols differ:</p>
+      <p className="n">The key is not touched; the two protocols differ:</p>
 
       {isMt ? (
         <div className="notice warn">
           <AlertTriangle size={16} />
           <span>
-            <b>Meshtastic: the hash is name ⊕ key, so renaming moves it</b> — from{" "}
-            <span className="mono">{row.hash ? `0x${row.hash}` : "unreadable (no decoding key)"}</span>. Peers on the
-            old hash stop decoding — both sides must rename; the write&rsquo;s notice carries the new one.
+            <b>Meshtastic: the hash is name ⊕ key, so renaming moves it</b> — peers on the old hash
+            stop decoding; both must adopt the new one.
           </span>
         </div>
       ) : (
         <div className="notice">
           <Info size={16} />
           <span>
-            <b>MeshCore: the hash derives from the secret alone, so it does not move.</b> Renaming changes what you see,
-            not what the net sees.
+            <b>MeshCore: the hash derives from the secret alone, so it does not move</b> — renaming
+            changes what you see, not what the net sees.
           </span>
         </div>
       )}
@@ -1086,8 +1073,8 @@ function ConfirmPanel({
     lines.push("The daemon mints a fresh key and writes it.");
     lines.push(
       row.hash
-        ? "Peers on the old key stop decoding until they adopt this one — the hash moves with it."
-        : "This row has no key that decodes, so nothing is decoding it today.",
+        ? "The hash moves with it — peers on the old key stop decoding."
+        : "This row has no key that decodes today.",
     );
   } else {
     lines.push(`The ${tableName(row.protocol)} entry named ${row.name} is deleted, key and all.`);
@@ -1096,7 +1083,7 @@ function ConfirmPanel({
     }
     if (others.length === 0) {
       lines.push(
-        `It is the last ${protocolLabel(row.protocol)} channel: ${protocolLabel(row.protocol)} sends are refused until a ${tableName(row.protocol)} entry exists again.`,
+        `It is the last ${protocolLabel(row.protocol)} channel: sends are refused until a row exists again.`,
       );
     }
   }
@@ -1170,11 +1157,6 @@ function KeyDialog({
         <span className="rule" />
       </div>
 
-      <p className="n">
-        Paste the {keyNoun(protocol).toLowerCase()} once — sent in this one request, never read back, never kept here.
-        Sending or closing this panel clears the field.
-      </p>
-
       <form
         className="key-form"
         onSubmit={(e) => {
@@ -1203,8 +1185,8 @@ function KeyDialog({
         </label>
 
         <p className="muted-note">
-          16 B is AES-128, 32 B is AES-256. This replaces the key — the channel hash changes with it; peers on the old key
-          stop decoding.
+          16 B is AES-128, 32 B is AES-256; this replaces the key, so the hash changes and peers on
+          the old key stop decoding.
         </p>
 
         {hasAead ? (
@@ -1213,8 +1195,8 @@ function KeyDialog({
             <span>
               AEAD channel (AES-CCM)
               <span className="field-note">
-                Set only if the peer's client shows <code>use_aead</code> — it changes the hash (XORed with{" "}
-                <code>0xAE</code>) and the body (AES-CCM, not CTR).
+                Set only if the peer's client shows <code>use_aead</code> — it changes the hash and
+                the body (AES-CCM).
               </span>
             </span>
           </label>
@@ -1237,7 +1219,6 @@ function KeyDialog({
           <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <span className="hist-label">the field is cleared the moment you send it</span>
         </div>
       </form>
     </section>

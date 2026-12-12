@@ -93,11 +93,11 @@ function unicast(e: SnoopEntry): string | null {
  * which channel it is on in its own payload, and a frame that was parsed only
  * far enough to name its type is not a PHY hearing with no header at all.
  *
- * `tried_default` is the difference between "no key here" and "not the public
- * channel": the published default of this airframe was tried and did not open it
- * either. It is only ever true when that key is armed. */
+ * An encrypted row names its channel — by name when the daemon has one, by hash
+ * when it does not — and nothing more. Which keys were tried is not restated
+ * here: the page notice already says text appears only where an armed key
+ * opened the frame. */
 function whyNotText(e: SnoopEntry): string {
-  const also = e.tried_default ? ", and the default key didn't open it either" : "";
   // The protocol's own label for this frame when it got far enough to have one,
   // else the bucket: the sentence names what it is, never "unparseable" when the
   // daemon parsed it and read no text out of it.
@@ -113,7 +113,7 @@ function whyNotText(e: SnoopEntry): string {
     if (addrs) return `direct text to ${addrs} — encrypted to one node, not a group broadcast`;
     return e.channel_hash === undefined
       ? "group text with no channel hash byte"
-      : `group text on channel ${hashHex(e.channel_hash)} — no armed MeshCore channel opens it${also}`;
+      : `Encrypted on channel ${hashHex(e.channel_hash)}`;
   }
   // A MeshCore frame the daemon parsed far enough to name (or to file as a
   // decoded packet) is not a PHY hearing whose header never parsed: it is a
@@ -129,7 +129,7 @@ function whyNotText(e: SnoopEntry): string {
   if (e.channel_hash === undefined) {
     return "no header we could parse — a PHY frame, not a packet";
   }
-  return `encrypted on channel ${hashHex(e.channel_hash)} — no armed key opens it${also}`;
+  return `Encrypted on channel ${e.channel || hashHex(e.channel_hash)}`;
 }
 
 /**

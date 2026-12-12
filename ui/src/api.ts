@@ -161,21 +161,36 @@ export type BusSkips = Record<string, number>;
 export interface MqttAirSlice {
   topic_root?: string;
   client_id?: string;
-  /** The slice's own broker. Absent means the airframe inherits the top-level
-   * `[mqtt] url`. */
+  /** This protocol's broker — the one the page writes. Absent means the airframe
+   * inherits the shared `[mqtt] url`, which a one-broker file still holds. */
   url?: string | { unparseable: boolean };
   username?: string;
   /** Presence and length, never the value; `null` when the slice stores none. */
   password?: { set: boolean; len: number } | null;
   password_env?: string;
+  /** This protocol's connection tunables. Absent means the slice inherits
+   * `[mqtt]`'s; `mqtt_effective` answers what the session will actually use. */
+  qos?: number;
+  keepalive_s?: number;
+  status_interval_s?: number;
+  metrics_interval_s?: number;
   /** Meshtastic only. */
   encryption?: boolean;
   /** Meshtastic only — the node id the `2/e/` topics end with. */
   gateway_id?: string;
 }
 
+/** The file's `[mqtt]` table.
+ *
+ * **A broker is per protocol.** `meshtastic` and `meshcore` are the two places a
+ * page sets one: each carries its own `url`, credential and connection
+ * tunables. The top-level `url`/`username`/`password`/`qos`/… below are what an
+ * existing file holds and both sessions still inherit when their slice says
+ * nothing — read-only here, because `POST /api/config/mqtt` no longer writes
+ * them. */
 export interface MqttFile {
   enabled?: boolean;
+  /** The shared default only: what a protocol with no `url` of its own dials. */
   url?: string | { unparseable: boolean };
   host?: string;
   port?: number;
@@ -255,36 +270,36 @@ export interface BusNow {
  * absent keeps the file's value, which is how a password already in the file
  * stays alone. `password: ""` removes it.
  *
- * The bus is per airframe: `topic_root`/`client_id`/`encryption`/`gateway_id`
- * live in the `meshtastic`/`meshcore` objects, not at the top — a top-level
- * one is a 400 that names the two slices. */
+ * **A broker is per protocol**, so the body has exactly two places a broker key
+ * goes: `meshtastic` and `meshcore`. The top level carries the two switches that
+ * really are one decision for the whole bus — `enabled` and `plaintext`. A body
+ * that names `url`, `password`, `qos` or the rest at the top is refused with the
+ * per-protocol key it moved to. */
 export interface MqttWrite {
   enabled?: boolean;
-  url?: string;
-  username?: string;
-  /** Write-only. `""` removes the stored credential. */
-  password?: string;
-  password_env?: string;
-  qos?: number;
-  keepalive_s?: number;
-  status_interval_s?: number;
-  metrics_interval_s?: number;
   /** MeshCore rows only: decoded text in the JSON rows. */
   plaintext?: boolean;
   meshtastic?: MqttAirWrite;
   meshcore?: MqttAirWrite;
 }
 
+/** One broker: the address it dials, the credential it dials with, the tree it
+ * writes and that connection's four tunables. */
 export interface MqttAirWrite {
   topic_root?: string;
   client_id?: string;
-  /** The slice's own broker. `""` removes it and the airframe inherits the
-   * shared broker. */
+  /** This protocol's broker. `""` removes it and the protocol inherits the
+   * shared `[mqtt] url` a one-broker file holds. */
   url?: string;
   username?: string;
   /** Write-only. `""` removes it. */
   password?: string;
   password_env?: string;
+  /** 0 or 1, for this session's publishes only. */
+  qos?: number;
+  keepalive_s?: number;
+  status_interval_s?: number;
+  metrics_interval_s?: number;
   /** Meshtastic only. */
   encryption?: boolean;
   /** Meshtastic only; `""` removes the override. */
@@ -327,9 +342,11 @@ export interface PositionFileView {
   /** The interval actually on air: max(configured, 21960 s). */
   effective_interval_s: number;
   interval_floor_s: number;
-  /** The route's own range, which is **not** the floor above: 1 s is writable and
-   * is lifted to `interval_floor_s` on air. Optional on an older daemon. */
+  /** What the picker may offer (3 h) and what the route accepts (1 s), which are
+   * different numbers, and neither is `interval_floor_s`: a value under the floor
+   * is writable and is lifted to it on air. Optional on an older daemon. */
   interval_min_s?: number;
+  interval_route_min_s?: number;
   interval_max_s?: number;
   interval_default_s?: number;
   precision_bits: number;
@@ -1275,10 +1292,13 @@ export interface McAdvertiseView {
   /** MeshCore's advert **type** (`repeater`, `chat`) — not a Meshtastic role. */
   type: string;
   interval_s: number;
-  /** The range `POST /api/config/adverts` accepts, served with the table so an
-   * editor never hard-codes a floor the daemon has since moved. Optional: a
-   * daemon older than the picker omits all three and the card shows no picker. */
+  /** The picker's range and the route's floor, served with the table so an editor
+   * never hard-codes either: `interval_min_s` is the fastest cadence the dashboard
+   * offers (3 h), `interval_route_min_s` what the route accepts (60 s), and a file
+   * between the two is a working file the menu would not offer. Optional: a daemon
+   * older than the picker omits them and the card shows no picker. */
   interval_min_s?: number;
+  interval_route_min_s?: number;
   interval_max_s?: number;
   interval_default_s?: number;
   slot: string | null;
@@ -1297,8 +1317,10 @@ export interface NodeInfoView {
    * is a claim the config never made. */
   name_from_device: boolean;
   interval_s: number;
-  /** The floor the server refuses anything under (3600 s). */
+  /** The fastest cadence the picker offers (3 h). */
   interval_min_s: number;
+  /** The floor the route refuses anything under (3600 s). */
+  interval_route_min_s?: number;
   /** `interval_max_s` / `interval_default_s` join it on a daemon new enough to
    * serve the picker; see `McAdvertiseView` for why they are optional. */
   interval_max_s?: number;

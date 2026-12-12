@@ -1,47 +1,61 @@
 /**
  * The one control that changes **how often** an identity frame goes out.
  *
- * It exists because the cadence is a decision, not a detail: the daemon's default
- * is one advert, one nodeinfo and one position every twelve hours, and an operator
- * who wants to be findable sooner should have to say so on purpose rather than
- * open a config file. Three rules shape it:
+ * Three rules shape it:
  *
  * * **The range is the daemon's, never this file's.** `min_s`, `max_s` and
- *   `default_s` come from `effective.<table>` (`interval_min_s` /
- *   `interval_max_s` / `interval_default_s`), which are the same constants the
- *   route refuses against. A picker with a hard-coded floor is a picker that
- *   offers a value the server answers `400` to — which reads as a broken button.
- * * **It writes the file and says so.** Every identity write is a config write, so
- *   the note is the same one the rest of the card carries: written, restart to arm.
- *   The cadence that is *actually running* is the chip beside it, from the engine.
+ *   `default_s` come from the table's own view (`interval_min_s` /
+ *   `interval_max_s` / `interval_default_s`). `min_s` is what a **picker** may
+ *   offer — 3 h, the operator's "as soon as 3 hours" — and it is deliberately at
+ *   or above the floor the write route refuses, so a click is never answered
+ *   `400`. The route's own lower floor stays reachable from a hand-written file
+ *   (`[mc_advertise] interval_s = 900` is how this bench advertises), which is
+ *   why the picker is a menu and not a validator.
+ * * **It writes the file and says so.** Every identity write is a config
+ *   write, so the note says it arms on restart; the cadence that is *actually
+ *   running* is the clause beside it, from the engine.
  * * **A position's minimum is not its floor.** `[position] interval_s` accepts
- *   anything, because firmware does not refuse a small configured value — it raises
- *   a *stationary* position's effective interval to 21 960 s
- *   (`PositionModule.cpp:589-598`). So `floor_s` is shown as "goes on air as", not
- *   as a limit; pretending the editor's minimum were 21 960 would refuse a value
- *   the daemon accepts and handles correctly.
+ *   anything, because firmware does not refuse a small configured value — it
+ *   raises a *stationary* position's effective interval to 21 960 s
+ *   (`PositionModule.cpp:589-598`). So `floor_s` is shown as "goes on air as",
+ *   not as a limit; pretending the editor's minimum were 21 960 would refuse a
+ *   value the daemon accepts and handles correctly.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Clock } from "lucide-react";
-import { period } from "../format";
 import "../styles/interval.css";
 
-/** Cadences offered as words. Anything else is typed: the list is a starting
- * point, and an operator who wants 5 minutes should get 5 minutes and nothing
- * else. The labels are this file's; the number format is `format.ts::period`, the
- * one the rest of the dashboard prints a schedule with. Sorted by length, so the
- * picker reads as a dial rather than a hash. */
-const OFFERED_S: { s: number; label: string }[] = [
-  { s: 5 * 60, label: "every 5 min" },
-  { s: 15 * 60, label: "every 15 min" },
-  { s: 30 * 60, label: "every 30 min" },
-  { s: 3600, label: "hourly" },
-  { s: 3 * 3600, label: "every 3 h" },
-  { s: 6 * 3600, label: "every 6 h" },
-  { s: 12 * 3600, label: "every 12 h" },
-  { s: 24 * 3600, label: "daily" },
-  { s: 3 * 24 * 3600, label: "every 3 days" },
-  { s: 7 * 24 * 3600, label: "weekly" },
+/** An interval in short words: `10 m`, `3 h`, `1 d`, `30 d`. Seconds appear
+ * only below a minute — an operator never reads `43200 s`, and `12 hours` is
+ * two words for one number. Exported because the identity card prints the same
+ * periods in its fallback chips, and a page that formats one schedule two ways
+ * is a page that disagrees with itself. */
+export function intervalLabel(seconds: number): string {
+  if (seconds >= 86_400) return `${oneDecimal(seconds / 86_400)} d`;
+  if (seconds >= 3_600) return `${oneDecimal(seconds / 3_600)} h`;
+  if (seconds >= 60) return `${Math.round(seconds / 60)} m`;
+  return `${seconds} s`;
+}
+
+/** 1.5 d, not 1.5000000000000002 — a period is a rounded thing. */
+function oneDecimal(n: number): string {
+  return String(Math.round(n * 10) / 10);
+}
+
+/** Cadences offered as words, from the fastest this feature is for (3 h) to
+ * the route's ceiling (30 d), with the daemon's default (12 h) in the list.
+ * Which of them show is the server's: the same `min_s`/`max_s` the route
+ * refuses against filter this list, so a floor that moves takes the list with
+ * it and nothing here is hard-coded. Anything else is typed — the exact-seconds
+ * field is always there. */
+const OFFERED_S: number[] = [
+  3 * 3600,
+  6 * 3600,
+  12 * 3600,
+  24 * 3600,
+  2 * 24 * 3600,
+  7 * 24 * 3600,
+  30 * 24 * 3600,
 ];
 
 /** The word each table's cadence is about, for its summary. The keys are the
@@ -62,6 +76,11 @@ export interface IntervalPickerProps {
   min_s: number;
   max_s: number;
   default_s: number;
+  /** What the **route** accepts, when it is lower than `min_s`: the typed field
+   * validates against this, because a file that says `interval_s = 900` is a
+   * working file the picker would never offer, and an editor that refused to
+   * write it back would grey out Write over a number the daemon accepts. */
+  route_min_s?: number | null;
   /** For `[position]` only: the value a smaller `interval_s` is raised to. */
   floor_s?: number | null;
   /** The table's own spelling, for the notice: `[mc_advertise]`. */
@@ -80,6 +99,7 @@ export function IntervalPicker({
   min_s,
   max_s,
   default_s,
+  route_min_s,
   floor_s,
   table,
   disabled,
@@ -105,26 +125,38 @@ export function IntervalPicker({
   }, [open, fileInterval, default_s]);
 
   const choices = useMemo(
-    () => OFFERED_S.filter((c) => c.s >= min_s && c.s <= max_s),
+    () => OFFERED_S.filter((c) => c >= min_s && c <= max_s),
     [min_s, max_s],
   );
 
   const typed = Number(draft);
+  // The typed field's floor is the **route's**, not the picker's: a bench whose
+  // file says `interval_s = 900` opens this box on 900, and a validity rule
+  // keyed to the picker's 3 h would leave Write dead over the daemon's own
+  // working number. The preset row below stays the picker's menu.
+  const typedMin = Math.max(1, route_min_s ?? min_s);
   const valid =
     draft.trim() !== "" &&
     Number.isFinite(typed) &&
     Number.isInteger(typed) &&
-    typed >= min_s &&
+    typed >= typedMin &&
     typed <= max_s;
   const unchanged = fileInterval !== null && valid && typed === fileInterval;
   const willRise = !!(floor_s && valid && typed < floor_s);
   const shown = fileInterval ?? runningInterval ?? null;
   // What this cadence controls, in the summary. A closed `<details>` shows only
-  // its summary, and "every 12 h" with no noun is how the operator ended up
+  // its summary, and a bare "12 h" with no noun is how the operator ended up
   // asking where the advert setting is: three identical-looking chips, none of
   // them saying *advert*. Derived from `table` rather than passed in, so a caller
   // cannot add a picker whose summary disagrees with its own `table`.
   const noun = NOUNS[table] ?? table;
+  const runningDiffers =
+    runningInterval != null && fileInterval != null && runningInterval !== fileInterval;
+  // A file cadence below the picker's menu is not an error to fix: it is what a
+  // hand-written config, a scripted write or this bench's own 900 s advert says.
+  // The summary already prints it, so the note only has to say the menu is
+  // narrower than the file, which is why no preset is lit.
+  const belowPicker = fileInterval !== null && fileInterval < min_s;
 
   return (
     <details
@@ -137,30 +169,30 @@ export function IntervalPicker({
         title={
           disabled
             ? (why ?? "not editable right now")
-            : `change ${table} interval_s (the route takes ${min_s}…${max_s} s)`
+            : `change the ${noun} interval (${intervalLabel(min_s)} to ${intervalLabel(max_s)})`
         }
       >
         <Clock size={12} aria-hidden="true" />
         <span className="intv-n">{noun}</span>
-        <span className="intv-k">every</span>
-        <b className="intv-v">{shown === null ? "not reported" : period(shown)}</b>
+        <b className="intv-v">{shown === null ? "not reported" : intervalLabel(shown)}</b>
       </summary>
 
       <div className="intv-body">
         <div className="intv-row" role="group" aria-label="preset cadences">
           {choices.map((c) => (
             <button
-              key={c.s}
+              key={c}
               type="button"
-              className={`btn sm${fileInterval === c.s ? " on" : ""}`}
-              aria-pressed={fileInterval === c.s}
-              disabled={disabled || busy || fileInterval === c.s}
+              className={`btn sm${fileInterval === c ? " on" : ""}`}
+              aria-pressed={fileInterval === c}
+              title={c === default_s ? "the daemon's default" : undefined}
+              disabled={disabled || busy || fileInterval === c}
               onClick={() => {
-                onWrite(c.s);
+                onWrite(c);
                 close();
               }}
             >
-              {c.label}
+              {intervalLabel(c)}
             </button>
           ))}
         </div>
@@ -180,7 +212,7 @@ export function IntervalPicker({
               type="number"
               className="input intv-input"
               inputMode="numeric"
-              min={min_s}
+              min={typedMin}
               max={max_s}
               step={1}
               value={draft}
@@ -199,29 +231,28 @@ export function IntervalPicker({
           </button>
         </form>
 
+        {/* Short clauses, one fact each: the default and what a write does,
+            then the two conditions an operator can actually hit — a position
+            typed under firmware's stationary raise, and a run still on the old
+            cadence because the write is pending a restart. */}
         <p className="n" id="intv-range">
-          {min_s === 1 ? (
-            <>Any value is accepted; the default is {period(default_s)}. </>
-          ) : (
-            <>
-              {period(min_s)} is the floor this route refuses anything under; the default is{" "}
-              {period(default_s)}.{" "}
-            </>
-          )}
-          {willRise ? (
-            <>
-              Below the stationary floor — it goes on air as <b>{period(floor_s as number)}</b>.
-              Receivers drop a repeated fixed position; firmware&rsquo;s own raise, not a refusal.{" "}
-            </>
-          ) : (
-            <>Writes <code>{table} interval_s</code>. </>
-          )}
-          {runningInterval != null &&
-          fileInterval != null &&
-          runningInterval !== fileInterval ? (
+          Default <b>{intervalLabel(default_s)}</b> — writes the file, arms on restart.
+          {belowPicker ? (
             <>
               {" "}
-              This run is on <b>{period(runningInterval)}</b>.
+              File says <b>{intervalLabel(fileInterval as number)}</b> — faster than this picker.
+            </>
+          ) : null}
+          {willRise ? (
+            <>
+              {" "}
+              Goes on air as <b>{intervalLabel(floor_s as number)}</b> — firmware raises it.
+            </>
+          ) : null}
+          {runningDiffers ? (
+            <>
+              {" "}
+              This run is on <b>{intervalLabel(runningInterval as number)}</b>.
             </>
           ) : null}
         </p>
