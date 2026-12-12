@@ -1060,3 +1060,41 @@ overflow at 360 or 1440 px on `/` `/channels` `/snoop` `/config` `/nodes` `/slot
 the shipped bundle carrying the new strings and none of the deleted ones. Rust:
 `cargo test --workspace` **901 green**, `cargo clippy --workspace --all-targets
 -D warnings` clean.
+
+**Deployed 2026-12-12 12:5xZ** (`rustrepeater:arm64-20261212`, image
+`ccdf10d60b4d`, built on this host with `docker build --platform linux/arm64`,
+loaded on `fadeface`, previous `local` retagged `rustrepeater:prev` as the
+rollback). The recreated container is `healthy` on `0.0.0.0:8081→8080`, restored
+`[state]` (160 seen, 256 neighbours, advert #69), and both identities are
+unchanged: Meshtastic `!9d211c4e` "rustrepeater"/"RR", MeshCore `0225c4`.
+
+What the live run proves, none of it read off a test:
+
+* the banner now prints **one line per session** — `mqtt[meshtastic]: publishing
+  to mqtt.patinhas.da4.org:1883 as "rustrepeater-a-mt"` and
+  `mqtt[meshcore]: … as "rustrepeater-a-mc"` — and the companion socket answers
+  `meshtastic` and `meshcore` rows, each `connected: true`, each its own
+  `publishes` (24 and 16 in the first minutes), `qos 1` for both;
+* **`identity.meshcore.public_key` is `0225c49cf7bf…`** — its prefix *is* the node
+  id `0225c4`, so the row the dashboard now prints is the fact that makes the
+  flood stamp resolvable (fact 29), and Meshtastic's ed25519 key rides beside it;
+* a broker capture on the host's own credentials took
+  `msh/US/NY/2/e/LongFast/!9d211c4e` (a binary `ServiceEnvelope`, the named
+  channel the 2026-12-12 uplink fix requires) plus `rustrepeater/meshcore/status`
+  and `rustrepeater/meshcore/tx` carrying `{"irq":"0x0001","mode":"0x20"}` —
+  fact 32's receipt, on the wire;
+* the served dashboard is byte-identical to the locally built one
+  (`assets/index-D_fIIT9Z.js`, sha256 `e9063f5a16ef…`): it carries `Defaults both
+  inherit`, `faster than this picker`, `Encrypted on channel`, `nodeinfo names`,
+  `advert name`, and **none** of `never read back`, `set by this block`,
+  `a type, not a role`;
+* `/api/*` still refuses without the credential and prints
+  `auth_methods: ["Basic"]`, and the assets do not require one — which is how the
+  bundle above was read.
+
+Two build lessons for `docs/containerization.md`, both measured today:
+`docker buildx build` cannot be used on this host (it bootstraps a builder image
+and Docker Hub answers `toomanyrequests`), and **two concurrent `docker build`
+runs of the same Dockerfile share BuildKit vertices**, so killing one client
+cancels the other's solve — the first "successful" build log ended in
+`#19 CANCELED` while its client still reported exit 0.

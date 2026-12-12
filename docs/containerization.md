@@ -642,7 +642,11 @@ run on 2026-12-12, and they are the ones to reach for again:
 #    CLI wants to bootstrap its own builder image and the anonymous Docker Hub
 #    limit answers `toomanyrequests`. qemu-aarch64 is registered in binfmt_misc,
 #    so the cargo stage runs here under emulation — about 11 minutes.
+#    Do not run two of these at once: same Dockerfile, same BuildKit vertices, so
+#    killing one client cancels the other's solve and a cancelled build can still
+#    leave its shell reporting exit 0. Check the image exists before shipping it.
 docker build --platform linux/arm64 -t rustrepeater:arm64-$(date +%Y%m%d) .
+docker image inspect rustrepeater:arm64-$(date +%Y%m%d) --format '{{.Architecture}}'
 
 # 2. Check the new binary can read the deployed file BEFORE anything restarts: the
 #    file is the operator's, and a config error discovered after a recreate is an
@@ -668,6 +672,27 @@ SIGTERM parks `engine::Stop`, `[state]` flushes, the bus gets its retained
 about state: `docker tag rustrepeater:prev rustrepeater:local && docker compose up -d`
 comes back to the same `[state]`, the same node ids, the same monotonic advert
 timestamps.
+
+**What is actually running**, read from the container rather than assumed:
+
+```sh
+# Per-protocol bus rows, the identity pair, and the CAD adaptivity, over the
+# companion socket (no web credential needed inside the container).
+ssh root@fadeface 'docker exec rustrepeater-rustrepeater-1 rr-cli ctl --port 7790 status' \
+  | jq '.data | {mode, slots: [.slots[].name], bus: .mqtt | {meshtastic, meshcore}, id: .identity}'
+
+# The dashboard the daemon embeds, compared by hash — not by which URL you happened
+# to curl. `assets/index-*.js` and the CSS are public; /api/* is not.
+curl -s -H 'accept: text/html' http://fadeface:8081/ | grep -o '/assets/[^"]*\.js'
+sha256sum ui/dist/assets/index-*.js        # must match the served bytes
+```
+
+The two airframes publish under their own client ids (`rustrepeater-a-mt`,
+`rustrepeater-a-mc`), so the log prints one `mqtt[<protocol>]: publishing to …` line
+each — that is the shortest check that the per-protocol broker wiring is live. A
+broker capture taken with the file's own credentials (`-u meshdev -P …`) answers the
+same thing from the other side: `msh/US/NY/2/e/LongFast/!9d211c4e` for Meshtastic,
+`rustrepeater/meshcore/{status,tx,rx}` for MeshCore.
 
 What a redeploy does **not** change is the credential. The mounted file carries
 `[web] admin_password_hash`, which outranks `[web] admin_password_env` and therefore

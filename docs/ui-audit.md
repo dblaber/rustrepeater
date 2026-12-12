@@ -179,6 +179,15 @@ daemon) for the strings instead of the rendered DOM; and a screenshot taken with
 `clip` outside the viewport photographs blank, so `scrollIntoView` first (a 676-byte PNG
 is that bug, not a broken card).
 
+**And one about *which* bundle.** Grepping a served bundle and concluding the deploy
+shipped old copy is wrong twice over when the URL you used is not the one you think:
+the first post-deploy check read a stale local file and then a truncated fetch, and
+both "proved" the old strings were still there. The check that means something is a
+**hash comparison** — `sha256sum ui/dist/assets/index-*.js` against the same bytes
+fetched from the container — and then the string greps on those bytes. After the
+2026-12-12 redeploy both hashes are `e9063f5a16ef…` and the new strings are present,
+the deleted ones absent.
+
 **Numbers**: `tools/ui-copy-lint.mjs` **footers 0, long strings 10** — from 5 footers
 and 37 long strings when the 2026-12-09 audit began. The remaining ten are regex false
 positives on `protocol === "meshtastic"`-style expressions, which the counter reads as
