@@ -335,6 +335,30 @@ export function SlotsPage() {
     invalidate();
   }, [invalidate]);
 
+  /** Identity kinds are moved, not copied: the scheduler has one timer per
+   * kind, so picking one on a second slot takes it off the first. This is the
+   * same uniqueness the draft check and `Config::validate` enforce. */
+  const toggleIdentity = useCallback((i: number, value: string) => {
+    setDrafts((prev) => {
+      const next = prev.map((d, j) => {
+        const list = d.identities ?? [];
+        if (j === i) {
+          const out = list.includes(value)
+            ? list.filter((v) => v !== value)
+            : [...list, value];
+          return { ...d, identities: out };
+        }
+        return list.includes(value)
+          ? { ...d, identities: list.filter((v) => v !== value) }
+          : d;
+      });
+      persistDrafts(next);
+      return next;
+    });
+    setDraftOrigin("storage");
+    invalidate();
+  }, [invalidate]);
+
   /** One click on a starting plan replaces the drafts with that plan's slots.
    * It is a *draft* change, not a write: the operator still sees the diff and
    * presses Apply, which is the one place a file is touched. */
@@ -684,6 +708,7 @@ export function SlotsPage() {
             planRole={planRole}
             identityOptions={identityOptions}
             onChange={(patch) => updateSlot(i, patch)}
+            onToggleIdentity={(value) => toggleIdentity(i, value)}
             onRemove={() => removeSlot(i)}
             onMove={(delta) => moveSlot(i, delta)}
           />
@@ -842,6 +867,7 @@ function SlotCard({
   planRole,
   identityOptions,
   onChange,
+  onToggleIdentity,
   onRemove,
   onMove,
 }: {
@@ -863,6 +889,8 @@ function SlotCard({
    * airframe that has to own it. */
   identityOptions: IdentityOption[];
   onChange: (patch: Partial<SlotDraft>) => void;
+  /** Picks the identity for this slot; the page removes it from any other. */
+  onToggleIdentity: (value: string) => void;
   onRemove: () => void;
   onMove: (delta: number) => void;
 }) {
@@ -874,12 +902,6 @@ function SlotCard({
   // `mc_advertise` and nothing else, while a Meshtastic slot offers the two
   // broadcast kinds. The list itself comes from the daemon.
   const offered = identityOptions.filter((o) => o.protocol === draft.protocol);
-  const toggleIdentity = (value: string) => {
-    const next = assigned.includes(value)
-      ? assigned.filter((v) => v !== value)
-      : [...assigned, value];
-    onChange({ identities: next });
-  };
   const matched = presetMatch(presets, draft);
   // The region filter is per slot and starts on the region the slot's own preset
   // belongs to. It is view state, never a slot key: a filter written into the
@@ -969,7 +991,7 @@ function SlotCard({
                 type="button"
                 className={`btn sm ident-toggle${on ? " on" : ""}`}
                 aria-pressed={on}
-                onClick={() => toggleIdentity(o.value)}
+                onClick={() => onToggleIdentity(o.value)}
                 title={on ? `Remove ${o.label}` : `Add ${o.label}`}
               >
                 <span>{o.label}</span>

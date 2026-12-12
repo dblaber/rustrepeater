@@ -3897,6 +3897,10 @@ impl Config {
         // decoded where it is used: `mt_keyring` at startup (so a run cannot start
         // deaf in silence, fact 30) and `Channel::key` in the API's per-row
         // `key.ok` / `key.error`.
+        // One identity kind leaves from one slot. A file that carries it on
+        // two slots is ambiguous — the scheduler has one timer per kind — so
+        // it is refused here, and the slot picker moves the identity instead.
+        let mut carried_all: Vec<(&str, &str)> = Vec::new();
         for s in self.scan_plan() {
             self.check_slot(s, "slot")?;
             if let Some(kinds) = &s.identities {
@@ -3930,6 +3934,14 @@ impl Config {
                         anyhow::bail!("slot {:?}: identity {kind:?} is listed twice", s.name);
                     }
                     seen.push(kind.as_str());
+                    if let Some((prev, _)) = carried_all.iter().find(|(k, _)| *k == kind.as_str()) {
+                        anyhow::bail!(
+                            "identity {kind:?} is carried by slot {prev:?} and slot {:?}: one \
+                             identity kind leaves from one slot — the slot picker moves it",
+                            s.name
+                        );
+                    }
+                    carried_all.push((kind.as_str(), s.name.as_str()));
                 }
             }
         }
@@ -6391,6 +6403,44 @@ lon = 2.29
         assert_eq!(
             cfg.identity_slot_name("nodeinfo").as_deref(),
             Some("longfast")
+        );
+    }
+
+    #[test]
+    fn one_identity_kind_cannot_be_carried_by_two_slots() {
+        let doc = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identity-duplicate"
+
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+identities = ["mc_advertise"]
+
+[[slots]]
+name = "mc-b"
+protocol = "meshcore"
+freq_hz = 915075000
+bw_khz = 62
+sf = 7
+cr = 5
+identities = ["mc_advertise"]
+"#;
+        let err = toml::from_str::<Config>(doc)
+            .unwrap()
+            .validate()
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("one identity kind leaves from one slot"),
+            "{err}"
         );
     }
 }

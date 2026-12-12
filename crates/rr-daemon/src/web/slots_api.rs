@@ -493,6 +493,11 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
         );
     }
     let mut seen: Vec<&str> = Vec::new();
+    // One carrier per identity kind across the whole plan: the scheduler has
+    // one timer per kind, so two slots carrying it is an ambiguity the editor
+    // prevents by moving the identity, not an error the operator can fix after
+    // a 400.
+    let mut carried_kinds: Vec<(&str, &str)> = Vec::new();
     for d in slots {
         if d.name.trim().is_empty() {
             return Some("a slot needs a name".into());
@@ -562,6 +567,14 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
                     ));
                 }
                 carried.push(kind.as_str());
+                if let Some((prev, _)) = carried_kinds.iter().find(|(k, _)| *k == kind.as_str()) {
+                    return Some(format!(
+                        "identity {kind:?} is carried by slot {prev:?} and slot {:?}: one \
+                         identity kind leaves from one slot",
+                        d.name
+                    ));
+                }
+                carried_kinds.push((kind.as_str(), d.name.as_str()));
             }
         }
         if d.freq_hz == 0 {

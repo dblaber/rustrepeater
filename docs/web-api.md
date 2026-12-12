@@ -2173,12 +2173,14 @@ scan plan as drafts and applies them through two calls.
 * **Identity assignment.** The slot owns which identities it carries, in
   `identities` (`[]` = none). `GET /api/config/slots` serves
   `identity_options` (`mc_advertise` on MeshCore; `nodeinfo` and `position` on
-  Meshtastic); the picker filters by the slot's protocol. A legacy file's old
-  `[mc_advertise] slot = …` binding is still resolved and shown, but the first
-  write of the plan makes the slot lists authoritative. Removing a slot drops
-  its identities with it — the identity is dormant, never a `Not applied`
-  refusal. The identity page has no slot picker and writes no `slot`; it shows
-  `carried by slot X` read-only.
+  Meshtastic); the picker filters by the slot's protocol. One identity kind is
+  carried by **at most one slot** — the scheduler has one timer per kind — so
+  toggling it on a second slot **moves** it off the first, and a duplicate in a
+  written file is refused. A legacy file's old `[mc_advertise] slot = …` binding
+  is still resolved and shown, but the first write of the plan makes the slot
+  lists authoritative. Removing a slot drops its identities with it — the
+  identity is dormant, never a `Not applied` refusal. The identity page has no
+  slot picker and writes no `slot`; it shows `carried by slot X` read-only.
 * **Role.** The advanced section holds a `Rebroadcast role` picker over
   `role_choices` from `GET /api/config` — the daemon's own list, not a copy of
   three strings kept here. Its empty option says what it means

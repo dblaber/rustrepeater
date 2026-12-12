@@ -782,9 +782,12 @@ lucide-react icons, no component kit, no router library
 (`[mc_advertise]`), the Meshtastic nodeinfo (`[nodeinfo]`) and the fixed
 position (`[position]`) are global definitions; a slot carries zero or more of
 them in `Slot.identities` (`["nodeinfo", "position"]`, `["mc_advertise"]`, or
-`[]`), protocol-gated by `Config::validate`. `/slots` is therefore the only
-place an assignment is edited — its per-slot toggle chips include a legacy
-file's inherited assignment — and a removed slot simply drops its identities.
+`[]`), protocol-gated by `Config::validate`. One kind is carried by **at most
+one slot** — the scheduler has one timer per kind — so the picker **moves** an
+identity off its first carrier, and a duplicate is a refusal. `/slots` is
+therefore the only place an assignment is edited — its per-slot toggle chips
+include a legacy file's inherited assignment — and a removed slot simply drops
+its identities.
 The identity is then **dormant, not invalid**: no dangling `[mc_advertise]
 slot = …` refusal, no "Not applied". Old files keep their table-owned `slot`
 keys working until any slot has an explicit `identities` list, at which point

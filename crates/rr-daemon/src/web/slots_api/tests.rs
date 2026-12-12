@@ -1317,3 +1317,14 @@ fn a_slot_identity_on_the_wrong_air_is_refused_by_the_draft_check() {
     let err = first_draft_error(&drafts).expect("the wrong airframe is a draft error");
     assert!(err.contains("MeshCore"), "{err}");
 }
+
+#[test]
+fn one_identity_kind_on_two_slots_is_a_draft_error() {
+    let mut drafts = base_drafts();
+    drafts[0].identities = Some(vec!["nodeinfo".into()]);
+    let mut second = drafts[0].clone();
+    second.name = "longfast-2".into();
+    drafts.push(second);
+    let err = first_draft_error(&drafts).expect("the duplicate kind is a draft error");
+    assert!(err.contains("nodeinfo"), "{err}");
+}
