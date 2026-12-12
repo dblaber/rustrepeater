@@ -546,9 +546,10 @@ persisted in the `[state]` file and each advert is stamped `max(now, last+1)` â€
 a restart cannot emit a frame the whole net silently discards. The interval is
 restored too, and a failing transmit advances the schedule anyway rather than
 retrying into a live net. `monitor` refuses to advertise even when the section
-is enabled, and says so: its contract is `tx=0`. In a `[[radios]]` fabric the
-`slot` must be named, because one identity advertised by every radio is a
-self-inflicted duplicate.
+is enabled, and says so: its contract is `tx=0`. Identity assignment is owned
+by the slot: a `[[radios]]` fabric advertises only on the slot that carries the
+identity, so assigning it to one radio's slot avoids the duplicate â€” and no
+slot carrying it leaves the advert dormant rather than invalid.
 
 The identity is a private key: it is written `create_new` + `0600`, and losing it
 means a new node id, because peers hold the advert the old key signed. The default

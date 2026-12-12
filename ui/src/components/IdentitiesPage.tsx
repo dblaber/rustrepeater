@@ -9,14 +9,14 @@ import {
   postPosition,
   type AdvertWrite,
   type Effective,
-  type EffectiveSlot,
   type IdentityWriteResult,
   type NodeInfoWrite,
   type PositionWrite,
 } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { usePoll } from "../hooks/usePoll";
 import { latLon, period } from "../format";
+import { usePoll } from "../hooks/usePoll";
+import { useRoute } from "../router";
 import { IntervalPicker, intervalLabel } from "./IntervalPicker";
 import { PageTitle } from "./PageTitle";
 import { RestartButton } from "./RestartButton";
@@ -26,7 +26,8 @@ import "../styles/identities.css";
 /**
  * `/identities` — the three scheduled broadcasts that say *who this radio is*:
  * the MeshCore advert (`[mc_advertise]`), the Meshtastic nodeinfo (`[nodeinfo]`)
- * and the fixed position (`[position]`), each with the slot it leaves from.
+ * and the fixed position (`[position]`), each with the slot whose assignment
+ * carries it.
  *
  * The page is a pure API consumer of `GET /api/config/effective`, and it reads
  * the two halves the endpoint deliberately keeps apart: `*_file` is what the
@@ -37,10 +38,12 @@ import "../styles/identities.css";
  * out loud when the two halves disagree instead of presenting the armed value
  * as just-written.
  *
- * An identity is never shown slot-less: a table that names no `slot` shows the
- * plan's first slot of its protocol, and moving the picker is how a slot gets
- * pinned — leaving it at the default writes nothing, because that is the slot
- * the daemon already resolves to.
+ * Slot assignment is owned by the slots (`Slot.identities`), not by these
+ * tables: `/api/config/effective` resolves `mc_advertise.slot`,
+ * `nodeinfo.slot` and `position.slot` from it. So this page never offers a slot
+ * picker and writes no `slot`; it states the derived fact — `carried by slot X`
+ * — and points at `/slots`, where the assignment is edited. A dormant identity
+ * (no slot carries it) is said plainly, not treated as an error.
  *
  * Nothing here is secret: `key` is a filesystem path, and no value on this page
  * is ever put in a password field or in `localStorage`.
@@ -86,10 +89,31 @@ function shortNameProblem(short: string): string | null {
     : null;
 }
 
-function protocolLabel(p: string): string {
-  if (p === "meshcore") return "MeshCore";
-  if (p === "meshtastic") return "Meshtastic";
-  return p;
+/** The slot whose assignment carries this identity, as `/api/config/effective`
+ * resolves it. `slot` is the resolved value on a daemon new enough to fold the
+ * assignment in; `slot_resolved` is the older table's own fallback field. Null
+ * means no slot carries it — dormant, not broken. */
+function carriedSlot(
+  file: { slot?: string | null; slot_resolved?: string | null } | null,
+): string | null {
+  return file?.slot || file?.slot_resolved || null;
+}
+
+/** Read-only, and the page's one word on the assignment: the slot owns it, so
+ * changing it is a click on /slots, never a write here. */
+function CarriedBy({ slot }: { slot: string | null }) {
+  if (slot) {
+    return (
+      <p className="muted-note idp-carried">
+        carried by slot <b>{slot}</b>
+      </p>
+    );
+  }
+  return (
+    <p className="muted-note idp-carried">
+      No slot carries this identity yet — assign it on Slots.
+    </p>
+  );
 }
 
 /** The confirmation box every identity write ends in, in the dashboard's shared
@@ -252,59 +276,6 @@ function boundsOf(
   };
 }
 
-interface SlotOption {
-  value: string;
-  label: string;
-}
-
-/** The picker's options: the run's slots for this card, plus the draft's own
- * value when it names a slot the plan no longer has — a select that silently
- * shows another slot is worse than one that names the stale one. */
-function slotOptions(
-  slots: EffectiveSlot[],
-  current: string,
-  withProtocol: boolean,
-): SlotOption[] {
-  const opts: SlotOption[] = slots.map((s) => ({
-    value: s.name,
-    label: withProtocol ? `${s.name} · ${protocolLabel(s.protocol)}` : s.name,
-  }));
-  if (current && !opts.some((o) => o.value === current)) {
-    opts.unshift({ value: current, label: `${current} — not in plan` });
-  }
-  return opts;
-}
-
-function SlotField({
-  options,
-  value,
-  busy,
-  onChange,
-}: {
-  options: SlotOption[];
-  value: string;
-  busy: boolean;
-  onChange: (name: string) => void;
-}) {
-  return (
-    <label className="field">
-      Slot
-      <select
-        value={value}
-        disabled={busy || options.length === 0}
-        onChange={(e) => onChange(e.target.value)}
-      >
-        {options.length === 0 ? <option value="">no slot in plan</option> : null}
-        {options.map((o) => (
-          <option key={o.value} value={o.value}>
-            {o.label}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
 function CardHead({
   title,
   table,
@@ -423,28 +394,24 @@ function AdvertCard({ eff, reload }: { eff: Effective; reload: () => void }) {
   const file = eff.mc_advertise_file ?? eff.mc_advertise;
   const armed = eff.mc_advertise;
   const noFile = eff.mc_advertise_file === null && armed != null;
-  const slots = eff.slots.filter((s) => s.protocol === "meshcore");
-  const defaultSlot = slots[0]?.name ?? null;
   const monitor = eff.monitor_only;
   const { busy, outcome, run } = useCardWrite(reload);
 
   const seed = useMemo(
     () => ({
       name: file?.name ?? "",
-      slot: file?.slot ?? defaultSlot ?? "",
       key: file?.key ?? "",
     }),
     // Primitives, so the seed's identity moves when a *value* moved — not on
     // every poll tick — and a clean draft is never re-seeded for nothing.
-    [file?.name, file?.slot, file?.key, defaultSlot],
+    [file?.name, file?.key],
   );
   const { draft, set, base, dirty, adopt, discard } = useDraft(seed);
 
   const nameMoved = draft.name.trim() !== base.name.trim();
-  const slotMoved = draft.slot !== base.slot;
   const keyMoved = draft.key.trim() !== base.key.trim();
   const nameProblem = nameMoved ? advertNameProblem(draft.name) : null;
-  const nothingToSend = !nameMoved && !slotMoved && !keyMoved;
+  const nothingToSend = !nameMoved && !keyMoved;
 
   // MeshCore refuses a nameless advert, so an enable the file cannot do without
   // carries the field's name — the rule the route enforces, met up front.
@@ -455,7 +422,6 @@ function AdvertCard({ eff, reload }: { eff: Effective; reload: () => void }) {
     const body: AdvertWrite = {
       action: "set",
       ...(nameMoved ? { name: draft.name.trim() } : {}),
-      ...(slotMoved ? { slot: draft.slot } : {}),
       ...(keyMoved ? { key: draft.key.trim() } : {}),
     };
     void run(async () => {
@@ -492,16 +458,6 @@ function AdvertCard({ eff, reload }: { eff: Effective; reload: () => void }) {
         </>,
       );
     }
-    const fileSlot = file.slot ?? defaultSlot;
-    const runSlot = armed.slot ?? defaultSlot;
-    if (fileSlot !== runSlot) {
-      drift.push(
-        <>
-          File names slot <code>{fileSlot ?? "none"}</code>; this run leaves on{" "}
-          <b>{runSlot ?? "none"}</b> until restart.
-        </>,
-      );
-    }
     if ((file.key ?? "") !== (armed.key ?? "")) {
       drift.push(
         <>
@@ -526,9 +482,7 @@ function AdvertCard({ eff, reload }: { eff: Effective; reload: () => void }) {
       {noFile ? (
         <p className="muted-note">No readable config file — showing this run's values.</p>
       ) : null}
-      {file && file.slot == null && defaultSlot ? (
-        <p className="muted-note">No slot named — showing the plan's first MeshCore slot.</p>
-      ) : null}
+      {file ? <CarriedBy slot={carriedSlot(file)} /> : null}
       <DriftNotes lines={drift} />
       {!file ? (
         <p className="muted-note">this daemon does not report this table.</p>
@@ -553,12 +507,6 @@ function AdvertCard({ eff, reload }: { eff: Effective; reload: () => void }) {
                 onChange={(e) => set("name", e.target.value)}
               />
             </label>
-            <SlotField
-              options={slotOptions(slots, draft.slot, false)}
-              value={draft.slot}
-              busy={busy}
-              onChange={(name) => set("slot", name)}
-            />
             <label className="field">
               Key path
               <input
@@ -631,8 +579,6 @@ function NodeInfoCard({ eff, reload }: { eff: Effective; reload: () => void }) {
   const file = eff.nodeinfo_file ?? eff.nodeinfo;
   const armed = eff.nodeinfo;
   const noFile = eff.nodeinfo_file === null && armed != null;
-  const slots = eff.slots.filter((s) => s.protocol === "meshtastic");
-  const defaultSlot = slots[0]?.name ?? null;
   const monitor = eff.monitor_only;
   const { busy, outcome, run } = useCardWrite(reload);
 
@@ -640,28 +586,25 @@ function NodeInfoCard({ eff, reload }: { eff: Effective; reload: () => void }) {
     () => ({
       longName: file?.long_name ?? "",
       shortName: file?.short_name ?? "",
-      slot: file?.slot ?? defaultSlot ?? "",
       key: file?.key ?? "",
     }),
-    [file?.long_name, file?.short_name, file?.slot, file?.key, defaultSlot],
+    [file?.long_name, file?.short_name, file?.key],
   );
   const { draft, set, base, dirty, adopt, discard } = useDraft(seed);
 
   const longMoved = draft.longName.trim() !== base.longName.trim();
   const shortMoved = draft.shortName.trim() !== base.shortName.trim();
-  const slotMoved = draft.slot !== base.slot;
   const keyMoved = draft.key.trim() !== base.key.trim();
   const nameProblem =
     (longMoved ? longNameProblem(draft.longName) : null) ??
     (shortMoved ? shortNameProblem(draft.shortName) : null);
-  const nothingToSend = !longMoved && !shortMoved && !slotMoved && !keyMoved;
+  const nothingToSend = !longMoved && !shortMoved && !keyMoved;
 
   const save = () => {
     const body: NodeInfoWrite = {
       action: "set",
       ...(longMoved ? { long_name: draft.longName.trim() } : {}),
       ...(shortMoved ? { short_name: draft.shortName.trim() } : {}),
-      ...(slotMoved ? { slot: draft.slot } : {}),
       ...(keyMoved ? { key: draft.key.trim() } : {}),
     };
     void run(async () => {
@@ -698,16 +641,6 @@ function NodeInfoCard({ eff, reload }: { eff: Effective; reload: () => void }) {
         </>,
       );
     }
-    const fileSlot = file.slot ?? defaultSlot;
-    const runSlot = armed.slot ?? defaultSlot;
-    if (fileSlot !== runSlot) {
-      drift.push(
-        <>
-          File names slot <code>{fileSlot ?? "none"}</code>; this run leaves on{" "}
-          <b>{runSlot ?? "none"}</b> until restart.
-        </>,
-      );
-    }
     if ((file.key ?? "") !== (armed.key ?? "")) {
       drift.push(
         <>
@@ -732,11 +665,7 @@ function NodeInfoCard({ eff, reload }: { eff: Effective; reload: () => void }) {
       {noFile ? (
         <p className="muted-note">No readable config file — showing this run's values.</p>
       ) : null}
-      {file && file.slot == null && defaultSlot ? (
-        <p className="muted-note">
-          No slot named — showing the plan's first Meshtastic slot.
-        </p>
-      ) : null}
+      {file ? <CarriedBy slot={carriedSlot(file)} /> : null}
       <DriftNotes lines={drift} />
       {!file ? (
         <p className="muted-note">this daemon does not report this table.</p>
@@ -772,12 +701,6 @@ function NodeInfoCard({ eff, reload }: { eff: Effective; reload: () => void }) {
                 onChange={(e) => set("shortName", e.target.value)}
               />
             </label>
-            <SlotField
-              options={slotOptions(slots, draft.slot, false)}
-              value={draft.slot}
-              busy={busy}
-              onChange={(name) => set("slot", name)}
-            />
             <label className="field">
               Key path
               <input
@@ -844,9 +767,6 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
   const file = eff.position_file ?? eff.position;
   const armed = eff.position;
   const noFile = eff.position_file === null && armed != null;
-  // The position rides any protocol's air, so its picker spans the whole plan.
-  const slots = eff.slots;
-  const defaultSlot = slots[0]?.name ?? null;
   const { busy, outcome, run } = useCardWrite(reload);
 
   const seed = useMemo(
@@ -855,9 +775,8 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
       lon: file?.lon != null ? String(file.lon) : "",
       alt: file?.alt_m != null ? String(file.alt_m) : "",
       precision: file?.precision_bits != null ? String(file.precision_bits) : "",
-      slot: file?.slot ?? defaultSlot ?? "",
     }),
-    [file?.lat, file?.lon, file?.alt_m, file?.precision_bits, file?.slot, defaultSlot],
+    [file?.lat, file?.lon, file?.alt_m, file?.precision_bits],
   );
   const { draft, set, base, dirty, adopt, discard } = useDraft(seed);
 
@@ -869,7 +788,6 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
   const lonMoved = lonT !== base.lon.trim();
   const altMoved = altT !== base.alt.trim();
   const precMoved = precT !== base.precision.trim();
-  const slotMoved = draft.slot !== base.slot;
   const pairMoved = latMoved || lonMoved;
 
   const latN = Number(latT);
@@ -903,7 +821,7 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
 
   const altWrites = altMoved && altT !== "" && Number.isFinite(altN);
   const precWrites = precMoved && precT !== "" && Number.isFinite(precN);
-  const nothingToSend = !pairMoved && !altWrites && !precWrites && !slotMoved;
+  const nothingToSend = !pairMoved && !altWrites && !precWrites;
 
   const save = () => {
     const body: PositionWrite = {
@@ -911,7 +829,6 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
       ...(pairMoved ? { lat: latN, lon: lonN } : {}),
       ...(altWrites ? { alt_m: Math.round(altN) } : {}),
       ...(precWrites ? { precision_bits: Math.round(precN) } : {}),
-      ...(slotMoved ? { slot: draft.slot } : {}),
     };
     void run(async () => {
       const res = await postPosition(body);
@@ -962,16 +879,6 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
         </>,
       );
     }
-    const fileSlot = file.slot ?? defaultSlot;
-    const runSlot = armed.slot ?? defaultSlot;
-    if (fileSlot !== runSlot) {
-      drift.push(
-        <>
-          File names slot <code>{fileSlot ?? "none"}</code>; this run leaves on{" "}
-          <b>{runSlot ?? "none"}</b> until restart.
-        </>,
-      );
-    }
   }
 
   const badge = !file ? (
@@ -992,9 +899,7 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
       {noFile ? (
         <p className="muted-note">No readable config file — showing this run's values.</p>
       ) : null}
-      {file && file.slot == null && defaultSlot ? (
-        <p className="muted-note">No slot named — showing the plan's first slot.</p>
-      ) : null}
+      {file ? <CarriedBy slot={carriedSlot(file)} /> : null}
       <DriftNotes lines={drift} />
       {!file ? (
         <p className="muted-note">this daemon does not report this table.</p>
@@ -1048,12 +953,6 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
                 onChange={(e) => set("precision", e.target.value)}
               />
             </label>
-            <SlotField
-              options={slotOptions(slots, draft.slot, true)}
-              value={draft.slot}
-              busy={busy}
-              onChange={(name) => set("slot", name)}
-            />
           </div>
           {problem ? <p className="muted-note">{problem}.</p> : null}
           {dirty && nothingToSend && !problem ? (
@@ -1107,6 +1006,7 @@ function FixedPositionCard({ eff, reload }: { eff: Effective; reload: () => void
 
 export function IdentitiesPage() {
   const credential = useAuth().version();
+  const { navigate } = useRoute();
   const { data: eff, error, loading, refresh } = usePoll(
     () => getEffective(),
     5000,
@@ -1137,14 +1037,22 @@ export function IdentitiesPage() {
     <>
       <PageTitle
         title="Identities"
-        summary="The broadcasts that say who this radio is, and their slots."
+        summary="The broadcasts that say who this radio is."
         help={
           <p>
             Every write here moves the config file; the restart button arms it, and
             until then each card names what this run airs.
           </p>
         }
-      />
+      >
+        <button
+          type="button"
+          className="btn ghost sm"
+          onClick={() => navigate("/slots")}
+        >
+          Go to Slots
+        </button>
+      </PageTitle>
       <div className="idp-grid">
         <AdvertCard eff={eff} reload={refresh} />
         <NodeInfoCard eff={eff} reload={refresh} />

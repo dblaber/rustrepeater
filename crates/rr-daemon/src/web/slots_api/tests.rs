@@ -219,6 +219,7 @@ fn an_added_a_removed_and_an_edited_slot_all_show_up_in_the_diff() {
         radio: None,
         duty_pct: Some(2),
         role: None,
+        identities: None,
     };
     drafts.push(added);
 
@@ -1050,6 +1051,7 @@ sf = 12
         radio: None,
         duty_pct: Some(7),
         role: None,
+        identities: None,
     }];
 
     let new = rewrite_slots(text, &drafts).expect("rewrite");
@@ -1270,4 +1272,48 @@ async fn a_posted_buffer_is_rewritten_and_the_diff_is_still_the_files() {
         "the diff says what applying this buffer would do to the file — here, erase a \
          key the file gained since the buffer was written:\n{diff}"
     );
+}
+
+#[test]
+fn slot_identities_are_written_and_a_removed_carrier_is_not_an_error() {
+    let mut drafts = base_drafts();
+    drafts[0].identities = Some(vec!["nodeinfo".into(), "position".into()]);
+    drafts[1].identities = Some(vec!["mc_advertise".into()]);
+    let new = rewrite_slots(BASE, &drafts).expect("rewrite");
+    assert!(
+        new.contains(r#"identities = ["nodeinfo", "position"]"#),
+        "the slot takes ownership of both identities:\n{new}"
+    );
+    assert!(
+        new.contains(r#"identities = ["mc_advertise"]"#),
+        "the MeshCore slot carries the advert kind:\n{new}"
+    );
+    let cfg = parse(&new);
+    assert_eq!(
+        cfg.identity_slot_name("mc_advertise").as_deref(),
+        Some("meshcore-us")
+    );
+    assert_eq!(
+        cfg.identity_slot_name("nodeinfo").as_deref(),
+        Some("longfast")
+    );
+
+    // Remove the MeshCore slot. The advert definition (if present in the file)
+    // would become dormant; the slot write itself must not fail.
+    drafts.remove(1);
+    let new = rewrite_slots(BASE, &drafts).expect("a removed slot still rewrites");
+    let cfg = parse(&new);
+    assert_eq!(cfg.identity_slot_name("mc_advertise"), None);
+    assert_eq!(
+        cfg.identity_slot_name("nodeinfo").as_deref(),
+        Some("longfast")
+    );
+}
+
+#[test]
+fn a_slot_identity_on_the_wrong_air_is_refused_by_the_draft_check() {
+    let mut drafts = base_drafts();
+    drafts[0].identities = Some(vec!["mc_advertise".into()]);
+    let err = first_draft_error(&drafts).expect("the wrong airframe is a draft error");
+    assert!(err.contains("MeshCore"), "{err}");
 }

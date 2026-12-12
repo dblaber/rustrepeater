@@ -1110,8 +1110,16 @@ curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application
 | `interval_s` | 60 s … 30 d | 3600 s … 30 d |
 | `name` | the MeshCore node name; needed to enable unless the file already has one | refused — that is this route's other half |
 | `long_name` / `short_name` | refused | ≤ 24 / ≤ 4 UTF-8 bytes |
-| `slot` | a MeshCore slot in the plan | a Meshtastic slot in the plan |
+| `slot` | legacy only — assignment lives on the slot | legacy only — assignment lives on the slot |
 | `key` | the seed file's path | the seed file's path |
+
+**Slot assignment is owned by the slot, not by these tables.** A slot carries
+`identities` (`mc_advertise`, `nodeinfo`, `position`) and `POST
+/api/config/slots` writes that region. `slot` remains accepted on these two
+routes for older clients and files, but the dashboard no longer sends it: the
+identity page writes no slot and shows `carried by slot X` read-only. A slot
+that is removed takes its assignment with it; the identity is dormant, and no
+`slot = …` mismatch refuses the plan.
 
 * **`enable` and `disable` write `enabled` and nothing else.** A body that also
   retunes the interval or moves the identity key while switching the schedule off is
@@ -2110,21 +2118,21 @@ project's design rules allow, and it does not request images to do it.
   Markers are click-through to the same node panel `/nodes` shows, and from there to
   the packet viewer.
 
-### The identity card (overview)
+### The identity summary (overview)
 
-The overview's **Scheduled identity** row (`ui/src/components/IdentityCard.tsx`) is
-one card with two halves — MeshCore adverts and Meshtastic nodeinfo — because the
-operator's question is one question: what name does this radio broadcast, and when
-does it say it next. An answer that omits the node, the timer or the slot cannot
-tell a silent radio from one that was never configured to speak.
+The overview's **Configured identity** row (`ui/src/components/IdentitySummary.tsx`)
+is read-only and has three halves — MeshCore adverts, Meshtastic nodeinfo and the
+fixed position — because the operator's question is one question: what does this
+radio broadcast, and when does it say it next. Editing lives on `/identities`; an
+answer that omits the node, the timer or the carrying slot cannot tell a silent
+radio from one that was never configured to speak.
 
 * **Two views, and the card says which one it is showing.** What is on air *now* is
-  `GET /api/status`'s `identity` block; the interval, slot spelling and channel the
-  run armed with come from `GET /api/config/effective`'s `mc_advertise` / `nodeinfo`.
-  Both are the **armed** config — these two tables have no `*_file` half the way
-  channels have `channels_file` — so the only view of the file is a write's own
-  `planned` answer, and the card quotes it after every write ("The file will
-  advertise every 2 h as "bench" from slot meshcore-us").
+  `GET /api/status`'s `identity` block; the interval, carrying slot and channel the
+  run armed with come from `GET /api/config/effective`'s `mc_advertise` /
+  `nodeinfo` / `position`. The plain keys are the **armed** run; `*_file` is the
+  file on disk, which is why the identity editor reads the file half and the
+  overview does not invent one from the other.
 * **`enabled: true` next to `armed: false` gets a reason**, not a tint: a monitor run
   refuses every transmit, and a fabric radio only carries a schedule whose slot
   belongs to that radio. Either way the card says the schedule shown will not fire.
@@ -2155,13 +2163,22 @@ scan plan as drafts and applies them through two calls.
 
 * **Drafts.** Each slot is held as a structured draft (name, protocol,
   `freq_hz`, `bw_khz`, `sf`, `cr`, preamble, `sync_word`, `ldro`, `dwell_ms`,
-  `radio`, `duty_pct`, `role`) — exactly the keys a slot block carries. An absent
-  optional key stays absent, which is how a sync word that follows the
-  protocol (a MeshCore slot never hears with Meshtastic's `0x24B4`) and a dwell
-  that follows the slot's own airtime survive an edit. Drafts live in browser
-  `localStorage` (`rustrepeater.slots`) between visits, so a page reload never
-  throws away an in-progress plan. A draft from storage is badged and marked
-  unapplied; a reload re-reads the file on disk.
+  `radio`, `duty_pct`, `role`, `identities`) — exactly the keys a slot block
+  carries. An absent optional key stays absent, which is how a sync word that
+  follows the protocol (a MeshCore slot never hears with Meshtastic's `0x24B4`)
+  and a dwell that follows the slot's own airtime survive an edit. Drafts live
+  in browser `localStorage` (`rustrepeater.slots`) between visits, so a page
+  reload never throws away an in-progress plan. A draft from storage is badged
+  and marked unapplied; a reload re-reads the file on disk.
+* **Identity assignment.** The slot owns which identities it carries, in
+  `identities` (`[]` = none). `GET /api/config/slots` serves
+  `identity_options` (`mc_advertise` on MeshCore; `nodeinfo` and `position` on
+  Meshtastic); the picker filters by the slot's protocol. A legacy file's old
+  `[mc_advertise] slot = …` binding is still resolved and shown, but the first
+  write of the plan makes the slot lists authoritative. Removing a slot drops
+  its identities with it — the identity is dormant, never a `Not applied`
+  refusal. The identity page has no slot picker and writes no `slot`; it shows
+  `carried by slot X` read-only.
 * **Role.** The advanced section holds a `Rebroadcast role` picker over
   `role_choices` from `GET /api/config` — the daemon's own list, not a copy of
   three strings kept here. Its empty option says what it means

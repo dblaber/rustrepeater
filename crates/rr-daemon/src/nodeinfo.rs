@@ -1215,28 +1215,24 @@ short_name = "ABCDEFGH""#,
     #[test]
     fn validate_refuses_a_broadcast_it_cannot_honour() {
         // Nodeinfo aimed at MeshCore air would leave on that slot's sync word.
+        // Nodeinfo named on MeshCore air: dormant rather than invalid. Removing
+        // the Meshtastic slot must not refuse the slot write.
         let mc = BASE.replace(
             "name = \"longfast-us\"\nprotocol = \"meshtastic\"",
             "name = \"meshcore-us\"\nprotocol = \"meshcore\"",
         )
             + "\n[nodeinfo]\nenabled = true\nslot = \"meshcore-us\"\nkey = \"/tmp/rr-ni-mc.key\"\n";
-        let err = toml::from_str::<Config>(&mc)
-            .unwrap()
-            .validate()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no slot has protocol"), "{err}");
+        let mc_cfg = toml::from_str::<Config>(&mc).unwrap();
+        mc_cfg.validate().unwrap();
+        assert!(NodeInfo::from_config(&mc_cfg, None).unwrap().is_none());
 
-        // A slot name that is not in the plan.
+        // A slot name that is not in the plan: same answer, dormant.
         let no_slot = format!(
             "{BASE}\n[nodeinfo]\nenabled = true\nslot = \"nope\"\nkey = \"/tmp/rr-ni-nope.key\"\n"
         );
-        let err = toml::from_str::<Config>(&no_slot)
-            .unwrap()
-            .validate()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("not a Meshtastic slot"), "{err}");
+        let no_slot_cfg = toml::from_str::<Config>(&no_slot).unwrap();
+        no_slot_cfg.validate().unwrap();
+        assert!(NodeInfo::from_config(&no_slot_cfg, None).unwrap().is_none());
 
         // A five-minute identity flood is not an identity announcement.
         let too_fast = format!(
@@ -1275,17 +1271,6 @@ short_name = "ABCDEFGH""#,
             .unwrap()
             .validate()
             .expect("LongFast is an armed egress, so a file with no [channel] is legal");
-
-        // A fabric must name the slot, or one identity is broadcast once per radio.
-        let fabric = format!(
-            "{BASE}\n[nodeinfo]\nenabled = true\nkey = \"/tmp/rr-ni-fab.key\"\n\n[[radios]]\nname = \"up\"\nbackend = \"sim\"\n[radios.sim]\nmedium = \"ni-up\"\n"
-        );
-        let err = toml::from_str::<Config>(&fabric)
-            .unwrap()
-            .validate()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("name `slot`"), "{err}");
 
         // And a good one, for contrast.
         let good = format!("{BASE}\n[nodeinfo]\nenabled = true\nkey = \"/tmp/rr-ni-good.key\"\n");

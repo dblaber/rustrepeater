@@ -31,6 +31,12 @@ pub struct Config {
     /// until it is total, which is why it is not a parameter a caller passes.
     #[serde(skip)]
     pub fabric: bool,
+    /// True when the source file assigned identities on slots. Carried across
+    /// [`Config::per_radio`] even when this radio's filtered slot list no longer
+    /// has an explicit list, so a derived config cannot fall back to a legacy
+    /// default and advertise on another radio's slot.
+    #[serde(skip)]
+    pub slot_identity_mode: bool,
     /// Primary slot (Phase-1 shape; also the first slot when `[[slots]]`
     /// is empty).
     pub slot: Slot,
@@ -1469,12 +1475,12 @@ impl NodeInfo {
         }
     }
 
-    /// The slot this fires on: the named one, else the first Meshtastic slot.
+    /// The slot this fires on: the slot that carries the identity kind, with
+    /// the legacy `slot` key and first-Meshtastic fallback handled inside
+    /// [`Config::identity_egress`]. A removed slot resolves to `None` (dormant),
+    /// not an error.
     pub fn slot_of(&self, cfg: &Config) -> Option<usize> {
-        match self.slot.as_deref() {
-            Some(want) => cfg.slot_index_named(want),
-            None => cfg.mt_egress_slot(),
-        }
+        cfg.identity_egress("nodeinfo")
     }
 
     /// `User.long_name` after the `[device] name` default and firmware's cap.
@@ -1636,12 +1642,12 @@ impl FixedPosition {
         rr_meshtastic::position::clamp_for_channel(self.precision_bits, is_public)
     }
 
-    /// The slot this fires on: the named one, else the first Meshtastic slot.
+    /// The slot this fires on: the slot that carries the identity kind, with
+    /// the legacy `slot` key and first-Meshtastic fallback handled inside
+    /// [`Config::identity_egress`]. A removed slot resolves to `None` (dormant),
+    /// not an error.
     pub fn slot_of(&self, cfg: &Config) -> Option<usize> {
-        match self.slot.as_deref() {
-            Some(want) => cfg.slot_index_named(want),
-            None => cfg.mt_egress_slot(),
-        }
+        cfg.identity_egress("position")
     }
 
     /// The interval this run would use if it armed now: the configured value,
@@ -2439,6 +2445,42 @@ pub struct Slot {
     /// role`, so single-air configs are unchanged.
     #[serde(default)]
     pub role: Option<String>,
+    /// The identity broadcasts this slot carries, by kind: `mc_advertise`,
+    /// `nodeinfo` or `position`. **The slot owns the assignment**, not the
+    /// identity table: removing a slot removes its identities with it, which is
+    /// why a removed slot can no longer make an identity invalid.
+    ///
+    /// `None` is the legacy shape (slot named by `[mc_advertise] slot = …` and
+    /// friends); `Some(vec![])` is an explicit "carries no identity" in a file
+    /// that already assigns identities on slots. When any slot is `Some`, the
+    /// slot lists are authoritative and the legacy `slot` keys are ignored.
+    #[serde(default)]
+    pub identities: Option<Vec<String>>,
+}
+
+/// The identity kinds a slot may carry, with the label a picker shows and the
+/// airframe that kind must leave on. One list so `Config::validate`, the slot
+/// API and the dashboard picker cannot drift about which identities exist.
+pub const IDENTITY_CHOICES: &[(&str, &str, &str)] = &[
+    ("mc_advertise", "MeshCore advert", "meshcore"),
+    ("nodeinfo", "Meshtastic nodeinfo", "meshtastic"),
+    ("position", "Fixed position", "meshtastic"),
+];
+
+/// The protocol an identity kind leaves on, or `None` for a typo.
+pub fn identity_protocol(kind: &str) -> Option<&'static str> {
+    IDENTITY_CHOICES
+        .iter()
+        .find(|(k, _, _)| *k == kind)
+        .map(|(_, _, proto)| *proto)
+}
+
+/// The picker label for an identity kind.
+pub fn identity_label(kind: &str) -> Option<&'static str> {
+    IDENTITY_CHOICES
+        .iter()
+        .find(|(k, _, _)| *k == kind)
+        .map(|(_, label, _)| *label)
 }
 
 /// The role names `[relay] role` and a slot's `role` accept. One list so the
@@ -2977,18 +3019,78 @@ impl Config {
         s.duty_pct.unwrap_or(self.duty.budget_pct)
     }
 
-    /// The slot a Meshtastic frame leaves from: the first Meshtastic slot in the
-    /// plan. `tx_from_socket` hardcoded index 0, which is right for every config
-    /// in the tree — they all lead with their Meshtastic air — and silently wrong
-    /// for a plan that leads with MeshCore, where `emit_frame` would tune the
-    /// slot's sync word and a Meshtastic node could not receive the frame at all
-    /// (fact 30's deafness, pointed at TX). Both the companion socket and
-    /// `[nodeinfo]` use this, so they cannot disagree about which air this radio
-    /// speaks Meshtastic on.
-    pub fn mt_egress_slot(&self) -> Option<usize> {
-        self.scan_plan()
-            .iter()
-            .position(|s| s.protocol == "meshtastic")
+    /// True when this file assigns identities on slots (`identities = […]` on
+    /// any slot). At that point the slot lists are authoritative and the legacy
+    /// identity `slot = …` keys are ignored. An old file that names no slot
+    /// identities keeps the legacy resolution, so it read exactly as it did.
+    pub fn slots_own_identities(&self) -> bool {
+        self.slot_identity_mode || self.scan_plan().iter().any(|s| s.identities.is_some())
+    }
+
+    /// Index of the slot an identity leaves on, by kind
+    /// (`mc_advertise`/`nodeinfo`/`position`).
+    ///
+    /// **Slot-owned first**: in a file that assigns identities on slots, the
+    /// first slot carrying the kind wins and the legacy keys are ignored. In a
+    /// legacy file, the table's own `slot` names it if present; with no name it
+    /// falls back to the first slot of the matching airframe (the old default).
+    /// A missing name is **not** an error any more: the identity is simply not
+    /// carried, so removing a slot cannot leave a dangling reference that
+    /// refuses the slot write.
+    pub fn identity_egress(&self, kind: &str) -> Option<usize> {
+        let plan = self.scan_plan();
+        if self.slots_own_identities() {
+            return plan.iter().position(|s| {
+                s.identities
+                    .as_ref()
+                    .is_some_and(|v| v.iter().any(|k| k == kind))
+            });
+        }
+        // Legacy semantics, unchanged except that a missing/wrong-air name is
+        // now `None` (dormant) instead of a validation error: a named slot that
+        // is gone must not refuse the slot write.
+        let legacy = |want: Option<&str>, proto: &str| -> Option<usize> {
+            match want.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(want) => plan
+                    .iter()
+                    .position(|s| s.name == want && s.protocol == proto),
+                None => plan.iter().position(|s| s.protocol == proto),
+            }
+        };
+        match kind {
+            "mc_advertise" => legacy(self.mc_advertise.slot.as_deref(), "meshcore"),
+            "nodeinfo" => legacy(self.nodeinfo.slot.as_deref(), "meshtastic"),
+            "position" => legacy(self.position.slot.as_deref(), "meshtastic"),
+            _ => None,
+        }
+    }
+
+    /// The slot name an identity resolves to, for the API and the banner.
+    pub fn identity_slot_name(&self, kind: &str) -> Option<String> {
+        self.identity_egress(kind)
+            .map(|i| self.scan_plan()[i].name.clone())
+    }
+
+    /// The identity kinds one slot carries. In explicit mode this is exactly
+    /// what the file says. In a legacy file it is derived from the same names
+    /// the old owner columns used, so the slot editor can show — and then take
+    /// ownership of — the assignment the file had implicitly.
+    pub fn slot_identity_kinds(&self, s: &Slot) -> Vec<String> {
+        if let Some(v) = &s.identities {
+            return v.clone();
+        }
+        if self.slots_own_identities() {
+            return Vec::new();
+        }
+        ["mc_advertise", "nodeinfo", "position"]
+            .into_iter()
+            .filter(|kind| {
+                self.identity_egress(kind)
+                    .map(|i| self.scan_plan()[i].name == s.name)
+                    .unwrap_or(false)
+            })
+            .map(str::to_string)
+            .collect()
     }
 
     /// Index of a slot by name, in scan-plan order (so `[nodeinfo] slot` and
@@ -3068,6 +3170,7 @@ impl Config {
                     return None;
                 }
                 let mut c = self.clone();
+                c.slot_identity_mode = self.slots_own_identities();
                 c.radio = r.as_radio();
                 // `[[radios]]` must not survive: a per-radio config is one
                 // radio, and would otherwise spawn a fabric inside the fabric.
@@ -3796,6 +3899,39 @@ impl Config {
         // `key.ok` / `key.error`.
         for s in self.scan_plan() {
             self.check_slot(s, "slot")?;
+            if let Some(kinds) = &s.identities {
+                let mut seen: Vec<&str> = Vec::new();
+                for kind in kinds {
+                    let Some(proto) = identity_protocol(kind) else {
+                        anyhow::bail!(
+                            "slot {:?}: identity {:?} is not one of {} (one identity per \
+                             entry; the slot carries kinds, not free text)",
+                            s.name,
+                            kind,
+                            IDENTITY_CHOICES
+                                .iter()
+                                .map(|(k, _, _)| *k)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    };
+                    if proto != s.protocol {
+                        anyhow::bail!(
+                            "slot {:?} is {} air, but the {} identity leaves on {} air — \
+                             move it to a {} slot",
+                            s.name,
+                            s.protocol,
+                            identity_label(kind).unwrap_or(kind),
+                            proto,
+                            proto
+                        );
+                    }
+                    if seen.contains(&kind.as_str()) {
+                        anyhow::bail!("slot {:?}: identity {kind:?} is listed twice", s.name);
+                    }
+                    seen.push(kind.as_str());
+                }
+            }
         }
         if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
             if self.mc_relay.path_hash_is_auto() {
@@ -3833,34 +3969,11 @@ impl Config {
                     self.mc_advertise.interval_s
                 );
             }
-            let mc_slots: Vec<&str> = self
-                .scan_plan()
-                .iter()
-                .filter(|s| s.protocol == "meshcore")
-                .map(|s| s.name.as_str())
-                .collect();
-            if mc_slots.is_empty() {
-                anyhow::bail!(
-                    "[mc_advertise] enabled but no slot has protocol = \"meshcore\": an \
-                     advert is MeshCore air and there would be nothing to send it on"
-                );
-            }
-            if let Some(want) = &self.mc_advertise.slot {
-                if !mc_slots.contains(&want.as_str()) {
-                    anyhow::bail!(
-                        "[mc_advertise] slot {want:?} is not a MeshCore slot in the plan \
-                         (known: {})",
-                        mc_slots.join(", ")
-                    );
-                }
-            }
-            if !self.radios.is_empty() && self.mc_advertise.slot.is_none() {
-                anyhow::bail!(
-                    "[mc_advertise] in a [[radios]] fabric must name `slot`: with every \
-                     radio defaulting to its own first MeshCore slot, one identity would \
-                     be advertised once per radio, which is a self-inflicted duplicate"
-                );
-            }
+            // No slot check here: an enabled identity with no slot carrying it
+            // is a legitimate dormant row (a slot picker can assign it), and
+            // removing the slot that carried it must not make the file invalid.
+            // The scheduler simply has nothing to send; explicit slot
+            // `identities` lists are airframe-checked above.
         }
         if self.nodeinfo.enabled {
             // A signed nodeinfo is ~130 B (about a second of SF11/250 air), and
@@ -3889,38 +4002,9 @@ impl Config {
                      `initials()` has nothing to show for us"
                 );
             }
-            // Same shape as `[mc_advertise]`: the air has to exist, and a named
-            // slot has to be that air. A Meshtastic frame put out on a MeshCore
-            // slot goes with that slot's sync word, which no Meshtastic node can
-            // receive (fact 30's deafness pointed at TX).
-            let mt_slots: Vec<&str> = self
-                .scan_plan()
-                .iter()
-                .filter(|s| s.protocol == "meshtastic")
-                .map(|s| s.name.as_str())
-                .collect();
-            if mt_slots.is_empty() {
-                anyhow::bail!(
-                    "[nodeinfo] enabled but no slot has protocol = \"meshtastic\": nodeinfo \
-                     is Meshtastic air and there would be nothing to send it on"
-                );
-            }
-            if let Some(want) = &self.nodeinfo.slot {
-                if !mt_slots.contains(&want.as_str()) {
-                    anyhow::bail!(
-                        "[nodeinfo] slot {want:?} is not a Meshtastic slot in the plan \
-                         (known: {})",
-                        mt_slots.join(", ")
-                    );
-                }
-            }
-            if !self.radios.is_empty() && self.nodeinfo.slot.is_none() {
-                anyhow::bail!(
-                    "[nodeinfo] in a [[radios]] fabric must name `slot`: with every radio \
-                     defaulting to its own first Meshtastic slot, one identity would be \
-                     advertised once per radio, which is a self-inflicted duplicate"
-                );
-            }
+            // Same as `[mc_advertise]`: an unassigned nodeinfo is dormant, not
+            // a validation error. A slot that does carry it has already been
+            // airframe-checked; a removed slot cannot strand the identity.
             // A nodeinfo is encrypted with the send channel's key, like every
             // other Meshtastic frame: with no channel at all there is no header
             // hash and nothing to sign with, so the frame could only be invented
@@ -3978,38 +4062,10 @@ impl Config {
                  position\" (Null Island, not a fix). Put in the real coordinates or \
                  disable the table"
             );
-            // The table has to exist on the air it claims. A MeshCore slot cannot
-            // carry a Meshtastic `POSITION_APP` frame — different sync word, so
-            // nobody on that air receives it (fact 30 pointed at TX).
-            if self.scan_plan().iter().all(|s| s.protocol != "meshtastic") {
-                anyhow::bail!(
-                    "[position] enabled but no slot has protocol = \"meshtastic\": a \
-                     POSITION_APP frame is Meshtastic air, and a MeshCore slot would put \
-                     it on a sync word no Meshtastic node receives"
-                );
-            }
-            let slot = match &self.position.slot {
-                Some(want) => self.slot_index_named(want),
-                None => self.mt_egress_slot(),
-            };
-            let Some(idx) = slot else {
-                anyhow::bail!(
-                    "[position] slot {:?} is not a slot in the plan (known: {})",
-                    self.position.slot.as_deref().unwrap_or(""),
-                    self.scan_plan()
-                        .iter()
-                        .map(|s| s.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            };
-            anyhow::ensure!(
-                self.scan_plan()[idx].protocol == "meshtastic",
-                "[position] slot {:?} is {} air: a POSITION_APP frame there leaves on that \
-                 slot's sync word, which no Meshtastic node receives",
-                self.scan_plan()[idx].name,
-                self.scan_plan()[idx].protocol
-            );
+            // Like the two identity frames: an unassigned position is dormant,
+            // not invalid. Removing the Meshtastic slot it used to leave on
+            // must not refuse the slot write; the scheduler simply has no slot
+            // carrying it. An explicit slot list is airframe-checked above.
             // The precision is what peers keep, so it is clamped the way firmware
             // clamps it rather than stored as written: 1 is legal (firmware's
             // minimum), 0 means "send nothing" and has no meaning for a table
@@ -5291,11 +5347,11 @@ url = "mqtt://127.0.0.1:1883"
         );
     }
 
-    /// Fact 23's scheduling rule: an identity every radio would advertise is not
-    /// an identity. `[mc_advertise]` has to name the one slot whose air and timer
-    /// it uses, so a fabric cannot put the same node on the air twice.
+    /// Slot ownership: in a fabric the identity is assigned by the slot that
+    /// carries it. No slot naming it means the advert is dormant, not a file
+    /// that refuses to load — the old rule made removing that slot impossible.
     #[test]
-    fn an_advert_on_a_fabric_has_to_name_its_slot() {
+    fn an_advert_on_a_fabric_needs_no_slot_name() {
         let mut doc = DOWN.to_string();
         doc.push_str(
             r#"
@@ -5306,8 +5362,7 @@ key = "/tmp/rr-config-test.key"
 "#,
         );
         let cfg = test_config(&doc);
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("slot"), "{err}");
+        cfg.validate().unwrap();
     }
 
     /// An operator upgrading from the version that had a bearer token has
@@ -5767,6 +5822,7 @@ cr = 5
             radio: None,
             duty_pct: None,
             role: None,
+            identities: None,
         };
         let auto = s.frame_airtime_ms(DWELL_FRAME_BYTES);
         let mut off = s.clone();
@@ -5798,6 +5854,7 @@ cr = 5
             radio: None,
             duty_pct: None,
             role: None,
+            identities: None,
         };
         let airtime = s.frame_airtime_ms(DWELL_FRAME_BYTES);
         assert!(airtime < 1000, "airtime {airtime}");
@@ -6268,6 +6325,72 @@ psk_b64 = "EREREREREREREREREREREQ=="
             row.hash,
             rr_meshtastic::crypto::channel_hash(b"dmb", &row.psk),
             "no differentiation without the flag"
+        );
+    }
+
+    /// The inversion in one test: the slot owns the assignment, so deleting the
+    /// slot that carried an identity leaves it dormant. The old owner-column
+    /// rule refused this exact file (the identity still named the gone slot).
+    #[test]
+    fn a_slot_owns_its_identities_and_removing_it_is_dormant_not_an_error() {
+        let doc = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identity-slots"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+identities = ["nodeinfo", "position"]
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+identities = ["mc_advertise"]
+
+[nodeinfo]
+enabled = true
+key = "/tmp/rr-id-slot-nodeinfo.key"
+
+[mc_advertise]
+enabled = true
+name = "bench"
+key = "/tmp/rr-id-slot-advert.key"
+
+[position]
+enabled = true
+lat = 48.85
+lon = 2.29
+"#;
+        let mut cfg: Config = toml::from_str(doc).expect("the slot-owned file parses");
+        cfg.validate().expect("explicit slot identities are valid");
+        assert_eq!(
+            cfg.identity_slot_name("mc_advertise").as_deref(),
+            Some("meshcore-us")
+        );
+        assert_eq!(
+            cfg.identity_slot_name("nodeinfo").as_deref(),
+            Some("longfast")
+        );
+
+        // Remove the MeshCore slot, as the slot editor now allows. The advert
+        // definition stays in the file; it just has no carrier.
+        cfg.slots.clear();
+        cfg.validate()
+            .expect("a removed slot must not make the identity invalid");
+        assert_eq!(cfg.identity_slot_name("mc_advertise"), None);
+        assert_eq!(
+            cfg.identity_slot_name("nodeinfo").as_deref(),
+            Some("longfast")
         );
     }
 }

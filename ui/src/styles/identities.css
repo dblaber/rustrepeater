@@ -1,10 +1,10 @@
 /* The Identities page (`components/IdentitiesPage.tsx`): three cards, one per
    scheduled broadcast — advert, nodeinfo, position — each with its fields, its
-   slot picker and its cadence picker. Every class here is `idp-`-prefixed: the
-   shared stylesheet's single-word classes are global, and a local element that
-   borrows one inherits a layout it was never meant to have (the histogram's
-   `.empty` is the cautionary tale). Colours are the tokens in `styles.css`;
-   this file invents none. */
+   cadence picker and a read-only `carried by slot` fact. Every class here is
+   `idp-`-prefixed: the shared stylesheet's single-word classes are global, and
+   a local element that borrows one inherits a layout it was never meant to
+   have (the histogram's `.empty` is the cautionary tale). Colours are the
+   tokens in `styles.css`; this file invents none. */
 
 /* The same rail the Overview's identity grid uses, so the cards sit on one
    grid: `min(340px, 100%)` is the slot grid's floor — a 320 px phone cannot
@@ -70,14 +70,8 @@
 }
 
 /* `label.field` uppercases its own caption, and `text-transform` is inherited
-   down into the `select` and the `input` — the same reset the identity form
-   and the neighbours bar make, for the same reason. */
-.idp-card select {
-  text-transform: none;
-  letter-spacing: 0;
-  font-size: 13px;
-}
-
+   down into the `input` — the same reset the identity form and the neighbours
+   bar make, for the same reason. */
 .idp-card .field .input {
   text-transform: none;
   letter-spacing: 0;
@@ -94,6 +88,13 @@
 
 /* The value a drift note or a field hint quotes is a config token, not prose. */
 .idp-card .muted-note code {
+  font-family: var(--mono);
+  font-size: 0.92em;
+  color: var(--text);
+}
+
+/* The read-only assignment fact quotes a slot name — a plan token, not prose. */
+.idp-card .idp-carried b {
   font-family: var(--mono);
   font-size: 0.92em;
   color: var(--text);

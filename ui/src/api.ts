@@ -973,6 +973,17 @@ export interface SlotDraft {
   /** This air's Meshtastic rebroadcast role. Absent means `[relay] role`; the
    * daemon ignores it on a MeshCore slot, so the page does not offer it there. */
   role?: string;
+  /** Identity kinds this slot carries (`mc_advertise`, `nodeinfo`, `position`).
+   * Omit it to keep a legacy file's table-owned assignment; `[]` is an explicit
+   * “carries none” in a file that already assigns identities on slots. */
+  identities?: string[];
+}
+
+/** One identity kind a slot picker may carry. */
+export interface IdentityOption {
+  value: string;
+  label: string;
+  protocol: string;
 }
 
 /** The derived values a file cannot state: what the slot would arm with. */
@@ -1007,6 +1018,9 @@ export interface SlotView {
    * no file to read `[relay] role` from. */
   role: string | null;
   role_source: "slot" | "relay" | null;
+  /** Identity kinds this slot carries right now (explicit list, or the legacy
+   * assignment it inherited). Never null; an empty array is “none”. */
+  identities: string[];
   draft: SlotDraft;
   effective: SlotEffective;
 }
@@ -1023,6 +1037,8 @@ export interface SlotsData {
   frame_bytes: number;
   cycle_ms: number;
   slots: SlotView[];
+  /** The identity kinds a slot picker may offer, server-driven. */
+  identity_options?: IdentityOption[];
   /** One-click plans resolved for **this file**: already extended with any
    * airframe the file requires, so a click cannot make an invalid plan. */
   starters?: Starter[];

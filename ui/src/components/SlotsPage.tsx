@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus, Trash2, RefreshCw, ShieldCheck, Save, AlertTriangle, CheckCircle2,
-  AlertCircle, Eraser, FileWarning, ChevronUp, ChevronDown, Power, ArrowRight,
+  AlertCircle, Eraser, FileWarning, ChevronUp, ChevronDown, Power,
 } from "lucide-react";
 import {
   ApiError, getSlots, postSlots, getPresets, getConfigState, postRestart,
   type SlotDraft, type SlotView, type SlotsData, type SlotsPreview, type SlotsErrorBody,
-  type PresetsData, type RadioPreset, type RadioRegion, type Starter, type Effective,
+  type PresetsData, type RadioPreset, type RadioRegion, type Starter, type IdentityOption,
 } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { useRoute } from "../router";
 import { PageTitle } from "./PageTitle";
-import { freqMHz, period } from "../format";
+import { freqMHz } from "../format";
 import { restartLine, WriteOutcome } from "./WriteOutcome";
 import "../styles/slots.css";
 
@@ -27,6 +26,9 @@ const DEFAULT_SLOT: SlotDraft = {
   bw_khz: 250,
   sf: 11,
   cr: 5,
+  /** `[]` is an explicit "this slot carries no identity" — the write path takes
+   * ownership rather than falling back to a legacy table-owned assignment. */
+  identities: [],
 };
 
 function loadStoredDrafts(): SlotDraft[] | null {
@@ -64,9 +66,40 @@ function foldIn(drafts: SlotDraft[], seed: SlotDraft): SlotDraft[] {
   return [...drafts, { ...seed, name }];
 }
 
+/** Identities are a set, not a string: order carries no meaning and a toggle
+ * that only moves one is not an edit the file should report. */
+function sameIdentities(a: string[] | undefined, b: string[] | undefined): boolean {
+  const x = a ?? [];
+  const y = b ?? [];
+  return x.length === y.length && x.every((v) => y.includes(v));
+}
+
 function sameDraft(a: SlotDraft, b: SlotDraft): boolean {
   const keys = ["name", "protocol", "freq_hz", "bw_khz", "sf", "cr", "preamble", "sync_word", "ldro", "dwell_ms", "radio", "duty_pct", "role"] as const;
-  return keys.every((k) => (a[k] ?? null) === (b[k] ?? null));
+  return keys.every((k) => (a[k] ?? null) === (b[k] ?? null)) && sameIdentities(a.identities, b.identities);
+}
+
+/** Take ownership of the server-resolved assignment on load. A legacy file
+ * keeps its inherited kinds in `SlotView.identities` while its draft omits the
+ * key; seeding the draft is what makes the picker show, and the write persist,
+ * exactly the assignment the run is using. */
+function seedIdentities(draft: SlotDraft, slots: SlotView[]): SlotDraft {
+  if (draft.identities !== undefined) return draft;
+  const view = slots.find((s) => s.name === draft.name);
+  return { ...draft, identities: view ? view.identities : [] };
+}
+
+/** The save body: every slot names the identities it owns as a plain array.
+ * `[]` is meaningful — it says this slot carries none — so it must not be
+ * omitted by JSON serialisation. */
+function outgoingDrafts(drafts: SlotDraft[]): SlotDraft[] {
+  return drafts.map((d) => ({ ...d, identities: d.identities ?? [] }));
+}
+
+/** One server row as an editable draft, taking the resolved assignment with it
+ * so a legacy file does not lose the binding the moment its plan is written. */
+function fileDraft(s: SlotView): SlotDraft {
+  return { ...s.draft, identities: s.draft.identities ?? s.identities };
 }
 
 function renderedDiffLines(diff: string): Array<{ text: string; kind: "add" | "del" | "hunk" | "meta" | "ctx" }> {
@@ -185,103 +218,8 @@ function regionLine(proto: string, r: RadioRegion): string {
   return `${r.label} · ${r.count} presets${duty}${power}`;
 }
 
-/* ── identity ↔ slot ───────────────────────────────────────────────────── */
-
-/** One scheduled identity's slot association, resolved from the effective
- * view: the slot the broadcast leaves from now. `named` separates the two
- * ways it is found — the table naming a slot (a reference a rename orphans)
- * versus taking the plan's first slot of its airframe (a default that
- * follows the plan). */
-interface SlotIdentity {
-  /** The name the chip and the warning use. */
-  label: string;
-  /** The slot it leaves from, by name; null when the plan has no slot of
-   * its airframe to leave from. */
-  slot: string | null;
-  /** True when the table named the slot itself rather than taking the
-   * plan's default. */
-  named: boolean;
-  /** The airframe the broadcast rides. */
-  protocol: "meshtastic" | "meshcore";
-  enabled: boolean;
-  /** The cadence the chip's tooltip spells out. */
-  interval_s: number;
-}
-
-/** The three identity tables as slot associations. A null `slot` takes the
- * plan's first slot of the identity's airframe — the resolution the daemon
- * itself does (`mt_egress_slot` for nodeinfo and position, the first
- * MeshCore slot for the advert) — so the chip lands on the card the
- * broadcast actually leaves from. */
-function slotIdentities(effective: Effective | null | undefined): SlotIdentity[] {
-  if (!effective) return [];
-  const firstOf = (protocol: string) =>
-    effective.slots.find((s) => s.protocol === protocol)?.name ?? null;
-  const rows: SlotIdentity[] = [];
-  const mc = effective.mc_advertise;
-  if (mc) {
-    rows.push({
-      label: "MeshCore advert",
-      slot: mc.slot ?? firstOf("meshcore"),
-      named: mc.slot != null,
-      protocol: "meshcore",
-      enabled: mc.enabled,
-      interval_s: mc.interval_s,
-    });
-  }
-  const ni = effective.nodeinfo;
-  if (ni) {
-    rows.push({
-      label: "Meshtastic nodeinfo",
-      slot: ni.slot ?? ni.slot_resolved ?? firstOf("meshtastic"),
-      named: ni.slot != null,
-      protocol: "meshtastic",
-      enabled: ni.enabled,
-      interval_s: ni.interval_s,
-    });
-  }
-  const pos = effective.position;
-  if (pos) {
-    rows.push({
-      label: "Position",
-      slot: pos.slot ?? pos.slot_resolved ?? firstOf("meshtastic"),
-      named: pos.slot != null,
-      protocol: "meshtastic",
-      enabled: pos.enabled,
-      // The raised interval is what goes on air, so the tooltip says that.
-      interval_s: pos.effective_interval_s,
-    });
-  }
-  return rows;
-}
-
-/** The chip's tooltip: the table's state, and where a default slot came from. */
-function identityState(id: SlotIdentity): string {
-  const proto = id.protocol === "meshcore" ? "MeshCore" : "Meshtastic";
-  return `${id.enabled ? `on, every ${period(id.interval_s)}` : "off"}${
-    id.named ? "" : ` · the plan's first ${proto} slot`
-  }`;
-}
-
-/** One line of the warning: what the identity used, and what the draft did
- * to it. A named slot the draft lost is a dangling reference; a default
- * that lost its slot follows the plan — to the first slot of its airframe,
- * or nowhere. */
-function orphanLine(id: SlotIdentity, drafts: SlotDraft[]): string {
-  if (id.named) {
-    return `${id.label} names slot "${id.slot}" — this draft has no slot by that name.`;
-  }
-  const next = drafts.find((d) => d.protocol === id.protocol)?.name;
-  if (next) {
-    return `${id.label} leaves from slot "${id.slot}" — this draft moves it to "${next}".`;
-  }
-  const proto = id.protocol === "meshcore" ? "MeshCore" : "Meshtastic";
-  return `${id.label} leaves from slot "${id.slot}" — this draft has no ${proto} slot.`;
-}
-
 export function SlotsPage() {
   const credential = useAuth().version();
-  const { navigate } = useRoute();
 
   const [data, setData] = useState<SlotsData | null>(null);
   const [presets, setPresets] = useState<PresetsData | null>(null);
@@ -340,7 +278,11 @@ export function SlotsPage() {
     void (async () => {
       const d = await refresh();
       if (!alive || !d) return;
-      const fromFile = d.slots.map((s) => ({ ...s.draft }));
+      // The daemon resolves a legacy file's inherited assignment into
+      // `SlotView.identities` while its draft omits the key. Seeding the draft
+      // from that value is what lets the picker show — and the write own — the
+      // assignment this run is actually using.
+      const fromFile = d.slots.map(fileDraft);
       setFileDrafts(fromFile);
       // "Use in a slot" on /scan leaves a draft here; it is added to the plan,
       // not swapped in for it.
@@ -357,17 +299,18 @@ export function SlotsPage() {
         // page: the file's rows answer instead.
       }
       const stored = loadStoredDrafts();
-      let next = stored && stored.length > 0 ? stored : fromFile;
+      const seed = (draft: SlotDraft) => seedIdentities(draft, d.slots);
+      let next = stored && stored.length > 0 ? stored.map(seed) : fromFile;
       if (seeded && seeded.length > 0) {
-        for (const s of seeded) next = foldIn(next, s);
+        for (const s of seeded) next = foldIn(next, seed(s));
         persistDrafts(next);
         setDrafts(next);
         setDraftOrigin("storage");
       } else if (stored && stored.length > 0) {
-        setDrafts(stored);
+        setDrafts(next);
         setDraftOrigin("storage");
       } else {
-        setDrafts(fromFile);
+        setDrafts(next);
         setDraftOrigin("file");
       }
     })();
@@ -399,7 +342,7 @@ export function SlotsPage() {
     // `slots` came from the daemon resolved for *this file*, so it already
     // includes whatever airframe the file requires. The drafts are exactly those
     // slots — never a mix of the button and the file.
-    const next = starter.slots.map((d) => ({ ...d }));
+    const next = starter.slots.map((d) => ({ ...d, identities: d.identities ?? [] }));
     if (next.length === 0) return;
     setDrafts(next);
     persistDrafts(next);
@@ -451,7 +394,7 @@ export function SlotsPage() {
     void (async () => {
       const d = await refresh();
       if (!d) return;
-      const next = d.slots.map((s) => ({ ...s.draft }));
+      const next = d.slots.map(fileDraft);
       setFileDrafts(next);
       setDrafts(next);
       setDraftOrigin("file");
@@ -480,25 +423,17 @@ export function SlotsPage() {
     return drafts.length === fileDrafts.length && drafts.every((d, i) => sameDraft(d, fileDrafts[i]));
   }, [drafts, fileDrafts]);
 
-  // The identity ↔ slot associations the cards show: which scheduled
-  // broadcast leaves from which slot, as the effective view states it.
-  // `orphaned` is what the drafts do to them — a slot the file's plan has
-  // and the drafts do not, which is how a removal or a rename reaches an
-  // identity. A name that was never in the file's plan is the file's own
-  // dangling reference, not this draft's doing, and stays out of the list.
-  const identities = slotIdentities(data?.effective);
-  const draftNames = new Set(drafts.map((d) => d.name));
-  const fileNames = new Set(fileDrafts.map((d) => d.name));
-  const orphaned = identities.filter(
-    (id) => id.slot != null && fileNames.has(id.slot) && !draftNames.has(id.slot),
-  );
+  // The server-driven identity menu, offered per slot by protocol. The page
+  // never keeps its own list: the daemon's validator is what decides which
+  // identities exist and which airframe each rides.
+  const identityOptions = data?.identity_options ?? [];
 
   const runPreview = useCallback(async () => {
     setBusy("preview");
     setRefused(null);
     setApplyMsg(null);
     try {
-      const res = await postSlots(drafts);
+      const res = await postSlots(outgoingDrafts(drafts));
       setPreview(res);
     } catch (e) {
       if (e instanceof ApiError) {
@@ -529,7 +464,7 @@ export function SlotsPage() {
       // answers `restart_required`. The page used to take `new_toml` and hand it
       // to `/api/config/apply`, which made a switch look like two steps and left
       // the plan on screen describing a file nobody had armed yet.
-      const res = await postSlots(drafts);
+      const res = await postSlots(outgoingDrafts(drafts));
       setApplyMsg({
         kind: "ok",
         line: res.note ?? restartLine(res.restart_required),
@@ -545,7 +480,7 @@ export function SlotsPage() {
       setRefused(null);
       setDraftOrigin("file");
       const d = await refresh();
-      if (d) setFileDrafts(d.slots.map((s) => ({ ...s.draft })));
+      if (d) setFileDrafts(d.slots.map(fileDraft));
     } catch (e) {
       setApplyMsg({ kind: "err", line: e instanceof ApiError ? e.message : (e as Error).message });
     } finally {
@@ -677,29 +612,6 @@ export function SlotsPage() {
         </div>
       ) : null}
 
-      {orphaned.length > 0 ? (
-        <div className="notice warn id-notice">
-          <AlertTriangle size={16} />
-          <span>
-            <b>Identities this draft breaks</b>
-            <ul>
-              {orphaned.map((id) => (
-                <li key={id.label}>
-                  {orphanLine(id, drafts)}
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    onClick={() => navigate("/identities")}
-                  >
-                    Repoint it on Identity <ArrowRight size={13} />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </span>
-        </div>
-      ) : null}
-
       {(data?.starters?.length ?? 0) > 0 ? (
         // "Start from" is the first-run path: pick a shape, look at the diff,
         // press Apply. Buttons come from the daemon resolved for THIS file, with
@@ -770,7 +682,7 @@ export function SlotsPage() {
             presets={presets}
             roleChoices={roleChoices}
             planRole={planRole}
-            identities={identities}
+            identityOptions={identityOptions}
             onChange={(patch) => updateSlot(i, patch)}
             onRemove={() => removeSlot(i)}
             onMove={(delta) => moveSlot(i, delta)}
@@ -928,7 +840,7 @@ function SlotCard({
   presets,
   roleChoices,
   planRole,
-  identities,
+  identityOptions,
   onChange,
   onRemove,
   onMove,
@@ -947,17 +859,27 @@ function SlotCard({
   presets: PresetsData | null;
   roleChoices: { name: string; note: string }[];
   planRole: string | null;
-  /** The page's identity ↔ slot associations; the card shows the ones that
-   * name this slot. */
-  identities: SlotIdentity[];
+  /** The server-driven identity kinds a slot may carry, each tagged with the
+   * airframe that has to own it. */
+  identityOptions: IdentityOption[];
   onChange: (patch: Partial<SlotDraft>) => void;
   onRemove: () => void;
   onMove: (delta: number) => void;
 }) {
-  // The identities that name this slot right now. The match is by name —
-  // the same key the daemon resolves a table's `slot` by — so a rename
-  // breaks it, and the page's warning then names what was lost.
-  const using = identities.filter((r) => r.slot === draft.name);
+  // The assignment this slot owns. It was seeded from `SlotView.identities`
+  // (a legacy table-owned binding included) when the drafts loaded, so this
+  // array — not the effective view — is the single source the picker edits.
+  const assigned = draft.identities ?? [];
+  // Only this slot's airframe can carry these kinds: a MeshCore slot offers
+  // `mc_advertise` and nothing else, while a Meshtastic slot offers the two
+  // broadcast kinds. The list itself comes from the daemon.
+  const offered = identityOptions.filter((o) => o.protocol === draft.protocol);
+  const toggleIdentity = (value: string) => {
+    const next = assigned.includes(value)
+      ? assigned.filter((v) => v !== value)
+      : [...assigned, value];
+    onChange({ identities: next });
+  };
   const matched = presetMatch(presets, draft);
   // The region filter is per slot and starts on the region the slot's own preset
   // belongs to. It is view state, never a slot key: a filter written into the
@@ -1034,17 +956,27 @@ function SlotCard({
         </button>
       </div>
 
-      <div className="slot-identities">
+      <div className="slot-identities" role="group" aria-label="identities this slot carries">
         <span className="hist-label">identity</span>
-        {using.length === 0 ? (
-          <span className="chip">no identity</span>
+        {offered.length === 0 ? (
+          <span className="chip">no identity options</span>
         ) : (
-          using.map((r) => (
-            <span key={r.label} className="chip" title={identityState(r)}>
-              <b>{r.label}</b>
-              {r.enabled ? "" : " · off"}
-            </span>
-          ))
+          offered.map((o) => {
+            const on = assigned.includes(o.value);
+            return (
+              <button
+                key={o.value}
+                type="button"
+                className={`btn sm ident-toggle${on ? " on" : ""}`}
+                aria-pressed={on}
+                onClick={() => toggleIdentity(o.value)}
+                title={on ? `Remove ${o.label}` : `Add ${o.label}`}
+              >
+                <span>{o.label}</span>
+                <span className="ident-flag">{on ? "on" : "off"}</span>
+              </button>
+            );
+          })
         )}
       </div>
 
@@ -1065,7 +997,21 @@ function SlotCard({
           <select
             className="input"
             value={draft.protocol}
-            onChange={(e) => onChange({ protocol: e.target.value })}
+            onChange={(e) => {
+              const protocol = e.target.value;
+              // A known identity whose airframe no longer matches would make
+              // the plan invalid; drop only those, and leave any value this
+              // daemon does not publish (an older response) untouched.
+              const kept = assigned.filter((v) => {
+                const o = identityOptions.find((x) => x.value === v);
+                return !o || o.protocol === protocol;
+              });
+              onChange(
+                kept.length === assigned.length
+                  ? { protocol }
+                  : { protocol, identities: kept },
+              );
+            }}
           >
             <option value="meshtastic">Meshtastic</option>
             <option value="meshcore">MeshCore</option>

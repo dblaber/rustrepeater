@@ -45,7 +45,9 @@ use std::sync::Arc;
 
 use super::config_api::{check, summary, write_toml};
 use super::Api;
-use crate::config::{Config, Slot, DWELL_FRAME_BYTES};
+use crate::config::{
+    identity_label, identity_protocol, Config, Slot, DWELL_FRAME_BYTES, IDENTITY_CHOICES,
+};
 
 /// The airframes a slot can speak — the two `Config::validate` accepts.
 const PROTOCOLS: [&str; 2] = ["meshtastic", "meshcore"];
@@ -54,6 +56,20 @@ const PROTOCOLS: [&str; 2] = ["meshtastic", "meshcore"];
 /// an error here instead of a silent auto in someone's file. There is no `never`:
 /// `Slot::ldro()` implements exactly these three, and `off` is the way to say it.
 const LDRO: [&str; 3] = ["auto", "on", "off"];
+
+/// The identity kinds a slot picker may offer: kind, label and the airframe
+/// that has to carry it. The picker is server-driven so the UI never copies a
+/// list the validator enforces separately.
+fn identity_options() -> Value {
+    Value::Array(
+        IDENTITY_CHOICES
+            .iter()
+            .map(|(value, label, protocol)| {
+                json!({"value": value, "label": label, "protocol": protocol})
+            })
+            .collect(),
+    )
+}
 
 /// One slot as the editor holds it: exactly the keys a slot block may carry, so
 /// `GET → edit → POST` round-trips. An unset optional key is *absent*, not empty
@@ -82,6 +98,12 @@ pub struct SlotDraft {
     pub duty_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// The identity kinds this slot carries (`mc_advertise`, `nodeinfo`,
+    /// `position`). `None` in an old file means the legacy table-owned `slot`
+    /// keys still decide; the slot editor seeds the current assignment so a
+    /// save takes ownership of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identities: Option<Vec<String>>,
 }
 
 impl From<&Slot> for SlotDraft {
@@ -100,6 +122,7 @@ impl From<&Slot> for SlotDraft {
             radio: s.radio.clone(),
             duty_pct: s.duty_pct,
             role: s.role.clone(),
+            identities: s.identities.clone(),
         }
     }
 }
@@ -124,6 +147,7 @@ impl From<&SlotDraft> for Slot {
             radio: d.radio.clone(),
             duty_pct: d.duty_pct,
             role: d.role.clone(),
+            identities: d.identities.clone(),
         }
     }
 }
@@ -280,6 +304,7 @@ pub async fn get_slots(State(api): State<Arc<Api>>, Query(q): Query<SlotsQ>) -> 
         "frame_bytes": DWELL_FRAME_BYTES,
         "cycle_ms": cycle_ms,
         "slots": slot_view(&plan, Some(&cfg)),
+        "identity_options": identity_options(),
         "starters": starters,
         "starter_notes": starter_notes,
         "effective": summary(&cfg),
@@ -506,6 +531,39 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
                 ));
             }
         }
+        if let Some(kinds) = &d.identities {
+            let mut carried: Vec<&str> = Vec::new();
+            for kind in kinds {
+                let Some(proto) = identity_protocol(kind) else {
+                    return Some(format!(
+                        "slot {:?}: identity {:?} is not one of {}",
+                        d.name,
+                        kind,
+                        IDENTITY_CHOICES
+                            .iter()
+                            .map(|(k, _, _)| *k)
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    ));
+                };
+                if proto != d.protocol {
+                    return Some(format!(
+                        "slot {:?} is {} air, but the {} identity leaves on {} air",
+                        d.name,
+                        d.protocol,
+                        identity_label(kind).unwrap_or(kind),
+                        proto
+                    ));
+                }
+                if carried.contains(&kind.as_str()) {
+                    return Some(format!(
+                        "slot {:?}: identity {kind:?} is listed twice",
+                        d.name
+                    ));
+                }
+                carried.push(kind.as_str());
+            }
+        }
         if d.freq_hz == 0 {
             return Some(format!("slot {:?}: freq_hz must not be 0", d.name));
         }
@@ -571,11 +629,28 @@ pub(crate) fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
         .enumerate()
         .map(|(i, s)| {
             let line = &cov.slots[i];
+            // Legacy files still show the assignment their old `slot` keys
+            // implied; explicit slot lists are authoritative. Seeding the
+            // draft means the editor can take ownership of a legacy binding.
+            let identities = match cfg {
+                Some(c) => c.slot_identity_kinds(s),
+                // A refused/preview plan has no file to resolve legacy keys
+                // against, so show the draft's own list rather than pretending
+                // the slot carries nothing.
+                None => s.identities.clone().unwrap_or_default(),
+            };
+            // The view carries the inherited legacy assignment, but the draft
+            // stays `None` so posting the plan back unchanged is still a no-op.
+            // The editor seeds its picker from `identities` and only writes
+            // `draft.identities` once the operator moves it.
+            let draft = SlotDraft::from(*s);
             json!({
                 "index": i,
                 "primary": i == 0,
                 "name": s.name,
                 "protocol": s.protocol,
+                "identities": identities,
+                "draft": draft,
                 "freq_hz": s.freq_hz,
                 "sf": s.sf,
                 "bw_khz": s.bw_khz,
@@ -593,7 +668,6 @@ pub(crate) fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
                     .map(|(_, from_slot)| if from_slot { "slot" } else { "relay" })
                     .map(Value::from)
                     .unwrap_or(Value::Null),
-                "draft": SlotDraft::from(*s),
                 "effective": {
                     "preamble": match s.preamble {
                         Some(p) => Value::from(p.to_string()),
@@ -987,6 +1061,20 @@ pub(crate) fn render_slot_keys(
             prev.and_then(|s| s.role.as_deref()) == Some(v.as_str()),
             quoted(v),
         ));
+    }
+    if let Some(v) = &d.identities {
+        // `None` omits the key (legacy files stay byte-identical when the plan
+        // is posted back). `Some(vec![])` is deliberate: it takes ownership and
+        // says this slot carries no identity, which is what lets a slot remove
+        // an assignment instead of falling back to the old table key.
+        let canonical = format!(
+            "[{}]",
+            v.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ")
+        );
+        let same = prev
+            .and_then(|s| s.identities.as_ref())
+            .is_some_and(|old| old == v);
+        out.push_str(&kept("identities", same, canonical));
     }
 }
 

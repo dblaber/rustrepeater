@@ -970,7 +970,8 @@ every peer's list. Back the volume up, or pin the keys to the config dir with an
 explicit `key = "/etc/rustrepeater/mc-identity.key"`. (A fabric derives one state
 file per radio — `fabric-up.json`, `fabric-down.json` — while the identity key
 beside them stays a single file, so the fabric has one node id. On a fabric,
-`[mc_advertise]` must also name `slot`, or one identity gets advertised once per
+the slot owns the identity assignment: put `mc_advertise` on exactly one
+radio's slot, or leave it with no carrier — dormant, not advertised per
 radio.)
 
 ---

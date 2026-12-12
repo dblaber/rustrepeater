@@ -1192,6 +1192,12 @@ pub fn relay_run_view(
     } else {
         crate::advertise::Advertiser::from_config(cfg, restored_advert)?
     };
+    if !monitor && cfg.mc_advertise.enabled && advert.is_none() {
+        println!(
+            "[mc_advertise] enabled but no slot carries it — not advertising (assign it on a \
+             MeshCore slot; a removed slot is dormant, not an error)"
+        );
+    }
     if let Some(adv) = &advert {
         println!("{}", adv.banner(cfg));
         run.adv = Some(AdvBook {
@@ -1239,6 +1245,12 @@ pub fn relay_run_view(
     } else {
         crate::nodeinfo::NodeInfo::from_config(cfg, restored_nodeinfo)?
     };
+    if !monitor && cfg.nodeinfo.enabled && nodeinfo.is_none() {
+        println!(
+            "[nodeinfo] enabled but no slot carries it — not announcing (assign it on a \
+             Meshtastic slot; a removed slot is dormant, not an error)"
+        );
+    }
     if let Some(ni) = nodeinfo.as_mut() {
         println!("{}", ni.banner(cfg));
         // Gap 26 needs the signing identity at RX time. `NiBook` is what
@@ -1276,6 +1288,12 @@ pub fn relay_run_view(
     } else {
         crate::position::Position::from_config(cfg, restored_position)?
     };
+    if !monitor && cfg.position.enabled && position.is_none() {
+        println!(
+            "[position] enabled but no slot carries it — not publishing (assign it on a \
+             Meshtastic slot; a removed slot is dormant, not an error)"
+        );
+    }
     if let Some(p) = &position {
         println!("{}", p.banner(cfg));
         run.pos_state = Some(PosBook {
@@ -3777,7 +3795,7 @@ fn push_identity_with(
                 slot: slot_name(ni.slot),
                 role: Some(ni.role()),
                 slot_source: Some(
-                    if cfg.nodeinfo.slot.is_some() {
+                    if cfg.slots_own_identities() || cfg.nodeinfo.slot.is_some() {
                         "slot"
                     } else {
                         "plan"
@@ -3838,7 +3856,7 @@ fn push_identity_with(
             // MeshCore adverts carry a device *type*, not a Meshtastic role.
             role: None,
             slot_source: Some(
-                if cfg.mc_advertise.slot.is_some() {
+                if cfg.slots_own_identities() || cfg.mc_advertise.slot.is_some() {
                     "slot"
                 } else {
                     "plan"

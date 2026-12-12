@@ -105,15 +105,11 @@ impl Advertiser {
             .context("[mc_advertise] name has no usable characters")?;
 
         let plan = cfg.scan_plan();
-        let slot = match &conf.slot {
-            Some(want) => plan
-                .iter()
-                .position(|s| &s.name == want && s.protocol == "meshcore"),
-            None => plan.iter().position(|s| s.protocol == "meshcore"),
-        };
-        // In a derived per-radio config a named slot may belong to a *different*
-        // radio, and then this radio simply is not the one that advertises.
-        let Some(slot) = slot else {
+        // The slot owns the identity: this resolves the slot carrying the
+        // `mc_advertise` kind, or the legacy `[mc_advertise] slot` key in an
+        // old file, or nothing. No slot means the identity is dormant, not a
+        // config error — removing the slot is allowed.
+        let Some(slot) = cfg.identity_egress("mc_advertise") else {
             return Ok(None);
         };
 
@@ -667,15 +663,20 @@ enabled = true
             .unwrap()
             .validate()
             .is_err());
-        // Advertising on Meshtastic air.
+        // Advertising on Meshtastic air: with slot ownership inverted this is
+        // dormant, not invalid. The removed slot is exactly the case the old
+        // owner-column rule refused, so validation must succeed and the
+        // scheduler must simply have nothing to send.
         let no_mc_slot = base.replace(
             "name = \"mc\"\nprotocol = \"meshcore\"",
             "name = \"mt\"\nprotocol = \"meshtastic\"",
         ) + "name = \"ok\"\n";
-        assert!(toml::from_str::<Config>(&no_mc_slot)
+        let cfg = toml::from_str::<Config>(&no_mc_slot).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.identity_egress("mc_advertise"), None);
+        assert!(crate::advertise::Advertiser::from_config(&cfg, None)
             .unwrap()
-            .validate()
-            .is_err());
+            .is_none());
         // And a good one, for contrast.
         let good = format!("{base}name = \"rustrepeater bench\"\n");
         toml::from_str::<Config>(&good).unwrap().validate().unwrap();

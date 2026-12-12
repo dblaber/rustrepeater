@@ -1396,9 +1396,9 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
     }
 
     #[tokio::test]
-    async fn a_toggle_the_air_could_not_carry_is_a_400_that_carries_the_text() {
-        // No MeshCore slot in the plan: `validate` refuses an advert with nowhere
-        // to go, and the refusal must still show the text to fix.
+    async fn a_toggle_with_no_carrier_is_dormant_not_a_400() {
+        // No MeshCore slot in the plan: the advert is dormant, not invalid.
+        // This is the shape that used to make removing a slot impossible.
         let mt_only = BASE.replace(
             r#"
 [[slots]]
@@ -1413,31 +1413,19 @@ cr = 5
         );
         let run = Run::new(&mt_only);
         let api = run.api();
-        let before = run.text();
         let (status, v) = post(
             &api,
             Target::McAdvertise,
             r#"{"action":"set","enabled":true,"name":"bench","interval_s":900}"#,
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
-        assert_eq!(v["changed"], json!(true), "the text really did change");
-        assert!(
-            v["error"]
-                .as_str()
-                .unwrap()
-                .contains("no slot has protocol"),
-            "the refusal says why: {}",
-            v["error"]
-        );
-        let new = v["new_toml"].as_str().expect("the text to fix");
-        assert!(new.contains("[mc_advertise]"), "{new}");
-        assert!(
-            !new.contains(PSK_B64),
-            "the refusal is scrubbed too:\n{new}"
-        );
-        assert!(v["diff"].is_string());
-        assert_eq!(run.text(), before, "a refusal leaves the file alone");
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["planned"]["slot"], Value::Null, "{v}");
+        assert_eq!(v["data"]["planned"]["slot_resolved"], Value::Null, "{v}");
+        assert!(v["data"]["written"].is_string(), "{v}");
+        assert!(v["data"]["new_toml"]
+            .as_str()
+            .is_some_and(|t| t.contains("[mc_advertise]")));
     }
 
     #[tokio::test]

@@ -167,13 +167,9 @@ impl Position {
         // MeshCore wants deg×1e6, Meshtastic deg×1e7 — two scales, one source.
         let latlon_e6 = conf.lat_lon_e6();
         let plan = cfg.scan_plan();
-        let slot = match &conf.slot {
-            Some(want) => plan
-                .iter()
-                .position(|s| &s.name == want && s.protocol == "meshtastic"),
-            None => plan.iter().position(|s| s.protocol == "meshtastic"),
-        };
-        let Some(slot) = slot else {
+        // Slot-owned assignment; a removed slot leaves the position dormant
+        // rather than making the file invalid.
+        let Some(slot) = conf.slot_of(cfg) else {
             return Ok(None);
         };
         // The egress is the same resolver every Meshtastic send uses, so a

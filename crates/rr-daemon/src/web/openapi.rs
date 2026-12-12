@@ -545,6 +545,18 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "cycle_ms": {"type": "integer", "description": "One round of the plan: dwells plus switch overhead."},
                     "note": {"type": ["string", "null"]},
                     "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotView"}},
+                    "identity_options": {
+                        "type": "array",
+                        "description": "The identity kinds a slot picker may offer, server-driven so the UI cannot copy a list the validator enforces separately.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "value": {"type": "string", "enum": ["mc_advertise", "nodeinfo", "position"]},
+                                "label": {"type": "string"},
+                                "protocol": {"type": "string", "enum": ["meshcore", "meshtastic"]}
+                            }
+                        }
+                    },
                     "effective": {"$ref": "#/components/schemas/Effective"}}})),
                 "400": {"description": "`base=true` with no `toml`, or text that does not validate",
                         "content": {"application/json": {"schema": error}}}
@@ -1273,7 +1285,12 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "ldro": {"type": ["string", "null"], "enum": ["auto", "on", "off"], "description": "Lower-case on the wire; an accepted value spelled another way (`\"Auto\"`) is answered as a one-line change to the spelling the driver implements."},
                     "dwell_ms": {"type": ["integer", "null"], "description": "Omit it and it is derived: airtime of a 128-byte frame plus headroom."},
                     "radio": {"type": ["string", "null"], "description": "Which radio scans it; omit it for the primary."},
-                    "duty_pct": {"type": ["integer", "null"], "description": "Omit it for `[duty] budget_pct`."}
+                    "duty_pct": {"type": ["integer", "null"], "description": "Omit it for `[duty] budget_pct`."},
+                    "identities": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["mc_advertise", "nodeinfo", "position"]},
+                        "description": "Identity kinds this slot carries. Omit it on a legacy file to keep the old table-owned assignment; `[]` in a slot-owned file explicitly means carries none. `mc_advertise` needs MeshCore air; `nodeinfo` and `position` need Meshtastic air."
+                    }
                 },
                 "required": ["name", "protocol", "freq_hz", "bw_khz", "sf", "cr"]
             },
@@ -1291,6 +1308,11 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "cr": {"type": "integer"},
                     "radio": {"type": ["string", "null"], "description": "Resolved against `[radio] name`, null when there is no file to resolve it from."},
                     "duty_pct": {"type": ["integer", "null"], "description": "Resolved against `[duty] budget_pct`."},
+                    "identities": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["mc_advertise", "nodeinfo", "position"]},
+                        "description": "The identity kinds this slot carries now: the explicit slot list, or the assignment a legacy table-owned key inherited. Empty array means none — never null."
+                    },
                     "draft": {"$ref": "#/components/schemas/SlotDraft"},
                     "effective": {
                         "type": "object",
@@ -1319,7 +1341,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "name": {"type": "string", "description": "The advertised node name."},
                     "type": {"type": "integer", "description": "MeshCore advert type: 2 is a repeater."},
                     "interval_s": {"type": "integer", "description": "Seconds between signed adverts."},
-                    "slot": {"type": ["string", "null"], "description": "The slot the file names; null means the plan's MeshCore egress."},
+                    "slot": {"type": ["string", "null"], "description": "The slot that carries the `mc_advertise` identity (or the legacy slot the table names). Null means no slot carries it: dormant, not an error."},
+                    "slot_resolved": {"type": ["string", "null"], "description": "The same resolved slot name; null means dormant."},
                     "key": {"type": "string", "description": "Path to the ed25519 seed file. It is a path, not a key, so this endpoint may serve it."}
                 }
             },

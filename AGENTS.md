@@ -778,15 +778,23 @@ the component that owns them),
 lucide-react icons, no component kit, no router library
 (twelve routes over the history API, in nav order: `/` `/events` `/snoop` `/scan`
 `/metrics` `/nodes` `/map` `/tx` `/slots` `/identities` `/channels` `/config`).
-**Identity is its own tab** (`/identities`, 2026-12-12): an identity is always
-tied to a slot, so the MeshCore advert (`[mc_advertise]`), the Meshtastic
-nodeinfo (`[nodeinfo]`) and the fixed position (`[position]`) each carry a slot
-picker beside their name/interval editors — repointing a slot is a file write,
-and a stale named slot is resolved instead of refusing the page. `Send now` only
+**Identity assignment is owned by slots** (2026-12-12): the MeshCore advert
+(`[mc_advertise]`), the Meshtastic nodeinfo (`[nodeinfo]`) and the fixed
+position (`[position]`) are global definitions; a slot carries zero or more of
+them in `Slot.identities` (`["nodeinfo", "position"]`, `["mc_advertise"]`, or
+`[]`), protocol-gated by `Config::validate`. `/slots` is therefore the only
+place an assignment is edited — its per-slot toggle chips include a legacy
+file's inherited assignment — and a removed slot simply drops its identities.
+The identity is then **dormant, not invalid**: no dangling `[mc_advertise]
+slot = …` refusal, no "Not applied". Old files keep their table-owned `slot`
+keys working until any slot has an explicit `identities` list, at which point
+the slot lists are authoritative and the old keys are ignored. `GET
+/api/config/effective` resolves `mc_advertise.slot` / `nodeinfo.slot` /
+`position.slot` from `Config::identity_egress`, so an unassigned identity
+answers `slot: null`. `/identities` edits only the definitions and states
+`carried by slot X` read-only (no picker, no slot write); `Send now` only
 queues (`POST /api/advert`) and never claims a transmit. The Overview renders a
-read-only `IdentitySummary` that links back here, and `/slots` shows which
-identity each slot carries and warns — with a **Repoint it on Identity** link —
-when a draft removes or renames a slot a table names. The one non-local asset is
+read-only `IdentitySummary` that links back to the definitions. The one non-local asset is
 the map's basemap: `/map` uses **Leaflet + OpenStreetMap raster tiles**, so the CSP
 in `web/assets.rs` names `https://tile.openstreetmap.org` in `img-src` and the page
 says out loud that the tiles come from there and are OSM's terms. **The same

@@ -125,6 +125,7 @@ mod tests {
             radio: None,
             duty_pct: None,
             role: None,
+            identities: None,
         }
     }
 

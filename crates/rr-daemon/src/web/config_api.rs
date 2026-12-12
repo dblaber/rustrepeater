@@ -530,7 +530,11 @@ pub fn summary(cfg: &Config) -> Value {
             "interval_route_min_s": crate::config::ADVERT_MIN_INTERVAL_S,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
             "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
-            "slot": cfg.mc_advertise.slot,
+            // The egress is the slot that carries this identity kind, not the
+            // table's legacy `slot` key. `null` means no slot carries it — a
+            // dormant identity, not an error.
+            "slot": cfg.identity_slot_name("mc_advertise"),
+            "slot_resolved": cfg.identity_slot_name("mc_advertise"),
             "key": cfg.mc_advertise.key,
         },
         // The Meshtastic twin: the file's text, plus what the daemon derives from
@@ -552,11 +556,8 @@ pub fn summary(cfg: &Config) -> Value {
             "interval_route_min_s": crate::config::NODEINFO_MIN_INTERVAL_S,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
             "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
-            "slot": cfg.nodeinfo.slot,
-            "slot_resolved": cfg
-                .nodeinfo
-                .slot_of(cfg)
-                .map(|i| cfg.scan_plan()[i].name.clone()),
+            "slot": cfg.identity_slot_name("nodeinfo"),
+            "slot_resolved": cfg.identity_slot_name("nodeinfo"),
             "key": cfg.nodeinfo.key,
             // The claim in the published `User` follows `[relay] role`, so one
             // knob decides when we repeat and what peers are told we are.
@@ -597,11 +598,8 @@ pub fn summary(cfg: &Config) -> Value {
             "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
             "precision_bits": cfg.position.precision_bits,
             "precision_min_s": 1u32,
-            "slot": cfg.position.slot,
-            "slot_resolved": cfg
-                .position
-                .slot_of(cfg)
-                .map(|i| cfg.scan_plan()[i].name.clone()),
+            "slot": cfg.identity_slot_name("position"),
+            "slot_resolved": cfg.identity_slot_name("position"),
             "fixed": true,
             "meshcore_note": "a MeshCore advert carries lat/lon inside its signed app_data \
                               and has no altitude field",
