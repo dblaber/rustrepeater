@@ -313,7 +313,7 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
     // with each session's **own** broker, because two airframes may now dial
     // two different hosts.
     for (ses, _, _) in &sessions {
-        let metrics = if cfg.mqtt.metrics_interval_s > 0 {
+        let metrics = if ses.cfg.metrics_interval_s > 0 {
             format!(", {}/metrics", ses.root)
         } else {
             String::new()
@@ -350,7 +350,7 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             frames = frames,
             root = ses.root,
             metrics = metrics,
-            qos = cfg.mqtt.qos,
+            qos = ses.cfg.qos,
             clear = clear,
         );
     }
@@ -424,7 +424,7 @@ pub(crate) fn bus_view_off(mqtt: &Mqtt, cfg: &Config, fabric: bool, air: Air) ->
             .map(|b| format!("{}:{}", b.host, b.port)),
         client_id: Some(mqtt.client_id_for(&cfg.radio.name, fabric, air)),
         topic_root: Some(mqtt.root_for(&cfg.radio.name, fabric, air, cfg)),
-        qos: mqtt.qos,
+        qos: mqtt.qos_for(air),
         // Same rule as `Session::bus_view`: the switch only ever answers for the
         // JSON-rows session, because the firmware envelope has no field for it.
         plaintext: mqtt.plaintext && air == Air::Meshcore,
@@ -501,6 +501,12 @@ impl Publisher {
 struct Session {
     /// Which airframe this session belongs to.
     air: Air,
+    /// The `[mqtt]` table **as this session resolved it**: the four
+    /// per-connection tunables (`qos`, `keepalive_s`, `status_interval_s`,
+    /// `metrics_interval_s`) carry this airframe's slice's values when it named
+    /// them, so every `self.cfg.X` read below is this connection's answer and a
+    /// second session dialling a different broker keeps its own numbers. Every
+    /// other field is the table's, because it is not per-connection.
     cfg: Mqtt,
     root: String,
     client_id: String,
@@ -579,13 +585,23 @@ impl Session {
         } else {
             a.radio.to_string()
         };
+        // The table as **this** session's connection resolved it: the four
+        // per-connection tunables take this airframe's slice's values when it
+        // named them, so `self.cfg.keepalive_s` further down is this socket's
+        // keepalive and not the other protocol's.
+        let mut mqtt = a.mqtt.clone();
+        mqtt.qos = a.mqtt.qos_for(a.air);
+        mqtt.keepalive_s = a.mqtt.keepalive_s_for(a.air);
+        mqtt.status_interval_s = a.mqtt.status_interval_s_for(a.air);
+        mqtt.metrics_interval_s = a.mqtt.metrics_interval_s_for(a.air);
         Ok(Self {
             // `Config::validate` refuses anything but 0 and 1; going through
             // `TryFrom` keeps a hand-built `Mqtt` in a test honest instead of
             // panicking on a QoS 2 that the broker would reject anyway.
-            qos: proto::Qos::try_from(a.mqtt.qos).context("[mqtt] qos")?,
+            qos: proto::Qos::try_from(mqtt.qos)
+                .with_context(|| format!("qos for the {} session", a.air.as_str()))?,
             air: a.air,
-            cfg: a.mqtt.clone(),
+            cfg: mqtt,
             root: a.mqtt.root_for(&radio, a.shared_bus, a.air, a.cfg),
             client_id: a.mqtt.client_id_for(&radio, a.shared_bus, a.air),
             username: a.mqtt.username_for(a.air).map(str::to_string),

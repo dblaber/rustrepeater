@@ -2717,7 +2717,8 @@ the shared broker; blanking a slice url is a real edit — it sends `""` and the
 inherits, unlike the top-level field which cannot be cleared from the UI), and
 `MqttPasswordCard` grew a Default/Meshtastic/MeshCore target picker so a secret still gets
 its own card, its own button and its own write — switching target clears the typed fields,
-because a password typed for one broker must never be submittable to another.
+because a password typed for one broker must never be submittable to another. (That
+picker was replaced by one card per protocol on 2026-12-12; see the next paragraph.)
 `examples/config.mqtt-split.toml` is the two-broker template; `docs/mqtt.md` gained the
 *Two brokers* section. Graded offline: `config::tests::an_airframe_can_name_its_own_broker`
 (resolution, shadowing, slice-only `enabled`, the TLS refusal naming the slice's key),
@@ -2726,6 +2727,55 @@ because a password typed for one broker must never be submittable to another.
 ended on its own DISCONNECT), the slice-only bus-view row test, and three route tests
 (slice url write/view/removal, slice password gated + write-only + dead-env removal, slice
 env refusal) — `cargo test --workspace` green.
+
+**A protocol's broker, a protocol's tunables, and a cadence menu that is not a
+validation rule (2026-12-12, operator round: "separate mqtt broker … url, advanced
+settings, password … one field for each protocol, not three" and "I don't see a way to
+set the broadcast name … no need for less than 3 hours").** Four things moved on top of
+the per-airframe broker above, each one a lesson this file already carried in another
+form. **(1) The tunables travel with the protocol they tune.** `[mqtt.<air>]` now
+carries `qos`, `keepalive_s`, `status_interval_s` and `metrics_interval_s` beside
+`url`/`username`/`password`, and `Mqtt::*_for(air)` are the **only** resolvers —
+`Session::new`, the startup banner, `bus_view_off` and `bus_effective` all go through
+them, so a form field and the socket that gets dialed cannot disagree. The top-level
+`[mqtt]` keys stay honoured as **defaults both sessions inherit**, because the deployed
+files say `qos = 1` at the table level and refusing that stops a working daemon at
+startup; the route refuses the eight moved keys **by name** and names the object that
+takes them, which reaches an operator who hand-edits far better than a warning in a log
+nobody reads. Password **shadowing stays per chain**: a slice with a credential resolves
+its own chain alone, because a password typed for broker A must never be offered to B.
+The dashboard is two `.mqtt-air` cards — each with its own URL, credential card, tree,
+live strip and a collapsed **Advanced** — plus one `Defaults both inherit` disclosure:
+**exactly two URL inputs on the page, no third shared one**, and `MqttPasswordCard`
+lost its target picker because a secret that needs its own button also needs its own
+protocol. **(2) A picker's minimum is not the route's floor, and both are now served.**
+`interval_min_s` is `config::BROADCAST_MIN_PICKER_S` (3 h) for all three broadcast
+tables — the operator's ask — while each route still accepts from its own validation
+floor, now served as **`interval_route_min_s`** (60 s / 3600 s / 1 s) so the picker's
+typed field validates against *that*. Neither number may replace the other: the bench
+advertises every 900 s, so a picker rule promoted to a validation rule would refuse a
+working file at startup, and a typed field keyed to 3 h would grey out Write over the
+daemon's own working number — the dead-button failure the operator has now reported
+twice. A file faster than the menu is not an error to fix, so the note says
+`File says 15 m — faster than this picker.` and no preset lights. **(3) The name is
+editable where the schedule is.** `nodeinfo names` and `advert name` are closed
+disclosures beside the interval pickers, seeded from the file when they open, posting
+`{long_name, short_name}` and `{name}` to the routes that already existed — the feature
+was there and the control was not, exactly the `MqttPasswordCard` story one round
+earlier. MeshCore's Curve25519 `public_key` is served on both identity halves and prints
+beside the node id like Meshtastic's; no key, no row. **(4) The copy sweep's one
+non-UI string:** the RX-only sentence the operator asked to shorten lives in
+`config_api::default_channel_view`, and its two notes are asserted **together** because
+their difference is the fact (Meshtastic's published PSK is tried on *any* unclaimed
+hash, MeshCore's answers *one*), so shortening them keeps that contrast. Copy-lint is at
+**footers 0, long strings 10** (from 37 at the audit's start); remaining hits are regex
+false positives on `=== "meshtastic"` expressions. Graded on a `backend = "sim"` run
+over CDP: both Advanced sections, `keepalive_s` written into one protocol's slice, a
+broker password absent from every response and the DOM, both name writes verified in the
+file, a preset click writing 21600, a typed 3600 under the menu accepted,
+`closedDetailsPainting: []`, no overflow at 360 px, and the shipped bundle carrying the
+new strings and none of the deleted ones. `cargo test --workspace` **901 green**, clippy
+`-D warnings` clean. Long form: *Two brokers, and a copy sweep* in `docs/TODO.md`.
 
 ## The operator round of 2026-11-29 (five features)
 

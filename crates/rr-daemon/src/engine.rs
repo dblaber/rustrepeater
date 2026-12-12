@@ -3852,12 +3852,14 @@ fn push_identity_with(
                     .display()
                     .to_string(),
             ),
-            // An advert is not channel-encrypted and MeshCore has no on-air
-            // public-key field in the header the way Meshtastic's `User` does,
-            // so both stay absent: the node id already is the key prefix.
+            // An advert is not channel-encrypted, so there is no channel row;
+            // the key is on air. `Mesh::onRecvPacket` reads `pubkey | ts | sig |
+            // data` (`Mesh.cpp:404`), so every peer already holds these bytes and
+            // serving them discloses nothing — and they are what `node_id` is
+            // the prefix *of*, which is the check an operator can actually use.
             channel: None,
             channel_hash: None,
-            public_key: None,
+            public_key: Some(hex(&adv.pubkey())),
         },
         None => server::IdentitySide {
             enabled: cfg.mc_advertise.enabled,
@@ -8549,6 +8551,42 @@ path = "{state_s}"
         assert!(
             id.meshcore.node_id.is_some(),
             "the node id a peer resolves our path byte to"
+        );
+        // **The MeshCore public key is served, and it is the one on air.** An
+        // advert *begins* with these bytes (`pubkey | ts | signature | data`,
+        // `Mesh.cpp:404`), so this is not a disclosure — it is a cross-check the
+        // operator can act on: `node_id` is the key's leading 3 bytes
+        // (`Identity::copyHashTo`, fact 19/29), and grading the served key
+        // against the frame a peer actually received is what proves the view
+        // describes this run's identity rather than some other key file.
+        let pk = id
+            .meshcore
+            .public_key
+            .clone()
+            .expect("an armed MeshCore identity answers the public key its adverts sign with");
+        let aired_advert = air
+            .aired(0)
+            .into_iter()
+            .find(|f| {
+                rr_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+            })
+            .expect("the run's advert, which the `aired` check above already found");
+        let frame = rr_meshcore::Frame::parse(&aired_advert).expect("a MeshCore frame");
+        let payload = frame.payload;
+        assert_eq!(
+            pk,
+            payload[..32]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "the key the API answers is not the key the advert carried"
+        );
+        assert_eq!(
+            &pk[..6],
+            id.meshcore.node_id.as_deref().expect("a node id"),
+            "the node id is the public key's leading bytes, so the two views \
+             cannot disagree about who this radio is"
         );
         assert!(
             id.meshcore.key.is_some(),

@@ -535,18 +535,37 @@ pub struct MqttBroker {
     /// the same wins-when-set / falls-back-when-unset chain
     /// [`Mqtt::password_env`] has.
     pub password_env: Option<String>,
+    /// This airframe's QoS, overriding [`Mqtt::qos`] for its session alone. Each
+    /// airframe is its own connection, so a broker that tolerates PUBACKs for one
+    /// protocol and not the other is expressible — and `qos` is a per-publish
+    /// field, which makes it the one key here that has no reason to be shared.
+    pub qos: Option<u8>,
+    /// This airframe's CONNECT keepalive in seconds, overriding
+    /// [`Mqtt::keepalive_s`]. It belongs to the connection, so it belongs here:
+    /// a broker behind a NAT that drops one of two idle sockets is fixed by
+    /// moving that session's keepalive, not both.
+    pub keepalive_s: Option<u16>,
+    /// This airframe's `status` re-publish cadence, overriding
+    /// [`Mqtt::status_interval_s`].
+    pub status_interval_s: Option<u64>,
+    /// This airframe's `metrics` cadence, overriding [`Mqtt::metrics_interval_s`].
+    /// `Some(0)` turns that topic off for this session only.
+    pub metrics_interval_s: Option<u64>,
 }
 
 /// Telemetry to an MQTT broker (`[mqtt]`). Off unless `enabled` **and** a url —
 /// the table's own or an airframe's.
 ///
-/// **Each airframe can name its own broker.** `[mqtt.meshtastic] url` and
-/// `[mqtt.meshcore] url` (and their `username`/`password`/`password_env`)
-/// override the table's for that protocol's session alone, so one protocol can
-/// publish to a LAN gateway while the other publishes to a different host —
-/// the two sessions are separate connections with separate credentials
-/// ([`MqttBroker`]). With no slice url, both airframes share `[mqtt] url`
-/// exactly as before.
+/// **Each airframe names its own broker.** `[mqtt.meshtastic]` and
+/// `[mqtt.meshcore]` each carry a `url`, a credential and the four tunables
+/// (`qos`, `keepalive_s`, `status_interval_s`, `metrics_interval_s`), and those
+/// override the table's for that protocol's session alone — the two sessions are
+/// separate connections with separate credentials ([`MqttBroker`]). The table's
+/// own `url`/`username`/`password`/`password_env`/`qos`/`keepalive_s`/
+/// `status_interval_s`/`metrics_interval_s` are therefore the **defaults** an
+/// airframe inherits when its slice says nothing: still honoured, still what a
+/// one-broker file needs, but no longer where a page writes. With no slice
+/// values, both airframes share the table exactly as before.
 ///
 /// The publisher is a **reader**, exactly like the HTTP API: it walks the same
 /// `server::Shared` views `rr-cli ctl` reads and never touches the radio. That
@@ -1241,6 +1260,44 @@ impl Mqtt {
         })
     }
 
+    /// The slice one airframe's session reads its broker and tunables from.
+    /// `POST /api/config/mqtt` writes here, and the editor reads here.
+    pub fn broker_slice(&self, air: Air) -> &MqttBroker {
+        match air {
+            Air::Meshtastic => &self.meshtastic.broker,
+            Air::Meshcore => &self.meshcore.broker,
+        }
+    }
+
+    /// This airframe's QoS: its slice's when named, the table's otherwise. Every
+    /// publish of that session carries it, so it is the file's answer for that
+    /// connection alone — never a value one protocol borrows from the other.
+    pub fn qos_for(&self, air: Air) -> u8 {
+        self.broker_slice(air).qos.unwrap_or(self.qos)
+    }
+
+    /// This airframe's CONNECT keepalive in seconds.
+    pub fn keepalive_s_for(&self, air: Air) -> u16 {
+        self.broker_slice(air)
+            .keepalive_s
+            .unwrap_or(self.keepalive_s)
+    }
+
+    /// This airframe's retained-`status` re-publish cadence in seconds.
+    pub fn status_interval_s_for(&self, air: Air) -> u64 {
+        self.broker_slice(air)
+            .status_interval_s
+            .unwrap_or(self.status_interval_s)
+    }
+
+    /// This airframe's `metrics` cadence in seconds; `0` turns that topic off for
+    /// that session only.
+    pub fn metrics_interval_s_for(&self, air: Air) -> u64 {
+        self.broker_slice(air)
+            .metrics_interval_s
+            .unwrap_or(self.metrics_interval_s)
+    }
+
     /// This airframe's stored broker password, for the write-only
     /// `{set, len}` answer — never the value.
     pub fn air_password(&self, air: Air) -> Option<&str> {
@@ -1295,11 +1352,27 @@ impl Mqtt {
 /// one advert, nodeinfo or position every twelve hours. Chosen because these are
 /// identity payloads, not traffic — a repeater that names itself twice a day is
 /// findable, and the airtime a fast cadence costs is paid by every node on the
-/// channel. Each table's own floor (`ADVERT_MIN_INTERVAL_S`, `NODEINFO_MIN_INTERVAL_S`,
-/// `POSITION_STATIONARY_FLOOR_S`) still refuses anything faster than the protocol
-/// can use, and `POST /api/config/{adverts,nodeinfo,position}` will write any
-/// value at or above its floor.
+/// channel. Each table's own floor still applies — `ADVERT_MIN_INTERVAL_S` and
+/// `NODEINFO_MIN_INTERVAL_S` refuse anything faster, a position below
+/// `POSITION_STATIONARY_FLOOR_S` is raised on air — and
+/// `POST /api/config/{adverts,nodeinfo,position}` will write any value at or
+/// above its floor. The fastest value the dashboard offers is
+/// [`BROADCAST_MIN_PICKER_S`].
 pub const BROADCAST_DEFAULT_INTERVAL_S: u64 = 12 * 3600;
+
+/// The fastest cadence the **dashboard** offers for any of the three identity
+/// tables: three hours — the operator's rule, "default 12 hours, but allowing as
+/// soon as 3 hours for both". This is a picker floor, **not** a config floor: a
+/// file may still hold a shorter value and the daemon honours it, because
+/// proving an advert on air needs minutes, not hours — the bench's own
+/// `[mc_advertise] interval_s = 900` is exactly that, and a picker rule must
+/// never make a working file fail to start. The routes keep their own, lower
+/// floors beside this one: [`ADVERT_MIN_INTERVAL_S`] (60 s),
+/// [`NODEINFO_MIN_INTERVAL_S`] (1 h), and `[position]`'s 1 s (a value below
+/// [`POSITION_STATIONARY_FLOOR_S`] is legal to write and lifted to it on air).
+/// `config_api::summary` serves `BROADCAST_MIN_PICKER_S.max(<table's floor>)`
+/// as `interval_min_s`, so the picker never offers a value a route refuses.
+pub const BROADCAST_MIN_PICKER_S: u64 = 3 * 3600;
 
 /// The slowest cadence `POST /api/config/{adverts,nodeinfo,position}` will write.
 /// `interval_s` is turned into an `Instant` offset and a wall-clock epoch for
@@ -1341,9 +1414,10 @@ pub struct NodeInfo {
     pub short_name: Option<String>,
     /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`]
     /// (12 h); floor [`NODEINFO_MIN_INTERVAL_S`] (1 h), enforced by
-    /// [`Config::validate`] and by `POST /api/config/nodeinfo`. This is the
-    /// payload that makes us visible, so a chatty value is self-inflicted
-    /// congestion, not coverage.
+    /// [`Config::validate`] and by `POST /api/config/nodeinfo` — the dashboard
+    /// offers nothing faster than [`BROADCAST_MIN_PICKER_S`], but a file may
+    /// still carry less. This is the payload that makes us visible, so a chatty
+    /// value is self-inflicted congestion, not coverage.
     pub interval_s: u64,
     /// Slot to send on. Defaults to the first Meshtastic slot in the plan.
     pub slot: Option<String>,
@@ -1368,7 +1442,8 @@ impl Default for NodeInfo {
 /// identity announcement, it is channel filler: a signed nodeinfo is ~130 bytes,
 /// about a second of SF11/250 air each time, and a node that re-announces its
 /// name every minute is a denial of service on the net it claims to serve. The
-/// GUI can set anything down here; it cannot set anything below it.
+/// dashboard offers nothing faster than [`BROADCAST_MIN_PICKER_S`]; this is the
+/// floor a hand-written file and `POST /api/config/nodeinfo` still honour.
 pub const NODEINFO_MIN_INTERVAL_S: u64 = 3600;
 
 impl NodeInfo {
@@ -1484,9 +1559,12 @@ pub struct FixedPosition {
     pub alt_m: Option<i32>,
     /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`]
     /// (12 h), above firmware's stationary raise of 21 960 s (`Default.h:26-28`),
-    /// so the file's number is what goes on air. Floor is
-    /// [`POSITION_STATIONARY_FLOOR_S`], enforced by [`Config::validate`] and by
-    /// `POST /api/config/position`; below it receivers dedup the frame away.
+    /// so the file's number is what goes on air. A value below
+    /// [`POSITION_STATIONARY_FLOOR_S`] is **not** refused — firmware lifts it on
+    /// air (`PositionModule.cpp:589-598`, and [`Self::effective_interval_s`]),
+    /// so [`Config::validate`] and `POST /api/config/position` accept from 1 s
+    /// and the dashboard offers nothing faster than
+    /// [`BROADCAST_MIN_PICKER_S`].
     pub interval_s: u64,
     /// Bits of coordinate precision to keep; 32 is exact, 15 the public-channel
     /// cap, 0 means send nothing.
@@ -1805,8 +1883,10 @@ pub struct McAdvertise {
     #[serde(rename = "type")]
     pub adv_type: String,
     /// Seconds between adverts. Default [`BROADCAST_DEFAULT_INTERVAL_S`] (12 h);
-    /// floor [`ADVERT_MIN_INTERVAL_S`]. MeshCore's own client default is 7200, but
-    /// this is a repeater, which has no reason to name itself that often.
+    /// floor [`ADVERT_MIN_INTERVAL_S`], while the dashboard offers nothing
+    /// faster than [`BROADCAST_MIN_PICKER_S`]. MeshCore's own client default is
+    /// 7200, but this is a repeater, which has no reason to name itself that
+    /// often.
     pub interval_s: u64,
     /// Seed file holding the 32-byte identity seed; created with mode 0600 when
     /// missing. Default: `mc-identity.key` beside the state file, or in the
@@ -1833,7 +1913,9 @@ impl Default for McAdvertise {
 /// The floor for `[mc_advertise] interval_s`. One advert is ~120 B — ~0.76 s of
 /// MeshCore SF7/62.5k air — so a minute is already the aggressive end, and
 /// anything below it reads as a misconfigured value rather than an intent. The
-/// web toggle quotes this number instead of carrying its own copy.
+/// dashboard offers nothing faster than [`BROADCAST_MIN_PICKER_S`]; this is the
+/// floor a hand-written file and `POST /api/config/adverts` still honour, which
+/// is what keeps a bench proving an advert on air in minutes a working config.
 pub const ADVERT_MIN_INTERVAL_S: u64 = 60;
 
 impl McAdvertise {
@@ -3998,14 +4080,24 @@ impl Config {
                     self.mqtt.broker_for(air)?;
                 }
             }
-            if !matches!(self.mqtt.qos, 0 | 1) {
-                anyhow::bail!(
-                    "[mqtt] qos {} is not supported — this publisher sends at 0 (fire and \
-                     forget) or 1 (PUBACK); QoS 2 needs the four-way handshake, and quietly \
-                     publishing at 1 while claiming 2 would be a weaker guarantee than the \
-                     one configured",
-                    self.mqtt.qos
-                );
+            // QoS is carried by every publish of one connection, so a slice may
+            // state its own. Every value the file states is refused at 2 — the
+            // table's and each airframe's — rather than published at 1.
+            let mut declared: Vec<(String, u8)> = vec![("[mqtt]".to_string(), self.mqtt.qos)];
+            for air in Air::ALL {
+                if let Some(q) = self.mqtt.broker_slice(air).qos {
+                    declared.push((format!("[mqtt.{}]", air.as_str()), q));
+                }
+            }
+            for (key, qos) in declared {
+                if !matches!(qos, 0 | 1) {
+                    anyhow::bail!(
+                        "{key} qos {qos} is not supported — this publisher sends at 0 (fire and \
+                         forget) or 1 (PUBACK); QoS 2 needs the four-way handshake, and quietly \
+                         publishing at 1 while claiming 2 would be a weaker guarantee than the \
+                         one configured",
+                    );
+                }
             }
             // The bus shape is derived from the airframe, not stated: the file
             // has no `format` key any more, and a file that still carries one
@@ -4088,6 +4180,18 @@ impl Config {
                     "[mqtt] status_interval_s must be > 0 (that topic is retained, so it has \
                      to be refreshed on a timer; 30 s is the default)"
                 );
+            }
+            // A slice's cadence is the same rule for one session: the row is
+            // retained, so a zero would leave a stale document under a topic this
+            // run owns.
+            for air in Air::ALL {
+                if self.mqtt.broker_slice(air).status_interval_s == Some(0) {
+                    anyhow::bail!(
+                        "[mqtt.{}] status_interval_s must be > 0 (that topic is retained, so it \
+                         has to be refreshed on a timer; 30 s is the default)",
+                        air.as_str()
+                    );
+                }
             }
         }
         let radios = self.radios();
@@ -4207,6 +4311,38 @@ cr = 5
             file.mc_advertise.interval_s, 7200,
             "the file outranks the default"
         );
+    }
+
+    /// The picker's floor is a third number, on purpose: the dashboard offers
+    /// nothing faster than three hours, while each route keeps its own lower
+    /// floor — the bench's 900 s advert cadence must still load, so a picker
+    /// rule can never become a validation rule. Pinned as the relations that
+    /// make the split work, not as the numbers alone: `summary` serves
+    /// `BROADCAST_MIN_PICKER_S.max(<floor>)`, and that is only honest while the
+    /// picker sits between the floors and the default. The relations are
+    /// `const` blocks — clippy's own shape for an assertion on constants — so a
+    /// constant moving out from under the split fails the build, not just the
+    /// dashboard.
+    #[test]
+    fn the_picker_minimum_sits_between_the_route_floors_and_the_default() {
+        assert_eq!(
+            BROADCAST_MIN_PICKER_S,
+            3 * 3600,
+            "the operator's fastest offer: as soon as 3 hours"
+        );
+        const {
+            // Above every route floor, or the picker would offer a value the
+            // routes refuse and `.max(<floor>)` would be doing the work this
+            // constant owns.
+            assert!(BROADCAST_MIN_PICKER_S > ADVERT_MIN_INTERVAL_S);
+            assert!(BROADCAST_MIN_PICKER_S > NODEINFO_MIN_INTERVAL_S);
+            // Below the default, or "fastest offered" would be slower than a
+            // fresh file arms and the offered range would be empty.
+            assert!(BROADCAST_MIN_PICKER_S < BROADCAST_DEFAULT_INTERVAL_S);
+            // The bench's own cadence lives between the advert floor and the
+            // picker's minimum: legal to write, never offered.
+            assert!(ADVERT_MIN_INTERVAL_S < 900 && 900 < BROADCAST_MIN_PICKER_S);
+        };
     }
 
     fn parse(extra: &str) -> Config {

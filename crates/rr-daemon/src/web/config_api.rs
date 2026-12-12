@@ -515,11 +515,19 @@ pub fn summary(cfg: &Config) -> Value {
             "name": cfg.mc_advertise.name,
             "type": cfg.mc_advertise.adv_type,
             "interval_s": cfg.mc_advertise.interval_s,
-            // The range `POST /api/config/adverts` accepts for this table, served
-            // with it: an editor that hard-codes a floor is an editor that breaks
-            // the day the floor moves, and a picker that offers a refused value
-            // teaches the operator that the button does not work.
-            "interval_min_s": crate::config::ADVERT_MIN_INTERVAL_S,
+            // The picker's range, not the route's: `interval_min_s` is what the
+            // dashboard may offer — `BROADCAST_MIN_PICKER_S`, 3 h, the operator's
+            // "as soon as 3 hours" — while `interval_route_min_s` is what
+            // `POST /api/config/adverts` actually accepts (`ADVERT_MIN_INTERVAL_S`,
+            // 60 s) for a hand-written or scripted body. The bench's own 900 s
+            // advert cadence is exactly that case, and the editor's typed field has
+            // to accept the number the route accepts: a picker rule that refused it
+            // would grey out Write on a file that advertises on air in minutes. The
+            // `.max(<floor>)` keeps the offered minimum honest if a table's floor is
+            // ever raised above the picker's.
+            "interval_min_s": crate::config::BROADCAST_MIN_PICKER_S
+                .max(crate::config::ADVERT_MIN_INTERVAL_S),
+            "interval_route_min_s": crate::config::ADVERT_MIN_INTERVAL_S,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
             "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
             "slot": cfg.mc_advertise.slot,
@@ -536,7 +544,12 @@ pub fn summary(cfg: &Config) -> Value {
             // Whether the name is the table's own or `[device] name` standing in.
             "name_from_device": cfg.nodeinfo.long_name.is_none(),
             "interval_s": cfg.nodeinfo.interval_s,
-            "interval_min_s": crate::config::NODEINFO_MIN_INTERVAL_S,
+            // The same split as `[mc_advertise]`: the picker's 3 h minimum, with
+            // the route's own floor (1 h) served beside it so the typed field
+            // accepts what the route accepts.
+            "interval_min_s": crate::config::BROADCAST_MIN_PICKER_S
+                .max(crate::config::NODEINFO_MIN_INTERVAL_S),
+            "interval_route_min_s": crate::config::NODEINFO_MIN_INTERVAL_S,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
             "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
             "slot": cfg.nodeinfo.slot,
@@ -573,11 +586,13 @@ pub fn summary(cfg: &Config) -> Value {
             // raise (`PositionModule.cpp:589-598`).
             "effective_interval_s": cfg.position.effective_interval_s(),
             "interval_floor_s": crate::config::POSITION_STATIONARY_FLOOR_S,
-            // The route's own range, which is **not** the floor above: a position
-            // below 21 960 s is legal to write and is lifted to it on air, so the
-            // editor's minimum is 1 s and `interval_floor_s` is the number the
-            // value gets raised to. Conflating them would refuse the floor.
-            "interval_min_s": 1u64,
+            // The picker's minimum, which is **not** the floor above: a position
+            // below 21 960 s is legal to write and is lifted to it on air, and
+            // the route still accepts from 1 s — but the dashboard offers nothing
+            // faster than `BROADCAST_MIN_PICKER_S`. Conflating the picker with
+            // either number would refuse the value the daemon handles.
+            "interval_min_s": crate::config::BROADCAST_MIN_PICKER_S.max(1),
+            "interval_route_min_s": 1u64,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
             "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
             "precision_bits": cfg.position.precision_bits,
@@ -698,10 +713,9 @@ fn default_channel_view(cfg: &Config) -> Value {
             // `08` — is the explicit TX row, served in `channels` with
             // `builtin: true`; that row, not this object, is what a caller picks.
             "is_tx_default": false,
-            "note": "the unnamed default channel (hash 02) is tried against any hash no \
-                     configured row covers, but stays RX-only; `LongFast` (PSK #1, hash 08) \
-                     is the explicit public TX row this daemon offers"
-                .to_string(),
+            // One short line: the table's badges already carry RX-only versus a
+            // transmit row, so the note only has to say what the key can open.
+            "note": "Tried on any hash no row covers. Receive only.".to_string(),
         },
         "meshcore": {
             "armed": true,
@@ -720,21 +734,14 @@ fn default_channel_view(cfg: &Config) -> Value {
             // operator's name.
             "is_tx_default": mc_egress_hash == mc_hash,
             "note": if cfg.mc_channels.is_empty() {
-                "tried for one channel hash only (sha256(secret)[0]), and it is the row a \
-                 MeshCore send signs with while the file has no `[[mc_channels]]` entry — see \
-                 the `Public` row in `channels`"
-                    .to_string()
+                "One hash. Signs a MeshCore send while the file has no row.".to_string()
             } else if mc_configured {
                 format!(
-                    "this is a configured `[[mc_channels]]` row, and {} what a MeshCore send \
-                     signs with — `mc_channels[0]` is the egress, which is file order, not a \
-                     setting",
-                    if mc_is_egress { "is" } else { "is not" }
+                    "A file row. {} what a MeshCore send signs with.",
+                    if mc_is_egress { "Is" } else { "Is not" }
                 )
             } else {
-                "tried for one channel hash only (sha256(secret)[0]); the file has its own \
-                 `[[mc_channels]]` rows, and `mc_channels[0]` is what a send signs with"
-                    .to_string()
+                "One hash. The file's own rows are what a send signs with.".to_string()
             },
         },
     })
@@ -803,6 +810,15 @@ pub(crate) fn effective_payload(api: &Api) -> Value {
     data["mqtt_file"] = match (text.as_deref(), file.as_ref()) {
         (Some(text), Some(cfg)) => super::mqtt_api::mqtt_view(text, &cfg.mqtt),
         _ => Value::Null,
+    };
+    // …and the same table **resolved**, per airframe. The two halves disagree
+    // whenever a value sits in `[mqtt]` rather than in a slice, and the bus form
+    // has to seed each protocol's fields with what that protocol will actually
+    // use — a picker showing an empty box for a connection that will run at QoS 1
+    // is the dead-field bug again. `mqtt_file` stays the truth about the text.
+    data["mqtt_effective"] = match file.as_ref() {
+        Some(cfg) => super::mqtt_api::bus_effective(cfg),
+        None => Value::Null,
     };
     // The three identity tables get the same second half, for the same reason:
     // `POST /api/config/{adverts,nodeinfo,position}` writes the **file**, and an
@@ -1439,16 +1455,23 @@ password_env = "RR_MQTT_PW"
             "this file has its own `[[mc_channels]]` row, and that row keeps the egress"
         );
         assert_eq!(m["source"], "meshcore-firmware");
+        // The two notes must keep the airframes' difference in their wording, in
+        // as few words as the card can carry: Meshtastic's published key is tried
+        // on *any* hash no row claims, MeshCore's answers *one* hash, and this
+        // file's own `[[mc_channels]]` row is what a send signs with. Asserted as
+        // the pair, because a note that blurred them would still read fine.
         assert!(
-            m["note"]
-                .as_str()
-                .unwrap()
-                .contains("one channel hash only"),
+            m["note"].as_str().unwrap().contains("One hash")
+                && !m["note"].as_str().unwrap().contains("any hash"),
             "the two airframes differ here, and the page must not blur it: {m}"
         );
         assert!(
-            m["note"].as_str().unwrap().contains("mc_channels[0]"),
-            "a file row owns the egress, and the note says which: {m}"
+            d["note"].as_str().unwrap().contains("any hash"),
+            "Meshtastic's default is the one that is tried on any unclaimed hash: {d}"
+        );
+        assert!(
+            m["note"].as_str().unwrap().contains("file's own rows"),
+            "a file row owns the egress, and the note says so: {m}"
         );
         // The array a client enumerates is the *armed* table: the file's two rows
         // plus the two built-in public TX rows, which no editor can write. Only
@@ -1507,14 +1530,13 @@ password_env = "RR_MQTT_PW"
     fn the_public_longfast_tx_row_is_exposed_and_only_suppressed_by_the_same_channel() {
         let cfg = check(WITH_SECRETS).unwrap().0;
         let v = summary(&cfg);
-        assert!(
-            v["default_channel"]["meshtastic"]["note"]
-                .as_str()
-                .unwrap()
-                .contains("LongFast"),
-            "the RX default says where the explicit public TX row is: {}",
-            v["default_channel"]["meshtastic"]["note"]
+        assert_eq!(
+            v["default_channel"]["meshtastic"]["note"],
+            "Tried on any hash no row covers. Receive only.",
+            "the note is one short line — the RX-only fact is `is_tx_default`, and \
+             the TX row is its own `channels` entry"
         );
+        assert_eq!(v["default_channel"]["meshtastic"]["is_tx_default"], false);
         let rows = v["channels"].as_array().unwrap();
         let lf = rows
             .iter()
@@ -2048,44 +2070,82 @@ cr = 5
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The range an editor builds its minimum and maximum from **is** the range
-    /// the route refuses, for all three tables. A `min_s` the server answers 400
-    /// to is a picker that teaches the operator the button is broken, so this is
-    /// the contract between `summary` and `advert_api::plan`, stated once.
+    /// The served range and the routes' floors are **two different numbers**, and
+    /// the split is the contract: `summary` serves `interval_min_s` as
+    /// `BROADCAST_MIN_PICKER_S` — the fastest cadence the dashboard offers, the
+    /// operator's "as soon as 3 hours" — for all three tables, while each route
+    /// still accepts its own, lower floor for a hand-written or scripted body.
+    /// The bench's own 900 s advert cadence lives below the picker's minimum and
+    /// above the route's floor; if the picker rule ever became a validation rule,
+    /// a working daemon would refuse to start. Both halves are pinned here: the
+    /// served minimum, and a file faster than it still loading. The route-level
+    /// writes (3600 s / 900 s accepted, below-floor refused naming the floor) are
+    /// pinned by `advert_api::tests::an_interval_outside_its_range_is_refused_and_says_the_floor`.
     #[test]
-    fn every_table_publishes_the_range_its_route_takes() {
+    fn every_table_publishes_the_picker_range_while_the_routes_keep_their_floors() {
         let cfg = check(WITH_SECRETS).unwrap().0;
         let v = summary(&cfg);
         let max = crate::config::MAX_INTERVAL_S;
         assert_eq!(v["mc_advertise"]["interval_max_s"], max);
         assert_eq!(v["nodeinfo"]["interval_max_s"], max);
         assert_eq!(v["position"]["interval_max_s"], max);
-        assert_eq!(
-            v["mc_advertise"]["interval_min_s"],
-            crate::config::ADVERT_MIN_INTERVAL_S
-        );
-        assert_eq!(
-            v["nodeinfo"]["interval_min_s"],
-            crate::config::NODEINFO_MIN_INTERVAL_S
-        );
-        // `[position]`'s minimum is **not** its floor on purpose: a stationary
-        // position below 21 960 s is legal to write and is lifted to it on air,
-        // so the editor must not refuse the value the daemon handles. If this
-        // assertion is ever "fixed" to `POSITION_STATIONARY_FLOOR_S`, the route
-        // and the picker start disagreeing about the same number.
-        assert_eq!(v["position"]["interval_min_s"], 1);
-        assert_eq!(
-            v["position"]["interval_floor_s"],
-            crate::config::POSITION_STATIONARY_FLOOR_S,
-            "the floor is still served, as the value a smaller interval rises to"
-        );
         for key in ["mc_advertise", "nodeinfo", "position"] {
+            assert_eq!(
+                v[key]["interval_min_s"],
+                crate::config::BROADCAST_MIN_PICKER_S,
+                "{key} offers the dashboard's 3 h floor, not the route's own"
+            );
+            // And the route's floor beside it, because the editor's typed field
+            // validates against **that**: a file the menu would not offer is still
+            // a file the operator can write back from the same box.
+            assert_eq!(
+                v[key]["interval_route_min_s"],
+                match key {
+                    "mc_advertise" => crate::config::ADVERT_MIN_INTERVAL_S,
+                    "nodeinfo" => crate::config::NODEINFO_MIN_INTERVAL_S,
+                    _ => 1,
+                },
+                "{key} serves the floor its own route refuses under"
+            );
+            assert!(
+                v[key]["interval_route_min_s"].as_u64().unwrap()
+                    <= v[key]["interval_min_s"].as_u64().unwrap(),
+                "{key}: the picker can never offer something the route refuses"
+            );
             assert_eq!(
                 v[key]["interval_default_s"],
                 crate::config::BROADCAST_DEFAULT_INTERVAL_S,
                 "{key} names the twelve-hour default the routes quote"
             );
         }
+        // `[position]` serves the stationary raise beside the picker minimum: a
+        // written value below it is lifted on air, and the route still accepts
+        // from 1 s. The picker is never below a route's floor — that is what the
+        // `.max(<floor>)` in `summary` is for.
+        assert_eq!(
+            v["position"]["interval_floor_s"],
+            crate::config::POSITION_STATIONARY_FLOOR_S,
+            "the floor is still served, as the value a smaller interval rises to"
+        );
+        // The other half of the split: a cadence faster than the picker's minimum
+        // is still a legal file. 900 s is the bench's own advert interval — if
+        // `check` ever refuses it, the deployed daemon does not start.
+        let fast = WITH_SECRETS.replace(
+            "[mc_advertise]\nenabled = true\n",
+            "[mc_advertise]\nenabled = true\ninterval_s = 900\n",
+        );
+        let (fast_cfg, _) = check(&fast).expect("a 900 s advert cadence is still legal");
+        assert_eq!(fast_cfg.mc_advertise.interval_s, 900);
+        let fast_v = summary(&fast_cfg);
+        assert_eq!(
+            fast_v["mc_advertise"]["interval_s"], 900,
+            "the file's own value is served as the armed interval"
+        );
+        assert_eq!(
+            fast_v["mc_advertise"]["interval_min_s"],
+            crate::config::BROADCAST_MIN_PICKER_S,
+            "and the offered minimum does not move because the file holds less"
+        );
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {

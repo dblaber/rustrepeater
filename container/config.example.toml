@@ -199,15 +199,24 @@ live_capacity = 512
 # is not sitting in front of a dashboard can consume it. `docs/mqtt.md` is the
 # topic reference; `tools/mqtt-smoke/run.sh` grades a live broker end to end.
 #
+# **A broker is per protocol.** Each airframe is its own connection, so a protocol
+# that states `url`, `username`, a credential or `qos`/`keepalive_s`/
+# `status_interval_s`/`metrics_interval_s` in its own `[mqtt.meshtastic]` /
+# `[mqtt.meshcore]` table dials with those; anything it leaves out falls back to
+# this table. The config screen writes the per-protocol tables, so a broker url or
+# a password set from a browser lands there and not here. This table stays the
+# shared default a one-broker file has.
+#
 # The seed carries no credential, and it keeps the interlock that stops an
 # un-configured run dialing the broker with none: `password_env` names a variable,
-# and a run with neither that variable nor a stored `[mqtt] password` refuses to
-# publish and says why, rather than connecting anonymously. Set the broker password
-# on the config screen (it lands in the file you copied this into, written 0600, and
-# no endpoint serves it back — and that write removes this line, because a dead
-# variable name would outrank it), or export RR_MQTT_PASSWORD, which wins while it
-# is set. `GET /api/status`'s `mqtt` block says what the bus is doing either way,
-# which is the whole reason that block exists.
+# and a run with neither that variable nor a stored password refuses to publish and
+# says why, rather than connecting anonymously. Set the password on the config
+# screen — it lands in the protocol's own table, written 0600, and no endpoint
+# serves it back — or export RR_MQTT_PASSWORD, which wins while it is set. Note
+# that a protocol's own password **replaces** this line for that protocol alone:
+# set it for both protocols if both are to publish, or export the variable that
+# both fall back to. `GET /api/status`' `mqtt` block answers each protocol's own
+# broker and state, which is the whole reason that block exists.
 [mqtt]
 enabled = true
 

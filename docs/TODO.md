@@ -985,3 +985,78 @@ this bench today. They are deliberately outside the current round's scope.
 **Where these would land:** G1/G3/G4/G8 touch `rr-meshtastic::role`, `config.rs` (new `[relay]`/role keys) and the `engine.rs` dupe/relay path, with sim tests beside `a_relayed_broadcast_strips_want_ack_and_keeps_the_hop_shape`; G2 wants a new next-hop/routing-table module (and a `[state]` or in-memory route store); G5 is one helper in `rr-meshtastic` used by every stamp/comparison; G6 needs the PKI work already priced in `docs/protocol-adherence.md`; G7 is cheap only if an MQTT/downlink injection path is ever added; G9 needs a known/local policy input (the neighbours store is the natural home).
 
 **Not gaps:** the `want_ack` strip on a relayed broadcast and the channel-name resolution landed 2026-12-11 (`e95d24b`); a relayed broadcast no longer asks for an ACK, and a published-default hearing now names `LongFast`, not `0x08`.
+
+## Two brokers, and a copy sweep — 2026-12-12 (operator round)
+
+Asked: *"separate mqtt broker for meshtastic vs meshcore — url, advanced settings,
+password … one field for each protocol, not three. and qos/advanced inside a collapsed
+menu. also: remove 'Credential: the password stored in the file — never read back. Set
+it in the card above.' snoop: 'Encrypted on channel …'. channels: shorten the RX-only
+sentence. and I don't see a way to set the broadcast name — intervals: no need for less
+than 3 hours, defaults 12 h. remove 'set by this block', 'a type, not a role'. MeshCore
+show the key if available, else remove the row. audit everything and shorten everything:
+I prefer words instead of sentences."*
+
+**A broker is a protocol, and the tunables travel with it.** `[mqtt.meshtastic]` and
+`[mqtt.meshcore]` each carry `url`, `username`, `password` / `password_env`, `qos`,
+`keepalive_s`, `status_interval_s`, `metrics_interval_s` (and their `[.<air>.air]`
+sub-table keeps `topic_root` / `client_id`). The top-level `[mqtt]` keys stay honoured
+as **defaults both sessions inherit** — the deployed files say `qos = 1` at the table
+level, and refusing that would stop a working daemon at startup — but the route refuses
+the eight moved keys **by name** and names the object that takes them, so the API has
+one spelling and a hand-edit learns where it belongs in the error, not in a warning
+nobody reads. `*_for(air)` on `Mqtt` are the only resolvers: `Session::new`, the startup
+banner, `bus_view_off` and `bus_effective` all go through them, so a form field and the
+socket that gets dialed cannot disagree. Password **shadowing is per chain**: a slice
+holding a `password` or `password_env` resolves its own chain alone and the table's
+never leaks into it, because a credential typed for broker A must not be offered to B.
+
+**The two brokers are two cards, and each one writes itself.** `/config`'s bus panel is
+`Publish to a broker` + `MeshCore plaintext` (both genuinely one decision for two
+sessions), then `Defaults both inherit` collapsed with the shared values as chips, then
+one `.mqtt-air` section per protocol: its own Broker URL, credential card, tree, live
+strip from `/api/status`, and **Advanced** collapsed over the four tunables. There are
+exactly two URL inputs on the page and no third "shared" one. `MqttPasswordCard` lost
+its Default/Meshtastic/MeshCore target picker — a secret keeps its own card, its own
+button and one key per body.
+
+**The cadence menu is not the route.** `interval_min_s` is what the dashboard may offer
+(3 h, `BROADCAST_MIN_PICKER_S`); the route still accepts from its own floor, and that
+floor is now served as `interval_route_min_s` (60 s / 3600 s / 1 s) so the picker's
+typed field validates against **it**. Both numbers matter: the bench advertises every
+900 s, and a picker rule that became a validation rule would grey out Write over the
+daemon's own working number — the same dead-button failure the operator has now reported
+twice. A file faster than the menu is not an error to fix, so the note says
+`File says 15 m — faster than this picker.` beside `This run is on 6 h.`
+
+**Names are editable where the schedule is.** `nodeinfo names` and `advert name` are
+closed disclosures beside the interval pickers, seeded from the file when they open; a
+Meshtastic write posts `{long_name, short_name}`, a MeshCore one posts `{name}`, and
+client-side rules mirror the route's (31 / 24 / 4 bytes, MeshCore's banned `[] \ : , ? *`)
+so the button explains a refusal before the server answers. MeshCore's Curve25519
+`public_key` is now served on both identity halves and prints beside the node id like
+Meshtastic's; when a daemon answers none, the row is absent.
+
+**Copy, and the one place a "sentence" was the daemon's.** The RX-only default-key
+sentence the operator asked to shorten lives in `config_api::default_channel_view`, not
+in the page, so shortening it is a Rust change: Meshtastic `Tried on any hash no row
+covers. Receive only.` and MeshCore `One hash. …`. The pair is asserted **together**
+because their difference is the fact — one key is tried on any unclaimed hash, the other
+answers exactly one. Removed outright: the credential-line under the bus fields,
+`set by this block`, ` — a type, not a role`, `carried by the id above`, `blank = the
+shared broker`, `the floor this route refuses`, and the page footers. `/snoop` now says
+`Encrypted on channel LongFast`. Copy-lint: **footers 0, strings over 25 words 10**
+(from 37 at the start of the audit round), and the remaining hits are pre-existing regex
+false positives on `=== "meshtastic"` expressions.
+
+**Graded** on a `backend = "sim"` run against a mosquitto that requires credentials, in
+Chrome for Testing over CDP: the two cards and their served values, both Advanced
+disclosures, `keepalive_s = 40` written into `[mqtt.meshcore]` alone, a Meshtastic broker
+password written and **absent** from every response and the DOM, `Restart daemon` offered
+after a write, `nodeinfo names` moving both fields and `advert name` moving one (file
+verified after each), a preset click writing `interval_s = 21600`, a typed `3600` below
+the menu accepted, `closedDetailsPainting: []` over every disclosure, no horizontal
+overflow at 360 or 1440 px on `/` `/channels` `/snoop` `/config` `/nodes` `/slots`, and
+the shipped bundle carrying the new strings and none of the deleted ones. Rust:
+`cargo test --workspace` **901 green**, `cargo clippy --workspace --all-targets
+-D warnings` clean.

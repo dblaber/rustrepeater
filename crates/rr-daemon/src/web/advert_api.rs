@@ -73,6 +73,8 @@ use super::slots_api::{disk_text, unified_diff};
 use super::Api;
 // `MAX_INTERVAL_S` lives in `config` beside the floors, so the `interval_max_s`
 // this module publishes and the ceiling this route refuses cannot drift apart.
+// `BROADCAST_MIN_PICKER_S` is the dashboard's offered minimum; the floors below
+// are what the routes themselves accept, and `summary` serves the picker's.
 use crate::config::{Config, ADVERT_MIN_INTERVAL_S, MAX_INTERVAL_S, NODEINFO_MIN_INTERVAL_S};
 
 /// Which of the two tables a request is about. Chosen by the route, never by the
@@ -112,6 +114,11 @@ impl Target {
         }
     }
 
+    /// The floor **this route** accepts — not what the dashboard offers.
+    /// `config_api::summary` serves `BROADCAST_MIN_PICKER_S.max(this)` as
+    /// `interval_min_s`, so the picker never offers a value the route refuses,
+    /// while a hand-written or scripted body keeps the lower floor: the bench's
+    /// 900 s advert cadence is below the picker's 3 h and above this 60 s.
     fn min_interval(self) -> u64 {
         match self {
             Self::McAdvertise => ADVERT_MIN_INTERVAL_S,
@@ -1122,6 +1129,7 @@ pub(crate) fn error(status: StatusCode, msg: impl AsRef<str>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BROADCAST_MIN_PICKER_S;
     use crate::server::{IdentitySide, IdentityView, Shared};
     use http_body_util::BodyExt;
     use std::path::PathBuf;
@@ -1539,6 +1547,31 @@ cr = 5
         let (status, v) = post(&api, Target::NodeInfo, r#"{"interval_s":3600}"#).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert!(run.text().contains("interval_s = 3600"), "{}", run.text());
+
+        // …and the bench's own cadence: 900 s sits above the route's 60 s floor
+        // and far below the 3 h the dashboard offers, and it writes.
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"set","enabled":true,"interval_s":900,"name":"bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(run.text().contains("interval_s = 900"), "{}", run.text());
+
+        // The two numbers, in one test: `summary` serves the picker's minimum
+        // (`BROADCAST_MIN_PICKER_S`, 3 h) for all three tables, while the routes
+        // above still take their own, lower floors (60 s / 1 h / 1 s). One
+        // number for both would either offer the operator a cadence the identity
+        // rules exist to prevent, or refuse the file that proves an advert on
+        // air in minutes.
+        let served = summary(&api.running);
+        for table in ["mc_advertise", "nodeinfo", "position"] {
+            assert_eq!(
+                served[table]["interval_min_s"], BROADCAST_MIN_PICKER_S,
+                "{table} serves the picker's minimum, not the route's floor"
+            );
+        }
     }
 
     #[tokio::test]

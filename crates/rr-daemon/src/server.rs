@@ -1927,10 +1927,17 @@ pub struct IdentitySide {
     /// been served — and without it an operator cannot tell the default file
     /// from the one they set.
     pub key: Option<String>,
-    /// Meshtastic only: the hex Curve25519 public key this node signs with. It
-    /// is on air inside every `User` we send, so serving it discloses nothing;
-    /// it is what `node_id` is derived from, which is the check that matters
-    /// when a node id in a peer's list has to be traced to a key file.
+    /// The hex public key this node signs its identity frames with, when this run
+    /// has the key open. Both airframes answer it, for the same reason: the bytes
+    /// are already on air. Meshtastic puts the key in the `User` of every nodeinfo
+    /// it sends; MeshCore puts it at the front of every advert's payload
+    /// (`pubkey | ts | signature | data`, `Mesh.cpp:404`). So serving it discloses
+    /// nothing a peer does not already hold, and it is what `node_id` is derived
+    /// from — the node number is `crc32(pubkey)` on Meshtastic and the key's
+    /// leading bytes on MeshCore — which is the check that matters when a node id
+    /// in a peer's list has to be traced back to a key file. Absent when the table
+    /// is not armed or the key file does not exist yet: no key opened, so no key
+    /// to report — never a recomputed or invented one.
     pub public_key: Option<String>,
 }
 

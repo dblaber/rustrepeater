@@ -456,7 +456,7 @@ advert). Each is a `server::IdentitySide`:
 | `role` | the Meshtastic `DeviceConfig.Role` number the published `User` carries, derived from `[relay] role`, and answered armed or not. MeshCore adverts have no roles, so that side answers `null` rather than inventing one |
 | `channel`, `channel_hash` | Meshtastic only: the row the identity travels in and the hash its header carries. A MeshCore advert has no channel row, so both are `null`; an unarmed Meshtastic side knows the row's name and not its hash, because the hash comes from the key it did not open |
 | `key` | the identity key's **path**, never its contents — which file this node's name comes from. A path is not a secret, it is answered whether or not a scheduler was armed, and without it an operator cannot tell the default file from the one they set |
-| `public_key` | Meshtastic only, and only when a scheduler was armed: the hex Curve25519 key we sign with. It is inside every `User` we send, so serving it discloses nothing; it is what `node_id` is derived from, which is the check that matters when a node in someone's list has to be traced to a key file |
+| `public_key` | the hex public half of the identity key, and only when a scheduler was armed. Meshtastic: the Curve25519 key we sign with, the one `node_id` is derived from. MeshCore: the Ed25519 key in front of every advert, whose **first three bytes are the node id** and whose first byte is the flood-path stamp (`identity.public_key()`). Both are inside every frame this node sends, so serving one discloses nothing; it is what `node_id` is derived from, which is the check that matters when a node in someone's list has to be traced to a key file. Absent (not empty) when nothing is armed |
 
 Every field above `enabled`, `armed`, `interval_s` and `sent` is an `Option`, and
 that is the point: a table that is off, or a per-radio config with no slot on that
@@ -700,14 +700,22 @@ write is a file write: a page that re-read the armed table after posting a new
 cadence would show the operator the number they started with, which reads as a dead
 button rather than as a pending change. Each `_file` key is `null` when this run has
 no config file or the file no longer parses.
-Each of the three also carries the range its route accepts, as `interval_min_s`,
-`interval_max_s`
-and `interval_default_s`: an editor that hard-codes a floor is an editor that
-breaks the day the floor moves, and a picker that offers a refused value teaches
-the operator that the button does not work. For `[position]` those numbers are
-deliberately **not** the stationary floor — `interval_min_s` is `1` because the
-route accepts any value and lifts a stationary one to `POSITION_STATIONARY_FLOOR_S`
-on air, and `interval_floor_s` (21 960 s) is the number it is lifted to, beside
+Each of the three also carries the range an editor may offer, as `interval_min_s`,
+`interval_max_s` and `interval_default_s`, plus **`interval_route_min_s`**: an editor
+that hard-codes a floor is an editor that breaks the day the floor moves, and a picker
+that offers a refused value teaches the operator that the button does not work.
+**`interval_min_s` is the dashboard's minimum, not the route's floor**: it is
+`BROADCAST_MIN_PICKER_S` (3 hours, or the table's own floor when that is slower), while
+the write still accepts anything at or above its validation floor — and that floor is
+served beside it as `interval_route_min_s` (`ADVERT_MIN_INTERVAL_S` 60 s,
+`NODEINFO_MIN_INTERVAL_S` 1 hour, `1` for a position) so the editor's typed field
+validates against what the route takes. The bench advertises every 900 s: a picker rule
+must never make that file fail to start, and a typed field keyed to the picker's 3 h
+would grey out Write over the daemon's own working number. A file that already says
+something faster is not refused; the picker prints it and says the menu is narrower.
+For `[position]` none of these is the stationary floor — the route accepts from `1` s
+and lifts a stationary value to `POSITION_STATIONARY_FLOOR_S` on air, so
+`interval_floor_s` (21 960 s) is the number it is lifted to, beside
 `effective_interval_s`, the value that actually goes out. Conflating the two
 would make the editor refuse the floor itself.
 `effective.nodeinfo` adds what the
@@ -1019,11 +1027,16 @@ whenever the file names no `[[mc_channels]]` entry, and the matching
 {"armed":true,
  "meshtastic":{"armed":true,"builtin":true,"name":"default #1","hash":"02",
    "psk_index":1,"bytes":16,"source":"meshtastic-firmware",
-   "is_tx_default":false,"note":"the unnamed default channel (hash 02) stays RX-only; `LongFast` is the explicit public TX row …"},
+   "is_tx_default":false,"note":"Tried on any hash no row covers. Receive only."},
  "meshcore":{"armed":true,"builtin":true,"name":"Public","hash":"11",
    "bytes":16,"source":"meshcore-firmware",
-   "is_tx_default":true,"note":"tried for one channel hash only (sha256(secret)[0]), and it is the row a MeshCore send signs with while the file has no [[mc_channels]] entry …"}}
+   "is_tx_default":true,"note":"One hash. Signs a MeshCore send while the file has no row."}}
 ```
+
+`note` is **one short line**, because the dashboard prints it in a table column: the
+facts it used to spell out are fields (`is_tx_default`, `hash`, `builtin`) or the
+bullets below, and a card that reprints them in prose is what the operator asked to
+have removed.
 
 These are the keys that ship **in the firmware itself** — Meshtastic's short PSK
 #1 and MeshCore's `Public` group secret, both printed in their own project's
@@ -1227,36 +1240,52 @@ and a Meshtastic one must carry a fresh packet id or a peer's dupe cache eats it
 ### The message bus — `[mqtt]`
 
 ```sh
-curl -s localhost:8080/api/config/effective | jq '.data.mqtt_file'
-# The Meshtastic slice only — the two sessions' per-airframe keys live here:
+curl -s localhost:8080/api/config/effective | jq '.data | {mqtt_file, mqtt_effective}'
+# One protocol's topics:
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
      -d '{"meshtastic":{"topic_root":"msh/US/NY"}}' | jq '.data | {changed, restart_required, diff, note}'
-# MeshCore on a broker of its own — the slice names its own url, and falls back
-# to the shared `[mqtt] url` when it sends `{"meshcore":{"url":""}}`:
+# MeshCore on a broker of its own, at its own QoS on its own timers — and `{"meshcore":{"url":""}}`
+# gives it back the shared `[mqtt] url`:
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
-     -d '{"meshcore":{"url":"mqtt://mc-broker:1884"}}' | jq '.data.effective.meshcore.broker'
+     -d '{"meshcore":{"url":"mqtt://mc-broker:1884","qos":1,"metrics_interval_s":0}}' \
+     | jq '.data.effective.meshcore | {broker, qos, metrics_interval_s}'
+# A broker key at the top level is refused by name, with the object it moved to:
+curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
+     -d '{"url":"mqtt://127.0.0.1:1883"}' | jq -r '.error'
 ```
 
-The shared keys move here — `enabled`, `url`, `username`, `password`,
-`password_env`, `plaintext` (the MeshCore rows only: firmware's envelope has no
-field for decoded text), `qos`, `keepalive_s`, `status_interval_s`,
-`metrics_interval_s` — and the bus is **per airframe**, so `topic_root`,
-`client_id`, plus Meshtastic's own `encryption` and `gateway_id`, move inside the
-`meshtastic` and `meshcore` objects. A top-level `topic_root` or `client_id` is a
-`400` that names the two slices. There is no `format` key any more: the bus shape
-follows the airframe, and a body that still names it is refused with the fix.
+**A broker is a protocol.** Each airframe is its own MQTT connection, so the keys
+that describe a connection — `url`, `username`, `password`, `password_env`,
+`qos`, `keepalive_s`, `status_interval_s`, `metrics_interval_s` — live inside the
+`"meshtastic"` and `"meshcore"` objects and are written to `[mqtt.meshtastic]` /
+`[mqtt.meshcore]`. So is the per-airframe shape: `topic_root`, `client_id`, plus
+Meshtastic's own `encryption` and `gateway_id`. **The top level of the body keeps
+`enabled` and `plaintext`** (the first starts both sessions, the second decides
+whether a MeshCore row carries decoded text — neither is about how a socket is
+dialed), and naming one of the eight moved keys there is a `400` that names the
+object it belongs in. The file still *honours* them at the top level as the
+defaults both protocols inherit, so an existing one-broker file needs no edit;
+this route simply never writes them, which is why the refusal is where the rule
+lives. A top-level `topic_root`, `client_id` or `format` is refused the same way.
+There is no `format` key at all: the bus shape follows the airframe.
 
-**A slice may name its own broker.** `url`, `username`, `password` and
-`password_env` inside `"meshtastic"`/`"meshcore"` override `[mqtt]`'s for that
-protocol's session alone, with the same normalization and refusals as the
-table's — a bare `host` becomes `mqtt://host:1883`, TLS and credentials-in-the-
-authority are refused, and the refusal names the key it read
-(`[mqtt.meshcore] url …`). The credential rule is **shadowing**: a slice holding
-a `password` or a `password_env` resolves its own chain alone, and the table's
-pair never reaches that session; `url` and `username` fall back field by field.
-`enabled = true` needs a broker *somewhere*, not everywhere — a file naming only
-one slice's url is a coherent file, and the other airframe's `effective` row
-answers `broker: null` with a note saying so.
+**A protocol's own slice wins for that session alone**, with the same
+normalization and refusals as the table's — a bare `host` becomes
+`mqtt://host:1883`, TLS and credentials-in-the-authority are refused, and the
+refusal names the key it read (`[mqtt.meshcore] url …`). The fallback is
+per key: `url`, `username` and the four tunables inherit `[mqtt]`'s when the
+slice omits them, resolved by `qos_for` / `keepalive_s_for` /
+`status_interval_s_for` / `metrics_interval_s_for` — the same helpers
+`Session::new` uses, so `mqtt_effective` cannot disagree with the socket that
+gets dialed. The credential is different: **shadowing**. A slice holding a
+`password` or a `password_env` resolves its own chain alone, and the table's pair
+never reaches that session; a slice with neither inherits `[mqtt]`'s chain
+exactly. `enabled = true` needs a broker *somewhere*, not everywhere — a file
+naming only one slice's url is a coherent file, and the other airframe's
+`effective` row simply **omits `broker`** and dials nothing until restart. **No
+answer carries a credential**: which chain a protocol's password comes from is read
+from `mqtt_file`'s own `password` (`{set, len}`) and `password_env` (a name) per
+protocol, and why a run cannot connect is `/api/status`'s `mqtt.<protocol>.last_error`.
 
 **There is no `action`, and a key the body omits is a key the file keeps.** That is
 the whole shape of the route: `password` absent means the file's own password stays
@@ -1294,11 +1323,12 @@ because a mistake here costs an operator the bus with no explanation:
 | --- | --- |
 | `mqtts://`, `ssl://`, `tls://`, `mqtt+tls://` | this build has no TLS, and it will not silently downgrade to plaintext on the way to a broker that wanted TLS |
 | a URL with `user:pass@`, or a URL path | a password in a URL is echoed in the startup line and in any error naming it; a broker address has no path |
-| `qos` other than `0` or `1`, a `format` key, `status_interval_s = 0` | a broker that refuses the CONNECT says nothing useful about why; startup says it instead |
+| a **top-level** `url`, `username`, `password`, `password_env`, `qos`, `keepalive_s`, `status_interval_s` or `metrics_interval_s` | each moved into a protocol's own object; the refusal names the key and both objects, and writes nothing — the file keeps honouring them as inherited defaults, so this is the only place the rule can be taught |
+| `qos` other than `0` or `1` (the table's or a protocol's), a `format` key, `status_interval_s = 0`, a `keepalive_s` over 65 535 | a broker that refuses the CONNECT says nothing useful about why; startup says it instead, and a `400` says it sooner |
+| `encryption` or `gateway_id` inside `"meshcore"` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | empty / `+` / `#` / `$`-prefixed `topic_root` | those are not topic levels — one of them is a wildcard, one is reserved for the broker |
-| `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | a `gateway_id` that is not a node number | it is the last level of every uplink topic; a typo silently drops every frame into a topic nobody subscribes to |
-| a `password_env` — the table's or a slice's — naming a variable that is not in this daemon's environment, with no password stored in that chain | the publisher refuses at startup rather than connecting anonymously; the `400` names both fixes and the chain's keys — export the variable, or set the broker password on the config screen |
+| a `password_env` — the table's or a protocol's — naming a variable that is not in this daemon's environment, with no password stored in that chain | the publisher refuses at startup rather than connecting anonymously; the `400` names both fixes and the chain's keys — export the variable, or set the broker password on the config screen |
 
 **`[web] key_edits` gates a body that carries a broker password**, unlike the two
 identity routes: a non-loopback peer posting `password` gets `403 not_loopback`
