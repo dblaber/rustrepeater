@@ -3083,14 +3083,15 @@ built around, in one line each:
   `/root/Projects/rustrepeater/config` and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
-  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-12 15:44Z:
-  `rustrepeater:local` = `arm64-20261212b` = image `6c57e8921f1e` on fadeface (the
-  dev host calls the same content `c890689c70dd`: `docker save | docker load` gives a
-  different id on each host, so an id never proves a deploy landed), the copy sweep;
-  the previous run is `rustrepeater:arm64-20261212` = `b468cbe787db` and `prev` =
-  `06793cc8b1be`, either one a retag rollback), so a merged change is a *running* change
-  until something older replaces it — check `docker ps` before blaming a restart step
-  that was skipped. **A deploy is verified by the served bundle, not by the tag**: the
+  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-12,
+  the identity-tab split: `rustrepeater:local` = `arm64-20261212d` = image
+  `cfcd44619727` on fadeface — the dev host calls the same content
+  `82449a24daa5`: `docker save | docker load` gives a different id on each host,
+  so an id never proves a deploy landed; the previous run is
+  `rustrepeater:arm64-20261212c` = `c7c85685a8c3` (the `/scan` fold fix, now
+  `prev`), with `b468cbe787db` and `06793cc8b1be` behind it, either a retag
+  rollback), so a merged change is a *running* change until something older
+  replaces it — check `docker ps` before blaming a restart step that was skipped. **A deploy is verified by the served bundle, not by the tag**: the
   `sha256` of `ui/dist/assets/*` and `index.html` equals what
   `curl http://127.0.0.1:8081/assets/<same name>` answers on fadeface (measured equal
   for the JS, the CSS and the HTML), because `local` pointing at a new id proves only
