@@ -3032,7 +3032,11 @@ built around, in one line each:
   `/root/Projects/rustrepeater/config` and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
-  `ssh root@fadeface` work. Still unrun: the `sim` profile, an amd64 image, `rr-spidev`
+  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-12:
+  `rustrepeater:arm64-20261212` = `ccdf10d60b4d`, previous `local` kept as
+  `rustrepeater:prev` for a retag rollback), so a merged change is a *running* change
+  until something older replaces it — check `docker ps` before blaming a restart step
+  that was skipped. Still unrun: the `sim` profile, an amd64 image, `rr-spidev`
   nodes in a container, and a fabric in a container.
 - `crates/rr-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
   airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`
