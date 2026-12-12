@@ -172,7 +172,7 @@ const DIRECT_VS_EVER =
  * id is a claim about a header field, not a proof of who forwarded what.
  */
 const RELAY_NOTE =
-  "Who repeats in front of this antenna — not a route: a byte match says a flood path carried it, not that the matched node forwarded it.";
+  "Who repeats in front of this antenna — not a route: a byte match says a flood path carried the frame, not who forwarded it.";
 
 /* ------------------------------------------------------------------ formatting --- */
 

@@ -335,8 +335,8 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
         return error(
             StatusCode::CONFLICT,
             format!(
-                "this run has no config file to write: {} belongs in a file, so start the daemon \
-                 from one or edit it yourself and use POST /api/config/apply",
+                "this run has no config file to write: {} belongs in one — start the \
+                     daemon from a file, or use POST /api/config/apply",
                 target.label()
             ),
         );
@@ -366,8 +366,8 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
         return error(
             StatusCode::CONFLICT,
             format!(
-                "the config on disk no longer parses, so there is nothing to edit: {e}. Nothing \
-                 was written; fix the file or use POST /api/config/apply to replace it"
+                "the file no longer parses ({e}): fix it by hand, or replace it with \
+                     POST /api/config/apply"
             ),
         );
     }
@@ -419,9 +419,8 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
         if !named {
             return error(
                 StatusCode::BAD_REQUEST,
-                "MeshCore refuses a nameless advert (`onAdvertRecv`), so enabling needs a name: \
-                 send `name` in this request, or put `name` in the file's [mc_advertise] block \
-                 and enable again. Nothing was written.",
+                "MeshCore refuses a nameless advert: send `name`, or put one in \
+                     [mc_advertise]. Nothing was written.",
             );
         }
     }
@@ -718,9 +717,8 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
         let position = field.contains("lat");
         return Err(Refusal::Bad(if position {
             format!(
-                "{field} are not {} keys: a fixed position lives in [position] and is written \
-                 by POST /api/config/position, which is also where this daemon's MeshCore \
-                 advert takes its lat/lon from; the identity tables only name a node",
+                "{field} are not {} keys: a position lives in [position], which POST \
+                     /api/config/position writes",
                 target.label()
             )
         } else {
@@ -754,8 +752,8 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
             // are not producing.
             let why = match target {
                 Target::Position => format!(
-                    "a fixed position below {} s (6 h + one dedup tick) is raised to that \
-                     floor, because every receiver drops a repeated stationary position",
+                    "a fixed position below {} s is raised to that floor: receivers \
+                         drop a repeated stationary position",
                     crate::config::POSITION_STATIONARY_FLOOR_S,
                 ),
                 _ => format!(
@@ -807,8 +805,8 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
         let slot = slot.trim();
         if slot.is_empty() {
             return Err(Refusal::Bad(format!(
-                "an empty \"slot\" is not a slot: omit the field to let {} use the plan's own \
-                 {:#} egress slot",
+                "an empty \"slot\" is not a slot: omit it to let {} use the plan's \
+                     {:#} egress slot",
                 target.label(),
                 target.protocol()
             )));
@@ -924,9 +922,7 @@ fn check_advert_name(raw: &str) -> Result<String, Refusal> {
     let name = raw.trim();
     if name.is_empty() {
         return Err(Refusal::Bad(
-            "an empty advert name is refused by every peer (`onAdvertRecv` rejects a nameless \
-             advert): omit `name` to keep the file's own"
-                .into(),
+            "an empty advert name is refused by every peer: omit `name` to keep the file's".into(),
         ));
     }
     let banned: Vec<String> = name
@@ -936,16 +932,15 @@ fn check_advert_name(raw: &str) -> Result<String, Refusal> {
         .collect();
     if !banned.is_empty() {
         return Err(Refusal::Bad(format!(
-            "MeshCore rejects these characters in a node name: {} (its `isValidName` forbids \
-             `[ ] \\\\ : , ? *`). The advert would go out with them stripped, so the name you \
-             typed would not be the name peers see",
+            "MeshCore's `isValidName` forbids {} in a node name, and the advert would \
+                 go out with them stripped",
             banned.join(" ")
         )));
     }
     if name.len() > rr_meshcore::identity::MAX_NAME_LEN {
         return Err(Refusal::Bad(format!(
-            "a MeshCore advert name is at most {} bytes ({} here): MeshCore truncates the \
-             advertised name at that point, so the rest would be invisible",
+            "a MeshCore advert name is at most {} bytes ({} here): the rest would not \
+                 go out",
             rr_meshcore::identity::MAX_NAME_LEN,
             name.len()
         )));
@@ -959,8 +954,7 @@ fn check_len(raw: &str, max: usize, field: &str) -> Result<String, Refusal> {
     let name = raw.trim();
     if name.is_empty() {
         return Err(Refusal::Bad(format!(
-            "an empty {field} is not a name: omit the field to fall back to the default \
-             (`long_name` is `[device] name`, `short_name` is its first bytes)"
+            "an empty {field} is not a name: omit it to fall back to `[device] name`"
         )));
     }
     if name.len() > max {
@@ -1011,8 +1005,8 @@ fn rewrite(base: &str, target: Target, edits: &[Edit]) -> Result<String, Refusal
         .is_some_and(|item| item.is_inline_table())
     {
         return Err(Refusal::File(format!(
-            "[{table}] is written as an inline table on one line, which this endpoint will not \
-             rewrite: edit the file and use POST /api/config/apply"
+            "[{table}] is an inline table: this route will not rewrite it — edit the \
+                 file or use POST /api/config/apply"
         )));
     }
     for Edit { key, value, .. } in edits {
@@ -1032,8 +1026,8 @@ fn rewrite(base: &str, target: Target, edits: &[Edit]) -> Result<String, Refusal
             }
             _ => {
                 return Err(Refusal::File(format!(
-                    "[{table}] is not a table in this file, so its keys cannot be set: edit the \
-                     file and use POST /api/config/apply"
+                    "[{table}] is not a table in this file: edit the file or use POST \
+                         /api/config/apply"
                 )))
             }
         }
@@ -1072,9 +1066,8 @@ fn action_warnings(target: Target, base: &str, cfg: &Config, edits: &[Edit]) -> 
         // crc32 of the Curve25519 key (`NodeDB::setIDs`), so this is not a
         // cosmetic edit.
         out.push(format!(
-            "a new {} key file is a new identity: the node id is derived from the key itself, so \
-             peers that already met this radio will see a second node, and the old identity's \
-             schedule state no longer applies",
+            "a new {} key file is a new identity: peers will see a second node, and \
+                 the old schedule state no longer applies",
             target.label()
         ));
     }
@@ -1086,8 +1079,7 @@ fn action_warnings(target: Target, base: &str, cfg: &Config, edits: &[Edit]) -> 
             let plan = cfg.scan_plan();
             if plan.iter().all(|s| s.name != want) {
                 out.push(format!(
-                    "slot {want:?} is not in this plan: the schedule will not run until the plan \
-                     has a slot by that name"
+                    "slot {want:?} is not in this plan: the schedule will not run"
                 ));
             }
         }
@@ -1302,7 +1294,7 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         let err = v["error"].as_str().unwrap();
         assert!(err.contains("name"), "{err}");
-        assert!(err.contains("onAdvertRecv"), "{err}");
+        assert!(err.contains("nameless"), "{err}");
         assert_eq!(run.text(), before, "nothing was written");
         assert!(
             !run.text().contains("[mc_advertise]"),

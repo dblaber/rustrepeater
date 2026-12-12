@@ -30,7 +30,9 @@ pub const APPLIES: [&str; 5] = ["protocol", "freq_hz", "bw_khz", "sf", "cr"];
 
 /// Why the derived keys are missing, in the answer itself: a UI that knows the
 /// reason will not "helpfully" re-add them.
-const NOTE: &str = "preamble, sync word and LDRO are deliberately absent: the daemon derives them from the protocol and the SF (a MeshCore slot on Meshtastic's sync word is deaf).";
+const NOTE: &str =
+    "preamble, sync word and LDRO are derived from the protocol and the SF — a MeshCore \
+     slot on Meshtastic's sync word is deaf.";
 
 /// One-click starting plans: the shapes an operator actually wants on a new
 /// bench. Each is a *list of preset ids*, so this table can never invent a
@@ -52,21 +54,24 @@ fn starters() -> serde_json::Value {
         {
             "id": "mt-longfast",
             "label": "Meshtastic LongFast",
-            "note": "The US factory default. On a file that arms a MeshCore advert or relay, this keeps one MeshCore slot beside it — MeshCore air would have nowhere to go otherwise.",
+            "note": "The US factory default. A file that arms a MeshCore advert or relay keeps \
+                 one MeshCore slot.",
             "protocol": "meshtastic",
             "presets": ["longfast-us"]
         },
         {
             "id": "mc-us-standard",
             "label": "MeshCore US standard",
-            "note": "The region standard preset (SF7/62.5k, sync 0x1424), the net this bench has worked with. On a file that arms [nodeinfo] or a Meshtastic relay, one Meshtastic slot is kept beside it.",
+            "note": "The region standard (SF7/62.5k, sync 0x1424) — this bench's net. A file \
+                 that arms [nodeinfo] or a Meshtastic relay keeps one Meshtastic slot.",
             "protocol": "meshcore",
             "presets": ["us-ca"]
         },
         {
             "id": "both",
             "label": "Meshtastic + MeshCore",
-            "note": "The deployment shape this project runs: one radio scanning one Meshtastic slot and one MeshCore slot. Coverage is split between them; the derived table says by how much.",
+            "note": "One radio scanning one Meshtastic slot and one MeshCore slot. The derived \
+                 table says how coverage splits.",
             "protocol": "mixed",
             "presets": ["longfast-us", "us-ca"]
         }
@@ -281,7 +286,7 @@ mod tests {
         assert!(data["note"]
             .as_str()
             .unwrap()
-            .contains("deliberately absent"));
+            .contains("derived from the protocol"));
         // Each table says what it does not cover, and states the consequence in
         // the same breath: a guessed frequency is indistinguishable from a net
         // that is simply quiet (fact 30), so a caveat that only listed gaps would

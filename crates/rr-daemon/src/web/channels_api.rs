@@ -279,8 +279,8 @@ pub async fn post_channel(
     let Some(path) = api.running.source.as_deref() else {
         return error(
             StatusCode::CONFLICT,
-            "this run has no config file to write: a channel belongs in a file, so start the \
-             daemon from one, or edit the file yourself and use POST /api/config/apply",
+            "this run has no config file: start it from one, or edit the file and use \
+                 POST /api/config/apply",
             None,
         );
     };
@@ -295,7 +295,7 @@ pub async fn post_channel(
             None => {
                 return error(
                     StatusCode::CONFLICT,
-                    "this run has no config file to write: a channel belongs in a file",
+                    "this run has no config file to write",
                     None,
                 )
             }
@@ -521,17 +521,16 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
     if use_aead.is_some() {
         if protocol != "meshtastic" {
             return Err((
-                "`use_aead` is a Meshtastic channel setting: MeshCore has no AEAD channel \
-                 (it is AES-128-ECB group crypto, not CCM), so a flag here would be a field \
-                 no peer reads"
+                "`use_aead` is Meshtastic only: MeshCore has no AEAD channel, so no \
+                     peer would read it"
                     .into(),
                 Some("bad_request"),
             ));
         }
         if action != Action::Set {
             return Err((
-                "`use_aead` only means anything with `\"action\": \"set\"`: a rename moves a \
-                 name and a remove drops a row, and neither touches the channel's cipher"
+                "`use_aead` needs \"action\": \"set\": rename and remove never touch a \
+                     cipher"
                     .into(),
                 Some("bad_request"),
             ));
@@ -541,9 +540,8 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
         Action::Set => {
             if req.new_name.is_some() {
                 return Err((
-                    "`new_name` only means anything with `\"action\": \"rename\"`: `set` finds \
-                     the row by `name` and never renames it — that is deliberate, because the \
-                     Meshtastic hash is name ⊕ key"
+                    "`new_name` needs \"action\": \"rename\": `set` never renames — \
+                         the Meshtastic hash is name ⊕ key"
                         .into(),
                     Some("bad_request"),
                 ));
@@ -555,11 +553,7 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
             let target = checked_name(req.new_name.as_deref().unwrap_or(""), "a new name")?;
             if target == name {
                 return Err((
-                    format!(
-                        "{name:?} is already the name: a rename to the same name is not a \
-                         change, and this endpoint does not write a file that says the same \
-                         thing"
-                    ),
+                    format!("{name:?} is already the name — nothing to write"),
                     Some("bad_request"),
                 ));
             }
@@ -569,9 +563,7 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
             no_key(req, "remove")?;
             if req.new_name.is_some() {
                 return Err((
-                    "`new_name` only means anything with `\"action\": \"rename\"`: a remove \
-                     takes a name and nothing else"
-                        .into(),
+                    "`new_name` needs \"action\": \"rename\"".into(),
                     Some("bad_request"),
                 ));
             }
@@ -593,10 +585,7 @@ fn checked_name(raw: &str, what: &str) -> Result<String, (String, Option<&'stati
     let name = raw.trim().to_string();
     if name.is_empty() {
         return Err((
-            format!(
-                "{what} needs a name: it is how this endpoint finds the row, and for \
-             Meshtastic the other half of the on-air channel hash"
-            ),
+            format!("{what} needs a name: it selects the row, and for Meshtastic keys the hash"),
             None,
         ));
     }
@@ -634,8 +623,8 @@ fn no_key(req: &ChannelBody, action: &str) -> Result<(), (String, Option<&'stati
     }
     Err((
         format!(
-            "`{action}` takes no key material, but this body sent {} — `{action}` moves a name \
-             or a row and leaves the key exactly where it is",
+            "`{action}` moves a name or a row, never a key — this body sent {}, and \
+                 `{action}` leaves the key alone",
             sent.join(" + ")
         ),
         Some("bad_request"),
@@ -663,16 +652,15 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
             };
             match channel.psk() {
                 Ok(psk) => out.push(format!(
-                    "the Meshtastic channel hash is name ⊕ key, so this moves it {} -> {}: \
-                     peers holding {:?} stop hearing this channel, and any other node that \
-                     sends on it has to be renamed too",
+                    "the hash moves {} -> {} (name ⊕ key): peers holding {:?} stop \
+                         hearing it, and senders must be renamed too",
                     hex_hash(plan.name.as_bytes(), &psk),
                     hex_hash(channel.name.as_bytes(), &psk),
                     plan.name
                 )),
                 Err(e) => out.push(format!(
-                    "the Meshtastic channel hash is name ⊕ key, so this moves it — and this \
-                     run cannot decode the current key to say from what ({e})"
+                    "the hash moves (name ⊕ key) — the current key is unreadable, so \
+                         not from what ({e})"
                 )),
             }
         }
@@ -683,9 +671,8 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
             if plan.protocol == "meshtastic" {
                 if cfg.relay.default_channel {
                     out.push(
-                        "the Meshtastic egress is now the built-in `LongFast` row (PSK #1, \
-                         hash 0x08): name it explicitly, because there is no `[channel]` left \
-                         to edit"
+                        "the Meshtastic egress is now the built-in `LongFast` row (PSK \
+                             #1, hash 0x08): no `[channel]` is left to edit"
                             .to_string(),
                     );
                 } else {
@@ -704,9 +691,8 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
                 // removed. Saying "refused until one exists" would be a lie
                 // about what the next run does.
                 out.push(if cfg.relay.default_channel {
-                    "the MeshCore egress is now the built-in `Public` row (hash 0x11, \
-                     MeshCore's published group secret): a MeshCore send still leaves, and \
-                     there is no `[[mc_channels]]` entry left to edit"
+                    "the MeshCore egress is now the built-in `Public` row (hash 0x11): \
+                         sends still leave, and no `[[mc_channels]]` row is left"
                         .to_string()
                 } else {
                     "MeshCore sends are refused until a `[[mc_channels]]` row exists: \
@@ -716,8 +702,8 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
                 });
             } else if index == 0 {
                 out.push(format!(
-                    "the MeshCore send default moves from {name:?} to {:?}: `mc_channels[0]` is \
-                     the row a send signs with, and that is file order, not a setting",
+                    "the MeshCore send default moves {name:?} -> {:?}: \
+                         `mc_channels[0]` is file order, not a setting",
                     cfg.mc_channels[0].name
                 ));
             }
@@ -751,9 +737,7 @@ fn key_material(req: &ChannelBody) -> Result<Key, (String, Option<&'static str>)
     if has_secret {
         if req.bytes.is_some() {
             return Err((
-                "`bytes` only means anything with `generate`: a key you send is already its \
-                 own length"
-                    .into(),
+                "`bytes` needs \"action\": \"generate\": a key you send has its own length".into(),
                 Some("bad_request"),
             ));
         }
@@ -777,8 +761,7 @@ fn key_material(req: &ChannelBody) -> Result<Key, (String, Option<&'static str>)
         if !KEY_BYTES.contains(&bytes.len()) && !(is_mt && bytes.len() == 1) {
             return Err((
                 format!(
-                    "a {protocol} channel key must decode to 16 or 32 bytes, not {} (16-byte \
-                     keys are AES-128, 32-byte keys are AES-256){}",
+                    "a {protocol} channel key must decode to 16 or 32 bytes, not {}{}",
                     bytes.len(),
                     if is_mt {
                         " — a 1-byte key is also accepted, and means firmware's short PSK \
@@ -819,8 +802,8 @@ fn key_material(req: &ChannelBody) -> Result<Key, (String, Option<&'static str>)
 fn rewrite(base: &str, path: &str, plan: &Plan) -> Result<Edit, Refusal> {
     let mut doc = base.parse::<toml_edit::DocumentMut>().map_err(|e| {
         Refusal::File(format!(
-            "{path} no longer parses as TOML ({e}), so there is no table to work on: fix the \
-             file by hand, or write the whole thing with POST /api/config/apply"
+            "{path} no longer parses as TOML ({e}): fix the file, or write it with \
+                 POST /api/config/apply"
         ))
     })?;
     let outcome = if plan.protocol == "meshtastic" {
@@ -882,8 +865,8 @@ fn mt_name(doc: &toml_edit::DocumentMut, path: &str) -> Result<Option<String>, R
                 .to_string(),
         )),
         Some(_) => Err(Refusal::File(format!(
-            "{path} has a `channel` that is not a `[channel]` table: this endpoint moves one \
-             value in one table and will not restructure your file"
+            "{path} has a `channel` that is not a `[channel]` table: this route will \
+                 not restructure it"
         ))),
         None => Ok(None),
     }
@@ -926,11 +909,9 @@ fn rewrite_mt(
                         return Err(Refusal::Conflict(
                             "name_mismatch",
                             format!(
-                                "[channel] is named {existing:?}, not {:?}: the name is \
-                                 XOR-hashed with the key into the channel hash every frame \
-                                 header carries, so it does not move as a side effect of a key \
-                                 write. Post `\"action\": \"rename\"` with `new_name` to move \
-                                 it deliberately, or edit the file to change both together.",
+                                "[channel] is named {existing:?}, not {:?}: a key \
+                                     write never moves the name. Post \"action\": \
+                                     \"rename\" with `new_name`.",
                                 plan.name
                             ),
                         ));
@@ -1042,9 +1023,8 @@ fn rewrite_mc(
             .collect(),
         Some(_) => {
             return Err(Refusal::File(format!(
-                "{path} has an `mc_channels` that is not a `[[mc_channels]]` table array (an \
-                 inline list cannot carry a named channel): write that block by hand once, and \
-                 after that this endpoint can work with it"
+                "{path} has an `mc_channels` that is not a `[[mc_channels]]` table: \
+                     write that block once by hand"
             )))
         }
         None => Vec::new(),
@@ -1059,9 +1039,8 @@ fn rewrite_mc(
         return Err(Refusal::Conflict(
             "ambiguous_channel",
             format!(
-                "{} `[[mc_channels]]` blocks are named {:?}, so there is no single row to act \
-                 on: MeshCore matches a group by its secret, and two blocks with one name are \
-                 two channels nobody can address. Merge them in the file by hand.",
+                "{} `[[mc_channels]]` blocks share the name {:?} — one name cannot \
+                     address two secrets. Merge them in the file.",
                 hits.len(),
                 plan.name
             ),
@@ -1122,9 +1101,9 @@ fn rewrite_mc(
                 return Err(Refusal::Conflict(
                     "name_taken",
                     format!(
-                        "the file already has a `[[mc_channels]]` named {target:?}, so renaming \
-                         {:?} to it would put two blocks under one name — the shape this \
-                         endpoint refuses to read. Remove or rename that row first.",
+                        "the file already has a `[[mc_channels]]` named {target:?}: \
+                             renaming {:?} to it would double one name. Remove or rename \
+                             that row first.",
                         plan.name
                     ),
                 ));
@@ -3235,9 +3214,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert!(
-            warnings(&v)
-                .iter()
-                .any(|w| w.contains("cannot decode the current key")),
+            warnings(&v).iter().any(|w| w.contains("unreadable")),
             "{:?}",
             warnings(&v)
         );

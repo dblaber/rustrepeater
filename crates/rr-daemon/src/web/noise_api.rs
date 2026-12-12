@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(n["samples"], 0);
         let caveats = text(&n["caveats"]);
         assert!(
-            caveats.contains("not in RX") && caveats.contains("3 times"),
+            caveats.contains("out of RX") && caveats.contains("3 floor windows"),
             "the skipped windows are reported: {caveats}"
         );
         assert!(
@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(n["source"], "rssi_inst");
         let caveats = text(&n["caveats"]);
         assert!(
-            caveats.contains("not in RX"),
+            caveats.contains("out of RX"),
             "the skipped windows still travel with the row: {caveats}"
         );
     }
@@ -357,10 +357,7 @@ mod tests {
         );
         assert_eq!(u["occupied_ms"], 760, "still reported, as its own number");
         let caveats = text(&u["caveats"]);
-        assert!(
-            caveats.contains("preamble, not a completed frame"),
-            "{caveats}"
-        );
+        assert!(caveats.contains("not a completed frame"), "{caveats}");
         let c = &v["data"]["slots"][1]["cadence"];
         let cc = text(&c["caveats"]);
         assert!(
@@ -408,7 +405,7 @@ mod tests {
             "the caveat names the denominator: {caveats}"
         );
         assert!(
-            caveats.contains("cad_late") && caveats.contains("join neither tally"),
+            caveats.contains("cad_late") && caveats.contains("The denominator is completed probes"),
             "late visits are stated as excluded from both fractions: {caveats}"
         );
     }
@@ -533,7 +530,7 @@ mod tests {
         assert_eq!(past.noise.samples, 0);
         let caveats = past.noise.caveats.join(" | ");
         assert!(
-            caveats.contains("none of the plausible ones is inside the window"),
+            caveats.contains("no plausible one falls inside the window"),
             "{caveats}"
         );
         assert!(

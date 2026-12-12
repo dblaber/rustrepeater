@@ -1218,7 +1218,7 @@ async fn a_run_with_no_file_says_so_after_checking_the_draft() {
     assert!(v["data"]["note"]
         .as_str()
         .unwrap()
-        .contains("not started from a config file"));
+        .contains("no config file"));
     assert_eq!(v["data"]["slots"].as_array().unwrap().len(), 2);
 }
 

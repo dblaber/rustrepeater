@@ -891,8 +891,8 @@ pub(crate) fn check(text: &str) -> Result<(Config, Vec<String>), String> {
     for line in &cov.slots {
         if line.window_ms == 0 {
             warnings.push(format!(
-                "slot {:?} dwell {} ms is not longer than the {} ms airtime of a {DWELL_FRAME_BYTES} B \
-                 frame: it can never complete one, so it is blind whatever the switch order",
+                "slot {:?} dwell {} ms is shorter than the {} ms airtime of a \
+                     {DWELL_FRAME_BYTES} B frame: it is blind whatever the switch order",
                 line.name, line.dwell_ms, line.airtime_ms
             ));
         }
@@ -959,9 +959,9 @@ pub async fn apply(
                 "ok": false,
                 "code": "secret_loss",
                 "error": format!(
-                    "this config would drop {} secret field(s) the running one has: {} — they are \
-                     never served over HTTP, so post the file from your real source of truth (or \
-                     ?allow_secret_loss=true if that is what you want)",
+                    "this config would drop {} secret field(s) the running one has: {} \
+                         — they are never served over HTTP, so post your real file (or \
+                         ?allow_secret_loss=true)",
                     lost.len(),
                     lost.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
                 ),
@@ -1055,8 +1055,8 @@ pub(crate) fn write_toml(
         if Some(tight) != old_mode {
             warning = Some(match old_mode {
                 Some(o) => format!(
-                    "tightened the file mode {o:03o} -> {tight:03o}: this document holds a \
-                     channel key, and a group/other-readable key is a key published"
+                    "tightened the file mode {o:03o} -> {tight:03o}: this document \
+                         holds a channel key"
                 ),
                 None => format!(
                     "wrote this config {tight:03o}: it holds a channel key, so it is not \

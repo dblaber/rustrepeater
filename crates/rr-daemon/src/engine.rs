@@ -1748,10 +1748,9 @@ pub fn relay_run_view(
         // routing to it.
         if let Some(target) = shared.as_ref().and_then(|s| s.take_restart()) {
             if cfg.fabric {
-                let line = "  restart refused: this run is a [[radios]] fabric member — one \
-                            process serves every radio, and restarting this member alone \
-                            would drop the other boards' scan state. Stop the fabric and \
-                            start it again instead.";
+                let line = "  restart refused: this run is a [[radios]] fabric member — one process serves \
+                            every radio, so restarting this member alone would drop the \
+                            other boards' scan state. Stop and restart the fabric.";
                 eprintln!("{line}");
                 if let Some(s) = shared {
                     // `take_restart` already consumed the request, which is why
@@ -6901,9 +6900,8 @@ pub(crate) fn mc_egress(cfg: &Config, asked: Option<&str>) -> anyhow::Result<(St
         Some(c) => Ok((c.name.clone(), c.secret()?)),
         None if cfg.relay.default_channel => Ok(builtin()),
         None => anyhow::bail!(
-            "no [[mc_channels]] configured for meshcore send, and [relay] default_channel is \
-             off so there is no built-in `Public` row to sign with — add a [[mc_channels]] \
-             entry or leave default_channel = true"
+            "meshcore TX has no channel: no [[mc_channels]] row and [relay] \
+                 default_channel = false, so no built-in `Public` row to sign with"
         ),
     }
 }
@@ -7860,10 +7858,9 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
         // of a multi-radio process behind the others' backs.
         if let Some(target) = shared.take_restart() {
             if cfg.fabric {
-                let line = "  restart refused: this run is a [[radios]] fabric member — one \
-                            process serves every radio, and restarting this member alone would \
-                            drop the other boards' scan state. Stop the fabric and start it \
-                            again instead.";
+                let line = "  restart refused: this run is a [[radios]] fabric member — one process serves \
+                            every radio, so restarting this member alone would drop the \
+                            other boards' scan state. Stop and restart the fabric.";
                 eprintln!("{line}");
                 // `take_restart` consumed the request, so the refusal rests.
                 shared.push_tx("tx-refused", line);

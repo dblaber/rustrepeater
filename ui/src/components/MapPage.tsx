@@ -248,7 +248,12 @@ export function MapPage() {
             {formatNumber(plotted.length)} of {formatNumber(nodes.length)} rows have coordinates.
           </>
         }
-        help="Every position is stated: the node said where it is, in a frame this daemon can name but did not verify. A node with no coordinates is listed under the map, never drawn at 0, 0."
+        help={
+          <>
+            <p>Every position is the node&rsquo;s own claim, in a frame this daemon can name.</p>
+            <p>A node with no coordinates is listed under the map, never drawn at 0, 0.</p>
+          </>
+        }
       >
         <span className="badge dim">
           <MapPin size={13} />
@@ -509,9 +514,11 @@ function NodePlace({
       <details className="inline-help mp-help">
         <summary>How to read a position</summary>
         <p className="n">
-          A marker is the node&rsquo;s own claim — kept until it says otherwise; a relayed copy is
-          drawn at its origin&rsquo;s position, with the repeater&rsquo;s RSSI. A frame aged out of
-          the ring cannot be opened, though the position it carried still stands.
+          A marker is the node&rsquo;s own claim, kept until it says otherwise.
+        </p>
+        <p className="n">
+          A relayed copy plots at its origin&rsquo;s position, with the repeater&rsquo;s RSSI. A
+          frame aged out of the ring cannot be opened; its position still stands.
         </p>
       </details>
 

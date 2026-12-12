@@ -241,11 +241,9 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
                 "in_message_source": d.source.map(|v| format!("{v:08X}")),
                 "bitfield": d.bitfield,
                 "note": format!(
-                    "a node's module answers these with `setReplyTo` \
-                     (fw:src/mesh/MeshModule.cpp:264-283): `to` = the requester, same \
-                     channel, `request_id` = the request's id. This daemon relays the frame \
-                     and does not answer — it has no TX path for a frame its scan loop did \
-                     not schedule.{}",
+                    "a node's module answers these with `setReplyTo` (`to` = the \
+                         requester, `request_id` = the request's id). This daemon relays; \
+                         it has no TX path for a frame its loop did not schedule.{}",
                     if d.bitfield.is_some_and(|b| b & 0x04 != 0) {
                         " The sender marked it automation (bit 2, self-reported)."
                     } else {
@@ -276,12 +274,12 @@ fn why_not_readable(e: &SnoopEntry) -> String {
             "decrypted on {name} (hash {h:#04x}) but the plaintext was not kept for this row"
         ),
         (Some(h), None) if e.tried_default => format!(
-            "encrypted with a PSK whose channel hash is {h:#04x}, which no armed channel holds — \
-             the published default key was tried against it too and did not open it"
+            "encrypted with a PSK whose channel hash is {h:#04x}, which no armed \
+                 channel holds — the published default key did not open it either"
         ),
         (Some(h), None) => format!(
-            "encrypted with a PSK whose channel hash is {h:#04x}, which no armed channel holds. \
-             Arm a channel with that hash (or its name) to read these"
+            "encrypted with a PSK whose channel hash is {h:#04x}, which no armed \
+                 channel holds: arm that hash to read these"
         ),
         (None, _) => "no radio header could be parsed, so the channel, the sender and the port \
                      are all unknown; the frame is shown as hex"
@@ -524,8 +522,8 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     if !path.is_empty() {
         out["path"] = json!(path);
         out["path_note"] = json!(
-            "a MeshCore flood-path byte is the relaying node's public-key prefix (fact 29), so it \
-             resolves to a node only against an identity the daemon has seen"
+            "a MeshCore flood-path byte is the relaying node's public-key prefix (fact \
+                 29), so it resolves only against an identity the daemon has seen"
         );
     }
     // --- content: by what the frame *is*, not by whether a key opened it ----
@@ -562,8 +560,8 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
             .map(|h| format!(" (on-air hash {h:#04x})"))
             .unwrap_or_default();
         out["reason"] = json!(format!(
-            "this is traffic on {name}{hash} — its channel hash matched an armed secret, but the \
-             2-byte MAC did not check, so the text is not shown"
+            "this is traffic on {name} (hash {hash}) — the hash matched an armed \
+                 secret but the MAC did not check, so the text is not shown"
         ));
     } else if let Some(h) = e.channel_hash {
         out["reason"] = json!(format!(
@@ -603,8 +601,8 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     }
     out["structure"] = json!(structure);
     out["structure_note"] = json!(
-        "MeshCore is not protobuf: this is the frame's own layout (fact 19), read off what the \
-         scan loop recorded, not a parse of retained bytes"
+        "MeshCore is not protobuf: this is the frame's own layout (fact 19), read off \
+             what the scan loop recorded"
     );
     out
 }
@@ -717,7 +715,7 @@ mod tests {
         assert!(v["request"]["note"]
             .as_str()
             .unwrap()
-            .contains("does not answer"));
+            .contains("no TX path"));
     }
 
     #[test]

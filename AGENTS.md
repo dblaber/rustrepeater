@@ -2777,6 +2777,42 @@ file, a preset click writing 21600, a typed 3600 under the menu accepted,
 new strings and none of the deleted ones. `cargo test --workspace` **901 green**, clippy
 `-D warnings` clean. Long form: *Two brokers, and a copy sweep* in `docs/TODO.md`.
 
+**"Everything should be just words, or max two/three words" — the same day, one round
+later (operator: "audit the entire UI and the copy the daemon serves … everything
+including notes").** Two halves, and the second was the real work: a dashboard that
+prints a daemon sentence **verbatim** (a refusal, a `note`, a `caveat`, a preset note)
+cannot shorten it locally, so the sweep went into the Rust. (1) **A label names what the
+write does, per protocol**: `Save Meshtastic broker info`, `Set the MeshCore broker
+password`, `Save Meshtastic broker password` — bare `Save Meshtastic` was the objection,
+and the verb still follows the file's own `password` line, not the existence of some
+other credential. (2) **Only strings that can reach a browser were trimmed**, and that
+line is now what the lint measures: `tools/ui-copy-lint.mjs` counts the daemon side in
+two buckets — **served** (`crates/rr-daemon/src/web/*`, `server.rs`, `viewer.rs`, the two
+`presets.rs`) and **log** (everything else) — because a startup `WARN:` about a config key
+is read once in a terminal and is worth its words, while a caveat on a phone is not. The
+ratchet is **footers 0 · UI strings over 25w 10 · served literals over 30w 5 · log
+literals 33**, from 15 UI / ~83 daemon before the sweep, and `UI_LINT_DETAIL=1` prints
+every one. The served five are the noise `no floor:` caveat, the TLS refusal, the survey
+join rule and the two preset-table caveats; the remaining mass is `config.rs`'s 21 startup
+warnings, named as backlog and deliberately not touched. (3) **Shortening may not lose a
+fact**: silence is never evidence an air is quiet (both preset caveats, the survey note),
+`floor_pct` is this run's own CAD false-arm rate, `verified: false` already says *this
+bench never received it* — which is why the 16 MeshCore preset notes lost that sentence —
+`MeshCore's SF/BW/CR are owner settings`, and a wrong frequency, bandwidth or sync word
+reads as **silence, not an error**, which is why the sentence stays in both caveats.
+Tests moved with the strings they assert (`a_62_khz_entry_says_62_5_in_its_note` is
+satisfied by `presets()` appending the bandwidth, so a note must not repeat it; the scan
+note now says what counts as evidence instead of naming `floor_pct`, because the `/scan`
+badge titles carry the floor rule), and `docs/web-api.md`'s verbatim quotes moved with
+them. Graded on a `backend = "sim"` run: every read endpoint walked for prose and
+re-read, ten refusals and six confirmations exercised, and all eleven routes rendered at
+1440 and 360 px — `scrollWidth == clientWidth` everywhere, nothing painted inside a
+closed `<details>` (a `getBoundingClientRect().height` test is **wrong** on modern Chrome,
+which hides closed-details content with `content-visibility` and leaves the box sized:
+ask `innerText` and a hit-test instead), and only two rendered strings over 25 words,
+both daemon-served notes. **901 tests green**, clippy `-D warnings`, `tsc` and
+`check:tokens` clean. Long form: *"Everything should be just words"* in `docs/TODO.md`.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

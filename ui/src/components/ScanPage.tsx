@@ -491,7 +491,7 @@ function emptyFound(presets: SurveyPreset[]): string {
   if (presets.length === 0) {
     return "This daemon answered no preset table — the raw combinations are still below.";
   }
-  return "Nothing heard this run — this run's sample, not a verdict on what is out there.";
+  return "Nothing heard this run.";
 }
 
 function Row({ r }: { r: SurveyRow }) {

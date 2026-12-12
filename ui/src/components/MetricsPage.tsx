@@ -65,8 +65,8 @@ const NOISE_WINDOWS: Array<[number, string]> = [
 const PAGE_HELP = (
   <>
     <p>
-      Every series is a delta of the same minute counters — a chart and a total cannot disagree;
-      a spike lands in the minute the engine saw it.
+      Every series is a delta of the same counters, so a chart and a total cannot disagree; a
+      spike lands in its own minute.
     </p>
     <p>
       <code>decoded</code> is counted where the decrypt happens; <code>neighbours</code> is a

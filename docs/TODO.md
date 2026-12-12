@@ -1098,3 +1098,51 @@ and Docker Hub answers `toomanyrequests`), and **two concurrent `docker build`
 runs of the same Dockerfile share BuildKit vertices**, so killing one client
 cancels the other's solve — the first "successful" build log ended in
 `#19 CANCELED` while its client still reported exit 0.
+
+## "Everything should be just words, or max two/three words" — 2026-12-12 (same round, second ask)
+
+Asked: *"audit the entire UI and the copy the daemon serves and shorten it: button
+labels, notes, caveats, refusals. everything including notes."* The first pass of the
+round had touched the pages; this one went after the strings **the daemon** writes,
+because a dashboard that prints a daemon sentence verbatim cannot shorten it locally —
+and every one of those sentences is asserted by a test or quoted in a doc, so the sweep
+had to move all three together.
+
+**A label names what the write does.** A per-protocol surface cannot be labelled with
+the generic word: `Save Meshtastic` is what the operator objected to. So every broker
+control carries the protocol and the noun — `Save Meshtastic broker info`,
+`Set the MeshCore broker password`, `Save Meshtastic broker password` — and the verb
+still follows the file's own `password` line (`Set` when nothing is stored, `Change`
+when something is), not whether some other credential exists.
+
+**What was trimmed, and what was not.** Only strings that can reach a browser: API
+`note`s, `caveats`, `caveat`s, preset notes and table caveats, refusal messages. What
+stayed long is a decision, not an omission: the startup `WARN:`s (21 in `config.rs`,
+plus `engine.rs`/`mqtt.rs`/`cad.rs` lines) are read once in a terminal, and a refusal
+that names a config key is worth its words. Log-only prose is now measured in its own
+bucket, so the ratchet cannot be satisfied by shortening a startup warning.
+
+**Every honesty fact survived the shortening**, including the ones that are easy to
+lose because they read as filler: silence is never evidence that an air is quiet (in
+both preset caveats and the survey note), `floor_pct` is this run's own CAD false-arm
+rate, `verified: false` means *this bench never received it* (so the 16 MeshCore notes
+that ended `Never received by this bench.` lost that sentence and kept the flag), the
+name and the position of a node are claims, `MeshCore's SF/BW/CR are owner settings`,
+and a wrong frequency reads as silence rather than an error. `docs/web-api.md`'s
+verbatim quotes moved with the strings.
+
+**The copy budget is a ratchet, in four numbers now** (`tools/ui-copy-lint.mjs`):
+footers **0**, UI strings over 25 words **10** (was 15), daemon literals over 30 words
+split into **served 5** (was ~40) and **log 33** (was ~45) — measured on the same tree
+with the tool that now exists to measure it. `UI_LINT_DETAIL=1` prints every one of
+them, and the served five are the noise floor's `no floor:` caveat, the TLS refusal,
+the survey join rule, and the two preset-table caveats. The backlog with the most words
+left is `config.rs`: 21 startup warnings, log-only, not scheduled.
+
+**Graded** on a `backend = "sim"` run: every read endpoint walked for strings over 10
+words and re-read by eye; ten write refusals and six write confirmations exercised
+(`advert`/`nodeinfo`/`position`/`mc_relay`/`mqtt`/`channels`/`slots`) and their notes
+and `warnings` read as served; eleven routes rendered in Chrome for Testing at 1440 and
+360 px — `scrollWidth == clientWidth` on all eleven, nothing painted inside a closed
+`<details>`, and only two rendered strings over 25 words, both daemon notes. Rust
+901 tests green, clippy `-D warnings` clean, `tsc`/`check:tokens` clean.

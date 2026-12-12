@@ -65,17 +65,11 @@ pub async fn scan(State(api): State<Arc<Api>>) -> Response {
 
 /// The join rule, in the answer itself, because a `quiet` row is a fact about
 /// this run's sampling and nothing else.
-const PRESETS_NOTE: &str = "A survey row belongs to a preset when it was probed under that protocol's sync \
- word, with the preset's SF and bandwidth, at a frequency within ±bw/2 of the preset's centre — \
- the skirt CAD detects through (fact 44). `heard` means a frame decoded there, `detected` means CAD \
- saw something and nothing opened, `quiet` means this run visited it and detected nothing, and \
- `unsampled` means it has not been visited yet. Quiet and unsampled are this run's sampling, never \
- proof that a preset is unused. `detected` is not proof of traffic either: CAD \
- false-arms on the receiver's own noise, and this run measures that rate on its \
- baseline frequency at the same SF and bandwidth (`floor_pct`). `above_floor` says \
- whether a row's hit count clears that floor's upper bound by 3σ — a thin row \
- cannot, however good its percentage looks, and neither can any row while the \
- baseline has yet to false-arm. Only `heard` is evidence.";
+const PRESETS_NOTE: &str =
+    "a row belongs to a preset when it was probed under that protocol's sync word, at its \
+         SF and bandwidth, within ±bw/2 of centre — the skirt CAD detects through. only a \
+         decode is evidence: `detected` is CAD alone, and `quiet` and `unsampled` say only \
+         how this run sampled.";
 
 /// The one preset table as the API serves it: protocol, id, label and the four
 /// physical fields.
@@ -326,9 +320,8 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
     let Some(path) = api.running.source.clone() else {
         return error(
             StatusCode::CONFLICT,
-            "this run has no config file to write, and a scan's grid lives in that file: start \
-             the daemon from a config, or add a [survey] block and run \
-             `rustrepeater survey <config>` yourself",
+            "this run has no config file, and a scan's grid lives in one: start from a \
+                 config, or run `rustrepeater survey <config>` yourself",
         );
     };
     let base = match disk_text(&api) {
@@ -336,8 +329,8 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
         None => {
             return error(
                 StatusCode::CONFLICT,
-                "this run's config file cannot be read, so there is nothing to write a grid \
-                 into; fix the file or use POST /api/config/apply",
+                "this run's config file cannot be read, so there is no grid to write: \
+                     fix the file or use POST /api/config/apply",
             )
         }
     };
@@ -345,8 +338,8 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
         return error(
             StatusCode::CONFLICT,
             format!(
-                "the config on disk no longer parses, so there is nothing to write a grid into: \
-                 {e}. Nothing was written; fix the file or use POST /api/config/apply"
+                "the file no longer parses ({e}): fix it by hand, or replace it with \
+                     POST /api/config/apply"
             ),
         );
     }
@@ -422,8 +415,8 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
     // so the dashboard drops and only reconnects when the run resumes.
     if !base.contains("[web]") {
         data["note"] = json!(format!(
-            "{} This file has no [web] listen, so the scan run serves no dashboard: this page \
-             drops and returns when the scan ends and `{}` resumes.",
+            "{} This file has no [web] listen, so the scan run serves no dashboard: \
+                 the page drops and returns when `{}` resumes.",
             data["note"].as_str().unwrap_or_default(),
             data["resumes"].as_str().unwrap_or("run"),
         ));
@@ -611,8 +604,9 @@ fn ensure_grid(path: &str, base: &str, req: &Start) -> Result<Wrote, (StatusCode
         None => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "the grid this request describes walks nothing — it needs at least one \
-                 frequency, one spreading factor and one bandwidth. Nothing was written"
+                "the grid this request describes walks nothing: it needs at least one \
+                     frequency, one spreading factor and one bandwidth. Nothing was \
+                     written"
                     .into(),
             ))
         }
@@ -1270,8 +1264,8 @@ mod preset_tests {
         );
         assert!(p["floor_visits"].is_null());
         assert!(
-            note.contains("floor_pct"),
-            "the note has to name the field the rows carry: {note}"
+            note.contains("decode") && note.contains("evidence"),
+            "the note has to say what counts as evidence: {note}"
         );
     }
 
@@ -1281,7 +1275,7 @@ mod preset_tests {
         let (view, note) = preset_view(&rows);
         let p = find(&view, "longfast-us");
         assert_eq!(p["verdict"], "detected");
-        assert!(note.contains("never") && note.contains("skirt"));
+        assert!(note.contains("skirt") && note.contains("sampled"));
         // The detected row leads the whole table: everything after it is quiet
         // or unsampled (`detected` beats both), and the list is ordered
         // heard -> detected -> quiet -> unsampled.

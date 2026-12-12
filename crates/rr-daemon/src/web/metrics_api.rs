@@ -112,10 +112,18 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
         "condition": {
             "oldest_epoch": api.shared.condition_oldest_epoch(),
             "caveats": [
-                "the per-slot noise_dbm, median_gap_ms and busy_pct columns come from the same rings GET /api/noise reads, and reach back about 15 minutes — a minute older than `oldest_epoch` carries null, which is the daemon saying it does not know, not that the floor was 0 dBm or the air was idle",
-                "busy_pct is a LOWER BOUND under a scan_mode of \"dwell\": a frame that starts while another slot is being dwelt on is never counted. Under \"cad\" it is the fraction of probes that found a preamble",
-                "noise_dbm is a median of GetRssiInst reads taken while that slot sat in RX with no frame pending; a run whose clone does not answer opcode 0x15 has no such reads and so no column — GET /api/noise says which case this is",
-                "the cad_false_hits, cad_false_pre and cad_late columns are minute sums of the per-second CAD counter rows — deltas of a counter, never gauges — and carry null when the minute holds no CAD observation, which a dwell run never does; cad_late counts CAD commands that never confirmed, which are not probes and join neither fraction's denominator"
+                "noise_dbm, median_gap_ms and busy_pct come from the rings GET \
+                     /api/noise reads, ~15 minutes back: a null is the daemon not knowing, \
+                     not a 0 dBm floor",
+                "busy_pct is a LOWER BOUND under \"dwell\" — a frame that starts \
+                     during another slot's dwell is never counted. Under \"cad\" it is the \
+                     probe hit rate",
+                "noise_dbm is a median of GetRssiInst reads taken in RX with no frame \
+                     pending; a clone that never answers opcode 0x15 has no such reads, so \
+                     no column",
+                "cad_false_hits, cad_false_pre and cad_late are minute sums, never \
+                     gauges, and null when the minute holds none; cad_late is a CAD command \
+                     that never confirmed, so it joins no denominator"
             ],
         },
         "totals": stats,

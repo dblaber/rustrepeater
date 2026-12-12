@@ -129,7 +129,7 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
       <summary className="pw-sum">
         <KeyRound size={12} aria-hidden="true" />
         <span className="pw-title">
-          {pwStated ? "Change" : "Set"} the {name} password
+          {pwStated ? "Change" : "Set"} the {name} broker password
         </span>
         <span className={`badge ${pwStated || pwEnv ? "teal" : "amber"}`}>{badge}</span>
       </summary>
@@ -181,7 +181,7 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
             </button>
             <button type="submit" className="btn sm primary" disabled={!ready || busy !== ""}>
               <KeyRound size={13} />
-              {busy === "set" ? "Writing…" : `Save ${name} password`}
+              {busy === "set" ? "Writing…" : `Save ${name} broker password`}
             </button>
           </div>
         </form>

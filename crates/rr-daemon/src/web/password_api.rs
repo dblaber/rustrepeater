@@ -99,8 +99,8 @@ pub(crate) async fn post_password(
         if current.is_empty() {
             return refuse(
                 StatusCode::UNAUTHORIZED,
-                "`current` must hold the password this daemon uses now. This route changes the \
-                 credential it just authenticated you with, so it asks for the old one."
+                "`current` must hold the password this daemon uses now: this route \
+                     changes the credential it just authenticated you with."
                     .into(),
                 Some("need_current"),
             );
@@ -126,24 +126,25 @@ pub(crate) async fn post_password(
         return refuse(
             StatusCode::BAD_REQUEST,
             format!(
-                "a password shorter than {MIN_PASSWORD_LEN} characters is not a credential on a \
-                 listener that can be bound to every interface"
+                "a password shorter than {MIN_PASSWORD_LEN} characters is not a \
+                     credential on a listener that can bind every interface"
             ),
             Some("too_short"),
         );
     }
-    let path =
-        match api.config_path.as_ref() {
-            Some(p) => p.clone(),
-            None => return refuse(
+    let path = match api.config_path.as_ref() {
+        Some(p) => p.clone(),
+        None => {
+            return refuse(
                 StatusCode::CONFLICT,
-                "this run was not started from a config file, so there is nothing to write the \
-                 password into. Run `rustrepeater passwd <config.toml>` against the file you \
-                 start from."
+                "this run was not started from a config file, so there is nothing to \
+                     write into: run `rustrepeater passwd <config.toml>` on the file you \
+                     start from."
                     .into(),
                 Some("no_file"),
-            ),
-        };
+            )
+        }
+    };
     // The file on disk is the base, never `api.running_text` — the rule every
     // writer here follows, because `apply` writes the file without reloading the
     // loop and the operator may have edited it by hand since startup.
@@ -169,8 +170,8 @@ pub(crate) async fn post_password(
         return refuse(
             StatusCode::CONFLICT,
             format!(
-                "the config on disk no longer parses, so there is nothing to edit: {}. Nothing \
-                 was written; fix the file or use POST /api/config/apply to replace it",
+                "the file no longer parses ({}): fix it by hand, or replace it with \
+                     POST /api/config/apply",
                 super::slots_api::one_line(&e.to_string())
             ),
             Some("unreadable"),

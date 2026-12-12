@@ -604,7 +604,7 @@ function AirSection({
           onClick={() => void save()}
         >
           <Save size={15} />
-          {busy ? "Writing…" : `Save ${name}`}
+          {busy ? "Writing…" : `Save ${name} broker info`}
         </button>
       </div>
 

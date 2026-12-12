@@ -972,8 +972,8 @@ function SlotCard({
               {matched
                 ? matched.verified
                   ? matched.note
-                  : `${matched.note} This bench has not received this preset — those numbers are cited, not measured here.`
-                : "Custom values. A preset fills frequency, bandwidth, SF and CR only — the preamble, sync word and LDRO follow the protocol and the SF, so choosing one cannot leave a MeshCore slot on Meshtastic’s sync word."}
+                  : `${matched.note} This bench has not received this preset — those numbers are cited.`
+                : "Custom values. A preset fills frequency, bandwidth, SF and CR only — the rest is derived."}
             </p>
             {caveat ? (
               <details className="adv preset-caveat">
@@ -1055,7 +1055,7 @@ function SlotCard({
             <label className="field">Rebroadcast role
               <span className="muted-note">
                 MeshCore has no device roles — its forward delay is `[mc_relay]`.
-                {draft.role ? ` This slot still carries role = ${draft.role}; the daemon ignores it and this page leaves it in the file.` : ""}
+                {draft.role ? ` This slot still carries role = ${draft.role}; the daemon ignores it and the file keeps it.` : ""}
               </span>
             </label>
           ) : (

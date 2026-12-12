@@ -79,8 +79,8 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
     let Some(path) = api.running.source.clone() else {
         return error(
             StatusCode::CONFLICT,
-            "this run has no config file to write: [mc_relay] belongs in a file, so start the \
-             daemon from one or edit it yourself and use POST /api/config/apply",
+            "this run has no config file to write: [mc_relay] belongs in one — start \
+                 the daemon from a file, or use POST /api/config/apply",
         );
     };
     // The file on disk, not the text this run armed from: `apply` writes the file
@@ -95,8 +95,8 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
         return error(
             StatusCode::CONFLICT,
             format!(
-                "the config on disk no longer parses, so there is nothing to edit: {e}. Nothing \
-                 was written; fix the file or use POST /api/config/apply to replace it"
+                "the file no longer parses ({e}): fix it by hand, or replace it with \
+                     POST /api/config/apply"
             ),
         );
     }

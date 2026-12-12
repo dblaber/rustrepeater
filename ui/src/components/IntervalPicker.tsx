@@ -227,7 +227,7 @@ export function IntervalPicker({
             className="btn sm"
             disabled={disabled || busy || !valid || unchanged}
           >
-            {busy ? "Writing…" : unchanged ? "Already set" : "Write"}
+            {busy ? "Writing…" : unchanged ? "Already set" : `Write ${noun}`}
           </button>
         </form>
 

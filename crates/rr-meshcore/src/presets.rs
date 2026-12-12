@@ -83,8 +83,7 @@ pub const US_STANDARD_SF7: Preset = Preset {
     cr: 5,
     region: "US/CA",
     note: "Upstream docs/faq.md's recommended US/Canada preset, confirmed both ways with a \
-           real client: their text decrypted and their phone rendered ours (AGENTS.md \
-           facts 16, 17).",
+         real client: their text decrypted and their phone rendered ours (facts 16, 17).",
     verified: true,
 };
 
@@ -104,8 +103,7 @@ pub const US_LEGACY_SF11: Preset = Preset {
     cr: 5,
     region: "US/CA",
     note: "The same net before its owner moved it to SF7: seven group texts decoded here on \
-           2026-11-24, LDRO on at 32.8 ms symbols. The SF is a user setting and has changed \
-           under this bench once already.",
+         2026-11-24, LDRO on at 32.8 ms symbols. The SF is a user setting and has changed once.",
     verified: true,
 };
 
@@ -123,9 +121,8 @@ pub const US_915_SF7: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "US/CA",
-    note: "A peer of this bench sat here from an earlier test while everything else was on \
-           910.525, which looks exactly like a dead link (AGENTS.md fact 21). Scan it rather \
-           than assume it.",
+    note: "A peer of this bench sat here while everything else ran 910.525, which looks \
+         exactly like a dead link (fact 21). Scan it rather than assume it.",
     verified: false,
 };
 
@@ -142,8 +139,8 @@ pub const US_SF7_BW125: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "US/CA",
-    note: "MeshCore presets also ship at BW125; a bandwidth mismatch is silent in the same \
-           way a wrong SF is. `examples/config.mc-scan.toml` probes this as a monitor.",
+    note: "MeshCore presets also ship at BW125; a bandwidth mismatch is as silent as a wrong \
+         SF. `examples/config.mc-scan.toml` probes this.",
     verified: false,
 };
 
@@ -163,9 +160,9 @@ pub const US_PHILLY_500: Preset = Preset {
     sf: 11,
     cr: 5,
     region: "US/PA",
-    note: "Chosen to sit clear of the ISM interference measured every 250 kHz. That net also \
-           standardises on a 2-byte path hash; this repeater stamps 1 byte (AGENTS.md fact \
-           20), so its forwards are forwarded but not resolvable to its node id there.",
+    note: "Chosen to sit clear of the ISM interference measured every 250 kHz. That net \
+         standardises on a 2-byte path hash; this repeater stamps 1 byte (fact 20), so its \
+         forwards are forwarded but unattributed.",
     verified: false,
 };
 
@@ -178,7 +175,7 @@ pub const AU_WIDE: Preset = Preset {
     sf: 10,
     cr: 5,
     region: "AU",
-    note: "meshmonitor's `au` preset. Never received by this bench.",
+    note: "meshmonitor's `au` preset.",
     verified: false,
 };
 
@@ -199,7 +196,8 @@ pub const AU_NARROW: Preset = Preset {
     sf: 7,
     cr: 8,
     region: "AU",
-    note: "meshmonitor's `au-narrow` (CR8); MeshCore's own example config gives the same air as CR7 — a coding-rate mismatch is deaf, so try the other value before concluding the air is quiet. Never received by this bench.",
+    note: "meshmonitor's `au-narrow` (CR8); MeshCore's own example config gives the same air \
+         as CR7 — a coding-rate mismatch is deaf, so try both.",
     verified: false,
 };
 
@@ -212,7 +210,7 @@ pub const AU_MID: Preset = Preset {
     sf: 9,
     cr: 5,
     region: "AU",
-    note: "meshmonitor's `au-mid` preset. Never received by this bench.",
+    note: "meshmonitor's `au-mid` preset.",
     verified: false,
 };
 
@@ -225,8 +223,7 @@ pub const AU_SA_WA: Preset = Preset {
     sf: 8,
     cr: 8,
     region: "AU",
-    note: "meshmonitor's `au-sa-wa` preset; QLD shares the frequency at CR5. Never received \
-           by this bench.",
+    note: "meshmonitor's `au-sa-wa` preset; QLD shares the frequency at CR5.",
     verified: false,
 };
 
@@ -239,7 +236,7 @@ pub const AU_QLD: Preset = Preset {
     sf: 8,
     cr: 5,
     region: "AU",
-    note: "meshmonitor's `au-qld` preset. Never received by this bench.",
+    note: "meshmonitor's `au-qld` preset.",
     verified: false,
 };
 
@@ -262,8 +259,7 @@ pub const EU_UK_NARROW: Preset = Preset {
     cr: 8,
     region: "EU/UK",
     note: "The 869.618 the openhop reference config carries: a real MeshCore channel, not a \
-           stale Meshtastic one (AGENTS.md fact 9 is about not trusting it as MT LongFast). \
-           Never received by this bench.",
+         stale Meshtastic one (fact 9).",
     verified: false,
 };
 
@@ -277,7 +273,7 @@ pub const EU_UK_DEPRECATED: Preset = Preset {
     cr: 5,
     region: "EU/UK",
     note: "meshmonitor's `eu-uk-depr` preset: LongFast-shaped air, which is why an operator \
-           with a Meshtastic ear finds it. Never received by this bench.",
+           with a Meshtastic ear finds it.",
     verified: false,
 };
 
@@ -290,7 +286,7 @@ pub const CZ_NARROW: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "CZ",
-    note: "meshmonitor's `cz-narrow` preset. Never received by this bench.",
+    note: "meshmonitor's `cz-narrow` preset.",
     verified: false,
 };
 
@@ -303,7 +299,7 @@ pub const EU433_LR: Preset = Preset {
     sf: 11,
     cr: 5,
     region: "EU/433",
-    note: "meshmonitor's `eu433-lr` preset. Never received by this bench.",
+    note: "meshmonitor's `eu433-lr` preset.",
     verified: false,
 };
 
@@ -316,7 +312,7 @@ pub const EU433_NARROW: Preset = Preset {
     sf: 8,
     cr: 8,
     region: "EU/433",
-    note: "meshmonitor's `eu433-narrow` preset. Never received by this bench.",
+    note: "meshmonitor's `eu433-narrow` preset.",
     verified: false,
 };
 
@@ -329,7 +325,7 @@ pub const NZ_WIDE: Preset = Preset {
     sf: 11,
     cr: 5,
     region: "NZ",
-    note: "meshmonitor's `nz` preset. Never received by this bench.",
+    note: "meshmonitor's `nz` preset.",
     verified: false,
 };
 
@@ -346,7 +342,8 @@ pub const NZ_NARROW: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "NZ",
-    note: "meshmonitor's `nz-narrow` preset. MeshCore's example config marks this net as a 2-byte path-hash network, so a 1-byte stamp here is forwarded but unattributed. Never received by this bench.",
+    note: "meshmonitor's `nz-narrow`. MeshCore's example config marks this a 2-byte \
+         path-hash network, so a 1-byte stamp is forwarded but unattributed.",
     verified: false,
 };
 
@@ -359,7 +356,7 @@ pub const PT433: Preset = Preset {
     sf: 9,
     cr: 6,
     region: "PT/433",
-    note: "meshmonitor's `pt433` preset: CR6, not CR5. Never received by this bench.",
+    note: "meshmonitor's `pt433` preset: CR6, not CR5.",
     verified: false,
 };
 
@@ -372,8 +369,7 @@ pub const PT868: Preset = Preset {
     sf: 7,
     cr: 6,
     region: "PT/868",
-    note: "meshmonitor's `pt868` preset: same channel as EU/UK narrow at a different CR and SF. \
-           Never received by this bench.",
+    note: "meshmonitor's `pt868` preset: same channel as EU/UK narrow at a different CR and SF.",
     verified: false,
 };
 
@@ -386,7 +382,7 @@ pub const VN_NARROW: Preset = Preset {
     sf: 8,
     cr: 5,
     region: "VN",
-    note: "meshmonitor's `vn-narrow` preset. Never received by this bench.",
+    note: "meshmonitor's `vn-narrow` preset.",
     verified: false,
 };
 
@@ -399,7 +395,7 @@ pub const VN_DEPRECATED: Preset = Preset {
     sf: 11,
     cr: 5,
     region: "VN",
-    note: "meshmonitor's `vn-depr` preset. Never received by this bench.",
+    note: "meshmonitor's `vn-depr` preset.",
     verified: false,
 };
 
@@ -430,13 +426,10 @@ pub const ALL: &[Preset] = &[
 ];
 
 /// What this table does not cover, and what it cannot.
-pub const UNLISTED: &str = "MeshCore's SF, BW and CR are owner settings, not region constants: \
-                            this bench saw one net move from SF11 to SF7 in a day (AGENTS.md \
-                            fact 16), and the entries outside US/CA are transcribed from \
-                            meshmonitor's picker, not heard here. Confirm the numbers with the \
-                            net's owner or your own node's settings — a MeshCore slot on a \
-                            frequency, bandwidth or sync word that does not match its air reads \
-                            as silence, not as an error.";
+pub const UNLISTED: &str =
+    "MeshCore's SF, BW and CR are owner settings, not region constants: one net here \
+         moved from SF11 to SF7 in a day. Rows outside US/CA are transcribed, not heard. A \
+         wrong frequency, bandwidth or sync word reads as silence, not as an error.";
 
 /// A table entry as `GET /api/config/presets` serves it: the preset, the
 /// `protocol` it belongs to, and a note that spells out the bandwidth the air

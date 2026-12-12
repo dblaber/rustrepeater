@@ -227,9 +227,9 @@ pub async fn get_slots(State(api): State<Arc<Api>>, Query(q): Query<SlotsQ>) -> 
                         json!(api.running.source),
                         matches_running(&api, &text),
                         Some(format!(
-                            "{src} no longer parses as a config ({}); these drafts are the \
-                             plan this run armed with, and a POST will answer the file's own \
-                             error",
+                            "{src} no longer parses as a config ({}); these drafts are \
+                                 the plan this run armed, and a POST answers the file's \
+                                 own error",
                             one_line(&e)
                         )),
                     )
@@ -252,14 +252,13 @@ pub async fn get_slots(State(api): State<Arc<Api>>, Query(q): Query<SlotsQ>) -> 
 
     let note = match (api.running.source.as_deref(), cfg.is_fabric()) {
         (None, _) => Some(
-            "this run was not started from a config file, so a slot rewrite has no \
-             region to rewrite: read the plan here and write the file with \
-             POST /api/config/apply"
+            "this run has no config file, so there is no slot region to rewrite: use \
+                 POST /api/config/apply"
                 .to_string(),
         ),
         (Some(_), true) => Some(
-            "this is a fabric run: the plan shown is the whole file's, a rewrite changes \
-             every radio's slots, and each radio's API answers from its own view"
+            "this is a fabric run: the plan is the whole file's, and a rewrite changes \
+                 every radio's slots"
                 .to_string(),
         ),
         (Some(_), false) => None,
@@ -718,8 +717,7 @@ pub(crate) fn region_of(
         if !is_key_value(line) {
             return Err(format!(
                 "line {} of the config is neither a key nor a table header ({trimmed:?}): \
-                 {what} is rewritten block by block, so every other line in it has to be a \
-                 table header",
+                 {what} is rewritten block by block, so every line in it must be one",
                 i + 1
             ));
         }
@@ -739,9 +737,8 @@ pub(crate) fn region_of(
                 .unwrap_or_default();
             return Err(format!(
                 "{what} is not contiguous: {blocker} sits between its blocks, and rewriting \
-                 only the first run of them would leave the later block behind as something \
-                 nobody edited. Move the blocks together, or edit the file by hand and use \
-                 POST /api/config/apply"
+                 only the first run would leave a block nobody edited. Move them together, or \
+                 use POST /api/config/apply"
             ));
         }
     }

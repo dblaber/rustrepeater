@@ -1129,10 +1129,10 @@ impl ChannelCondition {
                     self.heard.back().map(|(e, _)| *e),
                     dbm_hist(&heard),
                     vec![format!(
-                        "no plausible GetRssiInst read in the window: floor_dbm is the 10th \
-                         percentile of RSSI from {heard_n} frames this slot heard, CRC failures \
-                         included — the quietest thing that ARRIVED, not the idle-air level, so \
-                         it is an upper bound on the floor"
+                        "no plausible GetRssiInst read: floor_dbm is the 10th \
+                             percentile of RSSI from {heard_n} frames this slot heard, CRC \
+                             failures included — an upper bound on the floor, not the \
+                             floor"
                     )],
                 )
             } else {
@@ -1152,18 +1152,17 @@ impl ChannelCondition {
                     self.noise.back().map(|(e, _)| *e),
                     dbm_hist(&live),
                     vec![format!(
-                        "floor_dbm is the median of {live_n} GetRssiInst reads taken while this \
-                         slot sat in RX with no frame pending (one per second at most); now_dbm \
-                         is the most recent of them"
+                        "floor_dbm is the median of {live_n} GetRssiInst reads taken \
+                             in RX with no frame pending (one per second at most); now_dbm \
+                             is the most recent"
                     )],
                 )
             };
 
         if self.rejected > 0 {
             caveats.push(format!(
-                "{} of {} GetRssiInst reads this run were rejected as implausible (outside \
-                 -125..=-20 dBm) and are in no number above — a clone that does not implement \
-                 opcode 0x15 shows up here, not as a floor of 0 dBm",
+                "{} of {} GetRssiInst reads this run were rejected as implausible \
+                     (outside -125..=-20 dBm), so no number above uses them",
                 self.rejected, self.reads
             ));
         }
@@ -1198,31 +1197,28 @@ impl ChannelCondition {
         if self.reads == 0 {
             if self.away > 0 {
                 return format!(
-                    "no floor yet: the loop reached the floor window {} times and GetStatus said \
-                     the chip was not in RX every time, so it never read. This slot has not been \
-                     armed in RX long enough for one poll",
+                    "no floor yet: {} floor windows found the chip out of RX, so this \
+                         slot has not stayed in RX long enough to poll",
                     self.away
                 );
             }
-            return "no floor yet: the scan loop reads GetRssiInst once a second only while a \
-                    slot is armed in RX, and this slot has not had one such poll"
+            return "no floor yet: GetRssiInst is read once a second only while a slot is \
+                 armed in RX, and this slot never had such a poll"
                 .to_string();
         }
         if self.rejected == self.reads {
             return format!(
-                "no floor: {}/{} GetRssiInst reads this run were rejected as implausible \
-                 (outside -125..=-20 dBm) and are in no number above. The loop asks GetStatus \
-                 before it reads, so these were taken with the chip reporting RX — which points \
-                 at this clone not implementing opcode 0x15 (fact 7: GetVersion is absent here) \
-                 rather than at a slot that had left RX. `rr-spike --noise` is the probe that \
-                 answers it",
+                "no floor: {}/{} GetRssiInst reads this run were rejected as \
+                     implausible (outside -125..=-20 dBm). They were taken in RX, so this \
+                     points at the clone not implementing opcode 0x15 (fact 7), not at a \
+                     slot that left RX — `rr-spike --noise` answers it",
                 self.rejected, self.reads
             );
         }
         format!(
-            "no floor in this window: {} GetRssiInst reads this run, {} rejected as implausible, \
-             and none of the plausible ones is inside the window being asked about — this slot \
-             has not been armed in RX for a second within it",
+            "no floor in this window: {} reads this run, {} rejected, and no plausible \
+                 one falls inside the window — widen it or the run is older than its \
+                 samples",
             self.reads, self.rejected
         )
     }
@@ -1237,10 +1233,8 @@ impl ChannelCondition {
             return None;
         }
         Some(format!(
-            "{} times this run the loop reached the floor window and GetStatus said the chip was \
-             not in RX, so it did not read; those are not counted as reads at all. A slot leaves \
-             RX on its own when the chip-side timer from `[relay] rx_timeout_s` expires, and a \
-             level read in any other mode is a number about nothing",
+            "{} floor windows found the chip out of RX, so it did not read — not \
+                 counted as reads. A level read outside RX is a number about nothing",
             self.away
         ))
     }
@@ -1260,21 +1254,21 @@ impl ChannelCondition {
             .sum();
         let watched = self.watched_ms(from);
         let mut caveats = vec![
-            "gaps are measured only while this slot was listening, so they are the interval \
-             between frames WE HEARD, not between frames that were on the air"
+            "gaps are measured only while this slot was listening: the interval \
+                 between frames WE HEARD, not between frames on the air"
                 .to_string(),
         ];
         if cad {
             caveats.push(format!(
-                "this plan CAD-probes the slot continuously, so it watched {}% of the {window_s}s \
-                 window and a gap here is close to the true inter-arrival time",
+                "this plan CAD-probes the slot continuously: it watched {}% of the \
+                     {window_s}s window, so a gap here is close to the true inter-arrival \
+                     time",
                 watched_pct(watched, window_s)
             ));
         } else {
             caveats.push(format!(
-                "this plan time-slices the radio: the slot watched {}% of the {window_s}s window, \
-                 so the distribution is partly our own scan cycle — a gap can hide up to that \
-                 much silence, and the median is an upper bound on the real one",
+                "this plan time-slices the radio: the slot watched {}% of the \
+                     {window_s}s window, so the median is an upper bound",
                 watched_pct(watched, window_s)
             ));
         }
@@ -1316,8 +1310,8 @@ impl ChannelCondition {
             return None;
         }
         Some(format!(
-            "only the last {} gaps are kept and they reach back {} s, less than the {window_s}s \
-             window — every number above is over that shorter span",
+            "only the last {} gaps are kept and they reach back {} s, less than the \
+                 {window_s}s window — every number above is over that shorter span",
             self.gaps.len(),
             now.saturating_sub(oldest)
         ))
@@ -1350,29 +1344,28 @@ impl ChannelCondition {
                 false_pct: Some(round2(false_hits as f64 * 100.0 / probes as f64)),
                 caveats: vec![
                     format!(
-                        "busy_pct is the CAD busy fraction: {busy_probes} of {probes} probes on \
-                         this slot found a preamble. A probe is a few symbols, so this is \
-                         \"how often the air was carrying something when we looked\", and a \
-                         detection is a preamble, not a completed frame"
+                        "busy_pct is the CAD busy fraction: {busy_probes} of {probes} \
+                             probes found a preamble — how often the air carried something \
+                             when we looked. A preamble is not a completed frame"
                     ),
                     format!(
-                        "occupied_ms ({occupied_ms} ms) is the airtime of frames that actually \
-                         completed in RX during the {window_s}s window and is a separate \
-                         measurement from the probe fraction, not its numerator"
+                        "occupied_ms ({occupied_ms} ms) is the airtime of frames that \
+                             completed in RX during the {window_s}s window — its own \
+                             measurement, not the probe fraction's numerator"
                     ),
                     format!(
-                        "false_pct is the false-alarm fraction: {false_hits} of {probes} \
-                         probes ({false_pre} of them with the preamble bit latched) found \
-                         nothing by the header deadline. The denominator is the probes that \
-                         completed; the {late} CAD commands that produced no CAD_DONE in \
-                         budget are cad_late and join neither tally"
+                        "false_pct is the false-alarm fraction: {false_hits} of \
+                             {probes} probes ({false_pre} with the preamble bit latched) \
+                             found nothing by the header deadline. The denominator is \
+                             completed probes; the {late} that produced no CAD_DONE are \
+                             cad_late"
                     ),
                 ],
             };
         }
         let mut caveats = vec![
-            "a dwell scan hears a fraction of the air: busy_pct is a LOWER BOUND, because a frame \
-             that starts while this slot is not the one being dwelt on is never counted"
+            "a dwell scan hears a fraction of the air: busy_pct is a LOWER BOUND — a \
+                 frame that starts while another slot is dwelt on is never counted"
                 .to_string(),
             format!(
                 "basis is Sum heard-frame airtime / {} ms the slot was armed in RX during the \
@@ -1770,10 +1763,8 @@ pub fn thermal_floor_dbm(bw_khz: u32) -> f64 {
 
 fn with_thermal_note(mut row: NoiseRow) -> NoiseRow {
     row.caveats.push(
-        "thermal_floor_dbm is arithmetic, not a measurement: -174 dBm/Hz + 10*log10(bw_hz) for \
-         this slot's bandwidth. It excludes the receiver's own noise figure, so margin_db \
-         (floor - thermal) is an upper bound on how much of the floor is this radio and its \
-         environment; no noise figure is published, because none is measured"
+        "thermal_floor_dbm is arithmetic, not a measurement: -174 dBm/Hz + \
+             10*log10(bw_hz). It excludes the noise figure, so margin_db is an upper bound"
             .to_string(),
     );
     row
@@ -2232,9 +2223,9 @@ pub enum SurveyHitOutcome {
 }
 
 /// The honesty caveat, repeated verbatim in every [`SurveyView`].
-const SURVEY_NOTE: &str = "per-combo detection is probabilistic (one visit per cycle): a row \
- with zero hits means no detections were observed while this run sampled it — never proof \
- that a frequency is empty";
+const SURVEY_NOTE: &str =
+    "one visit per cycle: zero hits means this run did not detect it — never that the band \
+     is empty";
 
 /// The survey run's private state: when it started, what it walks, and the
 /// rows it has accumulated. Written by the survey loop, read by
@@ -3648,9 +3639,8 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             let want_mc = matches!(which.as_str(), "meshcore" | "both" | "any");
             if (want_mt && !mt) && (want_mc && !mc) {
                 return json!({"ok": false, "code": "not_armed", "error":
-                    "advert: neither identity is armed in this run — a monitor run never \
-                     transmits, and a table that is off has no frame to send. Enable \
-                     [nodeinfo] or [mc_advertise] first (the change lands at restart)"});
+                    "advert: neither identity is armed in this run — a monitor run \
+                         never transmits. Enable [nodeinfo] or [mc_advertise] and restart"});
             }
             if want_mt && !mt {
                 return json!({"ok": false, "code": "not_armed", "error":
@@ -3673,9 +3663,8 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
         "restart" => {
             if shared.is_fabric() {
                 return json!({"ok": false, "code": "fabric", "error":
-                    "this run is a [[radios]] fabric: one process serves every radio, and \
-                     re-execing it drops every board's scan state at once. Stop the fabric and \
-                     start it again instead."});
+                    "this run is a [[radios]] fabric: re-execing one process drops \
+                         every board at once. Stop the fabric and start it again"});
             }
             // Parked like `send` and `shutdown`: the request itself never
             // kills the process. The engine's loop-top hook owns what happens
@@ -3714,9 +3703,9 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             }
             if shared.is_fabric() {
                 return json!({"ok": false, "code": "fabric", "error":
-                    "this run is a [[radios]] fabric: one process serves every radio, so a \
-                     per-member mode switch would drop the other boards' scan state. Stop the \
-                     fabric and start it as the mode you want."});
+                    "this run is a [[radios]] fabric: a per-member mode switch would \
+                         drop the other boards' state. Restart the fabric in the mode you \
+                         want"});
             }
             let from = shared.mode_name();
             if from == to {
@@ -3755,10 +3744,9 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 }
                 if !shared.can_start.load(Ordering::Relaxed) {
                     return json!({"ok": false, "code": "no_survey", "error":
-                        "this run's config file has no [survey] grid, so there is nothing \
-                         for a scan to walk — write one first (the dashboard's Start scan \
-                         writes the default, or add band/sfs/bws under [survey] and \
-                         restart)"});
+                        "this run's config file has no [survey] grid, so a scan has \
+                             nothing to walk — the dashboard's Start scan writes the \
+                             default, or add band/sfs/bws under [survey] and restart"});
                 }
                 // Minutes, because that is the unit a human picks a scan by. The
                 // bound keeps a mistyped number from parking a repeater for a

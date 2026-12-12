@@ -170,15 +170,16 @@ export function AirActivity() {
       <details className="inline-help air-help">
         <summary>About this card</summary>
         <div className="page-help-body">
+          <p>RX flashes when a frame is heard, again when it decrypts.</p>
           <p>
-            RX flashes when a frame is heard, again when it decrypts; TX flashes only when the{" "}
-            <code>on air</code> receipt and an advert leave — a decision to repeat does not light it.
-            A lamp goes dark {LIT_S} s after its frame, so a quiet air reads quiet.
+            TX flashes only on the <code>on air</code> receipt and an advert — a decision to repeat
+            does not light it.
           </p>
+          <p>A lamp goes dark {LIT_S} s after its frame, so a quiet air reads quiet.</p>
+          <p>Counts are this page&rsquo;s own; the cards above are the run&rsquo;s totals.</p>
           <p>
-            Counts are this page&rsquo;s own, from when it opened — the cards above are the run&rsquo;s
-            totals. Noise rows are the daemon&rsquo;s window over every slot; an unmeasured value
-            reads &ldquo;—&rdquo;, never 0 dBm.
+            An unmeasured value reads &ldquo;—&rdquo;, never 0 dBm. Silence is this run&rsquo;s
+            sampling, not an empty air.
           </p>
         </div>
       </details>

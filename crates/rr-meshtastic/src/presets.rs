@@ -348,7 +348,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "US",
         firmware_name: "LongFast",
-        note: "The US factory-reset default (slot 20 of 104) and the air this bench repeats on: a peer bot decoded our frame and quoted the SNR (facts 9, 22).",
+        note: "US factory default (slot 20 of 104) and the air this bench repeats on: a peer \
+             bot decoded our frame and quoted the SNR (facts 9, 22).",
         verified: true,
     },
     Preset {
@@ -370,7 +371,8 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "US",
         firmware_name: "LongTurbo",
-        note: "CR 8 at 500 kHz, 1.875 MHz from LongFast: the preset name chooses the slot, so a net that moved here is inaudible to a LongFast-only plan.",
+        note: "CR 8 at 500 kHz, 1.875 MHz from LongFast: the name chooses the slot, so a net \
+             that moved here is inaudible to a LongFast plan.",
         verified: false,
     },
     Preset {
@@ -386,7 +388,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "US",
         firmware_name: "ShortTurbo",
-        note: "The 500 kHz band's fastest preset, and the factory hash puts it near the top of the band (slot 50 of 52) — same air as MediumTurbo/LongTurbo only by bandwidth, never by slot.",
+        note: "The 500 kHz band's fastest preset, factory slot 50 of 52 — the same bandwidth \
+             as MediumTurbo and LongTurbo, never the same slot.",
         verified: false,
     },
     Preset {
@@ -400,7 +403,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "US",
         firmware_name: "MediumTurbo",
-        note: "Factory slot 47 of 52. Shares the 500 kHz grid with ShortTurbo and LongTurbo but no frequency with either, so a two-slot plan cannot cover the Turbo family.",
+        note: "Factory slot 47 of 52: the 500 kHz grid with ShortTurbo and LongTurbo, no \
+             frequency with either, so a two-slot plan cannot cover the Turbo family.",
         verified: false,
     },
     Preset {
@@ -414,7 +418,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "US",
         firmware_name: "ShortFast",
-        note: "Congestion-driven nets move to ShortFast. Slot 68 of 104 is where an unmodified node lands; a net whose primary channel was renamed sits on another slot of the same band.",
+        note: "Congestion nets move to ShortFast. Slot 68 of 104 is where an unmodified node \
+             lands; a renamed primary channel moves it within the band.",
         verified: false,
     },
     Preset {
@@ -430,7 +435,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "US",
         firmware_name: "ShortSlow",
-        note: "250 kHz like ShortFast, one SF slower — the same slot grid, a different channel, so hearing ShortFast here says nothing about ShortFast traffic elsewhere.",
+        note: "250 kHz like ShortFast, one SF slower — the same grid, a different channel, \
+             so hearing ShortFast here says nothing about it elsewhere.",
         verified: false,
     },
     Preset {
@@ -444,7 +450,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "US",
         firmware_name: "MediumFast",
-        note: "A common congestion escape from LongFast. SF9 at 250 kHz is ~4x the airtime per bit of LongFast, so a duty-cycled net can carry more of it.",
+        note: "A common congestion escape from LongFast: SF9 at 250 kHz is ~4x its airtime \
+             per bit, so a duty-cycled net carries more.",
         verified: false,
     },
     Preset {
@@ -474,7 +481,8 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "US",
         firmware_name: "LongMod",
-        note: "Half the bandwidth and one coding rate away from LongFast, so it is inaudible to a LongFast plan in both directions. CR 8, and firmware hashes the name \"LongMod\" to reach this slot.",
+        note: "Half the bandwidth and one coding rate from LongFast, so neither hears the \
+             other. CR 8; firmware hashes the name \"LongMod\" to reach this slot.",
         verified: false,
     },
     Preset {
@@ -490,7 +498,8 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "US",
         firmware_name: "LongSlow",
-        note: "The slowest preset US allows: a 128 B frame is several seconds of airtime, so a dwell derived from it is long and a multi-slot plan pays for it (see the coverage table).",
+        note: "The slowest preset US allows: a 128 B frame is seconds of airtime, so the \
+             dwell it derives is long — see the coverage table.",
         verified: false,
     },
     // --------------------------------------------------------------- EU_868 ---
@@ -539,7 +548,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "EU_868",
         firmware_name: "ShortSlow",
-        note: "One of five EU_868 presets that all sit on 869.525: the band has a single 250 kHz slot, so SF is the only thing separating those nets.",
+        note: "One of five EU_868 presets on 869.525: the band has one 250 kHz slot, so only \
+             the SF separates those nets.",
         verified: false,
     },
     Preset {
@@ -552,7 +562,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "EU_868",
         firmware_name: "MediumFast",
-        note: "869.525 again, at SF9. Duty cycle in this band is 10 %, which is why a busy EU net moves up the SFs rather than to another frequency.",
+        note: "869.525 at SF9. This band's duty cycle is 10 %, so a busy EU net moves up the \
+             SFs rather than to another frequency.",
         verified: false,
     },
     Preset {
@@ -565,7 +576,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "EU_868",
         firmware_name: "MediumSlow",
-        note: "The EU_868 net that is not LongFast is usually one of these — same frequency, different SF, so a LongFast-only plan sees silence (fact 30's failure signature).",
+        note: "The EU_868 net that is not LongFast is usually one of these: same frequency, \
+             different SF — fact 30's silence.",
         verified: false,
     },
     Preset {
@@ -580,7 +592,8 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "EU_868",
         firmware_name: "LongMod",
-        note: "A 125 kHz preset gets two slots in this band and the factory hash takes the second. 869.525 is not one of them — the wider channel moves the centre.",
+        note: "A 125 kHz preset gets two slots in this band and the factory hash takes the \
+             second; 869.525 is not one of them.",
         verified: false,
     },
     Preset {
@@ -594,7 +607,8 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "EU_868",
         firmware_name: "LongSlow",
-        note: "The other 125 kHz slot of the band, at SF12 — a 128 B frame here costs several seconds of airtime, so read the coverage table before adding it to a plan.",
+        note: "The band's other 125 kHz slot, at SF12 — a 128 B frame costs seconds, so read \
+             the coverage table before adding it.",
         verified: false,
     },
     // --------------------------------------------------------------- EU_433 ---
@@ -753,7 +767,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "EU_866",
         firmware_name: "LiteSlow",
-        note: "One of the four channels firmware names for this band (865.7/866.3/866.9/867.5), 2.5 % duty cycle. Selecting a LITE preset on an EU_868 node switches its region to EU_866.",
+        note: "One of the four channels firmware names (865.7/866.3/866.9/867.5), 2.5 % duty \
+             cycle. A LITE preset switches an EU_868 node's region to EU_866.",
         verified: false,
     },
     Preset {
@@ -767,7 +782,8 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "EU_866",
         firmware_name: "LiteFast",
-        note: "EU_866's own default preset, on the second of its four channels. The 400 kHz spacing is what puts these centres where they are — the band is not a continuous grid.",
+        note: "EU_866's own default preset, the second of its four channels. The 400 kHz \
+             spacing places these centres — the band is not a continuous grid.",
         verified: false,
     },
     // ------------------------------------------------------------- EU_N_868 ---
@@ -788,7 +804,8 @@ pub const ALL: &[Preset] = &[
         cr: 6,
         region: "EU_N_868",
         firmware_name: "NarrowSlow",
-        note: "The narrow band's fixed channel (869.442, the first of the three centres firmware names) — CR 4/6, which nothing else in this table uses, so a 4/5 slot here hears nothing.",
+        note: "The narrow band's fixed channel (869.442, first of firmware's three centres) \
+             at CR 4/6 — the only 4/6 in this table, so a 4/5 slot hears nothing.",
         verified: false,
     },
     Preset {
@@ -802,7 +819,8 @@ pub const ALL: &[Preset] = &[
         cr: 6,
         region: "EU_N_868",
         firmware_name: "NarrowFast",
-        note: "Same channel as NarrowSlow — the region fixes the slot, so only the SF separates them. Not 869.525: that centre belongs to the 250 kHz EU_868 channel.",
+        note: "Same channel as NarrowSlow — the region fixes the slot, so only the SF \
+             separates them. Not 869.525, which is EU_868's 250 kHz channel.",
         verified: false,
     },
 ];
@@ -833,22 +851,11 @@ pub fn channel_name_for_hash(hash: u8) -> Option<&'static str> {
 ///
 /// The endpoint's `note` explains the missing *keys*; this explains the missing
 /// *rows*, which is the other thing a slot editor gets asked.
-pub const UNLISTED: &str = "Only presets this project can place. The preset itself is always \
-                            firmware's (SF/BW/CR from MeshRadio.h); what needs a source is the \
-                            FREQUENCY, so the rows are the presets of the regions this table can \
-                            derive a factory slot for — US, EU_868, EU_433, EU_866 and EU_N_868. \
-                            Other regions (CN, ANZ, JP, RU, KR, TW, IN, NZ_865, TH, BR_902, …) are \
-                            the same arithmetic on their own band edges: firmware's `regions[]` \
-                            gives the start, end, spacing and padding, the band holds \
-                            `round(span / (spacing + 2*padding + bw))` slots, and an unmodified \
-                            node sits on `djb2(preset display name) % slots` — or read the slot \
-                            off your own node, which is the honest answer if its primary channel \
-                            was renamed, because the hash is of that name. Also absent: the TINY \
-                            presets (2 m / 70 cm amateur regions, which need a licensed band and \
-                            a radio that covers it) and the wide-LORA variants (812.5/1625 kHz in \
-                            MY_919 and LORA_24), which this project's radio bandwidth field does \
-                            not reach. A wrong frequency reads as silence, not as an error, so \
-                            guessing is not a free attempt here.";
+pub const UNLISTED: &str =
+    "Factory slots are derived only for US, EU_868, EU_433, EU_866 and EU_N_868; any \
+         other region is firmware's `regions[]` arithmetic on its own band edges. Firmware \
+         hashes the slot from the primary channel's name, so a renamed channel sits \
+         elsewhere. A wrong frequency reads as silence, not as an error.";
 
 /// A table entry as `GET /api/config/presets` serves it: the preset, the
 /// `protocol` it belongs to (this crate knows it; an endpoint should not have to
