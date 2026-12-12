@@ -1737,7 +1737,8 @@ A row counts what the loop did with one combination:
 
 **Zero hits is not an empty frequency.** Detection is probabilistic and the
 run visits each combination once per cycle, so `hits: 0` means exactly and
-only "no detections were observed while this run visited it". The same `note`
+only "one visit per cycle: zero hits means this run did not detect it — never that the band
+is empty". The same `note`
 travels in every answer, and a page is expected to carry it beside the table —
 an operator reading the survey as a spectrum map would be reading a sampling
 artefact as a fact about the air.
