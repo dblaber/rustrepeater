@@ -51,7 +51,7 @@
 //! trees: they describe *this daemon*, and no firmware consumer has a schema for
 //! them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -93,6 +93,13 @@ const BACKOFF_MAX: Duration = Duration::from_secs(120);
 /// Unacknowledged QoS 1 publishes before the loop stops queueing and drains. A
 /// broker that accepts bytes and never answers PUBACK is not a licence to grow RAM.
 const MAX_INFLIGHT: usize = 100;
+
+/// How many Meshtastic packet identities `(from, id)` one session remembers as
+/// already offered to the firmware uplink. Firmware's gateway publishes a packet
+/// **once per id**, however many copies it hears; the history is bounded so a
+/// busy air cannot grow it without limit, and 8192 ids is minutes of the busiest
+/// air this daemon has seen.
+const UPLINK_DEDUP_CAP: usize = 8192;
 
 /// The loop's cadence, and the granularity of a backoff sleep — so a
 /// `ctl shutdown` that lands mid-backoff is served in a fifth of a second.
@@ -519,6 +526,13 @@ struct Session {
     snoop: u64,
     /// Cursor into the event ring, for the TX feed.
     events: u64,
+    /// Meshtastic packet identities `(from, id)` already offered to the firmware
+    /// uplink. Firmware dedups on that pair before it decodes or uploads, so one
+    /// envelope per id is what a stock gateway sends — not one per relayed copy.
+    uplinked: HashSet<(u32, u32)>,
+    /// FIFO companion to [`Session::uplinked`]; the oldest entry is popped past
+    /// [`UPLINK_DEDUP_CAP`].
+    uplinked_order: VecDeque<(u32, u32)>,
     next_status: Instant,
     next_metrics: Instant,
     next_ping: Instant,
@@ -586,12 +600,29 @@ impl Session {
             stop: a.stop,
             snoop: 0,
             events: 0,
+            uplinked: HashSet::new(),
+            uplinked_order: VecDeque::new(),
             next_status: Instant::now(),
             next_metrics: Instant::now(),
             next_ping: Instant::now(),
             pid: 0,
             inflight: BTreeSet::new(),
         })
+    }
+
+    /// Remember that a Meshtastic packet identity `(from, id)` has been offered
+    /// to the firmware uplink. FIFO-bounded so a session that runs for a week
+    /// cannot grow the set without limit; eviction is invisible because a packet
+    /// id this old has already scrolled out of the snoop ring too.
+    fn note_uplinked(&mut self, key: (u32, u32)) {
+        if self.uplinked.insert(key) {
+            self.uplinked_order.push_back(key);
+            if self.uplinked_order.len() > UPLINK_DEDUP_CAP {
+                if let Some(old) = self.uplinked_order.pop_front() {
+                    self.uplinked.remove(&old);
+                }
+            }
+        }
     }
 
     /// This session's row in `Shared`, for `/api/status` and `ctl status`.
@@ -805,24 +836,22 @@ impl Session {
         Ok(true)
     }
 
-    /// The RX feed: one message per frame the PHY reported, decoded or not — the
-    /// snoop ring, because "which slot heard it" and "was it readable" are fields
-    /// there and prose in the event log.
-    ///
-    /// The two formats are two different claims, which is why they share only the
-    /// walk and not the body:
+    /// The RX feed walks the snoop ring, because "which slot heard it" and "was it
+    /// readable" are fields there and prose in the event log. The two formats make
+    /// two different claims, which is why they share only the walk:
     ///
     /// * [`BusFormat::Firmware`] puts a binary `ServiceEnvelope` on
-    ///   `<root>/2/e/<channel>/!<gateway>` for a **Meshtastic** frame, with the
-    ///   payload as heard when `[mqtt] encryption` is on and opened when it is off
-    ///   — the shape firmware's `MQTT::onSend` produces and the only one a stock
-    ///   client or `meshmonitor` subscribes to.
-    /// * [`BusFormat::Json`] puts one JSON row per hearing on `<root>/rx`, MeshCore
-    ///   included, which is this project's own diagnostic feed.
+    ///   `<root>/2/e/<channel>/!<gateway>` for a **Meshtastic** hearing the daemon
+    ///   decoded, one per `(from, id)` however many copies it heard — with the
+    ///   payload as heard when `[mqtt] encryption` is on and opened when it is off.
+    ///   That is the shape firmware's `MQTT::onSend` produces and the only one a
+    ///   stock client or `meshmonitor` subscribes to.
+    /// * [`BusFormat::Json`] puts one JSON row per hearing on `<root>/rx`, decoded
+    ///   or not, MeshCore included: this project's own diagnostic feed.
     ///
-    /// A frame the first shape cannot carry is **counted** in `skips`, never
-    /// quietly dropped: `metrics` publishes the tally, so a `2/e/` tree that stays
-    /// empty has an explanation instead of a shrug.
+    /// A hearing the first shape cannot carry is **counted** in `skips` (or in the
+    /// dedup history), never quietly dropped: `metrics` publishes the tally, so a
+    /// `2/e/` tree that stays empty has an explanation instead of a shrug.
     fn publish_rx(&mut self, w: &mut TcpStream, r: &mut BufReader<TcpStream>) -> Result<()> {
         if self.snoop >= self.shared.snoop_count() {
             return Ok(());
@@ -847,12 +876,27 @@ impl Session {
                     let body = rx_payload(&row, self.cfg.plaintext);
                     self.publish(w, r, &topic, body.to_string().as_bytes(), false)?;
                 }
-                BusFormat::Firmware => match self.envelope_for(&row) {
-                    Ok((topic, bytes)) => self.publish(w, r, &topic, &bytes, false)?,
-                    Err(why) => {
-                        *self.skips.entry(why).or_insert(0) += 1;
+                BusFormat::Firmware => {
+                    // Firmware's gateway dedups on `(from, id)` *before* it
+                    // decodes or uplinks (`PacketHistory::wasSeenRecently`), so
+                    // a relayed or duplicate copy of a packet we have already
+                    // offered is the same MeshPacket and must not become another
+                    // reception on the bus. Publishing every hearing is what made
+                    // malla show one gateway repeating one telemetry frame five
+                    // times. `id == 0` is not a floodable id and firmware exempts
+                    // it from the history, so it is exempt here too.
+                    let key = uplink_key(&row);
+                    if key.is_some_and(|k| self.uplinked.contains(&k)) {
+                        continue;
                     }
-                },
+                    if let Some(k) = key {
+                        self.note_uplinked(k);
+                    }
+                    match self.envelope_for(&row) {
+                        Ok((topic, bytes)) => self.publish(w, r, &topic, &bytes, false)?,
+                        Err(why) => *self.skips.entry(why).or_insert(0) += 1,
+                    }
+                }
             }
         }
         if truncated {
@@ -903,21 +947,32 @@ impl Session {
     ///   `ServiceEnvelope.gateway_id` is the same string. Without one there is no
     ///   truthful topic, and an invented id would list a node that does not exist.
     /// * `no_channel_name` — the topic's channel level is firmware's
-    ///   `channels.getGlobalId()`; a frame whose header we never parsed has no
-    ///   hash to name it by either.
+    ///   `channels.getGlobalId()`; a frame that is decoded on a channel whose name
+    ///   this daemon cannot know (a renamed public channel, an unparsed header)
+    ///   has no topic to be put on. A hash is not a channel level a Meshtastic
+    ///   client subscribes to.
     /// * `no_ciphertext` — `encryption` is on, so firmware would uplink the bytes
     ///   as heard, and this row has none (a frame with no radio header at all).
-    /// * `not_decrypted` — `encryption` is off, and so is firmware: it publishes
-    ///   the decoded packet or nothing at all (`MQTT.cpp` logs "nothing, pkt not
-    ///   decrypted"). This is the one people expect to be the other way round, so
-    ///   it is worth saying plainly: `encryption` chooses *which* variant goes up,
-    ///   not whether unreadable traffic goes up.
+    /// * `not_decrypted` — the hearing never opened, and firmware's gateway
+    ///   publishes only a hearing it decoded (`Router::perhapsHandleReceived`,
+    ///   `decodedState == DECODE_SUCCESS`). This is the one people expect to be
+    ///   the other way round: `encryption` chooses *which* variant of a decoded
+    ///   hearing goes up — ciphertext or opened payload — not whether a still-
+    ///   encrypted broadcast is published. (The one exception, an undecryptable
+    ///   PKI DM between two other nodes, is a path this daemon does not answer.)
     fn envelope_for(
         &self,
         row: &SnoopEntry,
     ) -> std::result::Result<(String, Vec<u8>), &'static str> {
         if row.protocol != "meshtastic" {
             return Err("meshcore");
+        }
+        // Firmware's RX uplink runs only for a hearing it decoded; a broadcast
+        // it could not open is not uploaded, with or without `encryption` on.
+        // Publishing it anyway put the on-air hash where the channel name
+        // belongs — the `0x9E` "invalid channel" malla showed.
+        if !row.decoded {
+            return Err("not_decrypted");
         }
         let gateway = self.gateway.as_deref().ok_or("no_gateway_id")?;
         let channel = channel_level(row).ok_or("no_channel_name")?;
@@ -1115,31 +1170,22 @@ impl Session {
 /// `channelId` it puts in the envelope).
 ///
 /// Firmware's value is `channels.getGlobalId(chIndex)`: the channel's configured
-/// **name**, so the same channel has the same topic level on every gateway that
-/// names it the same. Ours is the name of the row whose key opened the frame
-/// (`[channel] name`), which is the closest thing this daemon has to firmware's
-/// channel list — with two honest gaps:
+/// **name**. Ours is the name of the row whose key opened the frame, resolved by
+/// the scan loop — including firmware's own preset name for a published default
+/// key (`0x08 → LongFast`), because that hash can only be PSK #1 under that name.
 ///
-/// * a frame we could **not** decrypt has no name anywhere, only the header hash,
-///   so the topic says `0x78` rather than pretending to know what it is called;
-/// * a name that cannot be an MQTT topic level — `#`, `+`, `/`, whitespace or a
-///   NUL — is replaced by the hash too. That catches our own built-in row's label
-///   (`default #1`): a `#` in a topic is a wildcard to every subscriber, so a
-///   channel named that would make this gateway's traffic answer a stranger's
-///   subscription. A hash is always safe and always true.
+/// A channel level must be a legal MQTT topic level. When this daemon has no
+/// truthful name — an unparsed header, a renamed channel opened by the published
+/// key, our own built-in `default #1` label — it returns `None` and the hearing is
+/// skipped as `no_channel_name`, not published under `0x<hh>`. A hash identifies
+/// a channel; it is not a channel a Meshtastic client subscribes to, and putting
+/// it in the topic made malla list an "invalid channel" beside every stock gateway.
 fn channel_level(row: &crate::server::SnoopEntry) -> Option<String> {
-    let named = row
-        .channel
+    row.channel
         .as_deref()
         .map(str::trim)
-        .filter(|n| !n.is_empty() && n.chars().all(topic_safe));
-    match named {
-        Some(name) => Some(name.to_string()),
-        None => row
-            .channel_hash
-            .map(|hash| format!("0x{hash:02X}"))
-            .or_else(|| row.channel.clone()),
-    }
+        .filter(|n| !n.is_empty() && n.chars().all(topic_safe))
+        .map(str::to_string)
 }
 
 /// Whether a character may appear in one MQTT topic level (§4.7: a level is any
@@ -1156,6 +1202,19 @@ fn topic_safe(c: char) -> bool {
 /// protobuf `fixed32` carries.
 fn node_num(text: &Option<String>) -> Option<u32> {
     u32::from_str_radix(text.as_deref()?, 16).ok()
+}
+
+/// The Meshtastic packet identity the firmware uplink dedups on: `(from, id)`.
+///
+/// `PacketHistory::wasSeenRecently` returns false for `id == 0` ("not a
+/// floodable message ID"), so a hearing with no id is exempt from the dupe gate
+/// and every one of them is uplinked — this returns `None` for it rather than
+/// collapsing them onto `(from, 0)`.
+fn uplink_key(row: &SnoopEntry) -> Option<(u32, u32)> {
+    match (node_num(&row.from), node_num(&row.id)) {
+        (Some(from), Some(id)) if id != 0 => Some((from, id)),
+        _ => None,
+    }
 }
 
 /// One heard frame as it goes on the bus.
@@ -1914,19 +1973,18 @@ cr = 5
             "`encryption` on means the ciphertext goes up exactly as it was heard"
         );
 
-        // A frame no key opened still goes up in this shape — with no name to
-        // build a topic from, its hash is the level.
+        // A hearing no key opened is never uplinked — with `encryption` on or
+        // off. Firmware's gateway publishes only a hearing it **decoded**
+        // (`Router.cpp:1667-1692`, `decodedState == DECODE_SUCCESS`); the
+        // encrypted variant chooses *which* payload a decoded hearing carries,
+        // not whether a still-encrypted broadcast is published. Publishing it
+        // anyway put the on-air hash in the channel level — the `0x9E` "invalid
+        // channel" malla listed beside every stock `LongFast`.
         let deaf = snoop_row(None);
-        let (topic, _) = sealed
-            .envelope_for(&deaf)
-            .expect("the encrypted variant needs no key");
-        assert_eq!(topic, "shape/2/e/0x78/!f00d1a2b");
+        assert_eq!(sealed.envelope_for(&deaf).err(), Some("not_decrypted"));
 
-        // …and with `encryption` off, firmware publishes the decoded packet **or
-        // nothing at all** (`MQTT.cpp` returns and logs "nothing, pkt not
-        // decrypted"). This is the half people expect to be the other way round.
+        // …and with `encryption` off the opened payload is what goes up.
         let open = fw(false, Some("!f00d1a2b"));
-        assert_eq!(open.envelope_for(&deaf).err(), Some("not_decrypted"));
         let (topic, bytes) = open.envelope_for(&heard).expect("the decoded variant");
         assert_eq!(topic, "shape/2/e/dmb/!f00d1a2b");
         assert!(
@@ -1960,17 +2018,16 @@ cr = 5
             Some("no_ciphertext")
         );
 
-        // A name that cannot be one topic level is replaced by the hash. `#` is a
-        // wildcard to every subscriber, and the built-in row's own label is
-        // `default #1`, so this is not hypothetical.
+        // A name that cannot be one topic level has **no** channel level: a hash
+        // identifies a channel but is not one a Meshtastic client subscribes to.
+        // `#` is a wildcard to every subscriber, and our own built-in row is
+        // labelled `default #1`, so this is not hypothetical.
         let mut weird = heard.clone();
         weird.channel = Some("default #1".into());
-        let (topic, _) = sealed.envelope_for(&weird).expect("a hash is always safe");
-        assert_eq!(topic, "shape/2/e/0x78/!f00d1a2b");
+        assert_eq!(sealed.envelope_for(&weird).err(), Some("no_channel_name"));
         let mut blank = heard;
         blank.channel = Some("  ".into());
-        let (topic, _) = sealed.envelope_for(&blank).expect("so is a blank one");
-        assert_eq!(topic, "shape/2/e/0x78/!f00d1a2b");
+        assert_eq!(sealed.envelope_for(&blank).err(), Some("no_channel_name"));
     }
 
     /// What one hearing becomes on the wire, in each format.
@@ -2099,6 +2156,159 @@ cr = 5
                 }
             );
         }
+    }
+
+    /// One MeshPacket identity is one envelope per gateway, however many copies
+    /// of it the radio heard. Firmware dedups on `(from, id)` before it decodes
+    /// (`PacketHistory::wasSeenRecently`), so a relayed or duplicate copy is
+    /// never uploaded again — without this, malla showed one gateway repeating
+    /// one telemetry frame five times under the same mesh packet id.
+    #[test]
+    fn a_reheard_meshtastic_packet_is_uplinked_once_per_gateway() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        let broker = stub_broker(listener);
+        let shared = Arc::new(Shared::new("primary", Vec::new()));
+        let cfg = Mqtt {
+            meshtastic: crate::config::MqttMeshtastic {
+                air: crate::config::MqttAir {
+                    topic_root: "shape".into(),
+                    client_id: None,
+                },
+                ..Default::default()
+            },
+            ..mqtt(&format!("127.0.0.1:{port}"))
+        };
+        let mut ses = Session::new(SessionArgs {
+            mqtt: &cfg,
+            cfg: &test_cfg("primary"),
+            shared: shared.clone(),
+            radio: "primary",
+            shared_bus: false,
+            broker: format!("127.0.0.1:{port}"),
+            stop: Stop::default(),
+            gateway: Some("!f00d1a2b".into()),
+            air: Air::Meshtastic,
+        })
+        .expect("a session");
+        let (mut writer, mut reader) = connect(
+            &mut ses,
+            &crate::config::MqttAddr {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            None,
+        )
+        .expect("a connection");
+
+        // The first hearing and the relayed copy carry the same `from`/`id`, so
+        // only the first reaches the bus.
+        shared.push_snoop(snoop_row(Some("first hearing")));
+        let mut relayed = snoop_row(Some("relayed copy"));
+        relayed.dup = true;
+        shared.push_snoop(relayed);
+        ses.tick(&mut writer, &mut reader).expect("one tick");
+        writer
+            .write_all(&proto::Disconnect.encode())
+            .expect("the test ends the session");
+        writer.flush().ok();
+
+        let told = broker.join().expect("the stub broker");
+        let frames: Vec<_> = told
+            .published
+            .iter()
+            .filter(|(topic, ..)| !topic.ends_with("/status") && !topic.ends_with("/metrics"))
+            .collect();
+        assert_eq!(
+            frames.len(),
+            1,
+            "one MeshPacket id must go up once per gateway: {:?}",
+            told.published.iter().map(|(t, ..)| t).collect::<Vec<_>>()
+        );
+        assert_eq!(frames[0].0, "shape/2/e/dmb/!f00d1a2b");
+    }
+
+    /// The dedup key is the firmware pair exactly: `(from, id)`, with `id == 0`
+    /// exempt because `PacketHistory` treats it as not floodable.
+    #[test]
+    fn the_uplink_dedup_key_is_the_firmware_pair_and_exempts_id_zero() {
+        let mut row = snoop_row(Some("hello"));
+        assert_eq!(uplink_key(&row), Some((0x4089_3FB6, 0x1a2b_3c4d)));
+        row.id = Some("00000000".into());
+        assert_eq!(
+            uplink_key(&row),
+            None,
+            "firmware exempts id 0 from PacketHistory, so it is never deduped here"
+        );
+        row.id = None;
+        assert_eq!(uplink_key(&row), None, "no id, no dedup key");
+    }
+
+    /// A still-encrypted broadcast is counted, never published under its header
+    /// hash. Firmware uploads only a hearing it decoded (`Router.cpp:1667-1692`);
+    /// the `0x9E` channel malla showed was our publisher uploading an unopened
+    /// frame with the hash where the channel name belongs.
+    #[test]
+    fn a_still_encrypted_broadcast_is_counted_not_published() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        let broker = stub_broker(listener);
+        let shared = Arc::new(Shared::new("primary", Vec::new()));
+        let cfg = Mqtt {
+            meshtastic: crate::config::MqttMeshtastic {
+                air: crate::config::MqttAir {
+                    topic_root: "shape".into(),
+                    client_id: None,
+                },
+                ..Default::default()
+            },
+            ..mqtt(&format!("127.0.0.1:{port}"))
+        };
+        let mut ses = Session::new(SessionArgs {
+            mqtt: &cfg,
+            cfg: &test_cfg("primary"),
+            shared: shared.clone(),
+            radio: "primary",
+            shared_bus: false,
+            broker: format!("127.0.0.1:{port}"),
+            stop: Stop::default(),
+            gateway: Some("!f00d1a2b".into()),
+            air: Air::Meshtastic,
+        })
+        .expect("a session");
+        let (mut writer, mut reader) = connect(
+            &mut ses,
+            &crate::config::MqttAddr {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            None,
+        )
+        .expect("a connection");
+
+        shared.push_snoop(snoop_row(None));
+        ses.tick(&mut writer, &mut reader).expect("one tick");
+        writer
+            .write_all(&proto::Disconnect.encode())
+            .expect("the test ends the session");
+        writer.flush().ok();
+
+        let told = broker.join().expect("the stub broker");
+        let frames: Vec<_> = told
+            .published
+            .iter()
+            .filter(|(topic, ..)| !topic.ends_with("/status") && !topic.ends_with("/metrics"))
+            .collect();
+        assert!(
+            frames.is_empty(),
+            "an unopened broadcast has no channel name: {:?}",
+            told.published.iter().map(|(t, ..)| t).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ses.skips.get("not_decrypted"),
+            Some(&1),
+            "the skip tally is where an unopened hearing is counted"
+        );
     }
 
     /// A firmware-shaped run with nothing to say publishes nothing on `2/e/` and

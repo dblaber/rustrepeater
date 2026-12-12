@@ -2487,6 +2487,37 @@ for a directed unicast, no `rebroadcast_mode`/favorites/auth gates, and
 implementation list for those is tracked as **G1–G9** in `docs/TODO.md` under
 *Relay-policy gaps accepted at the 2026-12-11 malla audit*.
 
+**The uplink itself was the other half, and packet 4491089 proved both causes at
+once (2026-12-12).** The channel-name fix was necessary and not sufficient: malla
+still showed `0x9E` because a hearing this daemon could not open was being put on
+the bus as ciphertext under its header hash. Firmware uplinks a heard packet only
+on `decodedState == DECODE_SUCCESS` (`Router.cpp:1651`), and `MQTT::onSend` logs
+"nothing, pkt not decrypted" and returns for anything else (`MQTT.cpp:800`) —
+`encryption` chooses *which variant* of a decoded hearing goes up, not whether an
+unreadable broadcast does. (The one exception, an undecryptable PKI DM between two
+other nodes, is `perhapsUplinkOpaquePki`, a path this daemon does not answer.) It
+also dedups `(from, id)` in `PacketHistory` **before** decode or uplink
+(`wasSeenRecently`, `find(sender, id)`), exempting `id == 0`; our publisher walked
+every snoop row, so one packet heard five times became five receptions under one
+gateway. The operator's link is the proof of both: `/packet/4491089`
+(2026-12-12 03:47:55Z, a JRHY broadcast, port 0, 0 payload bytes) lists **5
+receptions / 1 gateway (rustrepeater)**, hops 5→6→6→6→7, channel `0x9E`. Fixed by
+`Session::envelope_for` returning `not_decrypted` for any `decoded: false` row
+under **either** `encryption` setting, `channel_level` no longer falling back to
+`0xhh` (a hearing with no truthful name is counted `no_channel_name`, never
+published under a hash — a hash identifies a channel, it is not one), and a
+bounded `(from, id)` FIFO in `Session` (`UPLINK_DEDUP_CAP` = 8192, `id == 0`
+exempt) so one MeshPacket id goes up once per gateway. Pinned by
+`a_reheard_meshtastic_packet_is_uplinked_once_per_gateway`,
+`a_still_encrypted_broadcast_is_counted_not_published`,
+`the_uplink_dedup_key_is_the_firmware_pair_and_exempts_id_zero`, and the reworked
+`a_firmware_uplink_names_the_channel_and_refuses_what_it_cannot_carry`;
+`cargo test --workspace` 898 green, clippy `-D warnings` clean, and
+`docs/mqtt.md` gained *One envelope per MeshPacket id*. The deployed daemon ran
+from 03:24:48 with MQTT on until an `exec` at 03:49:57 picked up the file's
+`[mqtt] enabled = false`, which is why `/api/status` now answers `publishes: 0`
+while malla still holds the rows from that 03:46–03:49 window.
+
 **A write confirmation is a title, one clause and the paths (2026-12-11, operator
 screenshot: the MQTT card's `Written` notice was a tall wall of prose).** Three
 causes, three fixes. (1) Every config-write `note` is now **one short clause**

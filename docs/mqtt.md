@@ -208,7 +208,7 @@ msh/US/NY/2/e/dmb/!24680bdf
 | --- | --- | --- |
 | `<root>` | `[mqtt.meshtastic.air] topic_root` (`msh` by default), plus a region level — `msh/<region>` — when the root is the default and the plan's first Meshtastic air matches a preset row or `[mqtt] region` names one | `MQTT.cpp:407` builds `cryptTopic = root + "/2/e/"`, `MQTT.cpp:389-391` the region rewrite |
 | `2/e/` | fixed | the same literal; `2` is the protobuf-portable-service format version and `e` the encrypted variant |
-| `<channel-id>` | the armed channel's **name**, else the preset's display name, else `Custom` | `channels.getGlobalId(chIndex)`, or `"PKI"` for a PKC packet |
+| `<channel-id>` | the armed channel's **name**, or the preset's own name recovered from a published-key hash; a hearing with neither is not uplinked | `channels.getGlobalId(chIndex)`, or `"PKI"` for a PKC packet |
 | `<gateway-node-id>` | who heard it — see *Who is `gateway_id`* | `nodeDB->getNodeId()`, i.e. this gateway's own id, not the sender's |
 
 `retained` is `false`, as it is in firmware: a held frame would be replayed to every new
@@ -244,12 +244,24 @@ packets to mqtt` pair, and it chooses **which variant goes up**:
 | `false` | `packet.decoded` — `portnum` plus the opened payload | `mp_decoded`, after `coerceNodeInfoUserId` |
 
 And in **both** settings, a frame this daemon could not decrypt publishes **nothing**.
-`Router.cpp:1650` publishes a heard packet only when `decodedState == DECODE_SUCCESS`,
+`Router.cpp:1651` publishes a heard packet only when `decodedState == DECODE_SUCCESS`,
 and `MQTT.cpp:800` returns early with "nothing, pkt not decrypted". So the default is
 the *narrower* of the two intuitions about "encrypted": it forwards the ciphertext of a
 frame whose PSK this radio holds, and stays silent about a frame it cannot open. That is
 what the operator's client expects — an MQTT bridge that uplinked undecryptable frames
 would fill a client's `2/e/` subscription with envelopes its own PSK cannot open either.
+
+### One envelope per MeshPacket id, not one per hearing
+
+A radio hears the same broadcast several times: the sender's first copy, then relayed
+copies with fewer hops left. Firmware's gateway dedups on `(from, id)` **before** it
+decodes or uplinks (`PacketHistory::wasSeenRecently`, `find(sender, id)`), so it puts
+**one** envelope on `2/e/` per packet id, however many copies it heard. `id == 0` is
+exempt (`PacketHistory` treats it as not floodable), so this session exempts it too.
+The history is a bounded FIFO (`UPLINK_DEDUP_CAP` = 8192 ids). Without it, every hearing
+became another bus row and malla showed a single gateway repeating one telemetry frame
+five times under one mesh packet id. A packet id older than the cap has long since left
+the snoop ring too.
 
 ### Deviations, and why
 
@@ -257,17 +269,16 @@ would fill a client's `2/e/` subscription with envelopes its own PSK cannot open
    own* `channels[]` array. A gateway holding one key cannot know the sender's array, and
    a made-up index is a fact about a device we are not. Consumers select on
    `channel_id`, which is the string in the topic anyway. A decoder reads it as `0`.
-2. **The channel level is a name we can more often recover than the key row's label.**
-   `topic_safe` refuses anything MQTT itself refuses or splits — an empty name,
-   whitespace, `#`, `+`, `/`, NUL — and falls back to `0xhh` of the on-air channel hash.
-   A frame opened by firmware's **published** default key is not in that position: its
-   header hash *is* the factory primary channel's own hash, so
-   `presets::channel_name_for_hash` recovers the preset name (`0x08` → `LongFast`) and the
-   topic carries the level every stock gateway writes, not `0x08`. The fallback is only
-   for a hash no preset claims (an unnamed default, `0x02`) or a name that would break the
-   topic. Before that resolution the key row's `default #1` label won the name and the
-   uplink went to `0x08` — the split channel a malla view showed beside every stock
-   gateway's `LongFast`.
+2. **The channel level is a channel name, or no uplink.** `topic_safe` refuses anything
+   MQTT itself refuses or splits — empty, whitespace, `#`, `+`, `/`, NUL. Firmware's
+   `channels.getGlobalId(chIndex)` is the channel's configured **name**, and a hash is
+   not a channel a Meshtastic client subscribes to. We use the name of the row whose key
+   opened the frame; a hearing opened by firmware's **published** default key recovers
+   the preset's own name from the header hash (`presets::channel_name_for_hash`; `0x08`
+   → `LongFast`). A hearing we cannot name — a renamed channel opened by the published
+   key, an unparsed header, our own built-in `default #1` label — is counted
+   `no_channel_name` and **not** published under `0xhh`. That fallback is what produced
+   the "invalid channel" malla listed beside every stock gateway's `LongFast`.
 3. **MeshCore frames never reach this tree.** There is no `ServiceEnvelope` for
    them; they are the MeshCore session's JSON rows, under its own root, and a
    session only uplinks its own airframe's hearings.
@@ -294,9 +305,9 @@ incrementing a counter that is published in the `bus` block of that session's
 | --- | --- |
 | `meshcore` | not Meshtastic air — the MeshCore session publishes it as its own JSON row instead |
 | `no_gateway_id` | nothing to put in the topic's last level and `gateway_id` |
-| `no_channel_name` | the row carries neither a usable channel name nor a channel hash — a header we could not fully read |
+| `no_channel_name` | the hearing is decoded but this daemon cannot name its channel (renamed channel opened by the published key, unparsed header, our own `default #1` label) — a hash is not a channel level |
 | `no_ciphertext` | `encryption = true` and no raw payload was kept for the row |
-| `not_decrypted` | `encryption = false` and the frame never opened |
+| `not_decrypted` | the hearing never opened, under **either** `encryption` setting — firmware uploads only a decoded hearing |
 | `ring_wrap` | the snoop ring wrapped over unread rows. The MeshCore session publishes its `gap` row on `<root>/rx`; the Meshtastic session counts it instead, because `<root>/2/e/…` is not a topic firmware publishes a gap on and putting a JSON row there would be our own shape leaking into the contract that exists to be interchangeable |
 
 Without this the only symptom of a mis-armed channel is a broker that receives nothing,
