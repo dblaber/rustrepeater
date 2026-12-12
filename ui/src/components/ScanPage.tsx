@@ -60,9 +60,8 @@ const DURATIONS: Array<[number, string]> = [
 const MINUTES_KEY = "rustrepeater.scan.minutes";
 const DEFAULT_MINUTES = 10;
 
-/** One draft pushed to the slot editor. The key is a *request*: `/slots` reads
- * it once, clears it, and folds it into the drafts — never a silent overwrite of
- * a plan someone typed. */
+/** One draft handed to the slot editor. `/slots` reads it once, clears it, and
+ * adds it to the plan. */
 const PREFILL_KEY = "rustrepeater.slots.prefill";
 
 const AIRFLOW: Record<string, string> = {

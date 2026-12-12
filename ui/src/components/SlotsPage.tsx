@@ -54,6 +54,15 @@ function uniqueName(drafts: SlotDraft[], protocol = "slot"): string {
   }
 }
 
+/** Add one prefilled slot to a plan, renaming it when the name is taken so two
+ * scans never stack under one name. */
+function foldIn(drafts: SlotDraft[], seed: SlotDraft): SlotDraft[] {
+  const used = new Set(drafts.map((d) => d.name));
+  let name = seed.name;
+  for (let i = 2; used.has(name); i++) name = `${seed.name}-${i}`;
+  return [...drafts, { ...seed, name }];
+}
+
 function sameDraft(a: SlotDraft, b: SlotDraft): boolean {
   const keys = ["name", "protocol", "freq_hz", "bw_khz", "sf", "cr", "preamble", "sync_word", "ldro", "dwell_ms", "radio", "duty_pct", "role"] as const;
   return keys.every((k) => (a[k] ?? null) === (b[k] ?? null));
@@ -237,9 +246,8 @@ export function SlotsPage() {
       if (!alive || !d) return;
       const fromFile = d.slots.map((s) => ({ ...s.draft }));
       setFileDrafts(fromFile);
-      // A "Use in a slot" click on /scan writes one draft here: the key is a
-      // request to seed the editor with that preset, never a silent overwrite of a
-      // plan the operator typed, so it wins once and is cleared.
+      // "Use in a slot" on /scan leaves a draft here; it is added to the plan,
+      // not swapped in for it.
       let seeded: SlotDraft[] | null = null;
       try {
         const raw = window.localStorage.getItem("rustrepeater.slots.prefill");
@@ -252,8 +260,14 @@ export function SlotsPage() {
         // A malformed prefill is the browser's own paste, not a fault worth a
         // page: the file's rows answer instead.
       }
-      const stored = seeded ?? loadStoredDrafts();
-      if (stored && stored.length > 0) {
+      const stored = loadStoredDrafts();
+      let next = stored && stored.length > 0 ? stored : fromFile;
+      if (seeded && seeded.length > 0) {
+        for (const s of seeded) next = foldIn(next, s);
+        persistDrafts(next);
+        setDrafts(next);
+        setDraftOrigin("storage");
+      } else if (stored && stored.length > 0) {
         setDrafts(stored);
         setDraftOrigin("storage");
       } else {
