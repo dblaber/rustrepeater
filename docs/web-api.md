@@ -709,6 +709,12 @@ What the reload costs, said rather than hidden:
   the reason this is a reload at all: nothing an in-process reload does can move
   them, so the daemon does not pretend otherwise.
 
+The exec keeps the PID, and that is what makes it safe inside a container: the
+child is still PID 1, still answers `docker stop` with the cooperative exit
+(measured as the init pid of a fresh pid namespace — 102 ms from SIGTERM to
+exit, after a write that had just made the process exec itself). A run that
+reloads itself is therefore not a run a supervisor loses.
+
 `restart` is `true` when a body omits it, because a write is the operator asking
 the **run** to change, not only the file. A script staging five writes behind one
 reload sends `"restart": false` on each and one `POST /api/restart` at the end —

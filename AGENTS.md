@@ -2852,9 +2852,20 @@ flush, then the MQTT good-bye before DISCONNECT) and `execvp`s its own argv.
 **Same PID, same ports, same supervisor**, and the `[state]` the child restores is
 the one the parent just wrote, so a reload cannot re-advertise on a stale
 `last_ts` or re-send a position packet id peers dedup on (fact 23's rule, one
-round later). A `survey` run reloads between grid steps, and — the half fact 45
-already established — **a signal never resumes**: `docker stop` asks this process
-to end. An in-process hot reload was considered and refused: mode,
+round later). **The exec keeps PID 1**, which is the deployment that matters:
+the deployed bench is a container, so the child is PID 1 and must still answer
+`docker stop`. Measured by running the daemon as the init pid of a fresh pid
+namespace (`unshare -r -p -f --mount-proc`), writing through `/api/config/slots`
+to make it exec, then signalling it: `signal 15 — stopping cooperatively…` →
+`stopping on request`, gone in **102 ms**, and `/proc/<pid>/status` shows SIGTERM
+in `SigCgt` afterwards (`signals::install` is in the one `main.rs` arm every mode
+runs, so the child reinstalls what its own exec reset). The residual window is
+between `execvp` and that `install` call, where the disposition is back to
+default — for a namespace init that is the case a container treats as ignored, so
+such a stop would fall through to docker's 10 s SIGKILL rather than being lost
+forever. Not measured; it is microseconds wide. A `survey` run reloads between
+grid steps, and — the half fact 45 already established — **a signal never
+resumes**: `docker stop` asks this process to end. An in-process hot reload was considered and refused: mode,
 `[radio] backend`, `[[radios]]`, `[server] port` and `[web] listen` are not
 movable by a running process, so an in-process path would be a partial mechanism,
 and fact 30 is the standing evidence that a partially-applied radio config reads
