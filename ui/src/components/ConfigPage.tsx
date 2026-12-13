@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
-import { get, post, ApiError, type ChannelRow, type McAdvertiseView, type NodeInfoView, type PositionFileView } from "../api";
+import { get, post, ApiError, type ChannelRow, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
 import { MqttPanel } from "./MqttPanel";
 import { McRelayToggle } from "./McRelayToggle";
 import { PageTitle } from "./PageTitle";
-import { restartLine, WriteOutcome } from "./WriteOutcome";
+import { WriteOutcome, writeOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 import { freqMHz, msTrim } from "../format";
 import "../styles/config.css";
 import { RunControls } from "./RunControls";
@@ -68,7 +68,18 @@ interface ConfigData {
 }
 
 interface ValidateOk { valid: boolean; warnings: string[]; effective?: EffectivePlan }
-interface ApplyOk { written: string; backup: string; restart_required: boolean; warnings: string[]; note: string }
+/** `POST /api/config/apply`. `changed` is the file's own before-and-after: a
+ * candidate pasted back exactly as it stands writes nothing (`written: null`) and
+ * reloads nothing, which is the only way a no-op does not cost a radio gap. */
+interface ApplyOk extends ReloadAnswer {
+  changed: boolean;
+  written: string | null;
+  backup: string | null;
+  restart_required: boolean;
+  matches_running?: boolean | null;
+  warnings: string[];
+  note: string;
+}
 
 /** The `[web]` credential keys as `/api/config` serves them. The hash and the
  * cleartext are both redacted to `{redacted: true, len}` (`is_secret` matches
@@ -136,10 +147,10 @@ export function ConfigPage() {
   const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config"), 5000, [credential]);
   const [editor, setEditor] = useState("");
   /** The editor's one answer, in the shape every write on this app answers:
-   * title, one clause, the paths as chips. */
-  const [result, setResult] = useState<
-    { kind: "idle" | "ok" | "err"; title: string; line?: string; warnings?: string[]; wrote?: string | null; backup?: string | null }
-  >({ kind: "idle", title: "" });
+   * title, one clause, the paths as chips — and the wait when the daemon parked
+   * its own reload for this write. `null` is "nothing answered yet", the same
+   * convention the other write pages use. */
+  const [result, setResult] = useState<WriteOutcomeProps | null>(null);
   const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
   /** What the operator touches stays open; the set-once facts and the paste box
    * fold into one Advanced disclosure (operator ask, 2026-12-11). */
@@ -149,7 +160,7 @@ export function ConfigPage() {
   const runValidate = async () => {
     if (!editor.trim()) return;
     setBusy("validate");
-    setResult({ kind: "idle", title: "" });
+    setResult(null);
     try {
       const res = await post<ValidateOk>("/api/config/validate", editor);
       setResult({ kind: "ok", title: "Valid", line: "the candidate loads", warnings: res.warnings });
@@ -164,17 +175,14 @@ export function ConfigPage() {
   const runApply = async () => {
     if (!editor.trim()) return;
     setBusy("apply");
-    setResult({ kind: "idle", title: "" });
+    setResult(null);
     try {
+      // `apply` posts raw TOML, so a changed write reloads the run unless the
+      // caller adds `?restart=false`; the answer's `restarting` is what the box
+      // waits on, and `writeOutcome` keeps the Restart button for the cases the
+      // daemon did not park one for.
       const res = await post<ApplyOk>("/api/config/apply", editor);
-      setResult({
-        kind: "ok",
-        title: "Written",
-        line: res.note ?? restartLine(res.restart_required),
-        warnings: res.warnings,
-        wrote: res.written,
-        backup: res.backup,
-      });
+      setResult(writeOutcome(res, () => void refresh()));
       void refresh();
     } catch (e) {
       setResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
@@ -417,16 +425,21 @@ export function ConfigPage() {
           </button>
         </div>
 
-        {result.kind !== "idle" ? (
+        {result ? (
           <WriteOutcome
             kind={result.kind}
             title={result.title}
             line={result.line}
+            restarting={result.restarting}
+            onApplied={result.onApplied}
+            details={result.details}
             warnings={result.warnings}
             wrote={result.wrote}
             backup={result.backup}
             className="cfg-outcome"
-          />
+          >
+            {result.children}
+          </WriteOutcome>
         ) : null}
 
         <details style={{ marginTop: 14 }}>

@@ -81,6 +81,27 @@
   color: var(--dim);
 }
 
+/* The live reload line: the daemon parked this restart itself, so the box waits
+   rather than offering a button. Word + icon + tint, never tint alone. */
+.wo-apply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--dim);
+}
+
+.wo-apply.done {
+  color: var(--ok-ink);
+}
+
+.wo-apply.err {
+  color: var(--err-ink);
+  font-weight: 400;
+  line-height: 1.45;
+}
+
 /* A path is the fact a chip carries, so it is mono and breakable — a long
    config path must not widen the box. */
 .wo-chips code {

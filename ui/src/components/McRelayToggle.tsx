@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { RefreshCw, Power } from "lucide-react";
 import { ApiError, postMcRelay } from "../api";
-import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { writeOutcome, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 
 interface Props {
   /** What the running scan loop armed with. */
@@ -17,10 +17,12 @@ interface Props {
 
 /**
  * The MeshCore relay switch. One boolean, written through
- * `POST /api/config/mc_relay`; the write answers `restart_required`, so the badge
- * says what the file says and, when it disagrees with the run, that a restart is
- * what arms it. A refusal (a file with no resolvable `path_hash`, a config that
- * stopped parsing) is shown verbatim — the daemon's sentence, not a rewrite.
+ * `POST /api/config/mc_relay`. A write that moved the file also parks the
+ * daemon's own reload, so the switch is on the air a moment later with no second
+ * click; the answer's `restarting` is that wait, and the badge beside the button
+ * keeps saying what the **file** says until the run has loaded it. A refusal (a
+ * file with no resolvable `path_hash`, a config that stopped parsing) is shown
+ * verbatim — the daemon's sentence, not a rewrite.
  */
 export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props) {
   const [busy, setBusy] = useState(false);
@@ -42,14 +44,10 @@ export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props
     setOutcome(null);
     try {
       const res = await postMcRelay({ enabled: !file });
-      setOutcome({
-        kind: "ok",
-        title: res.changed ? "Written" : "Already set",
-        line: res.changed ? res.note ?? restartLine(res.restart_required) : res.note,
-        warnings: res.warnings,
-        wrote: res.written,
-        backup: res.backup,
-      });
+      // The shared confirmation: `Config updated` / `No changes`, the wait when
+      // this write reloaded the run, and a `Restart daemon` button for the cases
+      // that did not (a staged write, or a `[[radios]]` fabric).
+      setOutcome(writeOutcome(res, onWritten));
       onWritten();
     } catch (e) {
       setOutcome({

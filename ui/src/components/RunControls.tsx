@@ -3,6 +3,7 @@ import { CircleOff, CircleStop, Loader2, Power, Radio, RotateCcw } from "lucide-
 import { RefreshCw } from "lucide-react";
 import { get, post, ApiError, type RunMode, type Status } from "../api";
 import { usePoll } from "../hooks/usePoll";
+import { useDaemonRestart } from "../hooks/useDaemonRestart";
 import { useAuth } from "../context/AuthContext";
 import "../styles/run.css";
 
@@ -74,6 +75,11 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
   const [restartArmed, setRestartArmed] = useState(false);
 
   const live = data as Status | null;
+  // The file and this process, as the daemon answered it. `true` is the one value
+  // that lights the pending control; `false` is "this run is running the file" and
+  // `null`/absent is *unknown* — a run with no file, or a file it could not read
+  // this instant — which must not light a button that promises to apply nothing.
+  const pendingConfig = live?.config?.pending === true;
   // One field: the daemon names its own mode. The old page read `monitor` off
   // the status document, which answers no such thing as a *mode* — a missing
   // flag read as `false`, and every run claimed to be `run` (or, once `mode`
@@ -133,43 +139,21 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
     [credential, mode, refresh, onQueued],
   );
 
-  /** Re-exec the process in place with the same argv. `POST /api/restart` parks
-   *  the request; the loop leaves cooperatively (state flush, MQTT good-bye),
-   *  the process re-execs, and the socket / API drop and come back. So this
-   *  waits for the daemon to answer again, not just for the reply. */
+  /** Re-exec the process in place with the same argv, and wait for the daemon to
+   *  answer again — `POST /api/restart` only proves the request was parked. The
+   *  parking and the poll live in `useDaemonRestart`, which the write
+   *  confirmations use too, so no surface can claim a restart on a weaker
+   *  condition than another one does. */
+  const restart = useDaemonRestart(() => {
+    setNote({ kind: "ok", text: "restarted" });
+    void refresh();
+  });
   const restartDaemon = useCallback(async () => {
-    setBusy("restart");
     setRestartArmed(false);
     setNote(null);
-    try {
-      await post("/api/restart", null);
-      onQueued?.();
-      setNote({ kind: "ok", text: "restarting…" });
-      const deadline = Date.now() + 30_000;
-      // Give it a beat to actually go down first, or the reply's own request can
-      // make this look answered when the old image is still alive.
-      await new Promise<void>((r) => window.setTimeout(r, 700));
-      while (Date.now() < deadline) {
-        try {
-          const s = await get<Status>("/api/status");
-          if (s) {
-            setNote({ kind: "ok", text: "restarted" });
-            void refresh();
-            break;
-          }
-        } catch {
-          // The old image is leaving, or the new one has not bound yet; retry.
-        }
-        await new Promise<void>((r) => window.setTimeout(r, 600));
-      }
-    } catch (e) {
-      // A fabric run refuses a restart; the daemon's own words say so.
-      const msg = e instanceof ApiError ? e.message : (e as Error).message;
-      setNote({ kind: "err", text: msg });
-    } finally {
-      setBusy(null);
-    }
-  }, [credential, refresh, onQueued]);
+    onQueued?.();
+    await restart.run();
+  }, [onQueued, restart]);
 
   const shutdown = useCallback(async () => {
     setBusy("stop");
@@ -318,16 +302,41 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
         </div>
       ) : (
         <>
-          <button
-            type="button"
-            className="btn sm ghost run-btn"
-            onClick={() => setRestartArmed(true)}
-            disabled={busy !== null || pending !== null}
-            title="Re-read the config: cooperative exit, then re-exec"
-          >
-            <RefreshCw size={13} />
-            Restart daemon…
-          </button>
+          {/* A file this run has not loaded gets the loud version of the same
+              control, one click and no confirm step: this is the button the
+              operator was asked to hunt for, and the run card is the one place
+              that is on every page. A write normally reloads the run by itself,
+              so `pending` is the exceptional case — a `[[radios]]` fabric, whose
+              daemon refuses to re-exec a process serving every radio, or an edit
+              made in a terminal no route ever saw. `null` is unknown (no file, or
+              a file unreadable right now) and lights nothing. */}
+          {pendingConfig ? (
+            <button
+              type="button"
+              className="btn sm primary run-btn"
+              onClick={() => void restartDaemon()}
+              disabled={restart.busy || busy !== null || pending !== null}
+              title={
+                live?.config?.path
+                  ? `${live.config.path} has changes this run has not loaded`
+                  : "the config file has changes this run has not loaded"
+              }
+            >
+              {restart.busy ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+              {restart.busy ? "Restarting…" : "Restart to apply"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn sm ghost run-btn"
+              onClick={() => setRestartArmed(true)}
+              disabled={busy !== null || pending !== null}
+              title="Re-read the config: cooperative exit, then re-exec"
+            >
+              <RefreshCw size={13} />
+              Restart daemon…
+            </button>
+          )}
           {destructive ? (
             <button type="button" className="btn sm ghost run-btn" onClick={() => setArmed(true)} disabled={busy !== null}>
               <Power size={13} />

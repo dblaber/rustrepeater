@@ -18,7 +18,7 @@ import {
 } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { PageTitle } from "./PageTitle";
-import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { writeOutcome, writeTitle, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 
 /**
  * `/channels` — the config's channel tables, editable: **add, rekey, rename,
@@ -122,6 +122,7 @@ function describeOutcome(
   kind: WriteKind,
   row: ChannelRow,
   after: ChannelRow[] | null,
+  onApplied: () => void,
 ): WriteOutcomeProps {
   const ch = res.channel ?? row;
   const details: (string | null)[] = [];
@@ -161,15 +162,19 @@ function describeOutcome(
 
   if (res.tx_default_changed === true) details.push(egressClause(row.protocol, after));
 
-  return {
-    kind: "ok",
-    title,
-    line: res.note ?? (res.changed ? restartLine(res.restart_required) : "the file already said this"),
+  // The shared builder for the parts every write answers (`changed`, the note,
+  // the chips, and a restart control **only** when the daemon did not park its
+  // own reload), with this page's action words over it. The line is the
+  // builder's too: the daemon's own note is the clause now, and a page that
+  // hand-assembled note fallback would word this write differently
+  // from the other six. An action title is right only when something actually
+  // moved: a rename or a rekey that wrote identical bytes is the operator
+  // pressing the button twice, and that is `No changes` here exactly as it is
+  // on every other page.
+  return writeOutcome(res, onApplied, {
+    title: res.changed ? title : writeTitle(res.changed),
     details,
-    warnings: res.warnings ?? [],
-    wrote: res.written ?? null,
-    backup: res.backup ?? null,
-  };
+  });
 }
 
 /** Which panel is open. One at a time: they all end in the same write, and two
@@ -247,7 +252,7 @@ export function ChannelsPage() {
         closePanel();
         setPending(null);
         const after = await refresh();
-        setOutcome(describeOutcome(res, kind, row, after));
+        setOutcome(describeOutcome(res, kind, row, after, () => void refresh()));
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error).message;
         const notLoopback = e instanceof ApiError && e.status === 403;

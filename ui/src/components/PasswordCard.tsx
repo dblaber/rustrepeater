@@ -28,7 +28,7 @@ import { useRef, useState } from "react";
 import { KeyRound, Eye, EyeOff } from "lucide-react";
 import { ApiError, postPassword, type PasswordResult } from "../api";
 import { auth } from "../authStore";
-import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { WriteOutcome, writeTitle, type WriteOutcomeProps } from "./WriteOutcome";
 import "../styles/password.css";
 
 export interface PasswordCardProps {
@@ -214,15 +214,15 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
 /** The closing notice, built only from what the daemon answered.
  *
  * The one sentence this card must never drop is that there is **no restart**:
- * this route swaps the running listener's verifier, which is why the shared
- * `restartLine` is not what answers a successful write here. Everything else the
+ * this route swaps the running listener's verifier, so it is the one config write
+ * that neither parks a reload nor offers a restart button. Everything else the
  * old box said — that the file was written, that a `.bak` was taken — is in the
  * chips or in `changed`. */
 function describe(res: PasswordResult): WriteOutcomeProps {
   if (!res.changed) {
     return {
       kind: "ok",
-      title: "Already set",
+      title: writeTitle(false),
       line: res.note ?? "the file already held this password",
       warnings: res.warnings ?? [],
     };

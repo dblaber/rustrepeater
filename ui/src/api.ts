@@ -306,8 +306,26 @@ export interface MqttAirWrite {
   gateway_id?: string;
 }
 
+/** What every config write answers about the daemon's **own** reload, beside
+ *  `changed` / `restart_required` / `matches_running`.
+ *
+ *  A write that moved the file parks the same cooperative restart
+ *  `POST /api/restart` parks: the scan loop leaves through its normal exit (state
+ *  flush, MQTT good-bye) and the process re-execs on the file it just got. So the
+ *  write and the reload are one action, and `restarting` is the daemon saying it
+ *  is doing it rather than telling the operator to ask again.
+ *
+ *  `false` is three different facts — nothing changed, the caller asked to stage
+ *  (`"restart": false`), or a `[[radios]]` fabric refuses to re-exec a process
+ *  that serves every radio — and it is the case where a page keeps its own
+ *  restart control. Absent means the daemon predates the field; treat it as
+ *  `false`. */
+export interface ReloadAnswer {
+  restarting?: boolean;
+}
+
 /** What `POST /api/config/mqtt` did. */
-export interface MqttWriteResult {
+export interface MqttWriteResult extends ReloadAnswer {
   /** The path the route wrote, or null when it wrote nothing (a no-op, or a run
    *  started from no file). It is a path, not a boolean — the field used to be
    *  typed as one, which the chips ignored and the prose repeated. */
@@ -712,6 +730,13 @@ export interface Status {
    * what the loop is doing about it. Optional because a daemon older than
    * the block omits it; absent reads as "unknown", never as "up". */
   radio_link?: RadioLink;
+  /** The config file and this process. `pending: true` means an edit is written
+   * to the file and this run has not loaded it yet — from a dashboard write that
+   * could not reload (a `[[radios]]` fabric refuses it) or from an edit made in a
+   * terminal, which no route ever saw. `null`/absent is **unknown, not no**: a
+   * run started with no file has nothing to compare, and neither has a file that
+   * could not be read this instant. `path` is a path, never contents. */
+  config?: { path?: string | null; pending?: boolean | null };
   /** The bus publisher's self-report, **per airframe**: the bus is one table
    * but two sessions and two topic trees, so one row for "the bus" cannot
    * answer for both. Optional for the same reason `mqtt` used to be: a daemon
@@ -1096,7 +1121,7 @@ export interface SlotsData {
   effective?: Effective;
 }
 
-export interface SlotsPreview {
+export interface SlotsPreview extends ReloadAnswer {
   changed: boolean;
   restart_required: boolean;
   matches_running: boolean | null;
@@ -1274,7 +1299,7 @@ export interface RemovedChannel {
  * server-supplied document text into itself on the assumption that the key line
  * is masked. Read them with `curl` if you need the text.
  */
-export interface ChannelWriteResult {
+export interface ChannelWriteResult extends ReloadAnswer {
   /** Echoed back: which of the three actions this answer is for. */
   action?: ChannelAction | null;
   written: string | null;
@@ -1523,7 +1548,7 @@ export type NodeInfoWrite =
   | (NodeInfoSet & { action?: "set" });
 
 /** The facts both answers carry. Neither route retunes a live run. */
-interface IdentityWriteBase {
+interface IdentityWriteBase extends ReloadAnswer {
   action: IdentityAction;
   written: string | null;
   backup: string | null;
@@ -1590,7 +1615,7 @@ export interface IdentityEntityWrite {
   precision_bits?: number;
 }
 
-export interface IdentityEntityWriteResult {
+export interface IdentityEntityWriteResult extends ReloadAnswer {
   action: string;
   written: string | null;
   backup: string | null;
@@ -1685,7 +1710,7 @@ export interface McRelayWrite {
 }
 
 /** What `POST /api/config/mc_relay` did. */
-export interface McRelayWriteResult {
+export interface McRelayWriteResult extends ReloadAnswer {
   /** The value the file now carries. */
   enabled: boolean;
   written: string | null;

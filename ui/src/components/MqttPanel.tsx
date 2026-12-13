@@ -15,10 +15,9 @@ import {
   type Status,
 } from "../api";
 import { MqttPasswordCard } from "./MqttPasswordCard";
-import { RestartButton } from "./RestartButton";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
-import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { WriteOutcome, type WriteOutcomeProps, writeOutcome } from "./WriteOutcome";
 import "../styles/mqtt.css";
 
 /**
@@ -138,20 +137,12 @@ function seedAir(file: MqttFile | null | undefined, eff: AirEffective | undefine
 }
 
 /** The one notice every write ends in, in the dashboard's shared words: **Config
- * updated** plus the button that makes it live (the bus reads its config at
- * startup, so this write has a second half), the daemon's clause and paths, and
- * its warnings exactly as it wrote them. Nothing here restates a flag. */
+ * updated** plus the live line that waits for the daemon to come back on the file
+ * it just got (the bus reads its config at startup, so this write has a second
+ * half), the daemon's clause and paths, and its warnings exactly as it wrote them.
+ * Nothing here restates a flag. */
 function describe(res: MqttWriteResult, reload: () => void): WriteOutcomeProps {
-  return {
-    kind: "ok",
-    title: res.changed ? "Config updated" : "Config unchanged",
-    line: res.note ?? null,
-    warnings: res.warnings ?? [],
-    wrote: res.written,
-    backup: res.backup ?? null,
-    children:
-      res.changed && res.restart_required ? <RestartButton onDone={reload} /> : null,
-  };
+  return writeOutcome(res, reload);
 }
 
 /**

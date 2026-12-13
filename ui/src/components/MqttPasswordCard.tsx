@@ -8,8 +8,7 @@ import {
   type MqttWrite,
   type MqttWriteResult,
 } from "../api";
-import { RestartButton } from "./RestartButton";
-import { restartLine, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { WriteOutcome, type WriteOutcomeProps, writeOutcome } from "./WriteOutcome";
 import "../styles/password.css";
 
 /**
@@ -230,21 +229,10 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
   );
 }
 
-/** The box every write ends in: `Config updated` and the button that makes it
- * live — the publisher reads its credential at startup, so unlike the admin
- * password this one is not hot-swapped. Which credential is now in use is the
- * card's own line above; the daemon's `warnings` go in verbatim when there are
- * any. */
+/** The box every write ends in: `Config updated` and the live line that waits for
+ * the daemon to reload — the publisher reads its credential at startup, so unlike
+ * the admin password this one is not hot-swapped. Which credential is now in use
+ * is the card's own line above; the daemon's `warnings` go in verbatim. */
 function describe(res: MqttWriteResult, reload: () => void): WriteOutcomeProps {
-  return {
-    kind: "ok",
-    title: res.changed ? "Config updated" : "Config unchanged",
-    line: res.note ?? (res.changed ? restartLine(res.restart_required) : null),
-    details: [],
-    warnings: res.warnings ?? [],
-    wrote: res.written ?? null,
-    backup: res.backup ?? null,
-    children:
-      res.changed && res.restart_required ? <RestartButton onDone={reload} /> : null,
-  };
+  return writeOutcome(res, reload);
 }

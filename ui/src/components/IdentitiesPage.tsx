@@ -16,8 +16,7 @@ import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
 import { IntervalPicker, intervalLabel } from "./IntervalPicker";
 import { PageTitle } from "./PageTitle";
-import { RestartButton } from "./RestartButton";
-import { WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { WriteOutcome, type WriteOutcomeProps, writeOutcome } from "./WriteOutcome";
 import "../styles/identities.css";
 
 /**
@@ -114,22 +113,11 @@ function CarriedBy({ slot }: { slot: string | null }) {
 }
 
 /** The confirmation box every identity write ends in, in the dashboard's shared
- * words: `Config updated` / `Config unchanged`, the daemon's clause, its
- * warnings verbatim, the paths as chips, and the restart that arms a changed
- * file. All three tables answer it, so all three cards render it the same way. */
+ * words — `writeOutcome` is the one definition of those words, so an identity
+ * write cannot read differently from a channel or a bus write. All three tables
+ * answer it, so all three cards render it the same way. */
 function describe(res: IdentityEntityWriteResult, reload: () => void): WriteOutcomeProps {
-  return {
-    kind: "ok",
-    title: res.changed ? "Config updated" : "Config unchanged",
-    line: res.note ?? null,
-    warnings: res.warnings ?? [],
-    wrote: res.written ?? null,
-    backup: res.backup ?? null,
-    children:
-      res.changed && res.restart_required ? (
-        <RestartButton onDone={reload} />
-      ) : null,
-  };
+  return writeOutcome(res, reload);
 }
 
 /** One card's write plumbing: a single in-flight write, the outcome box, and a
