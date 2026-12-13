@@ -3095,13 +3095,13 @@ built around, in one line each:
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
   `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-12,
-  slot-owned identity model with one carrier per kind:
-  `rustrepeater:local` = `arm64-20261212f` = image
-  `6dc9dda7573c` on fadeface — the dev host calls the same content
-  `8fe5328fcdeab`: `docker save | docker load` gives a different id on each
+  named identity entities a slot picker selects:
+  `rustrepeater:local` = `arm64-20261212g` = image
+  `f533922cb415` on fadeface — the dev host calls the same content
+  `6f1c93b7eb2a`: `docker save | docker load` gives a different id on each
   host, so an id never proves a deploy landed; the previous run is
-  `rustrepeater:arm64-20261212e` = `a1416e866dac` (the slot-owned split, now
-  `prev`), with `cfcd44619727` behind it, either a retag rollback), so a merged
+  `rustrepeater:arm64-20261212f` = `6dc9dda7573c` (slot-owned kinds, now
+  `prev`), with `a1416e866dac` behind it, either a retag rollback), so a merged
   change is a *running* change until something older replaces it — check
   `docker ps` before blaming a restart step that was skipped. **A deploy is verified by the served bundle, not by the tag**: the
   `sha256` of `ui/dist/assets/*` and `index.html` equals what
