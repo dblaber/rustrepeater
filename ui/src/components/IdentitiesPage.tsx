@@ -680,7 +680,10 @@ function GenerateIdentity({ reload }: { reload: () => void }) {
             className="input"
             value={kind}
             disabled={busy}
-            onChange={(e) => setKind(e.target.value as "nodeinfo" | "mc_advertise")}
+            onChange={(e) => {
+              setKind(e.target.value as "nodeinfo" | "mc_advertise");
+              setMade(null);
+            }}
           >
             <option value="nodeinfo">Meshtastic nodeinfo</option>
             <option value="mc_advertise">MeshCore advert</option>
@@ -842,12 +845,7 @@ export function IdentitiesPage() {
       <PageTitle
         title="Identities"
         summary="The broadcasts that say who this radio is."
-        help={
-          <p>
-            Each identity is a named entity; a slot carries one from the Slots page.
-            Writes move the config file; restart arms it.
-          </p>
-        }
+        help={<p>A slot carries each identity. Writes apply themselves.</p>}
       >
         <button
           type="button"

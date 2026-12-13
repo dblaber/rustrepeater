@@ -29,7 +29,7 @@ export function LivePage({ view }: { view: "log" | "frames" }) {
         }
         help={
           <p>
-            Scrolling up parks the view; <em>Follow live</em> jumps back. Clear hides the rows.
+            Scrolling up parks the view; <b>Follow live</b> jumps back. Clear hides the rows.
           </p>
         }
       >

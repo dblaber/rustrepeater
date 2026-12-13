@@ -779,8 +779,9 @@ scan loop. `docs/web-api.md` is the endpoint reference.
 primitives; each page's own rules live in `ui/src/styles/<page>.css`, imported by
 the component that owns them),
 lucide-react icons, no component kit, no router library
-(twelve routes over the history API, in nav order: `/` `/events` `/snoop` `/scan`
-`/metrics` `/nodes` `/map` `/tx` `/slots` `/identities` `/channels` `/config`).
+(eleven nav items over the history API: `/` `/events` `/scan` `/metrics` `/nodes`
+`/map` `/tx` `/slots` `/identities` `/channels` `/config`; `/snoop` is a deep
+link to the Live screen's Frames view, not a separate nav item).
 **Identities are named rows and slots select them** (2026-12-12, semantics fixed
 2026-12-13): an identity is an **entity** — every enabled `[mc_advertise]` /
 `[nodeinfo]` / `[position]` table (implicit entity, `id` = the kind string) and
@@ -1220,11 +1221,12 @@ shape**, behind one shell table (`ui/src/nav.ts` — `label` for the sidebar,
 `short` for a tab) so the three surfaces cannot disagree about what exists.
 (1) **One 54 px sticky header row** — logo, wordmark, one status dot plus word,
 and one `…` glyph that opens the sheet. No rail, no second row, no wrapped pills.
-(2) **A painted bottom tab bar** over four sections — Overview, Events, Snoop,
-Nodes — plus More. `--tabbar-h` (`58px + env(safe-area-inset-bottom)`) is reserved
+(2) **A painted bottom tab bar** over three sections — Overview, Live, Nodes —
+plus More. `--tabbar-h` (`58px + env(safe-area-inset-bottom)`) is reserved
 as `.main-inner`'s bottom padding, so no page's last card sits under the bar, and
 the sticky Slots Apply bar is lifted to `bottom: var(--tabbar-h)`. A route outside
-the four tabs lights More, which is also the "where am I" answer.
+the three tabs lights More, which is also the "where am I" answer; `/snoop`
+resolves to the Live tab through `tabOf`.
 `safe-area-inset-{top,bottom,left,right}` are padded once each, and
 `viewport-fit=cover` in `index.html` is what makes them non-zero in an installed
 window. The active tab is a word at full weight **and** a rule above the glyph —
@@ -1271,7 +1273,7 @@ page never invents an install promise. Safari's route (Share ▸ Add to Home Scr
 `http` outside `localhost`, so a LAN dashboard cannot be installed until it is
 behind `https`** — are stated in words, not designed around. Browser-verified at
 390×844 over CDP (Chrome for Testing 150, signed in with the admin password, mobile+touch emulation):
-tab routing and the lit tab (`Events` from `/events`), the sheet opening over
+tab routing and the lit tab (`Live` from `/events` and from `/snoop`), the sheet opening over
 every page with all eleven sections and the run card, a sheet section navigating
 and closing it, Escape and backdrop close, focus returning to the opener, back
 button keeping the lit tab in sync, and the Slots Apply bar measuring
@@ -1279,6 +1281,48 @@ button keeping the lit tab in sync, and the Slots Apply bar measuring
 pointer. Desktop 1440×900 unchanged, sidebar's own `Install app` present. Also
 measured: `isSecureContext` true on `127.0.0.1`, false on `http://10.0.0.3:8110`,
 where the sheet states the https/LAN boundary instead of offering a dead button.
+
+**Identity generation and one Live screen landed 2026-12-13 (operator round:
+"revamp the identity section … easy to generate an identity from the UI …
+merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
+
+- **`/identities` has a generator.** One card picks the **Mesh protocol**
+  (`Meshtastic nodeinfo` / `MeshCore advert`), takes the protocol's name fields,
+  and `Generate identity` runs `POST /api/config/identities` with
+  `"action":"generate"`. The route creates or adopts the key through the
+  schedulers' own loaders (`load_or_create_keys` / `load_or_create_key` — no
+  second key format), writes the row enabled, and answers
+  `identity {node_id, public_key, path_hash, key_path, created}`. MeshCore's
+  nameless-advert rule blocks Generate before a key exists; a position has no
+  key and is refused by name. The public facts are also served read-only per
+  entity, so a card reads `node !…` after a restart. `key` stays a path and the
+  key path lives under a closed **Advanced — key path** (a closed `<details>`
+  paints nothing; the `details:not([open])` rule is in `identities.css`). The
+  page's own help is one sentence: *A slot carries each identity. Writes apply
+  themselves.* A generated row is dormant until `/slots` assigns it, and the
+  generator's `Assign on Slots` button is the next click.
+- **Events and Snoop are one Live screen.** `ui/src/components/LivePage.tsx`
+  owns one page head and a two-button switch, **Log** (`EventsConsoleBody`) and
+  **Frames** (`SnoopBody`); the old wrappers remain for a standalone mount, but
+  the consolidated screen embeds the bodies so no page renders two titles.
+  `/events` is canonical, `/snoop` is a deep link to Frames, and `tabOf()` in
+  `nav.ts` makes both light the one **Live** nav item and the one phone tab.
+  The bodies keep every control: kind chips, live strip, follow-scroll, clear,
+  re-sync, protocol/kind/decrypted filters, retention, ring facts and the
+  packet viewer. `events_this_run`/`liveFrom` rules are unchanged.
+  The copy stays short: one summary per view and one short help line.
+- **Notifications were left alone** (the operator corrected the earlier
+  "change notifications" request): identities still use the shared
+  `Config updated` / `No changes` confirmation box; this round did not add
+  per-action notice titles.
+- **Graded:** `cargo test --workspace` **942 passed, 0 failed**, clippy
+  `-D warnings` clean, `npm run check:tokens` and `npm run build` clean, and
+  CDP browser checks at 1440×900 and 390×844 on a `backend = "sim"` run:
+  identities generate round-trip (new card + `node !…`), one Live head, Log and
+  Frames both reachable, `/snoop` lights Live, no horizontal overflow, and
+  `Assign on Slots` appears after Generate. Screenshots:
+  `/tmp/opencode/ui-identities-after.png`, `ui-live-events.png`,
+  `ui-live-frames.png`, `ui-live-frames-phone.png`.
 
 - **`--screenshot` in a headless browser races hydration** and photographs a blank
   page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has

@@ -34,6 +34,7 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "Separate MQTT broker for meshtastic vs meshcore" (2026-12-11) | **done 2026-12-11, browser-verified** — `[mqtt.meshtastic] url` / `[mqtt.meshcore] url` (with their own `username`/`password`/`password_env`) override `[mqtt]`'s for that protocol's session alone. Shadowing per chain: a slice holding a `password`/`password_env` resolves its own chain alone, `url`/`username` fall back field by field; `enabled = true` needs a broker *somewhere*, not everywhere. `mqtt::start` resolves broker and password per airframe, so one protocol's dead broker is that protocol's row while the other keeps publishing; each session dials its own username. The route takes the slice keys, gates a slice `password` by `key_edits`, removes a dead slice `password_env` silently in the same write, refuses an unset slice env with no slice password; `mqtt_file.<air>.url` is served parsed and a slice `password` as `{set, len}` (a hand-written one was the place the old slice loop served raw). Dashboard: a Broker URL field per airframe (blank = the shared broker; clearing one is a real edit) and a Default/Meshtastic/MeshCore picker on the broker-password card. Graded: two mosquitto instances (18841/18842), both sessions connected to their own broker with a retained status on each, and 27/27 CDP checks on `/config` — seeds, the two live rows, the picker's per-target write, the slice-url write and clear, no overflow at 360 px. See the 2026-12-11 paragraph in AGENTS.md |
 | — | "The packets that malla is seeing is different … rustrepeater seems to be repeating things differently" (2026-12-11) | **fixed 2026-12-11, offline-graded** — the relay itself was conformant (same `to`/`from`/`id`, `hop_limit − 1` on the TX copy only, `hop_start` untouched, `relay_node` = our low byte, `next_hop` 0, ciphertext verbatim, firmware's eligibility set), so no malformed frame was going on air. The malla split was the MQTT uplink's channel identity: a published-default hearing was named by the key row's `default #1` label, so it published as `0x08` while every stock gateway published the same hearing as `LongFast`, and malla held one `mesh_packet_id` under two channel ids. `presets::channel_name_for_hash` now recovers `0x08 → LongFast`, and a relayed broadcast drops `want_ack` (`Router.cpp:528-531`). Four tests grade it; `cargo test --workspace` 895 green, clippy `-D warnings` clean |
 | — | Relay-policy gaps accepted as **deferred future work** after the malla audit | **tracked, not scheduled** — favourite-router hop preservation (G1), directed-unicast next-hop re-resolution/retransmission (G2), `rebroadcast_mode = NONE` (G3), `CLIENT_BASE` favourites (G4), relay-byte `0x00 → 0xFF` (G5), routing-auth gate (G6), transport-mechanism dupe gate (G7), traffic-management/event-mode hop caps (G8), opaque LOCAL_ONLY/KNOWN_ONLY gating (G9). Each is a **feature gap, not a malformed frame**. See *Relay-policy gaps accepted at the 2026-12-11 malla audit* below |
+| — | "Revamp the identity section … easy to generate an identity from the UI … airframes should be renamed to Mesh Protocol … merge snoop and events, one consolidated screen" (2026-12-13) | **done, browser-graded 2026-12-13** — `/identities` gained a one-card **Generate identity** flow: `POST /api/config/identities` with `"action":"generate"` creates or adopts the key through the schedulers' own loaders, writes the row enabled, and answers `identity {node_id, public_key, path_hash, key_path, created}`; entity views also serve `node_id`/`public_key` read-only when the key file exists, never a seed, and a GET never creates a key. MeshCore nameless-advert and position cases are refused before a key exists. Visible **Airframe** wording became **Mesh protocol**. `Events` and `Snoop` are one **Live** screen: one page head, **Log** / **Frames** switch, `/snoop` a deep link to Frames, one Live nav/tab item via `tabOf()`, every old control preserved. Notifications were left as the shared `Config updated` / `No changes` box (the operator corrected that ask). Verified: 942 workspace tests, clippy `-D warnings`, `npm run check:tokens`/build, and CDP at 1440×900 and 390×844 (generate round-trip, node id, one head, no overflow). See *Identity generation and one Live screen* below |
 
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
@@ -1315,3 +1316,68 @@ run's counters, and an unauthenticated `/api/status` answers the swept 401 body 
 `msh/US/NY/2/e/+/!9d211c4e` took one row, named `LongFast`; the 230 s capture after it took
 none, which is the air being quiet and not the uplink being broken (fact 21) — the
 one-envelope-per-id rule stays verified by the 04:40–04:44Z window.
+
+## Identity generation and one Live screen — 2026-12-13
+
+The operator's asks in one round: *"Revamp the identity section. I want it to be
+easy to generate an identity from UI (airframes should be renamed to Mesh
+Protocol also). Also I think we can merge snoop and events, can we do this so
+functionally works for both on one consolidated screen? Also no too wordy
+descriptions, short and to the point in UI."*
+
+### Generate an identity
+
+`/identities` opens with one **Generate identity** card. Pick **Mesh protocol**
+(`Meshtastic nodeinfo` / `MeshCore advert`), give it the protocol's names, press
+the button. The route behind it is still the single `POST
+/api/config/identities` writer, with `"action":"generate"`:
+
+- it creates or **adopts** the key through the schedulers' own
+  `advertise::load_or_create_keys` / `nodeinfo::load_or_create_key` — no second
+  key format, no second directory rule;
+- an existing invalid key refuses with the daemon's own reason and leaves both
+  files alone; a nameless MeshCore advert and a position (no key) are refused
+  before a key exists;
+- the row is written **enabled**, through `check` → `write_toml` → `.bak`, the
+  same path every config write uses;
+- the answer carries `identity {node_id, public_key, path_hash, key_path,
+  created}`. MeshCore's `path_hash` is its flood stamp; Meshtastic's is null.
+  `key_path` is a path, never a seed.
+
+`GET /api/config/effective` now answers read-only `node_id` / `public_key` per
+`mc_advertise` / `nodeinfo` entity **only while the key file exists**. A GET
+never creates a key; the page shows `no key yet` when it does not. The key path
+moved under a closed **Advanced — key path** disclosure, with the same
+`details:not([open])` rule the pickers use.
+
+A generated row is **dormant** until `/slots` assigns it. The success box carries
+the node id, key path and `Assign on Slots`; the page's help is one sentence.
+Visible "airframe" wording was renamed **Mesh protocol** (the
+`rustrepeater.nodes.airframe` storage key and the JSON `airframe*` fields stay,
+because renaming storage silently resets every browser's saved view).
+
+Notifications were deliberately **not** changed: the shared `Config updated` /
+`No changes` box remains the confirmation for every config write, per the
+operator's correction.
+
+### One Live screen
+
+`ui/src/components/LivePage.tsx` owns one page head and a **Log / Frames**
+switch. `EventsConsoleBody` and `SnoopBody` are the old bodies without their
+heads; the old `EventsConsole` / `SnoopPage` wrappers remain for standalone
+mounts. `/events` is the canonical route, `/snoop` is a deep link that opens the
+Frames view, and `tabOf()` in `nav.ts` lights the single **Live** nav item and
+the single phone tab for both. Every control survived: the event strip and kind
+chips; follow-scroll; clear and re-sync; snoop protocol/kind/decrypted filters;
+retention; ring facts; packet viewer. The tab bar is now Overview / Live / Nodes
+plus More.
+
+### Graded
+
+`cargo test --workspace` **942 passed, 0 failed**; clippy `-D warnings` clean;
+`npm run check:tokens` and `npm run build` clean. CDP on a `backend = "sim"` run
+at 1440×900 and 390×844: generate round-trip added a card and a `node !…` chip,
+the one Live head served Log and Frames, `/snoop` lit Live, the phone tab row was
+Overview / Live / Nodes / More, no horizontal overflow, and `Assign on Slots`
+appeared after Generate. Screenshots: `/tmp/opencode/ui-identities-after.png`,
+`ui-live-events.png`, `ui-live-frames.png`, `ui-live-frames-phone.png`.
