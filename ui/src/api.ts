@@ -405,6 +405,15 @@ export interface IdentityEntity {
   interval_max_s?: number;
   interval_default_s?: number;
   slot?: string | null;
+  /** The key file's node id (`!xxxxxxxx` for Meshtastic, three bytes' hex for
+   * MeshCore), read-only and served **only when the key file exists** — null
+   * (or absent) means no usable key yet, never "no identity". A GET never
+   * creates a key; `POST /api/config/identities` with `action: "generate"` is
+   * the one that makes it. */
+  node_id?: string | null;
+  /** The public key in hex — public bytes every peer already holds, never the
+   * seed. Same null rule as `node_id`. */
+  public_key?: string | null;
 }
 
 export interface Effective {
@@ -1599,7 +1608,7 @@ export async function postNodeInfoWrite(body: NodeInfoWrite): Promise<NodeInfoWr
 /** The body of `POST /api/config/identities` — the CRUD route over the named
  * identity entities a slot can carry. `action` defaults to `set`. */
 export interface IdentityEntityWrite {
-  action?: "add" | "set" | "enable" | "disable" | "remove";
+  action?: "add" | "generate" | "set" | "enable" | "disable" | "remove";
   id?: string;
   kind?: "mc_advertise" | "nodeinfo";
   enabled?: boolean;
@@ -1615,6 +1624,18 @@ export interface IdentityEntityWrite {
   precision_bits?: number;
 }
 
+/** What `generate` answers beside the entity: the **public** identity the key
+ * now holds. `created` says whether this call made the key file (false means
+ * it adopted an existing one); `path_hash` is MeshCore's flood stamp and null
+ * for a nodeinfo. No field ever carries the seed — `key_path` is a path. */
+export interface GeneratedIdentity {
+  node_id: string;
+  public_key: string;
+  path_hash?: string | null;
+  key_path: string;
+  created: boolean;
+}
+
 export interface IdentityEntityWriteResult extends ReloadAnswer {
   action: string;
   written: string | null;
@@ -1628,9 +1649,11 @@ export interface IdentityEntityWriteResult extends ReloadAnswer {
   note: string | null;
   entity?: IdentityEntity | null;
   removed?: { id: string } | null;
+  /** `generate` only; null for every other action. */
+  identity?: GeneratedIdentity | null;
 }
 
-/** One identity-entity write (add/set/enable/disable/remove). */
+/** One identity-entity write (add/generate/set/enable/disable/remove). */
 export async function postIdentityWrite(
   body: IdentityEntityWrite,
 ): Promise<IdentityEntityWriteResult> {

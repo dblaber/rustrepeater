@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Power, Save, Send, Trash2 } from "lucide-react";
+import { KeyRound, Power, Save, Send, Trash2 } from "lucide-react";
 import {
   ApiError,
   getEffective,
   postAdvert,
   postIdentityWrite,
   type Effective,
+  type GeneratedIdentity,
   type IdentityEntity,
   type IdentityEntityWrite,
   type IdentityEntityWriteResult,
@@ -115,26 +116,37 @@ function CarriedBy({ slot }: { slot: string | null }) {
 /** The confirmation box every identity write ends in, in the dashboard's shared
  * words — `writeOutcome` is the one definition of those words, so an identity
  * write cannot read differently from a channel or a bus write. All three tables
- * answer it, so all three cards render it the same way. */
-function describe(res: IdentityEntityWriteResult, reload: () => void): WriteOutcomeProps {
-  return writeOutcome(res, reload);
+ * answer it, so all three cards render it the same way. `extra` is the shared
+ * box's own hook: a page adds what only it knows (a generated node id, a key
+ * path) without copying the rest. */
+function describe(
+  res: IdentityEntityWriteResult,
+  reload: () => void,
+  extra?: Partial<WriteOutcomeProps>,
+): WriteOutcomeProps {
+  return writeOutcome(res, reload, extra);
 }
 
 /** One card's write plumbing: a single in-flight write, the outcome box, and a
  * refusal shown as the daemon's own sentence — a 400 names the key it refused,
- * and paraphrasing it would lose the remedy. */
+ * and paraphrasing it would lose the remedy. `extra` decorates the answer with
+ * what the action produced (the generator's node id and key path), computed
+ * from the result itself. */
 function useCardWrite(reload: () => void) {
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<WriteOutcomeProps | null>(null);
 
   const run = useCallback(
-    async (send: () => Promise<IdentityEntityWriteResult>) => {
+    async (
+      send: () => Promise<IdentityEntityWriteResult>,
+      extra?: (res: IdentityEntityWriteResult) => Partial<WriteOutcomeProps>,
+    ) => {
       setBusy(true);
       setOutcome(null);
       try {
         const res = await send();
         reload();
-        setOutcome(describe(res, reload));
+        setOutcome(describe(res, reload, extra ? extra(res) : undefined));
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error).message;
         setOutcome({ kind: "err", title: "Not written", line: msg });
@@ -446,7 +458,23 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
           </span>
         }
       />
-      <CarriedBy slot={carriedSlot(entity)} />
+      <div className="idp-id-row">
+        <CarriedBy slot={carriedSlot(entity)} />
+        {/* The key's node id, when the key file exists — a fact the daemon read
+            for us, never one this page derives. "no key yet" is the honest
+            null, not an error: `generate` (or a first start) is what makes it. */}
+        {!isPos ? (
+          <span className="chip">
+            {entity.node_id ? (
+              <>
+                node <b>{entity.node_id}</b>
+              </>
+            ) : (
+              "no key yet"
+            )}
+          </span>
+        ) : null}
+      </div>
       <div className="idp-fields">
         {isMc ? (
           <label className="field">
@@ -503,21 +531,31 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
               <span className="chip">no coordinates</span>
             )}
           </div>
-        ) : (
-          <label className="field">
-            Key path
-            <input
-              className="input mono"
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="identity seed file (a path, never a key)"
-              value={draft.key}
-              onChange={(e) => set("key", e.target.value)}
-            />
-          </label>
-        )}
+        ) : null}
       </div>
+      {/* The key path is a path, not a daily control — one collapsed word, and
+          the body carries the `details:not([open])` rule so nothing paints
+          inside a closed disclosure (the trap the interval and password
+          pickers already carry). */}
+      {!isPos ? (
+        <details className="adv idp-adv">
+          <summary>Advanced — key path</summary>
+          <div className="idp-adv-body">
+            <label className="field">
+              Key path
+              <input
+                className="input mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="identity seed file (a path, never a key)"
+                value={draft.key}
+                onChange={(e) => set("key", e.target.value)}
+              />
+            </label>
+          </div>
+        </details>
+      ) : null}
       {nameProblem ? <p className="muted-note">{nameProblem}.</p> : null}
       {dirty && nothingToSend && !nameProblem ? (
         <p className="muted-note">Nothing to write — the file keeps its value.</p>
@@ -588,40 +626,130 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
   );
 }
 
-/** The add control: pick the airframe, create the entity off (a nameless
- * MeshCore advert would be refused, so it is added disabled and turned on once
- * it has a name). */
-function AddIdentity({ reload }: { reload: () => void }) {
-  const [kind, setKind] = useState<"mc_advertise" | "nodeinfo">("nodeinfo");
+/** The generator: pick the mesh protocol, give it a name, one click makes or
+ * adopts the identity key and writes the row on. The node id and key path the
+ * daemon answered ride in the shared box as two facts, and `Assign on Slots`
+ * is the new row's next step — a generated identity has no carrier yet. */
+function GenerateIdentity({ reload }: { reload: () => void }) {
+  const { navigate } = useRoute();
+  const [kind, setKind] = useState<"nodeinfo" | "mc_advertise">("nodeinfo");
+  const [name, setName] = useState("");
+  const [longName, setLongName] = useState("");
+  const [shortName, setShortName] = useState("");
+  const [made, setMade] = useState<GeneratedIdentity | null>(null);
   const { busy, outcome, run } = useCardWrite(reload);
-  const add = () =>
-    void run(() => postIdentityWrite({ action: "add", kind, enabled: false }));
+
+  const isMc = kind === "mc_advertise";
+  // MeshCore drops a nameless advert, so an empty field is a blocker here; a
+  // Meshtastic name is optional — the daemon falls back to `[device] name`
+  // and its first four bytes, so an empty field is the default, not a problem.
+  const nameProblem = isMc ? advertNameProblem(name) : null;
+
+  const generate = () => {
+    setMade(null);
+    void run(async () => {
+      const body: IdentityEntityWrite = { action: "generate", kind };
+      if (isMc) {
+        body.name = name.trim();
+      } else {
+        if (longName.trim()) body.long_name = longName.trim();
+        if (shortName.trim()) body.short_name = shortName.trim();
+      }
+      const res = await postIdentityWrite(body);
+      setMade(res.identity ?? null);
+      // The row exists now; the generator's fields belong to the next one.
+      setName("");
+      setLongName("");
+      setShortName("");
+      return res;
+    }, (res) => ({
+      details: [
+        res.identity && `node ${res.identity.node_id}`,
+        res.identity && `key ${res.identity.key_path}`,
+      ],
+    }));
+  };
+
   return (
-    <section className="card pad idp-card idp-add" aria-label="add an identity">
-      <CardHead title="Add an identity" table="[[identities]]" badge={null} />
+    <section className="card pad idp-card" aria-label="generate an identity">
+      <CardHead title="Generate identity" table="[[identities]]" badge={null} />
       <div className="idp-fields">
         <label className="field">
-          Airframe
+          Mesh protocol
           <select
             className="input"
             value={kind}
             disabled={busy}
-            onChange={(e) => setKind(e.target.value as "mc_advertise" | "nodeinfo")}
+            onChange={(e) => setKind(e.target.value as "nodeinfo" | "mc_advertise")}
           >
             <option value="nodeinfo">Meshtastic nodeinfo</option>
             <option value="mc_advertise">MeshCore advert</option>
           </select>
         </label>
+        {isMc ? (
+          <label className="field">
+            Name
+            <input
+              className="input mono"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={ADVERT_NAME_MAX * 4}
+              placeholder="the name peers will see"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+        ) : (
+          <>
+            <label className="field">
+              Long name
+              <input
+                className="input mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={LONG_NAME_MAX * 4}
+                placeholder="defaults to the device name"
+                value={longName}
+                onChange={(e) => setLongName(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              Short name
+              <input
+                className="input mono"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={SHORT_NAME_MAX * 4}
+                placeholder="first four bytes of the long name"
+                value={shortName}
+                onChange={(e) => setShortName(e.target.value)}
+              />
+            </label>
+          </>
+        )}
       </div>
-      <p className="muted-note">
-        Added off — give it a name, then turn it on. A slot carries it from the Slots page.
-      </p>
+      {nameProblem ? <p className="muted-note">{nameProblem}.</p> : null}
       <div className="idp-actions">
-        <button type="button" className="btn primary sm" disabled={busy} onClick={add}>
-          <Save size={13} /> {busy ? "Writing…" : "Add identity"}
+        <button
+          type="button"
+          className="btn primary sm"
+          disabled={busy || !!nameProblem}
+          onClick={generate}
+        >
+          <KeyRound size={13} /> {busy ? "Generating…" : "Generate identity"}
         </button>
       </div>
       {outcome ? <WriteOutcome {...outcome} /> : null}
+      {outcome && made ? (
+        <div className="idp-actions">
+          <button type="button" className="btn ghost sm" onClick={() => navigate("/slots")}>
+            Assign on Slots
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -730,7 +858,7 @@ export function IdentitiesPage() {
         </button>
       </PageTitle>
       <div className="idp-grid">
-        <AddIdentity reload={refresh} />
+        <GenerateIdentity reload={refresh} />
         {identities.map((e) => (
           <IdentityCard key={e.id} entity={e} reload={refresh} />
         ))}

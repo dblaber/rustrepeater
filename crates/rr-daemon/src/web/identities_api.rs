@@ -1,5 +1,5 @@
-//! `POST /api/config/identities` — create, edit, enable/disable and remove the
-//! named identity entities a slot can carry.
+//! `POST /api/config/identities` — create, generate, edit, enable/disable and
+//! remove the named identity entities a slot can carry.
 //!
 //! An identity entity is a row of `[[identities]]`: `id`, `kind`
 //! (`mc_advertise` | `nodeinfo` | `position`), `enabled`, `interval_s`, `key`,
@@ -7,6 +7,15 @@
 //! tables merge in as implicit entities whose id is the kind string, so this
 //! route can edit a legacy table in place (set/enable/disable/remove write the
 //! singleton block) or append/edit a declared row.
+//!
+//! `generate` is `add` with a key: it creates or adopts the identity seed
+//! through the schedulers' own loaders (`advertise::load_or_create_keys`,
+//! `nodeinfo::load_or_create_key` — no second key format, no second directory
+//! rule) and answers the public identity (`node_id`, `public_key`, MeshCore's
+//! `path_hash`, the key path, whether this call created the file). The key is
+//! made **after** the candidate validates and **before** the file moves, so an
+//! invalid existing key refuses with the daemon's own reason and neither file
+//! moves; the seed itself never crosses any answer.
 //!
 //! The rules mirror [`super::advert_api`]: the file on disk is the base, the
 //! candidate goes through [`super::config_api::check`], the write is the single
@@ -89,17 +98,21 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
             return error(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "body must be JSON with an \"action\" (add|set|enable|disable|remove), \
-                     an \"id\", and the entity's fields: {e}"
+                    "body must be JSON with an \"action\" (add|generate|set|enable|disable|remove), an \"id\", and the entity's fields: {e}"
                 ),
             )
         }
     };
     let action = req.action.as_deref().unwrap_or("set");
-    if !matches!(action, "add" | "set" | "enable" | "disable" | "remove") {
+    if !matches!(
+        action,
+        "add" | "generate" | "set" | "enable" | "disable" | "remove"
+    ) {
         return error(
             StatusCode::BAD_REQUEST,
-            format!("action {action:?} is not one of add | set | enable | disable | remove"),
+            format!(
+                "action {action:?} is not one of add | generate | set | enable | disable | remove"
+            ),
         );
     }
 
@@ -138,7 +151,7 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
     // answer has to describe the row that exists, not the one that was asked for.
     let mut created: Option<String> = None;
 
-    if action == "add" {
+    if action == "add" || action == "generate" {
         let kind = match kind {
             Some(k @ ("mc_advertise" | "nodeinfo" | "position")) => k,
             Some(k) => {
@@ -154,6 +167,22 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                 )
             }
         };
+        // `generate` makes a key, and both refusals come before one exists: a
+        // position is a property of the radio with no identity of its own, and
+        // a nameless MeshCore advert is refused by every peer — a key made for
+        // that row would be an identity no node can display.
+        if action == "generate" {
+            if kind == "position" {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "generate needs an identity key — a position has none",
+                );
+            }
+            if kind == "mc_advertise" && req.name.as_deref().map(str::trim).unwrap_or("").is_empty()
+            {
+                return error(StatusCode::BAD_REQUEST, "a MeshCore advert needs a name");
+            }
+        }
         // A position is a property of the radio, not a second voice on the air, so
         // one is allowed and a second is refused here with the remedy — rather than
         // adding a row whose only effect is to shadow the position in use.
@@ -352,10 +381,69 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                     "note": "no change",
                     "entity": entity_view(&cfg, req.id.as_deref().or(created.as_deref())),
                     "removed": Value::Null,
+                    // `generate` always writes a new row, so this arm is unreachable
+                    // for it; the field keeps one shape across every action.
+                    "identity": Value::Null,
                 }
             })),
         )
             .into_response();
+    }
+
+    // `generate` is the one action that touches a key file, and it runs through
+    // the schedulers' own loaders: an existing key is adopted (`created: false`),
+    // a missing one is created 0600 through the same format and directory rule
+    // the daemon arms from. It happens **after** the candidate validated and
+    // **before** the file moves, so an invalid existing key refuses here with
+    // the daemon's own reason and neither file moves.
+    let mut identity = Value::Null;
+    if action == "generate" {
+        let row_id = created
+            .as_deref()
+            .expect("generate always names the row it wrote");
+        let entity = cfg
+            .identities
+            .iter()
+            .find(|e| e.id == row_id)
+            .expect("the candidate carries the row just written");
+        let path = entity
+            .key_path(cfg.state.path.as_deref())
+            .expect("advert and nodeinfo entities always resolve a key path");
+        identity = match entity.kind.as_str() {
+            "mc_advertise" => {
+                let (keys, made) = match crate::advertise::load_or_create_keys(&path) {
+                    Ok(ok) => ok,
+                    Err(e) => return key_refusal(&e, &secrets, changed, &new, &diff),
+                };
+                json!({
+                    "node_id": keys.node_id(),
+                    "public_key": super::config_api::hex_bytes(&keys.pubkey()),
+                    "path_hash": super::config_api::hex_bytes(&keys.path_hash()),
+                    "key_path": path.display().to_string(),
+                    "created": made,
+                })
+            }
+            "nodeinfo" => {
+                let (ident, made) = match crate::nodeinfo::load_or_create_key(&path) {
+                    Ok(ok) => ok,
+                    Err(e) => return key_refusal(&e, &secrets, changed, &new, &diff),
+                };
+                json!({
+                    "node_id": ident.node_id(),
+                    "public_key": super::config_api::hex_bytes(&ident.public_key()),
+                    // The flood-path stamp is MeshCore's; a nodeinfo has none.
+                    "path_hash": Value::Null,
+                    "key_path": path.display().to_string(),
+                    "created": made,
+                })
+            }
+            other => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("generate reached an unexpected kind {other:?}"),
+                )
+            }
+        };
     }
 
     let previous = (!base.is_empty()).then_some(base.as_str());
@@ -379,6 +467,7 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
     let note = match action {
         "remove" => "identity removed — its carrier is dormant, not invalid".to_string(),
         "add" => restart_note(restarting, "identity added — restart to arm it"),
+        "generate" => restart_note(restarting, "identity generated — restart to arm it"),
         "enable" => restart_note(restarting, "restart to start broadcasting"),
         "disable" => restart_note(restarting, "restart to stop broadcasting"),
         _ => restart_note(restarting, "restart to apply what changed"),
@@ -404,6 +493,9 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                 "note": note,
                 "entity": entity_view(&cfg, req.id.as_deref().or(created.as_deref())),
                 "removed": if action == "remove" { json!({"id": req.id}) } else { Value::Null },
+                // `generate` only: the public identity the key now holds. Null
+                // for every other action — they never touch a key file.
+                "identity": identity,
             }
         })),
     )
@@ -459,6 +551,31 @@ fn entity_view(cfg: &Config, id: Option<&str>) -> Value {
         Some(e) => super::config_api::identity_entity_json(cfg, &e),
         None => Value::Null,
     }
+}
+
+/// A `generate` refusal from the key loaders: the daemon's own reason (an
+/// invalid existing key, a key file it cannot write) in the route's standard
+/// refusal shape, so the page reads it like every other refusal and the file
+/// it would have written stays available to fix by hand. Nothing has moved —
+/// the key loaders ran before the write — and the seed never appears in it.
+fn key_refusal(
+    e: &anyhow::Error,
+    secrets: &[String],
+    changed: bool,
+    new: &str,
+    diff: &str,
+) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "ok": false,
+            "error": scrub(&format!("{e:#}"), secrets),
+            "changed": changed,
+            "new_toml": scrub(new, secrets),
+            "diff": scrub(diff, secrets),
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1070,5 +1187,299 @@ listen = "127.0.0.1:0"
             .to_string();
         assert!(err.contains("built-in identity's name"), "{err}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The seed line of a key file — the last non-comment, non-empty line, the
+    /// shape [`rr_meshcore::identity::format_seed_file`] and
+    /// [`rr_meshtastic::identity::format_secret_file`] both write. What a test
+    /// asserts never appears in an answer.
+    fn seed_line(path: &std::path::Path) -> String {
+        let text = std::fs::read_to_string(path).expect("the key file");
+        text.lines()
+            .rev()
+            .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .expect("a seed line")
+            .trim()
+            .to_string()
+    }
+
+    /// `generate` is the one identity action that makes a key: the row lands
+    /// enabled with the default path beside `[state]`, the key file is created
+    /// 0600, and the answer carries the public identity — never the seed.
+    #[tokio::test]
+    async fn generate_writes_the_row_and_the_key_and_answers_the_public_identity() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"generate","kind":"mc_advertise","name":"gen bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["entity"]["id"], "mc_advertise-1", "{d}");
+        assert_eq!(d["entity"]["enabled"], true, "generated on: {d}");
+        assert_eq!(d["entity"]["name"], "gen bench", "{d}");
+
+        let id = d["identity"]["node_id"].as_str().unwrap_or_default();
+        assert_eq!(id.len(), 6, "a MeshCore node id is three bytes: {d}");
+        assert!(
+            id.chars().all(|c| c.is_ascii_hexdigit()),
+            "hex, the form /api/status uses: {d}"
+        );
+        let pk = d["identity"]["public_key"].as_str().unwrap_or_default();
+        assert_eq!(pk.len(), 64, "{d}");
+        assert_eq!(
+            d["identity"]["path_hash"].as_str().unwrap_or_default(),
+            id,
+            "the stamp is the id's own bytes"
+        );
+        assert_eq!(d["identity"]["created"], true, "{d}");
+
+        // The row is in the file, and the default key path is derived, not pinned.
+        let written = run.text();
+        assert!(written.contains("[[identities]]"), "{written}");
+        assert!(written.contains(r#"id = "mc_advertise-1""#), "{written}");
+        assert!(written.contains(r#"name = "gen bench""#), "{written}");
+        assert!(
+            !written.contains("key ="),
+            "the default path stays derived: {written}"
+        );
+
+        // The key file exists beside `[state] path`, private, and the answer
+        // never carried the seed.
+        let key_path = run.dir.join("mc-identity-mc_advertise-1.key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path)
+                .expect("the key was created")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "a private key stays 0600");
+        }
+        assert_eq!(
+            d["identity"]["key_path"].as_str().unwrap_or_default(),
+            key_path.display().to_string()
+        );
+        let served = v.to_string();
+        assert!(
+            !served.contains(&seed_line(&key_path)),
+            "the seed never crosses: {served}"
+        );
+        assert_ne!(written, before);
+        assert_eq!(api.shared.take_restart(), None, "staged, not parked");
+    }
+
+    /// A nodeinfo needs no name: the row broadcasts the `[device] name` (and
+    /// its first four bytes) the config already derives, and the answer
+    /// carries the `!xxxxxxxx` id and the Curve25519 public key — no path
+    /// hash, which is MeshCore's. An unstaged generate also parks the reload
+    /// like every other write here.
+    #[tokio::test]
+    async fn generate_makes_a_nodeinfo_with_the_device_name_and_no_path_hash() {
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v) = post_now(&api, r#"{"action":"generate","kind":"nodeinfo"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["entity"]["id"], "nodeinfo-1", "{d}");
+        assert_eq!(
+            d["entity"]["long_name"].as_str().unwrap_or_default(),
+            "identities bench",
+            "the [device] name stands in: {d}"
+        );
+        let id = d["identity"]["node_id"].as_str().unwrap_or_default();
+        assert!(
+            id.starts_with('!') && id.len() == 9,
+            "the !xxxxxxxx form: {d}"
+        );
+        assert_eq!(
+            d["identity"]["public_key"]
+                .as_str()
+                .unwrap_or_default()
+                .len(),
+            64,
+            "{d}"
+        );
+        assert_eq!(
+            d["identity"]["path_hash"],
+            Value::Null,
+            "MeshCore only: {d}"
+        );
+        assert_eq!(d["identity"]["created"], true, "{d}");
+
+        let key_path = run.dir.join("mt-identity-nodeinfo-1.key");
+        assert!(key_path.exists(), "the key was created beside [state]");
+        assert_eq!(
+            d["identity"]["key_path"].as_str().unwrap_or_default(),
+            key_path.display().to_string()
+        );
+        assert!(
+            !v.to_string().contains(&seed_line(&key_path)),
+            "the secret never crosses"
+        );
+
+        // The same restarting rules as every other write: unstaged, it parked.
+        assert_eq!(d["restarting"], true, "{d}");
+        assert_eq!(d["note"], "restarting", "{d}");
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same)
+        );
+    }
+
+    /// Generating twice over one key file adopts it: the second answer says
+    /// `created: false` and carries the same node id — the key is the identity,
+    /// not the row.
+    #[tokio::test]
+    async fn generate_reuses_an_existing_key_and_says_so() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let key = run.dir.join("shared.key");
+        let body = |id: &str| {
+            format!(
+                r#"{{"action":"generate","kind":"mc_advertise","id":"{id}","name":"gen bench","key":"{}"}}"#,
+                key.display()
+            )
+        };
+
+        let (status, v) = post(&api, &body("mc-a")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["identity"]["created"], true, "{v}");
+        let first_id = v["data"]["identity"]["node_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let first_pk = v["data"]["identity"]["public_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (status, v) = post(&api, &body("mc-b")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["identity"]["created"], false, "the key existed: {v}");
+        assert_eq!(
+            d["identity"]["node_id"].as_str().unwrap(),
+            first_id,
+            "same key, same node"
+        );
+        assert_eq!(d["identity"]["public_key"].as_str().unwrap(), first_pk);
+        assert_eq!(
+            d["identity"]["key_path"].as_str().unwrap(),
+            key.display().to_string()
+        );
+        assert!(
+            !run.dir.join("mc-identity-mc-a.key").exists()
+                && !run.dir.join("mc-identity-mc-b.key").exists(),
+            "the named key is the one used, not a default beside it"
+        );
+    }
+
+    /// A key file that exists but does not parse is refused with the daemon's
+    /// own reason — and neither file moves: the config stays as it was and the
+    /// broken key is not overwritten.
+    #[tokio::test]
+    async fn generate_refuses_an_invalid_key_and_leaves_both_files_alone() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+        let bad_mc = run.dir.join("bad-mc.key");
+        let bad_mt = run.dir.join("bad-mt.key");
+        std::fs::write(&bad_mc, "this is not a seed\n").unwrap();
+        std::fs::write(&bad_mt, "this is not a Meshtastic key\n").unwrap();
+        #[cfg(unix)]
+        {
+            // The nodeinfo loader checks the mode before the bytes, so a
+            // private-but-broken file is the case that reaches the parse.
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bad_mt)
+                .unwrap()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+
+        let (status, v) = post(
+            &api,
+            &format!(
+                r#"{{"action":"generate","kind":"mc_advertise","id":"mc-x","name":"gen bench","key":"{}"}}"#,
+                bad_mc.display()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let err = v["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("not a base64 or hex"),
+            "the daemon's own reason: {err}"
+        );
+
+        let (status, v) = post(
+            &api,
+            &format!(
+                r#"{{"action":"generate","kind":"nodeinfo","id":"mt-x","key":"{}"}}"#,
+                bad_mt.display()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let err = v["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("Meshtastic identity key"),
+            "the daemon's own reason: {err}"
+        );
+
+        assert_eq!(run.text(), before, "the config never moved");
+        assert_eq!(
+            std::fs::read_to_string(&bad_mc).unwrap(),
+            "this is not a seed\n",
+            "the broken key was not overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bad_mt).unwrap(),
+            "this is not a Meshtastic key\n"
+        );
+        assert_eq!(api.shared.take_restart(), None, "a refusal parks nothing");
+    }
+
+    /// `generate` makes a key, so its refusals come before one exists: a
+    /// nameless MeshCore advert is refused by every peer (the key would be an
+    /// identity no node can display), and a position has no identity at all.
+    #[tokio::test]
+    async fn generate_refuses_a_nameless_advert_and_a_position() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+
+        let (status, v) = post(&api, r#"{"action":"generate","kind":"mc_advertise"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("needs a name"),
+            "{v}"
+        );
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"generate","kind":"position","lat":48.8,"lon":2.3}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+
+        assert_eq!(run.text(), before, "nothing was written");
+        assert!(
+            !run.dir.join("mc-identity-mc_advertise-1.key").exists(),
+            "no key was made"
+        );
+        assert_eq!(api.shared.take_restart(), None);
     }
 }
