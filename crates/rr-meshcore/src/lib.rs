@@ -2732,11 +2732,16 @@ pub mod identity {
             let long = "r".repeat(MAX_NAME_LEN + 1);
             let err = name_problem(&long).unwrap();
             assert!(err.contains("bytes"), "names the limit: {err}");
-            assert_eq!(name_problem(&"r".repeat(MAX_NAME_LEN)), None, "the limit fits");
+            assert_eq!(
+                name_problem(&"r".repeat(MAX_NAME_LEN)),
+                None,
+                "the limit fits"
+            );
         }
 
         #[test]
-        fn advert_data_is_flags_then_name_and_parses_back() {            let rep = advert_data("rustrepeater", true).unwrap();
+        fn advert_data_is_flags_then_name_and_parses_back() {
+            let rep = advert_data("rustrepeater", true).unwrap();
             assert_eq!(rep[0], 0x82, "repeater(2) | name(0x80)");
             let chat = advert_data("rustrepeater", false).unwrap();
             assert_eq!(chat[0], 0x81, "chat(1) | name(0x80)");
