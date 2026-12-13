@@ -693,7 +693,7 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "diff": {"type": "string", "description": "Unified diff against the file on disk, redacted the same way."},
                     "warnings": {"type": "array", "items": {"type": "string"}, "description": "What the change does to the air: a new key file is a new identity, a slot outside the plan will not run the schedule, plus the write's own notes (a tightened file mode)."},
                     "note": {"type": "string", "description": "What happens next, in one short clause. A write that parked a reload answers the single word `restarting`; a write that did not names what the restart is for (`restart to start broadcasting`), the fact the run knows and a page cannot derive. It is deliberately not a paragraph — `restart_required`, `changed`, `restarting` and `matches_running` are the fields a machine reads, and a note that restates them has to be read past to reach what is new. A refusal is still prose, verbatim."},
-                    "planned": {"anyOf": [{"$ref": "#/components/schemas/McAdvertise"}, {"type": "null"}], "description": "The table as the file will arm it after a restart — `GET /api/config`'s own view. The node id and public key are not here: they are `/api/status`'s `identity` block, because only the engine reads the key file."}
+                    "planned": {"anyOf": [{"$ref": "#/components/schemas/McAdvertise"}, {"type": "null"}], "description": "The table as the file will arm it after a restart — `GET /api/config`'s own view. The node id and public key are not here: they are `/api/status`'s `identity` block for the armed run, and the `identities` entity rows' read-only `node_id`/`public_key` on `/api/config/effective`."}
                 }})),
                 "400": {"description": "An unknown `action`, a field that belongs to `/api/config/nodeinfo`, a field beside `enable`/`disable`, an `interval_s` outside its range, a name MeshCore would strip or truncate, or a candidate `Config::validate` refuses — a MeshCore advert with no MeshCore slot in the plan. A refusal carries `new_toml` and `diff`, because that is the text to fix, and leaves the file untouched", "content": {"application/json": {"schema": error}}},
                 "409": {"description": "This run has no config file to write (a derived `[[radios]]` config), or the file on disk no longer parses, or `[mc_advertise]` is written in a shape this endpoint will not rewrite (an inline table, an array of tables)", "content": {"application/json": {"schema": error}}}
@@ -779,21 +779,21 @@ pub fn doc(claims: &[Credential]) -> Value {
         (
             "/api/config/identities",
             json!({"post": {
-            "summary": "Create, edit, enable/disable or remove a named identity entity",
-            "description": "An identity entity is a row of `[[identities]]` (`id`, `kind`, `enabled`, `interval_s`, `key`, and the kind's fields); a slot references one by `id`. Legacy `[mc_advertise]`/`[nodeinfo]`/`[position]` tables merge in as implicit entities whose id is the kind string, so `set`/`enable`/`disable`/`remove` edit the singleton block in place and `add` appends a declared row. A declared row does **not** replace its kind: entities are every enabled table plus every enabled row, built-in first, and the first of a kind is the identity this radio originates as — so adding a row never renumbers the run or moves `[mc_relay] path_hash = \"auto\"`'s stamp. Same write path and gate as the two broadcast routes: file-on-disk base, `Config::validate` referee, one `write_toml` path, a refusal carries `new_toml` + `diff`, `restart_required` beside `restarting`, and no secret crosses (the `key` is a path). Removing an entity leaves its carrier **dormant, not invalid**.",
+            "summary": "Create, generate, edit, enable/disable or remove a named identity entity",
+            "description": "An identity entity is a row of `[[identities]]` (`id`, `kind`, `enabled`, `interval_s`, `key`, and the kind's fields); a slot references one by `id`. Legacy `[mc_advertise]`/`[nodeinfo]`/`[position]` tables merge in as implicit entities whose id is the kind string, so `set`/`enable`/`disable`/`remove` edit the singleton block in place and `add` appends a declared row. `generate` is `add` with a key: it creates or adopts the identity seed through the schedulers' own loaders (one key format, one directory rule) and answers the public `identity` — `node_id`, `public_key`, MeshCore's `path_hash`, the key path, and whether this call created the file. The key is made after the candidate validates and before the file moves, so an invalid existing key refuses with the daemon's reason and neither file moves; the seed never crosses. A declared row does **not** replace its kind: entities are every enabled table plus every enabled row, built-in first, and the first of a kind is the identity this radio originates as — so adding a row never renumbers the run or moves `[mc_relay] path_hash = \"auto\"`'s stamp. Same write path and gate as the two broadcast routes: file-on-disk base, `Config::validate` referee, one `write_toml` path, a refusal carries `new_toml` + `diff`, `restart_required` beside `restarting`, and no secret crosses (the `key` is a path). Removing an entity leaves its carrier **dormant, not invalid**.",
             "requestBody": {"required": true, "content": {"application/json": {"schema": {
                 "type": "object",
                 "properties": {
                     "restart": {"type": "boolean", "default": true, "description": "Absent means: reload the run with what was just written — a write that moved the file is the operator asking the **run** to change, not only the file, so the reload comes as part of the write. `false` writes the file and leaves the run alone, for a caller staging several writes behind one reload."},
-                    "action": {"type": "string", "enum": ["add", "set", "enable", "disable", "remove"], "default": "set"},
-                    "id": {"type": "string", "description": "The entity id. Required except for `add`, which derives one when absent."},
-                    "kind": {"type": "string", "enum": ["mc_advertise", "nodeinfo"], "description": "`add` only: the entity's airframe (position is a singleton, not addable)."},
+                    "action": {"type": "string", "enum": ["add", "generate", "set", "enable", "disable", "remove"], "default": "set"},
+                    "id": {"type": "string", "description": "The entity id. Required except for `add` and `generate`, which derive one when absent."},
+                    "kind": {"type": "string", "enum": ["mc_advertise", "nodeinfo"], "description": "`add` and `generate` only: the entity's mesh protocol (position is a singleton, not addable; `generate` refuses it outright — a position has no identity key)."},
                     "enabled": {"type": "boolean"},
-                    "name": {"type": "string", "description": "MeshCore advert name."},
+                    "name": {"type": "string", "description": "MeshCore advert name. Required by `generate` (a nameless advert is refused by every peer); optional on `add`, which creates the row off."},
                     "adv_type": {"type": "string", "enum": ["repeater", "chat"], "description": "MeshCore advert type; served as `type` on the wire."},
-                    "long_name": {"type": "string", "description": "Meshtastic `User.long_name`."},
-                    "short_name": {"type": "string", "description": "Meshtastic `User.short_name`."},
-                    "key": {"type": "string", "description": "Path to the identity seed (a path, never a key)."},
+                    "long_name": {"type": "string", "description": "Meshtastic `User.long_name`. Optional on `generate`: `[device] name` stands in."},
+                    "short_name": {"type": "string", "description": "Meshtastic `User.short_name`. Optional on `generate`: the long name's first four bytes stand in."},
+                    "key": {"type": "string", "description": "Path to the identity seed (a path, never a key). `generate` without one uses the default path beside `[state] path` — the same derivation the schedulers arm from — and an existing file there is adopted, not overwritten."},
                     "interval_s": {"type": "integer", "minimum": 60},
                     "lat": {"type": "number"}, "lon": {"type": "number"},
                     "alt_m": {"type": "integer"}, "precision_bits": {"type": "integer"}
@@ -811,11 +811,12 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "diff": {"type": "string"},
                     "warnings": {"type": "array", "items": {"type": "string"}},
                     "note": {"type": "string"},
-                    "entity": {"anyOf": [{"type": "object"}, {"type": "null"}], "description": "The entity as the file will arm it, or null after a remove."},
-                    "removed": {"anyOf": [{"type": "object"}, {"type": "null"}]}
+                    "entity": {"anyOf": [{"type": "object"}, {"type": "null"}], "description": "The entity as the file will arm it, or null after a remove. Its `node_id`/`public_key` are read from the key file when one exists."},
+                    "removed": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+                    "identity": {"anyOf": [{"type": "object"}, {"type": "null"}], "description": "`generate` only: the public identity the key now holds — `node_id` (`!xxxxxxxx` for Meshtastic, three bytes' hex for MeshCore), `public_key` (hex), `path_hash` (MeshCore only), `key_path` (a path, never key material), and `created` (whether this call made the file). Null for every other action."}
                 }})),
-                "400": {"description": "An unknown action, a bad kind, a missing id, or a candidate `Config::validate` refuses", "content": {"application/json": {"schema": error}}},
-                "409": {"description": "No config file to write, the file no longer parses, an id that does not exist, or a duplicate id on `add`", "content": {"application/json": {"schema": error}}}
+                "400": {"description": "An unknown action, a bad kind, a missing id, a `generate` of a position or a nameless MeshCore advert, an existing key that does not parse (the daemon's reason, neither file moved), or a candidate `Config::validate` refuses", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "No config file to write, the file no longer parses, an id that does not exist, or a duplicate id on `add`/`generate`", "content": {"application/json": {"schema": error}}}
             }}}),
         ),
         (
@@ -1145,7 +1146,7 @@ pub fn doc(claims: &[Credential]) -> Value {
             },
             "Identity": {
                 "type": "object",
-                "description": "Which identities this run broadcasts, and what it has sent. `armed` is the running answer — false in a monitor run and on a fabric member whose slots belong to another board — so it is not the same statement as the `[nodeinfo]`/`[mc_advertise]` table in `/api/config`, which is what the **file** holds for after a restart. The node id and public key are read from the key file by the engine, which is why they appear here and nowhere on the config routes.",
+                "description": "Which identities this run broadcasts, and what it has sent. `armed` is the running answer — false in a monitor run and on a fabric member whose slots belong to another board — so it is not the same statement as the `[nodeinfo]`/`[mc_advertise]` table in `/api/config`, which is what the **file** holds for after a restart. The node id and public key are read from the key file: the engine reports them here for the armed run, and the `identities` entity rows on `/api/config/effective` carry them read-only whenever the key file exists (a GET never creates one).",
                 "properties": {
                     "meshtastic": {"$ref": "#/components/schemas/IdentitySide"},
                     "meshcore": {"$ref": "#/components/schemas/IdentitySide"}
@@ -1404,7 +1405,7 @@ pub fn doc(claims: &[Credential]) -> Value {
             },
             "McAdvertise": {
                 "type": "object",
-                "description": "The `[mc_advertise]` schedule **as the file holds it** — what a write arms after a restart. The node id and public key are not here: only the engine reads the key file, and it reports them in `/api/status`'s `identity` block.",
+                "description": "The `[mc_advertise]` schedule **as the file holds it** — what a write arms after a restart. The node id and public key are not here: the engine reports them for the armed run in `/api/status`'s `identity` block, and the `identities` entity rows serve them read-only from the key file on `/api/config/effective`.",
                 "properties": {
                     "enabled": {"type": "boolean"},
                     "name": {"type": "string", "description": "The advertised node name."},

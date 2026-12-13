@@ -1242,6 +1242,21 @@ which is why it writes `enabled = false` rather than deleting a block.
   an identity switched off (a MeshCore advert with no name yet is refused by every
   peer), so the write must not arm it; and because the page sends no `id`, the
   answer's `entity` names the generated one (`mc_advertise-1`), not `null`.
+* **`generate` is `add` with a key.** It creates or adopts the identity seed
+  through the schedulers' own loaders — one key format, one directory rule — and
+  answers the public `identity` beside the `entity`: `node_id` (`!xxxxxxxx` for
+  Meshtastic, three bytes' hex for MeshCore), `public_key` (hex), `path_hash`
+  (MeshCore only), the `key_path`, and `created`. The key is made **after** the
+  candidate validates and **before** the file moves, so an existing key that does
+  not parse is a 400 with the daemon's reason and neither file moves; an existing
+  valid key is adopted with `created: false`. A MeshCore advert needs a `name`
+  (refused before a key exists); a nodeinfo needs none — `[device] name` and its
+  first four bytes stand in. A position is refused outright: it has no identity.
+* **Entity rows carry the key's public facts.** `GET /api/config/effective`'s
+  `identities` rows answer `node_id` and `public_key` read-only whenever the
+  entity's key file exists — a GET never creates a key, never serves the seed,
+  and answers `null` when no usable key file exists. The engine's `/api/status`
+  `identity` block stays the authoritative one for the armed run.
 * **`kind = "position"` is accepted, and only once.** A position is a property of
   the radio, not a second voice on the air, so `add` needs `lat` and `lon` and
   refuses a second one — `[position] enabled = true` counts — and

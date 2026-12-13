@@ -281,6 +281,9 @@ pub(crate) fn identity_entity_json(cfg: &Config, e: &crate::config::IdentityEnti
             v["name"] = json!(e.name);
             v["adv_type"] = json!(e.adv_type);
             v["type"] = json!(e.adv_type);
+            let (node_id, public_key) = key_public_facts(cfg, e);
+            v["node_id"] = json!(node_id);
+            v["public_key"] = json!(public_key);
             v["interval_min_s"] = json!(
                 crate::config::BROADCAST_MIN_PICKER_S.max(crate::config::ADVERT_MIN_INTERVAL_S)
             );
@@ -290,6 +293,9 @@ pub(crate) fn identity_entity_json(cfg: &Config, e: &crate::config::IdentityEnti
             v["long_name"] = json!(e.long_name_for(cfg));
             v["short_name"] = json!(e.short_name_for(cfg));
             v["name_from_device"] = json!(e.long_name.is_none());
+            let (node_id, public_key) = key_public_facts(cfg, e);
+            v["node_id"] = json!(node_id);
+            v["public_key"] = json!(public_key);
             v["interval_min_s"] =
                 json!(crate::config::BROADCAST_MIN_PICKER_S
                     .max(crate::config::NODEINFO_MIN_INTERVAL_S));
@@ -309,6 +315,49 @@ pub(crate) fn identity_entity_json(cfg: &Config, e: &crate::config::IdentityEnti
         _ => {}
     }
     v
+}
+
+/// Lowercase hex — the spelling a public key takes on the wire and in
+/// `/api/status`'s identity block.
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The identity's **public** facts, read from the key file only when it
+/// exists: a GET never creates a key (that is the schedulers' and
+/// `generate`'s job through the loaders), and the seed itself never leaves —
+/// `node_id` and the public key are what every peer already holds. `None`
+/// when the entity has no key (position), no key file yet, or one that does
+/// not parse: null is the honest answer, and the engine's `/api/status`
+/// block stays the authoritative one for an armed run (it is the loader that
+/// also checks the file mode, so a key the run would refuse is answered here
+/// as the file fact it is and nowhere claimed as the run's).
+fn key_public_facts(
+    cfg: &Config,
+    e: &crate::config::IdentityEntity,
+) -> (Option<String>, Option<String>) {
+    let Some(path) = e.key_path(cfg.state.path.as_deref()) else {
+        return (None, None);
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (None, None);
+    };
+    let facts = match e.kind.as_str() {
+        "mc_advertise" => rr_meshcore::identity::parse_seed_text(&text).map(|seed| {
+            let keys = rr_meshcore::identity::Keys::from_seed(seed);
+            let pk = keys.pubkey();
+            (keys.node_id(), hex_bytes(&pk))
+        }),
+        "nodeinfo" => rr_meshtastic::identity::parse_secret_text(&text).map(|secret| {
+            let ident = rr_meshtastic::identity::Identity::from_secret(secret);
+            (ident.node_id(), hex_bytes(&ident.public_key()))
+        }),
+        _ => None,
+    };
+    match facts {
+        Some((node_id, public_key)) => (Some(node_id), Some(public_key)),
+        None => (None, None),
+    }
 }
 
 /// Every identity entity the file declares (legacy tables included as their
