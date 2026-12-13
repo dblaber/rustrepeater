@@ -3219,16 +3219,22 @@ built around, in one line each:
   `/root/Projects/rustrepeater/config` and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
-  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-12,
-  named identity entities a slot picker selects:
-  `rustrepeater:local` = `arm64-20261212g` = image
-  `f533922cb415` on fadeface — the dev host calls the same content
-  `6f1c93b7eb2a`: `docker save | docker load` gives a different id on each
-  host, so an id never proves a deploy landed; the previous run is
-  `rustrepeater:arm64-20261212f` = `6dc9dda7573c` (slot-owned kinds, now
-  `prev`), with `a1416e866dac` behind it, either a retag rollback), so a merged
-  change is a *running* change until something older replaces it — check
-  `docker ps` before blaming a restart step that was skipped. **A deploy is verified by the served bundle, not by the tag**: the
+  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-13, the
+  identity fix: adding an entity is additive, so it cannot take the run's
+  identity — `rustrepeater:local` = `arm64-20261213b` = image `9798592cd315` on
+  fadeface, which the dev host calls `07e98d573221`: `docker save | docker load`
+  gives a different id on each host, so an id never proves a deploy landed; the
+  previous run is `rustrepeater:prev` = `arm64-20261213a` = `e212b701bba4` (the
+  named identity entities and the slot picker — the build that shipped this bug),
+  with `arm64-20261212g` = `f533922cb415` (slot-owned kinds) behind it, so a
+  rollback is one retag), and a merged change is a *running* change until
+  something older replaces it — check `docker ps` before blaming a restart step
+  that was skipped. **A deploy of an identity change is verified by the startup
+  banner, not just the bundle**: `[mc_advertise] node 0225c4 …` / `[nodeinfo]
+  !9d211c4e …` / `mc relay ENABLED … path_hash=0225c4 (our identity)` must read
+  exactly as they did before, because that trio is what the entity ordering
+  decides — an image that renumbered the run or moved the stamp would still serve
+  a byte-identical dashboard. **A deploy is verified by the served bundle, not by the tag**: the
   `sha256` of `ui/dist/assets/*` and `index.html` equals what
   `curl http://127.0.0.1:8081/assets/<same name>` answers on fadeface (measured equal
   for the JS, the CSS and the HTML), because `local` pointing at a new id proves only
