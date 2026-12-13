@@ -1225,6 +1225,39 @@ mid-reload (`identity removed — its carrier is dormant, not invalid`), because
 it states what a removed identity *is*, not something the operator still has to
 do.
 
+**Which entities a run has, and which one it *is*.** An identity is a row, not a
+table: every enabled `[mc_advertise]` / `[nodeinfo]` / `[position]` block is one
+entity (its `id` is its kind name) and every `[[identities]]` row is another. A
+declared row does **not** cover or replace its kind — an added row is *added*, and
+turning it on does not switch the built-in one off. The order is the built-in
+tables first, then declared rows in file order, and it is load-bearing: "first
+entity of a kind" is the identity this radio originates as (`run.my_id` is that
+nodeinfo key's node number) and the one `[mc_relay] path_hash = "auto"` stamps
+repeats with, so **adding an identity never renumbers the run or moves its
+stamp**. To hand a declared row the run's own identity, turn the built-in table
+off — that is what `remove` on `mc_advertise` / `nodeinfo` / `position` does,
+which is why it writes `enabled = false` rather than deleting a block.
+
+* **`add` honours `enabled` and answers the row it wrote.** The dashboard creates
+  an identity switched off (a MeshCore advert with no name yet is refused by every
+  peer), so the write must not arm it; and because the page sends no `id`, the
+  answer's `entity` names the generated one (`mc_advertise-1`), not `null`.
+* **`kind = "position"` is accepted, and only once.** A position is a property of
+  the radio, not a second voice on the air, so `add` needs `lat` and `lon` and
+  refuses a second one — `[position] enabled = true` counts — and
+  `Config::validate` holds the same rule for a hand-written file.
+* **An id that names a built-in identity is refused.** `mc_advertise`, `nodeinfo`
+  and `position` are ids in this API (they address the tables), so a declared row
+  that took one would be indistinguishable from the block beside it.
+* **The stamp is the one refusal this shape keeps.** `[mc_relay] path_hash =
+  "auto"` takes our flood-path byte from the MeshCore advert's key prefix, so it is
+  armed by *any* enabled advert — the table's or a row's. Disabling or removing one
+  while another stays enabled is allowed; the write that would leave **none** is a
+  400 naming `path_hash`, because a forwarded copy no peer can attribute to a node
+  is a storm with no source. Before this rule was per-entity, a file whose MeshCore
+  identity was a declared row refused to load at all — and since every identity
+  write revalidates the whole file, add and remove both answered that refusal.
+
 * **`enable` and `disable` write `enabled` and nothing else.** A body that also
   retunes the interval or moves the identity key while switching the schedule off is
   two intents in one request, and the second would be invisible in the note; the

@@ -965,25 +965,8 @@ fn check_advert_name(raw: &str) -> Result<String, Refusal> {
             "an empty advert name is refused by every peer: omit `name` to keep the file's".into(),
         ));
     }
-    let banned: Vec<String> = name
-        .chars()
-        .filter(|c| matches!(c, '[' | ']' | '\\' | ':' | ',' | '?' | '*'))
-        .map(|c| c.to_string())
-        .collect();
-    if !banned.is_empty() {
-        return Err(Refusal::Bad(format!(
-            "MeshCore's `isValidName` forbids {} in a node name, and the advert would \
-                 go out with them stripped",
-            banned.join(" ")
-        )));
-    }
-    if name.len() > rr_meshcore::identity::MAX_NAME_LEN {
-        return Err(Refusal::Bad(format!(
-            "a MeshCore advert name is at most {} bytes ({} here): the rest would not \
-                 go out",
-            rr_meshcore::identity::MAX_NAME_LEN,
-            name.len()
-        )));
+    if let Some(problem) = rr_meshcore::identity::name_problem(name) {
+        return Err(Refusal::Bad(problem));
     }
     Ok(name.to_string())
 }

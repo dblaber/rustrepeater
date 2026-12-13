@@ -134,23 +134,57 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
 
     let id = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let kind = req.kind.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    // The id an `add` actually wrote: the caller may not have named one, and the
+    // answer has to describe the row that exists, not the one that was asked for.
+    let mut created: Option<String> = None;
 
     if action == "add" {
         let kind = match kind {
-            Some(k) if k == "mc_advertise" || k == "nodeinfo" => k,
+            Some(k @ ("mc_advertise" | "nodeinfo" | "position")) => k,
             Some(k) => {
                 return error(
                     StatusCode::BAD_REQUEST,
-                    format!("kind {k:?} is not one of mc_advertise | nodeinfo for add"),
+                    format!("kind {k:?} is not one of mc_advertise | nodeinfo | position for add"),
                 )
             }
             None => {
                 return error(
                     StatusCode::BAD_REQUEST,
-                    "add needs a \"kind\" (mc_advertise | nodeinfo)",
+                    "add needs a \"kind\" (mc_advertise | nodeinfo | position)",
                 )
             }
         };
+        // A position is a property of the radio, not a second voice on the air, so
+        // one is allowed and a second is refused here with the remedy — rather than
+        // adding a row whose only effect is to shadow the position in use.
+        if kind == "position" {
+            if req.lat.is_none() || req.lon.is_none() {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "a position identity needs \"lat\" and \"lon\" (degrees)",
+                );
+            }
+            let legacy_on = doc
+                .get("position")
+                .and_then(|i| i.as_table())
+                .and_then(|t| t.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let declared = doc
+                .get("identities")
+                .and_then(|it| it.as_array_of_tables())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|t| t.get("kind").and_then(|v| v.as_str()) == Some("position"))
+                });
+            if legacy_on || declared {
+                return error(
+                    StatusCode::CONFLICT,
+                    "this run already has a position: edit it instead of adding a second \
+                     (one position per radio)",
+                );
+            }
+        }
         if doc
             .get("identities")
             .and_then(|it| it.as_array_of_tables())
@@ -162,7 +196,22 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
             .as_array_of_tables_mut()
             .expect("ensured above");
         let id = match id {
-            Some(i) => i.to_string(),
+            // The three kind names ARE ids in this API: the built-in identity of
+            // each kind answers to its kind name (`is_legacy`), so a declared row
+            // that took one would be indistinguishable from the table — a picker
+            // and a `set` could not tell which of the two they were addressing.
+            Some(i) => {
+                if crate::config::identity_label(i).is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "id {i:?} is the built-in identity's name — edit it, or pick \
+                             another id"
+                        ),
+                    );
+                }
+                i.to_string()
+            }
             None => format!("{kind}-{}", arr.len() + 1),
         };
         if arr
@@ -186,22 +235,42 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         if let Some(k) = &req.key {
             put_str(&mut row, "key", k);
         }
-        if kind == "mc_advertise" {
-            if let Some(n) = &req.name {
-                put_str(&mut row, "name", n);
+        match kind {
+            "mc_advertise" => {
+                if let Some(n) = &req.name {
+                    put_str(&mut row, "name", n);
+                }
+                if let Some(t) = &req.adv_type {
+                    put_str(&mut row, "type", t);
+                }
             }
-            if let Some(t) = &req.adv_type {
-                put_str(&mut row, "type", t);
+            "nodeinfo" => {
+                if let Some(n) = &req.long_name {
+                    put_str(&mut row, "long_name", n);
+                }
+                if let Some(s) = &req.short_name {
+                    put_str(&mut row, "short_name", s);
+                }
             }
-        } else {
-            if let Some(n) = &req.long_name {
-                put_str(&mut row, "long_name", n);
-            }
-            if let Some(s) = &req.short_name {
-                put_str(&mut row, "short_name", s);
+            // A position's whole content is its coordinates: an `add` that dropped
+            // them would write an entity that broadcasts nothing.
+            _ => {
+                if let Some(v) = req.lat {
+                    put_f64(&mut row, "lat", v);
+                }
+                if let Some(v) = req.lon {
+                    put_f64(&mut row, "lon", v);
+                }
+                if let Some(v) = req.alt_m {
+                    put_int(&mut row, "alt_m", v as i64);
+                }
+                if let Some(v) = req.precision_bits {
+                    put_int(&mut row, "precision_bits", v as i64);
+                }
             }
         }
         arr.push(row);
+        created = Some(id);
     } else {
         let id = match id {
             Some(i) => i,
@@ -281,7 +350,7 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                     "diff": "",
                     "warnings": [],
                     "note": "no change",
-                    "entity": entity_view(&cfg, req.id.as_deref()),
+                    "entity": entity_view(&cfg, req.id.as_deref().or(created.as_deref())),
                     "removed": Value::Null,
                 }
             })),
@@ -333,7 +402,7 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                 "diff": scrub(&diff, &secrets),
                 "warnings": warnings,
                 "note": note,
-                "entity": entity_view(&cfg, req.id.as_deref()),
+                "entity": entity_view(&cfg, req.id.as_deref().or(created.as_deref())),
                 "removed": if action == "remove" { json!({"id": req.id}) } else { Value::Null },
             }
         })),
@@ -441,6 +510,85 @@ short_name = "IDB"
 [mc_advertise]
 enabled = true
 name = "identities bench"
+
+[web]
+listen = "127.0.0.1:0"
+"#;
+
+    /// A MeshCore repeater whose advert identity is a **declared** entity rather
+    /// than the legacy table, with `[mc_relay] path_hash = "auto"` taking our
+    /// flood stamp from it. `validate` used to read only `[mc_advertise].enabled`
+    /// here, so this file refused to load at all — and because every identity
+    /// write revalidates the whole file, the operator's add and remove both
+    /// answered the relay's refusal instead of doing what was asked.
+    const MC_RELAY: &str = r#"[device]
+name = "mc relay bench"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identities-mc-relay"
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+
+[state]
+path = "__DIR__/state.json"
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+
+[[identities]]
+id = "mc-main"
+kind = "mc_advertise"
+name = "bench one"
+
+[web]
+listen = "127.0.0.1:0"
+"#;
+
+    /// The deployed bench's shape: the identity is the **legacy table** and
+    /// `[mc_relay] path_hash = "auto"` stamps repeats with its key prefix. This is
+    /// the file the operator was editing when adding an identity answered a relay
+    /// refusal — and the file where an added row must not become the run's own
+    /// identity.
+    const LEGACY_RELAY: &str = r#"[device]
+name = "legacy relay bench"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identities-legacy-relay"
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+
+[state]
+path = "__DIR__/state.json"
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+
+[mc_advertise]
+enabled = true
+name = "bench legacy"
+
+[nodeinfo]
+enabled = false
 
 [web]
 listen = "127.0.0.1:0"
@@ -675,5 +823,252 @@ listen = "127.0.0.1:0"
         );
         assert!(run.text().contains("enabled = true"));
         assert_eq!(api.shared.take_restart(), None);
+    }
+
+    /// Editing the declared advert that carries the relay's stamp is a normal
+    /// edit, and so is adding a second one. Both were refused before, because the
+    /// candidate was checked against `[mc_advertise].enabled` — a table this file
+    /// does not even have.
+    #[tokio::test]
+    async fn a_declared_advert_that_carries_the_relay_stamp_stays_editable() {
+        let run = Run::new(MC_RELAY);
+        let api = run.api(); // the regression: this file loads and validates
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"set","id":"mc-main","name":"bench two"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert!(run.text().contains("bench two"), "{}", run.text());
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"add","kind":"mc_advertise","id":"mc-two","name":"bench three"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "adding a second advert: {v}");
+        assert_eq!(v["data"]["entity"]["kind"], "mc_advertise", "{v}");
+        assert!(run.text().contains("mc-two"), "{}", run.text());
+    }
+
+    /// Switching off the only armed advert is the one write the relay refuses:
+    /// `path_hash = "auto"` would have nothing left to read, and a forward with no
+    /// stamp is a frame no peer can attribute to us. With a second advert armed,
+    /// the same write is allowed.
+    #[tokio::test]
+    async fn the_last_armed_advert_is_the_one_the_relay_protects() {
+        let run = Run::new(MC_RELAY);
+        let api = run.api();
+
+        let (status, v) = post(&api, r#"{"action":"disable","id":"mc-main"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let err = v["error"].as_str().unwrap_or_default();
+        assert!(err.contains("path_hash"), "names the stamp: {err}");
+        assert_eq!(api.shared.take_restart(), None, "a refusal writes nothing");
+        assert!(
+            !run.text().contains("enabled = false"),
+            "the advert stays on: {}",
+            run.text()
+        );
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"add","kind":"mc_advertise","id":"mc-two","name":"bench two"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+
+        let (status, v) = post(&api, r#"{"action":"disable","id":"mc-main"}"#).await;
+        assert_eq!(status, StatusCode::OK, "mc-two stamps now: {v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+    }
+
+    /// The operator's own click, on the deployed bench's file: **Add an identity**
+    /// (which sends `enabled: false`, because a nameless MeshCore advert is refused
+    /// by every peer). Four things had to be true and were not: the write had to
+    /// answer, the added row had not to silence the identity the run broadcasts
+    /// with, the answer had to name the row it created, and the relay's stamp had
+    /// to stay where it was.
+    #[tokio::test]
+    async fn adding_an_identity_off_adds_it_and_changes_nothing_else() {
+        let run = Run::new(LEGACY_RELAY);
+        let api = run.api();
+        let before = run.text();
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"add","kind":"mc_advertise","enabled":false}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the add itself: {v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        let id = v["data"]["entity"]["id"].as_str().unwrap_or_default();
+        assert_eq!(
+            id, "mc_advertise-1",
+            "the answer names what it created: {v}"
+        );
+        assert_eq!(v["data"]["entity"]["enabled"], false, "added off: {v}");
+
+        let cfg = crate::config::load(&run.path).expect("the file still validates");
+        assert!(
+            cfg.mc_advert_armed(),
+            "the identity the run already had is still armed"
+        );
+        assert_eq!(
+            cfg.first_identity_entity("mc_advertise").unwrap().id,
+            "mc_advertise",
+            "and it is still the one the relay stamps with"
+        );
+        assert!(
+            cfg.identity_entities().iter().any(|e| e.id == id),
+            "the new row is there too"
+        );
+        assert!(
+            !before.contains("[[identities]]") && run.text().contains("[[identities]]"),
+            "the row was written"
+        );
+
+        // Naming it, then turning it on: both are ordinary writes.
+        let (status, v) = post(
+            &api,
+            r#"{"action":"set","id":"mc_advertise-1","name":"bench second"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "naming it: {v}");
+        let (status, v) = post(&api, r#"{"action":"enable","id":"mc_advertise-1"}"#).await;
+        assert_eq!(status, StatusCode::OK, "turning it on: {v}");
+        let cfg = crate::config::load(&run.path).expect("still valid");
+        let armed = cfg.identity_entities();
+        let adverts: Vec<&str> = armed
+            .iter()
+            .filter(|e| e.kind == "mc_advertise" && e.enabled)
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            adverts,
+            ["mc_advertise", "mc_advertise-1"],
+            "both broadcast"
+        );
+    }
+
+    /// Switching the file's own advert off is allowed while a second one is armed,
+    /// and refused once it is the only thing that could stamp a repeat — the one
+    /// refusal this shape keeps, because an unattributed forward is a storm a peer
+    /// cannot name a source for.
+    #[tokio::test]
+    async fn the_built_in_advert_leaves_only_when_another_one_stays() {
+        let run = Run::new(LEGACY_RELAY);
+        let api = run.api();
+
+        let (status, _) = post(
+            &api,
+            r#"{"action":"add","kind":"mc_advertise","id":"mc-two","name":"bench two"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, v) = post(&api, r#"{"action":"disable","id":"mc_advertise"}"#).await;
+        assert_eq!(status, StatusCode::OK, "mc-two stamps now: {v}");
+
+        let (status, v) = post(&api, r#"{"action":"remove","id":"mc-two"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "nothing would stamp: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("path_hash"),
+            "the refusal names the stamp: {v}"
+        );
+
+        let (status, _) = post(&api, r#"{"action":"enable","id":"mc_advertise"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v) = post(&api, r#"{"action":"remove","id":"mc-two"}"#).await;
+        assert_eq!(status, StatusCode::OK, "the built-in one stamps again: {v}");
+        assert!(!run.text().contains("mc-two"), "removed: {}", run.text());
+    }
+
+    /// A MeshCore name is what a peer displays. `AdvertDataHelpers::isValidName`
+    /// forbids `[ ] \ : , ? *` and `advert_data` **strips** them, so a name that
+    /// trips the rule would make the file and the air disagree about who we are:
+    /// refused, with the file untouched.
+    #[tokio::test]
+    async fn a_name_the_air_would_change_is_refused() {
+        let run = Run::new(LEGACY_RELAY);
+        let api = run.api();
+        let before = run.text();
+
+        for body in [
+            r#"{"action":"add","kind":"mc_advertise","id":"mc-bad","name":"a[b]c"}"#,
+            r#"{"action":"add","kind":"mc_advertise","id":"mc-bad","name":"a,b"}"#,
+        ] {
+            let (status, v) = post(&api, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("isValidName"),
+                "says which rule: {v}"
+            );
+        }
+        assert_eq!(run.text(), before, "a refusal leaves the file alone");
+    }
+
+    /// One position per radio: `[position]` counts, and so does an added row. A
+    /// second one would have this node advertise two different places.
+    #[tokio::test]
+    async fn a_second_position_is_refused_and_a_lone_one_is_written() {
+        let run = Run::new(LEGACY_RELAY);
+        let api = run.api();
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"add","kind":"position","id":"home","lat":48.8584,"lon":2.2945}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the first position: {v}");
+        assert_eq!(v["data"]["entity"]["kind"], "position", "{v}");
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"add","kind":"position","id":"work","lat":45.0,"lon":1.0}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "one per radio: {v}");
+
+        // An `add` that would broadcast nothing is refused before the row exists.
+        let (status, v) = post(&api, r#"{"action":"add","kind":"position","id":"nowhere"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "needs coordinates: {v}");
+    }
+
+    /// The three kind names are the built-in identities' ids in every view and in
+    /// this route, so a row that took one could not be told apart from the table.
+    #[tokio::test]
+    async fn an_id_that_names_a_built_in_identity_is_refused() {
+        let run = Run::new(LEGACY_RELAY);
+        let api = run.api();
+        let before = run.text();
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"add","kind":"nodeinfo","id":"nodeinfo"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(run.text(), before, "nothing was written");
+
+        // …and a hand-written file that does it is refused at startup, naming the row.
+        let mut doc = before;
+        doc.push_str("\n[[identities]]\nid = \"nodeinfo\"\nkind = \"nodeinfo\"\nlong_name = \"x\"\nshort_name = \"X\"\n");
+        let path = run.path.with_extension("collision.toml");
+        std::fs::write(&path, doc).expect("write the hand-edited file");
+        let err = crate::config::load(&path)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("built-in identity's name"), "{err}");
+        let _ = std::fs::remove_file(&path);
     }
 }

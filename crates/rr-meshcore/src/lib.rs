@@ -2509,6 +2509,37 @@ pub mod identity {
         Some(base.join("rustrepeater").join("mc-identity.key"))
     }
 
+    /// MeshCore's name rule as a **refusal**, so a name the air would change is
+    /// never written: `AdvertDataHelpers::isValidName` rejects `[ ] \ : , ? *`
+    /// (they are client syntax), [`advert_data`] **strips** whatever it is given,
+    /// and a name longer than [`MAX_NAME_LEN`] is truncated to what the advert's
+    /// 32-byte budget leaves. Applying either silently would mean the file says
+    /// one name and the peer displays another.
+    ///
+    /// `None` when the name goes out whole; else the sentence saying why not.
+    pub fn name_problem(name: &str) -> Option<String> {
+        let banned: Vec<String> = name
+            .chars()
+            .filter(|c| matches!(c, '[' | ']' | '\\' | ':' | ',' | '?' | '*'))
+            .map(|c| c.to_string())
+            .collect();
+        if !banned.is_empty() {
+            return Some(format!(
+                "MeshCore's `isValidName` forbids {} in a node name, and the advert \
+                 would go out with them stripped",
+                banned.join(" ")
+            ));
+        }
+        if name.len() > MAX_NAME_LEN {
+            return Some(format!(
+                "a MeshCore advert name is at most {MAX_NAME_LEN} bytes ({} here): the \
+                 rest would not go out",
+                name.len()
+            ));
+        }
+        None
+    }
+
     /// Encode advert `app_data`: one flags byte, then the name — the
     /// no-position form. [`advert_data_at`] adds MeshCore's lat/lon extension.
     ///
@@ -2686,9 +2717,26 @@ pub mod identity {
             );
         }
 
+        /// The rule both identity writers ask about: a name MeshCore forbids is
+        /// **stripped** by `advert_data` and a long one is truncated, so writing
+        /// either would make the file and the peer's display disagree about who we
+        /// are. `None` means the name goes out exactly as written.
         #[test]
-        fn advert_data_is_flags_then_name_and_parses_back() {
-            let rep = advert_data("rustrepeater", true).unwrap();
+        fn name_problem_names_the_names_the_air_would_change() {
+            assert_eq!(name_problem("rustrepeater bench"), None);
+            assert_eq!(name_problem("🦊"), None);
+            for bad in ["a[b]c", "a:b", "a,b", "a\\b", "a?b", "a*b"] {
+                let err = name_problem(bad).unwrap_or_else(|| panic!("{bad:?} passes"));
+                assert!(err.contains("isValidName"), "{bad:?} → {err}");
+            }
+            let long = "r".repeat(MAX_NAME_LEN + 1);
+            let err = name_problem(&long).unwrap();
+            assert!(err.contains("bytes"), "names the limit: {err}");
+            assert_eq!(name_problem(&"r".repeat(MAX_NAME_LEN)), None, "the limit fits");
+        }
+
+        #[test]
+        fn advert_data_is_flags_then_name_and_parses_back() {            let rep = advert_data("rustrepeater", true).unwrap();
             assert_eq!(rep[0], 0x82, "repeater(2) | name(0x80)");
             let chat = advert_data("rustrepeater", false).unwrap();
             assert_eq!(chat[0], 0x81, "chat(1) | name(0x80)");

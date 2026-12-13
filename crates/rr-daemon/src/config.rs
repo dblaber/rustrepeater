@@ -3308,32 +3308,59 @@ impl Config {
         }
     }
 
-    /// Every identity entity this run knows: the declared `[[identities]]` rows
-    /// first (they win), then one implicit entity per legacy table that is
-    /// enabled and **not** already covered by a declared entity of the same
-    /// kind. An empty `[[identities]]` vec therefore yields exactly the legacy
-    /// shape — one entity per enabled table, `id` == kind — so callers treat
-    /// old and new files identically.
+    /// Every identity entity this run knows: one implicit entity per enabled legacy
+    /// table, then the declared `[[identities]]` rows. An empty `[[identities]]` vec
+    /// therefore yields exactly the legacy shape — one entity per enabled table,
+    /// `id` == kind — so callers treat old and new files identically.
     ///
-    /// The order is declaration order for the declared rows, then the legacy
-    /// tables in the order `mc_advertise`, `nodeinfo`, `position`. "First
-    /// entity of a kind" (the primary the engine and the API derive from) is
-    /// therefore the first declared row of that kind, else the implicit one.
+    /// The order is `mc_advertise`, `nodeinfo`, `position` for the implicit rows,
+    /// then declaration order for the declared ones. "First entity of a kind" (the
+    /// primary the engine and the API derive from) is therefore the legacy table
+    /// while it is on, else the first declared row of that kind.
     pub fn identity_entities(&self) -> Vec<IdentityEntity> {
-        let mut out: Vec<IdentityEntity> = self.identities.clone();
-        // Only the DECLARED rows can cover a kind; computing the covered kinds
-        // up front keeps `out` free to push the implicit ones.
-        let declared: Vec<&str> = self.identities.iter().map(|e| e.kind.as_str()).collect();
-        if self.mc_advertise.enabled && !declared.contains(&"mc_advertise") {
+        // Every enabled table and every enabled declared row is an identity: this
+        // run broadcasts each of them. There is deliberately no "declared rows
+        // cover a kind" rule, because the identity page adds a new entity switched
+        // off (a MeshCore advert with no name yet is refused by every peer), and a
+        // rule that let an *inert* row own a kind would have taken the MeshCore
+        // relay's stamp (`path_hash = "auto"` reads the armed advert's key prefix)
+        // away on a write that asked for nothing of the kind — and switching that
+        // row on would then have switched the file's own identity off, moving this
+        // radio to a brand-new node id. Which node we are is never a side effect.
+        //
+        // The legacy tables come FIRST, and that order is not cosmetic either:
+        // "first entity of a kind" is the identity the run originates as
+        // (`run.my_id` is that nodeinfo key's node number) and the one the relay
+        // stamps repeats with, so adding an identity is additive. To hand a
+        // declared row the run's own identity, turn the legacy table off.
+        let mut out: Vec<IdentityEntity> = Vec::new();
+        if self.mc_advertise.enabled {
             out.push(self.implicit_entity("mc_advertise"));
         }
-        if self.nodeinfo.enabled && !declared.contains(&"nodeinfo") {
+        if self.nodeinfo.enabled {
             out.push(self.implicit_entity("nodeinfo"));
         }
-        if self.position.enabled && !declared.contains(&"position") {
+        if self.position.enabled {
             out.push(self.implicit_entity("position"));
         }
+        out.extend(self.identities.clone());
         out
+    }
+
+    /// Whether any MeshCore advert identity is armed — the legacy
+    /// `[mc_advertise]` table or an enabled `[[identities]]` row of that kind.
+    ///
+    /// `[mc_relay] path_hash = "auto"` reads our stamp off whichever advert the
+    /// engine arms first, so **both** spellings resolve it. A check that looked
+    /// only at the legacy table refused to start (and refused every identity
+    /// write, because every one of them revalidates the whole file) on a file
+    /// whose MeshCore identity is a declared entity — a file that works on air.
+    /// This is also the identity's key *prefix*, which does not depend on which
+    /// slot carries it, so a dormant advert still provides the stamp.
+    pub fn mc_advert_armed(&self) -> bool {
+        self.identity_entities()
+            .iter()
+            .any(|e| e.kind == "mc_advertise" && e.enabled)
     }
 
     /// The first entity of a kind, or `None` when the file declares no such
@@ -4046,12 +4073,12 @@ impl Config {
                      has protocol = \"meshcore\": there would be no air to stand in on"
                 );
                 let hash = self.mc_relay.parsed_path_hash().is_some()
-                    || (self.mc_relay.path_hash_is_auto() && self.mc_advertise.enabled);
+                    || (self.mc_relay.path_hash_is_auto() && self.mc_advert_armed());
                 anyhow::ensure!(
                     hash,
                     "[retry] overhear routes a stand-in by our path hash, but none resolves: \
-                     set [mc_relay] path_hash (hex), or path_hash = \"auto\" with \
-                     [mc_advertise] enabled to take it from the identity"
+                     set [mc_relay] path_hash (hex), or path_hash = \"auto\" with a MeshCore \
+                     advert on to take it from the identity"
                 );
             }
         }
@@ -4286,12 +4313,25 @@ impl Config {
         // must not strand the file.
         {
             let mut seen_ids: Vec<&str> = Vec::new();
-            let mut position_seen = false;
+            // A declared `position` row and an enabled `[position]` table would
+            // both be armed now that a declared row does not cover its kind, and
+            // one radio broadcasting two fixed positions is two different lies
+            // about where it is. Count the legacy table first so the second one
+            // is what gets refused.
+            let mut position_seen = self.position.enabled;
             for e in &self.identities {
                 let id = e.id.trim();
                 anyhow::ensure!(
                     !id.is_empty(),
                     "[[identities]] row has no id: every entity needs a stable, unique name"
+                );
+                // The three kind names are the built-in identities' ids in every
+                // view and in `POST /api/config/identities`, so a row that took one
+                // would be indistinguishable from the table it sits beside.
+                anyhow::ensure!(
+                    identity_label(id).is_none(),
+                    "[[identities]] id {id:?} is the built-in identity's name: edit that \
+                     one, or give this row another id"
                 );
                 anyhow::ensure!(
                     !seen_ids.contains(&id),
@@ -4313,8 +4353,8 @@ impl Config {
                 if e.kind == "position" {
                     anyhow::ensure!(
                         !position_seen,
-                        "only one kind = \"position\" identity is allowed — the fixed \
-                         position is a property of the radio, so a second one is refused"
+                        "only one fixed position per radio: [[identities]] {id:?} is a second \
+                         one ([position] counts) — turn the other off"
                     );
                     position_seen = true;
                 }
@@ -4349,6 +4389,11 @@ impl Config {
                         e.advertised_name().map_err(|e| {
                             anyhow::anyhow!("[[identities]] {id:?} (mc_advertise): {e}")
                         })?;
+                        if let Some(problem) =
+                            rr_meshcore::identity::name_problem(e.advertised_name()?.trim())
+                        {
+                            anyhow::bail!("[[identities]] {id:?} name: {problem}");
+                        }
                     }
                     "nodeinfo" => {
                         anyhow::ensure!(
@@ -4369,11 +4414,12 @@ impl Config {
         if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
             if self.mc_relay.path_hash_is_auto() {
                 anyhow::ensure!(
-                    self.mc_advertise.enabled,
+                    self.mc_advert_armed(),
                     "[mc_relay] path_hash = \"auto\" takes our flood-path hash from the \
-                     [mc_advertise] identity (its public-key prefix, i.e. our node id, \
-                     which is what a MeshCore repeater actually stamps), but \
-                     [mc_advertise] is disabled — enable it, or name the bytes explicitly"
+                     MeshCore advert identity (its public-key prefix, i.e. our node id, \
+                     which is what a MeshCore repeater actually stamps), but no MeshCore \
+                     advert is on — enable [mc_advertise] or an [[identities]] \
+                     mc_advertise row, or name the bytes explicitly"
                 );
             } else {
                 anyhow::bail!(
@@ -4386,7 +4432,13 @@ impl Config {
             }
         }
         if self.mc_advertise.enabled {
-            self.mc_advertise.advertised_name()?;
+            let name = self.mc_advertise.advertised_name()?;
+            // Refused rather than sanitised: `advert_data` strips what MeshCore
+            // forbids and truncates what it cannot fit, so a name that trips the
+            // rule would make the file and the air disagree about who we are.
+            if let Some(problem) = rr_meshcore::identity::name_problem(name) {
+                anyhow::bail!("[mc_advertise] name {name:?}: {problem}");
+            }
             if !matches!(
                 self.mc_advertise.adv_type.to_ascii_lowercase().as_str(),
                 "repeater" | "chat"
@@ -5262,6 +5314,70 @@ sync_word = 0x1424
             cfg.mc_relay.parsed_path_hash(),
             None,
             "\"auto\" is a request, not bytes"
+        );
+
+        // A DECLARED advert entity arms the stamp too. The engine derives "auto"
+        // from whichever advert it arms — a declared row is one — so a file with
+        // no legacy table at all is a working MeshCore repeater, and `validate`
+        // must not refuse it (it refused every one of these before, which read to
+        // the operator as "adding an identity is broken", because every identity
+        // write revalidates the whole file).
+        let declared = relay_with_auto(
+            "[[identities]]\nid = \"mc-main\"\nkind = \"mc_advertise\"\nname = \"bench\"\n",
+        );
+        declared
+            .validate()
+            .expect("auto + a declared advert identity validates");
+        assert!(declared.mc_advert_armed());
+
+        // A file whose ONLY advert is a declared row that is switched off has no
+        // stamp at all: the run says so instead of forwarding anonymously.
+        let off = relay_with_auto(
+            "[[identities]]\nid = \"mc-main\"\nkind = \"mc_advertise\"\nenabled = false\nname = \"bench\"\n",
+        );
+        assert!(!off.mc_advert_armed());
+        let err = off.validate().unwrap_err().to_string();
+        assert!(err.contains("path_hash"), "{err}");
+
+        // A declared row that is switched off is inert: it does not cover the kind,
+        // so the legacy advert stays armed and the relay keeps its stamp. This is
+        // what the identity page's "add it off, then name it" flow depends on — the
+        // alternative was a write that silently took `[mc_relay]`'s stamp away.
+        let shadowed = relay_with_auto(
+            "[mc_advertise]\nenabled = true\nname = \"bench\"\n[[identities]]\nid = \"mc-main\"\nkind = \"mc_advertise\"\nenabled = false\nname = \"other\"\n",
+        );
+        shadowed
+            .validate()
+            .expect("an off row does not silence the file's own advert");
+        assert!(
+            shadowed.mc_advert_armed(),
+            "the legacy advert is still the stamp's source"
+        );
+        assert_eq!(
+            shadowed.first_identity_entity("mc_advertise").unwrap().id,
+            "mc_advertise"
+        );
+        // Switching it on adds a **second** MeshCore identity — it does not switch
+        // the file's own one off, and it does not become the stamp's source.
+        let mut both = shadowed.clone();
+        if let Some(row) = both.identities.first_mut() {
+            row.enabled = true;
+        }
+        let armed = both.identity_entities();
+        let adverts: Vec<&str> = armed
+            .iter()
+            .filter(|e| e.kind == "mc_advertise")
+            .map(|e| e.id.as_str())
+            .collect();
+        assert_eq!(
+            adverts,
+            ["mc_advertise", "mc-main"],
+            "both are armed, the file's own first"
+        );
+        assert_eq!(
+            both.first_identity_entity("mc_advertise").unwrap().id,
+            "mc_advertise",
+            "the stamp still comes from the identity the run already had"
         );
 
         for alias in ["identity", "node_id", "AUTO", "Auto"] {
@@ -6862,5 +6978,94 @@ identities = ["mc_advertise"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("leaves from one slot"), "{err}");
+    }
+
+    /// A declared row is **additive**: while the legacy table is on, it stays the
+    /// primary, because "first entity of a kind" is the node this radio originates
+    /// as (`run.my_id` is that key's node number) and the one
+    /// `[mc_relay] path_hash = "auto"` stamps repeats with. Adding a second
+    /// identity must not renumber the first one on air, nor move the stamp to a
+    /// key file created a second ago.
+    #[test]
+    fn a_new_identity_does_not_displace_the_one_the_run_originates_as() {
+        let doc = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identity-primary"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[mc_advertise]
+enabled = true
+name = "bench"
+
+[nodeinfo]
+enabled = true
+long_name = "bench"
+short_name = "BCH"
+
+[[identities]]
+id = "extra-mt"
+kind = "nodeinfo"
+long_name = "second"
+
+[[identities]]
+id = "extra-mc"
+kind = "mc_advertise"
+name = "second"
+"#;
+        let cfg = toml::from_str::<Config>(doc).unwrap();
+        cfg.validate().expect("both identities are armed");
+        assert_eq!(
+            cfg.first_identity_entity("nodeinfo").unwrap().id,
+            "nodeinfo",
+            "the file's original nodeinfo stays primary"
+        );
+        assert_eq!(
+            cfg.first_identity_entity("mc_advertise").unwrap().id,
+            "mc_advertise",
+            "the file's original advert stays the stamp's source"
+        );
+        assert_eq!(
+            cfg.identity_entities()
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mc_advertise", "nodeinfo", "extra-mt", "extra-mc"],
+            "every entity, the legacy ones first"
+        );
+
+        // Turning the legacy tables off is the migration: the declared rows then
+        // carry the run, and `path_hash = "auto"` follows them.
+        let mut migrated = cfg.clone();
+        migrated.nodeinfo.enabled = false;
+        migrated.mc_advertise.enabled = false;
+        assert_eq!(
+            migrated.first_identity_entity("nodeinfo").unwrap().id,
+            "extra-mt"
+        );
+        assert_eq!(
+            migrated.first_identity_entity("mc_advertise").unwrap().id,
+            "extra-mc"
+        );
+        assert!(
+            migrated.mc_advert_armed(),
+            "the declared advert arms the stamp on its own"
+        );
     }
 }

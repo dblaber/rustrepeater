@@ -778,16 +778,39 @@ the component that owns them),
 lucide-react icons, no component kit, no router library
 (twelve routes over the history API, in nav order: `/` `/events` `/snoop` `/scan`
 `/metrics` `/nodes` `/map` `/tx` `/slots` `/identities` `/channels` `/config`).
-**Identity assignment is owned by slots** (2026-12-12): the MeshCore advert
-(`[mc_advertise]`), the Meshtastic nodeinfo (`[nodeinfo]`) and the fixed
-position (`[position]`) are global definitions; a slot carries zero or more of
-them in `Slot.identities` (`["nodeinfo", "position"]`, `["mc_advertise"]`, or
-`[]`), protocol-gated by `Config::validate`. One kind is carried by **at most
-one slot** — the scheduler has one timer per kind — so the picker **moves** an
-identity off its first carrier, and a duplicate is a refusal. `/slots` is
-therefore the only place an assignment is edited — its per-slot toggle chips
-include a legacy file's inherited assignment — and a removed slot simply drops
-its identities.
+**Identities are named rows and slots select them** (2026-12-12, semantics fixed
+2026-12-13): an identity is an **entity** — every enabled `[mc_advertise]` /
+`[nodeinfo]` / `[position]` table (implicit entity, `id` = the kind string) and
+every `[[identities]]` row (its own `id`). A declared row does **not** cover or
+replace its kind: `identity_entities()` is every enabled table **plus** every
+enabled row, **built-in tables first**, and that order is load-bearing, because
+the *first* entity of a kind is the identity this radio originates as (`run.my_id`
+is that nodeinfo key's node number) and the one `[mc_relay] path_hash = "auto"`
+stamps repeats with. The first version let one **disabled** added row shadow its
+kind, so the dashboard's *Add identity* click (which creates it off — a MeshCore
+advert with no name is refused by every peer) silently took the bench's own node
+id and its flood-path stamp away, and because `Config::validate` still keyed the
+`auto` and `[retry]` overhear checks off `mc_advertise.enabled` while the route
+armed the *row*, **every** add and remove on the deployed file answered
+`path_hash = "auto" … but [mc_advertise] is disabled`. Adding is now purely
+additive; to hand a row the run's identity, turn the table off, which is what
+`remove` on `mc_advertise`/`nodeinfo`/`position` writes (`enabled = false`, never
+a deleted block). `Config::mc_advert_armed()` is the one question for *"does
+anything stamp us?"*, so disabling one of two armed adverts is allowed and the
+write that leaves **none** is the refusal that stays. `add` honours `enabled` and
+answers the row it generated (`mc_advertise-1`, not `null`); `kind: "position"`
+is accepted **once** (`[position] enabled` counts, a second is 409); and
+`mc_advertise` / `nodeinfo` / `position` are ids in this API, so a declared row
+may not take one. MeshCore's `isValidName` rule now lives in
+`rr_meshcore::identity::name_problem` and `Config::validate` applies it to **both**
+identity halves (it ran only on `[mc_advertise]` before, which is why the route
+accepted `a[b]c` and a hand-written row was never checked) — the peer **strips**
+those characters, so a name the air would rewrite can never be written at all.
+**Assignment is owned by the slot**: `Slot.identities` is a list of entity **ids**
+(`["nodeinfo", "position"]`), each id carried by **at most one slot** — the
+scheduler has one timer per kind — so the picker **moves** an id off its first
+carrier, and a duplicate on one slot is a refusal. `/slots` is therefore the only
+place an assignment is edited, and a removed slot simply drops its identities.
 The identity is then **dormant, not invalid**: no dangling `[mc_advertise]
 slot = …` refusal, no "Not applied". Old files keep their table-owned `slot`
 keys working until any slot has an explicit `identities` list, at which point
