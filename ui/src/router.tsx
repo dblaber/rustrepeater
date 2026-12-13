@@ -30,8 +30,8 @@ const ROUTES: Route[] = [
 ];
 const ROUTE_LABELS: Record<Route, string> = {
   "/": "Overview",
-  "/events": "Live events",
-  "/snoop": "Snoop",
+  "/events": "Live",
+  "/snoop": "Live frames",
   "/scan": "Scan",
   "/metrics": "Metrics",
   "/nodes": "Neighbours",

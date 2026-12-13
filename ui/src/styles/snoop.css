@@ -42,6 +42,10 @@
 
 .snoop-actions { display: flex; gap: 8px; margin-left: auto; }
 
+/* The stream status chip when the feed is a body inside the Live screen rather
+   than a child of its own page head: one right-aligned row above the filters. */
+.snoop-state-row { display: flex; justify-content: flex-end; }
+
 /* Whether the feed is live is a word as well as a colour: the dot alone is not
    the state. It goes bright on each delivered row, then fades — the same
    "alive right now" reading as the overview lamps, and quieter than them. */

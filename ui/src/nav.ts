@@ -3,8 +3,8 @@
  * and the More sheet cannot drift about what exists or what it is called.
  *
  * `short` is the tab word and `label` the sidebar/section one: a bottom tab is
- * ~70 px wide, and "Live events" / "Neighbours" do not fit under a fingertip
- * icon. The four tabs are the surfaces an operator opens while watching the air;
+ * ~70 px wide, and "Live" is the word that survives a fingertip icon. The
+ * three tabs are the surfaces an operator opens while watching the air;
  * everything else is one More tap away.
  */
 
@@ -17,7 +17,6 @@ import {
   MapPin,
   MessagesSquare,
   Radar,
-  ScrollText,
   Send,
   Settings,
   Users,
@@ -39,8 +38,7 @@ export interface NavItem {
 
 export const NAV: readonly NavItem[] = [
   { to: "/", label: "Overview", short: "Overview", icon: LayoutDashboard },
-  { to: "/events", label: "Live events", short: "Events", icon: ScrollText },
-  { to: "/snoop", label: "Snoop", short: "Snoop", icon: MessagesSquare },
+  { to: "/events", label: "Live", short: "Live", icon: MessagesSquare },
   { to: "/scan", label: "Scan", short: "Scan", icon: Radar },
   { to: "/metrics", label: "Metrics", short: "Metrics", icon: ChartNoAxesGantt },
   { to: "/nodes", label: "Neighbours", short: "Nodes", icon: Users },
@@ -52,6 +50,13 @@ export const NAV: readonly NavItem[] = [
   { to: "/config", label: "Config", short: "Config", icon: Settings },
 ];
 
-/** The four tabs, in order. Everything else lives in the More sheet, and a
+/** The three tabs, in order. Everything else lives in the More sheet, and a
  *  route outside this set lights More. */
-export const TAB_ROUTES: readonly Route[] = ["/", "/events", "/snoop", "/nodes"];
+export const TAB_ROUTES: readonly Route[] = ["/", "/events", "/nodes"];
+
+/** `/snoop` is a deep link to the Live screen's Frames view, not a section of
+ *  its own — so it resolves to the Live tab (and lights the Live nav item)
+ *  wherever a route has to answer "which section am I in". */
+export function tabOf(route: Route): Route {
+  return route === "/snoop" ? "/events" : route;
+}
