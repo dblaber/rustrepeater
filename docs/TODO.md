@@ -27,6 +27,7 @@ has to respect, and where it landed when it landed.
 ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the operator has the table and has not picked a slice |
 | — | "Add a way to configure advert thresholds … defaults 1 every twelve hours. Position … one every 12 hours" (2026-12-09) | **done and verified on air 2026-12-09** — three things. (1) `BROADCAST_DEFAULT_INTERVAL_S` = **43200 s (12 h)** is now the `interval_s` default for `[mc_advertise]`, `[nodeinfo]` **and** `[position]`, replacing three numbers no operator chose (advert 7200, nodeinfo 14 400, position 3600); a file's own value still outranks it, so the bench's explicit `interval_s = 7200` is untouched. The floors are unchanged and per table (advert 60 s, nodeinfo 3600 s, and firmware's 21 960 s stationary-position **raise** for `[position]`, which lifts rather than refuses), ceiling `MAX_INTERVAL_S` 30 d. (2) The range is **served**, not copied: `GET /api/config/effective` answers `interval_min_s` / `interval_max_s` / `interval_default_s` per table from the same constants the routes validate against, and `[position]` adds `interval_floor_s` (21 960) beside `effective_interval_s` — its `interval_min_s` is **1** on purpose, because the write is legal and the air raises it. (3) `effective` grew `mc_advertise_file` / `nodeinfo_file` / `position_file` — the file's half, which is the editor's subject, because every identity write is a file write and an editor that re-read the armed table shows the operator no change at all (`channels_file`/`mqtt_file` already worked this way; the identity tables had not). Measured on air: `[mc_advertise] interval_s = 60` put adverts at `t=0.000 s` and `t=60.002 s` with `ts` 60 apart and `mode=0x20 irq=0x0001` on both; `[nodeinfo] interval_s = 3600` sent at t=28 s; `[position] interval_s = 60` armed and announced as `every 21960 s` and still transmitted at t=0.106 s. Plus **`POST /api/config/password`** — the dashboard can now set its own credential (see the auth round in AGENTS.md and *Changing the admin password* in `docs/web-api.md`) |
 
+| — | "This whole asking user to restart thing is awkward … make the apply button just change it to begin with" (2026-12-13) | **done, graded live 2026-12-13** — a config write now **applies itself**: every config route writes the file *and* parks the run's own cooperative reload (the same request `POST /api/restart` parks), so the loop flushes `[state]`, publishes the MQTT good-bye, and `exec`s its own argv in the same PID armed from the new file. `"restart": false` stages a write for a script doing several at once; `restarting` says whether *this* write parked one; `GET /api/status` grew `config: {path, pending}` so the pending state is visible from any page (`RunControls` shows **Restart to apply**). A `[[radios]]` fabric stages rather than reloading — one process owns every board. No-op wording is one pair everywhere: **`Config updated` / `No changes`**. Graded: 667 `rr-daemon` tests, a live sim run whose armed plan moved `sf 11 → 10` with the PID unchanged, and a new `tools/mqtt-smoke/run.sh` phase. See *Write, and it applies itself* below |
 | — | "Fix the UI feedback when changes are applied/restarted — quick and simple, not wordy" (2026-12-11, with a screenshot of the MQTT card) | **done, browser-graded 2026-12-11** — the notice the operator photographed was three sentences saying one thing, and it was drawn as three narrow columns because `.notice` is `display: flex`. One box now (`ui/src/components/WriteOutcome.tsx`): a two-word past-tense title, one clause, at most two short details, the daemon's `warnings` verbatim, the paths as chips, and the Restart button as the box's own child. Every server `note` was cut to one short clause (`restart to start the schedule`, `restart to apply`, `the file already said this`), because `restart_required` / `changed` / `matches_running` are the fields that carry those facts. See *Write confirmations* below |
 | — | "This is confusing and not clear … simplify this and make it easier to understand what this even means" — the identity card's `[nodeinfo]` box (2026-12-11, pasted in full) | **done** — the box said `Written [nodeinfo]` / `restart to stop the schedule — next frame due in 641 s` / `broadcasts no nodeinfo`: a TOML key as the title, a countdown that read as a contradiction of the clause beside it, and a fragment restating the title. The title now names what the operator touched and the state it is in (`Meshtastic nodeinfo off`, `MeshCore adverts on`, `Position updated`), the note's vocabulary is the card's own (`restart to stop broadcasting`), a disable's countdown is phrased as a consequence of not restarting yet (`until then, the next frame goes out in 641 s`), and the planned bullet only appears on a write that arms something (`after restart: nodeinfo every 12 h as "…"`). See *Write confirmations, round two* below |
 | — | "Separate MQTT broker for meshtastic vs meshcore" (2026-12-11) | **done 2026-12-11, browser-verified** — `[mqtt.meshtastic] url` / `[mqtt.meshcore] url` (with their own `username`/`password`/`password_env`) override `[mqtt]`'s for that protocol's session alone. Shadowing per chain: a slice holding a `password`/`password_env` resolves its own chain alone, `url`/`username` fall back field by field; `enabled = true` needs a broker *somewhere*, not everywhere. `mqtt::start` resolves broker and password per airframe, so one protocol's dead broker is that protocol's row while the other keeps publishing; each session dials its own username. The route takes the slice keys, gates a slice `password` by `key_edits`, removes a dead slice `password_env` silently in the same write, refuses an unset slice env with no slice password; `mqtt_file.<air>.url` is served parsed and a slice `password` as `{set, len}` (a hand-written one was the place the old slice loop served raw). Dashboard: a Broker URL field per airframe (blank = the shared broker; clearing one is a real edit) and a Default/Meshtastic/MeshCore picker on the broker-password card. Graded: two mosquitto instances (18841/18842), both sessions connected to their own broker with a retained status on each, and 27/27 CDP checks on `/config` — seeds, the two live rows, the picker's per-target write, the slice-url write and clear, no overflow at 360 px. See the 2026-12-11 paragraph in AGENTS.md |
@@ -39,6 +40,150 @@ and the whole of `ui/` are the second attempt at those. The 2026-12-11 confirmat
 round adds the other failure mode: a delegated doc session that reported changing
 five lines and deleting one it had invented, having actually edited one row and
 deleted nothing (`git diff` shows it). Same rule, same reason.
+
+## Write, and it applies itself — the restart dance is gone (2026-12-13)
+
+The operator's ask: *"this whole asking user to restart thing is awkward. Can we
+make it so any kind of change that user wants makes restart button easily
+available, or even better if apply button can just change it to begin with?"*
+Both, in that order: **a config write now reloads the run onto what it wrote**,
+and a restart control is available from anywhere when something is still
+pending. The same round fixed the no-op wording: a write that moved no byte is
+**`No changes`**, everywhere, on every page.
+
+### Why a reload and not a true hot apply
+
+An in-process reload was the obviously better answer and was rejected on the
+evidence this file is full of. Mode (`run`/`monitor`/`survey`), `[radio]
+backend`, `[[radios]]`, `[server] port` and `[web] listen` can never be moved by
+a running process, so an in-process path would be a partial mechanism with a
+"class of key it cannot apply" footnote — and fact 30's lesson is that a radio
+mis-armed by a partial change reads as *silence*, not as an error. The scan loop
+is the part of this daemon with on-air proofs behind it; threading a
+config-version channel through it to save one cooperative exit trades a proven
+relay path for a reload path with no proof. So the change is at the level above:
+**the write is still not a retune, but the write now schedules its own restart.**
+
+### The mechanism
+
+`config_api::park_reload(api, wrote, changed, want_restart)` parks
+`restart::Target::Same` on `Shared` — the identical request `POST /api/restart`
+parks. The scan loop reads it at the top of its next iteration and leaves the way
+a shutdown leaves (fact 41's cooperative exit: `[state]` flush, then the MQTT
+good-bye published before DISCONNECT, fact 40's ordering), after which
+`restart::apply` `execvp`s the same argv. Same PID, same ports, same supervisor,
+and the `[state]` the child restores is the one the parent just wrote — so a
+reload does not re-advertise on a stale timestamp or re-send a packet id peers
+dedup on (fact 23). A `survey` run reloads between grid steps.
+
+Every config route ends in that one call: `apply`, `/slots`, `/channels`,
+`/mc_relay`, `/mqtt`, `/adverts`, `/nodeinfo`, `/position`, `/identities`.
+`POST /api/config/password` deliberately does not: the credential belongs to the
+listener, so it swaps the live `Verifier` and never takes the field or answers
+`restarting`.
+
+`restart` is `true` when a body omits it — a write is the operator asking the
+**run** to change, not only the file. `apply` posts raw TOML, not a JSON object,
+so there its flag is the query parameter `?restart=false`. Five staged writes
+behind one restart is the reason the flag exists at all: five reloads for one
+intended change is five radio gaps.
+
+### Three fields, because none of them substitutes for another
+
+| field | what it answers |
+| --- | --- |
+| `changed` | did the file move — `false` means no byte, no `.bak`, no reload |
+| `restarting` | did **this write** park the reload — `true` means the run is on its way |
+| `restart_required` | is this run still armed from something other than the file — `true` even in the answer that started the reload, because the answer is written before the loop leaves |
+
+`restarting: false` is three facts told apart by `changed`: nothing moved, the
+caller staged it, or the run refused to. The refusal is a `[[radios]]` fabric —
+one process serves every board, so re-execing it on one member's write would drop
+the other radios' scan state — and `restarting: false` is what tells a page to
+keep offering its own restart button instead of waiting for a reload that will
+not come.
+
+A write that parked a reload answers the note `restarting`
+(`config_api::restart_note`), because a box that says the run is reloading and
+then promises `restart to apply what changed` is the daemon contradicting its own
+spinner. Every `restart to …` clause survives as what a **staged** write answers.
+The one exception is the identities `remove` note (`identity removed — its carrier
+is dormant, not invalid`), which states what something *is* rather than what a
+restart would do, and keeps its sentence mid-reload.
+
+`GET /api/status` grew a `config` block — `{path, pending}` — from
+`Shared::config_pending()`, a **text** compare of the file on disk against the
+bytes this process armed from. `rr-cli ctl status` answers it too, because
+`dispatch("status")` is one payload for both transports. `pending: null` means
+unknown (a run with no file), never *up to date*; the UI lights the control only
+on `=== true`.
+
+### The UI half
+
+* `ui/src/hooks/useDaemonRestart.ts` is the one poller: `waitForDaemon(onDone,
+  {auto})` **waits only** and `useDaemonRestart` **posts then waits**. The
+  distinction is the whole point — a write confirmation must never `POST
+  /api/restart`, because the write already parked one and a second request is a
+  second radio gap. The reply and the exit race, so a post-then-wait treats a
+  refused request as a connection attempt, not a failure.
+* `WriteOutcome.tsx` grew `writeTitle(changed)` — **`Config updated`** / **`No
+  changes`**, one pair for all nine routes — and `Applying…` → **`Live`**, one
+  line, for a reloading write. `restartLine()` is deleted: `restarting` replaced
+  the guess it was making.
+
+  The four words this replaced at HEAD were `Written` (most pages), `Already
+  saved` (/slots), `Already set` (the admin credential) and `Config unchanged`
+  (the three cards that already had a pair of their own). The three entries
+  above this one record those words as what *their* round shipped; a grep for
+  `Config unchanged` finds them, and they are superseded — the UI no longer
+  contains that string anywhere.
+* `RunControls` carries the operator's other half: when `config.pending` is
+  **Restart to apply**, the sidebar's second control is that, labelled for what
+  it does, whatever page you are on and whoever made the change (`rr-cli`,
+  another tab, a hand edit).
+* All eight write surfaces converted — `/config` (apply, mc_relay, MQTT panel,
+  broker passwords), `/slots`, `/channels`, `/identities` — each refetches on the
+  proof so the "file vs armed" badges stop describing the process that is gone.
+  `PasswordCard` waits for nothing; the /slots sticky bar keeps its richer phase
+  text over the same hook.
+
+### Graded
+
+* `cargo test -p rr-daemon` **667 green**, `cargo test --workspace` green, clippy
+  `-D warnings` clean. New tests: three router-driven `apply` tests (default
+  reload, `?restart=false` staged, no-op parks nothing and keeps no `.bak`) and a
+  new `web::identities_api::tests` module (six), plus `restarting` / no-op /
+  staged assertions across the mqtt, slots, channels, mc_relay and advert suites.
+  Refusals are pinned to park nothing (400, 403, 409) and the fabric case is
+  pinned to stage.
+* **Live, on a `backend = "sim"` run**: a `/slots` write with `sf` moved answered
+  `restarting: true` / `note: "restarting"`; one second later the plan the run is
+  **armed with** read `sf: 10` with a derived dwell of 1324 ms (was 2250); the
+  PID was unchanged; `/api/status`' `config.pending` was back to `false`.
+* `tools/mqtt-smoke/run.sh` has a phase for it — six checks: the answer, the
+  written file, the armed plan, the `config` block, two startup banners in one
+  log (`dwells=['2250', '1324']`) and the surviving PID. Two stale checks in that
+  script were reworded at the same time: they asserted the advert note said
+  `this run` / `until restart`, wording the 2026-12-11 copy sweep had already
+  replaced, so the script had been failing at HEAD. That script also had a
+  broker bug that hid until a run without a pre-existing broker: its generated
+  `mosquitto.conf` said `listener 127.0.0.1 1883`, and mosquitto's order is
+  `listener <port> [<host>]` — it opened "port 127." and died with
+  `EADDRNOTAVAIL`, so the harness could only ever have run against a broker
+  someone else had started.
+* `tsc -b`, `vite build`, `npm run check:tokens` clean; copy-lint at **footers 0 /
+  UI strings over 25w 9**; browser-graded on a sim run over CDP.
+
+### What it costs, said rather than hidden
+
+The dwell in progress is not interrupted — the loop leaves at the top of the next
+one, so the gap is the rest of that dwell plus bring-up (the cooperative exit
+measured 305 ms from signal to exit). The in-memory TX queue does not survive: a
+relay that had not left yet is gone with the process, which is exactly why a
+write is parked rather than performed mid-frame. `/api/metrics` starts a fresh
+series (those counters are per-process and subtracting another process's totals
+would be a lie) and the snoop and event rings start empty. `events_this_run`
+restarts — that is the point of it, but a page must not read it as a drop.
 
 ## Write confirmations — one box, one clause (2026-12-11)
 
