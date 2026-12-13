@@ -98,7 +98,9 @@ else
 		exit 1
 	}
 	cat >"$tmp/mosquitto.conf" <<EOF
-listener 127.0.0.1 $broker_port
+# mosquitto's order is `listener <port> [<host>]`; the other way round it
+# tries to listen on port 127 and dies with EADDRNOTAVAIL.
+listener $broker_port 127.0.0.1
 allow_anonymous true
 persistence false
 log_dest stderr
@@ -204,11 +206,14 @@ sleep 6
 curl -sS "http://127.0.0.1:$web_port/api/status" >"$tmp/status.json"
 curl -sS "http://127.0.0.1:$web_port/api/config" >"$tmp/config.json"
 curl -sS -X POST "http://127.0.0.1:$web_port/api/config/adverts" \
-	-H 'content-type: application/json' -d '{"action":"disable"}' >"$tmp/adv.json"
+	-H 'content-type: application/json' -d '{"action":"disable","restart":false}' >"$tmp/adv.json"
 
-# The toggles are a *file* write. A second advert after it is the proof the write
-# did not retune the run that is already scanning — which is the whole contract
-# these routes are built on, and only a run longer than the interval can show it.
+# Staged on purpose (`restart: false`). These phases are a live bus, and a write that
+# reloaded the run would end every session and restart the counters underneath them;
+# the self-reloading write is its own phase, at the end, where nothing else depends
+# on the run staying up. What *this* phase proves is the older rule: a file write
+# leaves a run that is already scanning alone, and only a run longer than the
+# interval can show that.
 if [ "${SMOKE_QUICK:-}" = 1 ]; then
 	sleep 6
 else
@@ -482,6 +487,85 @@ bus_view "$tmp/dead.toml" "$tmp/bus_dead.json"
 bus_view "$tmp/nobus.toml" "$tmp/bus_nobus.json"
 bus_view "$tmp/nostart.toml" "$tmp/bus_nostart.json"
 
+# --------------------------------------------------------------------------
+# The write that applies itself. Every config route parks the run's own
+# cooperative reload by default, and the proof worth having on a live run is not
+# the answer's `restarting` (that is a field the route sets) but the run that
+# comes back **armed from the file it was just given**: `matches_running` moves
+# from false to true and `events_this_run` — a per-process counter — starts
+# again. The exec keeps the PID, so the same process is still there afterwards.
+# A `[[radios]]` fabric is the case that refuses, and that one is graded offline,
+# where a second board can be simulated.
+#
+# The write is a slot plan with one SF moved: no secret, no identity key, no
+# broker, and the change is visible in the view that describes the **armed run**
+# (`GET /api/config/effective`, `GET /api/status`'s slot rows) rather than only in
+# the file. That is the whole claim: the radio comes back tuned to what was
+# written.
+# --------------------------------------------------------------------------
+echo "== a write that reloads the run it just wrote"
+bus_toml "$tmp/reload.toml" ""
+"$bin" run "$tmp/reload.toml" >"$tmp/reload.log" 2>&1 &
+daemon=$!
+i=0
+until curl -sf "http://127.0.0.1:$web_port/api/status" >/dev/null 2>&1; do
+	i=$((i + 1))
+	[ "$i" -gt 40 ] && { echo "FAIL: the reload run never answered"; tail -20 "$tmp/reload.log"; exit 1; }
+	sleep 0.5
+done
+curl -sS "http://127.0.0.1:$web_port/api/config/slots" >"$tmp/reload_slots_before.json"
+curl -sS "http://127.0.0.1:$web_port/api/config/effective" >"$tmp/reload_effective_before.json"
+python3 - "$tmp" <<'BODY'
+import json, sys
+
+tmp = sys.argv[1]
+slots = json.load(open(f"{tmp}/reload_slots_before.json"))["data"]["slots"]
+plan = [s["draft"] for s in slots]
+plan[0]["sf"] = 10
+json.dump({"slots": plan}, open(f"{tmp}/reload_slots_body.json", "w"))
+BODY
+curl -sS -X POST "http://127.0.0.1:$web_port/api/config/slots" \
+	-H 'content-type: application/json' --data-binary @"$tmp/reload_slots_body.json" \
+	>"$tmp/reload_write.json"
+
+# Then wait for the new process to arm the file. `matches_running` cannot be the
+# signal here — it is true before the write (the file said what the run was armed
+# from) and true again after the reload, and the gap between them is shorter than
+# one poll on a fast host. The armed plan is the fact: the view that describes the
+# run answers the new SF only once the re-exec'd process has loaded the file.
+i=0
+armed=0
+while [ "$armed" = 0 ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 60 ]; then
+		armed=1
+	else
+		armed=$(curl -sf "http://127.0.0.1:$web_port/api/config/effective" |
+			python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)["data"]["slots"]
+except Exception:
+    print(0); raise SystemExit
+print(1 if d and d[0].get("sf") == 10 else 0)' 2>/dev/null || echo 0)
+		sleep 0.5
+	fi
+done
+echo "   (back up after ~$((i / 2)) s, or the wait gave up)"
+kill -0 "$daemon" 2>/dev/null && echo alive >"$tmp/reload_same_pid" || echo gone >"$tmp/reload_same_pid"
+curl -sS "http://127.0.0.1:$web_port/api/config" >"$tmp/reload_config_after.json"
+curl -sS "http://127.0.0.1:$web_port/api/config/effective" >"$tmp/reload_effective_after.json"
+curl -sS "http://127.0.0.1:$web_port/api/status" >"$tmp/reload_status_after.json"
+cp "$tmp/reload.toml" "$tmp/reload_written.toml"
+"$cli" ctl --port "$ctl_port" shutdown >/dev/null 2>&1 || true
+i=0
+while kill -0 "$daemon" 2>/dev/null; do
+	i=$((i + 1))
+	[ "$i" -gt 40 ] && break
+	sleep 0.25
+done
+wait "$daemon" 2>/dev/null || true
+daemon=''
+
 python3 - "$tmp" "$root" "$web_port" "$BROKER" <<'PY'
 import json, os, re, sys
 
@@ -579,16 +663,24 @@ check("/api/config and /api/status answer the same identity (one view, two route
       f"{ni['long_name']!r} / {mt['name']!r}")
 
 note = (adv.get("data") or {}).get("note") or ""
-check("the note describes THIS run, from the state the loop published",
-      "this run" in note, note)
+# Staged, so the clause describes what the pending restart will do, and the
+# countdown inside it comes from `Shared::identity()` — the view `/api/status`
+# answers. A run with a schedule armed says when its next frame is due, and that
+# number is the proof the note was built from the loop's published state rather
+# than from a template. (Both checks are phrased on the 2026-12-11 note wording;
+# the clause used to say "this run" and "until restart", and neither survives.)
+check("the note is a staged clause carrying this run's own countdown",
+      note.startswith("restart to ") and "next frame goes out in" in note, note)
 check("a disable does not claim the schedule stopped (the loop keeps its own copy)",
-      "until restart" in note and "disabled" not in note, note)
+      "disabled" not in note and "already" not in note, note)
 
 adata = adv.get("data") or {}
 written = reads("written.toml")
-check("POST /api/config/adverts writes the file and asks for a restart",
-      adv.get("ok") and adata.get("changed") and adata.get("restart_required"),
-      f"changed={adata.get('changed')} restart_required={adata.get('restart_required')}")
+check("POST /api/config/adverts writes the file, staged",
+      adv.get("ok") and adata.get("changed") and adata.get("restart_required")
+      and adata.get("restarting") is False,
+      f"changed={adata.get('changed')} restart_required={adata.get('restart_required')} "
+      f"restarting={adata.get('restarting')}")
 check("the written file says enabled = false under [mc_advertise]",
       re.search(r"\[mc_advertise\][^[]*enabled = false", written, re.S) is not None)
 
@@ -700,6 +792,46 @@ check("a refused start still names the broker and root the file asked for",
 check("a run whose publisher never started put nothing on the bus",
       f"{root}-msh" not in bus and f"{root}-mc" not in bus,
       f"roots={root}-msh {root}-mc")
+
+
+# --------------------------------------------------------------------------
+# The write that applied itself: the answer said `restarting`, and what came back
+# is a process armed from the file the write left. Two kinds of evidence, because
+# a field the route sets is not proof of a behaviour: the API's view of the ARMED
+# plan, and the run's own log showing a second startup on the new one.
+# --------------------------------------------------------------------------
+wr = json.loads(reads("reload_write.json"))
+wdata = wr.get("data") or {}
+check("POST /api/config/slots reloaded the run without being asked",
+      wr.get("ok") and wdata.get("changed") and wdata.get("restarting") is True
+      and wdata.get("restart_required") is True and wdata.get("note") == "restarting",
+      f"changed={wdata.get('changed')} restarting={wdata.get('restarting')} "
+      f"note={wdata.get('note')!r}")
+
+written = reads("reload_written.toml")
+eff_before = json.loads(reads("reload_effective_before.json"))["data"]
+eff_after = json.loads(reads("reload_effective_after.json"))["data"]
+cfg_after = json.loads(reads("reload_config_after.json"))["data"]
+after_status = json.loads(reads("reload_status_after.json"))["data"]
+st_view = after_status.get("config") or {}
+sf_before = (eff_before.get("slots") or [{}])[0].get("sf")
+sf_after = (eff_after.get("slots") or [{}])[0].get("sf")
+check("the file the run was given says the new thing",
+      wdata.get("backup") and "sf = 10" in written and "[[slots]]" in written,
+      f"backup={wdata.get('backup')}")
+check("the ARMED run's plan is the new one, not the one it booted with",
+      sf_before != sf_after and sf_after == 10 and cfg_after.get("matches_running") is True,
+      f"sf {sf_before} -> {sf_after}, matches_running={cfg_after.get('matches_running')}")
+check("/api/status's config block says the file is applied again",
+      st_view.get("pending") is False and str(st_view.get("path", "")).endswith("reload.toml"),
+      f"config={st_view}")
+# Two coverage tables in one log file means one process armed and then another
+# process armed — the exec in place, from the argv the first one was started with.
+dwells = re.findall(r"longfast-us \| airtime=\d+ms dwell=(\d+)ms", reads("reload.log"))
+check("the run's own log shows a second startup, on the plan it was just given",
+      len(dwells) >= 2 and dwells[0] != dwells[-1], f"dwells={dwells}")
+check("the exec kept the process, so the supervisor saw no restart",
+      reads("reload_same_pid").strip() == "alive")
 
 bus_all = bus + reads("bus_dead.json") + reads("bus_nobus.json") + reads("bus_nostart.json")
 leaks = [w for w in ("AQIDBAUGBwgJCgsMDQ4PEA==", "psk", "token", f"{tmp}/keys") if w in bus_all]
