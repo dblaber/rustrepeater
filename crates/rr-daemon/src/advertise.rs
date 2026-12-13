@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rr_meshcore::identity::{self, Keys, SEED_LEN};
 
-use crate::config::Config;
+use crate::config::{Config, IdentityEntity};
 use crate::state::AdvertState;
 
 /// A little settling before the first advert: the banner and the per-slot table
@@ -83,37 +83,62 @@ impl Advertiser {
     /// (an unusable name, a slot that is not MeshCore) — never a silent
     /// non-advert, because an operator who asked to be visible must learn that
     /// they are not.
+    ///
+    /// This is the legacy entry point: it builds the implicit `mc_advertise`
+    /// entity (whose fields mirror `[mc_advertise]` exactly) and delegates to
+    /// [`Advertiser::from_entity`], so a file with no `[[identities]]` rows
+    /// behaves byte-for-byte as it did before the many-identity shape existed.
+    #[allow(dead_code)]
     pub fn from_config(cfg: &Config, restored: Option<Restored>) -> Result<Option<Self>> {
-        let conf = &cfg.mc_advertise;
-        if !conf.enabled {
+        Self::from_entity(cfg, &cfg.implicit_entity("mc_advertise"), restored)
+    }
+
+    /// Build the scheduled advert for one **named identity entity**. This is
+    /// the generalised constructor: everything it reads — the name, the device
+    /// type, the cadence, the key file and the slot — comes from `entity`, not
+    /// from a singleton table, so the same code path serves a declared
+    /// `[[identities]]` row and the implicit legacy entity.
+    ///
+    /// `Ok(None)` means "do not advertise": the entity is off, it is not an
+    /// `mc_advertise` kind, or no slot carries it (dormant, not an error).
+    pub fn from_entity(
+        cfg: &Config,
+        entity: &IdentityEntity,
+        restored: Option<Restored>,
+    ) -> Result<Option<Self>> {
+        if !entity.enabled || entity.kind != "mc_advertise" {
             return Ok(None);
         }
-        let name = conf.advertised_name()?.to_string();
-        let repeater = conf.is_repeater();
+        let name = entity.advertised_name()?.to_string();
+        let repeater = entity.is_repeater();
         // The fixed position, when one is armed, travels **inside this advert's
         // signed app_data** — MeshCore has no position packet, so this is the
         // only MeshCore frame that can carry coordinates (`createSelfAdvert(name,
         // lat, lon)`, BaseChatMesh.cpp:32-41). Degrees*1e6 is the scale upstream
-        // writes (`AdvertDataHelpers.h:29-30`), and the pair is `None` when the
-        // table is off, which the encoder reads as the no-position form.
-        let latlon = if cfg.position.enabled {
-            cfg.position.lat_lon_e6()
-        } else {
-            None
-        };
+        // writes (`AdvertDataHelpers.h:29-30`), and the pair is `None` when no
+        // position entity is armed, which the encoder reads as the no-position
+        // form. The first position entity is the legacy `[position]` table's
+        // implicit entity for a file that declares none.
+        let latlon = cfg
+            .first_identity_entity("position")
+            .filter(|p| p.enabled)
+            .and_then(|p| p.lat_lon_e6());
         let data = identity::advert_data_at(&name, repeater, latlon)
             .context("[mc_advertise] name has no usable characters")?;
 
         let plan = cfg.scan_plan();
         // The slot owns the identity: this resolves the slot carrying the
-        // `mc_advertise` kind, or the legacy `[mc_advertise] slot` key in an
-        // old file, or nothing. No slot means the identity is dormant, not a
-        // config error — removing the slot is allowed.
-        let Some(slot) = cfg.identity_egress("mc_advertise") else {
+        // entity's `mc_advertise` kind (a slot-owning file's `identities` list,
+        // the legacy `[mc_advertise] slot` key, or the first MeshCore slot). No
+        // slot means the identity is dormant, not a config error — removing the
+        // slot is allowed.
+        let Some(slot) = cfg.identity_egress_id(&entity.id) else {
             return Ok(None);
         };
 
-        let path = conf.key_path(cfg.state.path.as_deref());
+        let Some(path) = entity.key_path(cfg.state.path.as_deref()) else {
+            anyhow::bail!("[[identities]] {}: an advert needs a key path", entity.id);
+        };
         let (keys, created) = load_or_create_keys(&path)?;
         if created {
             eprintln!(
@@ -125,7 +150,7 @@ impl Advertiser {
         }
 
         let rest = restored.unwrap_or_default();
-        let interval = Duration::from_secs(conf.interval_s);
+        let interval = Duration::from_secs(entity.interval_s);
         let now_epoch = crate::state::unix_now();
         let remaining = rest.next_epoch.saturating_sub(now_epoch);
         let next_at = if rest.next_epoch > now_epoch {

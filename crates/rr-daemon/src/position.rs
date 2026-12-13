@@ -40,7 +40,7 @@ use anyhow::{Context, Result};
 use rr_meshtastic::identity::{self, Identity};
 use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
 
-use crate::config::Config;
+use crate::config::{Config, IdentityEntity};
 use crate::state::PositionState;
 
 /// How long a run settles before its first position frame.
@@ -156,20 +156,37 @@ impl Position {
     /// slots belong to another radio. Errors are real config mistakes — a
     /// coordinate pair that cannot be encoded, no channel to sign with — never a
     /// silent non-position.
+    #[allow(dead_code)]
     pub fn from_config(cfg: &Config, restored: Option<Restored>) -> Result<Option<Self>> {
-        let conf = &cfg.position;
-        if !conf.enabled {
+        Self::from_entity(cfg, &cfg.implicit_entity("position"), restored)
+    }
+
+    /// Build the scheduled position for one **named identity entity**. The
+    /// generalised constructor: the coordinates, altitude, precision, cadence
+    /// and slot all come from `entity`, so the same code path serves a declared
+    /// `[[identities]]` row and the implicit legacy entity.
+    ///
+    /// `Ok(None)` means off, not a `position` kind, or no Meshtastic slot
+    /// carries it (dormant). Errors are real config mistakes — a coordinate pair
+    /// that cannot be encoded, no channel to sign with — never a silent
+    /// non-position.
+    pub fn from_entity(
+        cfg: &Config,
+        entity: &IdentityEntity,
+        restored: Option<Restored>,
+    ) -> Result<Option<Self>> {
+        if !entity.enabled || entity.kind != "position" {
             return Ok(None);
         }
-        let (lat_i, lon_i) = conf
+        let (lat_i, lon_i) = entity
             .lat_lon_i()
             .context("[position] lat/lon are not a coordinate pair")?;
         // MeshCore wants deg×1e6, Meshtastic deg×1e7 — two scales, one source.
-        let latlon_e6 = conf.lat_lon_e6();
+        let latlon_e6 = entity.lat_lon_e6();
         let plan = cfg.scan_plan();
         // Slot-owned assignment; a removed slot leaves the position dormant
         // rather than making the file invalid.
-        let Some(slot) = conf.slot_of(cfg) else {
+        let Some(slot) = cfg.identity_egress_id(&entity.id) else {
             return Ok(None);
         };
         // The egress is the same resolver every Meshtastic send uses, so a
@@ -181,8 +198,8 @@ impl Position {
         // `LongFast` is firmware's published channel, so `configured_is_public_
         // longfast` is the flag that tells the daemon the clamp applies.
         let public = cfg.configured_is_public_longfast() || cfg.channel.is_none();
-        let precision_bits = conf.precision_for(public);
-        let interval = Duration::from_secs(conf.effective_interval_s());
+        let precision_bits = entity.precision_for(public);
+        let interval = Duration::from_secs(entity.effective_interval_s());
         let now_epoch = crate::state::unix_now();
         let rest = restored.unwrap_or_default();
         let remaining = rest.next_epoch.saturating_sub(now_epoch);
@@ -198,7 +215,7 @@ impl Position {
             ident,
             lat_i,
             lon_i,
-            alt_m: conf.alt_m,
+            alt_m: entity.alt_m,
             precision_bits,
             latlon_e6,
             psk,

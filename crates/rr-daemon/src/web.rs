@@ -21,6 +21,7 @@ mod advert_api;
 mod assets;
 mod channels_api;
 pub(crate) mod config_api;
+mod identities_api;
 mod live;
 mod mc_relay_api;
 mod metrics_api;
@@ -127,6 +128,9 @@ pub const ROUTES: &[(&str, Method)] = &[
     // folded into the signed MeshCore advert. Same write path and same gate as
     // the two broadcasts above.
     ("/api/config/position", Method::POST),
+    // The named identity entities a slot can carry: add/set/enable/disable/
+    // remove. Same write path and gate as the two broadcasts above.
+    ("/api/config/identities", Method::POST),
     // Send an identity advert NOW instead of on its timer. A parked request, not
     // a live retune: the scan loop owns the radio, and the frame has to leave
     // through `emit_frame` or it never reaches the air (fact 32).
@@ -397,6 +401,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/config/adverts", post(advert_api::post_adverts))
         .route("/config/nodeinfo", post(advert_api::post_nodeinfo))
         .route("/config/position", post(advert_api::post_position))
+        .route("/config/identities", post(identities_api::post_identities))
         // The credential itself. Unlike every other write here, this one cannot
         // be gated on a credential the operator is about to lose, so it checks the
         // current password from the body before it changes anything.

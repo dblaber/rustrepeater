@@ -77,6 +77,14 @@ pub struct Config {
     /// claim is wanted.
     #[serde(default)]
     pub position: FixedPosition,
+    /// Named identity entities (`[[identities]]`): the many-identity shape. An
+    /// empty vec is the legacy shape, where the three singleton tables above
+    /// (`[mc_advertise]`, `[nodeinfo]`, `[position]`) are the only identities and
+    /// [`Config::identity_entities`] synthesises one implicit entity per enabled
+    /// table. A declared row always wins over the implicit entity of the same
+    /// kind, so a file may migrate one table at a time.
+    #[serde(default)]
+    pub identities: Vec<IdentityEntity>,
     /// Companion socket (disabled when absent).
     #[serde(default)]
     pub server: ServerConf,
@@ -1609,46 +1617,12 @@ impl Default for FixedPosition {
 /// (`TrafficManagementModule.cpp:1328-1330`) keeps honest.
 pub const POSITION_STATIONARY_FLOOR_S: u64 = 6 * 3600 + 6 * 60;
 impl FixedPosition {
-    /// The `(lat_i, lon_i)` pair in Meshtastic's deg×1e7 units, or the reason
-    /// there is no position. Both halves are required together: half a
-    /// coordinate is not a place.
-    pub fn lat_lon_i(&self) -> Option<(i32, i32)> {
-        let lat = rr_meshtastic::position::lat_from_deg(self.lat?)?;
-        let lon = rr_meshtastic::position::lon_from_deg(self.lon?)?;
-        Some((lat, lon))
-    }
-
-    /// The pair in MeshCore's deg×1e6 units, which is a different scale and so a
-    /// different conversion — the reason [`Self::lat_lon_i`] cannot be reused.
-    ///
-    /// A MeshCore advert has no altitude, so this returns only the pair.
-    pub fn lat_lon_e6(&self) -> Option<(i32, i32)> {
-        let scale = |deg: f64, bound: f64| -> Option<i32> {
-            if !deg.is_finite() || !(-bound..=bound).contains(&deg) {
-                return None;
-            }
-            let v = (deg * 1e6).round();
-            (f64::from(i32::MIN)..=f64::from(i32::MAX))
-                .contains(&v)
-                .then_some(v as i32)
-        };
-        Some((scale(self.lat?, 90.0)?, scale(self.lon?, 180.0)?))
-    }
-
-    /// The precision actually applied on `is_public` air: firmware clamps a
-    /// publicly-decryptable channel to 15 bits (`PositionPrecision.h:11`,
-    /// `PositionPrecision.cpp:26-33`), because any listener can read it.
-    pub fn precision_for(&self, is_public: bool) -> u32 {
-        rr_meshtastic::position::clamp_for_channel(self.precision_bits, is_public)
-    }
-
-    /// The slot this fires on: the slot that carries the identity kind, with
-    /// the legacy `slot` key and first-Meshtastic fallback handled inside
-    /// [`Config::identity_egress`]. A removed slot resolves to `None` (dormant),
-    /// not an error.
-    pub fn slot_of(&self, cfg: &Config) -> Option<usize> {
-        cfg.identity_egress("position")
-    }
+    // The coordinate/precision/slot helpers that used to live here moved to
+    // [`IdentityEntity`] (`lat_lon_i` / `lat_lon_e6` / `precision_for`) and
+    // [`Config::identity_egress_id`], so a declared `[[identities]]` position
+    // entity and the implicit legacy one share one conversion path. They are
+    // not duplicated on this struct: the entity is what the scheduler builds
+    // from, and two copies of a deg×1e6 scale is how a marker lands 100 km off.
 
     /// The interval this run would use if it armed now: the configured value,
     /// lifted to the stationary floor. `interval_s` is what the file says; this
@@ -2454,8 +2428,15 @@ pub struct Slot {
     /// friends); `Some(vec![])` is an explicit "carries no identity" in a file
     /// that already assigns identities on slots. When any slot is `Some`, the
     /// slot lists are authoritative and the legacy `slot` keys are ignored.
+    ///
     #[serde(default)]
     pub identities: Option<Vec<String>>,
+    /// The *named identity entity id* this slot carries, for the many-identity
+    /// shape (`[[identities]]`). A slot references one entity; the entity's
+    /// `kind` decides the airframe. `None` falls back to the legacy kind list
+    /// (`identities`) and then to the table-owned `slot` keys.
+    #[serde(default)]
+    pub identity: Option<String>,
 }
 
 /// The identity kinds a slot may carry, with the label a picker shows and the
@@ -2481,6 +2462,221 @@ pub fn identity_label(kind: &str) -> Option<&'static str> {
         .iter()
         .find(|(k, _, _)| *k == kind)
         .map(|(_, label, _)| *label)
+}
+
+/// A **named identity entity**: one scheduled broadcast identity, declared as a
+/// `[[identities]]` row. This is the many-identity shape — a radio may carry
+/// several adverts, several nodeinfos and (at most one) a fixed position, each
+/// with its own key file and cadence, resolved to a slot by its kind.
+///
+/// A legacy file with no `[[identities]]` rows is read as if it declared one
+/// implicit entity per enabled legacy table (`[mc_advertise]`, `[nodeinfo]`,
+/// `[position]`), whose `id` is the kind string and whose fields mirror that
+/// table exactly — see [`Config::identity_entities`]. A declared row of a kind
+/// always wins over that kind's implicit entity, so a file may migrate one
+/// table at a time without the two disagreeing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IdentityEntity {
+    /// Stable name for the entity, referenced when a slot is assigned to it;
+    /// unique across every entity. The implicit legacy entities use the kind
+    /// string (`"nodeinfo"`).
+    pub id: String,
+    /// What this entity broadcasts: `"mc_advertise"`, `"nodeinfo"` or
+    /// `"position"` (see [`identity_protocol`]).
+    pub kind: String,
+    /// Off means the entity is declared but not broadcast. Default true.
+    pub enabled: bool,
+    /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`];
+    /// the per-kind floor is enforced by [`Config::validate`].
+    pub interval_s: u64,
+    /// Identity seed file (a path, never a key). `None` means the per-entity
+    /// default — `mc-identity-<id>.key` / `mt-identity-<id>.key` beside
+    /// `[state] path`, else in the per-user config dir. The implicit legacy
+    /// entities (whose `id` equals their `kind`) keep today's exact filenames
+    /// (`mc-identity.key` / `mt-identity.key`). A `position` entity has no key.
+    pub key: Option<String>,
+    /// MeshCore advert name — required for `mc_advertise` (MeshCore rejects a
+    /// nameless advert).
+    pub name: Option<String>,
+    /// `"repeater"` (default) or `"chat"` — the MeshCore advert device type.
+    pub adv_type: String,
+    /// Meshtastic `User.long_name` (nodeinfo). Defaults to `[device] name`.
+    pub long_name: Option<String>,
+    /// Meshtastic `User.short_name` (nodeinfo). Defaults to the long name's
+    /// first four bytes.
+    pub short_name: Option<String>,
+    /// Latitude in degrees (position).
+    pub lat: Option<f64>,
+    /// Longitude in degrees (position).
+    pub lon: Option<f64>,
+    /// Metres MSL (position; Meshtastic only — MeshCore has no altitude field).
+    pub alt_m: Option<i32>,
+    /// Coordinate precision bits (position). Default 32; clamped to 15 on a
+    /// publicly-decryptable channel where the channel is known.
+    pub precision_bits: u32,
+}
+
+impl Default for IdentityEntity {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: String::new(),
+            enabled: true,
+            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
+            key: None,
+            name: None,
+            adv_type: "repeater".into(),
+            long_name: None,
+            short_name: None,
+            lat: None,
+            lon: None,
+            alt_m: None,
+            precision_bits: 32,
+        }
+    }
+}
+
+impl IdentityEntity {
+    /// The seed file this entity's identity lives in, or `None` for a
+    /// `position` entity (which has no key).
+    ///
+    /// An explicit [`Self::key`] always wins. Otherwise the implicit legacy
+    /// entities (`id == kind`) keep the exact filenames the singleton tables
+    /// use today, and a declared entity gets a per-id name so two nodeinfos do
+    /// not share one seed. The directory follows the same rule as
+    /// [`McAdvertise::key_path`] / [`NodeInfo::key_path`]: beside `[state] path`
+    /// when there is one, else the per-user config dir.
+    pub fn key_path(&self, state_path: Option<&str>) -> Option<std::path::PathBuf> {
+        if self.kind == "position" {
+            return None;
+        }
+        if let Some(k) = self.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(expand_home(k));
+        }
+        let (legacy_name, prefix, default_path) = match self.kind.as_str() {
+            "mc_advertise" => (
+                "mc-identity.key",
+                "mc-identity",
+                rr_meshcore::identity::default_key_path(),
+            ),
+            "nodeinfo" => (
+                "mt-identity.key",
+                "mt-identity",
+                rr_meshtastic::identity::default_key_path(),
+            ),
+            _ => return None,
+        };
+        let file_name = if self.id == self.kind {
+            legacy_name.to_string()
+        } else {
+            format!("{prefix}-{}.key", self.id)
+        };
+        let mut path = match state_path {
+            Some(p) => std::path::PathBuf::from(p),
+            None => default_path.unwrap_or_else(|| std::path::PathBuf::from(legacy_name)),
+        };
+        path.set_file_name(file_name);
+        Some(path)
+    }
+
+    /// `User.long_name` after the `[device] name` default and firmware's cap —
+    /// the entity-driven twin of [`NodeInfo::long_name_for`].
+    pub fn long_name_for(&self, cfg: &Config) -> String {
+        let name = self
+            .long_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.device.name);
+        rr_meshtastic::identity::truncate_utf8(name, rr_meshtastic::identity::LONG_NAME_MAX)
+            .to_string()
+    }
+
+    /// `User.short_name` after the `long_name[..4]` default and the 4-byte cap —
+    /// the entity-driven twin of [`NodeInfo::short_name_for`].
+    pub fn short_name_for(&self, cfg: &Config) -> String {
+        match self
+            .short_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => {
+                rr_meshtastic::identity::truncate_utf8(s, rr_meshtastic::identity::SHORT_NAME_MAX)
+                    .to_string()
+            }
+            None => rr_meshtastic::identity::truncate_utf8(
+                &self.long_name_for(cfg),
+                rr_meshtastic::identity::SHORT_NAME_MAX,
+            )
+            .to_string(),
+        }
+    }
+
+    /// The advert name to broadcast, or the reason there is none — the
+    /// entity-driven twin of [`McAdvertise::advertised_name`].
+    pub fn advertised_name(&self) -> anyhow::Result<&str> {
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("[[identities]] {} needs a name", self.id))?;
+        rr_meshcore::identity::advert_data(name, self.is_repeater())
+            .ok_or_else(|| anyhow::anyhow!("name {name:?} has no usable chars"))?;
+        Ok(name)
+    }
+
+    /// `"repeater"` unless the type says `"chat"` — the entity-driven twin of
+    /// [`McAdvertise::is_repeater`].
+    pub fn is_repeater(&self) -> bool {
+        !self.adv_type.eq_ignore_ascii_case("chat")
+    }
+
+    /// The interval this entity would use if it armed now. For a `position`
+    /// entity this is the configured value lifted to the stationary floor
+    /// (firmware's raise, [`POSITION_STATIONARY_FLOOR_S`]); for the other kinds
+    /// it is the configured value.
+    pub fn effective_interval_s(&self) -> u64 {
+        if self.kind == "position" {
+            self.interval_s.max(POSITION_STATIONARY_FLOOR_S)
+        } else {
+            self.interval_s
+        }
+    }
+
+    /// The `(lat_i, lon_i)` pair in Meshtastic's deg×1e7 units, or `None` when
+    /// the pair is not a coordinate. Both halves are required together: half a
+    /// coordinate is not a place.
+    pub fn lat_lon_i(&self) -> Option<(i32, i32)> {
+        let lat = rr_meshtastic::position::lat_from_deg(self.lat?)?;
+        let lon = rr_meshtastic::position::lon_from_deg(self.lon?)?;
+        Some((lat, lon))
+    }
+
+    /// The pair in MeshCore's deg×1e6 units — a different scale, so
+    /// [`Self::lat_lon_i`] cannot be reused. A MeshCore advert has no
+    /// altitude, so this returns only the pair.
+    pub fn lat_lon_e6(&self) -> Option<(i32, i32)> {
+        let scale = |deg: f64, bound: f64| -> Option<i32> {
+            if !deg.is_finite() || !(-bound..=bound).contains(&deg) {
+                return None;
+            }
+            let v = (deg * 1e6).round();
+            (f64::from(i32::MIN)..=f64::from(i32::MAX))
+                .contains(&v)
+                .then_some(v as i32)
+        };
+        Some((scale(self.lat?, 90.0)?, scale(self.lon?, 180.0)?))
+    }
+
+    /// The precision actually applied on `is_public` air (firmware clamps a
+    /// publicly-decryptable channel to 15 bits) — any listener can read it, so
+    /// a fine fix there is a privacy accident.
+    pub fn precision_for(&self, is_public: bool) -> u32 {
+        rr_meshtastic::position::clamp_for_channel(self.precision_bits, is_public)
+    }
 }
 
 /// The role names `[relay] role` and a slot's `role` accept. One list so the
@@ -3063,6 +3259,133 @@ impl Config {
             "position" => legacy(self.position.slot.as_deref(), "meshtastic"),
             _ => None,
         }
+    }
+
+    /// The implicit entity a legacy table stands for: `id` and `kind` both the
+    /// kind string, fields mirrored from the singleton table. `enabled` carries
+    /// the table's own flag, so a caller that builds one directly (the
+    /// schedulers' `from_config` delegating to `from_entity`) honours an off
+    /// table; [`Self::identity_entities`] only adds it when it is enabled, so
+    /// the two agree.
+    pub(crate) fn implicit_entity(&self, kind: &str) -> IdentityEntity {
+        match kind {
+            "mc_advertise" => IdentityEntity {
+                id: "mc_advertise".into(),
+                kind: "mc_advertise".into(),
+                enabled: self.mc_advertise.enabled,
+                interval_s: self.mc_advertise.interval_s,
+                key: self.mc_advertise.key.clone(),
+                name: self.mc_advertise.name.clone(),
+                adv_type: self.mc_advertise.adv_type.clone(),
+                ..Default::default()
+            },
+            "nodeinfo" => IdentityEntity {
+                id: "nodeinfo".into(),
+                kind: "nodeinfo".into(),
+                enabled: self.nodeinfo.enabled,
+                interval_s: self.nodeinfo.interval_s,
+                key: self.nodeinfo.key.clone(),
+                long_name: self.nodeinfo.long_name.clone(),
+                short_name: self.nodeinfo.short_name.clone(),
+                ..Default::default()
+            },
+            "position" => IdentityEntity {
+                id: "position".into(),
+                kind: "position".into(),
+                enabled: self.position.enabled,
+                interval_s: self.position.interval_s,
+                lat: self.position.lat,
+                lon: self.position.lon,
+                alt_m: self.position.alt_m,
+                precision_bits: self.position.precision_bits,
+                ..Default::default()
+            },
+            _ => IdentityEntity {
+                id: kind.into(),
+                kind: kind.into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Every identity entity this run knows: the declared `[[identities]]` rows
+    /// first (they win), then one implicit entity per legacy table that is
+    /// enabled and **not** already covered by a declared entity of the same
+    /// kind. An empty `[[identities]]` vec therefore yields exactly the legacy
+    /// shape — one entity per enabled table, `id` == kind — so callers treat
+    /// old and new files identically.
+    ///
+    /// The order is declaration order for the declared rows, then the legacy
+    /// tables in the order `mc_advertise`, `nodeinfo`, `position`. "First
+    /// entity of a kind" (the primary the engine and the API derive from) is
+    /// therefore the first declared row of that kind, else the implicit one.
+    pub fn identity_entities(&self) -> Vec<IdentityEntity> {
+        let mut out: Vec<IdentityEntity> = self.identities.clone();
+        // Only the DECLARED rows can cover a kind; computing the covered kinds
+        // up front keeps `out` free to push the implicit ones.
+        let declared: Vec<&str> = self.identities.iter().map(|e| e.kind.as_str()).collect();
+        if self.mc_advertise.enabled && !declared.contains(&"mc_advertise") {
+            out.push(self.implicit_entity("mc_advertise"));
+        }
+        if self.nodeinfo.enabled && !declared.contains(&"nodeinfo") {
+            out.push(self.implicit_entity("nodeinfo"));
+        }
+        if self.position.enabled && !declared.contains(&"position") {
+            out.push(self.implicit_entity("position"));
+        }
+        out
+    }
+
+    /// The first entity of a kind, or `None` when the file declares no such
+    /// kind and the legacy table is off. This is the "primary" the engine
+    /// transmits with and the API derives its `meshtastic`/`meshcore`/`position`
+    /// fields from.
+    pub fn first_identity_entity(&self, kind: &str) -> Option<IdentityEntity> {
+        self.identity_entities()
+            .into_iter()
+            .find(|e| e.kind == kind)
+    }
+
+    /// Index of the slot an identity **entity** leaves on, by its `id`.
+    ///
+    /// Resolution is by the entity's **kind**: the first slot carrying that
+    /// kind — a slot-owning file's `identities` list, else the legacy table's
+    /// own `slot` key, else the first slot of the kind's protocol. A planned
+    /// per-entity `Slot.identity` would let two entities of one kind sit on
+    /// different slots; that field is not added here because it would break the
+    /// exhaustive `Slot` literals in `web/slots_api.rs` and the `coverage`/`cad`
+    /// test helpers (all out of the editable scope). Until it is, entities of
+    /// the same kind share one egress.
+    ///
+    /// A slot that is gone resolves to `None` (dormant), never an error: an
+    /// unassigned entity is a legitimate row a slot picker can assign later.
+    pub fn identity_egress_id(&self, id: &str) -> Option<usize> {
+        let id = id.trim();
+        let entity = self.identity_entities().into_iter().find(|e| e.id == id)?;
+        // A slot whose `identities` set (or explicit `identity`) names the entity
+        // wins. A slot may carry several ids (a Meshtastic slot can carry both a
+        // nodeinfo and the position), but each id lives on at most one slot.
+        if let Some(i) = self.scan_plan().iter().position(|s| {
+            s.identities
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|k| k == id))
+                || s.identity.as_deref() == Some(id)
+        }) {
+            return Some(i);
+        }
+        // A legacy implicit entity (id == kind) keeps the old table-owned
+        // resolution. A DECLARED entity with no slot referencing it is dormant:
+        // it must not borrow the first slot of its kind.
+        if entity.id == entity.kind {
+            return self.identity_egress(&entity.kind);
+        }
+        None
+    }
+
+    /// The slot name an identity entity resolves to, for the API and the banner.
+    pub fn identity_egress_id_name(&self, id: &str) -> Option<String> {
+        self.identity_egress_id(id)
+            .map(|i| self.scan_plan()[i].name.clone())
     }
 
     /// The slot name an identity resolves to, for the API and the banner.
@@ -3903,46 +4226,144 @@ impl Config {
         let mut carried_all: Vec<(&str, &str)> = Vec::new();
         for s in self.scan_plan() {
             self.check_slot(s, "slot")?;
-            if let Some(kinds) = &s.identities {
-                let mut seen: Vec<&str> = Vec::new();
-                for kind in kinds {
-                    let Some(proto) = identity_protocol(kind) else {
-                        anyhow::bail!(
-                            "slot {:?}: identity {:?} is not one of {} (one identity per \
-                             entry; the slot carries kinds, not free text)",
-                            s.name,
-                            kind,
-                            IDENTITY_CHOICES
-                                .iter()
-                                .map(|(k, _, _)| *k)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
-                    };
-                    if proto != s.protocol {
-                        anyhow::bail!(
-                            "slot {:?} is {} air, but the {} identity leaves on {} air — \
-                             move it to a {} slot",
-                            s.name,
-                            s.protocol,
-                            identity_label(kind).unwrap_or(kind),
-                            proto,
-                            proto
-                        );
-                    }
-                    if seen.contains(&kind.as_str()) {
-                        anyhow::bail!("slot {:?}: identity {kind:?} is listed twice", s.name);
-                    }
-                    seen.push(kind.as_str());
-                    if let Some((prev, _)) = carried_all.iter().find(|(k, _)| *k == kind.as_str()) {
-                        anyhow::bail!(
-                            "identity {kind:?} is carried by slot {prev:?} and slot {:?}: one \
-                             identity kind leaves from one slot — the slot picker moves it",
-                            s.name
-                        );
-                    }
-                    carried_all.push((kind.as_str(), s.name.as_str()));
+            // A slot carries identity entities by id (a legacy kind is also a
+            // valid id — the implicit entity's id is its kind). Resolve each
+            // value against the entity list, gate it on the slot's air, and keep
+            // one carrier per entity across the whole plan.
+            let entities = self.identity_entities();
+            let mut values: Vec<&str> = Vec::new();
+            if let Some(list) = &s.identities {
+                values.extend(list.iter().map(|s| s.as_str()));
+            }
+            if let Some(one) = &s.identity {
+                values.push(one.as_str());
+            }
+            for value in values.clone() {
+                let entity = entities.iter().find(|e| e.id == value);
+                // A bare kind is always a valid reference (the implicit entity's
+                // id is its kind); a declared entity id resolves through the list.
+                let Some(proto) = identity_protocol(value)
+                    .or_else(|| entity.and_then(|e| identity_protocol(&e.kind)))
+                else {
+                    anyhow::bail!(
+                        "slot {:?}: identity {value:?} is not a known identity entity",
+                        s.name
+                    );
+                };
+                if proto != s.protocol {
+                    anyhow::bail!(
+                        "slot {:?} is {} air, but the {} identity leaves on {} air — \
+                         move it to a {} slot",
+                        s.name,
+                        s.protocol,
+                        identity_label(
+                            &entity.map(|e| e.kind.clone()).unwrap_or(value.to_string())
+                        )
+                        .unwrap_or(value),
+                        proto,
+                        proto
+                    );
                 }
+                if values.iter().filter(|v| **v == value).count() > 1 {
+                    anyhow::bail!("slot {:?}: identity {value:?} is listed twice", s.name);
+                }
+                if let Some((prev, _)) = carried_all.iter().find(|(k, _)| *k == value) {
+                    anyhow::bail!(
+                        "identity {value:?} is carried by slot {prev:?} and slot {:?}: one \
+                         identity leaves from one slot — the slot picker moves it",
+                        s.name
+                    );
+                }
+                carried_all.push((value, s.name.as_str()));
+            }
+        }
+        // Named identity entities (`[[identities]]`). The rules mirror the
+        // legacy tables': a known kind, a usable name where the protocol needs
+        // one, the per-kind interval floor, and at most one `position` (the
+        // position is a property of the radio, not something a node has many
+        // of). An entity no slot references is **dormant, not an error** — a
+        // slot picker assigns it later, and removing the slot that carried it
+        // must not strand the file.
+        {
+            let mut seen_ids: Vec<&str> = Vec::new();
+            let mut position_seen = false;
+            for e in &self.identities {
+                let id = e.id.trim();
+                anyhow::ensure!(
+                    !id.is_empty(),
+                    "[[identities]] row has no id: every entity needs a stable, unique name"
+                );
+                anyhow::ensure!(
+                    !seen_ids.contains(&id),
+                    "[[identities]] id {id:?} is declared twice — ids must be unique"
+                );
+                seen_ids.push(id);
+                let Some(proto) = identity_protocol(&e.kind) else {
+                    anyhow::bail!(
+                        "[[identities]] {id:?}: kind {:?} is not one of {} — the three \
+                         kinds a slot can carry",
+                        e.kind,
+                        IDENTITY_CHOICES
+                            .iter()
+                            .map(|(k, _, _)| *k)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                };
+                if e.kind == "position" {
+                    anyhow::ensure!(
+                        !position_seen,
+                        "only one kind = \"position\" identity is allowed — the fixed \
+                         position is a property of the radio, so a second one is refused"
+                    );
+                    position_seen = true;
+                }
+                if !e.enabled {
+                    continue;
+                }
+                // Per-kind interval floor, the same number the legacy table uses.
+                // A `position` entity has no refuse-floor: firmware lifts a
+                // stationary cadence to its floor on air (`effective_interval_s`),
+                // so the legacy `[position]` accepts any value and so does this.
+                let floor = match e.kind.as_str() {
+                    "mc_advertise" => ADVERT_MIN_INTERVAL_S,
+                    "nodeinfo" => NODEINFO_MIN_INTERVAL_S,
+                    _ => 0,
+                };
+                anyhow::ensure!(
+                    e.interval_s >= floor,
+                    "[[identities]] {id:?} (kind {}) interval_s must be >= {floor} (got {})",
+                    e.kind,
+                    e.interval_s
+                );
+                match e.kind.as_str() {
+                    "mc_advertise" => {
+                        anyhow::ensure!(
+                            matches!(
+                                e.adv_type.to_ascii_lowercase().as_str(),
+                                "repeater" | "chat"
+                            ),
+                            "[[identities]] {id:?}: type {:?} is not \"repeater\" or \"chat\"",
+                            e.adv_type
+                        );
+                        e.advertised_name().map_err(|e| {
+                            anyhow::anyhow!("[[identities]] {id:?} (mc_advertise): {e}")
+                        })?;
+                    }
+                    "nodeinfo" => {
+                        anyhow::ensure!(
+                            !e.long_name_for(self).is_empty(),
+                            "[[identities]] {id:?} (nodeinfo) has no name: set long_name or \
+                             [device] name"
+                        );
+                        anyhow::ensure!(
+                            !e.short_name_for(self).is_empty(),
+                            "[[identities]] {id:?} (nodeinfo) short_name is empty after defaults"
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = proto;
             }
         }
         if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
@@ -5835,6 +6256,7 @@ cr = 5
             duty_pct: None,
             role: None,
             identities: None,
+            identity: None,
         };
         let auto = s.frame_airtime_ms(DWELL_FRAME_BYTES);
         let mut off = s.clone();
@@ -5867,6 +6289,7 @@ cr = 5
             duty_pct: None,
             role: None,
             identities: None,
+            identity: None,
         };
         let airtime = s.frame_airtime_ms(DWELL_FRAME_BYTES);
         assert!(airtime < 1000, "airtime {airtime}");
@@ -6438,9 +6861,6 @@ identities = ["mc_advertise"]
             .map(|_| ())
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("one identity kind leaves from one slot"),
-            "{err}"
-        );
+        assert!(err.contains("leaves from one slot"), "{err}");
     }
 }

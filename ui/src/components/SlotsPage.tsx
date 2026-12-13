@@ -79,19 +79,17 @@ function sameDraft(a: SlotDraft, b: SlotDraft): boolean {
   return keys.every((k) => (a[k] ?? null) === (b[k] ?? null)) && sameIdentities(a.identities, b.identities);
 }
 
-/** Take ownership of the server-resolved assignment on load. A legacy file
- * keeps its inherited kinds in `SlotView.identities` while its draft omits the
- * key; seeding the draft is what makes the picker show, and the write persist,
- * exactly the assignment the run is using. */
+/** Take ownership of the server-resolved assignment on load: a legacy file's
+ * inherited kinds (or declared entity ids) land in `draft.identities` so the
+ * picker shows — and the write persists — exactly what the run is using. */
 function seedIdentities(draft: SlotDraft, slots: SlotView[]): SlotDraft {
   if (draft.identities !== undefined) return draft;
   const view = slots.find((s) => s.name === draft.name);
   return { ...draft, identities: view ? view.identities : [] };
 }
 
-/** The save body: every slot names the identities it owns as a plain array.
- * `[]` is meaningful — it says this slot carries none — so it must not be
- * omitted by JSON serialisation. */
+/** The save body: every slot names the identity entities it carries. `[]` is
+ * meaningful — it says this slot carries none — so it is not omitted. */
 function outgoingDrafts(drafts: SlotDraft[]): SlotDraft[] {
   return drafts.map((d) => ({ ...d, identities: d.identities ?? [] }));
 }
@@ -335,9 +333,10 @@ export function SlotsPage() {
     invalidate();
   }, [invalidate]);
 
-  /** Identity kinds are moved, not copied: the scheduler has one timer per
-   * kind, so picking one on a second slot takes it off the first. This is the
-   * same uniqueness the draft check and `Config::validate` enforce. */
+  /** An identity entity is carried by one slot: picking it on a second slot
+   * moves it off the first; toggling it on the same slot clears it. This is the
+   * uniqueness the draft check and `Config::validate` enforce. A slot may carry
+   * several ids (nodeinfo + position), each on at most one slot. */
   const toggleIdentity = useCallback((i: number, value: string) => {
     setDrafts((prev) => {
       const next = prev.map((d, j) => {
@@ -894,13 +893,12 @@ function SlotCard({
   onRemove: () => void;
   onMove: (delta: number) => void;
 }) {
-  // The assignment this slot owns. It was seeded from `SlotView.identities`
-  // (a legacy table-owned binding included) when the drafts loaded, so this
-  // array — not the effective view — is the single source the picker edits.
+  // The identity entities this slot carries, seeded from the server's resolved
+  // list. Empty when it carries none.
   const assigned = draft.identities ?? [];
-  // Only this slot's airframe can carry these kinds: a MeshCore slot offers
-  // `mc_advertise` and nothing else, while a Meshtastic slot offers the two
-  // broadcast kinds. The list itself comes from the daemon.
+  // Only this slot's airframe can carry these entities: a MeshCore slot offers
+  // its adverts, a Meshtastic slot its nodeinfos (and the position). The list
+  // itself comes from the daemon.
   const offered = identityOptions.filter((o) => o.protocol === draft.protocol);
   const matched = presetMatch(presets, draft);
   // The region filter is per slot and starts on the region the slot's own preset
@@ -992,7 +990,7 @@ function SlotCard({
                 className={`btn sm ident-toggle${on ? " on" : ""}`}
                 aria-pressed={on}
                 onClick={() => onToggleIdentity(o.value)}
-                title={on ? `Remove ${o.label}` : `Add ${o.label}`}
+                title={on ? `Remove ${o.label} from this slot` : `Carry ${o.label} on this slot`}
               >
                 <span>{o.label}</span>
                 <span className="ident-flag">{on ? "on" : "off"}</span>
@@ -1021,9 +1019,8 @@ function SlotCard({
             value={draft.protocol}
             onChange={(e) => {
               const protocol = e.target.value;
-              // A known identity whose airframe no longer matches would make
-              // the plan invalid; drop only those, and leave any value this
-              // daemon does not publish (an older response) untouched.
+              // Drop the carried identities whose airframe no longer matches;
+              // leave a value this daemon does not publish (older response) alone.
               const kept = assigned.filter((v) => {
                 const o = identityOptions.find((x) => x.value === v);
                 return !o || o.protocol === protocol;

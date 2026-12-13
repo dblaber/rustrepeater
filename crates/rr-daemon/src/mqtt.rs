@@ -2705,6 +2705,8 @@ cr = 5
             role: Some(3),
             key: Some("/home/dmb/.config/rustrepeater/mt-identity.key".into()),
             public_key: Some("aa55…".into()),
+            id: None,
+            kind: None,
         };
         let body = side(&id);
         assert_eq!(body["node_id"], json!("f00d1a2b"));

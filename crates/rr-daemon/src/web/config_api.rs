@@ -256,6 +256,66 @@ pub(crate) fn mc_relay_view(rl: &crate::config::McRelay) -> Value {
     })
 }
 
+/// One named identity entity as the editor reads it: the entity's own fields,
+/// the served interval range, and the slot that carries it (read-only here —
+/// the slot page owns the assignment).
+pub(crate) fn identity_entity_json(cfg: &Config, e: &crate::config::IdentityEntity) -> Value {
+    let slot = cfg.identity_egress_id_name(&e.id);
+    let mut v = json!({
+        "id": e.id,
+        "kind": e.kind,
+        "enabled": e.enabled,
+        "interval_s": e.interval_s,
+        "key": e.key,
+        "slot": slot,
+        "slot_resolved": slot,
+        "interval_max_s": crate::config::MAX_INTERVAL_S,
+        "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
+    });
+    match e.kind.as_str() {
+        "mc_advertise" => {
+            v["name"] = json!(e.name);
+            v["adv_type"] = json!(e.adv_type);
+            v["type"] = json!(e.adv_type);
+            v["interval_min_s"] = json!(
+                crate::config::BROADCAST_MIN_PICKER_S.max(crate::config::ADVERT_MIN_INTERVAL_S)
+            );
+            v["interval_route_min_s"] = json!(crate::config::ADVERT_MIN_INTERVAL_S);
+        }
+        "nodeinfo" => {
+            v["long_name"] = json!(e.long_name_for(cfg));
+            v["short_name"] = json!(e.short_name_for(cfg));
+            v["name_from_device"] = json!(e.long_name.is_none());
+            v["interval_min_s"] =
+                json!(crate::config::BROADCAST_MIN_PICKER_S
+                    .max(crate::config::NODEINFO_MIN_INTERVAL_S));
+            v["interval_route_min_s"] = json!(crate::config::NODEINFO_MIN_INTERVAL_S);
+        }
+        "position" => {
+            v["lat"] = json!(e.lat);
+            v["lon"] = json!(e.lon);
+            v["alt_m"] = json!(e.alt_m);
+            v["precision_bits"] = json!(e.precision_bits);
+            v["interval_min_s"] = json!(crate::config::BROADCAST_MIN_PICKER_S.max(1));
+            v["interval_route_min_s"] = json!(1u64);
+            v["interval_floor_s"] = json!(crate::config::POSITION_STATIONARY_FLOOR_S);
+            v["effective_interval_s"] =
+                json!(e.interval_s.max(crate::config::POSITION_STATIONARY_FLOOR_S));
+        }
+        _ => {}
+    }
+    v
+}
+
+/// Every identity entity the file declares (legacy tables included as their
+/// implicit ids), in editor order.
+fn identity_entities_json(cfg: &Config) -> Vec<Value> {
+    cfg.identity_entities()
+        .iter()
+        .map(|e| identity_entity_json(cfg, e))
+        .collect()
+}
+
 /// What the config *means* after derivation: dwell, preamble, sync word,
 /// coverage, the CAD plan, the duty budget, which channels are armed. The file
 /// says `sf = 7`; this says what the radio will be told.
@@ -510,6 +570,7 @@ pub fn summary(cfg: &Config) -> Value {
         "channels": channels,
         "default_channel": default_channel,
         "mc_relay": mc_relay_view(&cfg.mc_relay),
+        "identities": identity_entities_json(cfg),
         "mc_advertise": {
             "enabled": cfg.mc_advertise.enabled,
             "name": cfg.mc_advertise.name,
@@ -835,6 +896,13 @@ pub(crate) fn effective_payload(api: &Api) -> Value {
             .map(|cfg| summary(cfg)[key].clone())
             .unwrap_or(Value::Null);
     }
+    // Identity entities are definitions the editor edits, so `identities` is
+    // the FILE's list (what a write will arm); the armed run's entities and
+    // their live schedules stay on `/api/status`'s `identity.items`.
+    data["identities"] = file
+        .as_ref()
+        .map(|cfg| Value::Array(identity_entities_json(cfg)))
+        .unwrap_or(Value::Null);
     data
 }
 

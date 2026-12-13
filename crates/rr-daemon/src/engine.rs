@@ -28,7 +28,7 @@ use rr_sx1262::{
 };
 
 use crate::bridge::{mt_key, Proto};
-use crate::config::{Config, Slot};
+use crate::config::{Config, IdentityEntity, Slot};
 use crate::fabric::{IngressFrame, Link};
 use crate::hex;
 use crate::neighbours::{mc_id, mt_id, Table as Neighbours};
@@ -762,16 +762,21 @@ pub(crate) struct Run {
     /// Other radios (Phase 3 fabric). `None` = standalone: the single-radio
     /// path every bench run uses, with no bridge bookkeeping at all.
     pub(crate) link: Option<Link>,
-    /// `[mc_advertise]` bookkeeping, mirrored out through `flush_state` so a
-    /// restart cannot re-issue a timestamp peers reject as a replay.
-    pub(crate) adv: Option<AdvBook>,
-    /// `[nodeinfo]` bookkeeping, same reason: a Meshtastic peer dedups on the
-    /// packet id, so a restart that forgot the last one re-broadcasts a frame
-    /// every node already has.
-    pub(crate) ni: Option<NiBook>,
-    /// `[position]` bookkeeping, same reason as `ni`: the packet id must move
-    /// and the interval must survive a restart.
-    pub(crate) pos_state: Option<PosBook>,
+    /// Per-entity `[mc_advertise]` bookkeeping: one row per armed advert
+    /// entity, keyed by its `id`, mirrored out through `flush_state` so a
+    /// restart cannot re-issue a timestamp peers reject as a replay. The first
+    /// row is the **primary** (the entity `run.adv_pubkey` and the discover
+    /// reply describe); the legacy `advert` state field is written from it.
+    pub(crate) adv: Vec<crate::state::IdentityState>,
+    /// Per-entity `[nodeinfo]` bookkeeping, same shape and same reason: a
+    /// Meshtastic peer dedups on the packet id, so a restart that forgot the
+    /// last one re-broadcasts a frame every node already has. First row = the
+    /// primary the `meshtastic` identity field and `run.my_id` describe.
+    pub(crate) ni: Vec<crate::state::IdentityState>,
+    /// Per-entity `[position]` bookkeeping, same reason as `ni`: the packet id
+    /// must move and the interval must survive a restart. First row = the
+    /// primary the `position` identity field describes.
+    pub(crate) pos_state: Vec<crate::state::IdentityState>,
     /// The MeshCore identity's public key, when this run advertises (gap 29):
     /// what a `DISCOVER_RESP` hands back to a requester, and the same bytes an
     /// advert signs with. `None` = no identity, so no reply can be framed.
@@ -849,41 +854,6 @@ impl DiscoverLimit {
     }
 }
 
-/// The `[nodeinfo]` counters that outlive a run, beside [`AdvBook`] and for the
-/// same reason: `flush_state` owns `Run`, and the state file is written on the
-/// same tick as the seen cache.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct NiBook {
-    pub(crate) last_id: u32,
-    pub(crate) next_epoch: u64,
-    pub(crate) sent: u64,
-    /// The last send instant, from the scheduler's own `last_epoch`. Rides here
-    /// because `flush_state` owns `Run` and the scheduler is dropped with it.
-    pub(crate) last_epoch: Option<u64>,
-}
-
-/// The `[position]` counters that outlive a run, beside [`NiBook`] and for the
-/// same reason: `flush_state` owns `Run`, so the pending frame's id and the
-/// promised interval ride the same record as the identity schedules.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct PosBook {
-    pub(crate) last_id: u32,
-    pub(crate) next_epoch: u64,
-    pub(crate) sent: u64,
-    /// See [`NiBook::last_epoch`].
-    pub(crate) last_epoch: Option<u64>,
-}
-
-/// The `[mc_advertise]` counters that outlive a run. Kept on [`Run`] rather
-/// than on the scheduler because `flush_state` already owns `Run`, and because
-/// the state file is written on the same tick as the seen cache.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct AdvBook {
-    pub(crate) last_ts: u32,
-    pub(crate) next_epoch: u64,
-    pub(crate) sent: u64,
-}
-
 impl Run {
     pub(crate) fn new(cfg: &Config) -> Self {
         let (window, pct) = cfg.duty.budget();
@@ -908,9 +878,9 @@ impl Run {
             mt_role: rr_meshtastic::role::Role::parse(&cfg.relay.role)
                 .expect("config::validate parses the role"),
             link: None,
-            adv: None,
-            ni: None,
-            pos_state: None,
+            adv: Vec::new(),
+            ni: Vec::new(),
+            pos_state: Vec::new(),
             adv_pubkey: None,
             ni_ident: None,
             ni_suppress: crate::responder::Suppression::new(),
@@ -930,6 +900,71 @@ impl Run {
     pub(crate) fn set_own_path_hash(&mut self, h: [u8; 3]) {
         self.own_path_hash = Some(h);
     }
+}
+
+/// The persisted schedule one **advert** entity resumes from: its per-id row in
+/// the state file, falling back to the legacy `[mc_advertise]` field for the
+/// implicit entity (whose `id` is the kind string). A declared entity with no
+/// row of its own starts fresh — the legacy field belongs to the implicit
+/// entity, not to it.
+fn adv_restored(
+    rows: &[crate::state::IdentityState],
+    legacy: Option<crate::state::AdvertState>,
+    entity: &IdentityEntity,
+) -> Option<crate::advertise::Restored> {
+    if let Some(r) = rows.iter().find(|r| r.id == entity.id) {
+        return Some(crate::advertise::Restored {
+            last_ts: r.last_ts,
+            next_epoch: r.next_epoch,
+            sent: r.sent,
+        });
+    }
+    if entity.id == entity.kind {
+        return legacy.map(crate::advertise::Restored::from_state);
+    }
+    None
+}
+
+/// The nodeinfo twin of [`adv_restored`]: per-id row first, legacy `[nodeinfo]`
+/// field as the implicit entity's fallback.
+fn ni_restored(
+    rows: &[crate::state::IdentityState],
+    legacy: Option<crate::state::NodeInfoState>,
+    entity: &IdentityEntity,
+) -> Option<crate::nodeinfo::Restored> {
+    if let Some(r) = rows.iter().find(|r| r.id == entity.id) {
+        return Some(crate::nodeinfo::Restored {
+            sent: r.sent,
+            last_id: r.last_id,
+            next_epoch: r.next_epoch,
+            last_epoch: r.last_epoch,
+        });
+    }
+    if entity.id == entity.kind {
+        return legacy.map(crate::nodeinfo::Restored::from_state);
+    }
+    None
+}
+
+/// The position twin of [`adv_restored`]: per-id row first, legacy `[position]`
+/// field as the implicit entity's fallback.
+fn pos_restored(
+    rows: &[crate::state::IdentityState],
+    legacy: Option<crate::state::PositionState>,
+    entity: &IdentityEntity,
+) -> Option<crate::position::Restored> {
+    if let Some(r) = rows.iter().find(|r| r.id == entity.id) {
+        return Some(crate::position::Restored {
+            sent: r.sent,
+            last_id: r.last_id,
+            next_epoch: r.next_epoch,
+            last_epoch: r.last_epoch,
+        });
+    }
+    if entity.id == entity.kind {
+        return legacy.map(crate::position::Restored::from_state);
+    }
+    None
 }
 
 pub(crate) fn mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
@@ -1132,9 +1167,15 @@ pub fn relay_run_view(
 
     let (_window, pct) = cfg.duty.budget();
     let pcts: Vec<u8> = plan.iter().map(|s| cfg.duty_pct_for(s)).collect();
-    let mut restored_advert: Option<crate::advertise::Restored> = None;
-    let mut restored_nodeinfo: Option<crate::nodeinfo::Restored> = None;
-    let mut restored_position: Option<crate::position::Restored> = None;
+    // Per-entity schedules for the many-identity shape, plus the legacy
+    // singleton fields. The schedulers are built per entity below: each reads
+    // its own `identities` row, falling back to the legacy field for the
+    // implicit entity (whose `id` is the kind string), so a file written before
+    // `[[identities]]` existed still resumes its timestamps and packet ids.
+    let mut restored_identities: Vec<crate::state::IdentityState> = Vec::new();
+    let mut legacy_advert: Option<crate::state::AdvertState> = None;
+    let mut legacy_nodeinfo: Option<crate::state::NodeInfoState> = None;
+    let mut legacy_position: Option<crate::state::PositionState> = None;
     // The event tail goes back into `Shared`, which does not exist yet, so it
     // waits here. So do the survey rows: a `survey --resume run` hands the file
     // to a relay run, and `flush_state` writes `Shared`'s table on the way out —
@@ -1169,56 +1210,92 @@ pub fn relay_run_view(
         );
         restored_log = st.log;
         restored_survey = std::mem::take(&mut st.survey).unwrap_or_default();
-        restored_advert = st.advert.map(crate::advertise::Restored::from_state);
-        restored_nodeinfo = st.nodeinfo.map(crate::nodeinfo::Restored::from_state);
-        restored_position = st.position.map(crate::position::Restored::from_state);
         if let Some(n) = &st.nodeinfo {
             println!(
                 "  nodeinfo: {} broadcast(s), last id 0x{:08x}",
                 n.sent, n.last_id
             );
         }
+        restored_identities = std::mem::take(&mut st.identities);
+        legacy_advert = st.advert;
+        legacy_nodeinfo = st.nodeinfo;
+        legacy_position = st.position;
     }
+
+    // Every identity entity this run knows, in declaration order (then the
+    // legacy tables' implicit entities). Built once: the advert / nodeinfo /
+    // position blocks below each pick their kind out of it, so the three lists
+    // and the monitor/dormant messages cannot disagree about what is armed.
+    let all_entities = cfg.identity_entities();
+    let any_enabled = |kind: &str| all_entities.iter().any(|e| e.kind == kind && e.enabled);
 
     // `[mc_advertise]` is TX, so a monitor run never arms it — and says so,
     // because an operator who set it must not think a silent monitor is
     // advertising. A derived per-radio config may legitimately have nothing to
     // advertise (its slots belong to another radio), which prints nothing.
-    let mut advert = if monitor {
-        if cfg.mc_advertise.enabled {
+    //
+    // Every armed advert entity gets its own scheduler: a file may declare
+    // several `mc_advertise` rows, each with its own key, name and cadence.
+    // The FIRST is the **primary** — the one `run.adv_pubkey` and the discover
+    // reply describe, and the one the legacy `advert` state field is written
+    // from. A legacy file has exactly one (the implicit entity), so its shape —
+    // and its banner — is unchanged.
+    let mut advertisers: Vec<(IdentityEntity, crate::advertise::Advertiser)> = Vec::new();
+    if monitor {
+        if any_enabled("mc_advertise") {
             println!("[mc_advertise] is enabled in the config, but this is a monitor run: no TX");
         }
-        None
     } else {
-        crate::advertise::Advertiser::from_config(cfg, restored_advert)?
-    };
-    if !monitor && cfg.mc_advertise.enabled && advert.is_none() {
+        for entity in &all_entities {
+            if entity.kind != "mc_advertise" {
+                continue;
+            }
+            let restored = adv_restored(&restored_identities, legacy_advert, entity);
+            if let Some(adv) = crate::advertise::Advertiser::from_entity(cfg, entity, restored)? {
+                advertisers.push((entity.clone(), adv));
+            }
+        }
+    }
+    if !monitor && any_enabled("mc_advertise") && advertisers.is_empty() {
         println!(
             "[mc_advertise] enabled but no slot carries it — not advertising (assign it on a \
              MeshCore slot; a removed slot is dormant, not an error)"
         );
     }
-    if let Some(adv) = &advert {
+    for (_, adv) in &advertisers {
         println!("{}", adv.banner(cfg));
-        run.adv = Some(AdvBook {
-            last_ts: adv.last_ts(),
-            next_epoch: adv.next_epoch(),
-            sent: adv.sent(),
-        });
+    }
+    if let Some((_, adv)) = advertisers.first() {
         run.adv_pubkey = Some(adv.pubkey());
     }
+    // One book per armed advert entity, keyed by its `id`, so `flush_state`
+    // persists each one's timestamp and `sent` counter across a restart.
+    run.adv = advertisers
+        .iter()
+        .map(|(entity, adv)| crate::state::IdentityState {
+            id: entity.id.clone(),
+            kind: "mc_advertise".into(),
+            last_ts: adv.last_ts(),
+            last_id: 0,
+            next_epoch: adv.next_epoch(),
+            sent: adv.sent(),
+            last_epoch: None,
+        })
+        .collect();
 
     // `[mc_relay] path_hash = "auto"` means "use our MeshCore identity", and the
     // identity is only in hand here — `Config::validate` must not create a key
     // file. A repeater's flood-path hash *is* its public-key prefix
     // (`Identity::copyHashTo`), and a peer resolves a path entry by comparing it
     // to `pub_key` (`Identity::isHashMatch`), so bytes picked out of the air are
-    // forwarded and counted but can never be attributed to us.
+    // forwarded and counted but can never be attributed to us. The **primary**
+    // advert is the one that stamps our repeats.
     if cfg.mc_relay.enabled {
-        if let Some(h) = resolve_path_hash(cfg, advert.as_ref()) {
+        let primary_adv = advertisers.first().map(|(_, a)| a);
+        if let Some(h) = resolve_path_hash(cfg, primary_adv) {
             run.own_path_hash = Some(h);
         }
-        if let (Some(h), Some(adv)) = (run.own_path_hash, advert.as_ref()) {
+        if let (Some(h), Some(adv)) = (run.own_path_hash, primary_adv) {
             let id = adv.path_hash();
             if h != id {
                 eprintln!(
@@ -1236,24 +1313,36 @@ pub fn relay_run_view(
     // `[nodeinfo]`: the scheduled **signed** Meshtastic identity. Monitor mode
     // refuses it exactly like `[mc_advertise]`, for the same reason and with the
     // same loud no — an operator who asked to be visible must not have to
-    // discover that a monitor run never transmits.
-    let mut nodeinfo = if monitor {
-        if cfg.nodeinfo.enabled {
+    // discover that a monitor run never transmits. Every armed nodeinfo entity
+    // gets its own scheduler; the FIRST is the primary the `meshtastic` identity
+    // field, `run.my_id` and `run.ni_ident` describe.
+    let mut nodeinfos: Vec<(IdentityEntity, crate::nodeinfo::NodeInfo)> = Vec::new();
+    if monitor {
+        if any_enabled("nodeinfo") {
             println!("[nodeinfo] is enabled in the config, but this is a monitor run: no TX");
         }
-        None
     } else {
-        crate::nodeinfo::NodeInfo::from_config(cfg, restored_nodeinfo)?
-    };
-    if !monitor && cfg.nodeinfo.enabled && nodeinfo.is_none() {
+        for entity in &all_entities {
+            if entity.kind != "nodeinfo" {
+                continue;
+            }
+            let restored = ni_restored(&restored_identities, legacy_nodeinfo, entity);
+            if let Some(ni) = crate::nodeinfo::NodeInfo::from_entity(cfg, entity, restored)? {
+                nodeinfos.push((entity.clone(), ni));
+            }
+        }
+    }
+    if !monitor && any_enabled("nodeinfo") && nodeinfos.is_empty() {
         println!(
             "[nodeinfo] enabled but no slot carries it — not announcing (assign it on a \
              Meshtastic slot; a removed slot is dormant, not an error)"
         );
     }
-    if let Some(ni) = nodeinfo.as_mut() {
+    for (_, ni) in &nodeinfos {
         println!("{}", ni.banner(cfg));
-        // Gap 26 needs the signing identity at RX time. `NiBook` is what
+    }
+    if let Some((_, ni)) = nodeinfos.first() {
+        // Gap 26 needs the signing identity at RX time. The book is what
         // survives a restart and holds no key material, so the identity is
         // cloned out here — once, at start, not per frame.
         let (long, short) = ni.names();
@@ -1263,46 +1352,68 @@ pub fn relay_run_view(
             short.to_string(),
             ni.role(),
         ));
-        run.ni = Some(NiBook {
-            last_id: ni.last_id(),
-            next_epoch: ni.next_epoch(),
-            sent: ni.sent(),
-            last_epoch: ni.last_epoch(),
-        });
         // The identity *is* the address: a node number is `crc32(pubkey)`
         // (`NodeDB::setIDs`), so from here the run originates as the key's node,
-        // and a `[device] node_id` that disagrees is reported by `from_config`
+        // and a `[device] node_id` that disagrees is reported by `from_entity`
         // rather than silently kept. Texts the operator sends through the socket
         // go out under this id too, which is the point: one node per radio.
         run.my_id = Some(ni.node_num());
     }
+    run.ni = nodeinfos
+        .iter()
+        .map(|(entity, ni)| crate::state::IdentityState {
+            id: entity.id.clone(),
+            kind: "nodeinfo".into(),
+            last_ts: 0,
+            last_id: ni.last_id(),
+            next_epoch: ni.next_epoch(),
+            sent: ni.sent(),
+            last_epoch: ni.last_epoch(),
+        })
+        .collect();
 
     // `[position]`: the fixed position. Same refusal shape as the two identity
     // broadcasts — a monitor run never transmits, and says so instead of letting
-    // the operator believe a published coordinate is going out.
-    let mut position = if monitor {
-        if cfg.position.enabled {
+    // the operator believe a published coordinate is going out. Every armed
+    // position entity gets its own scheduler; the FIRST is the primary the
+    // `position` identity field describes.
+    let mut positions: Vec<(IdentityEntity, crate::position::Position)> = Vec::new();
+    if monitor {
+        if any_enabled("position") {
             println!("[position] is enabled in the config, but this is a monitor run: no TX");
         }
-        None
     } else {
-        crate::position::Position::from_config(cfg, restored_position)?
-    };
-    if !monitor && cfg.position.enabled && position.is_none() {
+        for entity in &all_entities {
+            if entity.kind != "position" {
+                continue;
+            }
+            let restored = pos_restored(&restored_identities, legacy_position, entity);
+            if let Some(p) = crate::position::Position::from_entity(cfg, entity, restored)? {
+                positions.push((entity.clone(), p));
+            }
+        }
+    }
+    if !monitor && any_enabled("position") && positions.is_empty() {
         println!(
             "[position] enabled but no slot carries it — not publishing (assign it on a \
              Meshtastic slot; a removed slot is dormant, not an error)"
         );
     }
-    if let Some(p) = &position {
+    for (_, p) in &positions {
         println!("{}", p.banner(cfg));
-        run.pos_state = Some(PosBook {
+    }
+    run.pos_state = positions
+        .iter()
+        .map(|(entity, p)| crate::state::IdentityState {
+            id: entity.id.clone(),
+            kind: "position".into(),
+            last_ts: 0,
             last_id: p.last_id(),
             next_epoch: p.next_epoch(),
             sent: p.sent(),
             last_epoch: p.last_epoch(),
-        });
-    }
+        })
+        .collect();
 
     let shared = view.unwrap_or_else(|| {
         Arc::new(server::Shared::with_stop(
@@ -1332,13 +1443,7 @@ pub fn relay_run_view(
     // position rides along here too, or a dashboard would only learn the table
     // exists after the first frame a run happens to send — a card that is
     // missing for the first 30 s reads as "not configured".
-    push_identity_with(
-        cfg,
-        Some(&shared),
-        nodeinfo.as_ref(),
-        advert.as_ref(),
-        position.as_ref(),
-    );
+    push_identity_with(cfg, Some(&shared), &nodeinfos, &advertisers, &positions);
     // History first, then the listeners: a client that connects to the socket or
     // the API should see what the last run heard, not an empty ring.
     shared.restore_log(std::mem::take(&mut restored_log));
@@ -2003,7 +2108,7 @@ pub fn relay_run_view(
             // is the second half of "both", never the only half of a request for
             // one air.
             if want_mt {
-                if let Some(ni) = nodeinfo.as_mut() {
+                if let Some((entity, ni)) = nodeinfos.first_mut() {
                     let node = ni.node_id();
                     match ni.plan_frame(Instant::now()) {
                         Ok(planned) => {
@@ -2026,7 +2131,9 @@ pub fn relay_run_view(
                                         );
                                     }
                                     ni.note_sent();
-                                    if let Some(book) = run.ni.as_mut() {
+                                    if let Some(book) =
+                                        run.ni.iter_mut().find(|b| b.id == entity.id)
+                                    {
                                         book.last_id = ni.last_id();
                                         book.next_epoch = ni.next_epoch();
                                         book.sent = ni.sent();
@@ -2077,7 +2184,7 @@ pub fn relay_run_view(
                 }
             }
             if want_mc {
-                if let Some(adv) = advert.as_mut() {
+                if let Some((entity, adv)) = advertisers.first_mut() {
                     let (slot, node) = (adv.slot, adv.node_id());
                     match adv.plan_frame(Instant::now(), unix_now()) {
                         Ok((frame, ts)) => {
@@ -2094,7 +2201,9 @@ pub fn relay_run_view(
                                         );
                                     }
                                     adv.note_sent();
-                                    if let Some(book) = run.adv.as_mut() {
+                                    if let Some(book) =
+                                        run.adv.iter_mut().find(|b| b.id == entity.id)
+                                    {
                                         book.last_ts = ts;
                                         book.next_epoch = adv.next_epoch();
                                         book.sent = adv.sent();
@@ -2132,13 +2241,7 @@ pub fn relay_run_view(
             // On-demand advert: the identity rows move exactly as the scheduled
             // branch moves them. (A position frame is not part of "advert" —
             // `POST /api/advert` names the two identity airframes only.)
-            push_identity_with(
-                cfg,
-                shared,
-                nodeinfo.as_ref(),
-                advert.as_ref(),
-                position.as_ref(),
-            );
+            push_identity_with(cfg, shared, &nodeinfos, &advertisers, &positions);
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -2156,9 +2259,12 @@ pub fn relay_run_view(
         // `[mc_advertise]`: the scheduled signed advert, on the same TX path as
         // the companion socket's, so the duty budget and the "record our own
         // frame as seen" rule cannot drift between the two ways a frame leaves.
-        if advert.as_ref().is_some_and(|a| a.due(now)) {
+        // Every armed advert entity is checked; the first one due leaves on its
+        // own slot. One TX per loop iteration keeps the dwell and duty accounting
+        // honest — a second due entity fires on a later iteration.
+        if let Some(i) = advertisers.iter().position(|(_, a)| a.due(now)) {
             lbt_busy_since = None;
-            let adv = advert.as_mut().expect("checked by due()");
+            let (entity, adv) = &mut advertisers[i];
             let (slot, node) = (adv.slot, adv.node_id());
             // `plan_frame` can refuse to build a frame — our own signature not
             // verifying is an invariant violation, and putting it on the air
@@ -2177,7 +2283,7 @@ pub fn relay_run_view(
                                 extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
                             }
                             adv.note_sent();
-                            if let Some(book) = run.adv.as_mut() {
+                            if let Some(book) = run.adv.iter_mut().find(|b| b.id == entity.id) {
                                 book.last_ts = ts;
                                 book.next_epoch = adv.next_epoch();
                                 book.sent = adv.sent();
@@ -2194,13 +2300,13 @@ pub fn relay_run_view(
                             // did it — the schedule is not a retry loop), and
                             // then the loop stops touching the chip.
                             if check_link(&mut link, shared, &e) {
-                                if let Some(book) = run.adv.as_mut() {
+                                if let Some(book) = run.adv.iter_mut().find(|b| b.id == entity.id) {
                                     book.next_epoch = adv.next_epoch();
                                 }
                                 continue;
                             }
                             run.stats.tx_err += 1;
-                            if let Some(book) = run.adv.as_mut() {
+                            if let Some(book) = run.adv.iter_mut().find(|b| b.id == entity.id) {
                                 book.next_epoch = adv.next_epoch();
                             }
                             // The interval advances even on failure (plan_frame did
@@ -2216,7 +2322,7 @@ pub fn relay_run_view(
                 }
                 Err(e) => {
                     run.stats.tx_err += 1;
-                    if let Some(book) = run.adv.as_mut() {
+                    if let Some(book) = run.adv.iter_mut().find(|b| b.id == entity.id) {
                         book.next_epoch = adv.next_epoch();
                     }
                     let line = format!("  mc-adv-err {node}: {e}");
@@ -2232,13 +2338,7 @@ pub fn relay_run_view(
             // in the past while the log shows a real one (`emit_frame` proved
             // TxDone). It is the same view the boot line pushed, rebuilt from
             // the live schedule.
-            push_identity_with(
-                cfg,
-                shared,
-                nodeinfo.as_ref(),
-                advert.as_ref(),
-                position.as_ref(),
-            );
+            push_identity_with(cfg, shared, &nodeinfos, &advertisers, &positions);
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -2258,10 +2358,11 @@ pub fn relay_run_view(
         // sets the frequency and the LoRA parameters first, which is the only way
         // a frame issued between dwells reaches the air (fact 32). The schedule
         // advances whether or not the transmit worked: a radio that refuses to
-        // talk must not turn an identity into a TX retry loop.
-        if nodeinfo.as_ref().is_some_and(|ni| ni.due(now)) {
+        // talk must not turn an identity into a TX retry loop. Every armed
+        // nodeinfo entity is checked; the first one due leaves on its own slot.
+        if let Some(i) = nodeinfos.iter().position(|(_, ni)| ni.due(now)) {
             lbt_busy_since = None;
-            let ni = nodeinfo.as_mut().expect("checked by due()");
+            let (entity, ni) = &mut nodeinfos[i];
             let (slot, node) = (ni.slot, ni.node_id());
             match ni.plan_frame(now) {
                 Ok(plan) => {
@@ -2286,7 +2387,7 @@ pub fn relay_run_view(
                                 extend_wake(&mut wake_active_until, cfg.relay.wake_timeout_s);
                             }
                             ni.note_sent();
-                            if let Some(book) = run.ni.as_mut() {
+                            if let Some(book) = run.ni.iter_mut().find(|b| b.id == entity.id) {
                                 book.last_id = ni.last_id();
                                 book.next_epoch = ni.next_epoch();
                                 book.sent = ni.sent();
@@ -2304,13 +2405,13 @@ pub fn relay_run_view(
                             // did it), and then the loop stops touching the
                             // chip.
                             if check_link(&mut link, shared, &e) {
-                                if let Some(book) = run.ni.as_mut() {
+                                if let Some(book) = run.ni.iter_mut().find(|b| b.id == entity.id) {
                                     book.next_epoch = ni.next_epoch();
                                 }
                                 continue;
                             }
                             run.stats.tx_err += 1;
-                            if let Some(book) = run.ni.as_mut() {
+                            if let Some(book) = run.ni.iter_mut().find(|b| b.id == entity.id) {
                                 book.next_epoch = ni.next_epoch();
                             }
                             let line = format!("  nodeinfo-err {node}: {e}");
@@ -2323,7 +2424,7 @@ pub fn relay_run_view(
                 }
                 Err(e) => {
                     run.stats.tx_err += 1;
-                    if let Some(book) = run.ni.as_mut() {
+                    if let Some(book) = run.ni.iter_mut().find(|b| b.id == entity.id) {
                         book.next_epoch = ni.next_epoch();
                     }
                     let line = format!("  nodeinfo-err {node}: {e}");
@@ -2333,13 +2434,7 @@ pub fn relay_run_view(
                     }
                 }
             }
-            push_identity_with(
-                cfg,
-                shared,
-                nodeinfo.as_ref(),
-                advert.as_ref(),
-                position.as_ref(),
-            );
+            push_identity_with(cfg, shared, &nodeinfos, &advertisers, &positions);
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -2358,11 +2453,12 @@ pub fn relay_run_view(
         // settle-then-transmit shape as the two identity branches above, because
         // the reason is mechanical (fact 32): a frame issued out of the RX dwell
         // never leaves this chip, and only `emit_frame` does standby → frequency
-        // → parameters. `position` is `None` when the table is off, so this is a
-        // no-op on every run that never asked for one.
-        if position.as_ref().is_some_and(|p| p.due(now)) {
+        // → parameters. The list is empty when no position entity is armed, so
+        // this is a no-op on every run that never asked for one. Every armed
+        // position entity is checked; the first one due leaves on its own slot.
+        if let Some(i) = positions.iter().position(|(_, p)| p.due(now)) {
             lbt_busy_since = None;
-            let p = position.as_mut().expect("checked by due()");
+            let (entity, p) = &mut positions[i];
             let slot = p.slot;
             let slot_name = p.slot_name().to_string();
             match p.plan_frame(now, unix_now()) {
@@ -2395,7 +2491,8 @@ pub fn relay_run_view(
                             // that outlive the run, or `flush_state` writes a
                             // `sent` of 0 over a real transmit and the next
                             // restart re-sends an id a peer already dropped.
-                            if let Some(book) = run.pos_state.as_mut() {
+                            if let Some(book) = run.pos_state.iter_mut().find(|b| b.id == entity.id)
+                            {
                                 book.last_id = p.last_id();
                                 book.next_epoch = p.next_epoch();
                                 book.sent = p.sent();
@@ -2413,7 +2510,9 @@ pub fn relay_run_view(
                             // did it), and then the loop stops touching the
                             // chip.
                             if check_link(&mut link, shared, &e) {
-                                if let Some(book) = run.pos_state.as_mut() {
+                                if let Some(book) =
+                                    run.pos_state.iter_mut().find(|b| b.id == entity.id)
+                                {
                                     book.next_epoch = p.next_epoch();
                                 }
                                 continue;
@@ -2423,7 +2522,8 @@ pub fn relay_run_view(
                             // (`plan_frame` did it), so the interval is kept
                             // even though nothing went out — the same reason an
                             // advert does not retry forever.
-                            if let Some(book) = run.pos_state.as_mut() {
+                            if let Some(book) = run.pos_state.iter_mut().find(|b| b.id == entity.id)
+                            {
                                 book.next_epoch = p.next_epoch();
                             }
                             let line = format!("  position-err slot {slot_name}: {e}");
@@ -2436,7 +2536,7 @@ pub fn relay_run_view(
                 }
                 Err(e) => {
                     run.stats.tx_err += 1;
-                    if let Some(book) = run.pos_state.as_mut() {
+                    if let Some(book) = run.pos_state.iter_mut().find(|b| b.id == entity.id) {
                         book.next_epoch = p.next_epoch();
                     }
                     let line = format!("  position-err slot {slot_name}: {e}");
@@ -2446,13 +2546,7 @@ pub fn relay_run_view(
                     }
                 }
             }
-            push_identity_with(
-                cfg,
-                shared,
-                nodeinfo.as_ref(),
-                advert.as_ref(),
-                position.as_ref(),
-            );
+            push_identity_with(cfg, shared, &nodeinfos, &advertisers, &positions);
             rx_armed = arm_after_tx(&mut radio);
             if rx_armed {
                 rx_armed_at = Instant::now();
@@ -3556,7 +3650,11 @@ pub fn relay_run_view(
                         handle_rx(
                             RxEv {
                                 cfg,
-                                ni: nodeinfo.as_mut(),
+                                // The primary nodeinfo signs a `want_response`
+                                // reply (gap 26): the first armed entity, the
+                                // same identity `run.my_id` and `run.ni_ident`
+                                // carry.
+                                ni: nodeinfos.first_mut().map(|(_, ni)| ni),
                                 monitor,
                                 keys: &mt_keys,
                                 mc_chans: &mc_chans,
@@ -3771,24 +3869,38 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
 fn push_identity_with(
     cfg: &Config,
     shared: Option<&server::Shared>,
-    nodeinfo: Option<&crate::nodeinfo::NodeInfo>,
-    advert: Option<&crate::advertise::Advertiser>,
-    position: Option<&crate::position::Position>,
+    nodeinfos: &[(IdentityEntity, crate::nodeinfo::NodeInfo)],
+    adverts: &[(IdentityEntity, crate::advertise::Advertiser)],
+    positions: &[(IdentityEntity, crate::position::Position)],
 ) {
     let Some(s) = shared else { return };
     let plan = cfg.scan_plan();
     let slot_name = |i: usize| plan.get(i).map(|s| s.name.clone());
+    // The derived primaries are the FIRST **armed** entity of each kind: the
+    // first declared `[[identities]]` row (else the legacy table's implicit
+    // entity) that resolved to a slot. A legacy file has exactly one per kind,
+    // so it answers exactly the ids it always did.
+    let ni_primary = nodeinfos.first();
+    let mc_primary = adverts.first();
+    let ni_id = ni_primary
+        .map(|(e, _)| e.id.clone())
+        .unwrap_or_else(|| "nodeinfo".to_string());
+    let mc_id = mc_primary
+        .map(|(e, _)| e.id.clone())
+        .unwrap_or_else(|| "mc_advertise".to_string());
 
-    let mt = match nodeinfo {
-        Some(ni) => {
+    let mt = match ni_primary {
+        Some((entity, ni)) => {
             let (long, short) = ni.names();
             server::IdentitySide {
-                enabled: cfg.nodeinfo.enabled,
+                enabled: entity.enabled,
                 armed: true,
+                id: Some(ni_id.clone()),
+                kind: Some("nodeinfo".to_string()),
                 node_id: Some(ni.node_id()),
                 name: Some(long.to_string()),
                 short_name: Some(short.to_string()),
-                interval_s: cfg.nodeinfo.interval_s,
+                interval_s: entity.interval_s,
                 sent: ni.sent(),
                 last_epoch: ni.last_epoch(),
                 next_epoch: Some(ni.next_epoch()),
@@ -3814,6 +3926,8 @@ fn push_identity_with(
         None => server::IdentitySide {
             enabled: cfg.nodeinfo.enabled,
             armed: false,
+            id: Some(ni_id.clone()),
+            kind: Some("nodeinfo".to_string()),
             node_id: None,
             name: Some(cfg.nodeinfo.long_name_for(cfg)),
             short_name: Some(cfg.nodeinfo.short_name_for(cfg)),
@@ -3839,16 +3953,18 @@ fn push_identity_with(
         },
     };
 
-    let mc = match advert {
-        Some(adv) => server::IdentitySide {
-            enabled: cfg.mc_advertise.enabled,
+    let mc = match mc_primary {
+        Some((entity, adv)) => server::IdentitySide {
+            enabled: entity.enabled,
             armed: true,
+            id: Some(mc_id.clone()),
+            kind: Some("mc_advertise".to_string()),
             node_id: Some(adv.node_id()),
-            name: cfg.mc_advertise.name.clone(),
+            name: entity.name.clone(),
             // MeshCore adverts have no short name: the field stays absent
             // rather than holding a truncation the protocol never sends.
             short_name: None,
-            interval_s: cfg.mc_advertise.interval_s,
+            interval_s: entity.interval_s,
             sent: adv.sent(),
             last_epoch: adv.last_epoch(),
             next_epoch: Some(adv.next_epoch()),
@@ -3863,12 +3979,9 @@ fn push_identity_with(
                 }
                 .into(),
             ),
-            key: Some(
-                cfg.mc_advertise
-                    .key_path(cfg.state.path.as_deref())
-                    .display()
-                    .to_string(),
-            ),
+            key: entity
+                .key_path(cfg.state.path.as_deref())
+                .map(|p| p.display().to_string()),
             // An advert is not channel-encrypted, so there is no channel row;
             // the key is on air. `Mesh::onRecvPacket` reads `pubkey | ts | sig |
             // data` (`Mesh.cpp:404`), so every peer already holds these bytes and
@@ -3881,6 +3994,8 @@ fn push_identity_with(
         None => server::IdentitySide {
             enabled: cfg.mc_advertise.enabled,
             armed: false,
+            id: Some(mc_id.clone()),
+            kind: Some("mc_advertise".to_string()),
             node_id: None,
             name: cfg.mc_advertise.name.clone(),
             short_name: None,
@@ -3911,8 +4026,8 @@ fn push_identity_with(
     // so it rides the same view as a third, optional row: `None` on every run
     // with no `[position]` table, which is the default and the shape a page
     // reads as "not configured" rather than "unknown".
-    let pos = position.map(|p| server::PositionSide {
-        enabled: cfg.position.enabled,
+    let pos = positions.first().map(|(entity, p)| server::PositionSide {
+        enabled: entity.enabled,
         armed: true,
         lat: Some(f64::from(p.lat_i) / 1e7),
         lon: Some(f64::from(p.lon_i) / 1e7),
@@ -3920,7 +4035,7 @@ fn push_identity_with(
         lon_i: Some(p.lon_i),
         alt_m: p.alt_m,
         precision_bits: p.precision_bits,
-        interval_s: cfg.position.effective_interval_s(),
+        interval_s: entity.effective_interval_s(),
         sent: Some(p.sent()),
         last_epoch: p.last_epoch(),
         next_epoch: Some(p.next_epoch()),
@@ -3936,10 +4051,67 @@ fn push_identity_with(
         }),
         note: None,
     });
+    // `items`: the derived primaries plus every **additional armed** advert /
+    // nodeinfo entity, each carrying its own real schedule (sent / next_epoch /
+    // last_epoch / slot) — the scan loop schedules every armed entity, so an
+    // extra one is no longer "configured-but-not-yet-transmitting". The fixed
+    // position is not repeated here — it has its own `position` field, which
+    // carries coordinates `IdentitySide` does not. An entity that is enabled but
+    // dormant (no slot) has no scheduler and so does not ride in `items`; the
+    // primaries above still describe their kind, armed or not.
+    let mut items = vec![mt.clone(), mc.clone()];
+    for (entity, ni) in nodeinfos.iter().skip(1) {
+        let (long, short) = ni.names();
+        items.push(server::IdentitySide {
+            enabled: entity.enabled,
+            armed: true,
+            id: Some(entity.id.clone()),
+            kind: Some("nodeinfo".to_string()),
+            node_id: Some(ni.node_id()),
+            name: Some(long.to_string()),
+            short_name: Some(short.to_string()),
+            interval_s: entity.interval_s,
+            sent: ni.sent(),
+            last_epoch: ni.last_epoch(),
+            next_epoch: Some(ni.next_epoch()),
+            slot: slot_name(ni.slot),
+            role: Some(ni.role()),
+            slot_source: Some(extra_slot_source(&plan, &entity.id).into()),
+            key: Some(ni.key_path().display().to_string()),
+            channel: Some(ni.channel_name().to_string()),
+            channel_hash: Some(ni.channel_hash()),
+            public_key: Some(hex(&ni.public_key())),
+        });
+    }
+    for (entity, adv) in adverts.iter().skip(1) {
+        items.push(server::IdentitySide {
+            enabled: entity.enabled,
+            armed: true,
+            id: Some(entity.id.clone()),
+            kind: Some("mc_advertise".to_string()),
+            node_id: Some(adv.node_id()),
+            name: entity.name.clone(),
+            short_name: None,
+            interval_s: entity.interval_s,
+            sent: adv.sent(),
+            last_epoch: adv.last_epoch(),
+            next_epoch: Some(adv.next_epoch()),
+            slot: slot_name(adv.slot),
+            role: None,
+            slot_source: Some(extra_slot_source(&plan, &entity.id).into()),
+            key: entity
+                .key_path(cfg.state.path.as_deref())
+                .map(|p| p.display().to_string()),
+            channel: None,
+            channel_hash: None,
+            public_key: Some(hex(&adv.pubkey())),
+        });
+    }
     let mut view = server::IdentityView {
         meshtastic: mt,
         meshcore: mc,
         position: pos,
+        items,
     };
     // Preserve the previous position row when this call does not carry one (the
     // nodeinfo/advert pushes at startup), so a `push_identity` from those paths
@@ -3955,21 +4127,49 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `slot_source` for an **additional** armed entity: `"slot"` when a slot in the
+/// plan explicitly carries this entity's `id` (a slot-owning file's assignment),
+/// else `"plan"` — the kind's default egress. Same meaning as the `slot_source`
+/// the derived primaries carry, resolved per entity instead of per legacy table.
+fn extra_slot_source(plan: &[&Slot], id: &str) -> &'static str {
+    if plan.iter().any(|s| s.identity.as_deref() == Some(id)) {
+        "slot"
+    } else {
+        "plan"
+    }
+}
+
 fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
     let Some(path) = &cfg.state.path else {
         return;
     };
+    // Per-entity rows for the many-identity shape: one row per armed entity,
+    // keyed by its `id` — the books on `Run` already carry them, so they are
+    // written verbatim. The legacy `advert`/`nodeinfo`/`position` fields below
+    // stay written from the **primary** entity's book (the first entity of each
+    // kind), so an old file loads and a new one round-trips both shapes.
+    let identities: Vec<crate::state::IdentityState> = run
+        .adv
+        .iter()
+        .chain(run.ni.iter())
+        .chain(run.pos_state.iter())
+        .cloned()
+        .collect();
     let st = crate::state::StateFile {
         seen: run.seen.snapshot(),
         log: shared.map(|s| s.log_snapshot(100)).unwrap_or_default(),
         neighbours: run.neighbours.snapshot(),
         store: run.neighbours.state(),
-        advert: run.adv.as_ref().map(|a| crate::state::AdvertState {
+        // The legacy singleton fields describe the **primary** entity — the
+        // first armed one, which is the first book (the books ride the
+        // scheduler lists in order). For a legacy file that book's `id` *is*
+        // the kind string, so this is exactly the row the old fields carried.
+        advert: run.adv.first().map(|a| crate::state::AdvertState {
             last_ts: a.last_ts,
             next_epoch: a.next_epoch,
             sent: a.sent,
         }),
-        nodeinfo: run.ni.as_ref().map(|n| crate::state::NodeInfoState {
+        nodeinfo: run.ni.first().map(|n| crate::state::NodeInfoState {
             sent: n.sent,
             last_id: n.last_id,
             next_epoch: n.next_epoch,
@@ -3978,13 +4178,14 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
             // "unknown" for the rest of the run.
             last_epoch: n.last_epoch,
         }),
-        position: run.pos_state.map(|p| crate::state::PositionState {
+        position: run.pos_state.first().map(|p| crate::state::PositionState {
             sent: p.sent,
             last_id: p.last_id,
             next_epoch: p.next_epoch,
             last_epoch: p.last_epoch,
         }),
         survey: shared.map(|s| s.survey_view().rows),
+        identities,
     };
     if let Err(e) = crate::state::save(path, &st) {
         eprintln!("state save failed: {e}");
@@ -5767,7 +5968,10 @@ fn mc_discover_reply(
     if let Err(why) = rr_meshcore::should_answer_discover(
         &req,
         rr_meshcore::relay::ADV_TYPE_REPEATER,
-        run.adv.map_or(0, |a| a.last_ts),
+        // The primary advert's timestamp — the same identity `run.adv_pubkey`
+        // answers with, so a requester compares against the advert we would
+        // actually send. The first book is the first armed entity.
+        run.adv.first().map_or(0, |a| a.last_ts),
     ) {
         emit(sink, "tx-mc", format!("    mc discover skip: {why:?}"));
         return false;
@@ -7633,32 +7837,58 @@ fn survey_restore(cfg: &Config, run: &mut Run, shared: &server::Shared) {
     } else {
         run.neighbours.restore(&st.store, unix);
     }
-    if let Some(a) = &st.advert {
-        run.adv = Some(AdvBook {
-            last_ts: a.last_ts,
-            next_epoch: a.next_epoch,
-            sent: a.sent,
-        });
-    }
-    if let Some(n) = &st.nodeinfo {
-        run.ni = Some(NiBook {
-            last_id: n.last_id,
-            next_epoch: n.next_epoch,
-            sent: n.sent,
-            last_epoch: n.last_epoch,
-        });
-    }
-    // All three schedules, not the two: a survey writes the file it read, so a
-    // position book it failed to load would be flushed as `position: null` — the
-    // operator's `last_id` (a packet id a peer dedups) silently dropped by a run
-    // that never sent a position at all.
-    if let Some(p) = st.position {
-        run.pos_state = Some(PosBook {
-            last_id: p.last_id,
-            next_epoch: p.next_epoch,
-            sent: p.sent,
-            last_epoch: p.last_epoch,
-        });
+    // The survey transmits nothing, so its only job with the identity books is
+    // to round-trip them: `flush_state` writes what the run holds, so a survey
+    // that loaded nothing would flush `null` over the operator's schedules — the
+    // `last_id` (a packet id a peer dedups) and the advert timestamp would be
+    // silently dropped by a run that never sent a frame at all. The per-id
+    // `identities` rows are the current shape; a file from before they existed
+    // carries only the legacy singleton fields, which become one book each (the
+    // implicit entity, whose `id` is the kind string — the same shape a relay
+    // run's `flush_state` would write).
+    if st.identities.is_empty() {
+        if let Some(a) = &st.advert {
+            run.adv.push(crate::state::IdentityState {
+                id: "mc_advertise".into(),
+                kind: "mc_advertise".into(),
+                last_ts: a.last_ts,
+                last_id: 0,
+                next_epoch: a.next_epoch,
+                sent: a.sent,
+                last_epoch: None,
+            });
+        }
+        if let Some(n) = &st.nodeinfo {
+            run.ni.push(crate::state::IdentityState {
+                id: "nodeinfo".into(),
+                kind: "nodeinfo".into(),
+                last_ts: 0,
+                last_id: n.last_id,
+                next_epoch: n.next_epoch,
+                sent: n.sent,
+                last_epoch: n.last_epoch,
+            });
+        }
+        if let Some(p) = &st.position {
+            run.pos_state.push(crate::state::IdentityState {
+                id: "position".into(),
+                kind: "position".into(),
+                last_ts: 0,
+                last_id: p.last_id,
+                next_epoch: p.next_epoch,
+                sent: p.sent,
+                last_epoch: p.last_epoch,
+            });
+        }
+    } else {
+        for row in st.identities {
+            match row.kind.as_str() {
+                "mc_advertise" => run.adv.push(row),
+                "nodeinfo" => run.ni.push(row),
+                "position" => run.pos_state.push(row),
+                _ => {}
+            }
+        }
     }
     let events = st.log.len();
     shared.restore_log(st.log);

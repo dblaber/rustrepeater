@@ -356,6 +356,39 @@ export interface PositionFileView {
   meshcore_note: string;
 }
 
+/** One **named identity entity** a slot can carry. The config can declare many
+ * (`[[identities]]`); legacy `[mc_advertise]`/`[nodeinfo]`/`[position]` tables
+ * merge in as the implicit ids `"mc_advertise"`/`"nodeinfo"`/`"position"`. A
+ * slot references one by `id`; `slot` here is the resolved carrier, read-only. */
+export interface IdentityEntity {
+  id: string;
+  kind: "mc_advertise" | "nodeinfo" | "position";
+  enabled: boolean;
+  // mc_advertise
+  name?: string | null;
+  /** MeshCore advert type (`repeater`|`chat`); served as `type` on the wire. */
+  adv_type?: string;
+  // nodeinfo
+  long_name?: string | null;
+  short_name?: string | null;
+  name_from_device?: boolean;
+  // position (singleton)
+  lat?: number | null;
+  lon?: number | null;
+  alt_m?: number | null;
+  precision_bits?: number;
+  effective_interval_s?: number;
+  interval_floor_s?: number;
+  // shared
+  key: string | null;
+  interval_s: number;
+  interval_min_s?: number;
+  interval_route_min_s?: number;
+  interval_max_s?: number;
+  interval_default_s?: number;
+  slot?: string | null;
+}
+
 export interface Effective {
   device: { name: string; node_id: string | null };
   radios: string[];
@@ -418,6 +451,10 @@ export interface Effective {
   mc_advertise_file?: McAdvertiseView | null;
   nodeinfo_file?: NodeInfoView | null;
   position_file?: PositionFileView | null;
+  /** The named identity entities the file declares (legacy tables included as
+   * their implicit ids). This is what the editor reads; the three singleton
+   * keys above stay for older clients. */
+  identities?: IdentityEntity[] | null;
   bridge: {
     enabled: boolean;
     mt_shift: boolean;
@@ -977,13 +1014,20 @@ export interface SlotDraft {
    * Omit it to keep a legacy file's table-owned assignment; `[]` is an explicit
    * “carries none” in a file that already assigns identities on slots. */
   identities?: string[];
+  /** The named identity entity id this slot carries (the new model). A slot
+   * references one `[[identities]]` id; `identities` is the legacy kind list. */
+  identity?: string;
 }
 
-/** One identity kind a slot picker may carry. */
+/** One identity a slot picker may select: a named entity. `value` is the id
+ * (kept so older readers still work); `kind`/`enabled` describe it. */
 export interface IdentityOption {
+  id: string;
   value: string;
+  kind: string;
   label: string;
   protocol: string;
+  enabled: boolean;
 }
 
 /** The derived values a file cannot state: what the slot would arm with. */
@@ -1021,6 +1065,9 @@ export interface SlotView {
   /** Identity kinds this slot carries right now (explicit list, or the legacy
    * assignment it inherited). Never null; an empty array is “none”. */
   identities: string[];
+  /** The entity id this slot carries (explicit `identity`, else the first
+   * inherited kind). Null when the slot carries no identity. */
+  identity?: string | null;
   draft: SlotDraft;
   effective: SlotEffective;
 }
@@ -1522,6 +1569,51 @@ export async function postNodeInfoWrite(body: NodeInfoWrite): Promise<NodeInfoWr
     { method: "POST", body: JSON.stringify(body) },
   );
   return unwrap(parsed) as NodeInfoWriteResult;
+}
+
+/** The body of `POST /api/config/identities` — the CRUD route over the named
+ * identity entities a slot can carry. `action` defaults to `set`. */
+export interface IdentityEntityWrite {
+  action?: "add" | "set" | "enable" | "disable" | "remove";
+  id?: string;
+  kind?: "mc_advertise" | "nodeinfo";
+  enabled?: boolean;
+  name?: string;
+  adv_type?: string;
+  long_name?: string;
+  short_name?: string;
+  key?: string;
+  interval_s?: number;
+  lat?: number;
+  lon?: number;
+  alt_m?: number;
+  precision_bits?: number;
+}
+
+export interface IdentityEntityWriteResult {
+  action: string;
+  written: string | null;
+  backup: string | null;
+  changed: boolean;
+  restart_required: boolean;
+  matches_running: boolean | null;
+  new_toml: string;
+  diff: string;
+  warnings: string[];
+  note: string | null;
+  entity?: IdentityEntity | null;
+  removed?: { id: string } | null;
+}
+
+/** One identity-entity write (add/set/enable/disable/remove). */
+export async function postIdentityWrite(
+  body: IdentityEntityWrite,
+): Promise<IdentityEntityWriteResult> {
+  const parsed = await raw(
+    "/api/config/identities",
+    { method: "POST", body: JSON.stringify(body) },
+  );
+  return unwrap(parsed) as IdentityEntityWriteResult;
 }
 
 /**

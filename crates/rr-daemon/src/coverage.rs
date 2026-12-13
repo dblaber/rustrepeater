@@ -126,6 +126,7 @@ mod tests {
             duty_pct: None,
             role: None,
             identities: None,
+            identity: None,
         }
     }
 

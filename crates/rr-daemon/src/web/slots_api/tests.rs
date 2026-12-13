@@ -220,6 +220,7 @@ fn an_added_a_removed_and_an_edited_slot_all_show_up_in_the_diff() {
         duty_pct: Some(2),
         role: None,
         identities: None,
+        identity: None,
     };
     drafts.push(added);
 
@@ -843,11 +844,8 @@ async fn sending_the_plans_own_drafts_back_changes_nothing_at_all() {
         "nothing moved, so no run has to change"
     );
     assert!(
-        v["data"]["note"]
-            .as_str()
-            .unwrap()
-            .contains("already describes"),
-        "the answer must say why there is nothing to do: {}",
+        v["data"]["note"].as_str().unwrap().contains("no change"),
+        "the answer must say there is nothing to do: {}",
         v["data"]["note"]
     );
     assert_eq!(
@@ -1052,6 +1050,7 @@ sf = 12
         duty_pct: Some(7),
         role: None,
         identities: None,
+        identity: None,
     }];
 
     let new = rewrite_slots(text, &drafts).expect("rewrite");

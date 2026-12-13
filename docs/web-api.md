@@ -2215,7 +2215,7 @@ scan plan as drafts and applies them through two calls.
   arbitrary pasted TOML; the slot plan no longer needs it. The UI shows the diff
   before the write and drops the draft afterwards, because the file on disk is now
   the draft. A write answers `restart to apply` and a plan that did not move
-  answers `the file already describes this plan`; the running loop keeps the plan
+  answers `no change`; the running loop keeps the plan
   it armed with until a restart, which is what `restart_required` and
   `matches_running` answer — nothing here retunes a live radio.
 * **Start from.** The page opens with one button per `GET

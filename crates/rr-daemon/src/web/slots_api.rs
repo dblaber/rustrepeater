@@ -45,9 +45,7 @@ use std::sync::Arc;
 
 use super::config_api::{check, summary, write_toml};
 use super::Api;
-use crate::config::{
-    identity_label, identity_protocol, Config, Slot, DWELL_FRAME_BYTES, IDENTITY_CHOICES,
-};
+use crate::config::{identity_label, identity_protocol, Config, Slot, DWELL_FRAME_BYTES};
 
 /// The airframes a slot can speak — the two `Config::validate` accepts.
 const PROTOCOLS: [&str; 2] = ["meshtastic", "meshcore"];
@@ -57,15 +55,41 @@ const PROTOCOLS: [&str; 2] = ["meshtastic", "meshcore"];
 /// `Slot::ldro()` implements exactly these three, and `off` is the way to say it.
 const LDRO: [&str; 3] = ["auto", "on", "off"];
 
-/// The identity kinds a slot picker may offer: kind, label and the airframe
-/// that has to carry it. The picker is server-driven so the UI never copies a
-/// list the validator enforces separately.
-fn identity_options() -> Value {
+/// The identity entities a slot picker may offer, derived from the file so the
+/// UI never copies a list the validator enforces separately. Each row carries
+/// the entity `id` (what a slot references), its `kind`, a human `label` (the
+/// entity's name falling back to the kind label), the airframe that has to
+/// carry it, and whether it is enabled.
+fn identity_options(cfg: &Config) -> Value {
     Value::Array(
-        IDENTITY_CHOICES
+        cfg.identity_entities()
             .iter()
-            .map(|(value, label, protocol)| {
-                json!({"value": value, "label": label, "protocol": protocol})
+            .map(|e| {
+                let label = match e.kind.as_str() {
+                    "mc_advertise" => e.name.clone().unwrap_or_else(|| {
+                        identity_label("mc_advertise")
+                            .unwrap_or("MeshCore advert")
+                            .to_string()
+                    }),
+                    "nodeinfo" => e
+                        .long_name
+                        .clone()
+                        .or_else(|| e.short_name.clone())
+                        .unwrap_or_else(|| {
+                            identity_label("nodeinfo")
+                                .unwrap_or("Meshtastic nodeinfo")
+                                .to_string()
+                        }),
+                    _ => identity_label(&e.kind).unwrap_or(&e.kind).to_string(),
+                };
+                json!({
+                    "id": e.id,
+                    "value": e.id,
+                    "kind": e.kind,
+                    "label": label,
+                    "protocol": identity_protocol(&e.kind).unwrap_or(""),
+                    "enabled": e.enabled,
+                })
             })
             .collect(),
     )
@@ -104,6 +128,9 @@ pub struct SlotDraft {
     /// save takes ownership of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identities: Option<Vec<String>>,
+    /// The named identity entity id this slot carries (`[[identities]]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 impl From<&Slot> for SlotDraft {
@@ -123,6 +150,7 @@ impl From<&Slot> for SlotDraft {
             duty_pct: s.duty_pct,
             role: s.role.clone(),
             identities: s.identities.clone(),
+            identity: s.identity.clone(),
         }
     }
 }
@@ -148,6 +176,7 @@ impl From<&SlotDraft> for Slot {
             duty_pct: d.duty_pct,
             role: d.role.clone(),
             identities: d.identities.clone(),
+            identity: d.identity.clone(),
         }
     }
 }
@@ -304,7 +333,7 @@ pub async fn get_slots(State(api): State<Arc<Api>>, Query(q): Query<SlotsQ>) -> 
         "frame_bytes": DWELL_FRAME_BYTES,
         "cycle_ms": cycle_ms,
         "slots": slot_view(&plan, Some(&cfg)),
-        "identity_options": identity_options(),
+        "identity_options": identity_options(&cfg),
         "starters": starters,
         "starter_notes": starter_notes,
         "effective": summary(&cfg),
@@ -419,7 +448,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 "matches_running": matches,
                 "warnings": warnings,
                 "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-                "note": "the file already describes this plan",
+                "note": "no change",
             }})),
         )
             .into_response();
@@ -536,46 +565,44 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
                 ));
             }
         }
-        if let Some(kinds) = &d.identities {
-            let mut carried: Vec<&str> = Vec::new();
-            for kind in kinds {
-                let Some(proto) = identity_protocol(kind) else {
-                    return Some(format!(
-                        "slot {:?}: identity {:?} is not one of {}",
-                        d.name,
-                        kind,
-                        IDENTITY_CHOICES
-                            .iter()
-                            .map(|(k, _, _)| *k)
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    ));
-                };
+        // Identity values (entity ids, or legacy kinds) are resolved and
+        // airframe-checked by `Config::validate`; this draft pass only keeps the
+        // one-carrier-per-entity rule the picker enforces.
+        let mut values: Vec<&str> = Vec::new();
+        if let Some(list) = &d.identities {
+            values.extend(list.iter().map(|s| s.as_str()));
+        }
+        if let Some(one) = &d.identity {
+            values.push(one.as_str());
+        }
+        for value in values.clone() {
+            // A bare kind must match the slot's air; a declared entity id is
+            // resolved (and airframe-checked) by `Config::validate`.
+            if let Some(proto) = identity_protocol(value) {
                 if proto != d.protocol {
                     return Some(format!(
                         "slot {:?} is {} air, but the {} identity leaves on {} air",
                         d.name,
                         d.protocol,
-                        identity_label(kind).unwrap_or(kind),
+                        identity_label(value).unwrap_or(value),
                         proto
                     ));
                 }
-                if carried.contains(&kind.as_str()) {
-                    return Some(format!(
-                        "slot {:?}: identity {kind:?} is listed twice",
-                        d.name
-                    ));
-                }
-                carried.push(kind.as_str());
-                if let Some((prev, _)) = carried_kinds.iter().find(|(k, _)| *k == kind.as_str()) {
-                    return Some(format!(
-                        "identity {kind:?} is carried by slot {prev:?} and slot {:?}: one \
-                         identity kind leaves from one slot",
-                        d.name
-                    ));
-                }
-                carried_kinds.push((kind.as_str(), d.name.as_str()));
             }
+            if values.iter().filter(|v| **v == value).count() > 1 {
+                return Some(format!(
+                    "slot {:?}: identity {value:?} is listed twice",
+                    d.name
+                ));
+            }
+            if let Some((prev, _)) = carried_kinds.iter().find(|(k, _)| *k == value) {
+                return Some(format!(
+                    "identity {value:?} is carried by slot {prev:?} and slot {:?}: one \
+                     identity leaves from one slot",
+                    d.name
+                ));
+            }
+            carried_kinds.push((value, d.name.as_str()));
         }
         if d.freq_hz == 0 {
             return Some(format!("slot {:?}: freq_hz must not be 0", d.name));
@@ -663,6 +690,15 @@ pub(crate) fn slot_view(slots: &[&Slot], cfg: Option<&Config>) -> Vec<Value> {
                 "name": s.name,
                 "protocol": s.protocol,
                 "identities": identities,
+                // The entity id this slot carries: the explicit `identity` when
+                // the file sets one, else the first inherited kind (which is the
+                // implicit entity's id for a legacy table). Null when none.
+                "identity": s
+                    .identity
+                    .clone()
+                    .or_else(|| identities.first().cloned())
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
                 "draft": draft,
                 "freq_hz": s.freq_hz,
                 "sf": s.sf,
@@ -1088,6 +1124,13 @@ pub(crate) fn render_slot_keys(
             .and_then(|s| s.identities.as_ref())
             .is_some_and(|old| old == v);
         out.push_str(&kept("identities", same, canonical));
+    }
+    if let Some(v) = &d.identity {
+        out.push_str(&kept(
+            "identity",
+            prev.and_then(|s| s.identity.as_deref()) == Some(v.as_str()),
+            quoted(v),
+        ));
     }
 }
 

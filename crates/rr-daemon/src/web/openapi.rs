@@ -754,6 +754,46 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}}),
         ),
         (
+            "/api/config/identities",
+            json!({"post": {
+            "summary": "Create, edit, enable/disable or remove a named identity entity",
+            "description": "An identity entity is a row of `[[identities]]` (`id`, `kind`, `enabled`, `interval_s`, `key`, and the kind's fields); a slot references one by `id`. Legacy `[mc_advertise]`/`[nodeinfo]`/`[position]` tables merge in as implicit entities whose id is the kind string, so `set`/`enable`/`disable`/`remove` edit the singleton block in place and `add` appends a declared row. Same write path and gate as the two broadcast routes: file-on-disk base, `Config::validate` referee, one `write_toml` path, a refusal carries `new_toml` + `diff`, `restart_required` always, and no secret crosses (the `key` is a path). Removing an entity leaves its carrier **dormant, not invalid**.",
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "set", "enable", "disable", "remove"], "default": "set"},
+                    "id": {"type": "string", "description": "The entity id. Required except for `add`, which derives one when absent."},
+                    "kind": {"type": "string", "enum": ["mc_advertise", "nodeinfo"], "description": "`add` only: the entity's airframe (position is a singleton, not addable)."},
+                    "enabled": {"type": "boolean"},
+                    "name": {"type": "string", "description": "MeshCore advert name."},
+                    "adv_type": {"type": "string", "enum": ["repeater", "chat"], "description": "MeshCore advert type; served as `type` on the wire."},
+                    "long_name": {"type": "string", "description": "Meshtastic `User.long_name`."},
+                    "short_name": {"type": "string", "description": "Meshtastic `User.short_name`."},
+                    "key": {"type": "string", "description": "Path to the identity seed (a path, never a key)."},
+                    "interval_s": {"type": "integer", "minimum": 60},
+                    "lat": {"type": "number"}, "lon": {"type": "number"},
+                    "alt_m": {"type": "integer"}, "precision_bits": {"type": "integer"}
+                }
+            }}}},
+            "responses": {
+                "200": ok(json!({"type": "object", "properties": {
+                    "written": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "backup": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "changed": {"type": "boolean"},
+                    "restart_required": {"type": "boolean"},
+                    "matches_running": {"type": ["boolean", "null"]},
+                    "new_toml": {"type": "string"},
+                    "diff": {"type": "string"},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string"},
+                    "entity": {"anyOf": [{"type": "object"}, {"type": "null"}], "description": "The entity as the file will arm it, or null after a remove."},
+                    "removed": {"anyOf": [{"type": "object"}, {"type": "null"}]}
+                }})),
+                "400": {"description": "An unknown action, a bad kind, a missing id, or a candidate `Config::validate` refuses", "content": {"application/json": {"schema": error}}},
+                "409": {"description": "No config file to write, the file no longer parses, an id that does not exist, or a duplicate id on `add`", "content": {"application/json": {"schema": error}}}
+            }}}),
+        ),
+        (
             "/api/advert",
             json!({"post": {
             "summary": "Send an identity advert now instead of on its timer",

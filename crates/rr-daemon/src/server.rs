@@ -1822,6 +1822,16 @@ pub struct IdentityView {
     /// in the Gulf of Guinea.
     #[serde(default)]
     pub position: Option<PositionSide>,
+    /// Every identity entity this run knows, in declaration order — the
+    /// **many-identity** shape. The `meshtastic` and `meshcore` fields above are
+    /// the derived primaries (the first `nodeinfo` / `mc_advertise` entity);
+    /// each row in `items` carries its `id` and `kind` so a page can list every
+    /// advert and nodeinfo. The fixed position stays in the dedicated
+    /// `position` field, which carries coordinates `IdentitySide` does not. For
+    /// a legacy file `items` holds exactly the two primaries (each implicit
+    /// entity's `id` is the kind string), so the two views cannot disagree.
+    #[serde(default)]
+    pub items: Vec<IdentitySide>,
 }
 
 /// The **fixed position** this run publishes, in the units a page plots in.
@@ -1887,6 +1897,15 @@ pub struct IdentitySide {
     /// Armed for this run: `false` with `enabled` true means a monitor run (no
     /// TX), or a fabric radio whose slot belongs to another radio.
     pub armed: bool,
+    /// The `[[identities]]` entity `id` this row describes. `None` for a view
+    /// built before the many-identity shape existed; the derived primaries and
+    /// the implicit legacy entities carry the kind string (`"nodeinfo"`, …).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The entity `kind` (`mc_advertise` / `nodeinfo` / `position`). `None`
+    /// where the kind is not known.
+    #[serde(default)]
+    pub kind: Option<String>,
     pub node_id: Option<String>,
     pub name: Option<String>,
     pub short_name: Option<String>,

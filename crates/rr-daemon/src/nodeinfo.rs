@@ -38,7 +38,7 @@ use rand_core::RngCore as _;
 use rr_meshtastic::identity::{self, Identity, UserProfile};
 use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
 
-use crate::config::Config;
+use crate::config::{Config, IdentityEntity};
 use crate::state::NodeInfoState;
 
 /// How long a run settles before it first identifies itself. Longer than
@@ -123,15 +123,22 @@ pub struct NodeInfo {
     now_epoch: u64,
 }
 
-/// The node number an **existing** `[nodeinfo]` key implies, without creating
-/// one. `Mqtt::gateway_id` needs a gateway identity for the firmware uplink
-/// topic, and a publisher thread must not be the thing that writes a private
-/// key on a run that only meant to listen (the scan loop owns key creation).
+/// The node number an **existing** nodeinfo identity key implies, without
+/// creating one. `Mqtt::gateway_id` needs a gateway identity for the firmware
+/// uplink topic, and a publisher thread must not be the thing that writes a
+/// private key on a run that only meant to listen (the scan loop owns key
+/// creation).
+///
+/// This resolves from the **first** nodeinfo entity: the first declared
+/// `[[identities]]` row of kind `nodeinfo`, else the legacy `[nodeinfo]` table's
+/// implicit entity. For a legacy file that is exactly the old behaviour (the
+/// implicit entity's key path equals `[nodeinfo] key_path`).
 pub fn existing_node_num(cfg: &Config) -> Option<u32> {
-    if !cfg.nodeinfo.enabled {
+    let entity = cfg.first_identity_entity("nodeinfo")?;
+    if !entity.enabled {
         return None;
     }
-    let path = cfg.nodeinfo.key_path(cfg.state.path.as_deref());
+    let path = entity.key_path(cfg.state.path.as_deref())?;
     let text = std::fs::read_to_string(path).ok()?;
     let secret = identity::parse_secret_text(&text)?;
     Some(Identity::from_secret(secret).node_num())
@@ -144,13 +151,34 @@ impl NodeInfo {
     /// belongs to another radio. Errors are real mistakes — an unusable key file,
     /// no channel to encrypt to — never a silent non-broadcast: an operator who
     /// asked to be visible must learn that they are not.
+    ///
+    /// The legacy entry point: it builds the implicit `nodeinfo` entity (whose
+    /// fields mirror `[nodeinfo]` exactly) and delegates to
+    /// [`NodeInfo::from_entity`], so a file with no `[[identities]]` rows behaves
+    /// byte-for-byte as it did before the many-identity shape existed.
+    #[allow(dead_code)]
     pub fn from_config(cfg: &Config, restored: Option<Restored>) -> Result<Option<Self>> {
-        let conf = &cfg.nodeinfo;
-        if !conf.enabled {
+        Self::from_entity(cfg, &cfg.implicit_entity("nodeinfo"), restored)
+    }
+
+    /// Build the scheduled nodeinfo for one **named identity entity**. The
+    /// generalised constructor: the name, cadence, key file and slot all come
+    /// from `entity`, so the same code path serves a declared `[[identities]]`
+    /// row and the implicit legacy entity.
+    ///
+    /// `Ok(None)` means off, not a `nodeinfo` kind, or no Meshtastic slot
+    /// carries it (dormant). Errors are real mistakes — an unusable key file, no
+    /// channel to encrypt to — never a silent non-broadcast.
+    pub fn from_entity(
+        cfg: &Config,
+        entity: &IdentityEntity,
+        restored: Option<Restored>,
+    ) -> Result<Option<Self>> {
+        if !entity.enabled || entity.kind != "nodeinfo" {
             return Ok(None);
         }
         let plan = cfg.scan_plan();
-        let Some(slot) = conf.slot_of(cfg) else {
+        let Some(slot) = cfg.identity_egress_id(&entity.id) else {
             return Ok(None);
         };
         anyhow::ensure!(
@@ -166,7 +194,9 @@ impl NodeInfo {
         // Same resolver the socket TX path uses, so an advert can never leave
         // under a channel a send would refuse.
         let (channel_name, psk, channel_hash) = crate::engine::mt_egress(cfg, None)?;
-        let path = conf.key_path(cfg.state.path.as_deref());
+        let Some(path) = entity.key_path(cfg.state.path.as_deref()) else {
+            anyhow::bail!("[[identities]] {}: a nodeinfo needs a key path", entity.id);
+        };
         let (ident, created) = load_or_create_key(&path)?;
         if created {
             eprintln!(
@@ -179,7 +209,7 @@ impl NodeInfo {
         warn_about_node_id(cfg, &ident);
 
         let rest = restored.unwrap_or_default();
-        let interval = Duration::from_secs(conf.interval_s);
+        let interval = Duration::from_secs(entity.interval_s);
         let now_epoch = crate::state::unix_now();
         let remaining = rest.next_epoch.saturating_sub(now_epoch);
         let next_at = if rest.next_epoch > now_epoch {
@@ -190,8 +220,8 @@ impl NodeInfo {
         };
         Ok(Some(Self {
             ident,
-            long_name: conf.long_name_for(cfg),
-            short_name: conf.short_name_for(cfg),
+            long_name: entity.long_name_for(cfg),
+            short_name: entity.short_name_for(cfg),
             role: identity::role_number(cfg.mt_role()),
             // The name and hash the *frame will carry*, resolved by the same
             // function a socket send uses — not a second derivation here.

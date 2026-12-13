@@ -35,6 +35,15 @@ pub struct StateFile {
     /// `[position]` schedule, present only when a fixed position is published.
     #[serde(default)]
     pub position: Option<PositionState>,
+    /// Per-entity schedules for the **many-identity** shape: one row per armed
+    /// identity entity, keyed by its `id`. Legacy files have no `identities`
+    /// array and read as empty; the three singleton fields above stay written
+    /// and read for the legacy (implicit) entities so an old file loads and a
+    /// new one round-trips. A run that declares `[[identities]]` rows writes
+    /// both: the per-id rows here, and the legacy fields for any entity whose
+    /// `id` equals a kind (the implicit/legacy shape).
+    #[serde(default)]
+    pub identities: Vec<IdentityState>,
     /// `[survey]` rows, present once a survey run has visited anything. The
     /// survey accumulates across bounded restarts, so the rows ride the same
     /// file the rest of the loop's books ride.
@@ -96,6 +105,39 @@ pub struct NodeInfoState {
     pub last_id: u32,
     pub next_epoch: u64,
     /// See [`PositionState::last_epoch`] — same field, same reason.
+    #[serde(default)]
+    pub last_epoch: Option<u64>,
+}
+
+/// What one **named identity entity** has to remember between runs — the
+/// many-identity analogue of the three singleton state structs above, in one
+/// row keyed by the entity's `id`.
+///
+/// The fields are the union of the three: `last_ts` is the MeshCore advert's
+/// strictly-increasing timestamp (peers reject a re-advert that is not newer),
+/// `last_id` is the Meshtastic packet id a peer dedups on, and `next_epoch` /
+/// `sent` / `last_epoch` are the schedule, the operator's counter and the last
+/// real send instant that every kind shares. A `nodeinfo`/`position` row leaves
+/// `last_ts` at `0`; an `mc_advertise` row leaves `last_id` at `0`.
+///
+/// Not `Copy` (it carries the `id`/`kind` strings), unlike the three numeric
+/// singleton structs it generalises.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IdentityState {
+    /// The entity's `id` (see `Config::IdentityEntity`), so a restart maps each
+    /// row back to the entity that wrote it.
+    pub id: String,
+    /// The entity's kind (`mc_advertise` / `nodeinfo` / `position`).
+    pub kind: String,
+    /// MeshCore advert timestamp (strictly increasing); `0` for other kinds.
+    pub last_ts: u32,
+    /// Meshtastic packet id (never reused); `0` for other kinds.
+    pub last_id: u32,
+    /// Unix second the next broadcast is due.
+    pub next_epoch: u64,
+    /// Broadcasts this entity has put on air (across restarts: restored).
+    pub sent: u64,
+    /// Unix second the last frame really aired; `None` before the first.
     #[serde(default)]
     pub last_epoch: Option<u64>,
 }
@@ -183,6 +225,15 @@ mod tests {
                 last_epoch: Some(1_795_590_000),
             }),
             survey: None,
+            identities: vec![crate::state::IdentityState {
+                id: "bench".into(),
+                kind: "nodeinfo".into(),
+                last_ts: 0,
+                last_id: 0x1234_5678,
+                next_epoch: 1_795_603_600,
+                sent: 2,
+                last_epoch: Some(1_795_592_800),
+            }],
             // The merged rows and the relay bytes ride beside the legacy array,
             // `flatten`ed into the same object: a file has `nodes` and `relays`,
             // not a nested `store` nobody asked for.
@@ -254,6 +305,17 @@ mod tests {
         let p = back.position.expect("position state round-trips");
         assert_eq!(p.last_epoch, Some(1_795_590_000));
         assert_eq!(p.last_id, 0x0a0b_0c0d);
+        // The per-entity rows ride beside the legacy fields: a named identity's
+        // schedule survives a restart keyed by its id, so the scheduler can map
+        // it back to the entity that wrote it.
+        assert_eq!(back.identities.len(), 1);
+        let id = &back.identities[0];
+        assert_eq!(id.id, "bench");
+        assert_eq!(id.kind, "nodeinfo");
+        assert_eq!(id.last_id, 0x1234_5678);
+        assert_eq!(id.next_epoch, 1_795_603_600);
+        assert_eq!(id.sent, 2);
+        assert_eq!(id.last_epoch, Some(1_795_592_800));
         // corrupt file → fresh state, no panic
         std::fs::write(&path, "{not json").unwrap();
         assert!(load(&path).seen.is_empty());
@@ -275,6 +337,9 @@ mod tests {
         assert_eq!(st.seen.len(), 1);
         assert!(st.advert.is_none());
         assert!(st.nodeinfo.is_none());
+        // A file written before [[identities]] existed has no `identities`
+        // array; it reads as empty, and the legacy fields stay the source.
+        assert!(st.identities.is_empty());
         std::fs::remove_file(&path).ok();
     }
 
@@ -303,6 +368,7 @@ mod tests {
                 nodeinfo: None,
                 position: None,
                 survey: None,
+                identities: vec![],
                 store: crate::neighbours::StoreState {
                     nodes: vec![crate::neighbours::NodeRow::new(
                         crate::neighbours::Neighbour {
