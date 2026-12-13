@@ -34,8 +34,10 @@
 //! rule. The candidate goes through the same `Config::validate` a restart would
 //! run, a refusal is a 400 that still carries `new_toml` and `diff` (that is the
 //! text to fix), and a no-op write moves no byte and keeps no backup. Nothing here
-//! touches the running scan loop: the answer is `restart_required`, exactly like
-//! the identity and slot writers — the loop arms this on the next start.
+//! touches the radio: a write that moved the file parks the cooperative reload on
+//! the loop's own request slot (the answer's `restarting`), and `restart_required`
+//! is what a staged write (`restart: false`) or a `[[radios]]` fabric run — the two
+//! cases that park nothing — still has to do itself.
 //!
 //! No secret is in the body or in the answer, which is why this route is not gated
 //! by `[web] key_edits`: that gate exists to keep a channel/broker credential from
@@ -56,13 +58,17 @@ use toml_edit::{DocumentMut, Item, Table, Value as Tv};
 
 use crate::web::{advert_api, channels_api, config_api, slots_api, Api};
 
-/// The body is one boolean and nothing else. An unknown key is refused rather
-/// than ignored: a page that sends `same_slot` here must learn it is a file edit,
-/// not have the value vanish.
+/// The body is the relay bit and the reload flag, and nothing else. An unknown
+/// key is refused rather than ignored: a page that sends `same_slot` here must
+/// learn it is a file edit, not have the value vanish.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
     enabled: bool,
+    /// Absent means: reload the run with what was just written. `false` writes
+    /// the file and leaves the run alone, for a caller staging several writes.
+    #[serde(default = "config_api::reload_wanted")]
+    restart: bool,
 }
 
 pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
@@ -111,6 +117,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
             &api,
             &req,
             None,
+            false,
             false,
             "",
             base.as_str(),
@@ -164,6 +171,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
             &req,
             None,
             false,
+            false,
             "",
             &new,
             warnings,
@@ -179,6 +187,10 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
     if let Some(w) = report.warning {
         warnings.push(w);
     }
+    // The file moved, so the run follows it — one park, on the write path only.
+    // The `path_hash = "auto"` repair above is part of this same write, so it
+    // needs no parking of its own: `changed` already counted both keys.
+    let restarting = config_api::park_reload(&api, true, changed, req.restart);
     let note = if cfg.mc_relay.enabled {
         "restart to arm the MeshCore relay"
     } else {
@@ -189,6 +201,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
         &req,
         Some((&report.written, &report.backup)),
         true,
+        restarting,
         &diff,
         &new,
         warnings,
@@ -248,13 +261,15 @@ fn rewrite(base: &str, enabled: bool) -> Result<(String, Vec<String>), String> {
 }
 
 /// The one answer builder, so the written and no-op paths cannot disagree about
-/// what their flags mean.
+/// what their flags mean. `restarting` comes from the handler and nowhere else:
+/// a helper that also answers refusals must not be a place a reload can be parked.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     api: &Api,
     req: &Body,
     written: Option<(&str, &str)>,
     changed: bool,
+    restarting: bool,
     diff: &str,
     new: &str,
     warnings: Vec<String>,
@@ -283,10 +298,11 @@ fn finish(
                 "backup": backup,
                 "changed": changed,
                 "restart_required": advert_api::restart_required(api, new, changed),
+                "restarting": restarting,
                 "matches_running": advert_api::matches_running(api, new).unwrap_or(false),
                 "mc_relay_file": config_api::mc_relay_view(&cfg.mc_relay),
                 "warnings": warnings,
-                "note": note,
+                "note": config_api::restart_note(restarting, note),
                 "new_toml": channels_api::scrub(new, &secrets),
                 "diff": channels_api::scrub(diff, &secrets),
             }
@@ -416,7 +432,7 @@ contention = true
         // advert, so `auto` is resolvable and must be written or the candidate
         // is refused.
         let api = run.api();
-        let (status, v) = post(&api, r#"{"enabled":true}"#).await;
+        let (status, v) = post(&api, r#"{"enabled":true,"restart":false}"#).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], true, "{v}");
         assert_eq!(v["data"]["mc_relay_file"]["enabled"], true);
@@ -439,8 +455,8 @@ contention = true
     async fn disabling_writes_only_the_bit_and_keeps_the_stamp() {
         let run = fixture();
         let api = run.api();
-        let _ = post(&api, r#"{"enabled":true}"#).await;
-        let (status, v) = post(&api, r#"{"enabled":false}"#).await;
+        let _ = post(&api, r#"{"enabled":true,"restart":false}"#).await;
+        let (status, v) = post(&api, r#"{"enabled":false,"restart":false}"#).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["mc_relay_file"]["enabled"], false);
         assert_eq!(v["data"]["mc_relay_file"]["path_hash"], "auto");
@@ -451,9 +467,9 @@ contention = true
     async fn the_same_value_is_a_byte_for_byte_no_op() {
         let run = fixture();
         let api = run.api();
-        let _ = post(&api, r#"{"enabled":true}"#).await;
+        let _ = post(&api, r#"{"enabled":true,"restart":false}"#).await;
         let before = run.text();
-        let (status, v) = post(&api, r#"{"enabled":true}"#).await;
+        let (status, v) = post(&api, r#"{"enabled":true,"restart":false}"#).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], false);
         assert_eq!(v["data"]["written"], Value::Null);
@@ -470,6 +486,9 @@ contention = true
             v["error"].as_str().unwrap().contains("unknown field"),
             "{v}"
         );
+        // A body this route never accepted has nothing to reload onto: the park
+        // is downstream of the parse, and `restart` was left at its default here.
+        assert!(api.shared.take_restart().is_none(), "{v} parked");
     }
 
     #[tokio::test]
@@ -493,5 +512,72 @@ contention = true
             "{v}"
         );
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), "[radio\n");
+        // The same refusal class one step further in: the file could not be read,
+        // so nothing was written and a run has nothing new to become.
+        assert!(api.shared.take_restart().is_none(), "{v} parked");
+    }
+
+    /// The write and the reload are one request now: a file that moved is the
+    /// operator asking the **run** to change, not only the file. Graded on the
+    /// parked request itself rather than on the note, because the note is prose
+    /// and `take_restart()` is the thing the scan loop actually acts on.
+    #[tokio::test]
+    async fn a_changed_relay_write_reloads_the_run_without_being_asked() {
+        let run = fixture();
+        let api = run.api();
+        let (status, v) = post(&api, r#"{"enabled":true}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert_eq!(v["data"]["restarting"], true, "{v}");
+        assert_eq!(v["data"]["note"], "restarting", "{v}");
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same),
+            "the cooperative reload is parked, not merely offered"
+        );
+        // And the file really is the one the new image will read.
+        assert!(run.text().contains("[mc_relay]\nenabled = true"));
+    }
+
+    /// `restart: false` is the staging opt-out: the file write is graded exactly
+    /// as it was before, and the run is left alone so a caller can make three
+    /// edits and reload once.
+    #[tokio::test]
+    async fn a_staged_relay_write_writes_the_file_and_leaves_the_run_alone() {
+        let run = fixture();
+        let api = run.api();
+        let (status, v) = post(&api, r#"{"enabled":true,"restart":false}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert_eq!(v["data"]["restarting"], false, "{v}");
+        assert_eq!(
+            api.shared.take_restart(),
+            None,
+            "a staged write parks nothing"
+        );
+        // The write itself is unchanged by the opt-out.
+        assert!(run.text().contains("[mc_relay]\nenabled = true"));
+        assert!(
+            v["data"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("restart to arm the MeshCore relay"),
+            "{v}"
+        );
+    }
+
+    /// A file that already said it moves no byte, so there is nothing for a run
+    /// to reload — `restarting` is false with `restart` left at its default, which
+    /// is the case a page's button must not disappear over.
+    #[tokio::test]
+    async fn a_no_op_relay_write_parks_no_reload() {
+        let run = fixture();
+        let api = run.api();
+        let _ = post(&api, r#"{"enabled":true,"restart":false}"#).await;
+        let (status, v) = post(&api, r#"{"enabled":true}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], false, "{v}");
+        assert_eq!(v["data"]["restarting"], false, "{v}");
+        assert_eq!(api.shared.take_restart(), None, "a no-op parks nothing");
     }
 }

@@ -13,6 +13,11 @@
 //! `write_toml` path, a refusal carries `new_toml` + `diff`, and no secret ever
 //! crosses (the `key` is a path, never a key). Removing an entity leaves its
 //! carrier **dormant, not invalid** — the same semantics a removed slot has.
+//!
+//! And a write that moved the file **applies itself**: [`super::config_api::park_reload`]
+//! parks the daemon's own cooperative reload, so the operator's one action is
+//! write + arm, and the answer says `restarting`. A candidate refused by the
+//! validator wrote nothing and parks nothing.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -25,7 +30,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value as TValue};
 
 use super::advert_api::{error, matches_running, restart_required, scrub_base};
 use super::channels_api::{scrub, secrets_in};
-use super::config_api::{check, write_toml};
+use super::config_api::{check, park_reload, reload_wanted, restart_note, write_toml};
 use super::slots_api::{disk_text, unified_diff};
 use super::Api;
 use crate::config::Config;
@@ -48,6 +53,13 @@ struct Body {
     lon: Option<f64>,
     alt_m: Option<i32>,
     precision_bits: Option<u32>,
+    /// Absent means: reload the run with what was just written, so the identity
+    /// this write armed is actually broadcasting. `false` writes the file and
+    /// leaves the run alone, for a caller staging several writes behind one
+    /// reload. A `[[radios]]` fabric parks nothing either way — one process
+    /// serves every radio — which is what keeps a page offering its own restart.
+    #[serde(default = "reload_wanted")]
+    restart: bool,
 }
 
 const LEGACY: [&str; 3] = ["mc_advertise", "nodeinfo", "position"];
@@ -250,14 +262,6 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         }
     };
 
-    let note = match action {
-        "add" => "identity added — restart to arm it",
-        "remove" => "identity removed — its carrier is dormant, not invalid",
-        "enable" => "restart to start broadcasting",
-        "disable" => "restart to stop broadcasting",
-        _ => "restart to apply what changed",
-    };
-
     if !changed {
         return (
             StatusCode::OK,
@@ -268,6 +272,10 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                     "backup": Value::Null,
                     "changed": false,
                     "restart_required": restart_required(&api, &base, false),
+                    // Nothing moved, so there is nothing to arm and — the point of
+                    // this field — nothing reloading either. A button pressed twice
+                    // must not buy a radio gap.
+                    "restarting": false,
                     "matches_running": matches_running(&api, &base),
                     "new_toml": scrub_base(&base),
                     "diff": "",
@@ -290,6 +298,23 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         warnings.push(w);
     }
 
+    // The file moved, so the run follows it — unless the caller staged the write
+    // or this is a fabric, and `park_reload` is the one place that weighs both.
+    // It parks the request `POST /api/restart` parks: the route never touches the
+    // radio, and the scan loop leaves through its own cooperative exit.
+    let restarting = park_reload(&api, true, changed, req.restart);
+    // The verbs are the operator's, not the scheduler's: what they touched and
+    // whether it is broadcasting. `remove` keeps its sentence even mid-reload —
+    // it states what a removed identity IS (dormant, not invalid), not something
+    // the operator still has to do, so there is nothing for a reload to replace.
+    let note = match action {
+        "remove" => "identity removed — its carrier is dormant, not invalid".to_string(),
+        "add" => restart_note(restarting, "identity added — restart to arm it"),
+        "enable" => restart_note(restarting, "restart to start broadcasting"),
+        "disable" => restart_note(restarting, "restart to stop broadcasting"),
+        _ => restart_note(restarting, "restart to apply what changed"),
+    };
+
     (
         StatusCode::OK,
         Json(json!({
@@ -299,6 +324,10 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                 "backup": scrub(&report.backup, &secrets),
                 "changed": true,
                 "restart_required": restart_required(&api, &new, true),
+                // Present in both arms, and true only when THIS write parked the
+                // reload: a page watches this field, not `restart_required`, to
+                // decide whether to keep asking for a restart.
+                "restarting": restarting,
                 "matches_running": matches_running(&api, &new),
                 "new_toml": scrub(&new, &secrets),
                 "diff": scrub(&diff, &secrets),
@@ -360,5 +389,291 @@ fn entity_view(cfg: &Config, id: Option<&str>) -> Value {
     match id.and_then(|i| cfg.identity_entities().into_iter().find(|e| e.id == i)) {
         Some(e) => super::config_api::identity_entity_json(cfg, &e),
         None => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Shared;
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A two-slot plan with both identity tables **off**, so `enable` is a real
+    /// change and `disable`/`remove` have something to act on. `__DIR__` becomes a
+    /// directory only this run uses, so the default identity-key path beside
+    /// `[state] path` cannot collide with another test or with a real key.
+    const BASE: &str = r#"[device]
+name = "identities bench"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identities-api"
+
+[slot]
+name = "longfast-us"
+protocol = "meshtastic"
+freq_hz = 906875000
+sf = 11
+bw_khz = 250
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+sf = 7
+bw_khz = 62
+cr = 5
+
+[state]
+path = "__DIR__/state.json"
+
+[nodeinfo]
+enabled = false
+long_name = "identities bench"
+short_name = "IDB"
+
+[mc_advertise]
+enabled = true
+name = "identities bench"
+
+[web]
+listen = "127.0.0.1:0"
+"#;
+
+    /// A run that really was started from a file: these routes write it, and
+    /// `Api::new` reads the armed text back from `Config::source`, so both halves
+    /// can only be graded by having one.
+    struct Run {
+        path: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl Run {
+        fn new(text: &str) -> Self {
+            let preferred = PathBuf::from("/tmp/opencode");
+            let root = if preferred.is_dir() {
+                preferred
+            } else {
+                std::env::temp_dir()
+            };
+            let dir = root.join(format!(
+                "rr-identities-{}-{}",
+                std::process::id(),
+                RUNS.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create the run's directory");
+            let path = dir.join("cfg.toml");
+            std::fs::write(&path, text.replace("__DIR__", &dir.display().to_string()))
+                .expect("write the config file");
+            Self { path, dir }
+        }
+
+        fn api(&self) -> Arc<Api> {
+            let cfg = crate::config::load(&self.path).expect("the file loads and validates");
+            let shared = Arc::new(Shared::new("web", vec![]));
+            shared.set_monitor(false);
+            Arc::new(Api::new(shared, &cfg))
+        }
+
+        fn text(&self) -> String {
+            std::fs::read_to_string(&self.path).expect("read the file back")
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn post_now(api: &Arc<Api>, body: &str) -> (StatusCode, Value) {
+        let resp = post_identities(
+            State(api.clone()),
+            axum::body::Bytes::from(body.to_string()),
+        )
+        .await;
+        let (parts, body) = resp.into_parts();
+        let bytes = body.collect().await.expect("the body collects").to_bytes();
+        (
+            parts.status,
+            serde_json::from_slice(&bytes).expect("a JSON answer"),
+        )
+    }
+
+    /// Post with `"restart": false` filled in when the test did not name it, so a
+    /// test grading the file's text or a refusal never parks a reload it does not
+    /// intend to take. [`post_now`] sends the body verbatim, which is how the
+    /// production default (reload) is graded.
+    async fn post(api: &Arc<Api>, body: &str) -> (StatusCode, Value) {
+        let staged = serde_json::from_str::<Value>(body)
+            .ok()
+            .filter(|v| v.is_object())
+            .map(|mut v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .entry("restart".to_string())
+                    .or_insert_with(|| json!(false));
+                v.to_string()
+            });
+        post_now(api, staged.as_deref().unwrap_or(body)).await
+    }
+
+    /// The default is the feature: enabling a broadcast is not something the
+    /// operator still has to make happen. The route wrote the table and parked the
+    /// same cooperative reload `POST /api/restart` parks; the loop is what leaves.
+    #[tokio::test]
+    async fn an_identity_write_reloads_the_run_without_being_asked() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+
+        let (status, v) = post_now(
+            &api,
+            r#"{"action":"enable","id":"nodeinfo","kind":"nodeinfo"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["restarting"], true, "{d}");
+        assert_eq!(d["note"], "restarting", "{d}");
+        assert_eq!(d["restart_required"], true, "not armed yet: {d}");
+        assert_eq!(d["entity"]["enabled"], true, "the entity is the new one");
+        let written = run.text();
+        assert!(
+            written.contains("enabled = true"),
+            "the table moved: {written}"
+        );
+        assert_ne!(written, before);
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same),
+            "the loop is what reloads, and it was asked"
+        );
+    }
+
+    /// The opt-out keeps the route's own clause, because with nothing parked that
+    /// clause is the whole answer to "when does this start broadcasting".
+    #[tokio::test]
+    async fn a_staged_identity_write_writes_the_file_and_parks_nothing() {
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v) = post(&api, r#"{"action":"enable","id":"nodeinfo"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["restarting"], false, "{d}");
+        assert_eq!(d["note"], "restart to start broadcasting", "{d}");
+        assert!(run.text().contains("enabled = true"), "the file moved");
+        assert_eq!(api.shared.take_restart(), None, "staged, not parked");
+    }
+
+    /// A button pressed twice is not a radio gap. The no-op arm parks nothing even
+    /// with `restart` left at its default — which is the case this field exists to
+    /// make visible, because `restart_required` is about the file and `restarting`
+    /// is about what this write did.
+    #[tokio::test]
+    async fn an_identity_write_that_changed_nothing_parks_no_reload() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+
+        let (status, v) = post_now(&api, r#"{"action":"disable","id":"nodeinfo"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], false, "{v}");
+        assert_eq!(v["data"]["restarting"], false, "{v}");
+        assert_eq!(v["data"]["written"], Value::Null, "{v}");
+        assert!(
+            v["data"]["note"].as_str().unwrap().contains("no change"),
+            "{v}"
+        );
+        assert_eq!(run.text(), before, "the file must not move");
+        assert_eq!(api.shared.take_restart(), None, "a no-op never reloads");
+    }
+
+    /// `remove` is the documented exception to the collapsed note: its sentence
+    /// states what a removed identity **is** (its carrier is dormant, not invalid),
+    /// which a reload does not replace. So the field says the run is reloading while
+    /// the note keeps the fact.
+    #[tokio::test]
+    async fn a_removed_identity_keeps_its_sentence_while_the_run_reloads() {
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v) = post_now(
+            &api,
+            r#"{"action":"remove","id":"mc_advertise","restart":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["restarting"], true, "{d}");
+        assert_eq!(
+            d["note"], "identity removed — its carrier is dormant, not invalid",
+            "{d}"
+        );
+        let written = run.text();
+        let adv = written
+            .split("[mc_advertise]")
+            .nth(1)
+            .expect("the table is still there");
+        assert!(
+            adv.contains("enabled = false"),
+            "a remove disables the legacy table: {written}"
+        );
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same)
+        );
+    }
+
+    /// A refusal is the one answer that must never park a reload: the candidate
+    /// never reached the file, so there is nothing new to arm, and a run that
+    /// restarted on a rejected edit would be a radio gap for a typo.
+    #[tokio::test]
+    async fn a_refused_identity_edit_parks_nothing() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+
+        // `kind` is what the validator gets to refuse: a declared row's kind is
+        // fixed, and a name the MeshCore rules reject never reaches the file.
+        let (status, v) = post_now(&api, r#"{"action":"add","kind":"not_a_kind"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(api.shared.take_restart(), None, "a refusal writes nothing");
+        assert_eq!(run.text(), before);
+    }
+
+    /// The one run that never reloads itself: a `[[radios]]` fabric is one process
+    /// serving every board, so a re-exec on one member's write would drop the
+    /// others' scan state. The file still moves and `restart_required` still says
+    /// so — and `restarting: false` is what makes a page keep its own restart
+    /// control instead of waiting for a reload that will never come.
+    #[tokio::test]
+    async fn a_fabric_write_stages_because_no_single_member_owns_the_process() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        api.shared.set_fabric(true);
+
+        let (status, v) = post_now(&api, r#"{"action":"enable","id":"nodeinfo"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["restarting"], false, "a fabric never re-execs: {d}");
+        assert_eq!(d["restart_required"], true, "{d}");
+        assert_eq!(
+            d["note"], "restart to start broadcasting",
+            "the clause is the whole answer here: {d}"
+        );
+        assert!(run.text().contains("enabled = true"));
+        assert_eq!(api.shared.take_restart(), None);
     }
 }

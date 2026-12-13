@@ -40,7 +40,9 @@
 //! ## What this route does not do
 //!
 //! It never touches the live publisher: the scan loop owns the runtime, so the
-//! answer is `restart_required`. Two rows come back and they are not the same
+//! answer is `restart_required` — and a write that moved the file parks the
+//! cooperative reload that gets the run there (`restart: false` stages it
+//! instead). Two rows come back and they are not the same
 //! thing — `effective` is what the **file** will arm after a restart, derived
 //! through the publisher's own helpers, and `bus_now` is the two
 //! [`super::super::server::BusView`] rows the running threads pushed, which an
@@ -126,6 +128,13 @@ struct Body {
     /// file states. A legacy `[mqtt] format` is refused until it is deleted.
     #[serde(default)]
     format: Option<String>,
+    /// Absent means: reload the run with what was just written. `false` writes
+    /// the file and leaves the run alone, for a caller staging several writes.
+    /// The bus is the one table where this matters twice over: the credential and
+    /// the broker are read once, when the publisher thread starts, so a write the
+    /// run never reloads into changes the file and nothing else.
+    #[serde(default = "crate::web::config_api::reload_wanted")]
+    restart: bool,
     // ── Moved into a slice, kept here to refuse them by name ──────────────────
     // A field `deny_unknown_fields` simply rejects would leave an old tab or an
     // old script with serde's field list and no remedy, so these are read and
@@ -345,6 +354,7 @@ pub async fn post_mqtt(
             &cfg,
             Finish {
                 written: None,
+                restarting: false,
                 changed: false,
                 diff: &diff,
                 new,
@@ -363,18 +373,27 @@ pub async fn post_mqtt(
     if let Some(w) = report.warning {
         warnings.push(w);
     }
+    // The file moved, so the run that should be publishing this is the one that
+    // has to reload — and for this table that is not a nicety: the broker, the
+    // credential and the two cadences are read once, when the publisher thread
+    // starts, so a write the run never reloads into leaves every card on the page
+    // still saying what the bus used to be. `restart: false` is the opt-out for a
+    // caller staging several writes; a fabric parks nothing, because one process
+    // serves every board and stopping one drops the others.
+    let restarting = config_api::park_reload(&api, true, true, req.restart);
     let note = note_after_write(&api, &cfg);
     finish(
         &api,
         &cfg,
         Finish {
             written: Some((&report.written, &report.backup)),
+            restarting,
             changed: true,
             diff: &diff,
             new,
             secrets: &secrets,
             warnings,
-            note,
+            note: config_api::restart_note(restarting, note),
         },
     )
 }
@@ -383,6 +402,9 @@ pub async fn post_mqtt(
 struct Finish<'a> {
     /// `(written, backup)` once there is a write; `None` for a no-op.
     written: Option<(&'a str, &'a str)>,
+    /// Whether a cooperative reload is parked with this answer: `false` on every
+    /// path that wrote nothing, on a staged write, and on a fabric run.
+    restarting: bool,
     changed: bool,
     diff: &'a str,
     new: &'a str,
@@ -396,6 +418,7 @@ struct Finish<'a> {
 fn finish(api: &Api, cfg: &Config, got: Finish<'_>) -> Response {
     let Finish {
         written,
+        restarting,
         changed,
         diff,
         new,
@@ -416,6 +439,7 @@ fn finish(api: &Api, cfg: &Config, got: Finish<'_>) -> Response {
                 "backup": backup,
                 "changed": changed,
                 "restart_required": advert_api::restart_required(api, new, changed),
+                "restarting": restarting,
                 "matches_running": advert_api::matches_running(api, new).unwrap_or(false),
                 // The editor's half: the table as the file now has it.
                 "mqtt_file": mqtt_view(new, &cfg.mqtt),
@@ -1577,11 +1601,39 @@ admin_password = "fixture-password"
         Some("10.0.0.7:5000".parse().expect("a network peer"))
     }
 
-    /// POST a body to the route, with the fixtures' admin credential unless
-    /// asked otherwise, and with the peer the real server would attach. The
-    /// third value is the **raw** body: "the password is not in the answer" is
-    /// a fact about bytes, not about a parsed `Value`.
+    /// POST a body to the route with `"restart": false` filled in when the test
+    /// did not name it, so it keeps grading the write it was already grading.
+    ///
+    /// Production defaults `restart` to true — a write that moved the file parks
+    /// the daemon's own reload — which would turn every `note` these tests assert
+    /// into the single word `restarting` and park a request none of them intends
+    /// to take. [`post_now`] sends the body verbatim, and that is how the
+    /// production default is graded. A body that is not a JSON object is passed
+    /// through untouched: a refusal test is asserting the route's own 400, and
+    /// the helper must not answer for it.
     async fn post(
+        api: Arc<Api>,
+        text: &str,
+        peer: Option<SocketAddr>,
+    ) -> (StatusCode, Value, String) {
+        let staged = serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(|v| v.is_object())
+            .map(|mut v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .entry("restart".to_string())
+                    .or_insert_with(|| json!(false));
+                v.to_string()
+            });
+        post_now(api, staged.as_deref().unwrap_or(text), peer).await
+    }
+
+    /// POST a body exactly as written. `restart` absent therefore means what it
+    /// means for a real caller: the daemon reloads the run with this write. The
+    /// third value is the **raw** body: "the password is not in the answer" is a
+    /// fact about bytes, not about a parsed `Value`.
+    async fn post_now(
         api: Arc<Api>,
         text: &str,
         peer: Option<SocketAddr>,
@@ -2218,5 +2270,100 @@ listen = "127.0.0.1:0"
         );
         assert!(err.contains("export"), "the first fix: {err}");
         assert_eq!(run.bytes(), before, "a refusal writes nothing");
+    }
+
+    // ---------------------------------------------------------------------
+    // A write that moved the file reloads the run.
+    //
+    // This table needs it more than most: the broker, the credential and the two
+    // cadences are read once, when the publisher thread starts, so a write the run
+    // never reloads into leaves every card on the page still describing what the
+    // bus used to be. The route still touches no thread — it parks the request and
+    // the scan loop acts on it at its own exit.
+    // ---------------------------------------------------------------------
+
+    /// The default is the point of the change: `restart` absent means reload, and
+    /// the answer says it in the field a page watches plus the one word the note
+    /// collapses to. The credential itself is not re-asserted here — the tests
+    /// above pin what lands in the file — this one pins that the run is told to
+    /// come back and read it.
+    #[tokio::test]
+    async fn a_bus_write_reloads_the_run_without_being_asked() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.text();
+
+        // The body a current page sends: a broker is a protocol's own, so the url
+        // rides its slice. What this test is about is not which key moved — the
+        // tests above pin that — but that the write is also the reload.
+        let (status, v, _) = post_now(
+            api.clone(),
+            r#"{"meshcore":{"url":"mqtt://10.0.0.9:1883"}}"#,
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["restarting"], true, "{d}");
+        assert_eq!(d["note"], "restarting", "{d}");
+        assert_eq!(d["restart_required"], true, "still not armed: {d}");
+        let written = run.text();
+        assert!(written.contains("10.0.0.9"), "the write landed: {written}");
+        assert_ne!(written, before);
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same),
+            "the loop is what reloads, and it was asked"
+        );
+    }
+
+    /// The opt-out: the same write, the file still moves, and nothing is parked —
+    /// the shape a caller staging several writes behind one reload needs. The
+    /// route's own clause survives, because with no reload parked it is the whole
+    /// answer to "how does this take effect".
+    #[tokio::test]
+    async fn a_staged_bus_write_writes_the_file_and_leaves_the_run_alone() {
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v, _) = post(
+            api.clone(),
+            r#"{"meshcore":{"url":"mqtt://10.0.0.9:1883"}}"#,
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["restarting"], false, "{d}");
+        assert_ne!(
+            d["note"], "restarting",
+            "the route keeps its own clause when nothing is parked: {d}"
+        );
+        assert!(run.text().contains("10.0.0.9"), "the write landed");
+        assert_eq!(api.shared.take_restart(), None, "staged, not parked");
+    }
+
+    /// The no-op costs nothing. The bus is the table where this matters most,
+    /// because a publisher restart is a DISCONNECT and a CONNECT on somebody else's
+    /// broker — so a button pressed twice must not buy either.
+    #[tokio::test]
+    async fn a_bus_write_that_changed_nothing_parks_no_restart() {
+        let run = Run::new(BASE);
+        let api = run.api();
+        let before = run.bytes();
+
+        // `BASE` already says `enabled = true`, so this body restates the file.
+        // Graded with the default `restart` in force: a no-op must not reload even
+        // by accident, whatever the caller asked for.
+        let (status, v, _) = post_now(api.clone(), r#"{"enabled":true}"#, local()).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], false, "{d}");
+        assert_eq!(d["written"], Value::Null, "{d}");
+        assert_eq!(d["restarting"], false, "{d}");
+        assert_eq!(run.bytes(), before, "untouched");
+        assert_eq!(api.shared.take_restart(), None, "a no-op never reloads");
     }
 }

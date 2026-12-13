@@ -9,9 +9,10 @@ plus a live stream, a config surface, and a machine-readable contract.
 * **The scan loop owns the radio.** No handler touches the chip. Reads come from
   the engine's published views; the three writes (`send`, `shutdown`,
   `restart`) park a
-  request the loop picks up between dwells. `POST /api/config/apply` writes the
-  file and answers `restart_required` rather than pretending to retune a live
-  run.
+  request the loop picks up between dwells. A config write is the same shape: it
+  writes the file **and** parks the reload that arms it, so the change lands
+  without a second click — but it still never pretends to retune a live run from
+  the request that posted it. See *Write, and it applies itself*.
 * **Secrets never leave.** `GET /api/config` serves the file with every
   `*psk*`/`*secret*`/`token`/`password`-shaped value replaced by
   `{"redacted": true, "len": n}` and lists the paths it hid. No endpoint serves a
@@ -163,7 +164,7 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | Route | What it answers |
 | --- | --- |
 | `GET /` | the dashboard, when the client accepts HTML; otherwise name, version, radio, `mode`, route list |
-| `GET /api/status` | version, radio, `monitor`, `now`, `identity` (who this radio transmits as), `radio_link` (the transport's own state: `up` or `lost`, why, and what the loop is doing about it), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor) and `events_this_run` (what this process logged), per-slot counters + signal, duty used/budget |
+| `GET /api/status` | version, radio, `monitor`, `config` (`{path, pending}` — the file this process arms and whether that file has moved since), `now`, `identity` (who this radio transmits as), `radio_link` (the transport's own state: `up` or `lost`, why, and what the loop is doing about it), `mqtt` (**per airframe**: `{meshtastic, meshcore}`, what each session's publisher says about its own connection), `events` (the cursor) and `events_this_run` (what this process logged), per-slot counters + signal, duty used/budget |
 | `GET /api/packets?n=&kind=&since=` | the event ring: newest-first, or by cursor |
 | `GET /api/nodes?n=&direct_only=` | every node this run knows, newest-first: the name and kind its own frames carried, whether we hear it direct or through a relay, its position where it published one, and the relay bytes heard on the air with what they resolve to |
 | `GET /api/config` | the config file, redacted, plus `matches_running` |
@@ -180,6 +181,14 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
 `server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
+
+Its `config` block is what makes a pending change visible from outside the page
+that made it: `path` is the file the run was started from (absent for a run with
+no file, which is why `pending` is `null` there rather than `false`) and
+`pending` compares the file's current bytes with the ones this process armed
+from. `true` is the fact a page can act on — the dashboard offers **Restart to
+apply** whenever it sees one, including after a write made by `rr-cli`, another
+browser tab, or a hand edit. `null` means *unknown*, never *up to date*.
 
 Every slot row carries `sync_word`, because a slot on a foreign sync word reports
 `rx=0` with no error at all (AGENTS fact 30), and a `signal` view: samples,
@@ -637,7 +646,7 @@ curl -s -u admin:oldpass -X POST localhost:8080/api/config/password \
 # the body omits keeps the file's value, which is how a password stays alone.
 # The per-airframe keys live in the `meshtastic`/`meshcore` objects.
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
-     -d '{"enabled":true,"url":"mqtt://10.0.1.9:1883","meshtastic":{"topic_root":"msh/US/NY"}}' \
+     -d '{"enabled":true,"meshcore":{"url":"mqtt://10.0.1.9:1883"},"meshtastic":{"topic_root":"msh/US/NY"}}' \
      | jq '.data | {changed, restart_required, effective}'
 
 # The broker credential on its own — the card's whole body. `""` removes the stored
@@ -653,6 +662,78 @@ curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application
      -d '{"enabled":true}' | jq '.data | {enabled, changed, restart_required, warnings}'
 ```
 
+### Write, and it applies itself
+
+Every config route here writes the file **and** asks the run to come back up on
+it: `apply`, `/slots`, `/channels`, `/mc_relay`, `/mqtt`, `/adverts`,
+`/nodeinfo`, `/position` and `/identities` all end in the same call
+(`config_api::park_reload`), which parks the identical request
+`POST /api/restart` parks. The scan loop reads it at the top of its next
+iteration and leaves through the cooperative exit a shutdown takes — `[state]`
+flush first, then the MQTT good-bye published before DISCONNECT — after which the
+process `execvp`s its own argv. Same PID, same ports, same supervisor, and the
+`[state]` the child restores is the one the parent just wrote, so a restart does
+not re-advertise on a stale timestamp or re-send a packet id peers dedup on.
+A `survey` run reloads the same way, between grid steps.
+
+Three fields, three facts, because none of them substitutes for another:
+
+| field | what it answers |
+| --- | --- |
+| `changed` | did the file move — `false` means nothing was written, no backup, no reload |
+| `restarting` | did **this write** park the reload — `true` means the run is on its way |
+| `restart_required` | is this run still armed from something other than the file — and it is `true` even in the answer that started the reload, because the answer is written before the loop leaves |
+
+`restarting: false` is three different facts, told apart by `changed`: nothing
+moved, the caller staged it (`"restart": false`), or the run refused to. A
+`[[radios]]` fabric is the refusal — one process serves every board, so
+re-execing it on one member's write would drop the other radios' scan state — and
+`restarting: false` is what tells a page to keep offering its own restart button
+instead of waiting for a reload that will not come.
+`POST /api/config/password` takes neither field and never answers `restarting`:
+the credential belongs to the listener, so it swaps the live verifier in place.
+
+What the reload costs, said rather than hidden:
+
+* it does not interrupt the dwell in progress — the loop leaves at the top of the
+  next one, so the gap is the rest of that dwell plus the new process's bring-up
+  (the cooperative exit itself measured 305 ms from signal to exit);
+* the in-memory TX queue does not survive. A relay that had not left yet is gone
+  with the process, which is why a write is parked and not performed mid-frame;
+* `/api/metrics` starts a fresh series (those counters are per-process, and a
+  fresh run subtracting another process's totals would be a lie), and the snoop
+  ring starts empty — it is not persisted; the event ring does **not**: `[state]`
+  restores its tail and cursor, which is why `events` survives every restart by
+  design;
+* mode, `[radio] backend`, `[[radios]]`, `[server] port` and `[web] listen` are
+  the reason this is a reload at all: nothing an in-process reload does can move
+  them, so the daemon does not pretend otherwise.
+
+`restart` is `true` when a body omits it, because a write is the operator asking
+the **run** to change, not only the file. A script staging five writes behind one
+reload sends `"restart": false` on each and one `POST /api/restart` at the end —
+five reloads for one intended change is five radio gaps. `apply` posts raw TOML
+rather than a JSON object, so its flag is the query parameter `?restart=false`
+where every other route carries the field in its body.
+
+```sh
+# The default: the write moves the file AND parks the reload — one action.
+curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application/json' \
+     -d '{"enabled":true}' | jq '.data | {changed, restarting, restart_required, note}'
+
+# Staged: write the file, leave the run alone — several writes, one reload.
+curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application/json' \
+     -d '{"enabled":true,"restart":false}' | jq '.data | {changed, restarting, note}'
+
+# `apply`'s body is the TOML document, so its flag is a query parameter.
+curl -s -X POST 'localhost:8080/api/config/apply?restart=false' --data-binary @new.toml | jq
+```
+
+`tools/mqtt-smoke/run.sh` passes `"restart": false` for exactly this reason: its
+phases watch a live bus, and a write that reloaded the run would end every
+session and restart the counters underneath them — a phase boundary that
+restarted the run it was watching would grade the wrong process.
+
 * **Body** is raw TOML (`--data-binary @file.toml`) or `{"text": "<toml>"}`. A
   bare JSON config object is refused with the reason — the object
   `GET /api/config` serves is redacted, so posting it back would drop every
@@ -666,8 +747,9 @@ curl -s -X POST localhost:8080/api/config/mc_relay -H 'content-type: application
   in every write answer put a sentence about `[web]` under a slot edit that
   never touched `[web]`.
 * **`apply`** validates, writes `<path>.bak`, then swaps the new file in
-  (same-directory temp + rename) and answers `restart_required: true` with the
-  note `restart to apply`. It refuses with `409 {"code":"secret_loss"}` when the
+  (same-directory temp + rename) and — unless `?restart=false` — parks the
+  reload that arms it, answering `restarting: true` with the note `restarting`.
+  Staged with `?restart=false` it answers the note `restart to apply` instead. It refuses with `409 {"code":"secret_loss"}` when the
   candidate drops a secret the running
   config holds — override with `?allow_secret_loss=true` if that is genuinely the
   intent. The backup is written `0600`, and a document that holds a key loses its
@@ -685,7 +767,7 @@ point of `matches_running`:
 | route | `effective` describes |
 | --- | --- |
 | `GET /api/config` | `.data.effective` — the config **this run armed from**, beside the redacted file and `matches_running` |
-| `GET /api/config/effective` | the same running summary, plus the file's own half of the tables an editor writes: `channels_file`, `mqtt_file`, and `mc_advertise_file` / `nodeinfo_file` / `position_file` — each read from **the file on disk** (`config_api::effective_payload`), because a write there is pending until someone restarts into it. Parse-only on purpose, so a hand edit that would fail `validate` still shows its rows instead of hiding them behind the run's older table |
+| `GET /api/config/effective` | the same running summary, plus the file's own half of the tables an editor writes: `channels_file`, `mqtt_file`, and `mc_advertise_file` / `nodeinfo_file` / `position_file` — each read from **the file on disk** (`config_api::effective_payload`), because a write there is pending until the run reloads it — which a default write does by itself. Parse-only on purpose, so a hand edit that would fail `validate` still shows its rows instead of hiding them behind the run's older table |
 | `POST /api/config/validate` | `.data.effective` — the **candidate you just posted** (`?plan=false` for a bare yes/no) |
 
 Three of its keys are the broadcast tables the routes below write —
@@ -780,7 +862,9 @@ not this endpoint's call.
 * **This route is the write.** A plan that moved goes to the file through
   `config_api::write_toml` — the one write path `apply` and the channel editor
   use, so the `.bak`, the file mode and the refusal rules stay one set — and the
-  answer carries `written`, `backup` and the note `restart to apply`. `apply`
+  answer carries `written`, `backup` and — a new plan being a new run — the
+  parked reload: `restarting: true` and the note `restarting`. `"restart": false`
+  stages it instead and answers `restart to apply`. `apply`
   stays the writer for arbitrary pasted TOML; the slot plan no longer needs it.
 * `changed: false` means the file already says exactly this plan, and then
   `restart_required` is false too. Because an untouched key keeps the file's own
@@ -832,9 +916,11 @@ Base, refusals and flags are the other config writers' rules: the file on disk i
 the base, a file that no longer parses is refused before any value rule, the
 candidate goes through `Config::validate`, and a no-op write moves no byte and
 answers `the file already says enabled = true` (or `false`). A write answers
-`restart_required` and a note naming the restart — `restart to arm the MeshCore
-relay`, or `restart to stop the MeshCore relay`; the scan loop arms the new bit
-at its next start, and this run keeps relaying exactly as it did until then.
+`restart_required` plus `restarting`, and by default parks the reload that arms
+the new bit with no second click (note `restarting`). `"restart": false` stages
+it and answers the clause naming what is staged — `restart to arm the MeshCore
+relay`, or `restart to stop the MeshCore relay` — and until the loop is off and
+back on it keeps relaying exactly as it did.
 
 ### Radio presets
 
@@ -961,10 +1047,11 @@ all, which is why this endpoint writes the file instead of handing text to
   that still carries `new_toml` and `diff`, and the file is untouched. Every
   other table keeps its bytes — a value is moved with `toml_edit` in place, not
   re-rendered, and a new block is appended as text.
-* It writes, and the note is one clause naming what the restart does —
-  `restart to bind the new key` (`set`), `restart to bind the new name`
-  (`rename`), `restart to drop the channel` (`remove`); a no-op answers `the
-  file already said this`. The running loop keeps the config it armed with until
+* It writes, and by default reloads the run onto what it wrote, answering
+  `restarting: true` with the note `restarting`. `"restart": false` stages the
+  edit and answers one clause naming what is staged — `restart to bind the new
+  key` (`set`), `restart to bind the new name` (`rename`), `restart to drop the
+  channel` (`remove`); a no-op answers `the file already said this`. The running loop keeps the config it armed with until
   a restart — nothing is on air before one — and `restart_required: true` with
   `matches_running: false` afterwards are where that fact is answered.
 * The peer gate is `[web] key_edits` (see *Enabling it*) and covers all three
@@ -1010,7 +1097,8 @@ all, which is why this endpoint writes the file instead of handing text to
 * `.data.channels_file` is the same facts read from the **file on disk** (null
   when this run has no file, or it no longer parses) and is deliberately
   file-only: both built-in rows are filtered out because no editor can address
-  them. A key edit writes the file and answers `restart_required`, so the editor
+  them. A key edit writes the file, answers `restart_required` and parks the
+  reload, so the editor
   reads the file half — the armed half is exactly the table the edit replaced.
   Neither half carries a key.
 
@@ -1121,6 +1209,16 @@ identity page writes no slot and shows `carried by slot X` read-only. A slot
 that is removed takes its assignment with it; the identity is dormant, and no
 `slot = …` mismatch refuses the plan.
 
+**`POST /api/config/identities` edits these same tables as named rows** —
+`[[identities]]` entities a slot picker selects, with the legacy
+`[mc_advertise]`/`[nodeinfo]`/`[position]` blocks merging in as implicit
+entities — and holds the same contract: `restart` in the body, `restarting` in
+the answer, and a write that moved the file parks the reload. One of its notes
+is the deliberate exception to the collapse: `remove` keeps its own sentence
+mid-reload (`identity removed — its carrier is dormant, not invalid`), because
+it states what a removed identity *is*, not something the operator still has to
+do.
+
 * **`enable` and `disable` write `enabled` and nothing else.** A body that also
   retunes the interval or moves the identity key while switching the schedule off is
   two intents in one request, and the second would be invisible in the note; the
@@ -1213,11 +1311,12 @@ no-op path so the two cannot disagree about what their flags mean):
 | `table`, `action` | which table was written, which action was performed |
 | `written`, `backup` | the file and its `.bak`, or `null` when nothing was written |
 | `changed` | whether a value actually moved. `false` means no write and no `.bak` |
-| `restart_required` | `false` only when nothing moved **and** the run is armed from exactly this text; a file already ahead of the run has a restart pending whatever this request did |
+| `restart_required` | `false` only when nothing moved **and** the run is armed from exactly this text; a file already ahead of the run has a restart pending whatever this request did. It is `true` even in the answer that started the reload, because the answer is written before the loop leaves |
+| `restarting` | whether **this write** parked the reload that arms it (see *Write, and it applies itself*). Every route takes `restart` and defaults it to `true`; the three cases that answer `false` are `changed: false`, `"restart": false`, and a `[[radios]]` fabric run, which refuses to re-exec the one process serving every board. `POST /api/config/password` has neither field: it swaps the live credential instead of reloading |
 | `matches_running` | that same comparison, `null` when the run has no file behind it |
 | `new_toml`, `diff` | the candidate and its unified diff — **scrubbed** of every secret either text contains |
 | `warnings` | one list, in the order it is built: what `check` found in the candidate (a dwell that blinds a slot), then what the action does to the air in the operator's terms (`action_warnings` — a moved key path, a slot the plan has no row for), then the write's own note (a tightened file mode) |
-| `note` | **one short clause**, because `restart_required`, `changed` and `matches_running` are the fields a machine reads and a note that restates them has to be read past to reach what is new. On a write it names what the restart does, in the card's own words: `restart to start broadcasting` / `stop broadcasting` / `apply what changed`, and for `[position]` `restart to start broadcasting the position` / `stop broadcasting the position` / `apply the new position`. A `disable` of an airframe this run **is** broadcasting appends that run's own countdown — `— until then, the next frame goes out in 52 s`, `— this run's next frame is already due`, `— nothing has gone out in this run yet` — because the write cannot stop the frame already timed; the clause is phrased as a consequence of not having restarted yet, because the old `next frame due in 52 s` beside `stop the schedule` read as the daemon promising two opposite things in one line (operator report, 2026-12-11). A run with no scheduler for that airframe (a monitor run, a fabric radio whose slots belong to another board) gets the same one clause — the unarmed fact belongs to the card's not-armed badge and the startup banner, and the operator's second report on 2026-12-11 called `; nothing is scheduled in this run` "does not help the user". When nothing moved: `the file already said this`, or, for a `disable` of a table the file never had, `already off — the file has no [mc_advertise] block`. On the dashboard these three routes render as **`Config updated` / `Config unchanged` plus a `Restart daemon` button** — the operator's 2026-12-11 ask, word for word; the card above the box carries the state the box used to recite |
+| `note` | **one short clause**, because `restart_required`, `changed`, `restarting` and `matches_running` are the fields a machine reads and a note that restates them has to be read past to reach what is new. A write that parked a reload answers the single word `restarting` — a box that says the run is reloading and then promises `restart to apply what changed` is the daemon contradicting its own spinner, which is what the operator's 2026-12-11 complaint was about — and every clause below is what a **staged** write answers instead. It names what the restart does, in the card's own words: `restart to start broadcasting` / `stop broadcasting` / `apply what changed`, and for `[position]` `restart to start broadcasting the position` / `stop broadcasting the position` / `apply the new position`. A `disable` of an airframe this run **is** broadcasting appends that run's own countdown — `— until then, the next frame goes out in 52 s`, `— this run's next frame is already due`, `— nothing has gone out in this run yet` — because the write cannot stop the frame already timed; the clause is phrased as a consequence of not having restarted yet, because the old `next frame due in 52 s` beside `stop the schedule` read as the daemon promising two opposite things in one line (operator report, 2026-12-11). A run with no scheduler for that airframe (a monitor run, a fabric radio whose slots belong to another board) gets the same one clause — the unarmed fact belongs to the card's not-armed badge and the startup banner, and the operator's second report on 2026-12-11 called `; nothing is scheduled in this run` "does not help the user". When nothing moved: `the file already said this`, or, for a `disable` of a table the file never had, `already off — the file has no [mc_advertise] block`. On the dashboard these routes render as **`Config updated`** — `No changes` for a write that moved nothing — and a write that parked a reload adds a live `Applying…` → `Live` line instead of a clause or a button; the `Restart daemon` button stays only where the daemon did **not** park one (a staged write, a `[[radios]]` fabric) |
 | `planned` | the table as this file will arm it after a restart — `config_api::summary`'s own view, not a second spelling of the same four facts |
 
 `new_toml` and `diff` are scrubbed because an appended block lands at the **end** of
@@ -1238,12 +1337,15 @@ lose the operator's name and interval with them. `disable` says what it means �
 `enabled = false`, everything else kept — and deleting a block from one's own file is
 what `/api/config/apply` is for.
 
-What the routes never do is start a schedule. They write the file and answer
-`restart_required`, like `/api/config/slots` and `/api/config/channels`: a schedule
+What the routes never do is start a schedule from the request itself. They write
+the file and park the cooperative reload that arms it (`restarting`), like
+`/api/config/slots` and `/api/config/channels`: a schedule
 started mid-run would be a second owner of the transmit path, and both schedulers
 keep state that a mid-run start would silently reset — a MeshCore re-advert must
 carry a **strictly newer** timestamp or every peer drops it as a replay (fact 23),
 and a Meshtastic one must carry a fresh packet id or a peer's dupe cache eats it.
+The reload keeps both: the fresh process restores the schedulers' `[state]`
+bookkeeping before it arms anything.
 
 ### The message bus — `[mqtt]`
 
@@ -1369,7 +1471,8 @@ broker that airframe's session would dial**, its slice's url when it names one a
 the table's otherwise — and on the Meshtastic row the `example_topic` a heard frame
 would go to and a `gateway` resolved through the fallback chain. `bus_now` is the
 **run's** two rows unchanged — proof the write did not touch them — and the `note`
-is one short clause naming what the restart does: `restart to apply — this run
+is one short clause — `restarting` when the write parked the reload, otherwise
+naming what the staged restart does: `restart to apply — this run
 publishes meshtastic + meshcore to 10.0.1.9:1883` when the connected sessions
 share one broker, `… publishes meshtastic to 10.0.1.9:1883 + meshcore to
 10.0.2.5:1883` when they do not, `restart to apply — this run asked for a meshcore
@@ -1406,10 +1509,10 @@ curl -s -u admin:first-secret -X POST localhost:8080/api/config/password \
   able to take the daemon over quietly, so the body confirms it. On a first-run
   listener there is no old password to know, and a `current` there is a mistake
   rather than a formality — `400 no_current_needed`.
-* **It is the one config write here that answers `restart_required: false`.**
-  Every other writer's note names what the restart does — `restart to apply`,
-  `restart to bind the new key`, `restart to start broadcasting` — because a
-  schedule, a slot plan or a broker belongs to the scan loop. A password belongs
+* **It is the one config write here that answers `restart_required: false`,** and
+  the only one that takes no `restart` field and answers no `restarting`: a
+  schedule, a slot plan or a broker belongs to the scan loop, which those writers
+  leave and come back from. A password belongs
   to the **listener**, and leaving the listener stale would either lock the operator out
   of a live daemon or leave it accepting a password the file says is gone. So the
   order is hash → validate the candidate → write the file → swap the verifier
@@ -2152,14 +2255,21 @@ radio from one that was never configured to speak.
 * **Nothing on this card is treated as a secret**, because nothing on it is one: `key`
   is a filesystem path and `public_key` is on air. No value goes into a password
   field or into `localStorage`.
-* Every write ends in one outcome notice that states `changed`, `restart_required`,
-  whether a restart was *already* pending, the `warnings`, and the paths of the file
-  and its `.bak` — a sentence per fact, so nothing is carried by the tint of the box.
+* Every write ends in one outcome notice (`WriteOutcome.tsx`) that states
+  `changed`, the `warnings`, and the paths of the file and its `.bak` — a sentence
+  per fact, so nothing is carried by the tint of the box. A write that parked the
+  reload adds one live line rather than a paragraph: **`Applying…`** while the
+  daemon is down and **`Live`** when it answers again (`useDaemonRestart` polls
+  `GET /api/status`; it never posts `/api/restart`, because the write already
+  parked one and a second request is a second radio gap). The title is the
+  same two words on every page — **`Config updated`** / **`No changes`** — because
+  a card that renames itself per table is the daemon's vocabulary, not the
+  operator's.
 
 ### The slot editor (`/slots`)
 
 The `/slots` page is the one piece of the dashboard that *edits*: it holds the
-scan plan as drafts and applies them through two calls.
+scan plan as drafts and writes them through one call.
 
 * **Drafts.** Each slot is held as a structured draft (name, protocol,
   `freq_hz`, `bw_khz`, `sf`, `cr`, preamble, `sync_word`, `ldro`, `dwell_ms`,
@@ -2214,10 +2324,11 @@ scan plan as drafts and applies them through two calls.
   pressing Apply twice is safe. `POST /api/config/apply` remains the writer for
   arbitrary pasted TOML; the slot plan no longer needs it. The UI shows the diff
   before the write and drops the draft afterwards, because the file on disk is now
-  the draft. A write answers `restart to apply` and a plan that did not move
-  answers `no change`; the running loop keeps the plan
-  it armed with until a restart, which is what `restart_required` and
-  `matches_running` answer — nothing here retunes a live radio.
+  the draft. A write that moved the file parks the run's own reload, so the box
+  shows `Applying…` and then `Live`; a plan that did not move answers `No changes`
+  and costs no radio gap. The running loop never retunes mid-dwell — that is what
+  `restart_required` and `matches_running` still answer while the new process is
+  on its way.
 * **Start from.** The page opens with one button per `GET
   /api/config/slots`'s `starters` — `Meshtastic LongFast`, `MeshCore US
   standard`, `Meshtastic + MeshCore` — already resolved for *this* file, with `keeps 1
@@ -2251,7 +2362,8 @@ in the shapes above:
 * **Set key…** is a write-only field (`type="password"`, no autofill, no browser
   storage, cleared on submit and on close). The pasted value is sent once and
   never read back; the notice afterwards shows the resulting `hash` so the
-  operator can compare it with the net's own hash, and `restart_required`.
+  operator can compare it with the net's own hash, and one line saying whether the
+  run is reloading onto it.
 * **Generate** asks the daemon to mint the key. That is destructive for a
   channel already in use — peers on the old key stop decoding — so it confirms
   first and says so in the notice.
@@ -2276,7 +2388,8 @@ serves Vite on 5173 with `/api` proxied to the running daemon (see `ui/README.md
 ## What is deliberately not here
 
 * No live radio control: no tuning, no dwell changes, no CAD sweep. The loop
-  owns the chip; a config change is a restart.
+  owns the chip; a config change is a restart — and a config write parks that
+  restart itself (see *Write, and it applies itself*).
 * No endpoint measures on demand. `/api/noise` answers what the loop noticed
   while it was watching its slots, and the survey run (`GET /api/scan`) is a
   mode the *loop* runs and reports after the fact — never something a request

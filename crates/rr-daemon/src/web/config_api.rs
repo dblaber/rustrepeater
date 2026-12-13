@@ -9,11 +9,14 @@
 //! a leaked PSK is not. `[mc_advertise] key` is a *path* and stays visible: the
 //! secret is the file it names, and this API never reads that.
 //!
-//! **Applying is not reloading.** The scan loop armed itself once, from the
-//! config it was given; it cannot be retuned by an HTTP request without a
-//! redesign of the loop. So `apply` validates, writes the file (with a backup)
-//! and answers `restart_required: true`. A dashboard that implied otherwise
-//! would be lying about the air.
+//! **A write does not retune the loop; it asks the loop to leave.** The scan loop
+//! armed itself once, from the config it was given, and no HTTP request can retune
+//! it without a redesign of the loop — so a changed write parks the same cooperative
+//! reload `POST /api/restart` parks (`park_reload`), the loop leaves through its
+//! normal exit path, and a fresh process arms the file. That is why `restart_required`
+//! stays true in the answer (the run has not changed yet) *beside* `restarting`
+//! (this write asked for the change), and why a page may say *applying* but never
+//! *applied*. A dashboard that implied otherwise would be lying about the air.
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -24,6 +27,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::advert_api;
 use super::Api;
 use crate::config::{Config, DWELL_FRAME_BYTES};
 
@@ -970,14 +974,66 @@ pub(crate) fn check(text: &str) -> Result<(Config, Vec<String>), String> {
     Ok((cfg, warnings))
 }
 
+/// The default for the `restart` field every config write takes.
+///
+/// A write that moved the file is the operator asking the **run** to change, not
+/// only the file, so the reload comes as part of the write and the answer says
+/// `restarting`. `restart: false` is the opt-out for a caller that is staging
+/// several writes and wants the daemon to reload once, at the end — that is what
+/// `tools/mqtt-smoke/run.sh` passes, because a phase boundary that restarted the
+/// run it was watching would grade the wrong process.
+pub(crate) fn reload_wanted() -> bool {
+    true
+}
+
+/// Park the cooperative reload after a write that moved the file: the same
+/// request `POST /api/restart` parks, so the scan loop leaves through its normal
+/// exit (state flush, MQTT good-bye) and re-execs on the file it just got.
+///
+/// Returns whether a reload is now parked, which is what a route answers as
+/// `restarting`. Three cases park nothing, and each is a different fact:
+/// nothing was written (a no-op), nothing changed (the file already said it), or
+/// the caller asked to stage (`restart: false`). A `[[radios]]` fabric run parks
+/// nothing either — one process serves every board, so restarting one member
+/// would drop the others' scan state — and the answer's `restarting: false` is
+/// what makes a page keep offering its own restart button, where the daemon's
+/// own refusal explains it.
+pub(crate) fn park_reload(api: &Api, wrote: bool, changed: bool, want: bool) -> bool {
+    if !(wrote && changed && want) || api.shared.is_fabric() {
+        return false;
+    }
+    api.shared.park_restart(crate::restart::Target::Same);
+    true
+}
+
+/// The restart clause in a write's answer. When a reload was parked the word is
+/// always the same one, because a note reading "restart to apply" under a box
+/// that is already restarting contradicts itself; otherwise the route keeps its
+/// own clause (`restart to start broadcasting`), which says what that restart is
+/// for in that table's terms.
+pub(crate) fn restart_note(restarting: bool, otherwise: impl Into<String>) -> String {
+    if restarting {
+        "restarting".to_string()
+    } else {
+        otherwise.into()
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ApplyQ {
     /// Write anyway when the candidate drops a secret the running config holds.
     allow_secret_loss: Option<bool>,
+    /// `apply` posts raw TOML as its body, so this route's flag is a query
+    /// parameter where every other write route has a body field. Absent means
+    /// the same as everywhere else: reload the run with what was just written.
+    restart: Option<bool>,
 }
 
-/// `POST /api/config/apply` — validate, back up, write. Does **not** reload the
-/// running scan loop: the answer says `restart_required`.
+/// `POST /api/config/apply` — validate, back up, write, and (unless
+/// `?restart=false`) park the cooperative reload that arms what was written.
+/// `restart_required` still says the run is not armed yet — that is only true
+/// again once the loop has actually left — and `restarting` is what distinguishes
+/// a write that is on its way from one that is staged.
 pub async fn apply(
     State(api): State<Arc<Api>>,
     Query(q): Query<ApplyQ>,
@@ -1036,11 +1092,39 @@ pub async fn apply(
             .into_response();
     }
     let previous = (!running_text.is_empty()).then_some(running_text.as_str());
+    // `changed` is the file's own before-and-after, not the candidate against
+    // what this run armed with. Pasting the file back exactly as it stands writes
+    // nothing and reloads nothing — the same answer every other write route gives
+    // for "the file already said this", and the reason a no-op never costs a
+    // radio gap.
+    let on_disk = std::fs::read_to_string(&path).ok();
+    let changed = on_disk.as_deref() != Some(text.as_str());
+    let want = q.restart.unwrap_or_else(reload_wanted);
+    if !changed {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "data": {
+                    "written": Value::Null,
+                    "backup": Value::Null,
+                    "changed": false,
+                    "restart_required": advert_api::restart_required(&api, &text, false),
+                    "matches_running": advert_api::matches_running(&api, &text).unwrap_or(false),
+                    "restarting": false,
+                    "warnings": warnings,
+                    "note": "the file already said this",
+                }
+            })),
+        )
+            .into_response();
+    }
     match write_toml(std::path::Path::new(&path), &text, previous) {
         Ok(report) => {
             if let Some(w) = report.warning {
                 warnings.push(w);
             }
+            let restarting = park_reload(&api, true, true, want);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1048,9 +1132,12 @@ pub async fn apply(
                     "data": {
                         "written": report.written,
                         "backup": report.backup,
+                        "changed": true,
                         "restart_required": true,
+                        "matches_running": advert_api::matches_running(&api, &text).unwrap_or(false),
+                        "restarting": restarting,
                         "warnings": warnings,
-                        "note": "restart to apply",
+                        "note": restart_note(restarting, "restart to apply"),
                     }
                 })),
             )
@@ -1178,6 +1265,9 @@ pub(crate) fn write_toml(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
 
     const WITH_SECRETS: &str = r#"
 [device]
@@ -2325,5 +2415,150 @@ use_aead = true
             format!("{:02X}", rr_meshtastic::crypto::channel_hash(b"dmb", &psk)),
             "and it differs from the CTR hash — that is the point of the flag"
         );
+    }
+
+    /// The paste-a-candidate route goes the same way as every structured write:
+    /// the file moves and the run reloads itself, because "Apply" on a page that
+    /// staged the change for a later manual restart is the dance this field
+    /// exists to remove.
+    #[tokio::test]
+    async fn an_apply_reloads_the_run_without_being_asked() {
+        let path = scratch("apply-reload");
+        std::fs::write(&path, WITH_SECRETS).unwrap();
+        let cfg = crate::config::load(&path).expect("the fixture loads");
+        let api = Arc::new(crate::web::Api::new(
+            Arc::new(crate::server::Shared::new("web", vec![])),
+            &cfg,
+        ));
+        let candidate = WITH_SECRETS.replace(r#"username = "meshdev""#, r#"username = "meshop""#);
+        assert_ne!(candidate, WITH_SECRETS, "the candidate must move a key");
+
+        let res = crate::web::router(api.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/apply")
+                    .header("content-type", "application/toml")
+                    .body(Body::from(candidate))
+                    .expect("the request"),
+            )
+            .await
+            .expect("the router");
+        let (parts, body) = res.into_parts();
+        let bytes = http_body_util::BodyExt::collect(body)
+            .await
+            .expect("the body collects")
+            .to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+        assert_eq!(parts.status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], true, "{d}");
+        assert_eq!(d["restarting"], true, "{d}");
+        assert_eq!(d["note"], "restarting", "{d}");
+        assert_eq!(
+            d["restart_required"], true,
+            "the loop has not left yet: {d}"
+        );
+        assert!(
+            d["backup"] != Value::Null,
+            "the file it replaced is kept: {d}"
+        );
+        let written = std::fs::read_to_string(&path).expect("read the file back");
+        assert!(
+            written.contains("meshop"),
+            "the candidate is the file: {written}"
+        );
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same),
+            "the loop is what reloads, and this write asked it"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.bak", path.display()));
+    }
+
+    /// `?restart=false` is what a script staging several applies behind one reload
+    /// sends — the body here is raw TOML, so the flag cannot be a body field — and
+    /// the answer keeps the route's own clause because with nothing parked that
+    /// clause is the whole answer to "when does this take effect".
+    #[tokio::test]
+    async fn a_staged_apply_writes_the_file_and_parks_nothing() {
+        let path = scratch("apply-staged");
+        std::fs::write(&path, WITH_SECRETS).unwrap();
+        let cfg = crate::config::load(&path).expect("the fixture loads");
+        let api = Arc::new(crate::web::Api::new(
+            Arc::new(crate::server::Shared::new("web", vec![])),
+            &cfg,
+        ));
+        let candidate = WITH_SECRETS.replace(r#"username = "meshdev""#, r#"username = "meshop""#);
+
+        let res = crate::web::router(api.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/apply?restart=false")
+                    .header("content-type", "application/toml")
+                    .body(Body::from(candidate))
+                    .expect("the request"),
+            )
+            .await
+            .expect("the router");
+        let (parts, body) = res.into_parts();
+        let bytes = http_body_util::BodyExt::collect(body)
+            .await
+            .expect("the body collects")
+            .to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+        assert_eq!(parts.status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert_eq!(v["data"]["restarting"], false, "{v}");
+        assert_eq!(v["data"]["note"], "restart to apply", "{v}");
+        assert_eq!(v["data"]["restart_required"], true, "{v}");
+        assert_eq!(api.shared.take_restart(), None, "staged, not parked");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.bak", path.display()));
+    }
+
+    /// Pasting back what the file already says is the no-op, and it is the case
+    /// that must not cost a radio gap even with the default in force: nothing
+    /// moved, so nothing needs arming, and no backup is made either.
+    #[tokio::test]
+    async fn an_apply_that_changed_nothing_parks_nothing() {
+        let path = scratch("apply-noop");
+        std::fs::write(&path, WITH_SECRETS).unwrap();
+        let cfg = crate::config::load(&path).expect("the fixture loads");
+        let api = Arc::new(crate::web::Api::new(
+            Arc::new(crate::server::Shared::new("web", vec![])),
+            &cfg,
+        ));
+
+        let res = crate::web::router(api.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/apply")
+                    .header("content-type", "application/toml")
+                    .body(Body::from(WITH_SECRETS))
+                    .expect("the request"),
+            )
+            .await
+            .expect("the router");
+        let (parts, body) = res.into_parts();
+        let bytes = http_body_util::BodyExt::collect(body)
+            .await
+            .expect("the body collects")
+            .to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).expect("a JSON answer");
+        assert_eq!(parts.status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], false, "{v}");
+        assert_eq!(v["data"]["restarting"], false, "{v}");
+        assert_eq!(v["data"]["written"], Value::Null, "{v}");
+        assert_eq!(v["data"]["restart_required"], false, "{v}");
+        assert_eq!(api.shared.take_restart(), None, "a no-op never reloads");
+        assert!(
+            !std::path::Path::new(&format!("{}.bak", path.display())).exists(),
+            "and a no-op backs up nothing it did not replace"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -43,7 +43,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::config_api::{check, summary, write_toml};
+use super::config_api::{check, park_reload, reload_wanted, restart_note, summary, write_toml};
 use super::Api;
 use crate::config::{identity_label, identity_protocol, Config, Slot, DWELL_FRAME_BYTES};
 
@@ -191,6 +191,12 @@ struct SlotsBody {
     /// the editor's buffer, so "edit, read the diff, apply" is one document.
     #[serde(default)]
     base_toml: Option<String>,
+    /// Absent means: reload the run with the plan that was just written, so the
+    /// scan loop is on this plan rather than merely the file. `false` writes the
+    /// plan and leaves the run scanning what it was, for a caller staging a
+    /// change behind other writes.
+    #[serde(default = "reload_wanted")]
+    restart: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -426,6 +432,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                     "ok": false,
                     "error": e,
                     "changed": changed,
+                    "restarting": false,
                     "matches_running": matches,
                     "new_toml": new_toml,
                     "diff": diff,
@@ -440,11 +447,13 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
     let slots = slot_view(&plan, Some(&cfg));
     if !changed {
         // Already what the file says, so there is nothing to write and nothing to
-        // restart into: the UI's "apply" is safe to press twice.
+        // restart into: the UI's "apply" is safe to press twice, and `restarting`
+        // says so rather than leaving a page to infer it from `changed`.
         return (
             StatusCode::OK,
             Json(json!({"ok": true, "data": {
                 "changed": false, "restart_required": false,
+                "restarting": false,
                 "matches_running": matches,
                 "warnings": warnings,
                 "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
@@ -468,6 +477,10 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 StatusCode::OK,
                 Json(json!({"ok": true, "data": {
                     "changed": true, "restart_required": true,
+                    // Nothing was written, so nothing can reload: the plan is only
+                    // in `new_toml`. A page keeps its own restart button in this
+                    // case because there is nothing for the daemon to have parked.
+                    "restarting": false,
                     "matches_running": matches,
                     "written": Value::Null,
                     "backup": Value::Null,
@@ -494,16 +507,23 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
     if let Some(w) = report.warning {
         warnings.push(w);
     }
+    // The plan moved, so the run follows it onto the new plan. One park, after the
+    // rename succeeded and nowhere earlier: a candidate the validator refused, a
+    // plan that already matched the file, and a run with no file all returned
+    // above, and a refusal that also re-executed the daemon would be a outage for
+    // a typo.
+    let restarting = park_reload(&api, true, changed, req.restart);
     (
         StatusCode::OK,
         Json(json!({"ok": true, "data": {
             "changed": true, "restart_required": true,
+            "restarting": restarting,
             "matches_running": matches,
             "written": report.written,
             "backup": report.backup,
             "warnings": warnings,
             "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-            "note": "restart to apply",
+            "note": restart_note(restarting, "restart to apply"),
         }})),
     )
         .into_response()

@@ -107,6 +107,17 @@ fn body(slots: Value, base: Option<&str>) -> String {
     b.to_string()
 }
 
+/// `body` with the caller's own answer for `restart` attached. Leaving the field
+/// out (what [`body`] does) *is* the production default: a plan that moved the
+/// file also parks the daemon's own reload, so the new plan is on the air without
+/// a second click. A test that wants the old staged shape — write the file, arm
+/// nothing — names `false` here.
+fn body_restart(slots: Value, restart: bool) -> String {
+    let mut b: Value = serde_json::from_str(&body(slots, None)).expect("the helper's own body");
+    b["restart"] = json!(restart);
+    b.to_string()
+}
+
 /// The drafts the running file describes, read back the way `GET` serves them.
 fn base_drafts() -> Vec<SlotDraft> {
     let cfg: Config = toml::from_str(BASE).expect("BASE parses");
@@ -751,12 +762,16 @@ async fn post_answers_the_candidate_and_the_diff_and_writes_it() {
         .expect("diff")
         .contains("-sf = 11"));
     assert_eq!(v["error"], Value::Null);
-    assert!(
-        v["data"]["note"]
-            .as_str()
-            .unwrap()
-            .contains("restart to apply"),
-        "the response must say what the write has not done yet: {v}"
+    // The default is the point: the plan write *is* the apply. The note collapses
+    // to the one word the live line is about to show a spinner beside, and the
+    // proof the run is on its way is the parked request the scan loop reads at the
+    // top of its next iteration.
+    assert_eq!(v["data"]["restarting"], true, "{v}");
+    assert_eq!(v["data"]["note"], "restarting", "{v}");
+    assert_eq!(
+        api.shared.take_restart(),
+        Some(crate::restart::Target::Same),
+        "the loop is what reloads, and this write asked it"
     );
     assert_eq!(v["data"]["written"], run.path.display().to_string());
     assert_eq!(
@@ -766,7 +781,8 @@ async fn post_answers_the_candidate_and_the_diff_and_writes_it() {
     assert_eq!(v["data"]["effective"]["slots"][0]["sf"], 12);
 
     // The write happened, and only the slot region moved; the run itself has not
-    // retuned, because the scan loop owns the radio.
+    // retuned yet, because the scan loop owns the radio and it leaves at the top
+    // of its next iteration — not when the HTTP handler returns.
     let written = std::fs::read_to_string(&run.path).expect("re-read the file");
     assert_ne!(written, before, "a changed plan is written");
     assert!(
@@ -775,6 +791,42 @@ async fn post_answers_the_candidate_and_the_diff_and_writes_it() {
     );
     assert_eq!(api.running.slot.sf, 11, "the armed plan is unchanged");
     assert!(api.shared.take_tx().is_none(), "and no transmit was parked");
+}
+
+/// The opt-out, which is what a script staging several writes behind one reload
+/// sends: the file still moves, the answer still says what is pending, and nothing
+/// is parked. This is also the shape a `[[radios]]` run always gets (that route
+/// refuses to re-exec a process serving every radio), so the clause it keeps is
+/// not decoration — it is the only answer that run has.
+#[tokio::test]
+async fn a_staged_plan_write_writes_the_file_and_parks_nothing() {
+    let run = Run::new(BASE);
+    let api = run.api();
+
+    let mut drafts = base_drafts();
+    drafts[0].sf = 12;
+    let (status, v) = call(
+        api.clone(),
+        Method::POST,
+        "/api/config/slots",
+        &body_restart(serde_json::to_value(&drafts).unwrap(), false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["data"]["changed"], true);
+    assert_eq!(v["data"]["restarting"], false, "{v}");
+    assert_eq!(v["data"]["restart_required"], true);
+    assert!(
+        v["data"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("restart to apply"),
+        "with nothing parked, the route's own clause is the whole answer: {v}"
+    );
+    assert_eq!(api.shared.take_restart(), None, "staged, not parked");
+    assert!(std::fs::read_to_string(&run.path)
+        .expect("read the file")
+        .contains("sf = 12"));
 }
 
 #[tokio::test]
@@ -842,6 +894,15 @@ async fn sending_the_plans_own_drafts_back_changes_nothing_at_all() {
     assert_eq!(
         v["data"]["restart_required"], false,
         "nothing moved, so no run has to change"
+    );
+    // And no reload, with the default in force: a plan posted back untouched must
+    // not cost a radio gap, which is the one way this route could hurt a run that
+    // nobody asked it to change.
+    assert_eq!(v["data"]["restarting"], false, "{v}");
+    assert_eq!(
+        api.shared.take_restart(),
+        None,
+        "a no-op never parks a reload"
     );
     assert!(
         v["data"]["note"].as_str().unwrap().contains("no change"),

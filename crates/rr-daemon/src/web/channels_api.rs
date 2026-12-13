@@ -46,13 +46,15 @@
 //!
 //! ## What it does not do
 //!
-//! It never touches the radio, `Shared` or `engine`: this is a file write, and
-//! the answer says `restart_required` because the scan loop keeps the config it
-//! armed with. One deliberate deviation from that summary line: `changed` and
-//! `restart_required` are computed, not asserted — writing the key a file
-//! already holds is a no-op, and claiming a restart is needed for a file that
-//! did not move is this project's least favourite kind of lie (compare
-//! `slots_api`: applying the same plan twice is a no-op).
+//! It never touches the radio: this is a file write. A write that moved the file
+//! parks the cooperative reload on `Shared` — which is what the answer's
+//! `restarting` reports — and `restart_required` is what a staged write
+//! (`restart: false`) or a `[[radios]]` fabric run, the two cases that park
+//! nothing, still has to do itself. One deliberate deviation from that summary
+//! line: `changed` and `restart_required` are computed, not asserted — writing
+//! the key a file already holds is a no-op, and claiming a restart is needed for
+//! a file that did not move is this project's least favourite kind of lie
+//! (compare `slots_api`: applying the same plan twice is a no-op).
 
 use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::StatusCode;
@@ -66,7 +68,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use toml_edit::{Item, Table};
 
-use super::config_api::{check, summary, write_toml};
+use super::config_api::{check, park_reload, reload_wanted, restart_note, summary, write_toml};
 use super::slots_api::{disk_text, unified_diff};
 use super::Api;
 use crate::config::Config;
@@ -164,6 +166,10 @@ struct ChannelBody {
     /// refused rather than written into a table that cannot carry it.
     #[serde(default)]
     use_aead: Option<bool>,
+    /// Absent means: reload the run with what was just written. `false` writes
+    /// the file and leaves the run alone, for a caller staging several writes.
+    #[serde(default = "reload_wanted")]
+    restart: bool,
 }
 
 /// A validated request: the protocol, and one action with its own fields. Built
@@ -381,6 +387,11 @@ pub async fn post_channel(
         Some(t) => changed || t != new,
         None => true,
     };
+    // One park, on the write path only: every refusal above returned before
+    // `write_toml`, so nothing else here has a moved file to reload onto. The
+    // write above is unconditional, so what `park_reload` has left to weigh is
+    // whether the bytes moved and whether this caller wants the run to follow.
+    let restarting = park_reload(&api, true, changed, req.restart);
     let key = plan.key.as_ref();
     let note = if changed {
         format!(
@@ -404,6 +415,7 @@ pub async fn post_channel(
                 "written": report.written,
                 "backup": report.backup,
                 "restart_required": restart_required,
+                "restarting": restarting,
                 "changed": changed,
                 "channel": channel,
                 "removed": removed,
@@ -414,7 +426,7 @@ pub async fn post_channel(
                 "diff": scrub(&diff, &secrets),
                 "warnings": warnings,
                 "matches_running": matches_running,
-                "note": note,
+                "note": restart_note(restarting, note),
             }
         })),
     )
@@ -1674,7 +1686,11 @@ admin_password = "fixture-password"
         let before = run.text();
         let (status, v, raw) = post(
             run.api(),
-            &body("meshcore", "dmb", json!({"secret_b64": KEY32})),
+            &body(
+                "meshcore",
+                "dmb",
+                json!({"secret_b64": KEY32, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -1768,7 +1784,11 @@ admin_password = "fixture-password"
         let before = run.text();
         let (status, v, raw) = post(
             run.api(),
-            &body("meshcore", "lab", json!({"generate": true})),
+            &body(
+                "meshcore",
+                "lab",
+                json!({"generate": true, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -1835,7 +1855,11 @@ admin_password = "fixture-password"
         let before = run.text();
         let (status, v, raw) = post(
             run.api(),
-            &body("meshtastic", "dmb", json!({"generate": true, "bytes": 16})),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"generate": true, "bytes": 16, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -1870,7 +1894,11 @@ admin_password = "fixture-password"
         let before = run.text();
         let (status, v, raw) = post(
             run.api(),
-            &body("meshtastic", "dmb", json!({"secret_b64": KEY32})),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"secret_b64": KEY32, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -1917,7 +1945,11 @@ admin_password = "fixture-password"
         std::fs::write(&run.path, &keyless).expect("strip the key line");
         let (status, v, raw) = post(
             api,
-            &body("meshtastic", "dmb", json!({"secret_b64": KEY32})),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"secret_b64": KEY32, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -1953,7 +1985,11 @@ admin_password = "fixture-password"
         let before = run.text();
         let (status, v, raw) = post(
             run.api(),
-            &body("meshcore", "dmb", json!({"secret_b64": MC_OLD})),
+            &body(
+                "meshcore",
+                "dmb",
+                json!({"secret_b64": MC_OLD, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -2247,7 +2283,11 @@ admin_password = "fixture-password"
         let run = Run::new(WIDE);
         let (status, v, _) = post(
             run.api(),
-            &body("meshcore", "lab", json!({"generate": true})),
+            &body(
+                "meshcore",
+                "lab",
+                json!({"generate": true, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -2264,7 +2304,11 @@ admin_password = "fixture-password"
         let run = Run::new(ANY);
         let (status, v, _) = post(
             run.api(),
-            &body("meshcore", "lab", json!({"generate": true})),
+            &body(
+                "meshcore",
+                "lab",
+                json!({"generate": true, "restart": false}),
+            ),
             remote(),
         )
         .await;
@@ -2296,7 +2340,11 @@ admin_password = "fixture-password"
         let run = Run::new(MC);
         let (status, v, _) = post(
             run.api(),
-            &body("meshcore", "lab", json!({"generate": true})),
+            &body(
+                "meshcore",
+                "lab",
+                json!({"generate": true, "restart": false}),
+            ),
             None,
         )
         .await;
@@ -2330,7 +2378,11 @@ admin_password = "fixture-password"
         assert_eq!(run.mode(), 0o644);
         let (status, v, _) = post(
             run.api(),
-            &body("meshcore", "dmb", json!({"secret_b64": KEY32})),
+            &body(
+                "meshcore",
+                "dmb",
+                json!({"secret_b64": KEY32, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -2515,14 +2567,22 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         let run = Run::new(MC);
         let (status, a, _) = post(
             run.api(),
-            &body("meshcore", "one", json!({"generate": true})),
+            &body(
+                "meshcore",
+                "one",
+                json!({"generate": true, "restart": false}),
+            ),
             local(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{a}");
         let (status, b, _) = post(
             run.api(),
-            &body("meshcore", "two", json!({"generate": true})),
+            &body(
+                "meshcore",
+                "two",
+                json!({"generate": true, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -2586,7 +2646,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshtastic",
                 "dmb",
-                json!({"action": "rename", "new_name": "dmb-2"}),
+                json!({"action": "rename", "new_name": "dmb-2", "restart": false}),
             ),
             local(),
         )
@@ -2670,7 +2730,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshcore",
                 "public",
-                json!({"action": "rename", "new_name": "public-2"}),
+                json!({"action": "rename", "new_name": "public-2", "restart": false}),
             ),
             local(),
         )
@@ -2789,7 +2849,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshtastic",
                 "public",
-                json!({"action": "rename", "new_name": "public-2"}),
+                json!({"action": "rename", "new_name": "public-2", "restart": false}),
             ),
             local(),
         )
@@ -2816,7 +2876,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         let before = run.text();
         let (status, v, raw) = post(
             run.api(),
-            &body("meshcore", "dmb", json!({"action": "remove"})),
+            &body(
+                "meshcore",
+                "dmb",
+                json!({"action": "remove", "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -2885,7 +2949,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         let run = Run::new(MC);
         let (status, v, _) = post(
             run.api(),
-            &body("meshcore", "public", json!({"action": "remove"})),
+            &body(
+                "meshcore",
+                "public",
+                json!({"action": "remove", "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -2912,7 +2980,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         let run = Run::new(MT);
         let (status, v, raw) = post(
             run.api(),
-            &body("meshtastic", "dmb", json!({"action": "remove"})),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"action": "remove", "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -2960,7 +3032,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         for name in ["dmb", "public"] {
             let (status, v, _) = post(
                 run.api(),
-                &body("meshcore", name, json!({"action": "remove"})),
+                &body(
+                    "meshcore",
+                    name,
+                    json!({"action": "remove", "restart": false}),
+                ),
                 local(),
             )
             .await;
@@ -3052,7 +3128,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         let explicit = Run::new(MC);
         let (a, va, _) = post(
             implicit.api(),
-            &body("meshcore", "dmb", json!({"secret_b64": KEY32})),
+            &body(
+                "meshcore",
+                "dmb",
+                json!({"secret_b64": KEY32, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -3061,7 +3141,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshcore",
                 "dmb",
-                json!({"action": "set", "secret_b64": KEY32}),
+                json!({"action": "set", "secret_b64": KEY32, "restart": false}),
             ),
             local(),
         )
@@ -3178,7 +3258,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshtastic",
                 "dmb",
-                json!({"action": "rename", "new_name": "a\"b = c"}),
+                json!({"action": "rename", "new_name": "a\"b = c", "restart": false}),
             ),
             local(),
         )
@@ -3207,7 +3287,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshtastic",
                 "dmb",
-                json!({"action": "rename", "new_name": "dmb-2"}),
+                json!({"action": "rename", "new_name": "dmb-2", "restart": false}),
             ),
             local(),
         )
@@ -3246,7 +3326,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshtastic",
                 "dmb",
-                json!({"secret_b64": KEY32, "use_aead": true}),
+                json!({"secret_b64": KEY32, "use_aead": true, "restart": false}),
             ),
             local(),
         )
@@ -3285,7 +3365,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         let other = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
         let (status, v, _) = post(
             run.api(),
-            &body("meshtastic", "dmb", json!({"secret_b64": other})),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"secret_b64": other, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -3316,7 +3400,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
             &body(
                 "meshtastic",
                 "dmb",
-                json!({"secret_b64": KEY32, "use_aead": true}),
+                json!({"secret_b64": KEY32, "use_aead": true, "restart": false}),
             ),
             local(),
         )
@@ -3337,7 +3421,11 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         // silently rewritten by a key-only write.
         let (status, v, _) = post(
             run.api(),
-            &body("meshtastic", "dmb", json!({"secret_b64": KEY32})),
+            &body(
+                "meshtastic",
+                "dmb",
+                json!({"secret_b64": KEY32, "restart": false}),
+            ),
             local(),
         )
         .await;
@@ -3364,5 +3452,109 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(v["error"].as_str().unwrap().contains("use_aead"), "{v}");
         assert_eq!(mc.text(), before, "a refused body writes nothing");
+    }
+
+    // ---------------------------------------------------------------------
+    // The run follows a file that moved: the cooperative reload is part of the
+    // write, not a second call the caller has to remember to make.
+    // ---------------------------------------------------------------------
+
+    /// A write that moved the key is the operator asking the **run** to change, not
+    /// only the file, so the reload is parked without being asked for. Graded on
+    /// `take_restart()` rather than on the note: the note is prose, and the parked
+    /// request is the thing the scan loop acts on. The refusal that opens the test
+    /// is the same route refusing to park anything — a 400 has no moved file to
+    /// reload onto, and it is checked first so a park in front of it cannot hide.
+    #[tokio::test]
+    async fn a_changed_key_write_reloads_the_run_without_being_asked() {
+        let run = Run::new(MC);
+        let api = run.api();
+        let (status, v, _) = post(
+            api.clone(),
+            &body("meshcore", "dmb", json!({"secret_b64": "not base64 !!"})),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(api.shared.take_restart().is_none(), "{v} parked");
+
+        let (status, v, _) = post(
+            api.clone(),
+            &body("meshcore", "dmb", json!({"secret_b64": KEY32})),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert_eq!(v["data"]["restarting"], true, "{v}");
+        assert_eq!(v["data"]["note"], "restarting", "{v}");
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same),
+            "the cooperative reload is parked, not merely offered"
+        );
+        // And the file really is the one the re-exec'd image reads.
+        assert!(
+            run.text().contains(&format!("secret_b64 = \"{KEY32}\"")),
+            "the key the run reloads onto is the one that was written"
+        );
+    }
+
+    /// `restart: false` is the staging opt-out: the file write is graded exactly as
+    /// it was before the reload existed — same line moved, same note, same
+    /// `restart_required` — so a caller can make three edits and reload once.
+    #[tokio::test]
+    async fn a_staged_key_write_writes_the_file_and_leaves_the_run_alone() {
+        let run = Run::new(MC);
+        let api = run.api();
+        let (status, v, _) = post(
+            api.clone(),
+            &body(
+                "meshcore",
+                "dmb",
+                json!({"secret_b64": KEY32, "restart": false}),
+            ),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true, "{v}");
+        assert_eq!(v["data"]["restarting"], false, "{v}");
+        assert_eq!(v["data"]["restart_required"], true, "{v}");
+        assert_eq!(
+            api.shared.take_restart(),
+            None,
+            "a staged write parks nothing"
+        );
+        assert!(
+            v["data"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("restart to bind the new key"),
+            "a staged write keeps the note that tells the operator to restart: {v}"
+        );
+        assert!(run.text().contains(&format!("secret_b64 = \"{KEY32}\"")));
+    }
+
+    /// A file that already held the key moves no byte, so there is nothing for a
+    /// run to reload — `restarting` is false with `restart` left at its default,
+    /// which is the case a page's button must not disappear over.
+    #[tokio::test]
+    async fn a_no_op_key_write_parks_no_reload() {
+        let run = Run::new(MC);
+        let before = run.bytes();
+        let api = run.api();
+        let (status, v, _) = post(
+            api.clone(),
+            &body("meshcore", "dmb", json!({"secret_b64": MC_OLD})),
+            local(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], false, "{v}");
+        assert_eq!(v["data"]["restarting"], false, "{v}");
+        assert_eq!(v["data"]["note"], "the file already said this", "{v}");
+        assert_eq!(api.shared.take_restart(), None, "a no-op parks nothing");
+        assert_eq!(run.bytes(), before, "and the file does not move");
     }
 }

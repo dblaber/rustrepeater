@@ -1841,6 +1841,7 @@ pub fn relay_run_view(
     // does is ask for status, and on a quiet band the loop may not push views
     // for minutes. A dashboard should see the duty budget and the active slot
     // from the first request, not zeros until something is heard.
+    push_config_source(cfg, shared);
     push_views(shared, &plan, &mut run, idx);
     // Set when a parked restart or scan request breaks the loop: the
     // cooperative exit below still runs (state flush, MQTT goodbye), and `main`
@@ -3777,6 +3778,25 @@ pub fn relay_run_view(
 fn mhz(hz: impl Into<u64>) -> String {
     let text = format!("{:.3}", hz.into() as f64 / 1e6);
     text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Tell the status views which file this run armed from, and what that file held
+/// at that moment. `Shared::config_pending` compares the file on disk against
+/// this, which is how the daemon can tell an operator "your edit is written and
+/// this process has not loaded it" — for a dashboard write *and* for an edit made
+/// in a terminal, which no route ever saw.
+///
+/// A run with no file (`None`) and a file that cannot be read right now push
+/// nothing, so `config_pending` answers *unknown* rather than claiming this run
+/// matches a file it never held.
+fn push_config_source(cfg: &Config, shared: Option<&server::Shared>) {
+    let Some(s) = shared else { return };
+    let Some(path) = cfg.source.as_deref() else {
+        return;
+    };
+    if let Ok(text) = std::fs::read_to_string(path) {
+        s.note_config_source(std::path::Path::new(path), text);
+    }
 }
 
 fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, active: usize) {
@@ -7969,6 +7989,9 @@ pub fn survey_run_view(cfg: &Config, stop: Stop, view: Option<Arc<server::Shared
     shared.note_survey_grid(true);
     let mut run = Run::new(cfg);
     survey_restore(cfg, &mut run, &shared);
+    // A survey run restarts too — a parked `Same` reloads the file, so the file
+    // and this run need comparing here as well as in the relay loop.
+    push_config_source(cfg, Some(&shared));
     if let Some(port) = cfg.server.port {
         server::start(port, shared.clone())
             .unwrap_or_else(|e| eprintln!("companion socket disabled: {e}"));

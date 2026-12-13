@@ -5,17 +5,20 @@
 //! HTTP handler must never do any of those things. Everything here is either a
 //! *reader* of the same views the companion socket serves ([`Shared`]) or a
 //! writer of the same two parked requests (`send`, `shutdown`) that the loop
-//! picks up between dwells. That is also why `POST /api/config/apply` answers
-//! `restart_required` instead of pretending it retuned a live run, and why
-//! [`slots_api`] hands back a diff and a candidate file instead of retuning one.
+//! picks up between dwells. That is also why every config write answers both
+//! `restart_required` (this run has not armed the file yet) and `restarting`
+//! (whether this write parked the reload that will), instead of pretending it
+//! retuned a live run, and why [`slots_api`] hands back a diff and a candidate
+//! file instead of retuning one.
 //!
 //! The read endpoints are thin adapters over [`crate::server::dispatch`], so the
 //! socket (`rr-cli ctl`) and the API cannot drift apart: one implementation,
 //! two transports.
 //!
-//! Off by default: no `[web] listen`, no server. A bind outside loopback without
-//! a token is refused by [`Config::validate`] — this API serves the config file
-//! (redacted) and can ask for a transmit.
+//! Off by default: no `[web] listen`, no server. A credential is *wanted* outside
+//! loopback — this API serves the config file (redacted) and can ask for a
+//! transmit — but a listener that holds none answers every request, because
+//! refusing one there would claim an authentication the daemon never performed.
 
 mod advert_api;
 mod assets;

@@ -2392,6 +2392,12 @@ pub struct Shared {
     /// loop owns the radio and the handover has to happen where the radio can
     /// be given up cleanly.
     restart: Mutex<Option<crate::restart::Target>>,
+    /// The file this run armed from and the exact text it held at that moment,
+    /// pushed by the engine at startup. [`Shared::config_pending`] compares the
+    /// file on disk against it, which is the only way the daemon can say "the
+    /// edit is written and the run has not loaded it" — including for an edit
+    /// made in a terminal, which no route ever saw.
+    config_source: Mutex<Option<ConfigSource>>,
     /// Whether the config file this run was started from describes a survey
     /// grid. Pushed by the engine at startup, read by `scan/start` — the fresh
     /// `survey` image re-reads that file, so the grid's absence is knowable
@@ -2406,6 +2412,15 @@ pub struct Shared {
     /// iteration. A handle, not a thread signal: the loop owns the radio and
     /// must not be interrupted mid-command.
     stop: crate::engine::Stop,
+}
+
+/// The config file a run armed from, as a path and the bytes it held. Held so
+/// the daemon can answer whether the file has moved since, without any route
+/// having to remember that it wrote something.
+#[derive(Debug, Clone)]
+struct ConfigSource {
+    path: std::path::PathBuf,
+    armed_with: String,
 }
 
 impl Shared {
@@ -2687,6 +2702,49 @@ impl Shared {
     /// its loop).
     pub fn park_restart(&self, target: crate::restart::Target) {
         *self.restart.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
+    }
+
+    /// Record the file this run armed from, and the text it held at that moment.
+    /// Pushed by the scan loop at startup, next to the plan and stats pushes: the
+    /// loop is the one thing that knows what the run is armed with.
+    pub fn note_config_source(&self, path: &std::path::Path, armed_with: String) {
+        *self.config_source.lock().unwrap_or_else(|p| p.into_inner()) = Some(ConfigSource {
+            path: path.to_path_buf(),
+            armed_with,
+        });
+    }
+
+    /// Whether the config file on disk has moved since this run armed with it.
+    ///
+    /// `Some(false)` is "the run is running the file"; `Some(true)` is "an edit is
+    /// written and this process has not loaded it", which is the state a
+    /// restart-to-apply control exists for. `None` is **unknown, not no**: a run
+    /// not started from a file has nothing to compare, and so does a file that
+    /// was unreadable at this instant (moved, unmounted, permission changed) —
+    /// claiming "up to date" about a file we cannot read would be a lie.
+    ///
+    /// Text equality, exactly like `/api/config`'s `matches_running`, so the two
+    /// facts about the same two texts cannot disagree. A write that reformats
+    /// without changing a value therefore reads as pending here *and* there, and
+    /// stops being pending the moment the restarted run arms with that text.
+    pub fn config_pending(&self) -> Option<bool> {
+        let src = self
+            .config_source
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let now = std::fs::read_to_string(&src.path).ok()?;
+        Some(now != src.armed_with)
+    }
+
+    /// The path `config_pending` is comparing, for a control that has to name
+    /// what it is about to reload. Never the file's contents.
+    pub fn config_path(&self) -> Option<String> {
+        self.config_source
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|s| s.path.display().to_string())
     }
 
     /// Take the parked request. Taking it is the whole API: the loop-top hook
@@ -3370,6 +3428,16 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     // One object per airframe: the bus is per airframe, so a
                     // single "mqtt" row cannot answer for two trees.
                     "mqtt": shared.bus_all(),
+                    // The file and this process. `pending: true` is "an edit is
+                    // written and this run has not loaded it" — from a dashboard
+                    // write or from `vi config.toml`, which no route ever saw.
+                    // `null` is not "no": it means there is no file to compare
+                    // (a run not started from one, or a file unreadable right
+                    // now), and the run cannot honestly claim to match it.
+                    "config": {
+                        "path": shared.config_path(),
+                        "pending": shared.config_pending(),
+                    },
                     "duty": {
                         "used_ms": duty_used_ms,
                         "budget_ms": duty_budget_ms,

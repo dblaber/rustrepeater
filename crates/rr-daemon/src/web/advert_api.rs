@@ -13,12 +13,16 @@
 //!
 //! ## The rules these two routes obey
 //!
-//! * **The scan loop owns the radio.** Nothing here touches `Shared`, `engine`
-//!   or a `TxQueue`: this writes a file and answers `restart_required`, exactly
-//!   like `/api/config/slots` and `/api/config/channels`. A schedule started
-//!   mid-run would be a second owner of the transmit path, and the advert and
-//!   nodeinfo schedulers keep state (`last_ts` must be strictly increasing, fact
-//!   23) that a mid-run start would silently reset.
+//! * **The scan loop owns the radio.** Nothing here touches `engine` or a
+//!   `TxQueue`: this writes a file and answers `restart_required`, exactly like
+//!   `/api/config/slots` and `/api/config/channels`. A schedule started mid-run
+//!   would be a second owner of the transmit path, and the advert and nodeinfo
+//!   schedulers keep state (`last_ts` must be strictly increasing, fact 23) that
+//!   a mid-run start would silently reset. The one thing it does park on `Shared`
+//!   is the cooperative reload a write that moved the file implies
+//!   (`config_api::park_reload`): a request the loop acts on at its own exit,
+//!   after the state flush, which is not a second hand on the transmit path.
+//!   `restart: false` declines it, for a caller staging several writes.
 //! * **The file on disk is the base**, not `api.running_text` — `apply` writes
 //!   and never reloads, so the two can disagree, and the file is the one about to
 //!   be overwritten (`slots_api::disk_text`; the same reasoning is in
@@ -68,7 +72,7 @@ use std::sync::Arc;
 use toml_edit::{DocumentMut, Item, Table, Value as Tv};
 
 use super::channels_api::{scrub, secrets_in};
-use super::config_api::{check, summary, write_toml};
+use super::config_api::{check, park_reload, restart_note, summary, write_toml};
 use super::slots_api::{disk_text, unified_diff};
 use super::Api;
 // `MAX_INTERVAL_S` lives in `config` beside the floors, so the `interval_max_s`
@@ -271,6 +275,10 @@ struct Body {
     alt_m: Option<i32>,
     #[serde(default)]
     precision_bits: Option<u32>,
+    /// Absent means: reload the run with what was just written. `false` writes
+    /// the file and leaves the run alone, for a caller staging several writes.
+    #[serde(default = "super::config_api::reload_wanted")]
+    restart: bool,
 }
 
 /// A refusal that has a status of its own.
@@ -388,6 +396,10 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
                     "backup": Value::Null,
                     "changed": false,
                     "restart_required": restart_required(api, &base, false),
+                    // Nothing was written, so nothing is reloading. The key is in
+                    // this answer too, because a payload shape must not depend on
+                    // which arm produced it.
+                    "restarting": false,
                     "matches_running": matches_running(api, &base),
                     "new_toml": scrub_base(&base),
                     "diff": "",
@@ -457,7 +469,8 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
     warnings.extend(action_warnings(target, &base, &cfg, &edits));
 
     if !changed {
-        // Nothing moved: no `.bak`, no write, and nothing new to restart for.
+        // Nothing moved: no `.bak`, no write, and nothing new to restart for — and
+        // no reload to park either, because a no-op must never cost a radio gap.
         return finish(
             api,
             target,
@@ -465,6 +478,7 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
             Answer {
                 report: None,
                 changed,
+                restarting: false,
                 diff: &diff,
                 new,
                 cfg: &cfg,
@@ -484,6 +498,14 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
     if let Some(w) = report.warning {
         warnings.push(w);
     }
+    // A write that moved the file is the operator asking the **run** to change,
+    // not only the file, so the reload comes with it: the same request
+    // `POST /api/restart` parks, which the loop takes at the top of its next
+    // iteration and leaves through its normal exit (state flush, good-bye,
+    // re-exec). Parked exactly once, here, after the rename — and `restart:
+    // false` is the opt-out for a caller staging several writes behind one
+    // reload.
+    let restarting = park_reload(api, true, changed, req.restart);
     finish(
         api,
         target,
@@ -491,6 +513,7 @@ fn apply_toggle(api: &Api, target: Target, body: axum::body::Bytes) -> Response 
         Answer {
             report: Some((&report.written, &report.backup)),
             changed,
+            restarting,
             diff: &diff,
             new,
             cfg: &cfg,
@@ -508,6 +531,11 @@ struct Answer<'a> {
     /// `(written, backup)` once there is a write; `None` for a no-op.
     report: Option<(&'a str, &'a str)>,
     changed: bool,
+    /// Whether the cooperative reload is parked behind this write. Carried in
+    /// rather than worked out here because `finish` is a pure answer builder:
+    /// parking belongs to the arm that renamed the file, and a function whose
+    /// job is to format an answer must not also be starting a reload.
+    restarting: bool,
     diff: &'a str,
     new: &'a str,
     cfg: &'a Config,
@@ -589,6 +617,7 @@ fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Respons
     let Answer {
         report,
         changed,
+        restarting,
         diff,
         new,
         cfg,
@@ -596,11 +625,18 @@ fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Respons
         mut warnings,
     } = got;
     let restart = restart_required(api, new, changed);
-    let note = if changed {
-        note_after_write(api, target, action)
-    } else {
-        "the file already said this".to_string()
-    };
+    // The route's own clause, unless the run is already reloading: a box that
+    // says `restarting` and then promises `restart to apply what changed` is the
+    // daemon contradicting its own green checkmark, which is the reason this note
+    // goes through `restart_note` rather than printing `restart to …` outright.
+    let note = restart_note(
+        restarting,
+        if changed {
+            note_after_write(api, target, action)
+        } else {
+            "the file already said this".to_string()
+        },
+    );
     let (written, backup) = match report {
         Some((w, b)) => (json!(w), json!(b)),
         None => (Value::Null, Value::Null),
@@ -621,6 +657,10 @@ fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Respons
                 "backup": backup,
                 "changed": changed,
                 "restart_required": restart,
+                // Whether the reload is already parked, i.e. whether the restart
+                // this answer is asking for is the daemon's next act rather than
+                // the operator's second click.
+                "restarting": restarting,
                 "matches_running": matches_running(api, new),
                 // The candidate and the diff are what make this auditable from
                 // another machine, and they are the two texts a neighbouring
@@ -1234,7 +1274,36 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         }
     }
 
+    /// Post a body with `"restart": false` filled in when the test did not name
+    /// it.
+    ///
+    /// Production defaults `restart` to true — a write that moved the file reloads
+    /// the run — but a test that is grading the file's text, a refusal, or a diff
+    /// has no business parking a restart it never intends to take, and a note
+    /// assertion written against `restart to …` would read `restarting`. Filling
+    /// the key in here keeps every existing test grading exactly what it graded
+    /// before; [`post_now`] is the one that sends the body verbatim, which is how
+    /// the production default gets graded instead.
+    ///
+    /// A body that is not JSON is passed through untouched: the route's own 400 is
+    /// what such a test is asserting, and the helper must not answer for it.
     async fn post(api: &Arc<Api>, target: Target, body: &str) -> (StatusCode, Value) {
+        let staged = serde_json::from_str::<Value>(body)
+            .ok()
+            .filter(|v| v.is_object())
+            .map(|mut v| {
+                v.as_object_mut()
+                    .unwrap()
+                    .entry("restart".to_string())
+                    .or_insert_with(|| json!(false));
+                v.to_string()
+            });
+        post_now(api, target, staged.as_deref().unwrap_or(body)).await
+    }
+
+    /// Post a body exactly as written. `restart` absent therefore means what it
+    /// means for a real caller: the daemon reloads the run with this write.
+    async fn post_now(api: &Arc<Api>, target: Target, body: &str) -> (StatusCode, Value) {
         let resp = match target {
             Target::McAdvertise => {
                 post_adverts(
@@ -1308,7 +1377,12 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         assert_eq!(run.text(), before);
 
         // And not for the route whose name has a default.
-        let (status, v) = post(&api, Target::NodeInfo, r#"{"action":"enable"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"action":"enable","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], json!(true));
         let cfg: Config = toml::from_str(&run.text()).unwrap();
@@ -1322,7 +1396,7 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         let (status, v) = post(
             &api,
             Target::McAdvertise,
-            r#"{"action":"enable","name":"bench"}"#,
+            r#"{"action":"enable","name":"bench","restart":false}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
@@ -1357,7 +1431,12 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         let run = Run::new(BASE);
         let api = run.api();
         let before = run.text();
-        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"disable"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"disable","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let d = &v["data"];
         assert_eq!(d["changed"], json!(false));
@@ -1368,6 +1447,7 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
             json!(false),
             "a value that did not move cannot need a restart: {d}"
         );
+        assert_eq!(d["restarting"], json!(false), "nothing was written: {d}");
         assert!(d["note"].as_str().unwrap().contains("already off"), "{d}");
         assert_eq!(run.text(), before, "no block was appended");
     }
@@ -1416,7 +1496,7 @@ cr = 5
         let (status, v) = post(
             &api,
             Target::McAdvertise,
-            r#"{"action":"set","enabled":true,"name":"bench","interval_s":900}"#,
+            r#"{"action":"set","enabled":true,"name":"bench","interval_s":900,"restart":false}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
@@ -1437,7 +1517,7 @@ cr = 5
         let (status, v) = post(
             &api,
             Target::NodeInfo,
-            r#"{"action":"set","enabled":true,"long_name":"bench","short_name":"RPT"}"#,
+            r#"{"action":"set","enabled":true,"long_name":"bench","short_name":"RPT","restart":false}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
@@ -1465,7 +1545,7 @@ cr = 5
         let (status, v) = post(
             &api,
             Target::NodeInfo,
-            r#"{"action":"set","key":"~/mynode.key"}"#,
+            r#"{"action":"set","key":"~/mynode.key","restart":false}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
@@ -1524,7 +1604,12 @@ cr = 5
         assert_eq!(run.text(), before, "a refused interval writes nothing");
 
         // And a legal one on both tables does write.
-        let (status, v) = post(&api, Target::NodeInfo, r#"{"interval_s":3600}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"interval_s":3600,"restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert!(run.text().contains("interval_s = 3600"), "{}", run.text());
 
@@ -1533,7 +1618,7 @@ cr = 5
         let (status, v) = post(
             &api,
             Target::McAdvertise,
-            r#"{"action":"set","enabled":true,"interval_s":900,"name":"bench"}"#,
+            r#"{"action":"set","enabled":true,"interval_s":900,"name":"bench","restart":false}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
@@ -1584,7 +1669,12 @@ cr = 5
         assert!(!run.text().contains("sneaky"));
 
         // And the plain enable works, leaving `[device] name` as the name.
-        let (status, v) = post(&api, Target::NodeInfo, r#"{"action":"enable"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"action":"enable","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let cfg: Config = toml::from_str(&run.text()).unwrap();
         assert!(cfg.nodeinfo.enabled);
@@ -1600,7 +1690,12 @@ cr = 5
         );
         let run = Run::new(&armed);
         let api = run.api();
-        let (status, v) = post(&api, Target::McAdvertise, r#"{"key":"~/two.key"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"key":"~/two.key","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let warnings = v["data"]["warnings"].as_array().unwrap();
         assert!(
@@ -1614,7 +1709,12 @@ cr = 5
         // already holds it.
         let run2 = Run::new(&run.text());
         let api2 = run2.api();
-        let (status, v) = post(&api2, Target::McAdvertise, r#"{"key":"~/two.key"}"#).await;
+        let (status, v) = post(
+            &api2,
+            Target::McAdvertise,
+            r#"{"key":"~/two.key","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], json!(false));
         assert!(v["data"]["warnings"]
@@ -1670,7 +1770,12 @@ cr = 5
         );
         let run = Run::new(&shaped);
         let api = run.api();
-        let (status, v) = post(&api, Target::McAdvertise, r#"{"interval_s":1800}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"interval_s":1800,"restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let on_disk = run.text();
         assert!(on_disk.contains("# the bench's own identity"), "{on_disk}");
@@ -1696,7 +1801,7 @@ cr = 5
         let (status, v) = post(
             &api,
             Target::NodeInfo,
-            r#"{"enabled":true,"interval_s":7200,"long_name":"bench repeater","short_name":"RPT","slot":"longfast-us"}"#,
+            r#"{"enabled":true,"interval_s":7200,"long_name":"bench repeater","short_name":"RPT","slot":"longfast-us","restart":false}"#,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
@@ -1731,7 +1836,12 @@ cr = 5
         let run = Run::new(BASE);
         let api = run.api();
 
-        let (status, v) = post(&api, Target::NodeInfo, r#"{"slot":"elsewhere"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"slot":"elsewhere","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], json!(true), "{v}");
         let warned: Vec<&str> = v["data"]["warnings"]
@@ -1755,7 +1865,12 @@ cr = 5
         // The same request again: the file already says it, so nothing moves and
         // the notice has nothing to warn about.
         let api = run.api();
-        let (status, v) = post(&api, Target::NodeInfo, r#"{"slot":"elsewhere"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::NodeInfo,
+            r#"{"slot":"elsewhere","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], json!(false), "{v}");
         assert!(
@@ -1790,7 +1905,12 @@ cr = 5
             ..Default::default()
         });
 
-        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"disable"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"disable","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], json!(true), "{v}");
         let note = v["data"]["note"].as_str().unwrap();
@@ -1817,7 +1937,12 @@ cr = 5
         let run = Run::new(&armed);
         let api = run.api(); // no `set_identity`: `armed` is false
 
-        let (status, v) = post(&api, Target::McAdvertise, r#"{"action":"disable"}"#).await;
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"disable","restart":false}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let note = v["data"]["note"].as_str().unwrap();
         assert_eq!(note, "restart to stop broadcasting", "{note}");
@@ -1846,5 +1971,102 @@ cr = 5
             !note.contains("goes out in"),
             "no frame to count down: {note}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // A write that moved the file reloads the run.
+    //
+    // The route still never touches the radio: it parks the same request
+    // `POST /api/restart` parks, and the scan loop — which owns the radio — acts
+    // on it at its own exit. What these tests grade is the parking and its
+    // answer, not the exec: the parked `Target` on `Shared` is the whole
+    // observable effect a route is allowed to have on the run.
+    // ---------------------------------------------------------------------
+
+    /// The default is the point of the change: an operator who moved a value wants
+    /// the **run** to change, not only the file, so a body that says nothing about
+    /// `restart` reloads. The answer says so in the field a page watches
+    /// (`restarting`) and in the one word the note collapses to, because a clause
+    /// reading `restart to start broadcasting` under a box that is already
+    /// broadcasting the change contradicts itself.
+    #[tokio::test]
+    async fn a_changed_write_reloads_the_run_without_being_asked() {
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v) = post_now(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"enable","name":"bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], json!(true), "{d}");
+        assert_eq!(d["restarting"], json!(true), "{d}");
+        assert_eq!(d["note"], json!("restarting"), "{d}");
+        // `restart_required` keeps its own meaning: THIS RUN is not yet armed from
+        // the file. It is true here for the same reason the reload is parked, and
+        // it will stay true for the few hundred milliseconds the handover takes.
+        assert_eq!(d["restart_required"], json!(true), "{d}");
+        assert!(run.text().contains("[mc_advertise]"), "the write landed");
+        assert_eq!(
+            api.shared.take_restart(),
+            Some(crate::restart::Target::Same),
+            "the loop is what reloads, and it was asked"
+        );
+    }
+
+    /// The opt-out, graded as the same write: the file still moves and the answer
+    /// still says `restart_required`, but nothing is parked, so a caller staging
+    /// five writes gets one reload at the end instead of five radio gaps.
+    #[tokio::test]
+    async fn a_staged_write_writes_the_file_and_leaves_the_run_alone() {
+        let run = Run::new(BASE);
+        let api = run.api();
+
+        let (status, v) = post(
+            &api,
+            Target::McAdvertise,
+            r#"{"action":"enable","name":"bench"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], json!(true), "{d}");
+        assert_eq!(d["restarting"], json!(false), "{d}");
+        assert_eq!(
+            d["note"],
+            json!("restart to start broadcasting"),
+            "the route's own clause survives the opt-out: {d}"
+        );
+        assert!(run.text().contains("[mc_advertise]"), "the write landed");
+        assert_eq!(api.shared.take_restart(), None, "staged, not parked");
+    }
+
+    /// The no-op costs nothing. The file already said it, so there was no write,
+    /// nothing to arm and — the reason this is a separate assertion from the two
+    /// above — no reload either. A button pressed twice must not buy a radio gap.
+    #[tokio::test]
+    async fn a_write_that_changed_nothing_parks_no_restart() {
+        let armed = format!(
+            "{BASE}\n[mc_advertise]\nenabled = true\nname = \"bench\"\ninterval_s = 43200\n"
+        );
+        let run = Run::new(&armed);
+        let api = run.api();
+        let before = run.text();
+
+        // Nothing named: the file already says exactly this, so `changed` is false
+        // and no reload follows. Graded with the default `restart` in force, which
+        // is the case that matters — a no-op must not reload even by accident.
+        let (status, v) = post_now(&api, Target::McAdvertise, r#"{"name":"bench"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let d = &v["data"];
+        assert_eq!(d["changed"], json!(false), "{d}");
+        assert_eq!(d["written"], Value::Null, "{d}");
+        assert_eq!(d["restarting"], json!(false), "{d}");
+        assert_eq!(d["note"], json!("the file already said this"), "{d}");
+        assert_eq!(run.text(), before, "untouched");
+        assert_eq!(api.shared.take_restart(), None, "a no-op never reloads");
     }
 }
