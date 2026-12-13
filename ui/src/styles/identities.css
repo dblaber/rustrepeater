@@ -1,10 +1,11 @@
-/* The Identities page (`components/IdentitiesPage.tsx`): three cards, one per
-   scheduled broadcast — advert, nodeinfo, position — each with its fields, its
-   cadence picker and a read-only `carried by slot` fact. Every class here is
-   `idp-`-prefixed: the shared stylesheet's single-word classes are global, and
-   a local element that borrows one inherits a layout it was never meant to
-   have (the histogram's `.empty` is the cautionary tale). Colours are the
-   tokens in `styles.css`; this file invents none. */
+/* The Identities page (`components/IdentitiesPage.tsx`): the generator card
+   and one card per identity — advert, nodeinfo, position — each with its
+   fields, its cadence picker, the key's node id and a read-only
+   `carried by slot` fact. Every class here is `idp-`-prefixed: the shared
+   stylesheet's single-word classes are global, and a local element that borrows
+   one inherits a layout it was never meant to have (the histogram's `.empty` is
+   the cautionary tale). Colours are the tokens in `styles.css`; this file
+   invents none. */
 
 /* The same rail the Overview's identity grid uses, so the cards sit on one
    grid: `min(340px, 100%)` is the slot grid's floor — a 320 px phone cannot
@@ -24,6 +25,19 @@
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+}
+
+/* The carrier line and the key's node id share one row: the note keeps its own
+   wrapping, the chip sits beside it, and neither borrows the other's margins. */
+.idp-id-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.idp-id-row .idp-carried {
+  margin: 0;
 }
 
 .idp-head {
@@ -126,6 +140,18 @@
 }
 .idp-send-msg.err {
   color: var(--err-ink);
+}
+
+/* The key path lives under one collapsed word. The disclosure borrows the
+   shared `.adv` box; the body is padded here, and a collapsed `<details>` is
+   only hidden by the UA sheet — any `display` on the body would unhide it —
+   so the `:not([open])` rule is the one that keeps a closed Advanced from
+   painting (the trap the interval and password pickers already carry). */
+.idp-adv-body {
+  padding: 0 14px 4px;
+}
+.idp-adv:not([open]) > .idp-adv-body {
+  display: none;
 }
 
 @media (max-width: 560px) {
