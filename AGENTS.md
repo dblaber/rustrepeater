@@ -3286,21 +3286,23 @@ built around, in one line each:
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
   `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-13,
-  the identity-generator + one-Live-screen round: `rustrepeater:local` =
-  `arm64-20261213c` = image `0e47950b5cf6` on fadeface, which the dev host calls
-  `aff86a8fe47f`: `docker save | docker load` gives a different id on each host,
+  the slot-identity + Packets/Raw-log round: `rustrepeater:local` =
+  `arm64-20261213d` = image `276b0d17106d` on fadeface, which the dev host calls
+  `707c8838a494`: `docker save | docker load` gives a different id on each host,
   so an id never proves a deploy landed; the previous run is
-  `rustrepeater:prev` = `arm64-20261213b` = `9798592cd315` — the identity-add fix:
-  adding an entity is additive, so it cannot take the run's identity — with
-  `arm64-20261213a` = `e212b701bba4` (named identity entities and the slot picker)
-  and `arm64-20261212g` = `f533922cb415` (slot-owned kinds) behind it, so a
-  rollback is one retag), and a merged change is a *running* change until
-  something older replaces it — check `docker ps` before blaming a restart step
-  that was skipped. The deploy was proved by the served bundle: local
-  `ui/dist/assets/index-mhP38Bjf.js` / `index-CJaRoMAz.css` are byte-identical
+  `rustrepeater:prev` = `arm64-20261213c` = `0e47950b5cf6` — the generator /
+  one-Live-screen round — with `arm64-20261213b` = `9798592cd315` (the
+  identity-add fix: adding an entity is additive, so it cannot take the run's
+  identity), `arm64-20261213a` = `e212b701bba4` (named identity entities and the
+  slot picker) and `arm64-20261212g` = `f533922cb415` (slot-owned kinds) behind
+  it, so a rollback is one retag), and a merged change is a *running* change
+  until something older replaces it — check `docker ps` before blaming a restart
+  step that was skipped. The deploy was proved by the served bundle: local
+  `ui/dist/assets/index-mQyKUqdN.js` / `index-CVubyHlD.css` are byte-identical
   to what `http://fadeface:8081/assets/…` answered (`sha256` equal), and the
-  bundle carries `Generate identity` and `Mesh protocol`; the container is
-  `healthy` after `--force-recreate`. **A deploy of an identity change is verified by the startup
+  bundle carries `Generate identity`, `Slots & identities`, `Not on a slot`,
+  `Raw log` and `Add identity`; the container is `healthy` after
+  `--force-recreate`. **A deploy of an identity change is verified by the startup
   banner, not just the bundle**: `[mc_advertise] node 0225c4 …` / `[nodeinfo]
   !9d211c4e …` / `mc relay ENABLED … path_hash=0225c4 (our identity)` must read
   exactly as they did before, because that trio is what the entity ordering
