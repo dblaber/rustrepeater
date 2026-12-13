@@ -36,8 +36,36 @@ const KIND_GROUP = new Map(KIND_GROUPS.flatMap((g) => g.kinds.map((k) => [k, g.l
 const groupOf = (kind: string) => KIND_GROUP.get(kind) ?? "phy";
 
 /**
- * Live event console. The stream is owned by <EventsProvider>; this is a view
- * over it.
+ * Live event console — the thin page wrapper: one page head over the body.
+ * The consolidated Live screen (`LivePage`) renders the body directly and
+ * owns the single head, so this wrapper exists only for a standalone mount.
+ */
+export function EventsConsole() {
+  return (
+    <>
+      <PageTitle
+        title="Live"
+        summary="The daemon's event log, oldest first."
+        help={
+          <>
+            <p>
+              The strip counts only what arrived since this page opened, so a seeded row or a
+              restored tail is listed but never counted.
+            </p>
+            <p>
+              Scrolling up parks the view; <em>Follow live</em> jumps back. Clear hides the rows and
+              restarts the strip — chip counts are the current view, not the run's totals.
+            </p>
+          </>
+        }
+      />
+      <EventsConsoleBody />
+    </>
+  );
+}
+
+/**
+ * The console body, without a page head — what the Live screen embeds.
  *
  * There is deliberately no "freeze the list" control any more. Following is
  * scroll-derived instead (see useFollowScroll): the view is pinned to the newest
@@ -46,7 +74,7 @@ const groupOf = (kind: string) => KIND_GROUP.get(kind) ?? "phy";
  * truths and only one of them is the daemon's. Clear still hides what is
  * already here; re-sync pulls whatever the stream missed.
  */
-export function EventsConsole() {
+export function EventsConsoleBody() {
   const { status, events, lagged, truncated, resync, clear, cursor } = useEvents();
   const [activeGroups, setActiveGroups] = useState<Set<string>>(new Set());
 
@@ -87,22 +115,6 @@ export function EventsConsole() {
 
   return (
     <div className="console-wrap">
-      <PageTitle
-        title="Live events"
-        summary="The daemon's event log, oldest first."
-        help={
-          <>
-            <p>
-              The strip counts only what arrived since this page opened, so a seeded row or a
-              restored tail is listed but never counted.
-            </p>
-            <p>
-              Scrolling up parks the view; <em>Follow live</em> jumps back. Clear hides the rows and
-              restarts the strip — chip counts are the current view, not the run's totals.
-            </p>
-          </>
-        }
-      />
       <ConsoleLive key={sessionKey} />
       <div className="console-toolbar">
         <div className="kind-chips">

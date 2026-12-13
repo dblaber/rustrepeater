@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { X } from "lucide-react";
 import type { Route } from "../router";
-import { NAV } from "../nav";
+import { NAV, tabOf } from "../nav";
 import { RunControls } from "./RunControls";
 import { InstallApp, Logout } from "./InstallApp";
 import { ThemePicker } from "./ThemePicker";
@@ -84,8 +84,8 @@ export function MoreSheet({
               <button
                 key={item.to}
                 type="button"
-                className={`sheet-link${route === item.to ? " active" : ""}`}
-                aria-current={route === item.to ? "page" : undefined}
+                className={`sheet-link${tabOf(route) === item.to ? " active" : ""}`}
+                aria-current={tabOf(route) === item.to ? "page" : undefined}
                 onClick={() => {
                   navigate(item.to);
                   onClose();

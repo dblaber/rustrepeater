@@ -1,0 +1,69 @@
+/* The Live screen (components/LivePage.tsx): one page head, one view switch,
+   two bodies. Colours are the tokens in styles.css; this file invents none.
+   The chosen view carries aria-pressed, full weight and a rule — never tint
+   alone. */
+
+/* The wrapper carries the height the console's own wrap used to: the page head
+   now sits *above* the body instead of inside it, so the fill has to start one
+   level up or the log loses the screen it was sized for. The gap matches
+   `.main-inner`'s section rhythm, so both bodies keep the spacing they had as
+   pages of their own. */
+.live-page {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-height: calc(100vh - 88px);
+}
+
+/* Inside the wrapper the console fills what is left instead of claiming a
+   whole viewport of its own under a head. */
+.live-page .console-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+/* Phone: the document scrolls (styles.css drops the console's viewport sizing
+   at the same width), so the wrapper must not keep a viewport-tall floor. */
+@media (max-width: 760px) {
+  .live-page { min-height: 0; }
+}
+
+/* The view switch: Log and Frames as one segmented pair in the page head. */
+.live-seg {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.live-pick {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 88px;
+  padding: 4px 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+.live-pick:hover { color: var(--text); }
+.live-pick:active { transform: scale(0.96); }
+
+.live-pick.on {
+  color: var(--teal);
+  border-color: var(--accent-line);
+  background: var(--teal-soft);
+  font-weight: 700;
+}

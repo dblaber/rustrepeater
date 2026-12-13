@@ -28,7 +28,7 @@ const PROTOCOLS: Array<[string, string]> = [
 ];
 
 /**
- * The buckets a row can be filed under, offered per airframe: the filter is the
+ * The buckets a row can be filed under, offered per Mesh protocol: the filter is the
  * row's semantic `kind`, not an exact `packet` label, so the choices are the
  * daemon's own buckets rather than every port name it may answer with. MeshCore
  * has no port-number taxonomy — `text`, `advert` and the frames it does not
@@ -61,7 +61,7 @@ const MESHCORE_KINDS: Option = [
   ["frame", "other frame"],
 ];
 
-/** What this airframe can be asked for. No protocol yet = both, so the union. */
+/** What this protocol can be asked for. No protocol yet = both, so the union. */
 function kindOptions(protocol: string): Option {
   if (protocol === "meshcore") return MESHCORE_KINDS;
   if (protocol === "meshtastic") return MESHTASTIC_KINDS;
@@ -87,8 +87,8 @@ function unicast(e: SnoopEntry): string | null {
   }`;
 }
 
-/** Why a row has no text. Both airframes answer this differently, and the
- * sentence has to be the one that airframe can honestly say: a Meshtastic frame
+/** Why a row has no text. Both protocols answer this differently, and the
+ * sentence has to be the one that protocol can honestly say: a Meshtastic frame
  * names its channel by a hash no key alone predicts, a MeshCore group text says
  * which channel it is on in its own payload, and a frame that was parsed only
  * far enough to name its type is not a PHY hearing with no header at all.
@@ -134,7 +134,7 @@ function whyNotText(e: SnoopEntry): string {
 
 /**
  * The origin *inside* the source. Slot and channel answer where it arrived;
- * this answers who sent it, and says plainly when the airframe does not carry
+ * this answers who sent it, and says plainly when the protocol does not carry
  * a sender (a MeshCore group text has no identity — AGENTS fact 19).
  */
 function origin(e: SnoopEntry): string {
@@ -175,7 +175,7 @@ function origin(e: SnoopEntry): string {
 /**
  * The one-line description the packet viewer shows for a row, built from this
  * row's own fields and nothing else: what arrived, what it carried, which slot
- * heard it, how the frame names its channel, and who sent it when the airframe
+ * heard it, how the frame names its channel, and who sent it when the protocol
  * says so. The frame's own name comes first (`POSITION_APP`, `GRP_TXT`), and the
  * bucket only stands in when the daemon did not name it; the content is clipped
  * to stay one line, because a title is a line and not a paragraph. A channel
@@ -325,7 +325,40 @@ function SnoopRow({
   );
 }
 
+/**
+ * Snoop — the thin page wrapper: one page head over the body. The consolidated
+ * Live screen (`LivePage`) renders the body directly and owns the single head.
+ */
 export function SnoopPage() {
+  return (
+    <>
+      <PageTitle
+        title="Live"
+        summary="Every frame heard on every slot — open a row to see it."
+        help={
+          <>
+            <p>
+              Updates live and holds still while you read — nothing to refresh. The ring fills as
+              frames arrive on armed slots.
+            </p>
+            <p>
+              A row opens what the daemon recorded, undecryptable rows included. A MeshCore text
+              carries no sender identity; an advert's name is the sender's claim.
+            </p>
+          </>
+        }
+      />
+      <SnoopBody />
+    </>
+  );
+}
+
+/**
+ * The snoop feed body, without a page head — what the Live screen embeds. The
+ * stream status chip rides here rather than in a head, because the head belongs
+ * to the page that embeds this body.
+ */
+export function SnoopBody() {
   const snoop = useSnoop();
   const now = useNow();
   const [shown, setShown] = useState(RENDER_STEP);
@@ -378,9 +411,9 @@ export function SnoopPage() {
     fromRef.current = null;
   }, []);
 
-  // What this airframe can be asked for. A bucket the newly chosen airframe has
+  // What this protocol can be asked for. A bucket the newly chosen protocol has
   // no rows for would leave the select blank and the feed filtered to nothing,
-  // so an airframe change that drops the current bucket clears it in one update.
+  // so a protocol change that drops the current bucket clears it in one update.
   const kinds = kindOptions(snoop.filters.protocol);
   const setProtocol = (protocol: string) =>
     snoop.setFilters(
@@ -391,27 +424,12 @@ export function SnoopPage() {
 
   return (
       <>
-      <PageTitle
-        title="Snoop"
-        summary="Every frame heard on every slot — open a row to see it."
-        help={
-          <>
-            <p>
-              Updates live and holds still while you read — nothing to refresh. The ring fills as
-              frames arrive on armed slots.
-            </p>
-            <p>
-              A row opens what the daemon recorded, undecryptable rows included. A MeshCore text
-              carries no sender identity; an advert's name is the sender's claim.
-            </p>
-          </>
-        }
-      >
+      <div className="snoop-state-row">
         <span className={`snoop-state${live ? " live" : ""}`} role="status">
           <span className="snoop-dot" />
           {snoop.status}
         </span>
-      </PageTitle>
+      </div>
 
       <div className="card pad snoop-bar">
         <label className="field">

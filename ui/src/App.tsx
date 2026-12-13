@@ -5,10 +5,9 @@ import { useRoute } from "./router";
 import { useAuth } from "./context/AuthContext";
 import { gateOpen, observeNeeded } from "./authStore";
 import { get } from "./api";
-import { NAV, TAB_ROUTES } from "./nav";
+import { NAV, TAB_ROUTES, tabOf } from "./nav";
 import { Dashboard } from "./components/Dashboard";
-import { EventsConsole } from "./components/EventsConsole";
-import { SnoopPage } from "./components/SnoopPage";
+import { LivePage } from "./components/LivePage";
 import { ScanPage } from "./components/ScanPage";
 import { MetricsPage } from "./components/MetricsPage";
 import { NodesPage } from "./components/NodesPage";
@@ -129,8 +128,8 @@ function Shell() {
   const page = useMemo(() => {
     switch (route) {
       case "/": return <Dashboard />;
-      case "/events": return <EventsConsole />;
-      case "/snoop": return <SnoopPage />;
+      case "/events": return <LivePage view="log" />;
+      case "/snoop": return <LivePage view="frames" />;
       case "/scan": return <ScanPage />;
       case "/metrics": return <MetricsPage />;
       case "/nodes": return <NodesPage />;
@@ -145,11 +144,13 @@ function Shell() {
 
   // The More sheet belongs to the shell, not to a page: it holds every section,
   // so opening it after a navigation would be a drawer the reader has to close
-  // again. A route outside the four tabs lights More — which is also the answer
-  // to "where am I", since the bar never lights a tab for a page it does not hold.
+  // again. A route outside the tabs lights More — which is also the answer to
+  // "where am I", since the bar never lights a tab for a page it does not hold.
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [route]);
-  const onTabs = TAB_ROUTES.includes(route);
+  // `/snoop` is the Live screen's Frames view, so it answers to the Live tab:
+  // every "which section is lit" question goes through `tabOf`.
+  const onTabs = TAB_ROUTES.includes(tabOf(route));
   // Closing hands focus back to whichever control opened the sheet: a dialog that
   // vanishes leaves a keyboard user with no cursor, and the opener is the one
   // place they know where it was.
@@ -216,9 +217,9 @@ function Shell() {
             <button
               key={item.to}
               type="button"
-              className={`nav-link${route === item.to ? " active" : ""}`}
+              className={`nav-link${tabOf(route) === item.to ? " active" : ""}`}
               onClick={() => navigate(item.to)}
-              aria-current={route === item.to ? "page" : undefined}
+              aria-current={tabOf(route) === item.to ? "page" : undefined}
             >
               <item.icon size={17} aria-hidden="true" />
               <span>{item.label}</span>
@@ -259,7 +260,7 @@ function Shell() {
         {TAB_ROUTES.map((to) => {
           const item = NAV.find((n) => n.to === to);
           if (!item) return null;
-          const active = route === to;
+          const active = tabOf(route) === to;
           return (
             <button
               key={to}
