@@ -836,9 +836,10 @@ export function IdentitiesPage() {
   }
   if (!eff) return null;
 
-  const identities = eff.identities && eff.identities.length > 0
-    ? eff.identities
-    : legacyIdentities(eff);
+  // An empty array is a real answer: every identity table is off or removed.
+  // Falling back to the legacy tables whenever the array is empty re-rendered
+  // the entity the operator had just removed, so Remove looked broken.
+  const identities = eff.identities != null ? eff.identities : legacyIdentities(eff);
 
   return (
     <>

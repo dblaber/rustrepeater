@@ -1,13 +1,21 @@
 import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch } from "lucide-react";
 import { StatCard } from "./StatCard";
-import { SlotCard } from "./SlotCard";
+import { SlotCard, SlotIdentityRow, type SlotIdentity } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
-import { IdentitySummary } from "./IdentitySummary";
 import { FirstRun } from "./FirstRun";
 import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
-import { get, type BusView, type Effective, type RadioLink, type Status } from "../api";
+import {
+  get,
+  type BusView,
+  type Effective,
+  type IdentityEntity,
+  type IdentitySide,
+  type IdentityView,
+  type RadioLink,
+  type Status,
+} from "../api";
 import { useAuth } from "../context/AuthContext";
 import { dutyPct, formatNumber, ms, period, uptime } from "../format";
 import { useNow } from "../hooks/useNow";
@@ -15,6 +23,126 @@ import { useNow } from "../hooks/useNow";
 function Row({ label, hint }: { label: string; hint?: string }) {
   return (
     <div className="section-title"><h2>{label}</h2>{hint ? <span className="hist-label">{hint}</span> : null}<span className="rule" /></div>
+  );
+}
+
+function identityKindLabel(kind: string): string {
+  switch (kind) {
+    case "mc_advertise":
+      return "MeshCore advert";
+    case "nodeinfo":
+      return "Meshtastic nodeinfo";
+    case "position":
+      return "Fixed position";
+    default:
+      return kind.replace(/_/g, " ");
+  }
+}
+
+/** The identity entity flattened into what a slot card shows. The run's armed
+ * `IdentitySide` carries the truthful `armed` state; the file's entity carries
+ * the resolved slot and a key-derived node id. */
+function slotIdentityOf(
+  entity: IdentityEntity,
+  side: IdentitySide | undefined,
+  view: IdentityView | null | undefined,
+): SlotIdentity {
+  const isPosition = entity.kind === "position";
+  return {
+    id: entity.id,
+    kind: entity.kind,
+    label: identityKindLabel(entity.kind),
+    name: isPosition
+      ? null
+      : entity.name ?? entity.long_name ?? side?.name ?? null,
+    nodeId: entity.node_id ?? side?.node_id ?? null,
+    enabled: entity.enabled,
+    armed: isPosition ? (view?.position?.armed ?? false) : (side?.armed ?? false),
+  };
+}
+
+function identitySlot(
+  entity: IdentityEntity,
+  side: IdentitySide | undefined,
+  view: IdentityView | null | undefined,
+): string | null {
+  if (entity.kind === "position") return view?.position?.slot ?? entity.slot ?? null;
+  return side?.slot ?? entity.slot ?? null;
+}
+
+/** The identities a slot carries on this run. `effective.identities` is the
+ * configured shape; `/api/status`'s identity items supply the armed truth.
+ * The resolved slot is the engine's, not a second derivation this page makes
+ * from a name. */
+function identitiesForSlot(
+  slotName: string,
+  effective: Effective | null,
+  view: IdentityView | null | undefined,
+): SlotIdentity[] {
+  const entities = effective?.identities;
+  if (entities == null) {
+    // Older daemon: fall back to the engine's own rows, which still carry id,
+    // node id and resolved slot.
+    return (view?.items ?? [])
+      .filter((side) => side.slot === slotName && side.id)
+      .map((side) => ({
+        id: side.id as string,
+        kind: side.kind ?? "nodeinfo",
+        label: identityKindLabel(side.kind ?? "nodeinfo"),
+        name: side.name ?? null,
+        nodeId: side.node_id ?? null,
+        enabled: side.enabled,
+        armed: side.armed,
+      }));
+  }
+  return entities
+    .map((entity) => {
+      const side = view?.items?.find((item) => item.id === entity.id);
+      return { entity, side, slot: identitySlot(entity, side, view) };
+    })
+    .filter(({ slot }) => slot === slotName)
+    .map(({ entity, side }) => slotIdentityOf(entity, side, view));
+}
+
+/** Identities that are configured but no slot carries. They stay visible on
+ * the Overview rather than disappearing from a page that is now slot-shaped. */
+function unassignedIdentities(
+  effective: Effective | null,
+  view: IdentityView | null | undefined,
+  slots: Status["slots"],
+): SlotIdentity[] {
+  const entities = effective?.identities;
+  if (entities == null) return [];
+  const names = new Set(slots.map((slot) => slot.name));
+  return entities
+    .map((entity) => {
+      const side = view?.items?.find((item) => item.id === entity.id);
+      return { entity, side, slot: identitySlot(entity, side, view) };
+    })
+    .filter(({ slot }) => !slot || !names.has(slot))
+    .map(({ entity, side }) => slotIdentityOf(entity, side, view));
+}
+
+function UnassignedIdentities({ identities }: { identities: SlotIdentity[] }) {
+  if (identities.length === 0) return null;
+  return (
+    <section className="card slot slot-unassigned">
+      <div className="slot-head">
+        <div className="name">
+          Not on a slot
+          <small>configured identity</small>
+        </div>
+      </div>
+      <div className="slot-ident">
+        <span className="slot-ident-label">identity</span>
+        <div className="slot-ident-list">
+          {identities.map((identity) => (
+            <SlotIdentityRow key={identity.id} identity={identity} />
+          ))}
+        </div>
+      </div>
+      <p className="hist-label">Assign it on Slots.</p>
+    </section>
   );
 }
 
@@ -130,23 +258,22 @@ export function Dashboard() {
       <Row label="Live activity" hint="heard and sent, live" />
       <AirActivity />
 
-      <Row label="Slots" hint={`${data.slots.length} armed`} />
-      <div className="slot-grid">
-        {data.slots.map((slot) => <SlotCard key={slot.name} slot={slot} />)}
-      </div>
-
-      {/* All three identities in one read-only card since the split: the two
-          identity frames and the fixed position, each answering with the run's
-          own truth. Editing lives on /identities. The position half keeps the
-          old gate — a daemon that answers neither half of the table gets no
-          half, rather than a heading dangling over nothing. */}
-      <Row label="Configured identity" hint="what this radio broadcasts as" />
-      <IdentitySummary
-        identity={data.identity}
-        effective={effective}
-        monitor={data.monitor}
-        now={clock}
+      <Row
+        label="Slots & identities"
+        hint={`${data.slots.length} armed · each slot shows what it carries`}
       />
+      <div className="slot-grid">
+        {data.slots.map((slot) => (
+          <SlotCard
+            key={slot.name}
+            slot={slot}
+            identities={identitiesForSlot(slot.name, effective, data.identity)}
+          />
+        ))}
+        <UnassignedIdentities
+          identities={unassignedIdentities(effective, data.identity, data.slots)}
+        />
+      </div>
 
       <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} />
     </>

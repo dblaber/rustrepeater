@@ -44,8 +44,8 @@ export function EventsConsole() {
   return (
     <>
       <PageTitle
-        title="Live"
-        summary="The daemon's event log, oldest first."
+        title="Raw log"
+        summary="The daemon's raw event log, oldest first."
         help={
           <>
             <p>

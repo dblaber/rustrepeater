@@ -104,10 +104,11 @@
   margin-top: 12px;
 }
 
-/* The editable identity picker on a slot card: one toggle per identity kind
-   the slot's airframe can carry. A legacy assignment arrives selected, so the
-   operator sees what this slot owns before touching it. Buttons wrap on narrow
-   cards; the 44 px target comes from `.btn.sm`, never from a fixed height. */
+/* The editable identity picker on a slot card: the identities this slot
+   carries stay as removable chips, and one select adds another. A radio may
+   know many entities, so a rail of one button per identity does not stay
+   readable. The 44 px target comes from `.btn.sm` / the select, never from a
+   fixed height. */
 .slot-identities {
   display: flex;
   flex-wrap: wrap;
@@ -132,4 +133,25 @@
 
 .slot-identities .ident-toggle.on .ident-flag {
   color: var(--teal);
+}
+
+/* "Add identity…" is a picker, not one button per identity: a radio may know
+   many entities, and a wrapped rail of toggles stops being readable past a
+   handful. Selected identities stay as their own removable chips above it. */
+.slot-ident-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+}
+.slot-ident-add .hist-label {
+  margin: 0;
+  white-space: nowrap;
+}
+.slot-ident-add select.input {
+  width: auto;
+  min-width: 180px;
+  max-width: 260px;
+  min-height: 44px;
 }

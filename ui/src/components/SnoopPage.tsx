@@ -334,12 +334,12 @@ export function SnoopPage() {
     <>
       <PageTitle
         title="Live"
-        summary="Every frame heard on every slot — open a row to see it."
+        summary="Every packet heard on every slot — open a row to see it."
         help={
           <>
             <p>
               Updates live and holds still while you read — nothing to refresh. The ring fills as
-              frames arrive on armed slots.
+              packets arrive on armed slots.
             </p>
             <p>
               A row opens what the daemon recorded, undecryptable rows included. A MeshCore text

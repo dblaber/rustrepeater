@@ -34,7 +34,8 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "Separate MQTT broker for meshtastic vs meshcore" (2026-12-11) | **done 2026-12-11, browser-verified** — `[mqtt.meshtastic] url` / `[mqtt.meshcore] url` (with their own `username`/`password`/`password_env`) override `[mqtt]`'s for that protocol's session alone. Shadowing per chain: a slice holding a `password`/`password_env` resolves its own chain alone, `url`/`username` fall back field by field; `enabled = true` needs a broker *somewhere*, not everywhere. `mqtt::start` resolves broker and password per airframe, so one protocol's dead broker is that protocol's row while the other keeps publishing; each session dials its own username. The route takes the slice keys, gates a slice `password` by `key_edits`, removes a dead slice `password_env` silently in the same write, refuses an unset slice env with no slice password; `mqtt_file.<air>.url` is served parsed and a slice `password` as `{set, len}` (a hand-written one was the place the old slice loop served raw). Dashboard: a Broker URL field per airframe (blank = the shared broker; clearing one is a real edit) and a Default/Meshtastic/MeshCore picker on the broker-password card. Graded: two mosquitto instances (18841/18842), both sessions connected to their own broker with a retained status on each, and 27/27 CDP checks on `/config` — seeds, the two live rows, the picker's per-target write, the slice-url write and clear, no overflow at 360 px. See the 2026-12-11 paragraph in AGENTS.md |
 | — | "The packets that malla is seeing is different … rustrepeater seems to be repeating things differently" (2026-12-11) | **fixed 2026-12-11, offline-graded** — the relay itself was conformant (same `to`/`from`/`id`, `hop_limit − 1` on the TX copy only, `hop_start` untouched, `relay_node` = our low byte, `next_hop` 0, ciphertext verbatim, firmware's eligibility set), so no malformed frame was going on air. The malla split was the MQTT uplink's channel identity: a published-default hearing was named by the key row's `default #1` label, so it published as `0x08` while every stock gateway published the same hearing as `LongFast`, and malla held one `mesh_packet_id` under two channel ids. `presets::channel_name_for_hash` now recovers `0x08 → LongFast`, and a relayed broadcast drops `want_ack` (`Router.cpp:528-531`). Four tests grade it; `cargo test --workspace` 895 green, clippy `-D warnings` clean |
 | — | Relay-policy gaps accepted as **deferred future work** after the malla audit | **tracked, not scheduled** — favourite-router hop preservation (G1), directed-unicast next-hop re-resolution/retransmission (G2), `rebroadcast_mode = NONE` (G3), `CLIENT_BASE` favourites (G4), relay-byte `0x00 → 0xFF` (G5), routing-auth gate (G6), transport-mechanism dupe gate (G7), traffic-management/event-mode hop caps (G8), opaque LOCAL_ONLY/KNOWN_ONLY gating (G9). Each is a **feature gap, not a malformed frame**. See *Relay-policy gaps accepted at the 2026-12-11 malla audit* below |
-| — | "Revamp the identity section … easy to generate an identity from the UI … airframes should be renamed to Mesh Protocol … merge snoop and events, one consolidated screen" (2026-12-13) | **done, browser-graded 2026-12-13** — `/identities` gained a one-card **Generate identity** flow: `POST /api/config/identities` with `"action":"generate"` creates or adopts the key through the schedulers' own loaders, writes the row enabled, and answers `identity {node_id, public_key, path_hash, key_path, created}`; entity views also serve `node_id`/`public_key` read-only when the key file exists, never a seed, and a GET never creates a key. MeshCore nameless-advert and position cases are refused before a key exists. Visible **Airframe** wording became **Mesh protocol**. `Events` and `Snoop` are one **Live** screen: one page head, **Log** / **Frames** switch, `/snoop` a deep link to Frames, one Live nav/tab item via `tabOf()`, every old control preserved. Notifications were left as the shared `Config updated` / `No changes` box (the operator corrected that ask). Verified: 942 workspace tests, clippy `-D warnings`, `npm run check:tokens`/build, and CDP at 1440×900 and 390×844 (generate round-trip, node id, one head, no overflow). See *Identity generation and one Live screen* below |
+| — | "Revamp the identity section … easy to generate an identity from the UI … airframes should be renamed to Mesh Protocol … merge snoop and events, one consolidated screen" (2026-12-13) | **done, browser-graded 2026-12-13** — `/identities` gained a one-card **Generate identity** flow: `POST /api/config/identities` with `"action":"generate"` creates or adopts the key through the schedulers' own loaders, writes the row enabled, and answers `identity {node_id, public_key, path_hash, key_path, created}`; entity views also serve `node_id`/`public_key` read-only when the key file exists, never a seed, and a GET never creates a key. MeshCore nameless-advert and position cases are refused before a key exists. Visible **Airframe** wording became **Mesh protocol**. `Events` and `Snoop` are one **Live** screen: one page head, **Packets** / **Raw log** switch (`/events` = Packets default, `/snoop` = Packets alias, `/log` = Raw log), one Live nav/tab item via `tabOf()`, every old control preserved. Notifications were left as the shared `Config updated` / `No changes` box (the operator corrected that ask). Verified: 942 workspace tests, clippy `-D warnings`, `npm run check:tokens`/build, and CDP at 1440×900 and 390×844. See *Identity generation and one Live screen* below |
+| — | Same round, follow-up: "merge slots and configured entity on the overview … a slot has an identity, show it in slot info"; "call it packets not frames under new Live tab, default Packets, call log raw"; "remove is not working under new identities UI"; "slot identity selection should be a dropdown, there can be many identities" (2026-12-13) | **done, browser-graded 2026-12-13** — `/` now has one **Slots & identities** section: each slot card shows its assigned identity (`off` / `not armed` / `on`, label, name, node id) and any unassigned identity appears in a **Not on a slot** card; the old Configured-identity card was removed. Live's tabs are **Packets** (default for `/events` and `/snoop`) and **Raw log** (`/log`). Identity **Remove** was failing whenever a slot still named the entity: the route now detaches the id from `[slot]`/`[[slots]]` before validating, and the page no longer falls back to legacy cards when `/api/config/effective` answers an empty `identities` array. `/slots` now keeps carried identities as removable chips and adds another through a **select** ("Add identity…"), rather than a wrapped rail of one toggle per entity. Verified `cargo test --workspace` 943 passed, clippy `-D warnings`, UI build/tokens, and CDP: generate → remove round-trip, slot identity assigned through the select, overview slot card reading `Meshtastic nodeinfo · … · !…`, `/events` Packets, `/log` Raw log, `/snoop` Packets. See *Identity generation and one Live screen* below |
 
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
@@ -1362,22 +1363,49 @@ operator's correction.
 
 ### One Live screen
 
-`ui/src/components/LivePage.tsx` owns one page head and a **Log / Frames**
-switch. `EventsConsoleBody` and `SnoopBody` are the old bodies without their
-heads; the old `EventsConsole` / `SnoopPage` wrappers remain for standalone
-mounts. `/events` is the canonical route, `/snoop` is a deep link that opens the
-Frames view, and `tabOf()` in `nav.ts` lights the single **Live** nav item and
-the single phone tab for both. Every control survived: the event strip and kind
-chips; follow-scroll; clear and re-sync; snoop protocol/kind/decrypted filters;
-retention; ring facts; packet viewer. The tab bar is now Overview / Live / Nodes
-plus More.
+`ui/src/components/LivePage.tsx` owns one page head and a **Packets / Raw log**
+switch. `SnoopBody` is the heard-traffic view and is the default; `EventsConsoleBody`
+is the raw daemon log. `EventsConsoleBody` and `SnoopBody` are the old bodies
+without their heads; the old wrappers remain for standalone mounts. `/events` is
+the canonical Packets route, `/snoop` is the old deep link and also opens
+Packets, and `/log` opens Raw log. `tabOf()` in `nav.ts` lights the single
+**Live** nav item and phone tab for all three. Every control survived: the event
+strip and kind chips; follow-scroll; clear and re-sync; snoop protocol/kind/
+decrypted filters; retention; ring facts; packet viewer. The tab bar is now
+Overview / Live / Nodes plus More.
+
+### Slots carry identities in their own card
+
+The Overview no longer has a separate **Configured identity** card. `SlotCard`
+renders the identities assigned to that slot: status chip (`off`, `not armed`,
+`on`), kind label, name and node id. A configured identity that no slot carries
+appears in a **Not on a slot** card beside the slot cards, so removing the old
+card did not make it disappear. `GET /api/config/effective` supplies the
+configured slot and key-derived node id; `/api/status`'s `identity.items`
+supplies the armed truth.
+
+On `/slots`, the identity picker keeps the carried entities as removable chips
+and adds another through a **select** (`Add identity…`) instead of rendering one
+toggle per entity. That keeps a plan with many identities readable; each id is
+still carried by at most one slot.
+
+### Remove was failing on a slot-carried identity
+
+The new Identities UI's **Remove** looked broken because removing an entity that
+a slot still named left a dangling `identities = ["…"]` reference: validation
+refused the candidate, and the card stayed. The route now detaches the id from
+`[slot]`/`[[slots]]` before validating. The page also no longer falls back to
+the legacy table cards when `/api/config/effective` answers an empty
+`identities` array — an empty array is a real "none left", not an old daemon.
+Verified in the browser: generate → Remove makes the generated card disappear.
 
 ### Graded
 
-`cargo test --workspace` **942 passed, 0 failed**; clippy `-D warnings` clean;
+`cargo test --workspace` **943 passed, 0 failed**; clippy `-D warnings` clean;
 `npm run check:tokens` and `npm run build` clean. CDP on a `backend = "sim"` run
-at 1440×900 and 390×844: generate round-trip added a card and a `node !…` chip,
-the one Live head served Log and Frames, `/snoop` lit Live, the phone tab row was
-Overview / Live / Nodes / More, no horizontal overflow, and `Assign on Slots`
-appeared after Generate. Screenshots: `/tmp/opencode/ui-identities-after.png`,
+at 1440×900 and 390×844: generate → remove round-trip, the slot identity select
+adds `nodeinfo-1`, Apply, and the Overview slot card reads
+`Meshtastic nodeinfo · … · !…`. `/events` opens Packets, `/log` opens Raw log,
+`/snoop` opens Packets; all three light Live; no horizontal overflow.
+Screenshots: `/tmp/opencode/ui-identities-after.png`, `ui-overview-identities.png`,
 `ui-live-events.png`, `ui-live-frames.png`, `ui-live-frames-phone.png`.

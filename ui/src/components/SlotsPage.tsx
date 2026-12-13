@@ -800,6 +800,7 @@ function SlotCard({
   // its adverts, a Meshtastic slot its nodeinfos (and the position). The list
   // itself comes from the daemon.
   const offered = identityOptions.filter((o) => o.protocol === draft.protocol);
+  const available = offered.filter((o) => !assigned.includes(o.value));
   const matched = presetMatch(presets, draft);
   // The region filter is per slot and starts on the region the slot's own preset
   // belongs to. It is view state, never a slot key: a filter written into the
@@ -878,26 +879,58 @@ function SlotCard({
 
       <div className="slot-identities" role="group" aria-label="identities this slot carries">
         <span className="hist-label">identity</span>
-        {offered.length === 0 ? (
-          <span className="chip">no identity options</span>
-        ) : (
-          offered.map((o) => {
-            const on = assigned.includes(o.value);
+        {assigned.map((value) => {
+          const option = identityOptions.find((o) => o.value === value);
+          if (!option) {
+            // A draft can carry an id this daemon no longer publishes (an older
+            // response, or a file edited underneath it); keep it visible so the
+            // operator can remove it instead of losing it silently.
             return (
-              <button
-                key={o.value}
-                type="button"
-                className={`btn sm ident-toggle${on ? " on" : ""}`}
-                aria-pressed={on}
-                onClick={() => onToggleIdentity(o.value)}
-                title={on ? `Remove ${o.label} from this slot` : `Carry ${o.label} on this slot`}
-              >
-                <span>{o.label}</span>
-                <span className="ident-flag">{on ? "on" : "off"}</span>
-              </button>
+              <span className="chip" key={value} title="not offered by this daemon">
+                {value}
+              </span>
             );
-          })
-        )}
+          }
+          return (
+            <button
+              key={value}
+              type="button"
+              className="btn sm ident-toggle on"
+              aria-pressed
+              onClick={() => onToggleIdentity(value)}
+              title={`Remove ${option.label} from this slot`}
+            >
+              <span>{option.label}</span>
+              <span className="ident-flag">on</span>
+            </button>
+          );
+        })}
+        {available.length ? (
+          <label className="slot-ident-add">
+            <span className="hist-label">add</span>
+            <select
+              className="input sm"
+              value=""
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value) onToggleIdentity(value);
+                e.target.value = "";
+              }}
+              title={`Add an identity this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot can carry`}
+            >
+              <option value="">Add identity…</option>
+              {available.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : offered.length === 0 ? (
+          <span className="chip">no identity options</span>
+        ) : assigned.length > 0 ? (
+          <span className="chip">all added</span>
+        ) : null}
       </div>
 
       <div className="fgrid fgrid-2">

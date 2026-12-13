@@ -54,9 +54,9 @@ export const NAV: readonly NavItem[] = [
  *  route outside this set lights More. */
 export const TAB_ROUTES: readonly Route[] = ["/", "/events", "/nodes"];
 
-/** `/snoop` is a deep link to the Live screen's Frames view, not a section of
- *  its own — so it resolves to the Live tab (and lights the Live nav item)
+/** `/snoop` and `/log` are deep links into the Live screen, not sections of
+ *  their own — so both resolve to the Live tab (and light the Live nav item)
  *  wherever a route has to answer "which section am I in". */
 export function tabOf(route: Route): Route {
-  return route === "/snoop" ? "/events" : route;
+  return route === "/snoop" || route === "/log" ? "/events" : route;
 }

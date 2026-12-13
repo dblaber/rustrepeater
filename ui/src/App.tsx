@@ -128,8 +128,9 @@ function Shell() {
   const page = useMemo(() => {
     switch (route) {
       case "/": return <Dashboard />;
-      case "/events": return <LivePage view="log" />;
-      case "/snoop": return <LivePage view="frames" />;
+      case "/events": return <LivePage view="packets" />;
+      case "/snoop": return <LivePage view="packets" />;
+      case "/log": return <LivePage view="raw" />;
       case "/scan": return <ScanPage />;
       case "/metrics": return <MetricsPage />;
       case "/nodes": return <NodesPage />;
@@ -148,7 +149,7 @@ function Shell() {
   // "where am I", since the bar never lights a tab for a page it does not hold.
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [route]);
-  // `/snoop` is the Live screen's Frames view, so it answers to the Live tab:
+  // `/snoop` and `/log` are Live-screen views, so they answer to the Live tab:
   // every "which section is lit" question goes through `tabOf`.
   const onTabs = TAB_ROUTES.includes(tabOf(route));
   // Closing hands focus back to whichever control opened the sheet: a dialog that

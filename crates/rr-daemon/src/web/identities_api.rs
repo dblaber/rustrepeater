@@ -337,6 +337,9 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                 format!("no identity with id {id:?} in this file"),
             );
         }
+        if action == "remove" {
+            detach_slot_identity(&mut doc, id);
+        }
     }
 
     let new = doc.to_string();
@@ -500,6 +503,40 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         })),
     )
         .into_response()
+}
+
+/// Drop every reference to an identity id from the slot tables. A slot that
+/// carries an identity would otherwise keep `identities = ["that-id"]` after
+/// the entity is removed, and validation refuses the candidate as a dangling
+/// reference — the operator reads that as "Remove does nothing".
+fn detach_slot_identity(doc: &mut DocumentMut, id: &str) {
+    fn strip(table: &mut Table, id: &str) {
+        let mut drop_list = false;
+        if let Some(item) = table.get_mut("identities") {
+            if let Some(list) = item.as_array_mut() {
+                list.retain(|value| value.as_str() != Some(id));
+                drop_list = list.is_empty();
+            }
+        }
+        if drop_list {
+            table.remove("identities");
+        }
+        if table.get("identity").and_then(|item| item.as_str()) == Some(id) {
+            table.remove("identity");
+        }
+    }
+
+    if let Some(table) = doc.get_mut("slot").and_then(|item| item.as_table_mut()) {
+        strip(table, id);
+    }
+    if let Some(slots) = doc
+        .get_mut("slots")
+        .and_then(|item| item.as_array_of_tables_mut())
+    {
+        for table in slots.iter_mut() {
+            strip(table, id);
+        }
+    }
 }
 
 /// Apply the body's fields to one entity table (a declared row or a legacy
@@ -1481,5 +1518,58 @@ listen = "127.0.0.1:0"
             "no key was made"
         );
         assert_eq!(api.shared.take_restart(), None);
+    }
+
+    /// Removing an identity that a slot carries must also detach it from that
+    /// slot. Otherwise the candidate still says `identities = ["ni-main"]`,
+    /// validation refuses the dangling reference, and the UI's Remove looks
+    /// like it did nothing.
+    #[tokio::test]
+    async fn removing_a_slot_carried_identity_detaches_it_from_the_slot() {
+        let doc = r#"[device]
+name = "detach bench"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identities-detach"
+
+[slot]
+name = "longfast-us"
+protocol = "meshtastic"
+freq_hz = 906875000
+sf = 11
+bw_khz = 250
+cr = 5
+identities = ["ni-main"]
+
+[state]
+path = "__DIR__/state.json"
+
+[[identities]]
+id = "ni-main"
+kind = "nodeinfo"
+long_name = "detach bench"
+short_name = "DTB"
+
+[web]
+listen = "127.0.0.1:0"
+"#;
+        let run = Run::new(doc);
+        let api = run.api();
+
+        let (status, v) = post(
+            &api,
+            r#"{"action":"remove","id":"ni-main","restart":false}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let written = run.text();
+        assert!(!written.contains("ni-main"), "row removed: {written}");
+        assert!(
+            !written.contains("identities ="),
+            "the slot reference went with it: {written}"
+        );
+        assert_eq!(v["data"]["removed"]["id"], "ni-main", "{v}");
     }
 }

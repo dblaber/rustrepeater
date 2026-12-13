@@ -1440,6 +1440,10 @@ export interface NodeInfoView {
  * blank that means "not configured" must not look like one that means "unknown".
  */
 export interface IdentitySide {
+  /** The `[[identities]]` entity id this row describes. */
+  id?: string | null;
+  /** `mc_advertise` | `nodeinfo` | `position`, when known. */
+  kind?: string | null;
   enabled: boolean;
   /** `false` with `enabled` true means this run cannot transmit it: a monitor
    * run, or a fabric radio whose slot belongs to another board. That distinction
@@ -1484,6 +1488,8 @@ export interface IdentityView {
    * Null is "off", never "all zeroes" — 0,0 is a marker in the Gulf of Guinea
    * and a claim the daemon never made. */
   position?: PositionSide | null;
+  /** Every armed identity entity this run knows, in declaration order. */
+  items?: IdentitySide[];
 }
 
 /** `[position]` as the engine reports it: the coordinates it broadcasts, in two

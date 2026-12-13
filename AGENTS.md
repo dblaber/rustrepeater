@@ -780,8 +780,8 @@ primitives; each page's own rules live in `ui/src/styles/<page>.css`, imported b
 the component that owns them),
 lucide-react icons, no component kit, no router library
 (eleven nav items over the history API: `/` `/events` `/scan` `/metrics` `/nodes`
-`/map` `/tx` `/slots` `/identities` `/channels` `/config`; `/snoop` is a deep
-link to the Live screen's Frames view, not a separate nav item).
+`/map` `/tx` `/slots` `/identities` `/channels` `/config`; `/snoop` is the old
+Packets deep link and `/log` opens Raw log, neither a separate nav item).
 **Identities are named rows and slots select them** (2026-12-12, semantics fixed
 2026-12-13): an identity is an **entity** — every enabled `[mc_advertise]` /
 `[nodeinfo]` / `[position]` table (implicit entity, `id` = the kind string) and
@@ -1302,27 +1302,46 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   themselves.* A generated row is dormant until `/slots` assigns it, and the
   generator's `Assign on Slots` button is the next click.
 - **Events and Snoop are one Live screen.** `ui/src/components/LivePage.tsx`
-  owns one page head and a two-button switch, **Log** (`EventsConsoleBody`) and
-  **Frames** (`SnoopBody`); the old wrappers remain for a standalone mount, but
-  the consolidated screen embeds the bodies so no page renders two titles.
-  `/events` is canonical, `/snoop` is a deep link to Frames, and `tabOf()` in
-  `nav.ts` makes both light the one **Live** nav item and the one phone tab.
-  The bodies keep every control: kind chips, live strip, follow-scroll, clear,
-  re-sync, protocol/kind/decrypted filters, retention, ring facts and the
-  packet viewer. `events_this_run`/`liveFrom` rules are unchanged.
-  The copy stays short: one summary per view and one short help line.
+  owns one page head and a two-button switch, **Packets** (`SnoopBody`, the
+  default) and **Raw log** (`EventsConsoleBody`); the old wrappers remain for a
+  standalone mount, but the consolidated screen embeds the bodies so no page
+  renders two titles. `/events` is the canonical Packets route, `/snoop` is the
+  old deep link and also opens Packets, and `/log` opens Raw log. `tabOf()` in
+  `nav.ts` makes all three light the one **Live** nav item and the one phone
+  tab. The bodies keep every control: kind chips, live strip, follow-scroll,
+  clear, re-sync, protocol/kind/decrypted filters, retention, ring facts and
+  the packet viewer. `events_this_run`/`liveFrom` rules are unchanged. The copy
+  stays short: one summary per view and one short help line.
+- **The Overview's slots now show their identities.** The separate
+  **Configured identity** card is gone. `SlotCard` renders the entities
+  assigned to that slot (`off` / `not armed` / `on`, label, name, node id); an
+  unassigned configured identity sits in a **Not on a slot** card beside the
+  slots. `GET /api/config/effective` supplies the configured slot and key-derived
+  node id; `/api/status`'s `identity.items` supplies the armed truth. On
+  `/slots`, carried identities are removable chips and another is added through
+  a **select** (`Add identity…`), because a radio may know many entities — a
+  wrapped rail of one toggle per entity stops being readable.
+- **Remove on a slot-carried identity was fixed.** Removing an entity that a
+  slot still named left a dangling `identities = […]` reference, so validation
+  refused the candidate and the card stayed. `POST /api/config/identities`
+  `remove` now detaches the id from every `[slot]` / `[[slots]]` table before
+  validating. The page also stopped falling back to legacy cards when
+  `/api/config/effective` answers an empty `identities` array: `[]` is a real
+  "none left", while `undefined` remains the old-daemon fallback.
 - **Notifications were left alone** (the operator corrected the earlier
   "change notifications" request): identities still use the shared
   `Config updated` / `No changes` confirmation box; this round did not add
   per-action notice titles.
-- **Graded:** `cargo test --workspace` **942 passed, 0 failed**, clippy
+- **Graded:** `cargo test --workspace` **943 passed, 0 failed**, clippy
   `-D warnings` clean, `npm run check:tokens` and `npm run build` clean, and
   CDP browser checks at 1440×900 and 390×844 on a `backend = "sim"` run:
-  identities generate round-trip (new card + `node !…`), one Live head, Log and
-  Frames both reachable, `/snoop` lights Live, no horizontal overflow, and
-  `Assign on Slots` appears after Generate. Screenshots:
-  `/tmp/opencode/ui-identities-after.png`, `ui-live-events.png`,
-  `ui-live-frames.png`, `ui-live-frames-phone.png`.
+  identity generate → Remove made the generated card disappear; the new
+  `/slots` select assigned `nodeinfo-1`; Overview then read
+  `Meshtastic nodeinfo · … · !…` inside that slot. `/events` opened Packets,
+  `/log` opened Raw log, `/snoop` opened Packets; all three lit Live; no
+  horizontal overflow. Screenshots: `/tmp/opencode/ui-identities-after.png`,
+  `ui-overview-identities.png`, `ui-live-events.png`, `ui-live-frames.png`,
+  `ui-live-frames-phone.png`.
 
 - **`--screenshot` in a headless browser races hydration** and photographs a blank
   page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has

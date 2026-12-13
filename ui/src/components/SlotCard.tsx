@@ -2,8 +2,53 @@ import { SignalHistogram } from "./SignalHistogram";
 import { dutyPct, freqMHz, ms } from "../format";
 import type { SlotRow } from "../api";
 
-/** One slot's card: armed plan, counters, duty, and what the air has sounded like. */
-export function SlotCard({ slot }: { slot: SlotRow }) {
+/** One identity entity assigned to a slot, flattened for the card. */
+export interface SlotIdentity {
+  id: string;
+  kind: string;
+  label: string;
+  name: string | null;
+  nodeId: string | null;
+  enabled: boolean;
+  armed: boolean;
+}
+
+/** One identity row in a slot card. Kept in one place so an unassigned
+ * identity card can render the same fact without copying the markup. */
+export function SlotIdentityRow({ identity }: { identity: SlotIdentity }) {
+  return (
+    <div className="slot-ident-row">
+      <span
+        className={`badge ${
+          !identity.enabled ? "dim" : identity.armed ? "teal" : "amber"
+        }`}
+      >
+        {!identity.enabled ? "off" : identity.armed ? "on" : "not armed"}
+      </span>
+      <span className="slot-ident-text">
+        <b>{identity.label}</b>
+        {identity.name ? ` · ${identity.name}` : ""}
+        {identity.nodeId ? (
+          <>
+            {" · "}
+            <span className="mono">{identity.nodeId}</span>
+          </>
+        ) : null}
+      </span>
+    </div>
+  );
+}
+
+/** One slot's card: armed plan, identity, counters, duty, and what the air has
+ * sounded like. The identity block is what the `/slots` file assignment
+ * carries; an unassigned identity is listed beside the slots, not here. */
+export function SlotCard({
+  slot,
+  identities = [],
+}: {
+  slot: SlotRow;
+  identities?: SlotIdentity[];
+}) {
   const duty = Math.min(100, (slot.duty_used_ms / Math.max(1, slot.duty_budget_ms)) * 100);
   const over = slot.duty_used_ms > slot.duty_budget_ms && slot.duty_budget_ms > 0;
   const { signal } = slot;
@@ -23,6 +68,19 @@ export function SlotCard({ slot }: { slot: SlotRow }) {
       </div>
 
       <div className="freq">{freqMHz(slot.freq_hz)} MHz</div>
+
+      <div className="slot-ident">
+        <span className="slot-ident-label">identity</span>
+        {identities.length ? (
+          <div className="slot-ident-list">
+            {identities.map((identity) => (
+              <SlotIdentityRow key={identity.id} identity={identity} />
+            ))}
+          </div>
+        ) : (
+          <span className="ident-absent">none</span>
+        )}
+      </div>
 
       <div className="chips">
         <span className="chip">SF <b>{slot.sf}</b></span>

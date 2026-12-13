@@ -1213,7 +1213,11 @@ curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application
 routes for older clients and files, but the dashboard no longer sends it: the
 identity page writes no slot and shows `carried by slot X` read-only. A slot
 that is removed takes its assignment with it; the identity is dormant, and no
-`slot = …` mismatch refuses the plan.
+`slot = …` mismatch refuses the plan. **Removing an entity detaches it from
+every slot that named it**: `remove` strips the id from `[slot]` / `[[slots]]`
+`identities` (and the legacy `identity` key) before validation, so Remove is
+not refused as a dangling reference. If that was the only id in a slot's list,
+the list is removed rather than left as `[]`.
 
 **`POST /api/config/identities` edits these same tables as named rows** —
 `[[identities]]` entities a slot picker selects, with the legacy

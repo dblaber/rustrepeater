@@ -19,8 +19,8 @@
     { "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
   "shortcuts": [
-    { "name": "Live log", "short_name": "Log", "url": "/events" },
-    { "name": "Live frames", "short_name": "Frames", "url": "/snoop" },
+    { "name": "Live packets", "short_name": "Packets", "url": "/events" },
+    { "name": "Raw log", "short_name": "Raw", "url": "/log" },
     { "name": "Transmit", "short_name": "Transmit", "url": "/tx" },
     { "name": "Scan for airs", "short_name": "Scan", "url": "/scan" }
   ]
