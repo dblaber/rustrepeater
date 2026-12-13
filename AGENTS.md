@@ -680,6 +680,9 @@ per-slot table stays `tx=0` while traffic is heard, which is how to prove it.
 
 ```sh
 cargo fmt --all && cargo clippy --workspace   # must be clean before commit
+cargo clippy --workspace --all-targets -- -D warnings   # `-D` goes AFTER `--`: before it
+                       # cargo answers `error: unexpected argument '-D' found` and exits, which a
+                       # `| tail` reports as a clean run — the usage error IS the whole output
 cargo test --workspace                        # rr-core codec/dedup/queue tests
 cargo run -p rr-spike                         # full bring-up; expect 6× [PASS]
 cargo run -p rr-spike -- --modes | --tcxo | --scan | --hyb
