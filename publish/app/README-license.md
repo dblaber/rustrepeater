@@ -29,7 +29,7 @@ their source for behaviour rather than taking their code.
 [`docs/third-party-licenses.md`](docs/third-party-licenses.md) states exactly
 which numbers were read off a GPL project's generated headers and which crate
 each rule ended up in, so you can judge it rather than trust it. The libraries
-carry their own record in [`NOTICE.md`]({{LIBS_URL}}/blob/{{LIBS_TAG}}/NOTICE.md)
+carry their own record in [`NOTICE.md`]({{LIBS_URL}}/-/blob/{{LIBS_TAG}}/NOTICE.md)
 in that repository.
 
 That file is also the notice: each reference's licence, what came out of it, the

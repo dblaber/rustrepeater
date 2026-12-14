@@ -45,8 +45,11 @@ python3 tools/make-app-tree.py   . /path/to/rustrepeater    [--git URL] [--tag T
 ```
 
 Both default to the URLs in `tools/puburl.py`. Each refuses to write an output
-that still contains a `{{TOKEN}}`, and the application generator refuses to leave
-a library crate in its tree. The application generator also **resolves** the
+that still contains one of the tokens it substitutes — `{{LIBS_URL}}`,
+`{{LIBS_TAG}}`, `{{SELF_URL}}`, `{{SELF_MIRROR}}`, `{{APP_URL}}` — which is the
+generator's own vocabulary, not any doubled brace: the trees ship Rust and TSX,
+and `docs/` carries Docker's `{{.Architecture}}`. The application generator also
+refuses to leave a library crate in its tree. The application generator also **resolves** the
 dependency it just declared: it deletes the development `Cargo.lock` (which pins
 the libraries by path and has no git source at all) and runs cargo far enough to
 write a lock against the URL in its own manifest, then asserts that lock names
@@ -109,13 +112,37 @@ own host rather than copying one from a document — a committed pattern list
 announces exactly the things worth grepping for:
 
 ```sh
-git grep -nI -e 'BEGIN .*PRIVATE KEY' -e '/home/' -e 'amqp://' -e 'BROKER=' -- .
+git grep -nI -e 'BEGIN .*PRIVATE KEY' -e '/home/' -e 'password *= *"' -- .
 ```
 
-Then grep for each of your own hostnames and addresses by name, because the class
-patterns above will not catch a bare hostname. `meshdev` and `large4cats` are
+Expect exactly one hit: this document's own command line, because a scan written
+into the tree is itself a place the patterns occur. Anything else is a machine
+leaking into the program. Then grep for each of your own hostnames and addresses
+by name, because the class patterns above will not catch a bare hostname. `meshdev` and `large4cats` are
 expected hits and not secrets: firmware ships them as its default MQTT username
 and password, so they are in the tree deliberately, like `DEFAULTPSK`.
+
+## Checking a generated tree before you push it
+
+The generators substitute URLs into prose, and prose is where a wrong URL survives
+a compile. Two commands, then three things to look at:
+
+```sh
+grep -rn "cargo install --git" README.md docs/            # both trees
+grep -rn "raw/\|/blob/" README.md docs/                   # both trees
+grep -rn "file://" . --exclude Cargo.lock                 # the application tree
+```
+
+* every `cargo install --git …` line names a **package** (`rustmesh-cli`), not only
+  `--bin rmesh`: the repository holds two packages with binaries and cargo refuses
+  to guess.
+* every link into the other repository uses GitLab's form — `/-/raw/<tag>/<path>`,
+  `/-/blob/<tag>/<path>`. `/raw/…` and `/blob/…` are GitHub's, and on GitLab they
+  are a 404.
+* **no `file://` URL anywhere.** One means the tree was generated with the local
+  path used to grade it, which resolves on one machine and on nobody else's. It is
+  the reason this check exists: a lock file that resolves is not a lock file that
+  is *publishable*.
 
 ## CI
 
@@ -130,6 +157,20 @@ it has been deleted on the other is a claim about a check nobody runs.
 
 `tools/ci.sh` is what the development workspace runs too, so CI is not a third
 definition of "green".
+
+## The two credentials, because they are not the same one
+
+Pushing to the primary and mirroring out of it are two authorizations, and
+confusing them produces either a `403` on the push or a mirror whose only symptom
+is a red row with nothing to read:
+
+| What it authorizes | Where it is used | Scopes |
+|---|---|---|
+| `git push` of these two repositories | GitLab, over HTTPS | a project or personal access token with `write_repository` |
+| GitLab's mirror push | GitHub, as the mirror's stored credential | a classic PAT with `repo` **and** `workflow` |
+
+The second row's `workflow` scope is the one people get wrong, and it is the
+subject of the next section.
 
 ## Mirroring GitLab → GitHub
 
