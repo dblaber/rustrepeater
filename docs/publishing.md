@@ -135,7 +135,9 @@ a compile. Two commands, then three things to look at:
 ```sh
 grep -rn "cargo install --git" README.md docs/            # both trees
 grep -rn "raw/\|/blob/" README.md docs/                   # both trees
-grep -rn "file://" . --exclude Cargo.lock                 # the application tree
+grep -rnE -e "[g]it\+file://" -e "[f]ile://$HOME" -e "[f]ile:///home/" \
+        -e "[f]ile://[^\" ']*\.git" . \
+     --exclude-dir=target --exclude-dir=.git              # the application tree
 ```
 
 * every `cargo install --git …` line names a **package** (`rustmesh-cli`), not only
@@ -144,10 +146,19 @@ grep -rn "file://" . --exclude Cargo.lock                 # the application tree
 * every link into the other repository uses GitLab's form — `/-/raw/<tag>/<path>`,
   `/-/blob/<tag>/<path>`. `/raw/…` and `/blob/…` are GitHub's, and on GitLab they
   are a 404.
-* **no `file://` URL anywhere.** One means the tree was generated with the local
-  path used to grade it, which resolves on one machine and on nobody else's. It is
-  the reason this check exists: a lock file that resolves is not a lock file that
-  is *publishable*.
+* **no rendered local path anywhere** — the four patterns above are cargo's own
+  `git+` prefix on a `file://` source, a `file://` URL under your home directory
+  (`$HOME`, plus `/home/` so a check run by another account still sees it), and a
+  `file://` URL naming a bare repository. One of those means the tree was
+  generated with the local path used to grade it, which resolves on one machine and
+  on nobody else's, and it reaches `Cargo.toml`, the `Dockerfile` build args, the
+  README's install lines *and* `Cargo.lock`. This is deliberately not
+  `grep -rn "file://"`: the scheme alone also matches this page and
+  `tools/make-app-tree.py`, which name it as the thing to look out for, and
+  `file:///tmp/…` appears here as the example of what to look for. A check that
+  reports its own documentation as a defect gets switched off. Hence the bracketed
+  first character, which matches the string without containing it. The markers
+  above can only come from a substitution.
 
 ## CI
 
