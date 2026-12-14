@@ -530,7 +530,7 @@ only a refusal when neither is there).
 which is the opposite of the truth. A refused start still names the **broker, client
 id and topic root the file asked for**, derived through the same three calls
 `Session::new` makes: `configured: true` beside an empty broker invites a page to
-print "no broker is configured" about a file that names `mqtt://10.0.1.9:1883`, which
+print "no broker is configured" about a file that names `mqtt://broker.lan:1883`, which
 sends the operator to the wrong key. `connected` and `since_epoch` stay `false` and
 absent in that row, because no thread was ever here to see a CONNACK.
 
@@ -632,7 +632,7 @@ curl -s -X POST localhost:8080/api/config/apply    --data-binary @new.toml | jq
 curl -s -X POST localhost:8080/api/config/adverts  -H 'content-type: application/json' \
      -d '{"action":"disable"}' | jq '.data | {changed, restart_required, note}'
 curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' \
-     -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":43200}'
+     -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":10800}'
 
 # The credential itself — the one config write that needs no restart (see
 # *Changing the admin password*). `current` is the password in use now; omit it
@@ -646,7 +646,7 @@ curl -s -u admin:oldpass -X POST localhost:8080/api/config/password \
 # the body omits keeps the file's value, which is how a password stays alone.
 # The per-airframe keys live in the `meshtastic`/`meshcore` objects.
 curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/json' \
-     -d '{"enabled":true,"meshcore":{"url":"mqtt://10.0.1.9:1883"},"meshtastic":{"topic_root":"msh/US/NY"}}' \
+     -d '{"enabled":true,"meshcore":{"url":"mqtt://broker.lan:1883"},"meshtastic":{"topic_root":"msh/US/NY"}}' \
      | jq '.data | {changed, restart_required, effective}'
 
 # The broker credential on its own — the card's whole body. `""` removes the stored
@@ -1317,18 +1317,28 @@ which is why it writes `enabled = false` rather than deleting a block.
   firmware's — 24 bytes for `long_name`, 4 for `short_name` — and a name we could
   not broadcast whole is worse than a refused request. An empty value of any of them
   is refused: omit the field to keep the file's own, or the default.
-* **All three broadcast tables default to one frame every twelve hours**
-  (`BROADCAST_DEFAULT_INTERVAL_S = 12 * 3600`): `[mc_advertise]`, `[nodeinfo]` and
-  `[position]` share the one default, because a repeater that advertises itself
-  every two hours is a node that talks more than it relays. MeshCore's own client
-  default is 7200 and Meshtastic's node-info re-broadcast is faster again — those
-  are firmware's numbers for a handheld a user is watching, not for an unattended
-  station. The floors are per table and unchanged: `ADVERT_MIN_INTERVAL_S` 60,
-  `NODEINFO_MIN_INTERVAL_S` 3600, and for a *stationary* `[position]` the
-  firmware-derived `POSITION_STATIONARY_FLOOR_S` 21 960, which **raises** a smaller
-  value instead of refusing it (`FixedPosition::effective_interval_s`).
+* **Each broadcast table defaults to the cadence its own protocol ships with**,
+  not to one number chosen here:
+
+  | table | default | where it comes from |
+  |---|---|---|
+  | `[mc_advertise]` | **169 200 s (47 h)** | `_prefs.flood_advert_interval = 47` in MeshCore's own repeater (`examples/simple_repeater/MyMesh.cpp:905`) |
+  | `[nodeinfo]` | **10 800 s (3 h)** | `default_node_info_broadcast_secs 3 * 60 * 60` (`src/mesh/Default.h:34`) |
+  | `[position]` | **43 200 s (12 h)** | `default_broadcast_interval_secs IF_ROUTER(ONE_DAY / 2, 60 * 60)` (`Default.h:20`), the router arm |
+
+  `MC_ADVERTISE_DEFAULT_INTERVAL_S`, `NODEINFO_DEFAULT_INTERVAL_S` and
+  `POSITION_DEFAULT_INTERVAL_S`; `default_interval_for_kind(kind)` answers them by
+  the kind spelling `POST /api/config/identities` carries, and `interval_default_s`
+  serves the same function, so a refusal, a generated `[[identities]]` row and the
+  dashboard's preset cannot disagree about what "the default" is. A file's own
+  value always outranks a default. One gap worth knowing: a shipped MeshCore
+  repeater runs **two** advert timers — a zero-hop local advert every 2 minutes
+  (`MyMesh.cpp:904`) beside the 47 h flood advert — and this daemon schedules only
+  the flood frame, which is the honest reason an operator may want a faster value
+  than the default.
 * **`interval_s` has a floor per air** (`ADVERT_MIN_INTERVAL_S` 60,
-  `NODEINFO_MIN_INTERVAL_S` 3600) and one 30-day ceiling (`MAX_INTERVAL_S`): a signed
+  `NODEINFO_MIN_INTERVAL_S` 3600, `POSITION_MIN_INTERVAL_S` 1) and one 30-day
+  ceiling (`MAX_INTERVAL_S`): a signed
   identity frame more often than the floor is channel filler, and 30 days is `off`
   with extra steps. The route refuses first, in `plan()`, quoting the range and the
   default the file would have used; `Config::validate` holds the same floor for a file
@@ -1554,9 +1564,9 @@ would go to and a `gateway` resolved through the fallback chain. `bus_now` is th
 **run's** two rows unchanged — proof the write did not touch them — and the `note`
 is one short clause — `restarting` when the write parked the reload, otherwise
 naming what the staged restart does: `restart to apply — this run
-publishes meshtastic + meshcore to 10.0.1.9:1883` when the connected sessions
-share one broker, `… publishes meshtastic to 10.0.1.9:1883 + meshcore to
-10.0.2.5:1883` when they do not, `restart to apply — this run asked for a meshcore
+publishes meshtastic + meshcore to 192.0.2.10:1883` when the connected sessions
+share one broker, `… publishes meshtastic to 192.0.2.10:1883 + meshcore to
+192.0.2.11:1883` when they do not, `restart to apply — this run asked for a meshcore
 bus and has none` (a configured session that is not connected), or `restart to
 apply — this run publishes nothing`, each extended `; Meshtastic still needs a
 gateway id` when the written table resolves no gateway id. A no-op answers `the

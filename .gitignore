@@ -33,3 +33,11 @@ rustrepeater-web.json
 # tools/ws-smoke is python; running it drops bytecode next to the script
 __pycache__/
 *.pyc
+
+# A migration bundle — a live config (with its admin hash), the identity keys and
+# the bench's own notes about its hardware. It is a backup, not source: keep it
+# outside the tree (the README says where).
+device-migration-*/
+
+# Per-machine agent definitions for editor/agent tooling.
+.omp/

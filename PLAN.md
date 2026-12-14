@@ -5,15 +5,17 @@ Multi-frequency LoRa repeater daemon for Linux in Rust. Drives USB LoRa radios
 in the loop — relaying for **Meshtastic** and **MeshCore**, multiple radios and
 multiple slots per radio, with a web UI.
 
-References studied:
-- `/home/dmb/Projects/yaymesh-firmware` ("YayRF") — Rust, GPL-3.0-or-later.
-- `/home/dmb/Projects/openhop_repeater` — Python MeshCore repeater daemon.
-- `/home/dmb/Projects/corruptedmesh` — yaymesh client + meshmonitor
+References studied (each checked out **beside** this repo, in the same parent
+directory; none of them is vendored — ideas only, and the licences are listed in
+[`docs/third-party-licenses.md`](docs/third-party-licenses.md)):
+- `../yaymesh-firmware` ("YayRF") — Rust, GPL-3.0-or-later.
+- `../openhop_repeater` — Python MeshCore repeater daemon, MIT.
+- `../corruptedmesh` — yaymesh client + meshmonitor
   (gateway-side Meshtastic decrypt/decode reference; crypto cross-validated
   against it, §1.3-14).
-- `/home/dmb/Projects/ramble` — Kotlin Multiplatform Meshtastic+MeshCore
-  chat client (pairs with yaymesh); client-side framing/handshake for both
-  protocols. Ideas only.
+- `../ramble` — Kotlin Multiplatform Meshtastic+MeshCore
+  chat client (pairs with yaymesh); CC0-1.0, client-side framing/handshake for
+  both protocols. Ideas only.
 
 ---
 
@@ -147,8 +149,8 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     (gateway-side impls, per corruptedmesh/meshmonitor reference) on live
     frames — "no gateway heard my TX" is range, not crypto. Monitor
     decrypts configured channels on RX.
- 15. **meshtasticd USB wire trace = ground truth** (LD_PRELOAD shim
-    `/home/dmb/shim/usbtrace.so`; traces `/home/dmb/shim/md_*.txt`; replayed
+ 15. **meshtasticd USB wire trace = ground truth** (an LD_PRELOAD shim that
+    logs libusb transfers, `usbtrace.so`; traces named `md_*.txt`; replayed
     byte-exactly by `rr-spike --replay`, which produced the first-ever
     rustrepeater TX heard: 3 direct gateway receptions of !f00d1a2b):
     - **CS is GPIO0 and RadioLib toggles it around EVERY command packet**

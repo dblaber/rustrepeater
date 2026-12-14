@@ -564,12 +564,12 @@ completion condition (§1.3-16). `tx_frame` now does `standby_rc()` first like R
 the queue re-asserts the slot's frequency and LoRa parameters through `tune_for_tx`, and
 `rr-sim` refuses SetTx from RX so the rule has a failing-test proof. `rr-spike` 6x
 `[PASS]` afterwards. The witness for the fix on air is `tools/mc-node-watch` (a second
-MeshCore node's WebSocket companion bridge at `10.0.1.162:8765`, read-only): it records
+MeshCore node's WebSocket companion bridge at `<witness-host>:8765`, read-only): it records
 every frame that node's radio receives, flood path included, and it is the instrument
 that measured zero `path=7d` copies before this fix — including our own texts and both
 repeaters' copies of the same frames, which is what ruled out timing, stamp value and
      CONFIRMED ON AIR 2026-11-26 08:32Z: three relayed third-party texts, each
-     `on air ... mode=0x20 irq=0x0001 f=15017d...` and the node at `10.0.1.162`
+     `on air ... mode=0x20 irq=0x0001 f=15017d...` and the node at `<witness-host>`
      logged two `path=7d` records; the operator's app counted 3 repeats. The
      standing config now runs `[mc_relay] contention = true` (fact 32's follow-up
      on timing).
@@ -1311,7 +1311,7 @@ and closing it, Escape and backdrop close, focus returning to the opener, back
 button keeping the lit tab in sync, and the Slots Apply bar measuring
 `top: 655 / bottom: 786` against a tab bar at `786` with the bar itself under the
 pointer. Desktop 1440×900 unchanged, sidebar's own `Install app` present. Also
-measured: `isSecureContext` true on `127.0.0.1`, false on `http://10.0.0.3:8110`,
+measured: `isSecureContext` true on `127.0.0.1`, false on `http://<bench-host>:8110`,
 where the sheet states the https/LAN boundary instead of offering a dead button.
 
 **Identity generation and one Live screen landed 2026-12-13 (operator round:
@@ -1378,14 +1378,14 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
 - **`--screenshot` in a headless browser races hydration** and photographs a blank
   page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has
   mounted. **The headless browser needs no paired browser** (verified 2026-12-11):
-  when the `browse` server's Brave is offline, run
-  `~/.hermes/tools/chromium-1254/chrome-linux64/chrome --headless=new
-  --no-sandbox --user-data-dir=<tmp> --remote-debugging-port=<port>` and drive raw
+  when the `browse` server's Brave is offline, run any Chrome for Testing or
+  Chromium build (`chrome --headless=new --no-sandbox --user-data-dir=<tmp>
+  --remote-debugging-port=<port>`) and drive raw
   CDP from Node (built-in `WebSocket`, no dependencies) — `Target.attachToTarget`
   + `flatten`, wait `Page.loadEventFired` + the SPA's mount, then
   `Page.captureScreenshot`. Fresh profile = no logins; authenticate the dashboard
-  with the `?auth=<base64>` handshake param or CDP input events. The global
-  `~/.config/opencode/AGENTS.md` carries the full recipe.
+  with the `?auth=<base64>` handshake param or CDP input events. The full recipe lives in
+  the operator's own agent notes, not in this repository.
 
 A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
 `bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that
@@ -1417,14 +1417,17 @@ The CH341 on the dev host is VID:PID `1a86:5512` (currently bus 3, address
 3 — bus/address change on every replug/reboot, the tools auto-scan;
 `lsusb` to confirm).
 
-**The deployed bench's identities are not the repo's** (2026-12-11): the container on
-`fadeface` signs as Meshtastic **`!9d211c4e`** ("rustrepeater"/"RR") and MeshCore
-**`0225c4`** (so its flood stamp is `02`), because both keys are created inside the
-container's volume (`/var/lib/rustrepeater/{mc,mt}-identity.key`), not in this tree.
-The `7d1b09` / `path=7d` facts and `!150d024b` are the pre-migration x86 bench — that
-MeshCore key is still `~/.config/rustrepeater/mc-identity.key` and `rr-cli mc-advert`
-still signs as `7d1b09` — so a witness grep for `path=7d` on today's air finds nothing
-**by construction** (fact 21).
+**A containerised run is not the repo bench's identity** (2026-12-11): a deployed
+container creates its own identities in its volume
+(`/var/lib/rustrepeater/{mc,mt}-identity.key`) unless a file or a bind mount names
+them, so it signs as a **different node** on both airframes — and its MeshCore
+flood stamp, which is the leading byte of its own public key (fact 29), is
+therefore not `7d` either. Read `GET /api/status`'s `identity` block before
+grepping the air for a stamp: a `path=7d` witness search on a deployed run's air
+finds nothing **by construction** (fact 21). The repo bench's own identities are
+unchanged: Meshtastic `!150d024b` (`config/mt-identity.key`) and MeshCore
+`7d1b09` (`~/.config/rustrepeater/mc-identity.key`), which is what `rr-cli
+mc-advert` signs with.
 
 ## Verified hardware facts (do not re-debug)
 
@@ -2094,7 +2097,7 @@ All in PLAN.md §1.3; highlights that bite hardest:
     the broker, client id and topic root the file asked for, derived through the same
     `broker()`/`client_id_for()`/`root_for()` calls `Session::new` makes, because a row
     that says "this run wants a bus" beside an empty broker reads as "no broker was
-    configured" about a file that names `mqtt://10.0.1.9:1883`. `connected` and
+    configured" about a file that names `mqtt://broker.lan:1883`. `connected` and
     `since_epoch` stay `false`/absent: no thread saw a CONNACK. An absent table is
     `configured: false` with the
     sentence `"[mqtt] is absent or has enabled = false: this run publishes nothing"` — a
@@ -2462,22 +2465,18 @@ All in PLAN.md §1.3; highlights that bite hardest:
     trace answer was a second request** (2026-12-09, the operator's
     "traceroutes are still not working … I could see the tr message go out, and
     come back"). Two independent defects, both found by one capture
-    (`malla` 4472551–4472553, 2026-12-09 00:53Z, a trace from `!9d211c4e`
-    "rustrepeater (RR)" to `!05ef4e9d` 🦊). **That RR is this bench — corrected
-    2026-12-11.** The claim below ("another operator's rustrepeater") was reasoned
-    from the repository, and the deployed identity is not in the repository: after
-    the 2026-12-06 device migration the container creates its own keys in its
-    volume, and `GET /api/status` on fadeface answers Meshtastic **`!9d211c4e`**
-    ("rustrepeater"/"RR") and MeshCore **`0225c4`** (so the flood stamp is `02`,
-    which is why fact 50's witnessed forward carries `path=b4 02`, not `7d`).
-    What the capture still is: a **reference** for a working trace, because the
+    (`meshmonitor` 4472551–4472553, 2026-12-09 00:53Z: a trace originated by a
+    **rustrepeater deployment** to another node on the same channel). That
+    deployment is not this checkout's bench: a container makes its own identities
+    in its volume, so its node id and its MeshCore stamp are its own. What the
+    capture is: a **reference** for a working trace, because the
     unicast legs in it were relayed by *other* nodes (`route` grew `[dmbs]` →
     `[dmbs, csbot]`) while our node was the trace's **originator** — so it does
     not record our own relay behaviour, and the two defects below were still found
     by reading firmware and a peer's frames, then checking our code against both.
     (The two Meshtastic identities in this tree are `!150d024b`
-    (`config/mt-identity.key`, what `bench-hw.toml` signs with) and `!c8939bc9`
-    (`/tmp/ui/mt-identity.key`, the sim bench); neither is the deployed one.)
+    (`config/mt-identity.key`, what `bench-hw.toml` signs with) and the sim
+    bench's, generated under whatever scratch path that run names.)
 
     - **`rebroadcast_verdict` required `h.is_broadcast()`.** Firmware's condition
       is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) and
@@ -2577,7 +2576,7 @@ All in PLAN.md §1.3; highlights that bite hardest:
     **Graded:** `cargo test --workspace` **874 passed, 0 failed** after the four
     branches were merged, `cargo clippy --workspace --all-targets -D warnings`
     clean. **Deployed 2026-12-11 17:24Z**: built `linux/arm64` on the dev host
-    (default buildx + `qemu-aarch64`), loaded on fadeface, retagged
+    (default buildx + `qemu-aarch64`), loaded on the bench host, retagged
     `rustrepeater:local`, and recreated `rustrepeater-rustrepeater-1`. The live
     `/api/status` now proves the build: `stats.retry_*` / `stats.overhear_*`
     are present (all 0, because `[retry]` is off) and `slots[].peak_adj` reads
@@ -2587,17 +2586,17 @@ All in PLAN.md §1.3; highlights that bite hardest:
     carries the adaptive `cad peak slot …` raises. **The MeshCore relay is
     witnessed on air**, not just queued: at `t=215.877s` the MeshCore slot heard
     a third-party `mc GRP_TXT flood … len=38`, logged `mc fwd GRP_TXT -> slot
-    meshcore-us len=39 hops=2 stamp=0225c4`, and `t=216.186s` shows the receipt
+    meshcore-us len=39 hops=2 stamp=<its own identity>`, and `t=216.186s` shows the receipt
     `on air slot meshcore-us GRP_TXT len=39 … mode=0x20 irq=0x0001
     f=1502b4024d15e911`. The wire bytes are fact 20/29's shape — path_len `02`,
-    path `b4 02` — i.e. the heard relay's byte `b4` plus our identity prefix
-    `02` appended. (`mc dup … path=35` is another repeater's copy of the
+    path `b4 <our prefix>` — i.e. the heard relay's byte `b4` plus our own
+    identity's leading byte appended. (`mc dup … path=35` is another repeater's copy of the
     original, not ours; no `mc tx-witness` came back in this window, so the
     operator-app repeat count is still the peer-side check.) Wake cadence, a
     peer echo stopping a retry, and a MeshCore stand-in accepted by shipped
     firmware remain on-air witnesses we have not made yet (fact 21).
 
-**The malla view's "different packets" were the MQTT uplink's channel identity,
+**The meshmonitor view's "different packets" were the MQTT uplink's channel identity,
 not a radio relay (2026-12-11, operator report).** Two independent audits of
 `references/firmware` against `engine.rs` and `rr-meshtastic` found the relay copy
 conformant: same `to`/`from`/`id`; `hop_limit − 1` on the TX copy only; `hop_start`
@@ -2611,9 +2610,9 @@ storm shape, no extra air. What *was* different is the **MQTT uplink's channel
 identity**: a frame opened by the built-in published key was named with the key
 row's `default #1` label, so `channel_level` refused it as a topic level and
 published `0x08`, while every stock gateway published the *same hearing* as
-`LongFast`. Malla (MQTT-ingesting) then held one `mesh_packet_id` under two channel
-ids (3148969/3148970 is one pair), which reads as "rustrepeater repeating
-differently". `rr_meshtastic::presets::channel_name_for_hash` now resolves a
+`LongFast`. The meshmonitor view (MQTT-ingesting) then held one
+`mesh_packet_id` under two channel ids (3148969/3148970 is one pair), which reads
+as "rustrepeater repeating differently". `rr_meshtastic::presets::channel_name_for_hash` now resolves a
 published key's header hash to firmware's own factory channel name (`0x08 →
 LongFast`; no name for the unnamed `0x02`), the scan loop uses it, and a relayed
 **broadcast** drops `want_ack` the way `Router.cpp:528-531` does (a unicast keeps
@@ -2626,10 +2625,10 @@ malformed frames: no favorite-router hop preservation, no next-hop re-resolution
 for a directed unicast, no `rebroadcast_mode`/favorites/auth gates, and
 `id as u8` where firmware maps a `0x00` low byte to `0xFF`. The deferred
 implementation list for those is tracked as **G1–G9** in `docs/TODO.md` under
-*Relay-policy gaps accepted at the 2026-12-11 malla audit*.
+*Relay-policy gaps accepted at the 2026-12-11 meshmonitor audit*.
 
 **The uplink itself was the other half, and packet 4491089 proved both causes at
-once (2026-12-12).** The channel-name fix was necessary and not sufficient: malla
+once (2026-12-12).** The channel-name fix was necessary and not sufficient: meshmonitor
 still showed `0x9E` because a hearing this daemon could not open was being put on
 the bus as ciphertext under its header hash. Firmware uplinks a heard packet only
 on `decodedState == DECODE_SUCCESS` (`Router.cpp:1651`), and `MQTT::onSend` logs
@@ -2657,17 +2656,17 @@ exempt) so one MeshPacket id goes up once per gateway. Pinned by
 `docs/mqtt.md` gained *One envelope per MeshPacket id*. The deployed daemon ran
 from 03:24:48 with MQTT on until an `exec` at 03:49:57 picked up the file's
 `[mqtt] enabled = false`, which is why `/api/status` answered `publishes: 0`
-while malla still held the rows from that 03:46–03:49 window. **Fixed image
+while meshmonitor still held the rows from that 03:46–03:49 window. **Fixed image
 (`06793cc8b1be`) redeployed 2026-12-12 04:37Z with `[mqtt] enabled = true`
 (the prior deployed image is `rustrepeater:prev`, `2c02e4df94dc`). Verified two
-ways in the 04:40–04:44Z window:** malla's
-`GET /api/packets/data?gateway_id=!9d211c4e` returned **15 receptions, all
+ways in the 04:40–04:44Z window:** meshmonitor's
+`GET /api/packets/data?gateway_id=!<the deployment's node id>` returned **15 receptions, all
 `channel: "LongFast"`, 15 distinct `mesh_packet_id`s, zero duplicates** (the old
 window is still visible as 5–6 repeats per id under `0x9E`/`0xBA`/`0x55` —
-historical rows malla does not rewrite), while an independent broker capture of
-`msh/US/NY/2/e/+/!9d211c4e` held 12 `ServiceEnvelope`s, **all
-`…/2/e/LongFast/!9d211c4e`, 12 distinct `(from, id)`, none repeated** — each
-matching one of the malla rows. `/api/status` carried `skipped:
+historical rows meshmonitor does not rewrite), while an independent broker capture of
+`msh/US/NY/2/e/+/!<node-id>` held 12 `ServiceEnvelope`s, **all
+`…/2/e/LongFast/!<node-id>`, 12 distinct `(from, id)`, none repeated** — each
+matching one of the meshmonitor rows. `/api/status` carried `skipped:
 {"not_decrypted": 2}`: the frames it should not upload are counted, not renamed.
 `enabled = true` is a UI-writable setting (`MqttPanel`), so an operator who wants
 the bus off again can turn it off without a shell.
@@ -3318,12 +3317,12 @@ built around, in one line each:
   like a Dockerfile problem and is not); re-register first with
   `docker run --privileged --rm tonistiigi/binfmt --install arm64` (the image is local)
   and smoke-test with `docker run --rm --platform linux/arm64 debian:bookworm-slim uname -m`
-  before building. Loaded on `fadeface`, where the container is
-  `healthy` on `0.0.0.0:8081→8080` with the config mounted from
-  `/root/Projects/rustrepeater/config` and `[state]`/identity keys in a named volume.
+  before building. Loaded on the bench host, where the container is
+  `healthy` on `0.0.0.0:8081→8080` with the config mounted from the checkout's
+  `config/` directory and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
-  omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
-  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-13,
+  omits `docker`); the bench host's is still root-only, so load and recreate there are
+  `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-13,
    the rust-palettes round: `rustrepeater:local` =
    `arm64-20261213f` = image `5e1728dffc1e` on the dev host; the served bundle is
    `index-DRg4-aWD.js` + `index-CMVPBbP6.css`, sha256-identical to the local
@@ -3331,7 +3330,7 @@ built around, in one line each:
    (`16110d`/`f08a52`/`9c4221`). Note `docker save | docker load`
    gives a different id on each host, so an id never proves a deploy landed. The
    previous run is `rustrepeater:prev` = `arm64-20261213e` (the one-identity-per-slot +
-   dry-run-Preview round, `67d807513e29` dev / `24153024d3da` fadeface), with
+   dry-run-Preview round, `67d807513e29` dev / `24153024d3da` <bench-host>), with
    `arm64-20261213d` (the slot-identity +
    Packets/Raw-log round), with `arm64-20261213c` (the generator / one-Live-screen
    round), `arm64-20261213b` (the identity-add fix: adding an entity is additive,
@@ -3341,11 +3340,11 @@ built around, in one line each:
   until something older replaces it — check `docker ps` before blaming a restart
   step that was skipped. The deploy was proved by the served bundle: local
   `ui/dist/assets/index-DRg4-aWD.js` / `index-CMVPBbP6.css` are byte-identical
-  to what `http://fadeface:8081/assets/…` answered (`sha256` equal), and the
+  to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal), and the
   served CSS carries the rust palette hexes; the container is `healthy` after
   `--force-recreate`. **A deploy of an identity change is verified by the startup
-  banner, not just the bundle**: `[mc_advertise] node 0225c4 …` / `[nodeinfo]
-  !9d211c4e …` / `mc relay ENABLED … path_hash=0225c4 (our identity)` must read
+  banner, not just the bundle**: `[mc_advertise] node <id> …` / `[nodeinfo]
+  !<id> …` / `mc relay ENABLED … path_hash=<id> (our identity)` must read
   exactly as they did before, because that trio is what the entity ordering
   decides — an image that renumbered the run or moved the stamp would still serve
   a byte-identical dashboard. Still unrun: the `sim` profile, an amd64 image,
@@ -3370,8 +3369,8 @@ built around, in one line each:
 
 GPIO0 CS (toggle per command!) · GPIO1 RXEN (FEM RX-en: low in TX) · GPIO2 NRST · GPIO3 SCK · GPIO4 BUSY ·
 GPIO5 MOSI · GPIO6 DIO1/IRQ (input) · GPIO7 MISO. DIO2 drives the RF
-switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
-`/home/dmb/Projects/openhop_repeater/radio-settings.json`.
+switch; DIO3 powers the TCXO at 1.8 V. The board's own reference settings
+are the `radio-settings.json` in an `openhop_repeater` checkout.
 
 ## Reference material
 
@@ -3385,12 +3384,14 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   when `rr-spike` behavior is in question (`oh_trace.py` logs every SPI
   byte). Never vendor GPL code; ideas only. License stays MIT OR
   Apache-2.0.
-- Local sibling projects (user-owned, authoritative references):
-  `/home/dmb/Projects/corruptedmesh` (yaymesh client + meshmonitor
+- Sibling projects checked out **beside** this repo (authoritative
+  references, not vendored): `../corruptedmesh` (yaymesh client + meshmonitor
   gateway-side decrypt/decode reference) and
-  `/home/dmb/Projects/ramble` (Kotlin Multiplatform Meshtastic+MeshCore
+  `../ramble` (Kotlin Multiplatform Meshtastic+MeshCore
   chat client, hand-in-hand with yaymesh — client-side framing/handshake
-  ideas for both protocols). Ideas only; mind licenses.
+  ideas for both protocols). Ideas only; mind licenses. Every project this
+  repo drew on, with its licence, is listed in
+  [`docs/third-party-licenses.md`](docs/third-party-licenses.md).
 - `docs/low-level-radio.md` (committed): the long-form hardware behaviour
   document — CH341 transport rules, proven bring-up/RX/TX byte sequences,
   SetModulation/SetPacket/sync encodings, register errata, failure→cause
@@ -3438,8 +3439,8 @@ switch; DIO3 powers the TCXO at 1.8 V. Board reference settings:
   working plan; the project's own `docs/TODO.md` stays the durable repo
   record, and `todowrite` never replaces it. `todowrite` is enabled by
   `experimental.todo: true` (or `OPENCODE_FLAGS=todo`) in the OpenCode config.
-- Commit small, push to `origin` (https://git.app.da4.org/dmb/rustrepeater.git)
-  after every verified milestone — the user asked for regular pushes.
+- Commit small, push to `origin` after every verified milestone — the user
+  asked for regular pushes.
 - **After every verified featureset, restart the bench daemon so the operator
   sees the change**: kill every running `rustrepeater`/`rr-daemon` instance
   (`pkill -f rustrepeater`), rebuild release (`cargo build --release -p

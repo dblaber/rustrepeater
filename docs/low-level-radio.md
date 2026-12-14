@@ -55,7 +55,7 @@ MeshToad V3 (`ch341-usb-sx1262`) on the dev host:
 | DIO3 | TCXO supply | 1.8 V, mandatory on this module |
 
 Reference settings for the same board via openhop’s driver:
-`/home/dmb/Projects/openhop_repeater/radio-settings.json`.
+the sibling `openhop_repeater` checkout's `radio-settings.json`.
 
 ---
 

@@ -13,12 +13,12 @@ has to respect, and where it landed when it landed.
 | 1 | Neighbours: keep state, show collected nodeinfo names, direct-only view, relay path-byte table + metrics, candidate names from other nodeinfos | done — `neighbours.rs` holds the store (names, hardware, role, the relay bytes each node was heard through, per-node hear counters), the engine feeds it from both RX paths and persists it in `[state]`, and `GET /api/nodes` answers it; `/nodes` renders it |
 | 2 | TX page: choose which channel to send on | done — `POST /api/send` takes a channel **name**, validated against the rows the engine pushed; `/tx` has the picker and the send receipt |
 | — | "Couldn't transmit meshcore default — it says channel not defined" (2026-12-08) | **fixed** — MeshCore's published `Public` group key was armed for RX and never for TX, and a MeshCore send resolved its key solely from `[[mc_channels]]`, which the bench file has never had. MeshCore's hash is `sha256(secret)[0]`, so that key *is* one addressable channel (`0x11`) with a name, unlike Meshtastic's unnamed default, and it is now a built-in row: `POST /api/send {"protocol":"meshcore"}` answers `channel:"Public", channel_hash:"11"` on a file with no MeshCore rows, `/tx` offers it, and `remove` of the last row warns that the egress moved there. `[relay] default_channel = false` is still the off switch. See *A MeshCore send no longer needs a `[[mc_channels]]` row* in AGENTS.md |
-| — | "Traceroutes are still not working — I could see the tr message go out and come back, but rustrepeater can't handle it" (2026-12-09) | **fixed 2026-12-09, not yet witnessed on air** — two defects. (1) **`rebroadcast_verdict` required `is_broadcast()`, so no unicast was ever relayed.** Firmware's rule is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) with no broadcast test, and a traceroute is unicast on **both** legs (`TraceRouteModule.cpp:735`, `MeshModule.cpp:268`) — so every trace and every private message between two other nodes was counted `skip`ped here in both directions, while gap 27's correct rewrite stayed unreachable. `to == 1` (`BROADCAST_NO_LORA`) moved into the early `Skip` as the one destination the broadcast test had been protecting. (2) **Our trace answer carried the request's `Data` envelope** — `want_response` set, the request's `dest`, `bitfield: 3`, no `request_id` — which firmware reads as a *new request* (`Router.cpp:1088` re-derives `want_response` from the bitfield), so the node we answered was obliged to answer our answer; `crypto::data_reply` now builds the fresh `Data` that `allocDataProtobuf` + `setReplyTo` build. Graded by `a_unicast_trace_for_another_node_is_relayed_not_skipped` (verified to fail `rx=1, aired=0` with the old clause restored) plus envelope assertions on the reply test; reasoning in rows 30/31 of [`protocol-adherence.md`](protocol-adherence.md) and AGENTS.md fact 49. Cross-radio is unchanged deliberately — `engine::ingress_frame` still offers only broadcast/flood frames to the bridge, so a unicast is repeated on the radio that heard it and no further. Grading on air needs a trace **from a peer through us** (a node never repeats its own frames, fact 29); the capture sent with the report (`malla` 4472551–4472553) is a working trace between two *other* nodes, and its `!9d211c4e` "rustrepeater (RR)" is **not this bench** — our Meshtastic identities are `!150d024b` (`config/mt-identity.key`) and the sim's `!c8939bc9` |
+| — | "Traceroutes are still not working — I could see the tr message go out and come back, but rustrepeater can't handle it" (2026-12-09) | **fixed 2026-12-09, not yet witnessed on air** — two defects. (1) **`rebroadcast_verdict` required `is_broadcast()`, so no unicast was ever relayed.** Firmware's rule is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) with no broadcast test, and a traceroute is unicast on **both** legs (`TraceRouteModule.cpp:735`, `MeshModule.cpp:268`) — so every trace and every private message between two other nodes was counted `skip`ped here in both directions, while gap 27's correct rewrite stayed unreachable. `to == 1` (`BROADCAST_NO_LORA`) moved into the early `Skip` as the one destination the broadcast test had been protecting. (2) **Our trace answer carried the request's `Data` envelope** — `want_response` set, the request's `dest`, `bitfield: 3`, no `request_id` — which firmware reads as a *new request* (`Router.cpp:1088` re-derives `want_response` from the bitfield), so the node we answered was obliged to answer our answer; `crypto::data_reply` now builds the fresh `Data` that `allocDataProtobuf` + `setReplyTo` build. Graded by `a_unicast_trace_for_another_node_is_relayed_not_skipped` (verified to fail `rx=1, aired=0` with the old clause restored) plus envelope assertions on the reply test; reasoning in rows 30/31 of [`protocol-adherence.md`](protocol-adherence.md) and AGENTS.md fact 49. Cross-radio is unchanged deliberately — `engine::ingress_frame` still offers only broadcast/flood frames to the bridge, so a unicast is repeated on the radio that heard it and no further. Grading on air needs a trace **from a peer through us** (a node never repeats its own frames, fact 29); the capture sent with the report (`meshmonitor` 4472551–4472553) is a working trace between two *other* nodes, sent by **a deployment, not this checkout's bench** — this tree's Meshtastic identities are `!150d024b` (`config/mt-identity.key`) and the sim bench's |
 | 3 | Noise floor, packet cadence and channel usage: show and graph them | done — `GetRssiInst` sampled in RX, gaps and busy fraction derived per slot; `/api/noise` plus the `condition` block on `/api/metrics`, the overview's air-activity row and the `/metrics` panels. **The opcode is now proven on this clone**: `rr-spike --noise 30` on the bench read −86…−88 dBm across 30 in-RX reads (all plausible) and −127 dBm / raw `0xff` on the three reads taken outside RX, which its plausibility gate rejects — see §1.3-43 |
 | 3b | Snoop: packet viewer dialog for decrypted packets — the decoded content, not just the protobuf dump | done — `viewer.rs` builds the `view`, `GET /api/snoop/packet/<seq>` serves it, `PacketViewerDialog.tsx` opens it from a `/snoop` row, a neighbour row and a map marker |
 | 4 | Neighbours page: click a row for details/metrics, with a link into the packet viewer for the packet the name came from and the last packet heard | done — the row opens a detail dialog; its two links are resolved against the ring at read time, so an aged-out frame says so instead of pointing at nothing |
 | — | Neighbours on a map: a new webserver tab plotting the positions neighbours report | **done** — `/map` is Leaflet over OpenStreetMap raster tiles with pan/zoom and click-through to the node panel and the packet viewer. It is the dashboard's only third-party asset, so the CSP names `https://tile.openstreetmap.org` in `img-src` and `docs/osm-tile-usage.md` records the attribution. **The tiles were blocked until 2026-12-03: the daemon's `Referrer-Policy: no-referrer` made OSM's CDN answer every tile with a 200-status "Access blocked" placeholder, so nothing reported an error. Fixed to `origin-when-cross-origin` and browser-verified — 12/12 tiles, no `x-blocked`, referer = the daemon's origin** |
-| — | MQTT broker credentials that work | **blocked on the operator** — and the symptom is not a rejected login: `mqtt.patinhas.da4.org` is `10.0.2.204` on this LAN, and every CONNECT we send gets the socket **closed with no CONNACK at all**, on plain `:1883` and on a TLS `:8883` whose certificate chain (`CN=patinhas`) handshake succeeds first. Details and what would fix it are in *Also open*. The publisher itself is graded against a local mosquitto; nothing is pointed at that broker |
+| — | MQTT broker credentials that work | **blocked on the operator** — and the symptom is not a rejected login: `<broker-host>` is `<broker-ip>` on this LAN, and every CONNECT we send gets the socket **closed with no CONNACK at all**, on plain `:1883` and on a TLS `:8883` whose certificate chain (`a private CA`) handshake succeeds first. Details and what would fix it are in *Also open*. The publisher itself is graded against a local mosquitto; nothing is pointed at that broker |
 | — | Build/run the container image | **blocked** — `/var/run/docker.sock` is root/`docker`-only for this session, so `docs/containerization.md` still says unverified |
 | — | Verify the dashboard in a real browser | **done** — this round was graded in Chrome for Testing 150 driven over CDP (`Page.captureScreenshot` only, after mount): desktop 1440×900 and phone 390×844 with mobile/touch emulation, signed in with the admin password, on `/` `/events` `/snoop` `/nodes` `/metrics` `/scan` `/slots` `/channels` `/config` `/tx` `/map`, plus scripted flows (tab routing, sheet open/close/Escape/backdrop, focus return, back button, sticky Apply bar geometry, offline navigation from the worker cache) |
 | — | Mobile experience: the crowded top nav, "more like a phone app" | **done** — under 760 px the wrapped rail of eleven pills is gone; the shell is one 54 px sticky header row, a painted bottom tab bar (Overview / Events / Snoop / Nodes / More) and a `More` bottom sheet holding the other seven sections, the run card, install and the credential line. See *The phone shell and the PWA* in AGENTS.md |
@@ -32,8 +32,8 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "Fix the UI feedback when changes are applied/restarted — quick and simple, not wordy" (2026-12-11, with a screenshot of the MQTT card) | **done, browser-graded 2026-12-11** — the notice the operator photographed was three sentences saying one thing, and it was drawn as three narrow columns because `.notice` is `display: flex`. One box now (`ui/src/components/WriteOutcome.tsx`): a two-word past-tense title, one clause, at most two short details, the daemon's `warnings` verbatim, the paths as chips, and the Restart button as the box's own child. Every server `note` was cut to one short clause (`restart to start the schedule`, `restart to apply`, `the file already said this`), because `restart_required` / `changed` / `matches_running` are the fields that carry those facts. See *Write confirmations* below |
 | — | "This is confusing and not clear … simplify this and make it easier to understand what this even means" — the identity card's `[nodeinfo]` box (2026-12-11, pasted in full) | **done** — the box said `Written [nodeinfo]` / `restart to stop the schedule — next frame due in 641 s` / `broadcasts no nodeinfo`: a TOML key as the title, a countdown that read as a contradiction of the clause beside it, and a fragment restating the title. The title now names what the operator touched and the state it is in (`Meshtastic nodeinfo off`, `MeshCore adverts on`, `Position updated`), the note's vocabulary is the card's own (`restart to stop broadcasting`), a disable's countdown is phrased as a consequence of not restarting yet (`until then, the next frame goes out in 641 s`), and the planned bullet only appears on a write that arms something (`after restart: nodeinfo every 12 h as "…"`). See *Write confirmations, round two* below |
 | — | "Separate MQTT broker for meshtastic vs meshcore" (2026-12-11) | **done 2026-12-11, browser-verified** — `[mqtt.meshtastic] url` / `[mqtt.meshcore] url` (with their own `username`/`password`/`password_env`) override `[mqtt]`'s for that protocol's session alone. Shadowing per chain: a slice holding a `password`/`password_env` resolves its own chain alone, `url`/`username` fall back field by field; `enabled = true` needs a broker *somewhere*, not everywhere. `mqtt::start` resolves broker and password per airframe, so one protocol's dead broker is that protocol's row while the other keeps publishing; each session dials its own username. The route takes the slice keys, gates a slice `password` by `key_edits`, removes a dead slice `password_env` silently in the same write, refuses an unset slice env with no slice password; `mqtt_file.<air>.url` is served parsed and a slice `password` as `{set, len}` (a hand-written one was the place the old slice loop served raw). Dashboard: a Broker URL field per airframe (blank = the shared broker; clearing one is a real edit) and a Default/Meshtastic/MeshCore picker on the broker-password card. Graded: two mosquitto instances (18841/18842), both sessions connected to their own broker with a retained status on each, and 27/27 CDP checks on `/config` — seeds, the two live rows, the picker's per-target write, the slice-url write and clear, no overflow at 360 px. See the 2026-12-11 paragraph in AGENTS.md |
-| — | "The packets that malla is seeing is different … rustrepeater seems to be repeating things differently" (2026-12-11) | **fixed 2026-12-11, offline-graded** — the relay itself was conformant (same `to`/`from`/`id`, `hop_limit − 1` on the TX copy only, `hop_start` untouched, `relay_node` = our low byte, `next_hop` 0, ciphertext verbatim, firmware's eligibility set), so no malformed frame was going on air. The malla split was the MQTT uplink's channel identity: a published-default hearing was named by the key row's `default #1` label, so it published as `0x08` while every stock gateway published the same hearing as `LongFast`, and malla held one `mesh_packet_id` under two channel ids. `presets::channel_name_for_hash` now recovers `0x08 → LongFast`, and a relayed broadcast drops `want_ack` (`Router.cpp:528-531`). Four tests grade it; `cargo test --workspace` 895 green, clippy `-D warnings` clean |
-| — | Relay-policy gaps accepted as **deferred future work** after the malla audit | **tracked, not scheduled** — favourite-router hop preservation (G1), directed-unicast next-hop re-resolution/retransmission (G2), `rebroadcast_mode = NONE` (G3), `CLIENT_BASE` favourites (G4), relay-byte `0x00 → 0xFF` (G5), routing-auth gate (G6), transport-mechanism dupe gate (G7), traffic-management/event-mode hop caps (G8), opaque LOCAL_ONLY/KNOWN_ONLY gating (G9). Each is a **feature gap, not a malformed frame**. See *Relay-policy gaps accepted at the 2026-12-11 malla audit* below |
+| — | "The packets that meshmonitor is seeing is different … rustrepeater seems to be repeating things differently" (2026-12-11) | **fixed 2026-12-11, offline-graded** — the relay itself was conformant (same `to`/`from`/`id`, `hop_limit − 1` on the TX copy only, `hop_start` untouched, `relay_node` = our low byte, `next_hop` 0, ciphertext verbatim, firmware's eligibility set), so no malformed frame was going on air. The meshmonitor split was the MQTT uplink's channel identity: a published-default hearing was named by the key row's `default #1` label, so it published as `0x08` while every stock gateway published the same hearing as `LongFast`, and meshmonitor held one `mesh_packet_id` under two channel ids. `presets::channel_name_for_hash` now recovers `0x08 → LongFast`, and a relayed broadcast drops `want_ack` (`Router.cpp:528-531`). Four tests grade it; `cargo test --workspace` 895 green, clippy `-D warnings` clean |
+| — | Relay-policy gaps accepted as **deferred future work** after the meshmonitor audit | **tracked, not scheduled** — favourite-router hop preservation (G1), directed-unicast next-hop re-resolution/retransmission (G2), `rebroadcast_mode = NONE` (G3), `CLIENT_BASE` favourites (G4), relay-byte `0x00 → 0xFF` (G5), routing-auth gate (G6), transport-mechanism dupe gate (G7), traffic-management/event-mode hop caps (G8), opaque LOCAL_ONLY/KNOWN_ONLY gating (G9). Each is a **feature gap, not a malformed frame**. See *Relay-policy gaps accepted at the 2026-12-11 meshmonitor audit* below |
 | — | "Revamp the identity section … easy to generate an identity from the UI … airframes should be renamed to Mesh Protocol … merge snoop and events, one consolidated screen" (2026-12-13) | **done, browser-graded 2026-12-13** — `/identities` gained a one-card **Generate identity** flow: `POST /api/config/identities` with `"action":"generate"` creates or adopts the key through the schedulers' own loaders, writes the row enabled, and answers `identity {node_id, public_key, path_hash, key_path, created}`; entity views also serve `node_id`/`public_key` read-only when the key file exists, never a seed, and a GET never creates a key. MeshCore nameless-advert and position cases are refused before a key exists. Visible **Airframe** wording became **Mesh protocol**. `Events` and `Snoop` are one **Live** screen: one page head, **Packets** / **Raw log** switch (`/events` = Packets default, `/snoop` = Packets alias, `/log` = Raw log), one Live nav/tab item via `tabOf()`, every old control preserved. Notifications were left as the shared `Config updated` / `No changes` box (the operator corrected that ask). Verified: 942 workspace tests, clippy `-D warnings`, `npm run check:tokens`/build, and CDP at 1440×900 and 390×844. See *Identity generation and one Live screen* below |
 | — | Same round, follow-up: "merge slots and configured entity on the overview … a slot has an identity, show it in slot info"; "call it packets not frames under new Live tab, default Packets, call log raw"; "remove is not working under new identities UI"; "slot identity selection should be a dropdown, there can be many identities" (2026-12-13) | **done, browser-graded 2026-12-13** — `/` now has one **Slots & identities** section: each slot card shows its assigned identity (`off` / `not armed` / `on`, label, name, node id) and any unassigned identity appears in a **Not on a slot** card; the old Configured-identity card was removed. Live's tabs are **Packets** (default for `/events` and `/snoop`) and **Raw log** (`/log`). Identity **Remove** was failing whenever a slot still named the entity: the route now detaches the id from `[slot]`/`[[slots]]` before validating, and the page no longer falls back to legacy cards when `/api/config/effective` answers an empty `identities` array. `/slots` now keeps carried identities as removable chips and adds another through a **select** ("Add identity…"), rather than a wrapped rail of one toggle per entity. Verified `cargo test --workspace` 943 passed, clippy `-D warnings`, UI build/tokens, and CDP: generate → remove round-trip, slot identity assigned through the select, overview slot card reading `Meshtastic nodeinfo · … · !…`, `/events` Packets, `/log` Raw log, `/snoop` Packets. See *Identity generation and one Live screen* below |
 
@@ -53,7 +53,7 @@ isn't being related properly") was the tell: the file and the browser were
 telling **different** stories and neither said how to reconcile them.
 
 **(1) The refusal was true but unactionable.** An identities `remove` (proved
-by the fadeface `.bak` diff: the `[[identities]] nodeinfo-1` block was the only
+by the <bench-host> `.bak` diff: the `[[identities]] nodeinfo-1` block was the only
 change at 01:44:15Z) deleted the entity a saved browser draft still named.
 `Config::validate` correctly refused the draft, but its message named neither
 *what happened* nor *what to do* — it read as the server disagreeing with
@@ -77,7 +77,7 @@ draft check now refuse a second value **by name** (`slot "x" carries 2
 identities (…) — a slot carries one: keep one here and move or remove the
 rest`); the picker is a single select — pick replaces the whole assignment —
 and a draft that holds more renders an amber `carries 2: …` badge that the next
-pick collapses. The deployed fadeface file (one id per slot) is untouched by
+pick collapses. The deployed <bench-host> file (one id per slot) is untouched by
 the rule.
 
 **Preview was lying about being a preview.** The sticky bar said "nothing is
@@ -376,7 +376,7 @@ disable box is `Config updated` + `Restart daemon` + the path chips and nothing
 else; clicking the button restarts the daemon and the box reads `Restarted`
 while the card above re-reads the armed schedule; the position card's box is the
 same shape. **Deployed 2026-12-11**: the `linux/arm64` image was built on the
-dev host (`6cf5cf4f499e`), loaded on fadeface and retagged `rustrepeater:local`
+dev host (`6cf5cf4f499e`), loaded on the bench host and retagged `rustrepeater:local`
 (the image it replaced kept as `rustrepeater:prev`), and the container
 recreated — healthy, on live air, serving `index-DuBT9yhD.js`, with the new
 note literal in the binary and the removed clause absent from it.
@@ -401,7 +401,7 @@ example, and `[retry]` is documented in `retry.rs`'s module doc.
 
 **Deploy is done 2026-12-11**, with the live container as the witness: the
 `linux/arm64` image was built on the dev host (default buildx +
-`qemu-aarch64`), `docker save`d, loaded on fadeface, retagged
+`qemu-aarch64`), `docker save`d, loaded on the bench host, retagged
 `rustrepeater:local`, and `docker compose --profile radio up --no-build
 --force-recreate` recreated the container at 17:26Z. The live `/api/status`
 carries the new `stats.retry_*` / `stats.overhear_*` fields and
@@ -411,7 +411,7 @@ answers live CAD-false-hit accounting (73/1159 = 6.3 % on `longfast`,
 `cad peak slot …` raises. **MeshCore relay is now witnessed on air**
 (2026-12-11 ~17:30Z): the `meshcore-us` slot heard a third-party
 `mc GRP_TXT flood hops=1 len=38`, logged
-`mc fwd GRP_TXT -> slot meshcore-us len=39 hops=2 stamp=0225c4`, and a
+`mc fwd GRP_TXT -> slot meshcore-us len=39 hops=2 stamp=<its own identity>`, and a
 second later the receipt `on air slot meshcore-us GRP_TXT len=39 …
 mode=0x20 irq=0x0001 f=1502b4024d15e911`. The frame bytes are the
 fact-20/29 shape: path_len `02` with path `b4 02` — `b4` was the
@@ -448,7 +448,7 @@ observations from the same log:
 - A relay only becomes visible to the sender when a **third party's** frame is
   repeated: a node never repeats its own frames (fact 29). To watch it, the
   operator sends on `dmb`, and the witness is `tools/mc-node-watch` (the
-  companion bridge at `10.0.1.162:8765`) printing `path=7d`, not our own log.
+  companion bridge at `<witness-host>:8765`) printing `path=7d`, not our own log.
 
 **Action taken:** the demo was restarted as `run`. **Still to confirm with the
 operator:** send a text on `dmb`, then check `mc fwd GRP_TXT … stamp=7d1b09`
@@ -471,7 +471,7 @@ change, not code, and was left to the operator to decide mid-test.
 `tools/mc-node-watch`'s mirrored log, `/tmp/opencode/correlate.log`, which keeps
 the daemon's own lines with a `[B]` prefix across restarts). **Today 07:04**, an
 earlier run of this same config heard three third-party group texts and forwarded
-every one, and the witness node at `10.0.1.162` logged them with our stamp:
+every one, and the witness node at `<witness-host>` logged them with our stamp:
 
 ```
 [B] 07:04:20  mc GRP_TXT flood hops=0 ver=0 len=37 rssi=-10 snr=12.25 slot meshcore-us
@@ -546,7 +546,7 @@ it in `/tmp/opencode`. Both now read `client`.
   That is a *candidate* list (the byte is one byte of a 4-byte id: collisions
   are expected), so it must be presented as candidates, never as the relay's
   name. Reference implementation to read for the algorithm, ideas only, mind
-  the license: `/home/dmb/Projects/ramble` (Kotlin Meshtastic+MeshCore client).
+  the license: `~/Projects/ramble` (Kotlin Meshtastic+MeshCore client).
 
 **Landed.** `neighbours.rs` is the store: `Neighbour` is what a *hearing* tells us
 (counters, the last frame's RSSI/SNR with best-ever SNR kept separately, `hops` from
@@ -830,19 +830,19 @@ daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
 
 ## Also open, from the same round
 
-- **MQTT broker credentials — still the operator's answer, not ours.**
-  `mqtt.patinhas.da4.org` resolves to **`10.0.2.204`** (and `fd55:da40:1::cc`), so
-  this is a broker on the same LAN as the bench (`10.0.0.3/19`), not a public host.
-  Probed three times, deliberately not more (a hammering client is how you get
-  yourself banned), and the answer is not an auth rejection:
+- **MQTT broker credentials — still the operator's answer, not ours.** The
+  broker the operator names resolves to an address on the **same LAN as the
+  bench**, not a public host. Probed three times, deliberately not more (a
+  hammering client is how you get yourself banned), and the answer is not an
+  auth rejection:
 
   | probe | result |
   |---|---|
   | TCP `:1883`, no bytes sent | stays open, says nothing for 6 s |
   | MQTT CONNECT on `:1883`, anonymous | **closed after our first byte, 0 bytes back** |
-  | MQTT CONNECT on `:1883`, `meshdev`/`large4cats` | same — no CONNACK at all |
+  | MQTT CONNECT on `:1883`, with the operator's username and password | same — no CONNACK at all |
   | HTTP `GET /` on `:1883` | same close, so it is not an HTTP port answering oddly |
-  | TLS `:8883` | **TLS 1.3 handshake succeeds** — cert `CN=mqtt.patinhas.da4.org`, issuer `CN=patinhas`, the operator's own CA — then the same close with no CONNACK |
+  | TLS `:8883` | **TLS 1.3 handshake succeeds** — cert on the operator's own private CA — then the same close with no CONNACK |
   | TLS on `:1883` | `UNEXPECTED_EOF_WHILE_READING`: no TLS there |
 
   A broker that dislikes a client answers with a **CONNACK** (05 for
@@ -867,7 +867,7 @@ daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
   good-bye published *before* DISCONNECT (fact 40), SIGTERM parking the cooperative
   stop (fact 41), and `GET /api/status`'s `mqtt` block separating "no `[mqtt]` table"
   from "the broker is refusing us" (fact 42), which is the exact row this host would
-  show if `[mqtt]` were pointed at `10.0.2.204:1883` today. `tools/mqtt-smoke/run.sh`
+  show if `[mqtt]` were pointed at `<broker-ip>:1883` today. `tools/mqtt-smoke/run.sh`
   grades all of it in one run once a broker answers.
 - **Container image**: `Dockerfile`, `docker-compose.yml` and the
   one-node-USB README are written but the image has still never been built —
@@ -1060,7 +1060,7 @@ read — a dropped packet id that peer dedup then silences.
 
 Requested by the operator after the MeshCore "secondary air" diagnosis: port
 the four levers `yaymesh-firmware`/`yayrf` has that this daemon does not.
-Source of truth is `/home/dmb/Projects/yaymesh-firmware` at `e359a11`.
+Source of truth is `~/Projects/yaymesh-firmware` at `e359a11`.
 Each gap is implemented in an isolated worktree by one subagent
 (`litellm/llm3/fastasfuck-qwen4-35b-a3b`), then merged here.
 
@@ -1072,7 +1072,7 @@ Each gap is implemented in an isolated worktree by one subagent
 | 3 | False-alarm accounting: per-slot `false_hits` / `false_pre` / `late` + `peak_adj` in `ScanStat`, `/api/noise`, `/api/status`, and the dashboard | `gap-false` | **running** |
 | 4 | Relay retries / overhear: echo-window retry (`retry` modes `off`/`keymind`/`heard`/`backbone`/`auto`) and `retry.overhear` stand-ins for MeshCore directed packets | `gap-retry` | **running** |
 | 5 | Merge the four branches, resolve conflicts, `cargo fmt` + `cargo clippy --workspace` + `cargo test --workspace` + UI build | — | **pending** |
-| 6 | Cross-build `linux/arm64`, transfer to fadeface, load, retag, recreate container without building there | — | **pending** |
+| 6 | Cross-build `linux/arm64`, transfer to <bench-host>, load, retag, recreate container without building there | — | **pending** |
 | 7 | Verify live: banner, `/api/config`, `/api/status`, relay counters; MeshCore on-air relay needs an operator send | — | **pending** |
 | 8 | Update AGENTS.md / PLAN.md / docs and push the commits | — | **pending** |
 
@@ -1104,7 +1104,7 @@ was built in a subagent round and merged here after review.
 | 5 | "Set the MQTT broker password from the config screen — the bus refuses to start" | **done, and the refusal had two causes** — (a) the seed named `password_env = "RR_MQTT_PASSWORD"`, compose passed the bare name through, the host exported nothing, so the run had no credential and said so; (b) there was no way to put a password in the file from the browser. `POST /api/config/mqtt` now takes `password` (an empty string **removes** the stored one) and `password_env`, peer-gated by `[web] key_edits` **only when the body carries a secret**, never serves the value (`new_toml`/`diff` answer `password = "[redacted]"`), and a stored password removes a `password_env` naming a variable this daemon never saw. `Mqtt::resolve_password()` now **falls back to the file's password when the named variable is unset** — the variable wins while set, an *empty* one is still a hard refusal. See the round's paragraph in AGENTS.md |
 
 **What the operator has to do** (nothing in code can): on the bench container,
-either export `RR_MQTT_PASSWORD` in `/root/Projects/rustrepeater/.env` and
+either export `RR_MQTT_PASSWORD` in the checkout's `.env` beside
 recreate, or set the password on the config screen — which writes
 `[mqtt] password` at `0600` and drops the `password_env` line that was outranking it.
 
@@ -1164,13 +1164,13 @@ restart; `Keep it` writes nothing; removing it leaves the bus honestly reporting
 until it is typed back. No horizontal overflow at 360 px. Copy-lint improved to
 **footers 0, long strings 11**.
 
-## Relay-policy gaps accepted at the 2026-12-11 malla audit — deferred, not scheduled
+## Relay-policy gaps accepted at the 2026-12-11 meshmonitor audit — deferred, not scheduled
 
-The operator asked to keep these **on the record** after the malla/MQTT
+The operator asked to keep these **on the record** after the meshmonitor/MQTT
 investigation. The relay copy itself is conformant (`same to/from/id`,
 `hop_limit − 1` on the TX copy, `hop_start` untouched, `relay_node` = our low
 byte, `next_hop = 0` on the flood path, ciphertext verbatim, firmware's
-eligibility set), and the malla split was the uplink channel identity now fixed
+eligibility set), and the meshmonitor split was the uplink channel identity now fixed
 in `presets::channel_name_for_hash`. The items below are **firmware features this
 daemon does not implement**, not malformed frames; none is known to waste air on
 this bench today. They are deliberately outside the current round's scope.
@@ -1268,23 +1268,23 @@ the shipped bundle carrying the new strings and none of the deleted ones. Rust:
 
 **Deployed 2026-12-12 12:5xZ** (`rustrepeater:arm64-20261212`, image
 `ccdf10d60b4d`, built on this host with `docker build --platform linux/arm64`,
-loaded on `fadeface`, previous `local` retagged `rustrepeater:prev` as the
+loaded on the bench host, previous `local` retagged `rustrepeater:prev` as the
 rollback). The recreated container is `healthy` on `0.0.0.0:8081→8080`, restored
 `[state]` (160 seen, 256 neighbours, advert #69), and both identities are
-unchanged: Meshtastic `!9d211c4e` "rustrepeater"/"RR", MeshCore `0225c4`.
+unchanged: the container's own Meshtastic and MeshCore identities, created in its volume.
 
 What the live run proves, none of it read off a test:
 
 * the banner now prints **one line per session** — `mqtt[meshtastic]: publishing
-  to mqtt.patinhas.da4.org:1883 as "rustrepeater-a-mt"` and
+  to <broker-host>:1883 as "rustrepeater-a-mt"` and
   `mqtt[meshcore]: … as "rustrepeater-a-mc"` — and the companion socket answers
   `meshtastic` and `meshcore` rows, each `connected: true`, each its own
   `publishes` (24 and 16 in the first minutes), `qos 1` for both;
-* **`identity.meshcore.public_key` is `0225c49cf7bf…`** — its prefix *is* the node
-  id `0225c4`, so the row the dashboard now prints is the fact that makes the
+* **`identity.meshcore.public_key` starts with the node id** (the deployment's
+  own, created in its volume), so the row the dashboard now prints is the fact that makes the
   flood stamp resolvable (fact 29), and Meshtastic's ed25519 key rides beside it;
 * a broker capture on the host's own credentials took
-  `msh/US/NY/2/e/LongFast/!9d211c4e` (a binary `ServiceEnvelope`, the named
+  `msh/US/NY/2/e/LongFast/!<node-id>` (a binary `ServiceEnvelope`, the named
   channel the 2026-12-12 uplink fix requires) plus `rustrepeater/meshcore/status`
   and `rustrepeater/meshcore/tx` carrying `{"irq":"0x0001","mode":"0x20"}` —
   fact 32's receipt, on the wire;
@@ -1361,17 +1361,17 @@ and `warnings` read as served; eleven routes rendered in Chrome for Testing at 1
 901 tests green, clippy `-D warnings` clean, `tsc`/`check:tokens` clean.
 
 **Deployed 2026-12-12 15:44Z** as `rustrepeater:arm64-20261212b`, retagged `local`,
-container recreated on fadeface (`healthy`). The deploy is proved by the **served
+container recreated on the bench host (`healthy`). The deploy is proved by the **served
 bundle**, not by the tag: `sha256` of `ui/dist/assets/index-*.js`, `index-*.css` and
 `index.html` equals what `curl http://127.0.0.1:8081/…` answers (three for three).
 `docker save | docker load` gives the same content a **different image id on each host**
-(here `c890689c70dd` on the dev host, `6c57e8921f1e` on fadeface), which is exactly why
+(here `c890689c70dd` on the dev host, `6c57e8921f1e` on the bench host), which is exactly why
 an id is not the check. Live: both MQTT sessions connected as `rustrepeater-a-mt` and
 `rustrepeater-a-mc` with the new banner line (`… one it could not open publishes nothing,
 as firmware does`), the retained `msh/US/NY/status` document is present and carries this
 run's counters, and an unauthenticated `/api/status` answers the swept 401 body with
 `x-auth-methods: Basic` and **no** `WWW-Authenticate` (fact 47). A 150 s broker capture on
-`msh/US/NY/2/e/+/!9d211c4e` took one row, named `LongFast`; the 230 s capture after it took
+`msh/US/NY/2/e/+/!<node-id>` took one row, named `LongFast`; the 230 s capture after it took
 none, which is the air being quiet and not the uplink being broken (fact 21) — the
 one-envelope-per-id rule stays verified by the 04:40–04:44Z window.
 

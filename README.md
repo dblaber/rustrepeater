@@ -70,6 +70,25 @@ cargo run -p rr-spike                         # expect 6x [PASS]
 cargo run -p rr-spike -- --usb port=5-2.1     # with two adapters, which one to probe
 ```
 
+## What this repository never contains
+
+`config/` holds only a `.gitkeep`. A real config — a channel PSK, an admin password
+hash, an `[mqtt] password` — is gitignored, and so are the identity keypairs
+(`*.key`) the daemon and `mc-advert` create. Nothing here needs one to build or run,
+which is also why nothing here carries one. Start from a template and check it before
+a radio is involved:
+
+```sh
+cp container/config.example.toml config/my-bench.toml    # or crates/rr-daemon/examples/config.*.toml
+cargo run -p rr-daemon -- devices config/my-bench.toml   # loads and validates it, then lists radios
+cargo run -p rr-daemon -- passwd config/my-bench.toml    # hash an admin password into [web]
+```
+
+Two things it writes are yours to keep: `~/.config/rustrepeater/mc-identity.key`
+(that key **is** the MeshCore node — losing it makes you a different node to every
+peer) and the `[state]` file beside the config. A `~` in a `[state] path` or
+`[capture] path` is expanded when the file is read.
+
 ## `rr-cli` — testing one thing at a time
 
 Every subcommand initialises the radio, does one job, and exits. Each
@@ -476,8 +495,10 @@ path_hash = "auto"        # our identity's public-key prefix = our node id; requ
 enabled = false
 name = "rustrepeater bench"
 type = "repeater"         # or "chat"
-interval_s = 43200        # the daemon's default for all three broadcast tables
-                          # (12 h); MeshCore's own clients re-advertise every 2 h,
+interval_s = 169200       # MeshCore's repeater default (47 h) is what this
+                          # table arms when you leave the key out; a shipped
+                          # repeater also sends a zero-hop local advert every
+                          # 2 minutes, which this daemon does not
                           # which is a handheld's cadence, not an unattended one
 # key = "~/.config/rustrepeater/mc-identity.key"   # created 0600 if missing;
 #   default: beside the [state] path, else ~/.config/rustrepeater/mc-identity.key
@@ -688,8 +709,9 @@ signed Meshtastic `NODEINFO_APP`, which since firmware 2.8 is the only way to
 appear in someone's node list at all. Both take a key **path**, never a key, and
 both persist their schedule in `[state]` so a restart cannot re-advertise inside
 the interval or repeat a packet id. All three broadcast tables — those two plus the
-fixed `[position]` — default to **one frame every twelve hours**
-(`BROADCAST_DEFAULT_INTERVAL_S = 12 * 3600`), which is an unattended station's
+fixed `[position]` — default to **one frame every three hours** for the nodeinfo
+and every twelve hours for a position (`NODEINFO_DEFAULT_INTERVAL_S`,
+`POSITION_DEFAULT_INTERVAL_S`, and 47 h for a MeshCore advert), which is an unattended station's
 cadence; the per-table floors (advert 60 s, nodeinfo 3600 s, and firmware's
 21 960 s stationary-position raise, which lifts a smaller value rather than
 refusing it) and the 30-day ceiling are unchanged, and
@@ -787,4 +809,12 @@ only, kept out of tree under gitignored `references/`).
 
 ## License
 
-MIT OR Apache-2.0.
+MIT OR Apache-2.0 — see [`LICENSE-MIT`](LICENSE-MIT) and
+[`LICENSE-APACHE`](LICENSE-APACHE).
+
+The Meshtastic firmware, MeshCore, YayRF and openhop sources this project was
+built against are **not vendored** (the GPL ones are re-implemented from behaviour
+they describe, cited line-by-line in [`docs/protocol-adherence.md`](docs/protocol-adherence.md)).
+[`docs/third-party-licenses.md`](docs/third-party-licenses.md) is the notice: what
+each reference is licensed under, what was taken from it, and the licences of the
+crates and npm packages that end up in the binary.

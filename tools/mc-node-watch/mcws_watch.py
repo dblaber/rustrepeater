@@ -6,7 +6,7 @@ radio receives, *before* the node's own `wasSeen()` dedup hides repeats, and
 flags any flood path carrying the stamp given on the command line.
 
     ./mcws_watch.py 900 7d          # 15 min, flag our own relay stamp
-    MC_HOST=10.0.1.5 MC_RAW=dump.bin ./mcws_watch.py 3600 b4 35
+    MC_HOST=192.0.2.12 MC_RAW=dump.bin ./mcws_watch.py 3600 b4 35
 
 See README.md for why this is the only available witness for "did our forwarded
 copy reach the air", and for the record layout below.
@@ -20,7 +20,7 @@ import struct
 import sys
 import time
 
-HOST = os.environ.get("MC_HOST", "10.0.1.162")
+HOST = os.environ.get("MC_HOST", "<witness-host>")
 PORT = int(os.environ.get("MC_PORT", "8765"))
 RAW = os.environ.get("MC_RAW", "")
 

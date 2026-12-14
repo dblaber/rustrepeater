@@ -40,7 +40,7 @@ pinned by tests that parse the manifest and resolve every icon it names).
 
 **The install boundary is the browser's, not this page's.** Chromium offers
 `beforeinstallprompt` only on a **secure context**, so a dashboard opened from a
-LAN as `http://10.0.1.9:8099/` cannot be installed however complete the manifest
+LAN as `http://192.0.2.10:8099/` cannot be installed however complete the manifest
 is — put it behind `https` (a TLS proxy or the container's terminator) or open it
 on `localhost`. Safari has no prompt event at all: iOS is Share ▸ Add to Home
 Screen, mac Safari is File ▸ Add to Dock. The sheet says which case applies

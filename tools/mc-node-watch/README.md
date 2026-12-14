@@ -3,7 +3,8 @@
     ./mcws_watch.py 900 7d          # watch for 15 min, flag flood paths carrying 0x7d
 
 Attaches to a MeshCore node's Wi-Fi/USB **companion bridge** over WebSocket
-(`MC_HOST`/`MC_PORT`, default `10.0.1.162:8765`) and prints one line per frame
+(`MC_HOST`/`MC_PORT`, and `MC_HOST` has no default: it is the address of *your*
+witness node) and prints one line per frame
 that node's radio receives — **including the flood path**, i.e. before the node's
 own `wasSeen()` dedup hides repeats from its app.
 

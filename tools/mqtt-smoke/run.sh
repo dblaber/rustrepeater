@@ -4,7 +4,7 @@
 # RF and is safe to run on a host that is also on air.
 #
 #   tools/mqtt-smoke/run.sh                        # broker 127.0.0.1:1883, or a throwaway
-#   BROKER=10.0.1.9:1883 tools/mqtt-smoke/run.sh   # against your broker
+#   BROKER=192.0.2.10:1883 tools/mqtt-smoke/run.sh   # against your broker
 #   SMOKE_QUICK=1 tools/mqtt-smoke/run.sh          # ~35 s, skip the second advert
 #
 # Every check grades an artefact — the HTTP reply, the file on disk, or the
@@ -775,7 +775,7 @@ check("a run with no [mqtt] says the file never asked, rather than a bare false"
 # different diagnosis, and the wrong one: no thread ran, so no connect was ever
 # attempted. The identity the file named has to be in the row for the same reason:
 # a page that prints "no broker is configured" about a file that names
-# mqtt://10.0.1.9:1883 sends the operator to the wrong key.
+# mqtt://broker.lan:1883 sends the operator to the wrong key.
 nostart_views = json.loads(reads("bus_nostart.json"))["data"].get("mqtt") or {}
 nostart_view = nostart_views.get("meshtastic") or {}
 check("a start refused before a socket opened names why, and claims no connect",

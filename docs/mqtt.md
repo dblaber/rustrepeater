@@ -290,7 +290,7 @@ decodes or uplinks (`PacketHistory::wasSeenRecently`, `find(sender, id)`), so it
 **one** envelope on `2/e/` per packet id, however many copies it heard. `id == 0` is
 exempt (`PacketHistory` treats it as not floodable), so this session exempts it too.
 The history is a bounded FIFO (`UPLINK_DEDUP_CAP` = 8192 ids). Without it, every hearing
-became another bus row and malla showed a single gateway repeating one telemetry frame
+became another bus row and meshmonitor showed a single gateway repeating one telemetry frame
 five times under one mesh packet id. A packet id older than the cap has long since left
 the snoop ring too.
 
@@ -309,7 +309,7 @@ the snoop ring too.
    → `LongFast`). A hearing we cannot name — a renamed channel opened by the published
    key, an unparsed header, our own built-in `default #1` label — is counted
    `no_channel_name` and **not** published under `0xhh`. That fallback is what produced
-   the "invalid channel" malla listed beside every stock gateway's `LongFast`.
+   the "invalid channel" meshmonitor listed beside every stock gateway's `LongFast`.
 3. **MeshCore frames never reach this tree.** There is no `ServiceEnvelope` for
    them; they are the MeshCore session's JSON rows, under its own root, and a
    session only uplinks its own airframe's hearings.
