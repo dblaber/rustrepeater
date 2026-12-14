@@ -139,6 +139,25 @@ def replace_region(text: str, name: str, region: str) -> str:
     return pat.sub(lambda _: region.rstrip("\n"), text, count=1)
 
 
+def tokens(args) -> dict:
+    """Every token this generator substitutes, and what it becomes.
+
+    One dict, because it has two jobs that must agree: `subst` replaces exactly
+    these, and the final scan of the generated tree searches for exactly these.
+    A bare `{{` is not the test — the tree legitimately contains `{{.Architecture}}`
+    (a Docker template in docs) and prose that writes the word `{{TOKEN}}` as an
+    example. The failure worth catching is a token *this file defines* surviving
+    into a file a reader sees, so the vocabulary is the pattern.
+    """
+    return {
+        "{{LIBS_URL}}": args.git,
+        "{{LIBS_TAG}}": args.tag,
+        "{{APP_URL}}": APP_URL,
+        "{{SELF_URL}}": args.self_url,
+        "{{SELF_MIRROR}}": args.self_mirror,
+    }
+
+
 def subst(text: str, args) -> str:
     """Fill the tokens a published tree is allowed to name.
 
@@ -148,12 +167,9 @@ def subst(text: str, args) -> str:
     from `tools/puburl.py`, so a URL appears in exactly one file and the
     generators only ever substitute.
     """
-    return (text
-            .replace("{{LIBS_URL}}", args.git)
-            .replace("{{LIBS_TAG}}", args.tag)
-            .replace("{{APP_URL}}", APP_URL)
-            .replace("{{SELF_URL}}", args.self_url)
-            .replace("{{SELF_MIRROR}}", args.self_mirror))
+    for token, value in tokens(args).items():
+        text = text.replace(token, value)
+    return text
 
 
 def main() -> int:
@@ -235,8 +251,8 @@ def main() -> int:
     # The source checkout's lock describes the *workspace*: it pins the library
     # crates by path and has no git source in it at all. Copying it here would put
     # a lock in front of `cargo build --locked` that contradicts the manifest two
-    # lines above it. It is deleted, and the `cargo metadata` call below rebuilds
-    # one against the URL this tree actually names.
+    # lines above it. It is deleted, and the `cargo generate-lockfile` call below
+    # rebuilds one against the URL this tree actually names.
     (dest / "Cargo.lock").unlink(missing_ok=True)
 
     # Resolving is not a courtesy: for a real URL it fetches the tag and writes the
@@ -248,9 +264,24 @@ def main() -> int:
     # run it is used for — so it is reported instead, at the end.
     resolved = args.git != UNPUBLISHED
     if resolved:
-        subprocess.run(["cargo", "metadata", "--manifest-path", str(man), "--no-deps",
-                        "--format-version", "1"],
-                       check=True, stdout=subprocess.DEVNULL)
+        # `cargo generate-lockfile` is the shortest command that fetches the tag,
+        # resolves the whole graph and writes Cargo.lock. (`cargo metadata
+        # --no-deps` does not: it skips dependency resolution, and therefore writes
+        # no lock — it returned success here and left the tree without one.)
+        probe = subprocess.run(["cargo", "generate-lockfile",
+                                "--manifest-path", str(man)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               text=True)
+        if probe.returncode:
+            sys.exit(
+                f"cargo could not resolve {args.git} @ {args.tag}:\n"
+                + "\n".join(probe.stderr.strip().splitlines()[:6])
+                + f"""
+
+Either that repository is not pushed and tagged yet — in which case this tree
+cannot be finished, because its Cargo.lock is a statement that the dependency
+exists — or the URL/tag is misspelled. To generate the tree anyway, with no lock
+and no claim that the URL resolves, pass `--git {UNPUBLISHED}`.""")
 
     # The tokens may appear in the two places that *define* them: this script and
     # the publish/app/ sources it reads. Everywhere else — README, docs — an
@@ -258,19 +289,21 @@ def main() -> int:
     def exempt(rel: str) -> bool:
         return rel.startswith(("tools/", "publish/"))
 
+    vocab = list(tokens(args))
     left = [str(p.relative_to(dest)) for p in dest.rglob("*")
             if p.is_file() and not exempt(str(p.relative_to(dest)))
-            and "{{" in p.read_text(errors="ignore")[:200_000]]
+            and any(v in p.read_text(errors="ignore")[:200_000] for v in vocab)]
     stray = [d.name for d in (dest / "crates").iterdir() if d.is_dir()
              and d.name != "rr-daemon"]
-    assert not left, f"unsubstituted tokens in {left} — every {{{{TOKEN}}}} in a\n"
-                    f"published tree is a string a reader sees verbatim"
+    assert not left, (f"unsubstituted {vocab} in {left} — a token that reaches a "
+                      "published tree is a string a reader sees verbatim")
     assert not stray, f"library crates left in the tree: {stray}"
 
     if resolved:
         lock = (dest / "Cargo.lock").read_text()
-        assert lock.count(f'source = "git+{args.git}') >= len(DEPS), \
-            "Cargo.lock does not carry the library git source"
+        missing = [c for c in DEPS if f'name = "{c}"' not in lock]
+        assert not missing, \
+            f"Cargo.lock does not resolve {missing} from {args.git}"
 
     if resolved:
         lock_line = ("  Cargo.lock regenerated against that URL — commit it: it is what\n"

@@ -1583,7 +1583,7 @@ mirror only, because that is where a Docker runner is configured, and the file
 says so rather than pretending to parity. Writing the same four steps out twice
 is how one host ends up green on a check the other deleted.
 
-The harness got the same lesson. `sh /tmp/opencode/grade-split.sh` used to end
+The harness got the same lesson. The script that grades this split used to end
 each step with `| grep` or `| tail`, so it printed **`ALL STEPS PASSED`** over a
 run in which clippy had failed with two errors and `cargo install` had refused
 outright: a pipeline reports its last command's status. This is the trap this
