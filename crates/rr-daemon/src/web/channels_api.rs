@@ -1485,7 +1485,7 @@ sf = 7
 cr = 5
 
 [web]
-listen = "10.0.0.1:8090"
+listen = "192.0.2.1:8090"
 admin_password = "fixture-password"
 "#;
 
@@ -1606,7 +1606,7 @@ admin_password = "fixture-password"
         Some("127.0.0.1:5000".parse().expect("loopback"))
     }
     fn remote() -> Option<SocketAddr> {
-        Some("10.0.0.7:5000".parse().expect("a network peer"))
+        Some("198.51.100.7:5000".parse().expect("a network peer"))
     }
 
     /// `{"protocol": …, "name": …}` plus the caller's own keys.

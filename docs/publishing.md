@@ -127,6 +127,14 @@ by name, because the class patterns above will not catch a bare hostname. `meshd
 expected hits and not secrets: firmware ships them as its default MQTT username
 and password, so they are in the tree deliberately, like `DEFAULTPSK`.
 
+A test or example that needs an address which is not loopback uses **RFC 5737
+documentation space** (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`). A
+private-range literal is ambiguous: a `10.`-address may well be the range this
+bench is deployed on, and a reader cannot tell a made-up fixture from a deployment
+detail — a judgement no scan should ask for. Three peer-gate and bus-writer tests
+carried such addresses until 2026-12-14, which is why the rule is written down
+rather than left to taste.
+
 ## Checking a generated tree before you push it
 
 The generators substitute URLs into prose, and prose is where a wrong URL survives

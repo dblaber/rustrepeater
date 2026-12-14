@@ -1533,7 +1533,7 @@ enabled = true
 url = "mqtt://127.0.0.1:1883"
 
 [web]
-listen = "10.0.0.1:8090"
+listen = "192.0.2.1:8090"
 admin_password = "fixture-password"
 "#;
 
@@ -1593,7 +1593,7 @@ admin_password = "fixture-password"
         Some("127.0.0.1:5000".parse().expect("loopback"))
     }
     fn remote() -> Option<SocketAddr> {
-        Some("10.0.0.7:5000".parse().expect("a network peer"))
+        Some("198.51.100.7:5000".parse().expect("a network peer"))
     }
 
     /// POST a body to the route with `"restart": false` filled in when the test
@@ -2293,7 +2293,7 @@ listen = "127.0.0.1:0"
         // tests above pin that — but that the write is also the reload.
         let (status, v, _) = post_now(
             api.clone(),
-            r#"{"meshcore":{"url":"mqtt://10.0.0.9:1883"}}"#,
+            r#"{"meshcore":{"url":"mqtt://192.0.2.9:1883"}}"#,
             local(),
         )
         .await;
@@ -2304,7 +2304,7 @@ listen = "127.0.0.1:0"
         assert_eq!(d["note"], "restarting", "{d}");
         assert_eq!(d["restart_required"], true, "still not armed: {d}");
         let written = run.text();
-        assert!(written.contains("10.0.0.9"), "the write landed: {written}");
+        assert!(written.contains("192.0.2.9"), "the write landed: {written}");
         assert_ne!(written, before);
         assert_eq!(
             api.shared.take_restart(),
@@ -2324,7 +2324,7 @@ listen = "127.0.0.1:0"
 
         let (status, v, _) = post(
             api.clone(),
-            r#"{"meshcore":{"url":"mqtt://10.0.0.9:1883"}}"#,
+            r#"{"meshcore":{"url":"mqtt://192.0.2.9:1883"}}"#,
             local(),
         )
         .await;
@@ -2336,7 +2336,7 @@ listen = "127.0.0.1:0"
             d["note"], "restarting",
             "the route keeps its own clause when nothing is parked: {d}"
         );
-        assert!(run.text().contains("10.0.0.9"), "the write landed");
+        assert!(run.text().contains("192.0.2.9"), "the write landed");
         assert_eq!(api.shared.take_restart(), None, "staged, not parked");
     }
 
