@@ -27,11 +27,14 @@ source of a published binary.
 * `https://github.com/dblaber/rustrepeater` — read-only mirror
 
 GitLab is the primary because that is where the pipeline that gates a change
-runs and where issues are answered. The GitHub copies receive pushes from the
-primary's mirror job and are not a place to commit; nothing resolves a dependency
-from them, because a mirror's freshness is a property of a job, not of a person's
-intent. The GitHub Actions workflows exist so the mirror is tested too, and so a
-reader who arrives there sees a green check rather than silence.
+runs and where issues are answered. The GitHub copies are to receive pushes from
+the primary's mirror job and are not a place to commit; nothing resolves a
+dependency from them, because a mirror's freshness is a property of a job, not of
+a person's intent. **As of this writing the mirror is not configured and neither
+GitHub repository exists**, so the GitHub Actions workflows in these trees have
+never run: they are written so the mirror is tested the day it exists, and a
+reader who lands on a `github.com` URL for either name today gets a 404, not a
+green check.
 
 ## Generating a tree
 
@@ -76,7 +79,10 @@ broken repository, and a lock written by hand is not a lock. Step 2 cannot prece
 step 1 because the same four checks are what CI runs.
 
 Tag from a clean tree, and only move forwards: `rustrepeater`'s lock names one
-tag, and a tag that changes under a release makes that statement false.
+tag, and a tag that changes under a release makes that statement false. That rule
+was broken once, deliberately, in the first week of these repositories being
+public — the moved section below is what it cost and what it taught, including the
+step that a moved tag makes mandatory rather than optional.
 
 ## The first commit, and the history that does not go out
 
@@ -264,11 +270,13 @@ grep -rnE -e "[g]it\+file://" -e "[f]ile://$HOME" -e "[f]ile:///[h]ome/" \
 Both hosts run one script: `tools/ci.sh` (`cargo fmt --check` · the leak scan's
 `--self-test` · `clippy -D warnings` · `test --workspace` · `doc` with
 `RUSTDOCFLAGS=-D warnings`, and the dashboard first when `ui/` is present, because
-`build.rs` embeds `ui/dist` and the bundle tests skip when it is absent). `.gitlab-ci.yml` runs it on the primary,
-`.github/workflows/ci.yml` on the mirror; the container build is graded on the
-mirror, where a Docker runner exists. Keeping the list in one file is the point —
-two pipelines written out twice drift, and a step that passes on one host while
-it has been deleted on the other is a claim about a check nobody runs.
+`build.rs` embeds `ui/dist` and the bundle tests skip when it is absent).
+`.gitlab-ci.yml` runs it on the primary; `.github/workflows/ci.yml` runs the same
+script on the mirror, plus the container build, which is graded there because that
+is where a Docker runner exists — and that file has never run, for the reason
+above. Keeping the list in one file is the point: two pipelines written out twice
+drift, and a step that passes on one host while it has been deleted on the other
+is a claim about a check nobody runs.
 
 `tools/ci.sh` is what the development workspace runs too, so CI is not a third
 definition of "green".
@@ -298,6 +306,27 @@ Job and pipeline *metadata* is public too (`/api/v4/projects/:id/pipelines/:iid/
 which also carries `failure_reason`). Artifact downloads are rate-limited per IP,
 so ask once and cache the file: a second request within a minute or two answers
 404 or `Rate limit exceeded`, which reads like the artifact having disappeared.
+
+**A failed pipeline with no jobs is a refused configuration, not a test failure.**
+The first published run was red with nothing to read, and the reason was a
+job-level `name:` key outside a `parallel:matrix`, which GitLab refuses outright.
+Check the job count before reading the log; if it is zero, the problem is the YAML
+itself (`CI LINT` on the primary shows the parsed pipeline, and `gitlab-runner
+exec` reproduces a job locally).
+
+**A runner has no radio, and that is a supported answer, not a skipped check.**
+Four tests touch USB — two enumerate adapters and one opens what it found in
+`rustmesh-ch341`, one drives `rustmesh-radio`'s `discover()` — and a shared runner
+has none, so they must say so out loud rather than fail or vanish. They also must
+not *crash*: `rusb::devices()` panics when libusb cannot initialise its global
+context, and libusb caches that failure in a `Once`, so one panic makes
+every later enumeration in the process a poisoned-lock panic too. The library now
+answers `Error::Unavailable` with the remedy in its message where it used to
+panic, and all four skip on that variant alone — in `rustmesh-radio` by matching
+the typed cause that `discover()` attaches, not a string. Matching on anything
+broader ("the host is a container") would let a real USB bug hide as a skip;
+matching on a printed line would let it hide as a passing test that ran nothing.
+The rule is that a check which cannot run here prints *why* it did not run.
 
 ## Creating the two target repositories
 
@@ -345,29 +374,51 @@ Pushing to the primary and mirroring out of it are two authorizations, and
 confusing them produces either a `403` on the push or a mirror whose only symptom
 is a red row with nothing to read:
 
-| What it authorizes | Where it is used | Scopes |
+| What it authorizes | Where it is used | Form |
 |---|---|---|
 | `git push` of these two repositories | GitLab, over SSH or HTTPS | an SSH key, or a project or personal access token with `write_repository` |
-| GitLab's mirror push | GitHub, as the mirror's stored credential | a classic PAT with `repo` **and** `workflow` |
+| GitLab's mirror push | GitHub, as the mirror's stored credential | GitLab's own **SSH public key** for the mirror, added to GitHub as a deploy key with write access — or a classic PAT with `repo` **and** `workflow` |
 
-The second row's `workflow` scope is the one people get wrong, and it is the
-subject of the next section.
+The mirror's two forms are not equal. The SSH key is generated by GitLab, is
+scoped to one repository, and puts no secret of yours in GitLab's settings; a PAT
+is a credential you created, it expires, and the mirror stops quietly when it
+does. The PAT's `workflow` scope is the one people get wrong, because GitHub
+refuses a push that touches `.github/workflows/` without it and the only visible
+symptom is GitLab's error row — which is the subject of the next section.
 
 ## Mirroring GitLab → GitHub
 
-GitLab does this natively: **Settings → Repository → Mirror a repository**, push
-direction, target `https://github.com/<user>/<repo>.git`, auth type *GitHub* with
-a fine-grained or classic token, branch filter `protected_branches` or `main`, and
-**keep divergent refs off** so a mirror cannot overwrite the primary. Two things
-about the token:
+GitLab does this natively, and a **push** mirror is available on the free tier
+(it is *pull* mirroring that needs a paid plan). One mirror per repository:
 
-* it needs `repo`, and also `workflow` if the repository contains
-  `.github/workflows/` — without that scope GitHub **rejects the push** and the
-  mirror's only symptom is GitLab's own error row. This repository does contain
-  `.github/workflows/ci.yml`, deliberately.
-* GitLab stores it encrypted and rotates nothing for you; when it expires, the
-  mirror stops quietly. `Settings → Repository → Mirroring` shows the last push
-  status, and that is the page to look at when GitHub looks stale.
+1. **Settings → Repository → Mirroring repositories → Add new.**
+2. **Git repository URL** — for SSH it must be `ssh://git@github.com/<user>/<repo>.git`.
+   The SCP-style `git@github.com:<user>/<repo>.git` that every other Git tool
+   accepts is **not** a supported form here.
+3. **Mirror direction** → push.
+4. **Authentication method** → **SSH public key**, username `git`. GitLab
+   generates a keypair for the mirror and shows its public key; add that key to
+   the GitHub repository under **Settings → Deploy keys → Add deploy key**, with
+   *Allow write access* ticked. This is the route that keeps a secret out of
+   GitLab entirely: the key is a write credential for one repository, and the
+   private half never leaves GitLab.
+   A **password or token over HTTPS** also works, and then the scope question
+   comes back: a classic token needs `repo` **and** `workflow`, because these
+   trees ship `.github/workflows/ci.yml` deliberately, and GitHub rejects a push
+   that touches a workflow file without that scope. The rejection is GitHub's; the
+   mirror's only symptom is the error row GitLab shows. A token also expires,
+   and the mirror stops quietly when it does.
+5. **Keep divergent refs** on. A mirror must not be able to answer a
+   non-fast-forward with a force-push.
+6. **Mirror only protected branches**. Naming branches by regular expression
+   (**Mirror specific branches**) is a paid feature; on the free tier the
+   protected-branch checkbox is the filter, and `main` is protected by default.
+7. **Mirror repository**, then **Update now** to test it — GitLab.com will not
+   honour another manual update for five minutes, so if the first one is red,
+   read the row before trying again.
+
+The mirror row under the same settings page carries the last update's status and
+error. That row, not the GitHub repository, is where a stale mirror is explained.
 
 Mirroring is one-directional. A pull request opened on the GitHub mirror is a
 conversation in a place that will be overwritten: close it and ask for a merge
@@ -388,3 +439,19 @@ request on the primary.
 Crates.io is a separate decision from a git tag: nothing here is published there
 yet, and the `rustmesh-*` names are reserved for that case. `Cargo.lock` is
 committed in both trees because both ship binaries.
+
+**The proof a release exists is the command a stranger runs**, not the tag page.
+Both halves have to resolve with no credential at all:
+
+```sh
+cargo install --git https://gitlab.com/<owner>/rustmesh --tag v<version> \
+  --bin rmesh rustmesh-cli     # exactly what the Dockerfile does
+cargo build --locked           # in this tree: resolves the eight libraries
+```
+
+`rustmesh` is a dependency of the daemon over HTTPS, so the project's visibility
+is part of the release: a tag readable only by its owner is a broken release that
+still shows a green pipeline, because the pipeline runs with the owner's token.
+`--locked` is what makes the second command grade the commit the lock names rather
+than whatever the tag points at today — which is also what makes step 4's source
+statement checkable.
