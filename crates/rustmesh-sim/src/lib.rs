@@ -656,6 +656,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_does_not_switch_off_someone_elses_carrier() {
+        // The air is not ours to reset. `channel_busy` models a foreign carrier,
+        // so the bring-up reset must leave it standing: a harness that set the
+        // hook just after `open` used to race that reset, which is how a fast
+        // runner answered 44 487 clear CAD probes where a slower machine
+        // answered detections. Fails the moment `reset_chip` clears it again.
+        let mut r = radio("cad-reset-keeps-carrier", 0, 20.0, &airframe(0x24B4));
+        let air = medium("cad-reset-keeps-carrier");
+        assert!(air.set_channel_busy(0, true));
+        r.reset().expect("bring-up reset");
+        r.enter_cad(0x01, 24, 10, 0x00, 0).expect("enter cad");
+        let irq = wait_bits(&mut r, IRQ_CAD_DONE, 500).expect("CAD_DONE");
+        assert!(
+            irq & IRQ_CAD_DETECTED != 0,
+            "our reset switched off someone else's transmitter: {irq:#06x}"
+        );
+        assert!(air.received(0).is_empty(), "a carrier is not a frame");
+        assert!(air.set_channel_busy(0, false));
+    }
+
+    #[test]
     fn cad_rx_is_the_dead_end_it_is_on_the_bench() {
         // Exit mode `0x01` (CAD_RX) enters RX itself and bypasses the driver's
         // re-arm: the mode is right, no frame ever follows (fact 35). The sim

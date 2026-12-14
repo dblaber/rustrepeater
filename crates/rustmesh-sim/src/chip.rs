@@ -317,6 +317,15 @@ impl Node {
 
     /// Power-on / NRST state. The observable counters survive a reset: they
     /// describe the harness's run, not the chip.
+    ///
+    /// So does [`Self::channel_busy`], and that one is load-bearing rather than
+    /// cosmetic: it models a **foreign carrier on the air**, which a reset of
+    /// *our* chip does not switch off. Clearing it here made every harness that
+    /// sets it a race — `open()` registers the node, the harness's hook lands,
+    /// and the daemon's own bring-up reset then wiped the carrier out from under
+    /// it, so a CAD probe answered clear 44 487 times out of 44 487 on a fast
+    /// runner and the same test passed on a slower machine. The hook is cleared
+    /// by the harness that set it, and by nothing else.
     fn reset_chip(&mut self) {
         self.mode = Mode::StandbyRc;
         self.tcxo = false;
@@ -345,7 +354,6 @@ impl Node {
         self.cad_timeout_ticks = 0;
         self.cad_until = None;
         self.cad_rx_broken = false;
-        self.channel_busy = false;
         self.tx_done = None;
         self.rx_timeout = None;
         self.stop_rx_timer_on_preamble = false;
