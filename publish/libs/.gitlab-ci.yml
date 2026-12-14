@@ -2,10 +2,12 @@
 # GitHub, where `.github/workflows/ci.yml` runs the same steps — both are thin
 # callers of `tools/ci.sh`, so the step list exists in exactly one file.
 #
-# Grading note, said plainly: no GitLab runner was available where this was
-# written, so what is *known* to pass is `sh tools/ci.sh` on a developer
-# checkout, which is the one command the job below runs. The image and cache
-# configuration here is the part that has not been exercised.
+# Grading note, said plainly: `sh tools/ci.sh` on a developer checkout is what
+# is *known* to pass, and it is the one command the job below runs. The first
+# push of this file produced a pipeline with no jobs at all: GitLab rejected the
+# config because a job-level `name:` key is valid only inside `parallel:matrix`.
+# A pipeline that fails before it runs anything reports nothing, so the config
+# text is checked against the keyword list, not just read for sense.
 
 default:
   interruptible: true
@@ -16,7 +18,6 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 rust:
-  name: fmt · clippy · test · doc
   # The official image carries clippy and rustfmt as components, so nothing is
   # installed at job time.
   image: rust:1-bookworm

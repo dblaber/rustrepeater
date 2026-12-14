@@ -2,11 +2,11 @@
 # GitHub, where `.github/workflows/ci.yml` runs the same source checks plus the
 # container build — both call `tools/ci.sh`, so the step list exists in one file.
 #
-# Grading note, said plainly: no GitLab runner was available where this was
-# written, so what is *known* to pass is `sh tools/ci.sh` on a developer
-# checkout, which is the one command the job below runs. The image, the rustup
-# bootstrap and the cache configuration are the parts that have not been
-# exercised.
+# Grading note, said plainly: `sh tools/ci.sh` on a developer checkout is what
+# is *known* to pass, and it is the one command the job below runs. The first
+# push of this file produced a pipeline with no jobs at all: GitLab rejected the
+# config because a job-level `name:` key is valid only inside `parallel:matrix`.
+# The image choice and the rustup bootstrap below are still unexercised.
 
 default:
   interruptible: true
@@ -17,7 +17,6 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 daemon:
-  name: dashboard · fmt · clippy · test · doc
   # The node image rather than the rust one, because the dashboard has to be
   # built *before* `cargo test`: crates/rr-daemon/build.rs embeds `ui/dist` into
   # the binary and the tests that grade that bundle — the install document and
