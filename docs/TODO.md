@@ -37,12 +37,69 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "Revamp the identity section … easy to generate an identity from the UI … airframes should be renamed to Mesh Protocol … merge snoop and events, one consolidated screen" (2026-12-13) | **done, browser-graded 2026-12-13** — `/identities` gained a one-card **Generate identity** flow: `POST /api/config/identities` with `"action":"generate"` creates or adopts the key through the schedulers' own loaders, writes the row enabled, and answers `identity {node_id, public_key, path_hash, key_path, created}`; entity views also serve `node_id`/`public_key` read-only when the key file exists, never a seed, and a GET never creates a key. MeshCore nameless-advert and position cases are refused before a key exists. Visible **Airframe** wording became **Mesh protocol**. `Events` and `Snoop` are one **Live** screen: one page head, **Packets** / **Raw log** switch (`/events` = Packets default, `/snoop` = Packets alias, `/log` = Raw log), one Live nav/tab item via `tabOf()`, every old control preserved. Notifications were left as the shared `Config updated` / `No changes` box (the operator corrected that ask). Verified: 942 workspace tests, clippy `-D warnings`, `npm run check:tokens`/build, and CDP at 1440×900 and 390×844. See *Identity generation and one Live screen* below |
 | — | Same round, follow-up: "merge slots and configured entity on the overview … a slot has an identity, show it in slot info"; "call it packets not frames under new Live tab, default Packets, call log raw"; "remove is not working under new identities UI"; "slot identity selection should be a dropdown, there can be many identities" (2026-12-13) | **done, browser-graded 2026-12-13** — `/` now has one **Slots & identities** section: each slot card shows its assigned identity (`off` / `not armed` / `on`, label, name, node id) and any unassigned identity appears in a **Not on a slot** card; the old Configured-identity card was removed. Live's tabs are **Packets** (default for `/events` and `/snoop`) and **Raw log** (`/log`). Identity **Remove** was failing whenever a slot still named the entity: the route now detaches the id from `[slot]`/`[[slots]]` before validating, and the page no longer falls back to legacy cards when `/api/config/effective` answers an empty `identities` array. `/slots` now keeps carried identities as removable chips and adds another through a **select** ("Add identity…"), rather than a wrapped rail of one toggle per entity. Verified `cargo test --workspace` 943 passed, clippy `-D warnings`, UI build/tokens, and CDP: generate → remove round-trip, slot identity assigned through the select, overview slot card reading `Meshtastic nodeinfo · … · !…`, `/events` Packets, `/log` Raw log, `/snoop` Packets. See *Identity generation and one Live screen* below |
 
+| — | "I generated an identity, then Preview on Slots said `identity \"nodeinfo-1\" is not a known identity entity`" + "slot identity should be ONE at a time" (2026-12-14) | **done, browser-graded 2026-12-14** — a slot carries **one** identity entity now: `Config::validate` and the draft check refuse a second by name, the `/slots` picker is a single select (pick replaces the assignment; a legacy >1 draft shows an amber `carries 2: …` badge and collapses on the next pick). The unknown-entity refusal names the fix (`… removed or renamed; pick another for this slot, or add it again on /identities`), and a carried value the daemon no longer offers stays a **select option** (`<id> — no longer offered` / `rides another airframe`) instead of an unremovable chip — the operator's trap was a draft in `localStorage` naming a row an identities `remove` had deleted. **Preview no longer writes**: `POST /api/config/slots {"dry_run":true}` validates and answers the same document with no file, no `.bak`, no parked reload — before it, Preview POSTed the write route and moved the file, which made the sticky bar's promise false. 947 workspace tests green; CDP-graded on a sim run (pick → Preview left the file's sha256 untouched, Apply wrote and answered `Restarted Live`, stale draft recovered in one pick). See *A slot carries one identity* below |
+
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
 and the whole of `ui/` are the second attempt at those. The 2026-12-11 confirmation
 round adds the other failure mode: a delegated doc session that reported changing
 five lines and deleting one it had invented, having actually edited one row and
 deleted nothing (`git diff` shows it). Same rule, same reason.
+
+## A slot carries one identity, Preview is a dry run, and the refusal names the fix (2026-12-14, operator report: "I generated an identity, then Preview on Slots said `slot \"meshtastic-1\": identity \"nodeinfo-1\" is not a known identity entity`")
+
+Three defects behind one screenshot, and the operator's own framing ("meshcore
+isn't being related properly") was the tell: the file and the browser were
+telling **different** stories and neither said how to reconcile them.
+
+**(1) The refusal was true but unactionable.** An identities `remove` (proved
+by the fadeface `.bak` diff: the `[[identities]] nodeinfo-1` block was the only
+change at 01:44:15Z) deleted the entity a saved browser draft still named.
+`Config::validate` correctly refused the draft, but its message named neither
+*what happened* nor *what to do* — it read as the server disagreeing with
+itself. It now says: `identity "nodeinfo-1" is not a known identity entity — it
+was removed or renamed; pick another for this slot, or add it again on
+/identities`.
+
+**(2) The stale value was invisible in the editor.** The `/slots` picker was a
+rail of toggles for offered entities plus a **non-interactive `<span>` chip**
+for a carried value the daemon no longer offered — the operator could see the
+id but could not remove or replace it, so the draft stayed poisoned across
+reloads (`localStorage` keeps drafts). A carried value now stays a **select
+option** labelled `<id> — no longer offered` (unknown id) or `rides another
+airframe` (known, wrong protocol), so the recovery is one click.
+
+**(3) A slot could hold more than one identity, which no egress could honour.**
+Egress resolves by kind (`mc_advertise`/`nodeinfo`/`position`), so
+`["nodeinfo", "position"]` on one slot meant two entities sharing one
+scheduler slot and two rows fighting for one timer. `Config::validate` and the
+draft check now refuse a second value **by name** (`slot "x" carries 2
+identities (…) — a slot carries one: keep one here and move or remove the
+rest`); the picker is a single select — pick replaces the whole assignment —
+and a draft that holds more renders an amber `carries 2: …` badge that the next
+pick collapses. The deployed fadeface file (one id per slot) is untouched by
+the rule.
+
+**Preview was lying about being a preview.** The sticky bar said "nothing is
+written until Apply", but Preview POSTed the write route — a preview of a
+moving plan **wrote the file**, backed it up and parked the reload (proved on a
+sim run: Preview moved `config.toml` to `sf = 12`). `POST /api/config/slots`
+now takes `"dry_run": true`: same candidate, same `check`, same answer document
+(`changed`/`diff`/warnings/armed view) and **no write, no `.bak`, no parked
+reload** (`restarting: false`, note `preview — nothing was written`); a refusal
+comes out of the same validation arm, so what Preview shows is exactly what
+Apply would answer. Apply is unchanged and remains the sole writer.
+
+Graded: `cargo test --workspace` **947 green** (new: two-identity refusal by
+name in `config.rs` + the draft mirror, the actionable unknown-entity message,
+`a_dry_run_preview_answers_the_diff_and_writes_nothing` — which asserts the
+file byte-identical *and* the non-dry POST writing right after), clippy
+`-D warnings`, `tsc`/`check:tokens`/build clean. Browser-graded over CDP on a
+`backend = "sim"` run: the picker (single select, offered entities labelled), a
+pick → Preview leaving the file's sha256 and mtime untouched while the diff
+card appears, Apply writing `identities = ["nodeinfo-1"]` and answering
+`Restarted Live`, and the seeded stale draft (`["nodeinfo-9", "nodeinfo"]`)
+rendering both values with the amber badge and collapsing on one pick.
 
 ## Write, and it applies itself — the restart dance is gone (2026-12-13)
 

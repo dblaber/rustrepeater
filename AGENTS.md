@@ -810,11 +810,16 @@ may not take one. MeshCore's `isValidName` rule now lives in
 identity halves (it ran only on `[mc_advertise]` before, which is why the route
 accepted `a[b]c` and a hand-written row was never checked) — the peer **strips**
 those characters, so a name the air would rewrite can never be written at all.
-**Assignment is owned by the slot**: `Slot.identities` is a list of entity **ids**
-(`["nodeinfo", "position"]`), each id carried by **at most one slot** — the
-scheduler has one timer per kind — so the picker **moves** an id off its first
-carrier, and a duplicate on one slot is a refusal. `/slots` is therefore the only
-place an assignment is edited, and a removed slot simply drops its identities.
+**Assignment is owned by the slot**: `Slot.identities` is a list of entity **ids**,
+but a slot carries **ONE** entity (2026-12-14, the operator's decision): the
+`/slots` picker is a single select, and `Config::validate` and the draft check
+refuse a second value by name (`slot "x" carries 2 identities (…) — a slot
+carries one`) — egress resolves by kind and the editor cannot show two; the
+picker still **moves** an id off its first carrier, and a draft holding a
+removed id shows as `<id> — no longer offered` with a refusal that names the
+fix (`… it was removed or renamed; pick another for this slot, or add it again
+on /identities`). `/slots` is therefore the only place an assignment is
+edited, and a removed slot simply drops its identities.
 The identity is then **dormant, not invalid**: no dangling `[mc_advertise]
 slot = …` refusal, no "Not applied". Old files keep their table-owned `slot`
 keys working until any slot has an explicit `identities` list, at which point
@@ -965,7 +970,12 @@ The `/slots` page is one edit surface. It holds the scan plan as structured
 drafts (the thirteen slot keys, optional keys absent not empty) in `localStorage`
 (`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
 writes through `POST /api/config/slots` itself — one call, `restart_required` in
-the answer. Drafts never silently become the file: the draft is dropped on a
+the answer. **Preview is `dry_run` on that same route** (2026-12-14): the
+candidate is validated by the same `check`, so the refusal it shows is the
+refusal Apply would give, but the file, the `.bak` and the run are untouched —
+before the flag existed, Preview POSTed the write route and wrote the file,
+which made the sticky bar's "nothing is written until Apply" false. Drafts never
+silently become the file: the draft is dropped on a
 successful write, because the file on disk is then the draft, and reloading
 re-reads the file. Above the slots sits **Start from**, one button per starting
 plan from `slots.starters` (`Meshtastic LongFast`, `MeshCore US standard`,

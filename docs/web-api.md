@@ -872,6 +872,14 @@ not this endpoint's call.
   parked reload: `restarting: true` and the note `restarting`. `"restart": false`
   stages it instead and answers `restart to apply`. `apply`
   stays the writer for arbitrary pasted TOML; the slot plan no longer needs it.
+* **`"dry_run": true` is the review pass.** The same candidate, validated by the
+  same `check`, answered with the same document — `changed`, the diff, the armed
+  per-slot view, the warnings — and nothing written: no file, no `.bak`, no parked
+  reload (`restarting: false`, note `preview — nothing was written`). A refusal
+  comes out of the validation arm above carrying the same payload, so what Preview
+  shows is what Apply would answer. The dashboard's Preview button sends it; before
+  this flag existed, Preview POSTed the write route and wrote the file, which made
+  the page's own "nothing is written until Apply" false.
 * `changed: false` means the file already says exactly this plan, and then
   `restart_required` is false too. Because an untouched key keeps the file's own
   text, that is a byte-for-byte no-op — `906_875_000` and `0x1424` are not turned
@@ -1218,6 +1226,21 @@ every slot that named it**: `remove` strips the id from `[slot]` / `[[slots]]`
 `identities` (and the legacy `identity` key) before validation, so Remove is
 not refused as a dangling reference. If that was the only id in a slot's list,
 the list is removed rather than left as `[]`.
+
+**A slot carries ONE identity entity (2026-12-14, the operator's decision).**
+The `/slots` picker is a single select — pick replaces the whole assignment —
+and both `Config::validate` and the slot draft check refuse a second value by
+name (`slot "longfast" carries 2 identities (nodeinfo, position) — a slot
+carries one: keep one here and move or remove the rest`): egress resolves by
+kind, so two entities of one kind on one slot would share an egress
+ambiguously, and the editor cannot show two. The picker still shows a draft
+that holds more than one (an old file, or a daemon older than the rule) as an
+amber badge and collapses it on the next pick. **An id that names a removed
+entity is a refusal that says what happened** — `identity "nodeinfo-1" is not
+a known identity entity — it was removed or renamed; pick another for this
+slot, or add it again on /identities` — because the operator's saved browser
+draft can outlive the row it named, and the old message left them guessing
+which of the two files was wrong.
 
 **`POST /api/config/identities` edits these same tables as named rows** —
 `[[identities]]` entities a slot picker selects, with the legacy

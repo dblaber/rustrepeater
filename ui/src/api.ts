@@ -1167,14 +1167,21 @@ export async function getSlots(): Promise<SlotsData> {
  * the config API's single write path and answers `restart_required`, so the
  * page does not need (and no longer uses) `POST /api/config/apply`.
  * `base_toml` is the editor's own buffer when it has one, so an edit made
- * against the file on disk is diffed against the file the operator saw. */
+ * against the file on disk is diffed against the file the operator saw.
+ * `dryRun` answers the same document — diff, armed view, refusals — without
+ * writing the file, the `.bak` or parking a reload: that is the page's
+ * Preview, and it is what makes "nothing is written until Apply" true. */
 export async function postSlots(
   slots: SlotDraft[],
   baseToml?: string | null,
+  dryRun?: boolean,
 ): Promise<SlotsPreview> {
+  const payload: Record<string, unknown> = { slots };
+  if (baseToml) payload.base_toml = baseToml;
+  if (dryRun) payload.dry_run = true;
   const body = await raw(
     "/api/config/slots",
-    { method: "POST", body: JSON.stringify(baseToml ? { slots, base_toml: baseToml } : { slots }) },
+    { method: "POST", body: JSON.stringify(payload) },
   );
   return unwrap(body) as SlotsPreview;
 }

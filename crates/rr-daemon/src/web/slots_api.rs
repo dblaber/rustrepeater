@@ -122,13 +122,16 @@ pub struct SlotDraft {
     pub duty_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    /// The identity kinds this slot carries (`mc_advertise`, `nodeinfo`,
-    /// `position`). `None` in an old file means the legacy table-owned `slot`
-    /// keys still decide; the slot editor seeds the current assignment so a
-    /// save takes ownership of it.
+    /// The identity entity this slot carries. A list because the file's key is
+    /// `identities = […]`, but a slot carries **one** entity (2026-12-14): the
+    /// picker is a single select, `Config::validate` and the draft check refuse
+    /// two, and egress resolves by kind. `None` in an old file means the legacy
+    /// table-owned `slot` keys still decide; the slot editor seeds the current
+    /// assignment so a save takes ownership of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identities: Option<Vec<String>>,
-    /// The named identity entity id this slot carries (`[[identities]]`).
+    /// The named identity entity id this slot carries (`[[identities]]`); the
+    /// legacy singular spelling, merged with `identities` when both are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
 }
@@ -197,6 +200,13 @@ struct SlotsBody {
     /// change behind other writes.
     #[serde(default = "reload_wanted")]
     restart: bool,
+    /// Answer the diff without writing anything: the page's Preview pass. The
+    /// candidate is validated exactly as a write would validate it — so a
+    /// refusal here is the refusal Apply would give — but the file, the `.bak`
+    /// and the run are untouched, and `restarting` is false because there is no
+    /// write to reload after.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,7 +358,10 @@ pub async fn get_slots(State(api): State<Arc<Api>>, Query(q): Query<SlotsQ>) -> 
 }
 
 /// `POST /api/config/slots` — rewrite the slot region, validate the result,
-/// answer with the diff. Nothing is written; `apply` is the writer.
+/// answer with the diff. **This is the write**: it goes through the config API's
+/// single write path and parks the cooperative reload, unless `restart = false`
+/// stages it or `dry_run = true` answers the same document without touching the
+/// file (the page's Preview).
 pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
     let req: SlotsBody = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -445,6 +458,26 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
 
     let plan = cfg.scan_plan();
     let slots = slot_view(&plan, Some(&cfg));
+    if req.dry_run {
+        // The review pass. The candidate was validated above, so this answers
+        // exactly what a write would answer — the diff, the armed view, the
+        // warnings — and the file, the `.bak` and the run are untouched. A
+        // refusal came out of the `check` arm above carrying the same payload,
+        // which is what makes Preview honest: it shows the operator the error
+        // Apply would give, before anything moves.
+        return (
+            StatusCode::OK,
+            Json(json!({"ok": true, "data": {
+                "changed": changed, "restart_required": false,
+                "restarting": false,
+                "matches_running": matches,
+                "warnings": warnings,
+                "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
+                "note": "preview — nothing was written",
+            }})),
+        )
+            .into_response();
+    }
     if !changed {
         // Already what the file says, so there is nothing to write and nothing to
         // restart into: the UI's "apply" is safe to press twice, and `restarting`
@@ -586,14 +619,31 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
             }
         }
         // Identity values (entity ids, or legacy kinds) are resolved and
-        // airframe-checked by `Config::validate`; this draft pass only keeps the
-        // one-carrier-per-entity rule the picker enforces.
+        // airframe-checked by `Config::validate`; this draft pass keeps the
+        // one-carrier-per-entity rule the picker enforces, and the one-identity-
+        // per-slot rule (2026-12-14) so the refusal names the slot before a
+        // candidate is even built.
         let mut values: Vec<&str> = Vec::new();
         if let Some(list) = &d.identities {
             values.extend(list.iter().map(|s| s.as_str()));
         }
         if let Some(one) = &d.identity {
             values.push(one.as_str());
+        }
+        let mut distinct: Vec<&str> = Vec::new();
+        for v in &values {
+            if !distinct.contains(v) {
+                distinct.push(v);
+            }
+        }
+        if distinct.len() > 1 {
+            return Some(format!(
+                "slot {:?} carries {} identities ({}): a slot carries one — \
+                 keep one and move or remove the rest",
+                d.name,
+                distinct.len(),
+                distinct.join(", ")
+            ));
         }
         for value in values.clone() {
             // A bare kind must match the slot's air; a declared entity id is

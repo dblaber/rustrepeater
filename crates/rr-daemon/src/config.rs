@@ -4247,9 +4247,12 @@ impl Config {
         // decoded where it is used: `mt_keyring` at startup (so a run cannot start
         // deaf in silence, fact 30) and `Channel::key` in the API's per-row
         // `key.ok` / `key.error`.
-        // One identity kind leaves from one slot. A file that carries it on
-        // two slots is ambiguous — the scheduler has one timer per kind — so
-        // it is refused here, and the slot picker moves the identity instead.
+        // Two identity rules, both settled by the picker's shape: one identity
+        // kind leaves from one slot (the scheduler has one timer per kind, and
+        // the picker moves it instead of refusing), and a slot carries ONE
+        // identity entity at all (2026-12-14, the operator's decision) — egress
+        // resolves by kind, so two entities of one kind on one slot would share
+        // an egress ambiguously, and the single-select editor cannot show them.
         let mut carried_all: Vec<(&str, &str)> = Vec::new();
         for s in self.scan_plan() {
             self.check_slot(s, "slot")?;
@@ -4265,6 +4268,24 @@ impl Config {
             if let Some(one) = &s.identity {
                 values.push(one.as_str());
             }
+            // The one-per-slot rule first, naming both: a draft that also carries
+            // a removed id is more useful told "a slot carries one" than told
+            // about the id that is no longer there.
+            let mut distinct: Vec<&str> = Vec::new();
+            for v in &values {
+                if !distinct.contains(v) {
+                    distinct.push(v);
+                }
+            }
+            if distinct.len() > 1 {
+                anyhow::bail!(
+                    "slot {:?} carries {} identities ({}) — a slot carries one: \
+                     keep one here and move or remove the rest",
+                    s.name,
+                    distinct.len(),
+                    distinct.join(", ")
+                );
+            }
             for value in values.clone() {
                 let entity = entities.iter().find(|e| e.id == value);
                 // A bare kind is always a valid reference (the implicit entity's
@@ -4273,7 +4294,9 @@ impl Config {
                     .or_else(|| entity.and_then(|e| identity_protocol(&e.kind)))
                 else {
                     anyhow::bail!(
-                        "slot {:?}: identity {value:?} is not a known identity entity",
+                        "slot {:?}: identity {value:?} is not a known identity entity — it \
+                         was removed or renamed; pick another for this slot, or add it again \
+                         on /identities",
                         s.name
                     );
                 };
@@ -6897,7 +6920,7 @@ freq_hz = 906875000
 bw_khz = 250
 sf = 11
 cr = 5
-identities = ["nodeinfo", "position"]
+identities = ["nodeinfo"]
 
 [[slots]]
 name = "meshcore-us"
@@ -6978,6 +7001,86 @@ identities = ["mc_advertise"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("leaves from one slot"), "{err}");
+    }
+
+    /// A slot carries ONE identity entity (2026-12-14, the operator's decision):
+    /// egress resolves by kind, so two entities of one kind on one slot would
+    /// share an egress ambiguously, and the single-select editor cannot show
+    /// them. The refusal names both and says where the fix is.
+    #[test]
+    fn a_slot_carrying_two_identities_is_refused_by_name() {
+        let doc = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identity-two"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+identities = ["nodeinfo", "position"]
+
+[nodeinfo]
+enabled = true
+key = "/tmp/rr-id-two-nodeinfo.key"
+
+[position]
+enabled = true
+lat = 48.85
+lon = 2.29
+"#;
+        let err = toml::from_str::<Config>(doc)
+            .unwrap()
+            .validate()
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("carries 2 identities"), "{err}");
+        assert!(
+            err.contains("nodeinfo") && err.contains("position"),
+            "{err}"
+        );
+    }
+
+    /// The operator's failure (2026-12-13 night): a saved slot draft still named
+    /// an identity that had since been removed on /identities, and the refusal
+    /// said only that the id was unknown. It now says what happened and where to
+    /// fix it — the draft is not the file, so the daemon cannot drop the id
+    /// silently, but it must not leave the operator guessing either.
+    #[test]
+    fn a_removed_identity_refusal_names_the_fix() {
+        let doc = r#"
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "identity-gone"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906875000
+bw_khz = 250
+sf = 11
+cr = 5
+identities = ["nodeinfo-1"]
+
+[nodeinfo]
+enabled = true
+key = "/tmp/rr-id-gone-nodeinfo.key"
+"#;
+        let err = toml::from_str::<Config>(doc)
+            .unwrap()
+            .validate()
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a known identity entity"), "{err}");
+        assert!(err.contains("removed or renamed"), "{err}");
+        assert!(err.contains("/identities"), "{err}");
     }
 
     /// A declared row is **additive**: while the legacy table is on, it stays the

@@ -1337,12 +1337,12 @@ async fn a_posted_buffer_is_rewritten_and_the_diff_is_still_the_files() {
 #[test]
 fn slot_identities_are_written_and_a_removed_carrier_is_not_an_error() {
     let mut drafts = base_drafts();
-    drafts[0].identities = Some(vec!["nodeinfo".into(), "position".into()]);
+    drafts[0].identities = Some(vec!["nodeinfo".into()]);
     drafts[1].identities = Some(vec!["mc_advertise".into()]);
     let new = rewrite_slots(BASE, &drafts).expect("rewrite");
     assert!(
-        new.contains(r#"identities = ["nodeinfo", "position"]"#),
-        "the slot takes ownership of both identities:\n{new}"
+        new.contains(r#"identities = ["nodeinfo"]"#),
+        "the slot takes ownership of the identity:\n{new}"
     );
     assert!(
         new.contains(r#"identities = ["mc_advertise"]"#),
@@ -1387,4 +1387,90 @@ fn one_identity_kind_on_two_slots_is_a_draft_error() {
     drafts.push(second);
     let err = first_draft_error(&drafts).expect("the duplicate kind is a draft error");
     assert!(err.contains("nodeinfo"), "{err}");
+}
+
+/// A slot carries ONE identity entity (2026-12-14, the operator's decision).
+/// The draft check refuses it before a candidate is built, so the refusal names
+/// the slot even when the ids are also unknown to `Config::validate`.
+#[test]
+fn two_identities_on_one_slot_is_a_draft_error() {
+    let mut drafts = base_drafts();
+    drafts[0].identities = Some(vec!["nodeinfo".into(), "position".into()]);
+    let err = first_draft_error(&drafts).expect("two identities is a draft error");
+    assert!(err.contains("carries 2 identities"), "{err}");
+    assert!(
+        err.contains("nodeinfo") && err.contains("position"),
+        "{err}"
+    );
+}
+
+/// The page's Preview is `dry_run`: the same document a write would answer —
+/// the diff, the armed view, the warnings — with the file, the `.bak` and the
+/// run untouched. This is what makes the sticky bar's "nothing is written
+/// until Apply" true: before this flag, Preview POSTed the write route and
+/// wrote the file.
+#[tokio::test]
+async fn a_dry_run_preview_answers_the_diff_and_writes_nothing() {
+    let run = Run::new(BASE);
+    let api = run.api();
+    let before = std::fs::read_to_string(&run.path).expect("read the file");
+
+    let mut drafts = base_drafts();
+    drafts[0].sf = 12;
+    let mut b: Value = serde_json::from_str(&body(
+        serde_json::to_value(&drafts).expect("drafts serialise"),
+        None,
+    ))
+    .expect("the helper's own body");
+    b["dry_run"] = json!(true);
+
+    let (status, v) = call(
+        api.clone(),
+        Method::POST,
+        "/api/config/slots",
+        &b.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["data"]["changed"], true, "the plan differs from the file");
+    assert_eq!(
+        v["data"]["restarting"], false,
+        "no write, so nothing reloads"
+    );
+    assert_eq!(v["data"]["restart_required"], false);
+    assert!(
+        v["data"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was written"),
+        "{v:?}"
+    );
+    let diff = v["data"]["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("-sf = 11") && diff.contains("+sf = 12"),
+        "{diff}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&run.path).expect("re-read the file"),
+        before,
+        "the preview wrote nothing"
+    );
+    let bak = format!("{}.bak", run.path.display());
+    assert!(
+        !std::path::Path::new(&bak).exists(),
+        "the preview left no backup behind"
+    );
+
+    // The same plan without the flag is the write, and writes.
+    let (status, v) = call(
+        api,
+        Method::POST,
+        "/api/config/slots",
+        &body(serde_json::to_value(&drafts).unwrap(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["data"]["changed"], true);
+    let written = std::fs::read_to_string(&run.path).expect("re-read the file");
+    assert!(written.contains("sf = 12"), "the write landed: {written}");
 }

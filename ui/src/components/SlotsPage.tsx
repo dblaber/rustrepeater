@@ -309,21 +309,17 @@ export function SlotsPage() {
     invalidate();
   }, [invalidate]);
 
-  /** An identity entity is carried by one slot: picking it on a second slot
-   * moves it off the first; toggling it on the same slot clears it. This is the
-   * uniqueness the draft check and `Config::validate` enforce. A slot may carry
-   * several ids (nodeinfo + position), each on at most one slot. */
-  const toggleIdentity = useCallback((i: number, value: string) => {
+  /** A slot carries ONE identity entity (2026-12-14, the operator's decision):
+   * picking replaces the whole assignment — `""` clears it — and the pick moves
+   * the entity off any other slot that carried it, the uniqueness the draft
+   * check and `Config::validate` enforce. A draft holding more than one (an old
+   * file, or a daemon older than the rule) collapses to the pick. */
+  const pickIdentity = useCallback((i: number, value: string) => {
     setDrafts((prev) => {
       const next = prev.map((d, j) => {
+        if (j === i) return { ...d, identities: value ? [value] : [] };
         const list = d.identities ?? [];
-        if (j === i) {
-          const out = list.includes(value)
-            ? list.filter((v) => v !== value)
-            : [...list, value];
-          return { ...d, identities: out };
-        }
-        return list.includes(value)
+        return value && list.includes(value)
           ? { ...d, identities: list.filter((v) => v !== value) }
           : d;
       });
@@ -434,7 +430,12 @@ export function SlotsPage() {
     setApplyErr(null);
     setLanded(false);
     try {
-      const res = await postSlots(outgoingDrafts(drafts));
+      // Preview is `dry_run`: the daemon validates the candidate exactly as a
+      // write would — so the refusal here is the refusal Apply would give — but
+      // the file, the `.bak` and the run are untouched. Before this flag, the
+      // Preview button POSTed the write route and wrote the file, which made the
+      // page's own "nothing is written until Apply" a lie.
+      const res = await postSlots(outgoingDrafts(drafts), null, true);
       setPreview(res);
     } catch (e) {
       if (e instanceof ApiError) {
@@ -632,7 +633,7 @@ export function SlotsPage() {
             planRole={planRole}
             identityOptions={identityOptions}
             onChange={(patch) => updateSlot(i, patch)}
-            onToggleIdentity={(value) => toggleIdentity(i, value)}
+            onPickIdentity={(value) => pickIdentity(i, value)}
             onRemove={() => removeSlot(i)}
             onMove={(delta) => moveSlot(i, delta)}
           />
@@ -766,7 +767,7 @@ function SlotCard({
   planRole,
   identityOptions,
   onChange,
-  onToggleIdentity,
+  onPickIdentity,
   onRemove,
   onMove,
 }: {
@@ -788,19 +789,28 @@ function SlotCard({
    * airframe that has to own it. */
   identityOptions: IdentityOption[];
   onChange: (patch: Partial<SlotDraft>) => void;
-  /** Picks the identity for this slot; the page removes it from any other. */
-  onToggleIdentity: (value: string) => void;
+  /** Picks the ONE identity this slot carries (`""` = none); the page replaces
+   * any previous value and removes the pick from any other slot. */
+  onPickIdentity: (value: string) => void;
   onRemove: () => void;
   onMove: (delta: number) => void;
 }) {
   // The identity entities this slot carries, seeded from the server's resolved
-  // list. Empty when it carries none.
+  // list. A slot carries ONE (2026-12-14): more than one is a legacy or older-
+  // daemon state, shown as a warning that the next pick collapses.
   const assigned = draft.identities ?? [];
   // Only this slot's airframe can carry these entities: a MeshCore slot offers
   // its adverts, a Meshtastic slot its nodeinfos (and the position). The list
   // itself comes from the daemon.
   const offered = identityOptions.filter((o) => o.protocol === draft.protocol);
-  const available = offered.filter((o) => !assigned.includes(o.value));
+  // The carried value this slot cannot offer: either the daemon no longer knows
+  // it (the identity was removed or renamed on /identities) or it rides another
+  // airframe than this slot's protocol. Either way it stays visible — and
+  // replaceable — instead of vanishing: the draft that carries it is exactly
+  // the one a write refuses.
+  const carried = assigned.length > 0 ? assigned[0] : "";
+  const carriedKnown = carried !== "" && identityOptions.some((o) => o.value === carried);
+  const carriedForeign = carried !== "" && !offered.some((o) => o.value === carried);
   const matched = presetMatch(presets, draft);
   // The region filter is per slot and starts on the region the slot's own preset
   // belongs to. It is view state, never a slot key: a filter written into the
@@ -877,59 +887,42 @@ function SlotCard({
         </button>
       </div>
 
-      <div className="slot-identities" role="group" aria-label="identities this slot carries">
+      <div className="slot-identities">
         <span className="hist-label">identity</span>
-        {assigned.map((value) => {
-          const option = identityOptions.find((o) => o.value === value);
-          if (!option) {
-            // A draft can carry an id this daemon no longer publishes (an older
-            // response, or a file edited underneath it); keep it visible so the
-            // operator can remove it instead of losing it silently.
-            return (
-              <span className="chip" key={value} title="not offered by this daemon">
-                {value}
-              </span>
-            );
-          }
-          return (
-            <button
-              key={value}
-              type="button"
-              className="btn sm ident-toggle on"
-              aria-pressed
-              onClick={() => onToggleIdentity(value)}
-              title={`Remove ${option.label} from this slot`}
-            >
-              <span>{option.label}</span>
-              <span className="ident-flag">on</span>
-            </button>
-          );
-        })}
-        {available.length ? (
-          <label className="slot-ident-add">
-            <span className="hist-label">add</span>
-            <select
-              className="input sm"
-              value=""
-              onChange={(e) => {
-                const value = e.target.value;
-                if (value) onToggleIdentity(value);
-                e.target.value = "";
-              }}
-              title={`Add an identity this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot can carry`}
-            >
-              <option value="">Add identity…</option>
-              {available.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : offered.length === 0 ? (
+        {offered.length > 0 || assigned.length > 0 ? (
+          <select
+            className="input sm"
+            value={carried}
+            onChange={(e) => onPickIdentity(e.target.value)}
+            title={`The one identity this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot carries — picking another replaces it`}
+          >
+            <option value="">none — carries no identity</option>
+            {offered.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+            {carriedForeign ? (
+              <option
+                value={carried}
+                title={carriedKnown
+                  ? "This identity rides another airframe than this slot's protocol"
+                  : "This identity was removed or renamed; pick another, or add it again on /identities"}
+              >
+                {carried} — {carriedKnown ? "rides another airframe" : "no longer offered"}
+              </option>
+            ) : null}
+          </select>
+        ) : (
           <span className="chip">no identity options</span>
-        ) : assigned.length > 0 ? (
-          <span className="chip">all added</span>
+        )}
+        {assigned.length > 1 ? (
+          <span
+            className="badge amber"
+            title="A slot carries one identity — picking one above replaces them all"
+          >
+            carries {assigned.length}: {assigned.join(", ")}
+          </span>
         ) : null}
       </div>
 
@@ -952,17 +945,13 @@ function SlotCard({
             value={draft.protocol}
             onChange={(e) => {
               const protocol = e.target.value;
-              // Drop the carried identities whose airframe no longer matches;
-              // leave a value this daemon does not publish (older response) alone.
-              const kept = assigned.filter((v) => {
-                const o = identityOptions.find((x) => x.value === v);
-                return !o || o.protocol === protocol;
-              });
-              onChange(
-                kept.length === assigned.length
-                  ? { protocol }
-                  : { protocol, identities: kept },
-              );
+              // A slot carries ONE identity: drop the carried one when its
+              // airframe no longer matches; leave a value this daemon does not
+              // publish (older response) alone — the picker shows it as foreign.
+              const carriedNow = (draft.identities ?? [])[0];
+              const o = identityOptions.find((x) => x.value === carriedNow);
+              const drop = carriedNow !== undefined && o !== undefined && o.protocol !== protocol;
+              onChange(drop ? { protocol, identities: [] } : { protocol });
             }}
           >
             <option value="meshtastic">Meshtastic</option>

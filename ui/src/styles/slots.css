@@ -104,11 +104,11 @@
   margin-top: 12px;
 }
 
-/* The editable identity picker on a slot card: the identities this slot
-   carries stay as removable chips, and one select adds another. A radio may
-   know many entities, so a rail of one button per identity does not stay
-   readable. The 44 px target comes from `.btn.sm` / the select, never from a
-   fixed height. */
+/* The editable identity picker on a slot card. A slot carries ONE identity
+   (2026-12-14): one select replaces the whole assignment, so there is no rail
+   of toggles to read and no second control to add — the legacy multi-identity
+   state renders as an amber badge that the next pick collapses. The 44 px
+   target comes from the select, never from a fixed height. */
 .slot-identities {
   display: flex;
   flex-wrap: wrap;
@@ -116,42 +116,9 @@
   gap: 6px;
 }
 
-.slot-identities .ident-toggle {
-  gap: 6px;
-  font-weight: 550;
-}
-
-/* State is a word ("on"/"off") as well as a tint, so it never depends on
-   colour alone. */
-.slot-identities .ident-flag {
-  font-family: var(--mono);
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--dim);
-}
-
-.slot-identities .ident-toggle.on .ident-flag {
-  color: var(--teal);
-}
-
-/* "Add identity…" is a picker, not one button per identity: a radio may know
-   many entities, and a wrapped rail of toggles stops being readable past a
-   handful. Selected identities stay as their own removable chips above it. */
-.slot-ident-add {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-  min-width: 0;
-}
-.slot-ident-add .hist-label {
-  margin: 0;
-  white-space: nowrap;
-}
-.slot-ident-add select.input {
+.slot-identities select.input {
   width: auto;
   min-width: 180px;
-  max-width: 260px;
+  max-width: 300px;
   min-height: 44px;
 }
