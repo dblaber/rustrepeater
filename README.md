@@ -12,6 +12,8 @@ included), a companion socket, an MQTT publisher, and a container image.
 - Session guidance for AI assistants: [AGENTS.md](AGENTS.md)
 - Install (docker compose, radio or lab profile):
   [container/README.md](container/README.md)
+- Who is responsible for what on the air:
+  [Legal and regulatory responsibility](#legal-and-regulatory-responsibility)
 
 ## Status
 
@@ -865,6 +867,37 @@ may not depend on a GPL one. Neither published tree is maintained by hand: both
 come out of `tools/make-libs-tree.py` and `tools/make-app-tree.py`. The order the
 two are pushed in is forced by `Cargo.lock`, and the history that predates the
 split is not published: [`docs/publishing.md`](docs/publishing.md).
+
+## Legal and regulatory responsibility
+
+This project drives a **radio transmitter**, and what you may transmit is
+decided by the regulator of the country you operate in — which frequencies, how
+much power, what duty cycle, and whether you need a licence at all. In the US
+that can mean FCC Part 15 for unlicensed operation or an amateur-radio licence;
+in the EU, ETSI rules such as EN 300 220 and the 868 MHz duty-cycle limits;
+everywhere else, your national regulator's rules. **Following them is your
+responsibility, not this project's.**
+
+The presets and example configs here describe the **US** band plan, measured on
+a bench there; they are starting points, not compliance. Nothing in this
+software checks, caps or validates your frequency, power or duty cycle against
+anyone's rules — a slot configured on a frequency your regulator does not allow
+transmits exactly as configured, and so does a repeater forwarding other
+people's traffic on it. You are responsible for the hardware you attach
+(over-driving a module, or fitting an antenna or amplifier outside its rating,
+can damage it and break the rules), for what your station puts on the air, and
+for any interference it causes.
+
+The licences below already state that the software comes **"as is", without any
+warranty**, and limit the authors' liability to their terms; a licence covers
+the code, never the air. The authors and contributors accept **no liability**
+for any claim, damage or other liability arising from the use of this software
+or the hardware it drives, and nothing here is legal advice.
+
+If you are not sure whether an operation is legal where you are, do not transmit
+until you have confirmed it. The lab paths exist for exactly that:
+`backend = "sim"` exercises the whole stack with no RF at all, and `monitor`
+receives without ever transmitting.
 
 ## License
 

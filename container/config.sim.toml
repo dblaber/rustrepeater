@@ -151,10 +151,11 @@ port = 7799
 
 [web]
 # The lab profile has no secrets to protect and is usually pointed at from the
-# host it runs on, so it names a variable rather than shipping a password: unset
-# `RR_ADMIN_PASSWORD` and the daemon refuses to start rather than serve an open
-# dashboard that a `token_env` mistake used to be. Set it, or delete the line to
-# run the sim wide open on a machine you trust.
+# host it runs on, so it names a variable rather than shipping a password. Unset
+# `RR_ADMIN_PASSWORD` and the daemon does not exit — it prints `web API disabled: …`
+# and scans on with no dashboard, rather than serving an open one. Set it, or delete
+# the line to run the sim wide open on a machine you trust. (The compose file's sim
+# service supplies a lab value, so `--profile sim up` has a dashboard.)
 listen = "0.0.0.0:8081"
 admin_password_env = "RR_ADMIN_PASSWORD"
 live_capacity = 512

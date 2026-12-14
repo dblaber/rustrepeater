@@ -179,9 +179,11 @@ port = 7790
 # 0.0.0.0 is required for a published port to reach the container at all. A bind
 # outside loopback with no credential is allowed and warned about — a credential over
 # cleartext authenticates without encrypting — but this seed names
-# `admin_password_env`, and a variable that is not in the environment is a startup
-# error, so a container started from it always has a password. It comes from the
-# environment (compose: RR_ADMIN_PASSWORD), never from this file. The host side of
+# `admin_password_env`, and a variable that is not in the environment keeps the web
+# API off: the run prints `web API disabled: …`, the radio keeps working, and the
+# published port answers nothing. So a container either has a password or has no
+# dashboard, never an open one. The password comes from the environment (compose:
+# RR_ADMIN_PASSWORD), never from this file. The host side of
 # the mapping is 8081 by default; this number is the container's own.
 #
 # That is the one credential this API has. Sign in as `admin` (or an empty user)

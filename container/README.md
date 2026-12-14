@@ -84,11 +84,13 @@ udevadm test --action=add -D container /sys/bus/usb/devices/3-2 | grep rustrepea
 
 The API has one credential: the admin password. The radio seed names
 `[web] admin_password_env = "RR_ADMIN_PASSWORD"`, and an `admin_password_env` that names
-a variable absent from the environment is a hard startup error — so without it the daemon
-refuses to start (`[web] admin_password_env = "RR_ADMIN_PASSWORD" is set but
-RR_ADMIN_PASSWORD is not in the environment`). That is the point: the API binds `0.0.0.0`
-inside the container, and a published port means anything that can route to it can read
-the config and ask for a transmit. (A non-loopback bind with **no** credential is allowed
+a variable absent from the environment is a refusal — measured, and its scope is the
+listener, so what you get is a run with **no web API**: the log prints
+`web API disabled: [web] admin_password_env = "RR_ADMIN_PASSWORD" is set but
+RR_ADMIN_PASSWORD is not in the environment`, the radio keeps scanning and the container
+still reports `healthy`, because the healthcheck reads the companion socket. That is the
+point of naming the variable rather than leaving it out: the alternative is not a locked
+dashboard, it is an open one. (A non-loopback bind with **no** credential is allowed
 and warned about, not refused — a password over cleartext authenticates without
 encrypting, so it was never what made a LAN bind safe. The seed just refuses to let you
 land there by accident.)

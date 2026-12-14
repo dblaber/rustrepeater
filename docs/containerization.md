@@ -24,6 +24,18 @@ deployed bench (the bench host), where a container from it has been up for hours
 a green healthcheck. What was true when this document was written is not true
 today, so both states are recorded rather than the second overwriting the first.
 
+**Both halves of the build path are now measured, and they are not one path.** A
+development workspace resolves the eight libraries by path, so `tools/build-bins.sh`
+takes its `cargo build` branch there; a *published* tree has no library crates in it
+at all, so the same script takes the `cargo install --git … --tag …` branch, which
+puts `rmesh` on disk where no `cargo build -p` can. On 2026-12-14 the published tree
+was cloned from its primary and built with `docker build .` on this host (amd64), and
+it finished: the install branch fetched `rustmesh` at tag `v0.1.0` anonymously, and
+the runtime image carries `/usr/local/bin/rustrepeater` and `/usr/local/bin/rmesh`,
+with `rmesh --help` answering inside the container. What that does **not** cover is
+the `arm64` cross-build for the bench, the `sim` profile, and a container with the
+CH341 granted to it — see the deploy and profile sections below.
+
 Measured on 2026-12-12 on the dev host:
 
 ```console
@@ -118,7 +130,7 @@ are today's):
 | `docker compose --profile sim config` (no `RR_ADMIN_PASSWORD` at all) | **exit 0**, rendering `RR_ADMIN_PASSWORD: sim-dev-password-not-a-secret` — and this is a fix, not a baseline. It used to fail: see the defect below |
 | `RR_ADMIN_PASSWORD=d RR_RADIO_NODE=/dev/bus/usb/003/010 docker compose --profile radio config` | `devices:` renders as source == target == that path, so the node is granted **at its canonical libusb path**, which is the whole point (see [USB](#usb-giving-the-container-exactly-one-radio)) |
 | `RR_ADMIN_PASSWORD=d docker compose --profile radio config` (no `RR_RADIO_NODE`) | `devices: [{source: /dev/null, …}]` — the inert default. The container starts, the daemon prints `no CH341 adapter matched 0x1a86:0x5512` and exits |
-| `docker compose --profile radio --profile sim config` | **exit 0**, both services published on `127.0.0.1:8081`. Compose does *not* reject the duplicate at model time, so the collision is dockerd's to refuse at create time (unverified — needs a daemon) |
+| `docker compose --profile radio --profile sim config` | **exit 0**, both services published on `127.0.0.1:8081`. Compose does *not* reject the duplicate at model time, so the collision is dockerd's to refuse at create time — **now measured**: `Bind for 127.0.0.1:8081 failed: port is already allocated` (see the 2026-12-14 table) |
 
 Re-running `docker compose config` on 2026-11-29 (compose v5.6.0) **found a real
 defect**: an `image:` key inside the `x-build` anchor was rejected —
@@ -164,7 +176,11 @@ cleartext authenticates without encrypting, so it was never what made a LAN bind
 safe, and the daemon now prints a warning instead of refusing. The container is
 still authenticated, and it is authenticated by the **seed**, not by validate: the
 seed names `[web] admin_password_env = "RR_ADMIN_PASSWORD"`, and a named variable
-that is absent is a hard startup error. The bearer token the seed used to name is
+that is absent stops the web API — measured 2026-12-14, the run prints
+`web API disabled: …is not in the environment` and keeps scanning. It is a refusal
+whose scope is the listener, not the daemon; see
+[the measured container run](#the-two-no-credential-cases-are-opposite-and-a-healthy-container-can-have-no-dashboard).
+The bearer token the seed used to name is
 gone, so there is no second credential to choose between: the three spellings left
 are the same password — the passed-through variable, `[web] admin_password_hash`
 (what `rustrepeater passwd` and the dashboard's first-run step write), or
@@ -401,6 +417,31 @@ docker build -t rustrepeater:local .          # the ldd assertion is the check
 docker compose --profile sim up --build
 ```
 
+### Run on 2026-12-14, against a daemon, from the published tree
+
+Both of those have now been executed — on this host, amd64, from a **clone of the
+published repository** rather than this working tree. That distinction is the reason
+the run is worth recording: a published tree contains no library crates, so
+`tools/build-bins.sh` took its `cargo install --git … --tag …` branch, which had never
+run anywhere before.
+
+| Command | Result |
+| --- | --- |
+| `docker build -t rr-pair-check:local .` | **exit 0**; the install branch fetched `rustmesh` at tag `v0.1.0` anonymously and the image was written |
+| `docker run --rm --entrypoint ls … -l /usr/local/bin` | `rustrepeater` 8.6 MB and `rmesh` 1.7 MB — the tool's binary is in the image, which is what the `cargo install` branch exists to achieve |
+| `docker run --rm --entrypoint rmesh … --help` | prints its usage: the slim runtime resolves every library it needs |
+| `cp container/config.sim.toml config/config.toml && docker compose --profile sim up -d` | **`Up (healthy)`**; banner `… — SIMULATED, no radio hardware is in use`, the coverage table, and `t=0.000s mc advert node=… mode=0x20 irq=0x0001` |
+| `curl -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/api/status` | `401` — the lab password genuinely gates the API |
+| `curl -u admin:<lab password> …/api/status` | the status document; `… -H 'Accept: text/html' …/` → `200` and `<!doctype html>`: the embedded SPA is served from inside the image |
+| that same config under the **radio** service, `RR_ADMIN_PASSWORD` unset | `web API disabled: …`, the run continues, `docker ps` says `healthy`, and the published port answers `Connection reset by peer` — see [The two "no credential" cases](#the-two-no-credential-cases-are-opposite-and-a-healthy-container-can-have-no-dashboard) |
+| the radio profile while a sim container held port 8081 | `Bind for 127.0.0.1:8081 failed: port is already allocated`, the first container unaffected |
+| the radio profile with the radio seed, on this host | reached the hardware and printed `Error: opening CH341` (retried): this host's adapter was not available to that container, so **the device-grant path is still ungraded** |
+
+What that still does not cover: the `arm64` cross-build the bench actually runs (the
+deploy section below has those measurements), `--profile radio` on a host where the
+adapter is present and granted, `[mqtt]` publishing from a container, and the `sim`
+dashboard **rendered** in a browser — here the SPA was read over HTTP, not painted.
+
 ---
 
 ## The image
@@ -505,11 +546,14 @@ message rather than quietly resolving something new.
 
 ### 1. Give the web API a credential, before anything else
 
-`[web] admin_password_env = "RR_ADMIN_PASSWORD"` in the seed, so the daemon refuses
-to start without it — not because a `0.0.0.0` bind is refused unauthenticated (it is
+`[web] admin_password_env = "RR_ADMIN_PASSWORD"` in the seed, so you will not get a
+dashboard without it — not because a `0.0.0.0` bind is refused unauthenticated (it is
 allowed, with a startup warning), but because an `admin_password_env` that names a
 variable which is not
-in the environment is a hard startup error, and that is the case the seed puts you in.
+in the environment is a refusal, and the case the seed puts you in is the one where
+that refusal takes away the **listener** rather than the run: the log prints
+`web API disabled: …`, the radio keeps scanning and the container reads `healthy`. See
+[The two "no credential" cases](#the-two-no-credential-cases-are-opposite-and-a-healthy-container-can-have-no-dashboard).
 Compose passes the variable through; it does
 not enforce it, because a required variable in one service breaks the *other*
 profile too (measured, and explained in [Status](#status-what-is-verified-and-what-is-not)).
@@ -1119,14 +1163,64 @@ because operators need `rmesh` anyway.
 
 ---
 
+## The two "no credential" cases are opposite, and a `healthy` container can have no dashboard
+
+Two states both mean "this API has no password" and the outcomes are the opposite of
+each other. They were conflated in this document until a container run measured them
+on 2026-12-14, so here is what each one does, from a build of the **published** tree.
+
+**A `[web]` table that names no credential at all:** the listener opens, answers every
+request, and says once at startup that the API is open. `Config::validate` only warns
+about a non-loopback bind in that state, deliberately — a password over cleartext
+authenticates without encrypting, so a credential was never what made a LAN bind safe.
+
+**An `[web] admin_password_env` naming a variable that is not in the environment:**
+`Web::resolve_admin_secret()` refuses, `web::start` therefore fails, and the scan loop
+prints the refusal and **carries on**:
+
+```console
+rustrepeater-1 | [radio] sim medium "compose-lab" node 0 speed 20 — SIMULATED, no radio hardware is in use
+rustrepeater-1 | companion socket: 127.0.0.1:7790 (newline-JSON)
+rustrepeater-1 | web API disabled: [web] admin_password_env = "RR_ADMIN_PASSWORD" is set but
+               |     RR_ADMIN_PASSWORD is not in the environment: export the admin password,
+               |     or drop the key and use admin_password_hash
+```
+
+That is the whole difference between this document's older claim and the behaviour: the
+refusal is real, and **its scope is the listener, not the daemon**. The radio is armed,
+the companion socket answers, and the container stays up — `docker ps` reported
+`healthy` for four straight minutes while `curl` against the published dashboard port
+answered `Connection reset by peer`. The healthcheck cannot see this, and that is by
+design (it reads the companion socket, because with a credential configured every HTTP
+route answers `401` to a probe that carries none — see [the healthcheck](#healthcheck)).
+
+Three consequences for whoever is standing in front of this:
+
+* **The tell is the log line, not the status.** `grep 'web API disabled'` in
+  `docker compose logs` before diagnosing a network, a firewall or a wrong port.
+* **The two profiles differ here on purpose.** The `sim` service supplies a lab
+  password (`RR_ADMIN_PASSWORD: ${RR_ADMIN_PASSWORD:-sim-dev-password-not-a-secret}`) so
+  `--profile sim up` has a dashboard out of the box; the `radio` service passes the
+  variable through with **no** fallback, because a repeater on real air should not get a
+  published dashboard guarded by a string printed in a repository.
+* **A container that does have a credential is genuinely gated.** Measured with the lab
+  password: `/api/status` without a credential answered `401` with
+  `{"auth_methods":["Basic"], "error":"no credential: …"}`, and the same URL with
+  `curl -u admin:…` served the SPA.
+
 ## Secrets, honestly
 
 * **The web password has a real env-var path.** `[web] admin_password_env =
   "RR_ADMIN_PASSWORD"` is a supported config key (`config.rs`,
   `Web::admin_password_env`), and `Web::resolve_admin_secret()` reads it at startup.
   A named variable that is *not* in
-  the environment is a **hard startup error**, not a silent downgrade to no
-  auth, and an empty value is an error too. So the container story is: the
+  the environment is a **refusal**, not a silent downgrade to no auth, and an empty
+  value is a refusal too — but the refusal's scope is the listener: the run prints
+  `web API disabled: …` and keeps scanning with **no HTTP port at all**, which is the
+  opposite of a `[web]` table that names no credential and therefore opens the API to
+  anyone who can route to it. One is a closed port you have to fix, the other an open
+  port you did not mean to have; the second case is why this seed names the variable at
+  all. So the container story is: the
   config file names the variable, compose supplies it (from `./.env` or your
   secret store), and no secret is in the image, in the compose file, or in a
   layer. `[web] admin_password_hash` (the hash in the mounted file) works if you
