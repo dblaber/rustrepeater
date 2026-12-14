@@ -26,7 +26,7 @@ set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
-venv="${ORACLE_VENV:-/tmp/opencode/pktvenv}"
+venv="${ORACLE_VENV:-${TMPDIR:-/tmp}/pktvenv}"
 capture="${1:-$here/recorded-capture.txt}"
 
 fail=0
@@ -48,7 +48,7 @@ if [ "${FRESH:-0}" = "1" ]; then
   mosquitto_sub -h 127.0.0.1 -p 18841 -i rr-oracle-sub -F '%t %x' \
     -t 'msh/rustrepeater/NY/#' -W 40 > "$tmp/raw" 2>/dev/null &
   sleep 1
-  ( cd "$root" && target/debug/rustrepeater run /tmp/opencode/mqtt-fw-crypt.toml \
+  ( cd "$root" && target/debug/rustrepeater run "$tmp/mqtt-fw-crypt.toml" \
       --seconds 22 >"$tmp/daemon.log" 2>&1 ) &
   sleep 5
   ( cd "$root" && target/debug/rmesh ctl --port 7795 send "envelope oracle" >/dev/null )

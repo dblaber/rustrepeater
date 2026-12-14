@@ -762,12 +762,7 @@ listen = "127.0.0.1:0"
 
     impl Run {
         fn new(text: &str) -> Self {
-            let preferred = PathBuf::from("/tmp/opencode");
-            let root = if preferred.is_dir() {
-                preferred
-            } else {
-                std::env::temp_dir()
-            };
+            let root = std::env::temp_dir();
             let dir = root.join(format!(
                 "rr-identities-{}-{}",
                 std::process::id(),

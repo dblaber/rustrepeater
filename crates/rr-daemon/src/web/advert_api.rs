@@ -1216,12 +1216,7 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
 
     impl Run {
         fn new(text: &str) -> Self {
-            let preferred = PathBuf::from("/tmp/opencode");
-            let root = if preferred.is_dir() {
-                preferred
-            } else {
-                std::env::temp_dir()
-            };
+            let root = std::env::temp_dir();
             let dir = root.join(format!(
                 "rr-advertapi-{}-{}",
                 std::process::id(),
@@ -1244,8 +1239,7 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         /// A run with no file behind it, the way a `[[radios]]` fabric's derived
         /// config has none.
         fn api_without_file() -> Arc<Api> {
-            let mut cfg: Config =
-                toml::from_str(&BASE.replace("__DIR__", "/tmp/opencode")).unwrap();
+            let mut cfg: Config = toml::from_str(&BASE.replace("__DIR__", "/tmp")).unwrap();
             cfg.validate().expect("the fixture validates");
             cfg.source = None;
             let shared = Arc::new(Shared::new("web", vec![]));

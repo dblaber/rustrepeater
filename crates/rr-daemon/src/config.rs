@@ -6355,13 +6355,10 @@ radio = "b"
         let cfg = parse(
             r#"
 [capture]
-path = "/tmp/opencode/captured.hexl"
+path = "/tmp/captured.hexl"
 "#,
         );
-        assert_eq!(
-            cfg.capture.path.as_deref(),
-            Some("/tmp/opencode/captured.hexl")
-        );
+        assert_eq!(cfg.capture.path.as_deref(), Some("/tmp/captured.hexl"));
     }
 
     #[test]

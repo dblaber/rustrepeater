@@ -1538,12 +1538,7 @@ admin_password = "fixture-password"
 "#;
 
     fn tmp_dir() -> PathBuf {
-        let preferred = PathBuf::from("/tmp/opencode");
-        if preferred.is_dir() {
-            preferred
-        } else {
-            std::env::temp_dir()
-        }
+        std::env::temp_dir()
     }
 
     /// A run that really was started from a config file, as in the channel

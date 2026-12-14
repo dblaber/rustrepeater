@@ -93,4 +93,4 @@ rx_timeout_s = 10
 port = 7790
 
 [state]
-path = "/tmp/opencode/rr-state-fabric.json"
+path = "/tmp/rustrepeater-fabric.json"

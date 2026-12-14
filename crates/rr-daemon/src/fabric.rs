@@ -775,17 +775,14 @@ radio = "down"
     fn socket_and_state_are_split_between_radios() {
         let mut cfg = cfg();
         cfg.server.port = Some(7789);
-        cfg.state.path = Some("/tmp/opencode/rr-state.json".into());
+        cfg.state.path = Some("/tmp/rr-state.json".into());
         let subs = cfg.per_radio();
         assert_eq!(subs[0].server.port, Some(7789));
         assert_eq!(subs[1].server.port, Some(7790));
-        assert_eq!(
-            subs[0].state.path.as_deref(),
-            Some("/tmp/opencode/rr-state-up.json")
-        );
+        assert_eq!(subs[0].state.path.as_deref(), Some("/tmp/rr-state-up.json"));
         assert_eq!(
             subs[1].state.path.as_deref(),
-            Some("/tmp/opencode/rr-state-down.json")
+            Some("/tmp/rr-state-down.json")
         );
     }
 

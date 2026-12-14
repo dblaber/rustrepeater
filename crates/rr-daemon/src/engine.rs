@@ -9309,7 +9309,7 @@ bw_khz = 62
 sf = 7
 cr = 5
 [capture]
-path = "/tmp/opencode/captured.hexl"
+path = "/tmp/captured.hexl"
 "#,
         )
         .expect("parses");

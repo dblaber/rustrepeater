@@ -585,7 +585,7 @@ cr = 5
 [mc_advertise]
 enabled = true
 name = "bench"
-key = "/tmp/opencode/bench.key"
+key = "/tmp/bench.key"
 interval_s = 900
 "#;
 }

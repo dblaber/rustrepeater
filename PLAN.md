@@ -585,7 +585,7 @@ for the UI (openhop pattern).
   Stamping does not disturb dedup: the packet hash covers type+payload only, which
   is also why a repeater's longer copy of our frame deduped on air.
   The armed forwarder was dry-run offline against the live capture before going
-  near the air: `replay --relay <mc-relay cfg> /tmp/opencode/capture-scan.hexl`
+  near the air: `replay --relay <mc-relay cfg> /tmp/capture-scan.hexl`
   (the `--relay` flag is what lets a replay make TX decisions) forwarded three of
   the thirteen real frames — `len=37 → 38 hops=1`, a `hops=1` ingress out as
   `len=55 hops=2` under `max_hops = 2` — skipped both adverts

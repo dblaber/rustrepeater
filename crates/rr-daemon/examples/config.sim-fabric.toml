@@ -95,4 +95,4 @@ seen_ttl_s = 600
 port = 7792                 # per radio: up 7792, down 7793
 
 [state]
-path = "/tmp/opencode/rr-state-sim.json"
+path = "/tmp/rustrepeater-sim.json"

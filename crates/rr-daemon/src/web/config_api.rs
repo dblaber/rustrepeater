@@ -2384,11 +2384,7 @@ cr = 5
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = if std::path::Path::new("/tmp/opencode").is_dir() {
-            std::path::PathBuf::from("/tmp/opencode")
-        } else {
-            std::env::temp_dir()
-        };
+        let dir = std::env::temp_dir();
         dir.join(format!(
             "rr-mode-{}-{tag}-{}.toml",
             std::process::id(),

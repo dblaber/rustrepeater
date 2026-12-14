@@ -1371,9 +1371,9 @@ merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
   `/slots` select assigned `nodeinfo-1`; Overview then read
   `Meshtastic nodeinfo · … · !…` inside that slot. `/events` opened Packets,
   `/log` opened Raw log, `/snoop` opened Packets; all three lit Live; no
-  horizontal overflow. Screenshots: `/tmp/opencode/ui-identities-after.png`,
-  `ui-overview-identities.png`, `ui-live-events.png`, `ui-live-frames.png`,
-  `ui-live-frames-phone.png`.
+  horizontal overflow. Screenshots (the session's scratch directory):
+  `ui-identities-after.png`, `ui-overview-identities.png`, `ui-live-events.png`,
+  `ui-live-frames.png`, `ui-live-frames-phone.png`.
 
 - **`--screenshot` in a headless browser races hydration** and photographs a blank
   page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has

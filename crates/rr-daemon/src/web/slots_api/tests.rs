@@ -609,12 +609,7 @@ use crate::web::router;
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 
 fn tmp_dir() -> std::path::PathBuf {
-    let preferred = std::path::PathBuf::from("/tmp/opencode");
-    if preferred.is_dir() {
-        preferred
-    } else {
-        std::env::temp_dir()
-    }
+    std::env::temp_dir()
 }
 
 /// A run that really was started from a config file: `Api::new` reads

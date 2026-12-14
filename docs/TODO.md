@@ -426,7 +426,7 @@ a peer echo remain ungraded on air.
 
 ## 0 — MeshCore relaying (diagnosis, recorded so nobody re-debug it)
 
-The running demo was `rustrepeater monitor /tmp/opencode/demo-app.toml`.
+The running demo was `rustrepeater monitor /tmp/demo-app.toml`.
 `monitor` is deliberately RX-only (`main.rs::is_monitor`), and it says so in
 its own header:
 
@@ -455,7 +455,7 @@ operator:** send a text on `dmb`, then check `mc fwd GRP_TXT … stamp=7d1b09`
 and `on air … mode=0x20 irq=0x0001`, and `path=7d` at the witness node.
 
 **Update 2026-11-29, after the restart.** The demo is relaunched as
-`run /tmp/opencode/demo-app.toml` (it was `monitor`), so forwarding is live:
+`run /tmp/demo-app.toml` (it was `monitor`), so forwarding is live:
 the banner answers `mc relay ENABLED (max_hops=3, adverts=true, same_slot=true,
 path_hash=7d1b09 (our identity)): 2 forward target(s)` and the scheduled advert
 left as `mc advert node=7d1b09 … mode=0x20 irq=0x0001`.
@@ -468,7 +468,7 @@ two-slot CAD cycle measures ~54 ms) is the fix for that number; it is a config
 change, not code, and was left to the operator to decide mid-test.
 
 **The proof that nothing in the MeshCore path regressed** (from
-`tools/mc-node-watch`'s mirrored log, `/tmp/opencode/correlate.log`, which keeps
+`tools/mc-node-watch`'s mirrored log, `/tmp/correlate.log`, which keeps
 the daemon's own lines with a `[B]` prefix across restarts). **Today 07:04**, an
 earlier run of this same config heard three third-party group texts and forwarded
 every one, and the witness node at `<witness-host>` logged them with our stamp:
@@ -490,7 +490,7 @@ here so the next person checks the run mode and the mirrored log before the code
 
 **Action taken after that finding:** the demo runs `run` again, and the config now
 also has `[relay] scan = "cad"` + `lbt = true` (kept in
-`/tmp/opencode/demo-app.dwell.toml` as the previous version), because the other
+`/tmp/demo-app.dwell.toml` as the previous version), because the other
 number that limits relaying is RX coverage: the dwell scan hears each slot
 7.5 % of the time, the CAD scan probes every 54 ms. The MeshCore air is also not
 always on `dmb` — the witness saw a group text at 08:57 on channel hash **0x11**
@@ -514,7 +514,7 @@ MeshCore repeaters do not forward, so `no` was correct — it just was not
 nodeinfo role default is 0/CLIENT). What said `router` was the shipped template
 `crates/rr-daemon/examples/config.combined.toml` (a leftover from the timing
 confirmation, where the early window was the point) and the operator's copy of
-it in `/tmp/opencode`. Both now read `client`.
+it in the session's scratch directory. Both now read `client`.
 
 ## 1 — Neighbours: state, names, direct-only, relay bytes
 
@@ -1464,7 +1464,7 @@ at 1440×900 and 390×844: generate → remove round-trip, the slot identity sel
 adds `nodeinfo-1`, Apply, and the Overview slot card reads
 `Meshtastic nodeinfo · … · !…`. `/events` opens Packets, `/log` opens Raw log,
 `/snoop` opens Packets; all three light Live; no horizontal overflow.
-Screenshots: `/tmp/opencode/ui-identities-after.png`, `ui-overview-identities.png`,
+Screenshots: `/tmp/ui-identities-after.png`, `ui-overview-identities.png`,
 `ui-live-events.png`, `ui-live-frames.png`, `ui-live-frames-phone.png`.
 
 
