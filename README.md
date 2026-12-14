@@ -804,17 +804,25 @@ cargo test --workspace
 cargo run -p rr-spike                         # driver changes are only real at 6x [PASS]
 ```
 
-Never vendor GPL code (yaymesh/openhop/MeshCore are researched as *ideas*
-only, kept out of tree under gitignored `references/`).
+Nothing is vendored from the reference projects. They live in the gitignored
+`references/` directory, are read for behaviour, and every constant or rule they
+answered is cited line-by-line in [`docs/protocol-adherence.md`](docs/protocol-adherence.md).
 
 ## License
 
-MIT OR Apache-2.0 — see [`LICENSE-MIT`](LICENSE-MIT) and
-[`LICENSE-APACHE`](LICENSE-APACHE).
+**GPL-3.0-or-later** — the full text is [`LICENSE`](LICENSE) (`SPDX:
+GPL-3.0-or-later`). You may copy, distribute and modify this program under those
+terms; there is no warranty.
 
-The Meshtastic firmware, MeshCore, YayRF and openhop sources this project was
-built against are **not vendored** (the GPL ones are re-implemented from behaviour
-they describe, cited line-by-line in [`docs/protocol-adherence.md`](docs/protocol-adherence.md)).
-[`docs/third-party-licenses.md`](docs/third-party-licenses.md) is the notice: what
-each reference is licensed under, what was taken from it, and the licences of the
-crates and npm packages that end up in the binary.
+This project was developed against Meshtastic firmware and YayRF (GPL), MeshCore
+(MIT), `meshmonitor_reference` (BSD-3) and openhop (MIT), reading their source for
+behaviour rather than taking their code. The licence is GPL so that the terms match
+the references that are GPL whatever the boundary of a derivative work turns out to
+be, and so a downstream GPL project can take this one without a licence question.
+Every dependency that ships in the binary is permissive (MIT / Apache-2.0 / BSD /
+ISC, one MPL-2.0 at file level) and compatible with it.
+
+[`docs/third-party-licenses.md`](docs/third-party-licenses.md) is the notice: each
+reference's licence, what came out of it, the licences of the crates and npm
+packages that end up in the binary, and **what redistributing this program obliges
+you to do** — which, for a GPL program, includes shipping its source.

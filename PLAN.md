@@ -60,12 +60,13 @@ A `no_std`/`no_alloc` workspace built around a hardware-agnostic event engine:
   adapter).
 
 **Lesson:** we did not need to write Meshtastic/MeshCore relay logic, crypto or
-scheduling from scratch — YayRF had already worked out the behaviour. **What we
-did with that is not reuse**: `yayrf-core` is GPL-3.0-or-later and nothing of it
-is in this tree (no crate, no header, no generated table). Its CAD-probe
-cadence and its LBT retry/force rule were re-implemented in Rust from what its
-source describes, each cited in `docs/protocol-adherence.md`, and the project is
-**MIT OR Apache-2.0**. See [`docs/third-party-licenses.md`](docs/third-party-licenses.md).
+scheduling from scratch — YayRF had already worked out the behaviour. Nothing of
+`yayrf-core` is in this tree (no crate, no header, no generated table): its
+CAD-probe cadence and its LBT retry/force rule were re-implemented in Rust from
+what its source describes, each cited in `docs/protocol-adherence.md`. The project
+is **GPL-3.0-or-later**, so a GPL reference is not a licensing hazard — but the
+re-implement-and-cite rule stays, because it is what makes each constant
+auditable against firmware.
 
 ### 1.2 openhop_repeater — the Linux product shape
 
@@ -463,8 +464,9 @@ for the UI (openhop pattern).
   not yet verified live — bench hears zero traffic (see §1.3-11).
 - Vendored/dep `yayrf-core` engine loop in a tokio task; config load; LongFast
   RX: decode 16-byte header, dedup history, relay; TX queue w/ CAD + airtime
-  budget; systemd unit. **Exit: it repeats LongFast.** (clean-room decision
-  supersedes yayrf-core vendoring: MIT/Apache-2.0 only.)
+  budget; systemd unit. **Exit: it repeats LongFast.** (yayrf-core was never
+  taken as a dependency: its loop was re-implemented, which is what the cited
+  lines in docs/protocol-adherence.md are citations of.)
 
 **Phase 2 — multi-slot single radio (YayRF parity)**
 - Slot scan — CAD is dead on this clone (§1.3-17), so: time-sliced RX
@@ -1202,9 +1204,10 @@ region filter.
 1. **Hardware on hand**: which and how many? (MeshToad V1/V2/V3 ×N? RPi SPI hat?
    ESP32 for KISS? Host = RPi or x86?) Decides backend priority & allows the
    Phase-0 spike; without any hardware I can only build sim-tested code.
-2. **License** — *answered*: clean-room permissive. No GPL crate was taken, so
-   rustrepeater is MIT OR Apache-2.0 and the GPL projects stay references
-   (read, cited, re-implemented). What the ~months would have bought is in
+2. **License** — *answered*: **GPL-3.0-or-later**, matching the GPL references
+   this project reads (Meshtastic firmware, YayRF). No GPL crate was taken — the
+   behaviour was re-implemented and cited — but the terms no longer depend on that
+   judgement. What the ~months would have bought is in
    `docs/protocol-adherence.md` instead.
 3. **"Work with both meshtastic and meshcore"**: per §2.1 — assume isolated
    networks (v1)? Any desire for an app-level bridge?
@@ -1228,10 +1231,12 @@ region filter.
   times ≥ 320 µs at SF7/62.5k, but TX must start ≤ a few ms after CAD clear).
 - **CH341 concurrent USB bandwidth** with 2+ adapters at 2 Mbps SPI — fine for
   255-byte frames but measure.
-- **GPL contamination** — closed by the licence decision, not by luck: nothing
-  is vendored, the GPL checkouts live in the gitignored `references/`, and no
-  GPL text, constant table or generated header may enter the tree. The
-  pre-release check is to grep for a reference project's identifiers.
+- **Licence bookkeeping, not GPL contamination** — the project is
+  GPL-3.0-or-later now, so a GPL reference raises no contamination question.
+  What is left is honest provenance: nothing is vendored, the checkouts live in
+  the gitignored `references/`, and a line taken from one must be cited where it
+  lands. The pre-release check is to grep for a reference project's identifiers
+  and confirm each one is attributed.
 - Meshtastic firmware changes (2.5→2.7: portnum/role additions) — track
   upstream `device-ui` protos; yayrf-core constants may need refresh.
 - Slot-scan duty cost: scanning 3 slots loses RX on others (YayRF's known

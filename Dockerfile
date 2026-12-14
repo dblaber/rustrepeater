@@ -141,7 +141,7 @@ EXPOSE 8081
 
 LABEL org.opencontainers.image.title="rustrepeater" \
       org.opencontainers.image.description="Linux LoRa repeater daemon (Meshtastic + MeshCore) for CH341/SX1262 radios" \
-      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
 
 # `rustrepeater [mode] [config]` — modes: run | monitor | tx-test | replay |
 # gen-frames | devices, plus --seconds N and --usb <sel>. The default is the

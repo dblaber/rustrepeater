@@ -3382,8 +3382,9 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
 - `tools/openhop-lab/` (committed): scripts that drive the same board via
   openhop's own driver — the byte-level ground truth for SX1262 sequences
   when `rr-spike` behavior is in question (`oh_trace.py` logs every SPI
-  byte). Never vendor GPL code; ideas only. License stays MIT OR
-  Apache-2.0.
+  byte). Ideas only, and cited: the project is GPL-3.0-or-later, so GPL code
+  *could* be taken, and nothing has been — the discipline is to read a reference
+  for behaviour, re-implement it, and cite it in docs/protocol-adherence.md.
 - Sibling projects checked out **beside** this repo (authoritative
   references, not vendored): `../corruptedmesh` (yaymesh client + meshmonitor
   gateway-side decrypt/decode reference) and

@@ -1149,9 +1149,14 @@ because operators need `rr-cli` anyway.
   (identity seeds), `.env` and `.env.*`. The two configs baked into the image
   (`/usr/share/rustrepeater/config.example.toml`, `config.sim.toml`) contain no
   keys — the sim one uses a test node id and no channel row at all.
-* **`references/` never enters the image.** It is ~305 MB of GPL clones plus a
-  python venv on the host, no part of which a Rust build reads; the
-  MIT/Apache-2.0 image does not carry GPL sources.
+* **`references/` never enters the image.** It is ~305 MB of reference clones
+  plus a python venv on the host, no part of which a Rust build reads.
+* **The image is GPL-3.0-or-later software, so publishing it is distributing
+  binaries.** GPL §6 then requires the Corresponding Source to go with it; the
+  simplest compliant form is to name the public repository and the commit the
+  image was built from in the image's label or description, and to keep that
+  commit reachable. `docs/third-party-licenses.md` lists the third-party notices
+  that accompany the distribution alongside it.
 * **No TLS in the daemon.** Terminate TLS in a reverse proxy, or use
   `ssh -L`. A Basic password over cleartext authenticates and does
   not encrypt.
