@@ -208,10 +208,10 @@ grep -rnE -e "[g]it\+file://" -e "[f]ile://$HOME" -e "[f]ile:///[h]ome/" \
 
 ## CI
 
-Both hosts run one script: `tools/ci.sh` (`cargo fmt --check` · `clippy -D
-warnings` · `test --workspace` · `doc` with `RUSTDOCFLAGS=-D warnings`, and the
-dashboard first when `ui/` is present, because `build.rs` embeds `ui/dist` and the
-bundle tests skip when it is absent). `.gitlab-ci.yml` runs it on the primary,
+Both hosts run one script: `tools/ci.sh` (`cargo fmt --check` · the leak scan's
+`--self-test` · `clippy -D warnings` · `test --workspace` · `doc` with
+`RUSTDOCFLAGS=-D warnings`, and the dashboard first when `ui/` is present, because
+`build.rs` embeds `ui/dist` and the bundle tests skip when it is absent). `.gitlab-ci.yml` runs it on the primary,
 `.github/workflows/ci.yml` on the mirror; the container build is graded on the
 mirror, where a Docker runner exists. Keeping the list in one file is the point —
 two pipelines written out twice drift, and a step that passes on one host while
