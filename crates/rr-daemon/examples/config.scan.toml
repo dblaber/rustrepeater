@@ -1,0 +1,48 @@
+# Multi-slot scan demo: Meshtastic LongFast + MeshCore US preset on one
+# radio, time-sliced RX dwell (the default `[relay] scan`). Sync words
+# differ per protocol (MT 0x24B4, MC 0x1424); the scan loop re-writes
+# register 0x0740 on every slot switch. For the CAD-probe scanner see
+# config.cad-scan.toml.
+[device]
+name = "rustrepeater-scan"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+# Dwell is derived (airtime of a 128 B frame + headroom): a flat dwell here
+# would be blind for SF11/250 — a 1500 ms window cannot hold a 2.0 s frame.
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7                  # MeshCore region standard (US/Canada): SF7/BW62.5/CR5
+cr = 5
+ldro = "auto"           # RadioLib auto-LDRO: OFF here (2.0 ms symbols)
+sync_word = 5156        # 0x1424 = MeshCore/RadioLib private sync 0x12 (0x0740)
+# SF7/62.5k derives ~1.05 s from the computed default — let it.
+
+# Older/narrower MeshCore nets run SF11 at the same frequency — including the
+# one on this bench, which is the only MC link confirmed here. Set `sf = 11`
+# and drop `preamble`: it defaults to MeshCore's own rule (32 at SF<=8, 16
+# above), which is why it is not spelled out anywhere below.
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+# Role model (default). The fixed `backoff_ms`
+# escape hatch is kept for lab configs; it also pins the bridge-shift delay.
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10

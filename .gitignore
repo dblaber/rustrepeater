@@ -1,0 +1,43 @@
+references/
+.tavily/
+target/
+crates/rr-daemon/examples/config.local*.toml
+tools/usbreset
+
+# MeshCore identity keypairs (private keys)
+*.key
+
+# built by tools/mc-advert-oracle/build.sh
+/tools/mc-advert-oracle/verify
+
+# UI build artifacts (built by `cd ui && npm ci && npm run build`)
+ui/dist/
+ui/node_modules/
+ui/*.tsbuildinfo
+
+# Bench captures: `monitor cfg.toml --seconds 25200 > capture.log` writes these
+# into the repo root, and they are traffic, not source.
+*.log
+
+# Compose environment (RR_WEB_TOKEN). `.env.example` is the template; this file is
+# the one that holds the token, and compose reads it from the project directory.
+.env
+
+# A live bench config: it carries the operator's channel key and the admin password
+# hash, so it is gitignored like the example's own `*.local.toml`, and the state file
+# beside it holds heard traffic. Both live in `config/`, which nothing else tracks.
+config/*
+!config/.gitkeep
+rustrepeater-web.json
+
+# tools/ws-smoke is python; running it drops bytecode next to the script
+__pycache__/
+*.pyc
+
+# A migration bundle — a live config (with its admin hash), the identity keys and
+# the bench's own notes about its hardware. It is a backup, not source: keep it
+# outside the tree (the README says where).
+device-migration-*/
+
+# Per-machine agent definitions for editor/agent tooling.
+.omp/

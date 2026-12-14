@@ -1,0 +1,111 @@
+# Bench hunt: sweep the MeshCore presets AND repeat on whatever hears.
+#
+# Committed as the reference for "single radio, several MeshCore presets, relay
+# armed". `[mc_advertise] key` is created on first run if absent — on the bench it
+# is the standing identity, on another machine it would be a new node id, so delete
+# the `[mc_advertise]` section if you only want to repeat.
+#
+# Why this exists: the bench's MeshCore RX is now proven capable (the sync word
+# was wrong until `ba1be10`), the net is sparse (an overnight capture banked 3
+# MeshCore frames in 7 h), and the net's SF is a user setting that has moved
+# before (facts 16/17). Choosing one preset means choosing a bet; this runs the
+# sweep and keeps `[mc_relay]` armed, so a frame that lands on *any* of these
+# presets is repeated from it (`same_slot`) instead of merely being logged.
+#
+# Every `mc`, `mc fwd` and `phy-err` line names its slot, which is what makes the
+# run diagnostic: after 20 minutes the log says either "SF9 heard it" or
+# "915 SF7 threw PHY errors" — a different answer needs a different fix.
+#
+#   ./target/debug/rustrepeater run \
+#       crates/rr-daemon/examples/config.local.mc-sweep.toml --seconds 1500
+#   cargo run -p rustmesh-cli -- ctl --port 7790 status
+#
+# Same `[state]` file as the standing run, so the 2 h advert timer survives
+# switching between the two configs instead of advertising twice in half an hour.
+# One radio: stop the standing run before starting this (`rmesh ctl shutdown`).
+
+[device]
+name = "rustrepeater-mc-sweep"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+usb = { port = "3-2" }
+
+[slot]
+name = "mc-910-sf7"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 7
+bw_khz = 62
+cr = 5
+dwell_ms = 1200
+
+[[slots]]
+name = "mc-910-sf9"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 9
+bw_khz = 62
+cr = 5
+dwell_ms = 1600
+
+# What this net ran until 2026-11-24 (facts 16/17): the slow end of the same
+# frequency. LDRO is on here by the auto rule, preamble 16 by MeshCore's SF rule.
+[[slots]]
+name = "mc-910-sf11"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 11
+bw_khz = 62
+cr = 5
+dwell_ms = 2400
+
+# Top of the band: a peer of this bench once sat here from an earlier test while
+# the net sat on 910.525, and from here that is indistinguishable from a dead
+# link (fact 21).
+[[slots]]
+name = "mc-915-sf7"
+protocol = "meshcore"
+freq_hz = 915_000_000
+sf = 7
+bw_khz = 62
+cr = 5
+dwell_ms = 1200
+
+[[slots]]
+name = "mc-915-sf11"
+protocol = "meshcore"
+freq_hz = 915_000_000
+sf = 11
+bw_khz = 62
+cr = 5
+dwell_ms = 2400
+
+[mc_relay]
+enabled = true
+same_slot = true
+path_hash = "auto"
+max_hops = 3
+adverts = false
+
+[mc_advertise]
+enabled = true
+name = "rustrepeater bench"
+type = "repeater"
+interval_s = 169200                 # 47 h, MeshCore's repeater default
+key = "~/.config/rustrepeater/mc-identity.key"
+slot = "mc-910-sf7"
+
+[state]
+path = "~/.local/state/rustrepeater/mc-advertise.json"
+
+[capture]
+path = "~/.local/state/rustrepeater/mc-sweep-capture.hexl"
+
+[server]
+port = 7790
+
+[duty]
+window_s = 3600
+budget_pct = 10

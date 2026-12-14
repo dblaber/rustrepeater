@@ -1,0 +1,539 @@
+import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch } from "lucide-react";
+import { StatCard } from "./StatCard";
+import { SlotCard, SlotIdentityRow, type SlotIdentity } from "./SlotCard";
+import { AirActivity } from "./AirActivity";
+import { FirstRun } from "./FirstRun";
+import { RunControls } from "./RunControls";
+import { PageTitle } from "./PageTitle";
+import { usePoll } from "../hooks/usePoll";
+import {
+  get,
+  type BusView,
+  type Effective,
+  type IdentityEntity,
+  type IdentitySide,
+  type IdentityView,
+  type RadioLink,
+  type Status,
+} from "../api";
+import { useAuth } from "../context/AuthContext";
+import { dutyPct, formatNumber, ms, period, uptime } from "../format";
+import { useNow } from "../hooks/useNow";
+
+function Row({ label, hint }: { label: string; hint?: string }) {
+  return (
+    <div className="section-title"><h2>{label}</h2>{hint ? <span className="hist-label">{hint}</span> : null}<span className="rule" /></div>
+  );
+}
+
+function identityKindLabel(kind: string): string {
+  switch (kind) {
+    case "mc_advertise":
+      return "MeshCore advert";
+    case "nodeinfo":
+      return "Meshtastic nodeinfo";
+    case "position":
+      return "Fixed position";
+    default:
+      return kind.replace(/_/g, " ");
+  }
+}
+
+/** The identity entity flattened into what a slot card shows. The run's armed
+ * `IdentitySide` carries the truthful `armed` state; the file's entity carries
+ * the resolved slot and a key-derived node id. */
+function slotIdentityOf(
+  entity: IdentityEntity,
+  side: IdentitySide | undefined,
+  view: IdentityView | null | undefined,
+): SlotIdentity {
+  const isPosition = entity.kind === "position";
+  return {
+    id: entity.id,
+    kind: entity.kind,
+    label: identityKindLabel(entity.kind),
+    name: isPosition
+      ? null
+      : entity.name ?? entity.long_name ?? side?.name ?? null,
+    nodeId: entity.node_id ?? side?.node_id ?? null,
+    enabled: entity.enabled,
+    armed: isPosition ? (view?.position?.armed ?? false) : (side?.armed ?? false),
+  };
+}
+
+function identitySlot(
+  entity: IdentityEntity,
+  side: IdentitySide | undefined,
+  view: IdentityView | null | undefined,
+): string | null {
+  if (entity.kind === "position") return view?.position?.slot ?? entity.slot ?? null;
+  return side?.slot ?? entity.slot ?? null;
+}
+
+/** The identities a slot carries on this run. `effective.identities` is the
+ * configured shape; `/api/status`'s identity items supply the armed truth.
+ * The resolved slot is the engine's, not a second derivation this page makes
+ * from a name. */
+function identitiesForSlot(
+  slotName: string,
+  effective: Effective | null,
+  view: IdentityView | null | undefined,
+): SlotIdentity[] {
+  const entities = effective?.identities;
+  if (entities == null) {
+    // Older daemon: fall back to the engine's own rows, which still carry id,
+    // node id and resolved slot.
+    return (view?.items ?? [])
+      .filter((side) => side.slot === slotName && side.id)
+      .map((side) => ({
+        id: side.id as string,
+        kind: side.kind ?? "nodeinfo",
+        label: identityKindLabel(side.kind ?? "nodeinfo"),
+        name: side.name ?? null,
+        nodeId: side.node_id ?? null,
+        enabled: side.enabled,
+        armed: side.armed,
+      }));
+  }
+  return entities
+    .map((entity) => {
+      const side = view?.items?.find((item) => item.id === entity.id);
+      return { entity, side, slot: identitySlot(entity, side, view) };
+    })
+    .filter(({ slot }) => slot === slotName)
+    .map(({ entity, side }) => slotIdentityOf(entity, side, view));
+}
+
+/** Identities that are configured but no slot carries. They stay visible on
+ * the Overview rather than disappearing from a page that is now slot-shaped. */
+function unassignedIdentities(
+  effective: Effective | null,
+  view: IdentityView | null | undefined,
+  slots: Status["slots"],
+): SlotIdentity[] {
+  const entities = effective?.identities;
+  if (entities == null) return [];
+  const names = new Set(slots.map((slot) => slot.name));
+  return entities
+    .map((entity) => {
+      const side = view?.items?.find((item) => item.id === entity.id);
+      return { entity, side, slot: identitySlot(entity, side, view) };
+    })
+    .filter(({ slot }) => !slot || !names.has(slot))
+    .map(({ entity, side }) => slotIdentityOf(entity, side, view));
+}
+
+function UnassignedIdentities({ identities }: { identities: SlotIdentity[] }) {
+  if (identities.length === 0) return null;
+  return (
+    <section className="card slot slot-unassigned">
+      <div className="slot-head">
+        <div className="name">
+          Not on a slot
+          <small>configured identity</small>
+        </div>
+      </div>
+      <div className="slot-ident">
+        <span className="slot-ident-label">identity</span>
+        <div className="slot-ident-list">
+          {identities.map((identity) => (
+            <SlotIdentityRow key={identity.id} identity={identity} />
+          ))}
+        </div>
+      </div>
+      <p className="hist-label">Assign it on Slots.</p>
+    </section>
+  );
+}
+
+export function Dashboard() {
+  const credential = useAuth().version();
+  // Neither poll needs a manual refresh any more: the identity cards that
+  // asked for one after a write are gone, and the run's truth arrives on the
+  // next tick of the same poll.
+  const { data, error } = usePoll<Status>(() => get<Status>("/api/status"), 2000, [credential]);
+  // Fabric-ness is a config fact, not a runtime one — ask the config once per
+  // poll window rather than infer it from a slot count or a zero-valued counter.
+  const { data: effective } = usePoll<Effective>(
+    () => get<Effective>("/api/config/effective"),
+    5000,
+    [credential],
+  );
+  const now = useNow();
+
+  if (error && !data) {
+    return (
+      <div className="card pad">
+        <div className="empty">
+          <div className="big">⚠</div>
+          <b>Could not read the daemon</b>
+          <p className="n">{error.message}</p>
+          <p className="n">Check that the daemon runs with <code>[web] listen</code>.</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!data) {
+    return <div className="stat-grid">{[...Array(6)].map((_, i) => <div key={i} className="stat" />)}</div>;
+  }
+
+  const stats = data.stats;
+  const dutyPctRadio = dutyPct(data.duty.used_ms, data.duty.budget_ms);
+  const isFabric = effective?.fabric ?? false;
+  // `identity.next_epoch` is a deadline on the *daemon's* clock, so a countdown
+  // against the browser's can be wrong by whatever the two differ by — and a
+  // countdown that reads "in 3 h" when the frame leaves in 40 s is worse than no
+  // countdown, because it is checkable and wrong. `/api/status` answers `now`
+  // from the same stamp it computed the deadline with, so that is the clock.
+  const clock = data.now ?? now;
+
+  return (
+    <>
+      <PageTitle
+        title="Overview"
+        summary={
+          <>
+            {data.radio && data.radio.trim().length > 2 ? `${data.radio} · ` : ""}
+            {data.mode === "survey" ? "scanning" : data.monitor ? "monitoring" : "relaying"} · up{" "}
+            {uptime(data.started, now)}
+          </>
+        }
+      >
+        {/* The run's end lives on the two pages that own it; the sidebar keeps
+            only the mode switch and the live numbers. `destructive` is the flag
+            that adds the Stop button to the shared run card. */}
+        <RunControls destructive />
+      </PageTitle>
+
+      <FirstRun />
+
+      <div className="stat-grid">
+        {/* `events_this_run`, not `events`: the cursor carries every line the
+            restored `[state]` tail brought back from earlier runs, which is how
+            a card captioned "this run" came to print 54 182 beside a run that
+            had heard 977 frames. A daemon older than the field answered only the
+            cursor, so fall back to it — and say so rather than repeat the lie
+            quietly. */}
+        <StatCard
+          k="Events"
+          v={formatNumber(data.events_this_run ?? data.events)}
+          n={
+            data.events_this_run === undefined
+              ? "log lines — may include earlier runs"
+              : "log lines this run has written"
+          }
+          tone="teal"
+          icon={<Radio size={13} />}
+        />
+        <StatCard k="RX" v={formatNumber(stats.rx)} n={stats.mc_raw + Math.max(0, stats.rx - stats.mc_raw) > 0 ? `${stats.mc_raw} MeshCore · ${Math.max(0, stats.rx - stats.mc_raw)} Meshtastic` : "nothing heard yet"} icon={<Antenna size={13} />} />
+        {/* The number is frames *on air*; the caption is the rest of the funnel,
+            because hearing 977 frames and transmitting 244 is the question the
+            card has to answer without a terminal. A relay withdrawn because
+            another node put the packet on air first is a decision that produced
+            no transmit, and until it was counted the decided total could not be
+            reconciled at all. */}
+        <StatCard
+          k="TX"
+          v={formatNumber(stats.relayed)}
+          n={stats.tx_err + (stats.relay_cancelled ?? 0) + stats.dup + stats.skip > 0 ? `${stats.tx_err} failed · ${stats.relay_cancelled ?? 0} yielded to another node · ${stats.dup} duplicates · ${stats.skip} not ours to repeat` : "nothing on air yet"}
+          tone="amber"
+          icon={<ArrowDownUp size={13} />}
+        />
+        <StatCard k="Neighbours" v={stats.neighbours} n={`${isFabric ? "fabric" : "single radio"}`} icon={<Network size={13} />} />
+        <StatCard k="Duty used" v={dutyPctRadio} n={ms(data.duty.used_ms)} tone={data.duty.budget_ms > 0 && data.duty.used_ms / data.duty.budget_ms > 0.8 ? "amber" : undefined} icon={<Timer size={13} />} />
+        <StatCard k="CRC errors" v={formatNumber(stats.crc_err)} n={`${stats.budget_drops} budget-blocked`} tone={stats.crc_err > 0 ? "red" : "blue"} icon={<HeartPulse size={13} />} />
+      </div>
+
+      {isFabric ? (
+        <div className="notice">
+          <GitBranch size={16} />
+          <span>
+            Fabric bridge: <b>{stats.bridge_offer ?? 0}</b> offered ·{" "}
+            <b>{stats.bridge_tx ?? 0}</b> shifted · <b>{stats.bridge_drop ?? 0}</b> dropped.
+          </span>
+        </div>
+      ) : null}
+
+      <Row label="Live activity" hint="heard and sent, live" />
+      <AirActivity />
+
+      <Row
+        label="Slots & identities"
+        hint={`${data.slots.length} armed · each slot shows what it carries`}
+      />
+      <div className="slot-grid">
+        {data.slots.map((slot) => (
+          <SlotCard
+            key={slot.name}
+            slot={slot}
+            identities={identitiesForSlot(slot.name, effective, data.identity)}
+          />
+        ))}
+        <UnassignedIdentities
+          identities={unassignedIdentities(effective, data.identity, data.slots)}
+        />
+      </div>
+
+      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} />
+    </>
+  );
+}
+
+/**
+ * The armed plan. `/api/config/effective` reports every default the daemon
+ * derived (dwell, preamble, sync word) plus the policy that decides whether a
+ * frame gets repeated at all — the scan mode, the role, LBT, the MeshCore relay
+ * and advert schedule. The dashboard used to read one key from it. Nothing here
+ * is editable: the two write paths are the scan plan on /slots and the
+ * candidate file on /config, and both end in `restart_required`. Shown as text
+ * because an operator asking "why did it not repeat" needs to read the answer,
+ * not infer it from a counter that stayed at zero.
+ */
+function Policy({
+  effective,
+  bus,
+  link,
+  now,
+}: {
+  effective: Effective | null;
+  bus: { meshtastic: BusView; meshcore: BusView } | undefined;
+  link?: RadioLink;
+  now: number;
+}) {
+  if (!effective) return null;
+  const relay = effective.mc_relay;
+  const advert = effective.mc_advertise;
+  const roles = roleSummary(effective);
+  return (
+    <>
+      <Row label="Runtime policy" hint="what this run armed" />
+      <div className="card pad">
+        <table className="data facts">
+          <tbody>
+            <Fact
+              k="Scan mode"
+              v={
+                effective.scan === "cad"
+                  ? `CAD probe${
+                      effective.cad
+                        ? ` · ${effective.cad.symbols.join("/")} sym · ${Math.round(
+                            effective.cad.cycle_ms,
+                          )} ms · ${effective.cad.fits ? "fits" : "too slow"}`
+                        : ""
+                    }`
+                  : "time-sliced RX dwell"
+              }
+              note={effective.scan === "cad" ? "hit arms RX; a miss costs one probe" : undefined}
+            />
+            <Fact
+              k="Plan cycle"
+              v={`${effective.coverage?.cycle_ms ?? "—"} ms over ${effective.slots.length} slot${effective.slots.length === 1 ? "" : "s"}`}
+              note={`modelled on a ${effective.coverage?.frame_bytes ?? 128} B frame`}
+            />
+            <Fact k="Role" v={roles.v} note={roles.note} />
+            <Fact
+              k="LBT before TX"
+              v={effective.lbt ? "on" : "off"}
+              note={
+                effective.lbt
+                  ? `busy defers the relay; forced after ${effective.lbt_force_ms} ms`
+                  : "relays transmit without probing"
+              }
+            />
+            <Fact
+              k="RX window"
+              v={effective.rx_timeout_s === 0 ? "continuous" : `${effective.rx_timeout_s} s per arm`}
+              note="re-arms after each window expires"
+            />
+            <Fact
+              k="MeshCore relay"
+              v={
+                relay?.enabled
+                  ? `on · up to ${relay.max_hops} hops · ${
+                      relay.same_slot ? "same air" : "other slots"
+                    } · ${relay.contention ? "contention" : "fixed delay"}`
+                  : "off"
+              }
+              note={
+                relay?.enabled
+                  ? relay.path_hash
+                    ? `stamp ${relay.path_hash}`
+                    : "no stamp — forwards are dropped"
+                  : "decoded and counted, never re-transmitted"
+              }
+            />
+            <Fact
+              k="MeshCore adverts"
+              v={
+                advert?.enabled
+                  ? `every ${period(advert.interval_s)} as “${advert.name ?? "?"}”`
+                  : "off"
+              }
+              note={
+                advert?.enabled
+                  ? advert.slot
+                    ? `from slot ${advert.slot}`
+                    : "first MeshCore slot in the plan"
+                  : "counted by peers but never named"
+              }
+            />
+            <Fact
+              k="Channels armed"
+              v={
+                effective.channels.length
+                  ? effective.channels
+                      .map(
+                        (c) =>
+                          `${c.name} · ${c.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} ${
+                            c.hash ? `0x${c.hash}` : "unreadable"
+                          }`,
+                      )
+                      .join(", ")
+                  : "none"
+              }
+              note="other channel hashes are counted, not decrypted"
+            />
+            {effective.fabric && effective.bridge ? (
+              <Fact
+                k="Cross-radio bridge"
+                v={
+                  effective.bridge.enabled
+                    ? `on · Meshtastic ${effective.bridge.mt_shift ? "shifts" : "held"}${
+                        effective.bridge.mt_require_channel ? ", same channel" : ", any channel"
+                      } · MeshCore ${effective.bridge.mc_shift ? "shifts" : "held"}`
+                    : "off"
+                }
+                note={`radios ${effective.radios.join(", ")}`}
+              />
+            ) : null}
+            {bus?.meshtastic ? (
+              <BusFact air="Bus — Meshtastic" bus={bus.meshtastic} now={now} />
+            ) : null}
+            {bus?.meshcore ? (
+              <BusFact air="Bus — MeshCore" bus={bus.meshcore} now={now} />
+            ) : null}
+            {link ? (
+              <Fact
+                k="Radio link"
+                v={link.state === "lost" ? "LOST — adapter gone" : "up"}
+                note={
+                  link.state === "lost"
+                    ? [
+                        link.last_error,
+                        link.note,
+                        link.reconnect_attempts > 0
+                          ? `${link.reconnect_attempts} reconnect attempt(s) so far`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
+                    : link.last_error
+                      ? `last loss: ${link.last_error}`
+                      : undefined
+                }
+              />
+            ) : null}
+            <Fact
+              k="Reachable at"
+              v={
+                effective.server_port === null
+                  ? (effective.web_listen ?? "no web listener")
+                  : `${effective.web_listen ?? "no web listener"} · companion 127.0.0.1:${effective.server_port}`
+              }
+              note={`state ${effective.state_path}${
+                effective.monitor_only ? " · monitor run: every transmit is refused" : ""
+              }`}
+            />
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+/**
+ * The bus row's second line: one short line assembled only from what the run
+ * answered, so a refused start names no client id and an open socket names no
+ * error it did not have.
+ *
+ * Which broker, how long the socket has been up (or the failure that ended it),
+ * how many frames this session wrote — and `text on the bus` only where that
+ * switch is on. Nothing else earns a clause.
+ */
+function busNote(bus: BusView, now: number): string {
+  if (!bus.configured) return bus.note ?? "no bus state reported yet";
+  const err = bus.last_error ? `last error: ${bus.last_error}` : null;
+  // An open socket reports its age; a closed one reports why it closed. Those
+  // are different questions and only one is ever askable at a time.
+  const state = bus.connected
+    ? bus.since_epoch
+      ? `up ${uptime(bus.since_epoch, now)}`
+      : null
+    : err;
+  return [
+    bus.broker ?? "no broker",
+    state,
+    bus.connected && err ? err : null,
+    bus.connected ? `${formatNumber(bus.publishes)} frames` : null,
+    bus.plaintext ? "text on the bus" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** One bus row in the runtime-policy table. The bus is per airframe — one
+ * `[mqtt]` table, two publisher sessions — so the overview answers twice
+ * instead of showing one row that cannot say which airframe it described. */
+function BusFact({ air, bus, now }: { air: string; bus: BusView; now: number }) {
+  return (
+    <Fact
+      k={air}
+      v={!bus.configured ? "off" : bus.connected ? "publishing" : "not connected"}
+      note={busNote(bus, now)}
+    />
+  );
+}
+
+/**
+ * One line about who rebroadcasts what. `[relay] role` used to be the whole
+ * answer; a slot can now name its own, so the plan-wide value is only true when
+ * every Meshtastic air agrees with it. A MeshCore slot is left out of the list
+ * rather than shown with a Meshtastic role it would ignore — the daemon prints
+ * none there either, which is why its row answers `null`.
+ */
+function roleSummary(eff: Effective): { v: string; note: string } {
+  const plan = eff.role.replace(/_/g, " ");
+  const pinned =
+    eff.backoff_ms != null
+      ? `delay pinned to ${eff.backoff_ms} ms`
+      : "delay from role window and SNR";
+  const mt = eff.slots.filter((s) => s.role);
+  if (mt.length === 0)
+    return {
+      v: `${plan} — no Meshtastic slot`,
+      note: "MeshCore has no roles",
+    };
+  const differ = mt.filter((s) => s.role !== eff.role);
+  if (differ.length === 0)
+    return {
+      v: `${plan} — all ${mt.length} Meshtastic slot${mt.length > 1 ? "s" : ""}`,
+      note: pinned,
+    };
+  return {
+    v: `${plan} except ${differ.map((s) => `${s.name} ${s.role!.replace(/_/g, " ")}`).join(", ")}`,
+    note: pinned,
+  };
+}
+
+function Fact({ k, v, note }: { k: string; v: string; note?: string }) {
+  return (
+    <tr>
+      <th scope="row">{k}</th>
+      <td>
+        {v}
+        {note ? <div className="hist-label">{note}</div> : null}
+      </td>
+    </tr>
+  );
+}

@@ -1,0 +1,99 @@
+# The HTTP/WS API (`[web]`): the same views `rmesh ctl` reads, plus a live
+# stream and the config endpoints. Copy this, add your channels, and serve it:
+#
+#   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml
+#   curl -s localhost:8080/api/status | jq
+#   curl -s localhost:8080/openapi.json | jq '.paths | keys'
+#   curl -s localhost:8080/api/config | jq '.data.redacted'
+#
+# The API never touches the radio: the scan loop owns it. `/api/send` parks a
+# request the loop picks up between dwells, and `/api/config/apply` writes the
+# file and answers `restart_required` instead of pretending to retune a live run.
+[device]
+name = "rustrepeater-web"
+# node_id = "0xDEADBEEF"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10
+
+# The companion socket stays useful for scripts on the same host; the API is an
+# addition, not a replacement.
+[server]
+port = 7790
+
+[web]
+# Absent `listen` = no API at all. A bind outside loopback with no credential is
+# allowed and warned about, not refused — a credential over cleartext authenticates
+# without encrypting, so it was never what made a LAN bind safe. The warning states
+# what is true (any host that can reach the port can read the config and ask for a
+# transmit) and what fixes it: keep this on 127.0.0.1, forward it over SSH, or put a
+# TLS reverse proxy in front.
+listen = "127.0.0.1:8080"
+# One credential: the admin password. Set it from the dashboard's first-run step
+# (POST /api/config/password, which hashes it, writes it here and arms the running
+# listener with no restart), or with this command:
+#     cargo run -p rr-daemon -- passwd crates/rr-daemon/examples/config.web.toml
+# which writes `admin_password_hash = "$argon2id$v=19$…"` — the hash, never the
+# password. It is offered as HTTP Basic with the user `admin` (or empty), so a
+# script uses the same credential: `curl -u admin:…`.
+#
+# `admin_password_env` names a variable instead (for containers); plain
+# `admin_password` also works, with a startup warning and the file's mode tightened
+# to 0600. Precedence is hash, then env, then plaintext, and hash + plaintext
+# together is a startup error.
+#
+# The bearer token this file used to document is gone: one credential, one login
+# field, no second way to be turned away that the dashboard cannot offer. A stale
+# `Authorization: Bearer …` header is simply not a credential.
+#
+# A websocket handshake cannot set a header, so `?auth=<base64 user:password>` is
+# accepted — but only on a request that asks to upgrade. A URL is what a proxy and
+# an access log record, which is why that shortcut stops at the handshake.
+#
+# A listener with no credential at all answers every request and ignores any
+# credential offered to it; it does not 401, because refusing would claim an
+# authentication it never performed. A refusal with a credential configured never
+# sends `WWW-Authenticate` either: a challenge makes the browser open its own
+# login box on top of the dashboard's.
+#
+# How far a slow websocket may fall behind before it is told to resync by
+# cursor instead of silently missing events.
+live_capacity = 512
+# Who may write a channel key through POST /api/config/channels:
+#   "loopback" (default) — the request's peer must be loopback. Over a LAN that
+#             means an SSH forward: a credential authenticates, it does not encrypt,
+#             and a key typed into a browser is readable on a cleartext path.
+#   "any"     — network peers may write a key too. Needs a credential (validate
+#             refuses it without one) and prints a warning at startup.
+# key_edits = "loopback"
+
+# The event ring and the seen-cache are flushed here, and restored at startup —
+# which is why the API's `seq` cursor survives a restart.
+[state]
+path = "rustrepeater-web.json"

@@ -1,0 +1,90 @@
+/* The sidebar's run card (components/RunControls.tsx).
+ *
+ * It sits under the nav and above the live strip, so the mode is one click away
+ * from wherever the reader is. Ending the run is *not* here any more: the stop
+ * moved to the two pages that own it (Config, Overview) and the More sheet,
+ * because a constant chrome button for a destructive action was the crowding.
+ * Everything here is `run-`-prefixed: the shared sheet's single-word classes are
+ * global.
+ */
+
+.run-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.run-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.run-k {
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--dim);
+}
+
+
+/* On a page (Overview, Config) the card is the head's control cluster, not the
+   sidebar's column: it sits inline with the badges, takes its natural width and
+   lays its buttons out in a row, so the head stays one line. */
+.page-head .run-card {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  width: auto;
+}
+.page-head .run-card .run-btn { width: auto; }
+.page-head .run-card .run-confirm { flex-wrap: nowrap; }
+.page-head .run-card .run-note { display: none; }
+
+@media (max-width: 760px) {
+  /* A phone head has no room for a third cluster: the page's copy of the card
+     steps aside and the More sheet carries the stop. */
+  .page-head .run-card { display: none; }
+}
+
+/* One full-width button per action so the card reads as a short stack. */
+.run-btn {
+  width: 100%;
+  justify-content: flex-start;
+  font-size: 12.5px;
+}
+
+.run-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.run-confirm .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+.run-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.run-note.err {
+  color: var(--red);
+}
+
+/* Under 760 px this card is the More sheet's, not a sidebar row: the shell
+ * hides the sidebar copy and the sheet shows it full width (styles/shell.css).
+ * A `display: none` here would take the sheet's copy with it — one card, two
+ * homes, and only one of them is on screen at a time. */

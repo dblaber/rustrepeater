@@ -1,0 +1,50 @@
+# CAD-probe scan demo (`[relay] scan = "cad"`): one radio visits each slot
+# with a short channel-activity probe, and only a detection arms RX. This
+# is yayrf's scanner shape; it replaces the time-sliced dwell of
+# config.scan.toml, and the startup banner prints the planned cycle
+# (`scan cad: symbols [2, 2] cycle 54 ms vs shortest preamble 66 ms`).
+#
+# The planner starts from RadioLib's per-SF 4 symbols and halves the
+# costliest slot until the whole pass fits under the shortest preamble —
+# 2 symbols on the SF11 slot here, because MT(4)+MC(2) is ~68 ms against
+# SF7/62.5's 65.5 ms. A detection is a *trigger*: CAD exit is `0x00`, then
+# the proven `set_rx()` receives (CAD_RX/`0x01` is a dead end on this
+# clone, AGENTS fact 35).
+[device]
+name = "rustrepeater-cad-scan"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10
+# The whole point: CAD probes instead of time-sliced RX dwell.
+scan = "cad"
+# yayrf's listen-before-talk on the transmit path (opt-in here): one CAD
+# probe on the egress slot before a queued relay leaves. A busy channel
+# defers the item (120/240/360/480 ms retries) and forces it out after
+# `lbt_force_ms` (yayrf 4000) of continuous busy.
+lbt = true

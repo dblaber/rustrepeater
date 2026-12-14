@@ -1,0 +1,146 @@
+# MeshCore preset hunt: one radio, every MeshCore preset the net could be on.
+#
+# MeshCore's SF, bandwidth and frequency are all *user* settings, and this bench
+# has watched the local net change them under it more than once (AGENTS facts
+# 16/17/21). A slot on the wrong PHY is completely silent — rx=0, crc_err=0, at
+# most one `phy-err` line, whose slot name is the only clue — so "we heard
+# nothing" is only evidence once the sweep is wide enough to include the air the
+# net is actually using. This config is that sweep.
+#
+# Run as a monitor, which is provably TX-free, with the capture on so whatever
+# is out there gets banked and can be replayed offline:
+#
+#   cargo run -p rr-daemon -- monitor \
+#       crates/rr-daemon/examples/config.mc-scan.toml --seconds 1500
+#
+# Then see which slot heard what — every `mc`/`phy-err` line names its slot:
+#
+#   cargo run -p rustmesh-cli -- ctl --port 7790 status
+#   cargo run -p rr-daemon -- replay crates/rr-daemon/examples/config.mc-scan.toml \
+#       ~/.local/state/rustrepeater/mc-scan-capture.hexl
+#
+# No channel secret is armed on purpose: a *detected* frame is enough to identify
+# the preset, and decrypting it is a separate step once the air is known.
+#
+# Dwell is sized per SF on purpose: an SF12/62.5k text needs a few seconds of
+# continuous RX to arrive, an SF7 one needs under a second, and a dwell longer
+# than it takes to *detect* a preset is just time not spent on the others.
+#
+# Note for the startup coverage table: it models a 128 B frame, so SF9+ slots
+# here print window=0 and WARN. That is the honest read of a 128 B frame at
+# these SF — this config is a *detection* sweep sized for short texts, not a
+# full-frame receiver. If you want full-frame coverage, size the dwells per
+# the `dwell` line in the coverage report (the derived default) and accept the
+# longer cycle.
+
+[device]
+name = "rustrepeater-mc-scan"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+usb = { port = "3-2" }
+
+# The MeshCore region standard (docs/faq.md "USA/Canada (Recommended)"):
+# 910.525 MHz, SF7, BW62.5, CR5 — what this net was confirmed on
+# bidirectionally with a real client on 2026-11-25.
+[slot]
+name = "mc-910-sf7"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 7
+bw_khz = 62
+cr = 5
+dwell_ms = 900
+
+# MeshCore's own slower presets on the same frequency: its SF is a slider in the
+# companion app, so any of these is a plausible place for the net to have moved.
+[[slots]]
+name = "mc-910-sf8"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 8
+bw_khz = 62
+cr = 5
+dwell_ms = 1000
+
+[[slots]]
+name = "mc-910-sf9"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 9
+bw_khz = 62
+cr = 5
+dwell_ms = 1200
+
+[[slots]]
+name = "mc-910-sf10"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 10
+bw_khz = 62
+cr = 5
+dwell_ms = 1500
+
+# What this net ran before it moved to SF7 (facts 16/17): same frequency,
+# LDRO on by the auto rule, preamble 16 by MeshCore's own SF rule.
+[[slots]]
+name = "mc-910-sf11"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 11
+bw_khz = 62
+cr = 5
+dwell_ms = 2200
+
+[[slots]]
+name = "mc-910-sf12"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 12
+bw_khz = 62
+cr = 5
+dwell_ms = 2800
+
+# Wider air: MeshCore presets also ship at BW125, and a bandwidth mismatch is
+# silent in exactly the same way as a wrong SF.
+[[slots]]
+name = "mc-910-sf7-bw125"
+protocol = "meshcore"
+freq_hz = 910_525_000
+sf = 7
+bw_khz = 125
+cr = 5
+dwell_ms = 900
+
+# Top of the band. This bench's own peer once sat on 915 MHz from an earlier
+# test while everything else sat on 910.525 (fact 21), which from here looks
+# exactly like a dead link; a `phy-err` on this slot with everything else quiet
+# is that situation.
+[[slots]]
+name = "mc-915-sf7"
+protocol = "meshcore"
+freq_hz = 915_000_000
+sf = 7
+bw_khz = 62
+cr = 5
+dwell_ms = 900
+
+[[slots]]
+name = "mc-915-sf9"
+protocol = "meshcore"
+freq_hz = 915_000_000
+sf = 9
+bw_khz = 62
+cr = 5
+dwell_ms = 1200
+
+[capture]
+path = "~/.local/state/rustrepeater/mc-scan-capture.hexl"
+
+[server]
+port = 7790
+
+[duty]
+window_s = 3600
+budget_pct = 10

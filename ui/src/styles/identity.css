@@ -1,0 +1,247 @@
+/* The scheduled-identity card on the overview (`components/IdentityCard.tsx`).
+   Every class here is `ident-`-prefixed: the shared stylesheet's single-word
+   classes are global, and a local element that borrows one inherits a layout it
+   was never meant to have (the histogram's `.empty` is the cautionary tale). */
+
+/* The same 320 px rail the slot grid uses, so the two cards on a page line up
+   on one grid instead of each starting a new one. */
+.ident-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+/* A surface inside a surface: `--surface-2`, one border, no shadow. */
+.ident-half {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.ident-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ident-title {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.ident-title small {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--dim);
+}
+
+/* The name peers see is the loudest value on the half, and it is the one a
+   silent radio is diagnosed by — so an absent name is set in the same size, in
+   the muted ink, with its reason, rather than shrinking to a footnote. */
+.ident-name {
+  font-size: 17px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.ident-absent {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.ident-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.ident-line {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12.5px;
+}
+
+.ident-line .k {
+  color: var(--dim);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.ident-line .v {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.ident-line .v b {
+  color: var(--text);
+}
+
+.ident-line .v code,
+.ident-absent code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+/* A 64-character key is a copy target, not prose: the button is the affordance,
+   the full value is in the `title`, and the row never reflows when it opens. */
+.ident-reveal {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 6px 8px;
+  margin: -6px -8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: filter 160ms ease-out;
+}
+
+.ident-reveal:hover {
+  filter: brightness(1.25);
+  border-color: var(--border-strong);
+}
+
+.ident-reveal:active {
+  transform: scale(0.96);
+}
+
+.ident-reveal span {
+  overflow-wrap: anywhere;
+}
+
+.ident-qual {
+  color: var(--dim);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  margin-left: 4px;
+}
+
+.ident-actions {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.ident-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.ident-form .input {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 14px;
+}
+
+@media (max-width: 720px) {
+  .ident-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ident-line {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+}
+
+/* The card's one-line introduction + the collapsed "how this works". The
+   explanation that used to sit open above the halves now costs one glyph. */
+.ident-intro {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 65ch;
+}
+
+.ident-intro b {
+  color: var(--text);
+}
+
+/* The identity card's disclosure is a word ("How this works"), so it takes the
+   card's own top rule spacing rather than a glyph's negative margin. */
+.ident-intro .inline-help {
+  margin: 2px 0 0;
+}
+
+/* The two halves sit on one grid line at desk width; their headings, name
+   sizes and chips are already identical, so this is the only rule the card
+   needs to keep them from drifting. */
+.ident-half {
+  min-width: 0;
+}
+
+/* The on-demand transmit row: one button plus its own answer, inline with the
+   file-write controls because both live in the same half's action line. It
+   never renders a colour-only state — the sentence is the state.
+
+   The answer sits on **its own line** (`flex-basis: 100%`), never beside the
+   button: when a long confirmation wrapped into the same flex line as the
+   button, the whole action row re-flowed and Send now dropped to a second
+   line — a click that changed the layout it was clicked from. */
+.ident-send {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ident-send .ident-send-msg {
+  flex-basis: 100%;
+  font-size: 12px;
+  line-height: 1.45;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.ident-send .ident-send-msg.ok {
+  color: var(--ok-ink);
+}
+
+.ident-send .ident-send-msg.err {
+  color: var(--err-ink);
+}
+
+/* The write notice sits under the two identity cards. */
+.ident-outcome {
+  margin-top: 16px;
+}

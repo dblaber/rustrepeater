@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>rustrepeater</title>
+    <meta name="description" content="rustrepeater — live view of a Meshtastic / MeshCore repeater: RX/TX, slots, neighbours and config." />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- Installed as an app: the title bar and browser chrome follow the
+         operator's theme, and the notch area is paintable (`viewport-fit=cover`,
+         the sheet and tab bar pad themselves by `env(safe-area-inset-*)`). The
+         manifest is what Chrome, Edge and Samsung read; these tags are what
+         Safari's install path reads.
+
+         Two `theme-color` metas, media-tagged: the browser picks one before the
+         bundle runs, so a light machine does not paint a dark bar over a light
+         page for one frame. `theme.ts` moves the untagged one when the operator
+         overrides the OS choice (`setTheme`), because a media-tagged meta can
+         never be changed by script. The dark value is also the manifest's; a
+         PWA has exactly one splash colour and the light preference cannot move
+         it without a second manifest. -->
+    <meta name="theme-color" content="#16110D" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F5EFE6" media="(prefers-color-scheme: light)" />
+    <meta name="application-name" content="rustrepeater" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="rustrepeater" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="format-detection" content="telephone=no" />
+    <!-- The theme, before first paint — and before the first pixel, which is
+         why it is a blocking classic script in `<head>` and not part of the
+         module bundle (a module is deferred, and a deferred paint is the flash
+         this exists to prevent).
+
+         It is a file and not an inline block for one reason: `script-src
+         'self'` in the CSP is the half of the dashboard's policy that matters,
+         and admitting an inline script would need a `sha256-` hash that has to
+         be recomputed whenever a byte of this changes — a hash that fails
+         closed to a dark flash. A file needs no allowance at all.
+         `/theme-init.js` is public (Vite copies `public/` verbatim) and the
+         daemon serves it `no-cache` like every fixed-name shell file. -->
+    <script src="/theme-init.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

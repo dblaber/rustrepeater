@@ -1,0 +1,24 @@
+[Unit]
+Description=rustrepeater LoRa repeater
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rustrepeater run /etc/rustrepeater/config.toml
+Restart=on-failure
+RestartSec=5
+User=rustrepeater
+# Realtime scheduling helps the 1 ms DIO1 poll loop on loaded hosts.
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=10
+
+# SIGTERM is the daemon's cooperative stop: the scan loop leaves at the top of its
+# next iteration, writes [state] path, and — with [mqtt] enabled — publishes the
+# retained `online:false, reason:"clean"` before it disconnects. That measured
+# 305 ms on the bench, so 15 s is generous headroom for a slow host; without it
+# systemd's 90 s default would only make a wedged run slower to kill.
+# Send SIGTERM again (systemctl kill) to leave immediately without the flush.
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

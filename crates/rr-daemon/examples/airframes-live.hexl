@@ -1,0 +1,98 @@
+# rustrepeater LIVE-capture regression script — hand-curated, never generated.
+# `airframes.hexl` is `gen-frames` output; these frames were heard on air by
+# `monitor` with `[capture]` enabled, which is the only way to get frames the
+# generator cannot make: another node's advert, and another repeater's copy.
+#
+# Captured 2026-11-25 on the MeshCore net at 910.525 MHz SF7/BW62.5 (slot
+# `meshcore-us`), by:
+#   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.local.scan.toml
+# Replay with any config that has a `meshcore-us` slot:
+#   cargo run -p rr-daemon -- replay crates/rr-daemon/examples/config.scan.toml \
+#       crates/rr-daemon/examples/airframes-live.hexl
+mode = monitor
+
+slot = meshcore-us
+
+# A MeshCore advert carries its identity *before* the data:
+#   pub_key(32) | timestamp(4 LE) | Ed25519 signature(64) | app_data(<=32)
+# so the node id is the public-key prefix (b40142), and the name and position
+# come off the tail. Signature is not verified: these are claims, not proofs.
+expect adv repeater
+expect node=b40142
+expect Corruptedstack Rep
+expect lat=Some(40779370)
+mc 1200b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3501a94066b71378c2626728e501285673e8f62b8bb91c24f4f600481d96b0616c29584db55657a76c6a7fb113c771a9512430822d8e1a2540a1178292d6cc0946f26eddb0c926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
+
+# The same node's next advert, two hours later (07:54Z then 09:54Z — MeshCore
+# re-advertises on a timer), with a new signature and route byte. Still nothing
+# encrypted: an advert is how a node announces itself in the clear.
+expect adv repeater
+expect node=b40142
+mc 1100b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
+
+# THE one worth keeping: the frame above as *another repeater* forwarded it.
+# Byte for byte: header `11` unchanged, path_len `00` -> `01`, and `35` — the
+# hash of a second repeater, one the operator calls "Deadc0de" — inserted as the
+# flood-path entry, appended to a path that was empty, which is why it lands at
+# byte 2. Everything from byte 3 on is identical, timestamp included: the payload
+# is copied verbatim (fact 20).
+# Our dedup keys on type+payload only, so this reads as a duplicate of the frame
+# we already heard and nothing goes on air. That is also exactly why a MeshCore
+# client never sees a repeater's copy of its own text.
+expect dup
+expect-not adv
+mc 110135b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
+
+# A group text *and both repeaters' copies of it*, heard seconds apart by
+# `rmesh mc-listen --raw` on the same slot (2026-11-25 10:41Z). Payload type
+# and bytes are identical in all three — only `path_len` and the one path entry
+# differ — so all three have the same packet hash (type+payload, Packet.cpp
+# `calculatePacketHash`). The two path bytes identify two DIFFERENT repeaters on
+# this net: `b4` is node b40142 (the advert above, "Corruptedstack Rep") and
+# `35` is a second repeater the operator names "Deadc0de".
+# Neither is `a7`, which is the hash this bench arms.
+#
+# The operator's own app showed ONE bubble with a repeat count of 2 for exactly
+# this text, which is the client-side half of the same fact: MeshCore's
+# `wasSeen` gate keys on the same type+payload hash we do, so a repeater's copy
+# is counted, never re-displayed. `config.scan.toml` does not arm the `dmb`
+# group secret, so these frames must decode as nothing — a bare GRP_TXT line.
+expect GRP_TXT
+expect-not dec
+mc 15004dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d
+expect dup
+expect-not dec
+mc 1501b44dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d
+expect dup
+expect-not dec
+mc 1501354dbb5b2b3d87b6c3e0a20e3b55135c26537f558cfba3446769b05c4151bcda7f467e3f3baac1792317ab7376e3d927c6b6614d
+
+# OUR OWN advert, and both repeaters' copies of it — captured 2026-11-25 12:28Z,
+# 30 s after the daemon put it on air (`[mc_advertise]`, node 7d1b09).
+#
+# The first frame is the one THIS BENCH transmitted, reconstructed by dropping the
+# stamp byte from the copies; that is sound, because they carry everything from
+# byte 3 on verbatim, including our timestamp and signature.
+#
+# This is the fixture that answers "did our MeshCore TX reach anybody at all",
+# which no amount of local testing can: `Mesh::onRecvPacket` verifies an advert's
+# Ed25519 signature before it stores OR forwards it (fact 23), so a repeater that
+# copied our advert received us and accepted our identity as valid. The engine
+# says so on the air as `mc tx-witness ADVERT hops=1 path=b4 — repeated on by b4`.
+expect ADVERT
+expect adv repeater
+expect node=7d1b09
+expect rustrepeater bench
+mc 11007d1b09d096b43afde458227fc67c2307b0c29121aa7d1c17c4d67c473efe461d746a076b683280c384a446f2b9c2f316215ec458ff4d43c69772226f41700f0804ccc39d0590dc13ac699822784094dbfd697bf64988f3dba6a767b5c4bf593564badb02827275737472657065617465722062656e6368
+
+# Corruptedstack Rep's copy: `path_len` 00 -> 01, path entry `b4` = its own node
+# id (b40142), payload untouched. A duplicate to us by construction (fact 20).
+expect dup
+expect-not adv
+mc 1101b47d1b09d096b43afde458227fc67c2307b0c29121aa7d1c17c4d67c473efe461d746a076b683280c384a446f2b9c2f316215ec458ff4d43c69772226f41700f0804ccc39d0590dc13ac699822784094dbfd697bf64988f3dba6a767b5c4bf593564badb02827275737472657065617465722062656e6368
+
+# Deadc0de's copy of the same advert, stamped `35`, seconds later: two independent
+# nodes received a frame this bench transmitted.
+expect dup
+expect-not adv
+mc 1101357d1b09d096b43afde458227fc67c2307b0c29121aa7d1c17c4d67c473efe461d746a076b683280c384a446f2b9c2f316215ec458ff4d43c69772226f41700f0804ccc39d0590dc13ac699822784094dbfd697bf64988f3dba6a767b5c4bf593564badb02827275737472657065617465722062656e6368

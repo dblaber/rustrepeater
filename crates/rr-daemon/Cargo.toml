@@ -1,0 +1,45 @@
+[package]
+name = "rr-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "rustrepeater Phase-1 repeater daemon: single radio, Meshtastic LongFast relay"
+
+build = "build.rs"
+
+[[bin]]
+name = "rustrepeater"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+# Only for the stop-signal handler (signals.rs): std cannot take SIGTERM, and a
+# supervisor's stop is a signal. Already in the tree through tokio.
+libc = "0.2"
+# The admin password's hash (`auth.rs`, `passwd.rs`): Argon2id, the memory-hard
+# KDF, because the file holds the hash and a fast hash of a human password is a
+# catalogue away from the password. Pulled in by nothing else in the tree.
+argon2 = "0.5"
+rustmesh-ch341.workspace = true
+rustmesh-sx1262.workspace = true
+rustmesh-airtime.workspace = true
+rustmesh-meshtastic.workspace = true
+rustmesh-meshcore.workspace = true
+rustmesh-radio.workspace = true
+rustmesh-sim.workspace = true
+rustmesh-spidev.workspace = true
+base64.workspace = true
+rand_core.workspace = true
+axum = { version = "0.8.9", features = ["ws"] }
+tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time", "macros"] }
+futures-util = "0.3.34"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+toml_edit = "0.22"
+similar = "2"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }

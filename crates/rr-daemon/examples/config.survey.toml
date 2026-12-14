@@ -1,0 +1,43 @@
+# Survey template (`[survey]`): a passive scan of the whole US band across
+# the SF/BW shapes the presets use, to find what airs exist here. This run
+# transmits nothing — the relay queue is disabled and `POST /api/send`
+# answers `409 code=survey` — and `GET /api/scan` answers one row per
+# (frequency, SF, bandwidth, airframe) combination visited, with the
+# honesty note that zero hits means "this run sampled it and heard
+# nothing", never proof a frequency is empty (docs/web-api.md, *Survey run*).
+#
+# The design is fact 44's measured physics: cross-combo CAD is blind (chirp
+# slope BW/2^SF never collides across the grid), so every combo is probed
+# itself; detPeak sf+16 is the measured false-alarm lever (14.4% → 2.4% at
+# SF11/250); a GetRssiInst energy pass (~67 ms per frequency, ~7 s for the
+# whole band) orders targets loud-first as a hint; and `baseline_hz` rows
+# measure the per-combo false-alarm floor live. Bounded with `--seconds`;
+# stop it with `rmesh ctl shutdown`.
+[device]
+name = "rustrepeater-survey"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+# A slot table is still required (the file has to validate as a daemon
+# config), but the survey loop ignores it: the grid below is the plan.
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[survey]
+band = [902_000_000, 928_000_000]
+step_khz = 250
+sfs = [7, 9, 11]
+bws = [62, 125, 250]
+symbols = 2
+baseline_hz = 920_000_000
+decode_ms = 3000
+
+[server]
+port = 7789

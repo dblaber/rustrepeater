@@ -1,0 +1,528 @@
+/**
+ * The channel-condition panel (`/metrics`) and its compact twin on the overview.
+ *
+ * Everything here is prefixed `.noise-` on purpose: the shared stylesheet's
+ * single-word classes are global, and this page needs a bucket for "this bar is
+ * empty" — which is exactly the trap `.empty` fell into (the padded "nothing
+ * here" *block*, 88 px of box around a 3 px bar). Empty bars are `.noise-b.no`
+ * and empty gap rows are `.noise-gap.no`, both page-local.
+ */
+
+.noise-panel {
+  display: grid;
+  gap: 16px;
+}
+
+/* One slot's three blocks. The border groups them; there is no shadow. */
+.noise-slot {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.noise-slot-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.noise-slot-name {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.noise-slot-head .hist-label {
+  margin-left: auto;
+}
+
+/* Three blocks side by side, stacked when the column is too narrow for three. */
+.noise-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 16px;
+  min-width: 0;
+}
+
+.noise-block {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  min-width: 0;
+}
+
+.noise-block-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.noise-block-head h3 {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+/* The headline number, and the sentence that says what kind of number it is.
+   A floor with no qualifier is the lie this panel exists to avoid. */
+.noise-readout {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.noise-big {
+  font-family: var(--mono);
+  font-size: 22px;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.noise-big.unset {
+  color: var(--muted);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.noise-sub {
+  color: var(--muted);
+  font-size: 12px;
+  max-width: 65ch;
+}
+
+/* A value the daemon did not measure. It is never 0, and never a bar. */
+.noise-na {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.noise-lines {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  min-width: 0;
+}
+
+.noise-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.noise-line dt {
+  color: var(--dim);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-weight: 600;
+  flex: 0 0 84px;
+}
+
+.noise-line dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.noise-line dd .n {
+  font-size: 12px;
+}
+
+/* CAD false-alarm accounting: three numbers in columns — a card's numbers live
+   in columns, not a run-on — each with its qualifier on hover and the
+   denominator rule in the legend under them. The hairline on the left of every
+   cell draws the group apart from the probe fractions above it. */
+.noise-false {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.noise-false-cols {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.noise-false-c {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+  padding-left: 8px;
+  color: var(--dim);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-weight: 600;
+  cursor: help;
+}
+
+.noise-false-c b {
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* A value the daemon did not send: an em dash in the dim, never a 0. */
+.noise-false-c b.na {
+  color: var(--dim);
+  font-weight: 500;
+}
+
+/* Floor histogram: the same 16-bucket / 4 dB / −124 dBm grid the packet-RSSI
+   histogram uses, so both can sit on one axis without a second scale. */
+.noise-hist-wrap {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.noise-hist {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 44px;
+}
+
+.noise-b {
+  flex: 1;
+  min-width: 0;
+  min-height: 3px;
+  background: var(--teal);
+  border-radius: 3px 3px 2px 2px;
+}
+
+.noise-b.no {
+  background: var(--surface-3);
+}
+
+/* Ticks for the thermal floor and the measured floor, because an axis with no
+   marks is a shape. They are drawn only when the value is inside the axis. */
+.noise-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1px dashed var(--border-strong);
+  pointer-events: none;
+}
+
+.noise-tick.floor {
+  border-left-style: solid;
+  border-left-color: var(--teal);
+  opacity: 0.6;
+}
+
+.noise-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
+.noise-legend {
+  color: var(--dim);
+  font-size: 11px;
+  max-width: 65ch;
+}
+
+/* Gap distribution: the buckets are words, so the bars are horizontal and each
+   carries its own count. A column chart cannot label itself with "5-10 s". */
+.noise-gaps {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.noise-gap {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.noise-gap-label {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.noise-gap-track {
+  height: 10px;
+  border-radius: 3px;
+  background: var(--surface-3);
+  min-width: 0;
+}
+
+.noise-gap-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--teal);
+}
+
+.noise-gap.no .noise-gap-track {
+  background: var(--surface-2);
+}
+
+.noise-gap.no .noise-gap-fill {
+  background: transparent;
+}
+
+.noise-gap-n {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: right;
+}
+
+/* Caveats are part of the data, not a footnote to it — but they are the
+   daemon's sentences, and this panel's rule is numbers on the page, prose in
+   a disclosure. Each block collapses its own, verbatim, under a one-line
+   summary carrying the count. */
+.noise-caveats {
+  border-left: 2px solid var(--border);
+  padding-left: 10px;
+  min-width: 0;
+}
+
+.noise-caveats > summary {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  color: var(--dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.noise-caveats > summary::-webkit-details-marker { display: none; }
+.noise-caveats > summary::before {
+  content: "+";
+  font-family: var(--mono);
+  margin-right: 8px;
+  color: var(--muted);
+}
+.noise-caveats[open] > summary::before { content: "\2212"; }
+.noise-caveats > summary:hover { color: var(--text); }
+
+.noise-caveat {
+  display: flex;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  max-width: 65ch;
+}
+
+.noise-caveats > p {
+  margin: 4px 0 0;
+}
+
+/* The block's explanation disclosure sits under the numbers it explains, with
+   the same collapsed shape as the caveats. */
+.noise-about {
+  border-top: 1px solid var(--border);
+}
+
+.noise-caveat svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--dim);
+}
+
+/* ------------------------------------------------------------------ brief --- */
+
+/* The overview's compact floor/cadence lines. Two lines of small type, and the
+   only thing on it that the daemon did not answer is the word "not measured". */
+/* The overview's brief is a real table: one row per slot, columns a reader can
+   scan down. A run-on list of four facts per slot is what made the card feel
+   like loose whitespace — the same numbers in columns read in a third the
+   height, and a row's spark sits on the same baseline as its floor. */
+.noise-brief {
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  min-width: 0;
+}
+
+.noise-brief-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* The window label takes the middle and pushes the button to the right edge,
+   so the button is flush right on every narrow/wide state. */
+.nbh-window { margin-right: auto; }
+.noise-see { flex: none; }
+
+.nb-table {
+  width: 100%;
+  min-width: 0;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+
+/* Fixed layout, six columns, numbers flush right: the header label and the
+   value it names sit in the same column box by construction, which an
+   auto-layout table gets wrong the moment one header is a word and one is a
+   number. The slot keeps the widest column, the spark is flush to the card's
+   right edge so it reads as the row's end and not as a stray mark. */
+.nb-table th:nth-child(1) { width: 27%; }
+.nb-table th:nth-child(2) { width: 15%; }
+.nb-table th:nth-child(3) { width: 12%; }
+.nb-table th:nth-child(4) { width: 12%; }
+.nb-table th:nth-child(5) { width: 17%; }
+.nb-table th:nth-child(6) { width: 17%; }
+
+.nb-table th,
+.nb-table td {
+  padding: 7px 14px 7px 0;
+  text-align: left;
+  vertical-align: baseline;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nb-table td:last-child,
+.nb-table th:last-child { padding-right: 0; }
+
+/* Numeric columns read as a column: right-aligned head and value together. */
+.nb-table th:nth-child(n + 2),
+.nb-table td:nth-child(n + 2) { text-align: right; }
+
+.nb-table thead th {
+  padding-top: 0;
+  padding-bottom: 5px;
+  color: var(--dim);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--border);
+}
+
+.nb-table tbody tr + tr th,
+.nb-table tbody tr + tr td { border-top: 1px solid var(--border); }
+
+.nb-table tbody th { font-weight: 400; }
+
+/* The slot and its source badge share a cell: the name on the line, the badge
+   under it, both left-aligned so a reader scans one column. */
+.nb-table .nb-slot {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.nb-table .nb-src {
+  display: inline-block;
+  margin-top: 4px;
+}
+
+/* A value the daemon did not measure is a dash at the dim stroke — never 0. */
+.nb-table .na { color: var(--dim); }
+.nb-table .nb-use-k { color: var(--dim); font-size: 10.5px; }
+.nb-table .nb-none { color: var(--dim); font-size: 11px; }
+
+/* The spark is the last column's content: it fills the cell's width, so it
+   cannot look like a hairline adrift at the card edge. */
+.nb-table td:last-child { padding-top: 4px; padding-bottom: 4px; }
+/* Compact floor sparkline on the overview: the same 4 dB bins the full panel
+   draws, scaled down until they are marks rather than a chart. Empty buckets
+   get the muted track, not a third state. */
+/* Five empty buckets over a 64 px minimum read as a stray tick in the last
+   column; the track fills the cell at any width so it reads as the row's end. */
+.nb-table .noise-brief-spark {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 18px;
+  width: 100%;
+  min-width: 0;
+}
+.noise-brief-spark.na {
+  font-size: 11px;
+  color: var(--muted);
+  align-items: center;
+}
+.noise-spark-b {
+  flex: 1 1 0;
+  min-width: 2px;
+  background: var(--accent-spark);
+  border-radius: 1px 1px 0 0;
+}
+.noise-spark-b.no {
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+}
+
+/* The brief's "there is more" link: one quiet line under the rows, aligned to
+   the card edge so it reads as a footer and not as a third control. */
+.noise-brief-see {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+/* Inline disclosures that carry a *word*, not a floating "?" glyph. The glyph
+   sat on its own line under the numbers and read as a stray square; a sentence
+   is a 44 px row a reader can hit. */
+.inline-help {
+  margin: 4px 0 0;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.inline-help > summary {
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  color: var(--dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.inline-help > summary::-webkit-details-marker { display: none; }
+.inline-help > summary::before {
+  content: "+";
+  font-family: var(--mono);
+  margin-right: 8px;
+  color: var(--muted);
+}
+.inline-help[open] > summary::before { content: "\2212"; }
+.inline-help > summary:hover { color: var(--text); }
+.inline-help > .n { margin: 6px 0 0; max-width: 65ch; }

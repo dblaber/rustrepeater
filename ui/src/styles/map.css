@@ -1,0 +1,371 @@
+/* The map: OpenStreetMap tiles under SVG markers, with a side panel instead of a
+ * Leaflet popup — a popup pastes its content in as HTML, and a node's name is
+ * sender-supplied text (fact 19). Nothing a node chose to call itself reaches
+ * `innerHTML` on this page.
+ *
+ * The map is a fixed-height band inside the same shell as every other page: a
+ * Leaflet pane that fills the document would eat the mouse wheel over the whole
+ * dashboard. */
+
+.mp-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1180px) {
+  .mp-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.mp-card {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mp-notice {
+  margin-bottom: 14px;
+}
+
+/* ------------------------------------------------------------------ the bar --- */
+
+.mp-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: end;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.mp-field {
+  min-width: 200px;
+}
+
+.mp-btn {
+  min-height: 44px;
+}
+
+.mp-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.mp-toggle input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--teal);
+}
+
+/* The legend says what a marker means. Colour is the airframe; **direct versus a
+ * repeater's copy** is the filled ring versus the hollow dashed one, so the
+ * distinction survives greyscale like everything else here. */
+.mp-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.mp-key {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  vertical-align: -1px;
+}
+
+.mp-key-direct {
+  color: var(--teal);
+  background: currentColor;
+}
+
+.mp-key-relay {
+  color: var(--teal);
+  background: transparent;
+  border-style: dashed;
+}
+
+.mp-key-mc {
+  color: var(--map-mc);
+  background: currentColor;
+}
+
+/* ------------------------------------------------------------------ the pane --- */
+
+/* Leaflet needs a sized box, and the page needs one that does not move when the
+ * tiles arrive. */
+.mp-map {
+  height: min(62vh, 620px);
+  min-height: 380px;
+  background: var(--surface-2);
+  outline: 1px solid var(--border);
+  outline-offset: -1px;
+}
+
+.mp-map.leaflet-container {
+  font: inherit;
+  color: var(--text);
+}
+
+/* The tiles are somebody else's artwork; their attribution stays legible on a
+ * dark surface without restyling their controls wholesale. */
+.mp-map .leaflet-control-attribution {
+  background: var(--chrome-bg);
+  color: var(--dim);
+}
+
+.mp-map .leaflet-control-attribution a {
+  color: var(--muted);
+}
+
+.mp-map .leaflet-bar a {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.mp-map .leaflet-tooltip.mp-tip {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  box-shadow: none;
+  font-size: 12px;
+  max-width: 34ch;
+  overflow-wrap: anywhere;
+}
+
+.mp-map .leaflet-tooltip.mp-tip::before {
+  display: none;
+}
+
+.mp-note {
+  padding: 0 14px 14px;
+}
+
+/* -------------------------------------------------------------- side panel --- */
+
+.mp-side {
+  display: grid;
+  gap: 0;
+}
+
+.mp-side-h {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+
+.mp-sub {
+  display: block;
+  font-size: 12px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.mp-place-head {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.mp-place-head > div {
+  min-width: 0;
+}
+
+.mp-close {
+  margin-left: auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mp-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 14px 0 0;
+  font-size: 13px;
+}
+
+.mp-facts dt {
+  color: var(--dim);
+}
+
+.mp-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.mp-facts .mono {
+  font-family: var(--mono, ui-monospace, monospace);
+}
+
+.mp-facts .badge {
+  margin-left: 6px;
+}
+
+.mp-place .mp-btn {
+  width: 100%;
+  justify-content: center;
+  margin-top: 8px;
+}
+
+/* The rows this page cannot draw, listed rather than invented. */
+.mp-unplaced {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  margin-top: 14px;
+}
+
+.mp-unplaced ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.mp-unplaced-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: transform 120ms ease-out;
+}
+
+.mp-unplaced-row:active {
+  transform: scale(0.96);
+}
+
+.mp-unplaced-row .mp-sub {
+  display: inline;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------- touch, narrow --- */
+
+/* Leaflet draws its own zoom buttons 30 px square, and on a phone they are the
+ * only way to zoom. The design system's target is 44 px; the control bar is
+ * somebody else's markup, so the floor is applied here rather than in
+ * styles.css, where it would have no selector to reach. */
+@media (pointer: coarse) {
+  .mp-map .leaflet-bar a {
+    width: 44px;
+    height: 44px;
+    line-height: 44px;
+  }
+}
+
+/* The pane measured itself against `vh`, which on a phone includes the URL bar
+ * that is drawn over the page: the bottom of the map, its attribution and the
+ * first row of the side panel went under it. `dvh` is the visible height, and
+ * the line above stays as the fallback for a browser without it. */
+@media (max-width: 760px) {
+  .mp-map {
+    height: min(62vh, 620px);
+    height: min(62dvh, 620px);
+  }
+
+  /* The bar's fields are selects with a sentence of label above them; 200 px
+     was already the floor and a phone has 358, so they simply go one per row. */
+  .mp-field {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  .mp-legend {
+    margin-left: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-unplaced-row {
+    transition: none;
+  }
+}
+
+/* ── the side panel, restacked (2026-12-03) ─────────────────────────────────
+   The dl two-column grid put sentence-length labels in a column narrower than
+   the sentence, so values wrapped into a maze. Each fact is now a stacked pair:
+   a micro label over its value. */
+
+.mp-facts {
+  display: grid;
+  gap: 10px;
+  margin: 14px 0 0;
+  font-size: 13px;
+}
+
+.mp-fact {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+/* 10 px uppercase is the same micro-label the chips and tables use elsewhere;
+   weight, not case alone, marks this as chrome. */
+.mp-k {
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.mp-v {
+  min-width: 0;
+  color: var(--text);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mp-v .mono { font-family: var(--mono); }
+.mp-v .badge { margin-left: 6px; }
+
+.mp-help {
+  margin: 14px 0 0;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+/* Narrower than the map's breakpoint, the panel is not a column any more: the
+   facts go two per row so a phone is not one long scroll. */
+@media (min-width: 420px) and (max-width: 1180px) {
+  .mp-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .mp-layout { grid-template-columns: minmax(0, 1fr); }
+}

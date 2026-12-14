@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="rustrepeater logo">
+  <title>rustrepeater</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A2018"/>
+      <stop offset="1" stop-color="#191209"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFC44B"/>
+      <stop offset="1" stop-color="#FF9A1E"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="29" fill="url(#tile)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="28.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.085" stroke-width="1.5"/>
+    <path d="M 24.99 51.62 A 46 46 0 0 1 103.01 51.62" fill="none" stroke="#F08A52" stroke-width="6.5" stroke-linecap="round" opacity="0.22"/>
+    <path d="M 36.01 58.51 A 33 33 0 0 1 91.99 58.51" fill="none" stroke="#F08A52" stroke-width="7" stroke-linecap="round" opacity="0.52"/>
+    <path d="M 47.04 65.40 A 20 20 0 0 1 80.96 65.40" fill="none" stroke="#F08A52" stroke-width="7.5" stroke-linecap="round" opacity="0.96"/>
+  <circle cx="64" cy="76" r="12" fill="#FFB52E" opacity="0.18"/>
+  <circle cx="64" cy="76" r="6.5" fill="url(#amber)"/>
+</svg>

@@ -1,0 +1,476 @@
+import { useState } from "react";
+import { ShieldCheck, ShieldAlert, Lock, RefreshCw, Save, FileText, ChevronDown, ChevronUp } from "lucide-react";
+import { get, post, ApiError, type ChannelRow, type McAdvertiseView, type NodeInfoView, type PositionFileView, type ReloadAnswer } from "../api";
+import { useAuth } from "../context/AuthContext";
+import { usePoll } from "../hooks/usePoll";
+import { useRoute } from "../router";
+import { MqttPanel } from "./MqttPanel";
+import { McRelayToggle } from "./McRelayToggle";
+import { PageTitle } from "./PageTitle";
+import { WriteOutcome, writeOutcome, type WriteOutcomeProps } from "./WriteOutcome";
+import { freqMHz, msTrim } from "../format";
+import "../styles/config.css";
+import { RunControls } from "./RunControls";
+import { PasswordCard } from "./PasswordCard";
+
+interface EffectivePlan {
+  device: { name?: string; node_id?: string | null };
+  radios: string[];
+  fabric: boolean;
+  monitor_only: boolean;
+  scan: string;
+  role: string;
+  backoff_ms: number | null;
+  lbt: boolean;
+  lbt_force_ms: number;
+  rx_timeout_s: number;
+  duty: { window_s: number; budget_pct: number };
+  coverage: { cycle_ms: number; frame_bytes: number };
+  cad: { symbols: number[]; cycle_ms: number; shortest_preamble_ms: number; fits: boolean; report: string };
+  slots: Array<{
+    name: string; protocol: string; freq_hz: number; sf: number; bw_khz: number; cr: number;
+    ldro: string; sync_word: number; preamble: number; dwell_ms: number;
+    airtime_128b_ms: number; window_ms: number; coverage_pct: number; duty_pct: number;
+  }>;
+  /** The shared row type, not a local copy: `hash` is null exactly when the key
+   * does not decode, and a page that re-declared the shape would print "null". */
+  channels: ChannelRow[];
+  mc_relay: {
+    enabled: boolean;
+    same_slot: boolean;
+    contention: boolean;
+    max_hops: number;
+    path_hash: string | null;
+    /** Gap 11: the scopes this node will forward, as hex pairs. Empty is a
+     * real answer — no scoped flood is relayed — so it prints "none". */
+    transport_codes: string[];
+  };
+  /** The shared view types, not local copies — same reason as `channels` above,
+   * and the reason the three cadences below can name the values the picker on
+   * Overview writes: `interval_min_s`/`max_s`/`default_s` and the stationary
+   * `interval_floor_s` are on them, and a local shape would drop them. */
+  mc_advertise: McAdvertiseView;
+  nodeinfo?: NodeInfoView | null;
+  position?: PositionFileView | null;
+  bridge: { enabled: boolean; mt_shift: boolean; mt_require_channel: boolean; mc_shift: boolean };
+  state_path: string;
+  server_port: number | null;
+  web_listen: string | null;
+  authenticated: boolean;
+}
+
+interface ConfigData {
+  source: string | null;
+  matches_running: boolean;
+  redacted: string[];
+  config: ConfigDoc;
+  effective: EffectivePlan;
+}
+
+interface ValidateOk { valid: boolean; warnings: string[]; effective?: EffectivePlan }
+/** `POST /api/config/apply`. `changed` is the file's own before-and-after: a
+ * candidate pasted back exactly as it stands writes nothing (`written: null`) and
+ * reloads nothing, which is the only way a no-op does not cost a radio gap. */
+interface ApplyOk extends ReloadAnswer {
+  changed: boolean;
+  written: string | null;
+  backup: string | null;
+  restart_required: boolean;
+  matches_running?: boolean | null;
+  warnings: string[];
+  note: string;
+}
+
+/** The `[web]` credential keys as `/api/config` serves them. The hash and the
+ * cleartext are both redacted to `{redacted: true, len}` (`is_secret` matches
+ * either), while `admin_password_env` arrives in the clear because it names an
+ * environment variable rather than holding one — so which key the file names is
+ * readable here, and that is the whole question `PasswordCard` asks: a write puts
+ * a hash in the file, which outranks the variable at the next start. */
+interface ConfigDoc {
+  web?: {
+    admin_password_hash?: unknown;
+    admin_password_env?: unknown;
+    admin_password?: unknown;
+  };
+  /** The file's own `[mc_relay]` block, as `/api/config` serves it redacted.
+   * Read for the switch's target value; the derived half is `effective`. */
+  mc_relay?: { enabled?: unknown };
+}
+
+function passwordSource(config: ConfigDoc | undefined): string | null {
+  const web = config?.web;
+  if (!web) return null;
+  if (typeof web.admin_password_env === "string" && web.admin_password_env) return "env";
+  if (web.admin_password_hash) return "hash";
+  if (web.admin_password) return "plaintext";
+  return null;
+}
+
+function pct(n: number): string { return `${n.toFixed(1)}%`; }
+
+/**
+ * One collapsible block on the page. The whole header row is the toggle — a
+ * 48 px target — and `aria-expanded` is what carries the state, so a reader on
+ * a screen reader knows what a sighted reader learns from the chevron.
+ *
+ * Two classes rather than inline styles: the sheet's single-word classes are
+ * global and a page's own stylesheet owns its own layout (`styles/config.css`).
+ */
+function Section({ title, open, onToggle, children }: { title: string; open: boolean; onToggle: () => void; children: React.ReactNode }) {
+  return (
+    <div className="card config-section">
+      <button type="button" className="section-toggle" onClick={onToggle} aria-expanded={open}>
+        <span className="section-name">{title}</span>
+        {open ? <ChevronUp size={15} color="var(--dim)" /> : <ChevronDown size={15} color="var(--dim)" />}
+      </button>
+      {open ? <div className="section-body">{children}</div> : null}
+    </div>
+  );
+}
+
+/** One config fact: a fixed label column so thirteen rows line up with each
+ * other, and the value starting on the same x. `space-between` put every value
+ * on the card's right edge, half a page from the label it belongs to. */
+function Row({ k, v, mono }: { k: string; v: React.ReactNode; mono?: boolean }) {
+  return (
+    <div className="cfg-row">
+      <span className="cfg-k">{k}</span>
+      <span className={mono ? "cfg-v mono" : "cfg-v"}>{v}</span>
+    </div>
+  );
+}
+
+export function ConfigPage() {
+  const credential = useAuth().version();
+  const { navigate } = useRoute();
+  const { data, error, loading, refresh } = usePoll<ConfigData>(() => get<ConfigData>("/api/config"), 5000, [credential]);
+  const [editor, setEditor] = useState("");
+  /** The editor's one answer, in the shape every write on this app answers:
+   * title, one clause, the paths as chips — and the wait when the daemon parked
+   * its own reload for this write. `null` is "nothing answered yet", the same
+   * convention the other write pages use. */
+  const [result, setResult] = useState<WriteOutcomeProps | null>(null);
+  const [busy, setBusy] = useState<"validate" | "apply" | null>(null);
+  /** What the operator touches stays open; the set-once facts and the paste box
+   * fold into one Advanced disclosure (operator ask, 2026-12-11). */
+  const [open, setOpen] = useState<Record<string, boolean>>({ plan: true, web: true, slots: true, bus: true, advanced: false });
+  const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
+
+  const runValidate = async () => {
+    if (!editor.trim()) return;
+    setBusy("validate");
+    setResult(null);
+    try {
+      const res = await post<ValidateOk>("/api/config/validate", editor);
+      setResult({ kind: "ok", title: "Valid", line: "the candidate loads", warnings: res.warnings });
+      void refresh();
+    } catch (e) {
+      setResult({ kind: "err", title: "Invalid", line: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const runApply = async () => {
+    if (!editor.trim()) return;
+    setBusy("apply");
+    setResult(null);
+    try {
+      // `apply` posts raw TOML, so a changed write reloads the run unless the
+      // caller adds `?restart=false`; the answer's `restarting` is what the box
+      // waits on, and `writeOutcome` keeps the Restart button for the cases the
+      // daemon did not park one for.
+      const res = await post<ApplyOk>("/api/config/apply", editor);
+      setResult(writeOutcome(res, () => void refresh()));
+      void refresh();
+    } catch (e) {
+      setResult({ kind: "err", title: "Refused", line: e instanceof ApiError ? e.message : (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (error && !data) {
+    return (
+      <div className="card pad">
+        <div className="empty"><div className="big">⚠</div><p>Could not read the running config.</p><p className="n">{error.message}</p></div>
+      </div>
+    );
+  }
+  if (loading && !data) {
+    return <div className="card pad"><div className="empty">Reading the config…</div></div>;
+  }
+
+  const eff = data?.effective;
+  if (!eff) return null;
+  // The switch's target is the **file's** value, not this run's: a write answers
+  // `restart_required`, so `eff.mc_relay.enabled` stays at the armed value until
+  // the next start — which is what the "restart to arm" badge contrasts.
+  const fileMcRelay = data?.source ? data.config?.mc_relay?.enabled === true : false;
+  const relayDetail = `${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${
+    eff.mc_relay.contention ? "on" : "off"
+  } · path ${eff.mc_relay.path_hash ?? "unset"} · scopes ${
+    eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "none"
+  }`;
+
+  return (
+    <>
+      <PageTitle
+        title="Config"
+        summary="The derived plan, plus the file behind it."
+        help={
+          <>
+            <p>
+              The plan is what the radio is actually told; the file below is what it was derived
+              from.
+            </p>
+            <p>
+              Secrets are never served. A pasted config must carry the real keys itself; one that
+              drops a held secret is refused.
+            </p>
+          </>
+        }
+      >
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <span
+            className="badge dim"
+            title={
+              eff.authenticated
+                ? "This listener asks for the admin password, and this page presented one it accepted."
+                : "No credential — anyone who can reach the port can use the API; fine on a loopback bench."
+            }
+          >
+            {eff.authenticated ? <Lock size={12} /> : <ShieldAlert size={12} />}
+            {/* The listener, not this browser: an armed daemon answering this
+                page means the credential it wanted was accepted. The tooltip
+                names which, so a reader cannot mistake the chip for a refusal. */}
+            {eff.authenticated ? "listener keyed" : "open listener"}
+          </span>
+          {eff.fabric ? <span className="badge violet">fabric</span> : null}
+        </div>
+        {/* Ending the run lives on this page, not in the sidebar: the page that
+            owns the config owns the process behind it. The mode switch stays in
+            the sidebar for every page; only the destructive half moved. The
+            card is the component's own chrome (border, surface, full-width
+            buttons), so it is not nested in the head's flex row. */}
+        <RunControls destructive />
+      </PageTitle>
+
+
+      <Section title="Effective plan" open={open.plan} onToggle={() => toggle("plan")}>
+        <Row k="Device" v={`${eff.device.name ?? "—"}${eff.device.node_id ? ` · ${eff.device.node_id}` : ""}`} />
+        <Row k="Scan" v={`${eff.scan} · role ${eff.role}${eff.backoff_ms ? ` · backoff ${eff.backoff_ms} ms` : ""}`} mono />
+        <Row
+          k="Channels"
+          v={
+            <>
+              {eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash ?? "unreadable"}`).join(" · ") : "none"}{" "}
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => navigate("/channels")}
+                title="the Channels page writes the keys behind this row"
+              >
+                edit on Channels
+              </button>
+            </>
+          }
+          mono
+        />
+        <Row
+          k="MeshCore relay"
+          v={
+            <McRelayToggle
+              armed={eff.mc_relay.enabled}
+              file={fileMcRelay}
+              hasFile={!!data?.source}
+              detail={relayDetail}
+              onWritten={refresh}
+            />
+          }
+        />
+        {/* All three scheduled broadcasts in one row, plus where they are
+            actually written. These are the values this section always reports —
+            the plan the run started with — and the cadences are now editable, so
+            a number with no pointer is why the edit was hard to find: the pickers
+            that carry each route's own min/max/default live on the Overview
+            identity and position cards, and a pending write shows up here only
+            after the restart the write answers. */}
+        <Row
+          k="Broadcasts"
+          v={
+            <>
+              {eff.mc_advertise.enabled
+                ? `advert ${eff.mc_advertise.name ?? "?"} every ${eff.mc_advertise.interval_s} s`
+                : "advert off"}{" "}
+              ·{" "}
+              {eff.nodeinfo?.enabled
+                ? `nodeinfo every ${eff.nodeinfo.interval_s} s`
+                : "nodeinfo off"}{" "}
+              ·{" "}
+              {eff.position?.enabled
+                ? `position every ${eff.position.interval_s} s`
+                : "position off"}{" "}
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => navigate("/")}
+                title="the identity and fixed-position cards on Overview write these three tables"
+              >
+                edit on Overview
+              </button>
+            </>
+          }
+          mono
+        />
+      </Section>
+
+      <Section title="Slots" open={open.slots} onToggle={() => toggle("slots")}>
+        {/* The table is the plan as armed; the page that writes it is one click
+            away, the same shape as the Broadcasts row's Overview link. */}
+        <div className="cfg-jump">
+          <button
+            type="button"
+            className="btn sm ghost"
+            onClick={() => navigate("/slots")}
+            title="the Slots page writes the scan plan this table reads"
+          >
+            edit on Slots
+          </button>
+        </div>
+        <div className="table-wrap">
+          <table className="data">
+            <thead>
+              <tr><th>Slot</th><th>Air</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Duty</th></tr>
+            </thead>
+            <tbody>
+              {eff.slots.map((s) => (
+                <tr key={s.name}>
+                  <td className="mono">{s.name}</td>
+                  <td className="mono">
+                    {freqMHz(s.freq_hz)} MHz · SF{s.sf}/{s.bw_khz}k · CR{s.cr} · sw{" "}
+                    {typeof s.sync_word === "string"
+                      ? s.sync_word
+                      : `0x${s.sync_word.toString(16).toUpperCase().padStart(4, "0")}`}
+                  </td>
+                  <td className="mono">{s.dwell_ms} ms</td>
+                  <td className="mono">{s.window_ms} ms</td>
+                  <td className="mono">{pct(s.coverage_pct)}</td>
+                  <td className="mono">{pct(s.duty_pct)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Section>
+
+      <Section title="Message bus" open={open.bus} onToggle={() => toggle("bus")}>
+        <MqttPanel matchesRunning={data.matches_running} onWritten={refresh} />
+      </Section>
+
+      {/* The credential belongs to this page because this page owns `[web]`, and it
+          is the one write on the dashboard that needs no restart: the route swaps
+          the running listener's verifier from its own response. The card writes its
+          own disclosure, so it sits in the section body rather than in a nested
+          `<details>`. */}
+      <Section title="Admin credential" open={open.web} onToggle={() => toggle("web")}>
+        <PasswordCard
+          configured={eff.authenticated}
+          source={passwordSource(data?.config)}
+          onWritten={refresh}
+        />
+      </Section>
+
+      {/* Everything set-once lives here: the paste box, the tuning and model
+          readouts, the state path and the socket row. None of these is the only
+          writer of a control — the relay switch, the credential and the bus all
+          stay above, open — so folding them gates nothing. */}
+      <Section title="Advanced — editor, plan detail, sockets" open={open.advanced} onToggle={() => toggle("advanced")}>
+        <div className="cfg-sub">Candidate editor</div>
+        <p className="n" style={{ marginTop: 0 }}>
+          Paste a candidate config to check or apply it. Apply rewrites the file; the running loop
+          keeps what it armed until restart (the Slots page offers it).
+        </p>
+        <div className="notice" style={{ marginBottom: 12 }}>
+          <FileText size={16} />
+          <span>
+            <b>{data?.source ?? "(no config file)"}</b>
+            {data?.source ? (
+              data.matches_running ? (
+                <> — file matches the running config.</>
+              ) : (
+                <> — <b>file differs from the running config</b> (apply or another process changed it).</>
+              )
+            ) : null}
+            {data && data.redacted.length > 0 ? ` · ${data.redacted.length} redacted field(s): ${data.redacted.join(", ")}` : null}
+          </span>
+        </div>
+
+        <textarea
+          className="textarea"
+          placeholder={"# paste a candidate config here\n[device]\nname = \"bench\"\n\n[radio]\nbackend = \"ch341\"\n\n[slot]\nname = \"longfast\"\nprotocol = \"meshtastic\"\nfreq_hz = 906875000\nbw_khz = 250\nsf = 11\ncr = 5\n"}
+          value={editor}
+          onChange={(e) => setEditor(e.target.value)}
+          spellCheck={false}
+        />
+        <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
+          <button type="button" className="btn" disabled={!editor.trim() || busy !== null} onClick={() => void runValidate()}>
+            {busy === "validate" ? <RefreshCw size={14} className="spin" /> : <ShieldCheck size={14} />}
+            Validate
+          </button>
+          <button type="button" className="btn primary" disabled={!editor.trim() || busy !== null} onClick={() => void runApply()}>
+            {busy === "apply" ? <RefreshCw size={14} className="spin" /> : <Save size={14} />}
+            Apply
+          </button>
+        </div>
+
+        {result ? (
+          <WriteOutcome
+            kind={result.kind}
+            title={result.title}
+            line={result.line}
+            restarting={result.restarting}
+            onApplied={result.onApplied}
+            details={result.details}
+            warnings={result.warnings}
+            wrote={result.wrote}
+            backup={result.backup}
+            className="cfg-outcome"
+          >
+            {result.children}
+          </WriteOutcome>
+        ) : null}
+
+        <details style={{ marginTop: 14 }}>
+          <summary style={{ color: "var(--dim)", cursor: "pointer", fontSize: 12 }}>Show the redacted file as served</summary>
+          <pre className="cfg-pre">
+            {JSON.stringify(data?.config, null, 2)}
+          </pre>
+        </details>
+
+        <div className="cfg-sub">Plan detail</div>
+        <Row k="LBT on TX" v={eff.lbt ? `on (force after ${eff.lbt_force_ms} ms)` : "off"} />
+        <Row k="RX window" v={eff.rx_timeout_s > 0 ? `${eff.rx_timeout_s} s` : "infinite"} mono />
+        <Row k="Duty budget" v={`${eff.duty.budget_pct}% over ${eff.duty.window_s} s`} mono />
+        <Row k="Coverage model" v={`cycle ${eff.coverage.cycle_ms} ms · ${eff.coverage.frame_bytes} B frame`} mono />
+        <Row
+          k="CAD plan"
+          v={
+            eff.cad.fits
+              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${Math.round(eff.cad.cycle_ms)} ms · fits (${msTrim(eff.cad.shortest_preamble_ms)} ms preamble)`
+              : `does not fit: ${eff.cad.report}`
+          }
+          mono
+        />
+        {eff.fabric ? (
+          <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
+        ) : null}
+
+        <div className="cfg-sub">Paths and sockets</div>
+        <Row k="State file" v={eff.state_path} mono />
+        <Row k="Server" v={eff.server_port === null ? `web ${eff.web_listen ?? "disabled"}` : `127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
+      </Section>
+    </>
+  );
+}

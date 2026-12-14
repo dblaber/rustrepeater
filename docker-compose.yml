@@ -1,0 +1,274 @@
+# rustrepeater — compose stack.
+#
+# Two profiles, one image:
+#
+#   docker compose --profile sim   up     # no radio, no RF: dashboard + API only
+#   docker compose --profile radio up     # the MeshToad on the host's USB bus
+#
+# The hardware profile needs a host config dir with a PSK-bearing config in it,
+# and RR_ADMIN_PASSWORD in the environment (or in ./.env, which compose reads
+# automatically). docs/containerization.md walks through both, and says plainly
+# what has and has not been executed on a real host.
+#
+# Why the defaults are what they are:
+#   * The daemon binds the companion socket to 127.0.0.1 in code
+#     (server.rs), so publishing it from a bridge network reaches nothing. It is
+#     not published; reach it with `docker compose exec`.
+#   * `[web] listen` must be 0.0.0.0 *inside* the container for a published port
+#     to work. A non-loopback bind with no credential is allowed and warned about —
+#     a credential over cleartext authenticates without encrypting — but the seed
+#     names `[web] admin_password_env`, and a variable that is absent from the
+#     environment is a startup error. So a container started from the seed always has
+#     a password, and it comes from the environment, never from a file in the
+#     image. That is the API's only credential: the bearer token it used to share
+#     this door with is removed, so the alternative spellings are the same password
+#     in the file — `[web] admin_password_hash` (Argon2id, what `rustrepeater passwd`
+#     and the dashboard's first-run step write) or `[web] admin_password` (cleartext,
+#     warned about). A hash in the file outranks the variable.
+#   * Both profiles publish the dashboard on the host's loopback at 127.0.0.1:8081
+#     by default. 8080 is what the daemon listens on *inside* the container, and
+#     it is a common port on a host that already runs other things — this repo's
+#     own bench has open-webui on 127.0.0.1:8080, so 8080 as a default meant
+#     `up` failed with "port is already allocated" on the machine the docs were
+#     written on. Publishing 0.0.0.0 is one variable away, and it is a real
+#     exposure decision: a password authenticates, it does not encrypt.
+#   * The radio profile grants ONE device node, resolved at create time — see the
+#     block above `devices:` for why that is the narrowest shape that works and
+#     why it is not a udev rule.
+
+name: rustrepeater
+
+x-build: &build
+  context: .
+  dockerfile: Dockerfile
+  # No `image:` here: this compose version (v5.6.0) rejects it —
+  # `services.<name>.build additional properties 'image' not allowed` — and the
+  # service-level `image:` below is what both tags the build and names what the
+  # service runs, which is the same thing with one spelling.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # -------------------------------------------------------------------------
+  # The radio: a CH341/MeshToad (VID:PID 1a86:5512) on the host's USB bus.
+  # -------------------------------------------------------------------------
+  rustrepeater:
+    profiles: ["radio"]
+    build: *build
+    image: rustrepeater:local
+    restart: unless-stopped
+    # The scan loop owns the radio; nothing here needs to write to the rootfs.
+    # Everything the daemon persists — the state file, the seen-cache tail, and
+    # any `[mc_advertise]`/`[nodeinfo]` identity key (which default to *beside*
+    # the state file) — goes in the state volume.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # USB access: exactly one device node, and nothing else.
+    #
+    # A container's device allow-list is a *device cgroup* entry, and such an
+    # entry is (type, major, minor). For a USB device node the minor is
+    # arithmetic on the per-enumeration bus number and device address — measured
+    # on this bench, minor = (busnum - 1) * 128 + (devnum - 1), so 189:265 is
+    # bus 3 address 10 — and both numbers move on every replug and every reboot.
+    # So "this radio, forever" is not a thing a static file can say; what this
+    # file says instead is "the node the adapter answers on right now", resolved
+    # from the stable name the udev rule gives it:
+    #
+    #   sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/
+    #   sudo udevadm control --reload-rules && sudo udevadm trigger
+    #   eval "$(container/radio-node.sh)"        # or put RR_RADIO_NODE in ./.env
+    #   docker compose --profile radio up -d
+    #
+    # The node is granted at its canonical path (/dev/bus/usb/BBB/DDD), not at
+    # /dev/rustrepeater-radio, because that is the path libusb opens: it builds it
+    # from the bus number and device address (os/linux_usbfs.c, get_usbfs_fd:
+    # "/dev/bus/usb/%03u/%03u"). A node present in the container only under its
+    # symlink name is a node libusb enumerates (enumeration comes from sysfs) and
+    # cannot open — verified on this host with the system libusb inside a mount
+    # namespace whose /dev/bus/usb held exactly one node. runc creates the parent
+    # directories for a granted node (libcontainer/rootfs_linux.go,
+    # createDeviceNode -> MkdirAllParentInRoot), so there is no /dev/bus/usb bind
+    # mount here any more.
+    #
+    # Unset RR_RADIO_NODE grants /dev/null, which is not a radio: the daemon
+    # prints "no CH341 adapter matched 0x1a86:0x5512" and exits. That is on
+    # purpose. The previous default here was `device_cgroup_rules: ["c 189:* rmw"]`
+    # plus a bind of /dev/bus/usb, which let this container reach every USB device
+    # on the host — keyboards, FTDI serial ports, storage — and the only thing
+    # narrower it used to offer was a literal /dev/bus/usb/003/007, which breaks
+    # the next time the radio is touched. `privileged: true` also works and is not
+    # the answer. docs/containerization.md#usb has the whole list.
+    #
+    # A replug means re-resolving and re-creating the container:
+    #   eval "$(container/radio-node.sh)" && docker compose --profile radio up -d
+    # A running container keeps the node it was created with; if the adapter is
+    # re-plugged underneath it, the daemon loses the device and the node it holds
+    # is stale. Nothing in this file can fix that from the inside.
+    devices:
+      - "${RR_RADIO_NODE:-/dev/null}"
+    volumes:
+      # The config dir, read-write: the API's config/slots/channels editors
+      # write `<file>.bak` and `<file>.rr-new` *beside* the config, so a
+      # read-only mount turns those endpoints into errors. Mount it `:ro` only
+      # if you accept that (docs/containerization.md#mounts).
+      - ./config:/etc/rustrepeater
+      - rustrepeater-state:/var/lib/rustrepeater
+    ports:
+      # host-loopback-only publish. LAN access: set RR_WEB_BIND=0.0.0.0 (and
+      # read the security notes first), or `ssh -L 8081:127.0.0.1:8081 host`.
+      # The container side is 8080 because that is `[web] listen` in the seed;
+      # the host side is 8081 because 8080 is usually taken on a host that runs
+      # dashboards.
+      - "${RR_WEB_BIND:-127.0.0.1}:${RR_WEB_PORT:-8081}:8080"
+    environment:
+      # Sequence form, not the mapping form the sim service uses: this service
+      # has one variable that must be *passed through* rather than assigned, and
+      # compose does not allow the two spellings in one block.
+      #
+      # Required in substance, passed through in spelling. `[web] admin_password_env =
+      # "RR_ADMIN_PASSWORD"` in the seed means the daemon is the thing that refuses to
+      # run without a password, and it says so in both directions
+      # (`crates/rr-daemon/src/config.rs`, `Web::resolve_admin_secret`):
+      #
+      #   [web] admin_password_env = "RR_ADMIN_PASSWORD" is set but RR_ADMIN_PASSWORD is not in the environment: export the admin password, or drop the key and use admin_password_hash
+      #   [web] admin_password_env = "RR_ADMIN_PASSWORD" resolved to an empty password
+      #
+      # This used to be `${VAR:?…}`, which failed fast — and also broke the OTHER
+      # profile. Compose interpolates every service in the file before it applies
+      # profiles, so a required variable in the radio service makes
+      # `docker compose --profile sim config` fail too (measured on this host with
+      # compose v5.6.0, when the variable this block passed was still the bearer
+      # token: "error while interpolating
+      # services.rustrepeater.environment.[]: required variable RR_WEB_TOKEN is
+      # missing a value"). A lab run on a laptop with no radio should not need a
+      # production password, so the check lives with the rule that needs it. Fail
+      # fast yourself if you want it earlier:
+      #
+      #   : "${RR_ADMIN_PASSWORD:?RR_ADMIN_PASSWORD is required for the radio profile}"
+      #
+      # Put it in ./.env, not in this file.
+      #
+      # A run that keeps its credential in the file instead deletes
+      # `admin_password_env` from the mounted config and writes the hash —
+      # `rustrepeater passwd config/config.toml`, or the dashboard's first-run step,
+      # which posts `POST /api/config/password`. Note the precedence: a hash in the
+      # file outranks this variable, so a password set from the browser survives a
+      # `--force-recreate` that exports RR_ADMIN_PASSWORD. Delete `admin_password_hash`
+      # from the mounted file to hand the credential back to the environment.
+      - RR_ADMIN_PASSWORD
+      # The MQTT broker password, if `[mqtt] password_env` is to have one. Bare
+      # on purpose: the value stays in the host environment / ./.env and never in
+      # this file or the image. Unset is a supported state — the variable wins
+      # only while it is set, so an unset one falls back to a `[mqtt] password`
+      # the config screen stored (said once at startup), and with neither the
+      # publisher refuses rather than connecting anonymously and says so
+      # (`mqtt publisher disabled`) instead of failing the run. Note the
+      # difference between *unset* and *set to empty*: the daemon reads the
+      # variable, so an empty string is an empty password and the broker refuses
+      # it. Check what actually arrived with
+      #   docker compose --profile radio exec rustrepeater \
+      #     sh -c 'test -n "${RR_MQTT_PASSWORD+set}" && echo set || echo unset'
+      # and if that prints `set` with an empty value, remove the variable rather
+      # than setting it to "".
+      - RR_MQTT_PASSWORD
+      # Must match `[server] port` in the mounted config, and it is what
+      # `rmesh ctl --port 7790` below passes. It is exported for the operator's
+      # convenience (`docker compose exec … rmesh ctl --port "$RR_CTL_PORT" …`);
+      # the healthcheck deliberately does NOT read it — see the note there.
+      - RR_CTL_PORT=7790
+    healthcheck:
+      # The daemon's own companion-socket client. It proves the process is up
+      # and its status thread answers; it does NOT prove the radio is hearing
+      # anything (see docs/containerization.md#healthcheck).
+      #
+      # The port is a literal, not $RR_CTL_PORT, and that is load-bearing: the
+      # companion socket is what answers, and with a credential configured the API's
+      # /api/status replies 401 to a probe that carries none (web.rs puts `status`
+      # inside the credential-gated group), so there is no HTTP route a healthcheck
+      # can rely on. A healthcheck
+      # that read the wrong port variable would therefore mark a healthy
+      # container unhealthy forever. Keep this number equal to the `[server]
+      # port` in the mounted config.
+      test: ["CMD-SHELL", "rmesh ctl --port 7790 status > /dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+    # RX-only instead of relaying: replace `run` with `monitor` (the mode the
+    # bench uses for unattended captures).
+    # command: ["monitor", "/etc/rustrepeater/config.toml"]
+
+  # -------------------------------------------------------------------------
+  # No hardware: `backend = "sim"` (rustmesh-sim). This profile opens no radio and
+  # puts nothing on air — rustmesh-sim is an in-process simulated SX1262 and emits no
+  # RF at all; the run banner prints SIMULATED. It is the honest way to drive
+  # the dashboard, the websocket streams and the API on a machine with no
+  # MeshToad attached.
+  # -------------------------------------------------------------------------
+  rustrepeater-sim:
+    profiles: ["sim"]
+    build: *build
+    image: rustrepeater:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # No `devices:`, no device_cgroup_rules, no privileged: a sim run has no
+    # business touching the bus, and it needs none.
+    volumes:
+      # The sim config is baked into the image at /usr/share/rustrepeater, so
+      # this profile needs no host config dir at all. Only the state volume.
+      - rustrepeater-sim-state:/var/lib/rustrepeater
+    ports:
+      # Same host default as the radio profile (8081), different container port
+      # (8081, which is `[web] listen` in config.sim.toml). Running BOTH profiles
+      # at once therefore wants the same host port twice: compose does not notice
+      # at model time (`docker compose --profile radio --profile sim config`
+      # resolves both to 127.0.0.1:8081 — checked), so the refusal comes from
+      # dockerd when the second container is created, and the message is the usual
+      # "port is already allocated" (that half needs a daemon, so it is not
+      # verified here). Move one of them: RR_SIM_PORT=8082.
+      - "${RR_SIM_BIND:-127.0.0.1}:${RR_SIM_PORT:-8081}:8081"
+    command: ["run", "/usr/share/rustrepeater/config.sim.toml"]
+    environment:
+      # The sim profile has a fallback password so `--profile sim up` works out of
+      # the box, and it is published on the host loopback only. The sim seed names
+      # `[web] admin_password_env = "RR_ADMIN_PASSWORD"`, so without a value here the
+      # lab run refuses to start. Override it if you point RR_SIM_BIND anywhere else:
+      # this value is public in this file, and it is a credential — it guards the
+      # dashboard, it does not encrypt it.
+      RR_ADMIN_PASSWORD: ${RR_ADMIN_PASSWORD:-sim-dev-password-not-a-secret}
+      # Deliberately NO RR_MQTT_PASSWORD here, and the sim seed ships `[mqtt]
+      # enabled = false`: a lab run on a laptop must not put frames on the shared
+      # broker under a placeholder node id. The seed explains how to turn it on.
+      # Operator convenience for `rmesh ctl`; the healthcheck below uses the
+      # literal port instead, for the reason given on the radio service.
+      RR_CTL_PORT: "7799"
+    healthcheck:
+      test: ["CMD-SHELL", "rmesh ctl --port 7799 status > /dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+
+volumes:
+  # State file + seen-cache tail + event-log tail, and any identity key the
+  # config asks the daemon to create (0600). Losing it costs the dedup memory
+  # and the cursor the API's `?since=` reads survive a restart by.
+  rustrepeater-state:
+  rustrepeater-sim-state:

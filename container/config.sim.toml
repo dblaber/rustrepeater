@@ -1,0 +1,163 @@
+# LAB PROFILE — backend = "sim" (rustmesh-sim). This run opens NO radio and puts
+# NOTHING on air: rustmesh-sim is an in-process simulated SX1262 on a named in-process
+# medium, selected only by naming it here, and the run banner says SIMULATED. It
+# exists so the dashboard, the websocket streams and the HTTP API can be driven
+# with no hardware attached, and it is what `docker compose --profile sim` runs.
+#
+# This file is under test — `config::tests::every_example_config_loads` parses
+# and validates it, as one of the seeds the image bakes — and it is baked into
+# the image at
+# /usr/share/rustrepeater/config.sim.toml, which is why it needs no host config
+# dir: `docker compose --profile sim up` works with nothing but a state volume.
+
+[device]
+name = "rustrepeater-sim"
+node_id = "0xDEADBEEF"
+
+[radio]
+backend = "sim"
+name = "sim"
+
+[radio.sim]
+medium = "compose-lab"
+node = 0
+speed = 20          # compresses wall clock only; airtime is still computed and gated
+
+# Short airtime on purpose (SF7/500 kHz): the physics are the same as LongFast,
+# so a dwell costs milliseconds instead of four seconds.
+[slot]
+name = "sim-longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 500
+sf = 7
+cr = 5
+preamble = 16
+sync_word = 9396    # 0x24B4 — Meshtastic's sync word (written in decimal, like
+                    # most of the examples; `0x24B4` parses too)
+
+[[slots]]
+name = "sim-meshcore"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+sync_word = 5156    # 0x1424 — MeshCore's. A MeshCore slot on 0x24B4 hears nothing.
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+role = "client"
+backoff_ms = 100
+seen_ttl_s = 600
+rx_timeout_s = 10
+
+# The MeshCore identity broadcast, on. In this profile it costs nothing and shows
+# something real: the advert is signed, scheduled, counted and put on the
+# *simulated* medium (rustmesh-sim emits no RF), so the dashboard's identity card, the
+# `mc advert` log line and `[state]`'s monotonic `last_ts` are all exercised with
+# no antenna. It creates its seed file at 0600 on first run.
+[mc_advertise]
+enabled = true
+
+# Name peers would show. MeshCore requires one and forbids `[] \ : , ? *`.
+name = "rustrepeater-sim"
+
+# Seconds between flood adverts. 169200 = 47 h, MeshCore's own repeater default;
+# the table is explicit here so the seed shows the key. Minimum 60.
+interval_s = 169200
+
+# Under /var/lib/rustrepeater because that is the only writable volume in the
+# container, and it is a PATH, never a key.
+key = "/var/lib/rustrepeater/mc-identity.key"
+
+# Which MeshCore slot carries it; defaults to the first one in the plan.
+slot = "sim-meshcore"
+
+# The Meshtastic identity broadcast, off, for the same structural reason as in
+# config.example.toml: Config::validate refuses `[nodeinfo]` without `[channel]`
+# (a nodeinfo is encrypted like every other Meshtastic frame), `[channel]`
+# requires `psk_b64`, and `every_example_config_loads` refuses any line in
+# container/*.toml starting with "psk" — this file is baked into a
+# redistributable image. A lab run has no business announcing an identity anyway.
+[nodeinfo]
+enabled = false
+
+# `User.long_name` (24 UTF-8 bytes) / `User.short_name` (1–4).
+long_name = "rustrepeater-sim"
+short_name = "SIM"
+
+# Seconds between signed nodeinfos. 10800 = 3 h, firmware's default for this
+# frame; the floor is 3600 because a nodeinfo is what makes us visible, not filler.
+interval_s = 10800
+
+# The slot to send on; defaults to the first Meshtastic slot.
+slot = "sim-longfast"
+
+# A path in the state volume, created 0600 when missing.
+key = "/var/lib/rustrepeater/mt-identity.key"
+
+# The bus is OFF in the lab seed: a lab run on a laptop must not put frames on
+# the shared broker under a placeholder node id, and the compose `sim` profile
+# deliberately passes no broker credential either, so there is nothing to
+# publish with by accident. `GET /api/status`'s `mqtt` block answers
+# `configured: false` with the reason, and the run keeps scanning.
+#
+# To publish from a lab run anyway, flip `enabled = true`, set the broker
+# password on the config screen (or name a variable with `password_env`), and
+# keep the topic roots on their own branch below: a simulated board's frames
+# must not land on the real msh/rustrepeater/NY tree, and its gateway id is the
+# placeholder node_id above (`!deadbeef`), which is a phantom node on anybody's
+# map.
+[mqtt]
+enabled = false
+
+# Cleartext TCP. A TLS scheme (`mqtts://`, `ssl://`, `tls://`) is refused at
+# startup rather than downgraded — this build has no TLS, and there is no `tls`
+# key because there is nothing behind it.
+url = "tcp://mqtt.example.net:1883"
+
+# Broker user: firmware's default MQTT user (`Default.h:78`; its default
+# password is `large4cats`). The seed carries no password — set it on the
+# config screen, or name a variable with `password_env`.
+username = "meshdev"
+
+# 0 = fire and forget, 1 = PUBACK; 2 is refused (no four-way handshake here).
+qos = 1
+
+# Firmware's "Send encrypted packets to MQTT": on (the default), heard Meshtastic
+# frames go up as ciphertext; off, only frames we can decrypt go up, as decoded
+# rows.
+# encryption = true
+
+# Resolves to `[device] node_id` above (0xDEADBEEF) — a lab placeholder, which is
+# exactly why the topic root above is a `-sim` branch.
+# gateway_id = "!deadbeef"
+# Its own branches, for the reason above. The bus is per airframe: Meshtastic's
+# tree carries firmware's envelope shape, MeshCore's carries this project's own
+# JSON rows.
+[mqtt.meshtastic.air]
+topic_root = "msh/rustrepeater/NY-sim"
+
+[mqtt.meshcore.air]
+topic_root = "rustrepeater/meshcore-sim"
+
+
+[server]
+port = 7799
+
+[web]
+# The lab profile has no secrets to protect and is usually pointed at from the
+# host it runs on, so it names a variable rather than shipping a password: unset
+# `RR_ADMIN_PASSWORD` and the daemon refuses to start rather than serve an open
+# dashboard that a `token_env` mistake used to be. Set it, or delete the line to
+# run the sim wide open on a machine you trust.
+listen = "0.0.0.0:8081"
+admin_password_env = "RR_ADMIN_PASSWORD"
+live_capacity = 512
+
+[state]
+path = "/var/lib/rustrepeater/sim.json"

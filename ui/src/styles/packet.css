@@ -1,0 +1,260 @@
+/* The packet viewer dialog (`components/PacketViewerDialog.tsx`).
+   Every class here is `pv-`-prefixed: the shared stylesheet's single-word
+   classes are global, and a local element that borrows one inherits a layout it
+   was never meant to have. */
+
+.pv-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  /* A modal over a long list: the reader should still see that the feed is
+     behind this, and the dialog scrolls inside itself so a wide hex dump never
+     pushes the close button out of reach. */
+  background: var(--scrim);
+  backdrop-filter: blur(6px);
+  padding: 24px 16px;
+  overflow: hidden;
+}
+
+.pv-card {
+  width: min(760px, 100%);
+  max-height: calc(100vh - 48px);
+  /* A phone counts its URL bar in `vh`, so the card measured taller than the
+     screen and its own scroll could never reach the last block. `dvh` is the
+     visible height; the line above stays for a browser without it. */
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 22px 22px;
+}
+
+.pv-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pv-head h2 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: -0.01em;
+}
+
+.pv-head .n {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  /* Body copy stays inside 65 ch everywhere else on this page; a dialog title
+     is one line, and one line of this width never reaches 65 ch anyway. */
+  max-width: 65ch;
+}
+
+.pv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pv-block .section-title {
+  margin: 0;
+}
+
+/* Facts are a definition list in two columns, and the label column is fixed so
+   a long value never pushes the next row's label out of alignment. */
+.pv-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+}
+
+.pv-f {
+  display: grid;
+  grid-template-columns: minmax(120px, 34%) 1fr;
+  gap: 12px;
+  align-items: baseline;
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+
+.pv-f:nth-child(odd) {
+  background: var(--surface-2);
+}
+
+.pv-f-block {
+  align-items: start;
+  padding: 7px 8px;
+}
+
+.pv-k {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.pv-v {
+  margin: 0;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+
+/* A nested list inside a value keeps its own spacing instead of inheriting the
+   row padding of the outer grid. */
+.pv-item {
+  padding: 2px 0;
+}
+
+.pv-item .pv-facts {
+  margin-top: 4px;
+}
+
+.pv-summary {
+  margin: 0;
+  font-size: 14.5px;
+  max-width: 65ch;
+}
+
+.pv-caveats {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--amber-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.pv-caveats li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.pv-caveats svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--amber);
+}
+
+.pv-bytes-label {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.pv-bytes {
+  margin: 0;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.7;
+  /* The dump is the part that can be long: it scrolls inside the card, so a
+     255-byte frame does not make the whole dialog unscrollable. */
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre;
+}
+
+@media (max-width: 640px) {
+  .pv-f {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  /* A phone has 390 px and the dialog had 16 px of gutter plus 22 px of card
+     padding on each side: 132 px of the width was padding before a fact was
+     readable. The label/value rows already stack above. */
+  .pv-gate {
+    padding: 12px 10px;
+  }
+
+  .pv-card {
+    padding: 16px;
+    gap: 14px;
+  }
+}
+
+/* The reading state is a plain line, never a borrow of the shared `.empty`
+   block: that class is padded to a full-page placeholder and has no business
+   being rendered inside a dialog header. */
+.pv-reading {
+  color: var(--muted);
+  font-size: 13px;
+  padding: 12px 0;
+}
+
+/* The bytes are the least-read part of the dialog: a disclosure held behind a
+   summary that carries the frame's byte counts, so the operator opens it on
+   purpose. The summary is a full-width row at least 44 px tall — the same
+   target size as every other interactive on this page. */
+.pv-bytes-details {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.pv-bytes-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 10px;
+  margin: 0 -10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13.5px;
+  list-style: none;
+  transition: filter 0.12s ease;
+}
+
+.pv-bytes-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pv-bytes-summary:hover {
+  filter: brightness(1.25);
+}
+
+.pv-bytes-summary .n {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.pv-bytes-details[open] .pv-bytes-summary {
+  margin-bottom: 6px;
+}
+
+.pv-bytes-summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pv-bytes-details[open] .pv-bytes-summary::before {
+  content: "▾";
+}
+
+.pv-bytes-summary:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+
+.pv-bytes-details .btn.sm {
+  align-self: flex-start;
+}

@@ -1,0 +1,109 @@
+/** Tiny formatting helpers — the dashboard's numbers must read the same way everywhere. */
+
+export function freqMHz(hz: number): string {
+  return (hz / 1e6).toFixed(3);
+}
+
+export function ms(n: number): string {
+  if (n < 1000) return `${n} ms`;
+  if (n < 60_000) return `${(n / 1000).toFixed(2)} s`;
+  return `${(n / 60_000).toFixed(1)} min`;
+}
+
+export function dutyPct(used: number, budget: number): string {
+  if (budget <= 0) return "—";
+  return `${((used / budget) * 100).toFixed(1)}%`;
+}
+
+export function clock(unix: number): string {
+  const d = new Date(unix * 1000);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+export function relative(unix: number, now: number): string {
+  if (!unix) return "—";
+  const s = Math.max(0, now - unix);
+  if (s < 5) return "just now";
+  if (s < 60) return `${s} s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+export function uptime(started: number, now: number): string {
+  const s = Math.max(0, now - started);
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+  const h = Math.floor(s / 3600);
+  return `${h} h ${Math.floor((s % 3600) / 60)} min`;
+}
+
+/**
+ * How long until an absolute Unix deadline, or null when there is no deadline.
+ * A deadline already past reads `due now` rather than a negative countdown: the
+ * schedule is due and the run has not put it on air yet, which is a different
+ * fact from "in −4 s" and the one an operator acts on.
+ */
+export function countdown(target: number | null | undefined, now: number): string | null {
+  if (target === null || target === undefined) return null;
+  const s = target - now;
+  if (s <= 0) return "due now";
+  if (s < 60) return `in ${s} s`;
+  if (s < 3600) return `in ${Math.floor(s / 60)} min`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return m ? `in ${h} h ${m} min` : `in ${h} h`;
+}
+
+/** A schedule's period, in the unit a human reads it in. Both identity schedules
+ * are hours long by the server's own floor, so minutes is already the fine unit. */
+export function period(seconds: number): string {
+  if (seconds < 120) return `${seconds} s`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
+  if (seconds < 172_800) return `${trim(seconds / 3600)} h`;
+  return `${trim(seconds / 86_400)} days`;
+}
+
+/** 1.5 h, not 1.5000000000000002 h — a period is a rounded thing. */
+function trim(n: number): string {
+  return String(Math.round(n * 10) / 10);
+}
+
+/** A millisecond figure the daemon computed as a float (a CAD preamble is
+ * 131.1000010351562 ms in the JSON and 131.1 ms on the page). Same rounding as
+ * `trim`: a duration is a rounded thing, and a raw float reads as a bug. */
+export function msTrim(n: number | null | undefined): string | null {
+  return n == null ? null : String(Math.round(n * 10) / 10);
+}
+
+export function snrDba(snr4: number): string {
+  return `${(snr4 / 4).toFixed(1)} dB`;
+}
+
+export function rssiDba(rssi: number): string {
+  return `${rssi} dBm`;
+}
+
+/**
+ * Format one coordinate the daemon answered in **degrees**, to the resolution of
+ * the `lat_e6` pair the state file carries (1e-6° ≈ 0.11 m). `null` is "this node
+ * has never published a position", and it is shown as an em dash, never as 0.
+ *
+ * The daemon does the unit conversion — Meshtastic's `latitude_i` is deg×1e-7, a
+ * MeshCore advert's `lat` is deg×1e-6 — so no page divides anything here.
+ */
+export function latLon(deg: number | null | undefined): string {
+  if (deg === null || deg === undefined) return "—";
+  return deg.toFixed(5);
+}
+
+/** Parse the daemon's "t=000000.123s" log-line prefix into (ts, rest). */
+export function splitEventLine(line: string): { t: string; rest: string } {
+  const m = /^t=(\d+\.\d+)s(.*)$/.exec(line);
+  if (m) return { t: m[1], rest: m[2] };
+  return { t: "", rest: line };
+}
+
+export function formatNumber(n: number): string {
+  return n.toLocaleString("en-US");
+}

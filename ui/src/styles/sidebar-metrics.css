@@ -1,0 +1,118 @@
+/**
+ * The sidebar's live strip. Prefixed `.side-metrics-` like the noise panel:
+ * the shared stylesheet's single-word classes are global.
+ *
+ * The strip is built to fit a short window: six counters on one wrapped line of
+ * `term value` pairs, three columns per slot, and nothing that needs a scroll to
+ * read. Under 1200 px it is hidden outright — a narrow window has neither the
+ * width nor the vertical room, and every number it printed is on /metrics.
+ */
+
+.side-metrics {
+  display: grid;
+  gap: 6px;
+  padding: 8px 6px 0;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+@media (max-width: 1199px) {
+  .side-metrics { display: none; }
+}
+
+.side-metrics-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.side-metrics-head .hist-label {
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.side-metrics-more {
+  margin-left: auto;
+  background: none;
+  border: none;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.side-metrics-more:hover { color: var(--teal); }
+
+/* One line per counter pair, wrapping as many pairs as the width allows: six
+   rows of term/value was the crowding, six chips on a wrapped line is the same
+   numbers in a third of the height. */
+.side-metrics-counters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.side-counter {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.side-counter-k {
+  color: var(--dim);
+  font-weight: 400;
+  letter-spacing: 0.04em;
+}
+
+.side-counter-v {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.side-metrics-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.side-metrics-table th {
+  text-align: left;
+  font-weight: 400;
+  color: var(--dim);
+  padding: 1px 6px 1px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 84px;
+}
+
+.side-metrics-table td {
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text);
+  padding: 1px 0;
+  white-space: nowrap;
+}
+
+.side-metrics-table td.na { color: var(--dim); }
+
+/* The per-slot rows sit under a hairline: they answer a different question
+   (how the air looks right now) than the counters above (what the run has
+   done), and the split is drawn, not explained. */
+.side-metrics-table {
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+
+.side-metrics-na {
+  color: var(--dim);
+  font-size: 11px;
+  margin: 0;
+  padding: 0 0 0 6px;
+}

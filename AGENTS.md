@@ -1,0 +1,3512 @@
+> **This tree is the application half.** The `rustmesh-*` crates this
+> file names are a separate repository (https://gitlab.com/dblaber/rustmesh.git at `v0.1.0`),
+> so paths like `crates/rustmesh-meshcore/src/` are not here: read them
+> as that repository's files. Everything under `crates/rr-daemon/`,
+> `ui/`, `docs/`, `container/` and `tools/` is this tree.
+
+# AGENTS.md — working notes for AI sessions
+
+Read this first, then PLAN.md (design + roadmap + the verified-hardware
+findings in §1.3). Do not re-derive what is written here; it cost hours.
+
+## Project in one line
+
+Linux LoRa repeater daemon: host-side SX1262 control over CH341 USB radios
+(MeshToad), Meshtastic+MeshCore airframes, multi-slot CAD scheduler, axum
+WebUI + embedded React dashboard.
+
+## Current phase
+
+Operator-requested work in flight lives in [`docs/TODO.md`](docs/TODO.md): read it
+before picking anything up — it records what was asked, what the design has to
+respect, and what is blocked on the operator rather than on us.
+
+Phase 0 (hardware bring-up) **complete** — all `rspike` probes pass on
+the dev host. Phase 1 (single-radio Meshtastic relay daemon): **TX AND RX
+both verified on air 2026-11-22.** Monitor decodes live LongFast frames
+(SNR matches gateway DB); tx-test heard csbo (!40893fb6) on the private
+dmb channel plus an exact-length loopback of its own frame
+(`[PASS] loopback echo`). RX fixes were: `0x00` pad fillers (0xFF kept
+MISO disabled in RX), meshtasticd-exact unaddressed-read framing
+(`[11 00 00]` spacer + exactly `out+read+1` IN bytes — 0x13/0x14 ARE
+implemented; the old "unimplemented/wedge" verdict was our over-clocked
+framing), IRQ clear mask 0x43FF, RSSI = −raw/2. Post-TX wedge is gone.
+**Phase 4's backend is landed (2026-11-27)**: `[web] listen` starts an axum
+REST + websocket API in a second thread (`crates/rr-daemon/src/web/`,
+reference `docs/web-api.md`). The rule it is built around is the one this
+project already lives by: **the scan loop owns the radio** — every read is
+`server::Shared` (the same views `rmesh ctl` reads, via one `server::dispatch`
+shared by both transports), and the only writes are the two parked requests
+(`send`, `shutdown`) plus a config file write that answers `restart_required`
+instead of pretending to retune a live run. Auth is **one shared credential, not**
+JWT and not two secrets (2026-12-09: the bearer token `[web] token` / `token_env` is
+**deleted**, not deprecated — a second door onto the same authority, compared
+byte-for-byte, with no login screen and nothing on the dashboard that could rotate
+it). The one credential is the **admin password**: `[web] admin_password_hash` (an
+Argon2id PHC string), `admin_password_env` (names a variable), or `admin_password`
+(plaintext, which makes `load` tighten the file to `0600`), in that precedence —
+HTTP Basic with user `admin` or empty, `curl -u admin:…`, and
+`?auth=<base64 admin:pw>` on the websocket handshake. **No credential is required**,
+and a listener that holds none answers every request and ignores any credential
+offered to it — refusing one there would claim an authentication the daemon never
+performed. `rustrepeater passwd` prints a hash, and **`POST /api/config/password` is
+the first route that changes a running daemon's own credential**: it requires
+`current` once one exists, writes the hash through the one write path (`.bak`,
+`0600`, `[redacted]` in `new_toml`/`diff`), and hot-swaps the `Verifier` with no
+restart — so `restart_required` is false, and a page signed in with the old password
+is locked out by its own success unless it adopts the new one. A file that still
+carries `token = "…"` refuses to start with serde's field list **plus** a note naming
+both removed keys and their replacement (`config::upgrade_hint`). A credential is
+still *wanted* outside loopback, because `GET /api/config` serves the file (redacted
+by key-name substring, and `apply` refuses `409 secret_loss` because that redacted
+document cannot be round-tripped) — but `Config::validate` now only **warns** at
+startup instead of refusing, because a credential over cleartext
+authenticates without encrypting, so it was never what made a LAN bind safe.
+**A refusal never challenges** (fact 47): `401` carries no `WWW-Authenticate`,
+because a `Basic` challenge makes the browser open its own credentials dialog on
+top of the dashboard's sign-in page — the operator was asked twice for one
+password — and the schemes are named in `x-auth-methods` and the body's
+`auth_methods` instead, which is what a script reads.
+`LogEvent.seq` is a monotonic cursor that survives a restart (`Shared::restore_log`
+restores the tail *and* the counter), which is what `/api/packets?since=` and the
+WS `lag` frame depend on; the WS subscribes **before** reading the backlog so a
+client sees each event exactly once. `/openapi.json` is hand-written and *checked*
+(a test asserts the document's path/method set equals `web::ROUTES` and that each
+entry answers). RSSI/SNR are a passive per-slot view (last/min/max + a 16-bucket
+histogram; a failed packet-status read is skipped, never stored as 0 dBm) — there
+is no active sweep endpoint, because that would be the HTTP thread doing radio
+work. The SPA landed 2026-11-27 too (`ui/`, embedded by `web/assets.rs` —
+`cargo run -p rr-daemon` serves the dashboard with no extra files): Vite +
+React + TypeScript, hand-rolled CSS, routes `/` `/events` `/snoop` `/metrics` `/nodes` `/tx` `/slots` `/channels` `/config`. **`/api/config/slots` landed on top of
+it** (`web/slots_api.rs`): GET answers the scan plan as editable per-slot drafts
+with what each derives to (dwell, airtime, RX window, coverage — the same numbers
+the banner prints), POST rebuilds only the `[slot]`/`[[slots]]` region of the file
+from the plan it is given and answers the unified diff, `changed` and
+`restart_required` — and writes nothing, because `apply` owns the `.bak`, the file
+mode and the single write path. A key whose value did not move keeps the file's own text, so
+posting a plan back untouched is a byte-for-byte no-op; a region interleaved with
+another table is refused rather than flattened; and the candidate goes through the
+same `Config::validate` (a MeshCore slot on `0x24B4` is a 400 that still carries
+`new_toml` and the diff, because that is the text the operator has to fix). **The
+base is the file on disk, not `api.running_text`** — `apply` writes the file and
+never reloads the loop, so both handlers re-read the file, diff against it and
+answer `matches_running` the way `GET /api/config` does (`false` = a restart is
+pending); rebuilding from the startup text would put a replaced slot region back
+over the operator's new file. A file that no longer parses falls back to the
+running plan with a one-line `note` naming the error. See *The UI* below.
+
+**The preset menu, the region filter and one-click starting plans landed
+2026-12-02, and the slot route writes.** (1) `rustmesh-meshtastic::presets` holds every
+named modem preset firmware ships, with the frequency derived from firmware's own
+factory-slot arithmetic (`hash(primary channel name) % slots` over
+`spacing + 2*padding + bandwidth`), and MeshCore's table carries a `region` too;
+`GET /api/config/presets` merges both and derives `regions` from the rows, so a
+region with no preset is never offered. **Region is view state only** — it is
+never written into a draft or the file, and a slot that matches no preset opens
+on `all regions`. (2) `GET /api/config/slots` carries `starters`: three one-click plans
+(Meshtastic LongFast, MeshCore US standard, Meshtastic + MeshCore), each **resolved against
+the file being rewritten** — a file arming `[mc_advertise]`/`[mc_relay]` gets a
+MeshCore slot kept in every plan that would otherwise drop it (`added` says so),
+because the validator refuses MC-less plans on such a file and a first click used
+to error. `[nodeinfo]` keeps a Meshtastic slot symmetrically. A click fills
+drafts and writes nothing; **Apply is not gated on Preview** — the route
+validates, and requiring Preview first is what left a first-timer with a dead
+button. A test pins every preset id and asserts the MC-armed case keeps its
+MeshCore slot. (3) `POST /api/config/slots` **is the write**: it
+goes through `config_api::write_toml`, answers `written`/`backup`/`changed`/
+`restart_required`, writes nothing and answers `restart_required:false` when the
+file already said it, and answers the candidate (no write, `written:null`) when
+the run has no file. `/api/config/apply` stays the writer for arbitrary pasted
+TOML; the slot plan no longer needs two calls.
+
+**The channel table is editable, write-only, and gated (2026-11-28)** —
+`POST /api/config/channels` (`web/channels_api.rs`), one route with an `action`:
+`set` (the default; an upsert that appends a block when the name is new — this is
+the only "add"), `rename` (moves the name, never the key) and `remove`. The rule
+the route is built around is unchanged: **no endpoint serves a key**, including
+the one that writes one. The read side (`effective.channels`, and
+`effective.channels_file` from the file on disk — the editor's half, because a
+write is pending until restart) carries only the channel hash (public air),
+whether the key decodes, its byte length and which row a send signs with. A
+Meshtastic `set` under a different name is `409 name_mismatch`, not a rename: the
+name ⊕ key is the on-air hash, so `rename` is its own action, warns `old → new`
+for MT and says nothing for MeshCore (hash from the secret alone). `remove`
+answers `tx_default_changed` and names the successor row, or says that protocol's
+sends are refused until a row exists. Candidates go through the same
+`Config::validate`; a refusal is a 400 that still carries `new_toml`/`diff` and
+leaves the file untouched; values move with `toml_edit`, everything else keeps its
+bytes. `config_api::write_toml` is the single write path: `.bak` at `0600`, and a
+document holding a key loses group/other bits (`0644 → 0600`) with a `warnings`
+line — a slot edit keeps its mode, a key edit must not stay world-readable. The
+peer gate is `[web] key_edits` (`"loopback"` default; `"any"` needs the admin
+password — the only credential — and prints a startup warning), because a key typed into a
+browser over cleartext is readable on the path — which is also why the dashboard
+carries a strict `Content-Security-Policy` (`script-src 'self'`, no inline script).
+`rename` and `remove` carry no key at all, and every refusal leaves the file
+byte-identical.
+
+**The snoop feed, metrics and the air pulse landed 2026-11-28.** `/api/snoop` +
+`/api/snoop/events` (`web/snoop_api.rs`) are a second ring beside the event log —
+`SNOOP_CAP = 5000` **structured** rows (`server::SnoopEntry`: airframe, slot, channel
+hash and name, `kind`, `decoded`, `dup`, addressing/flood path, rssi/snr, plaintext),
+pushed from the MT and MC RX paths beside the log line, because "which slot heard it"
+and "was it readable" cannot be parsed back out of prose. Its cursor is its own (never
+`LogEvent::seq`), it has its own fan-out (`Shared::attach_snoop_live`), and
+`SnoopFilter`/`Shared::snoop_rows()` live in `server.rs` so REST, WS and tests share one
+filtered walk. `/api/metrics?minutes=` (`web/metrics_api.rs`) buckets the engine's
+since-start counters per minute (`METRIC_CAP = 720` ≈ 12 h, sampled in `set_stats`, not
+persisted — a fresh run starts a fresh series rather than subtracting one process's
+totals from another's). The identity every stack depends on is **`frames == mt + mc +
+crc`**: per-slot `rx` counts every hearing the PHY reported, so CRC failures are a third
+term and `mt = rx − mc_raw`; an earlier `mt = rx` put a MeshCore frame in two stacks of
+one column. `decoded` is event-driven (there is no engine counter for decrypts) and
+`neighbours` is a gauge — the value at the end of the minute, never a delta. On the
+page: `/snoop` (newest-first, slot + channel chips, an explicit "encrypted — no armed
+channel for hash 0x…" rather than a blank; retention incl. "all the daemon holds" in
+`localStorage` `rustrepeater.snoop.limit`), `/metrics` (hand-rolled SVG in
+`TimeSeriesChart.tsx`, no chart dependency, `binMinutes` capped at 240 columns with the
+column width named in the caption, both endpoint caveats printed), and the overview's
+**air activity** row (`AirActivity.tsx`), which pulses a mark for a heard frame *and*
+for one this radio put on air — `tx`/`mc-adv` are on-air receipts,
+`tx-err`/`tx-refused` count as failures beside the TX mark, never as a transmit.
+Browser-verified on live air (RX LED hot, `air-flash` 0.26 s, 24 trail marks, rows
+carrying an unreadable public `0x08` because only `dmb` is armed) and on two `rustmesh-sim`
+boards (TX LED hot, decoded snoop rows, charts with positioned nonzero columns).
+
+**The pulse now turns off, the neighbours table is sortable, and the live lists
+follow (2026-11-28).** Three fixes around the same rule — *the page may only claim
+what the daemon told it*. (1) The overview's RX lamp was lit ~100 % of the time
+because it counted the event buffer's **backlog** (including the tail `[state]`
+restored) as live traffic, and `LIT_S` was longer than this air's median frame gap
+(~8.5 s over 210 measured frames), so it could never be *seen* to go out. The event
+provider now publishes **`liveFrom`** — the highest `seq` read out of the ring (REST
+seed, WS `backlog`, post-`lag` resync, all through one `asHistory()`) that live
+pushes never advance — and every pulse, count and trail mark filters `seq >
+liveFrom`; `LIT_S` is 2 s. Anything that reads the buffer as "now" uses that cursor.
+(2) `Neighbour` gained `hops: Option<u8>` (relays on the **last** frame: MT
+`hop_start - hop_limit` via `checked_sub`, MC `Frame::path_hops()`) and
+`direct_seen: u64` (last zero-relay hear, `0` = never), both `#[serde(default)]` so
+old state files load — and `/nodes` gained a sort picker plus a **direct-first**
+checkbox, with the subtitle naming the order instead of claiming one. A hop pair
+that cannot be read stays unknown and leaves both fields alone; RSSI is the *last*
+frame's level (only SNR keeps best-ever), which is what the relayed-copy test asserts.
+(3) One shared `useFollowScroll({edge, newest})` drives both live lists: pinned to
+the edge rows arrive at (bottom for the oldest-first console, top for the
+newest-first feed — and `/snoop` scrolls the *document*, so it passes no ref),
+frozen while the reader is away **and** compensated for rows inserted above, resumed
+by scrolling back or by a `Follow live` button carrying the unseen count. It
+replaces the console's Pause/Resume **snapshot**, which hid arriving rows — a second
+truth about what the daemon logged. See *The UI* below.
+
+**Both airframes' published default keys are armed for RX, and a slot can now pick
+its own rebroadcast role (2026-11-28).** (1) A repeater that only decodes traffic
+whose PSK someone pasted in is deaf to the `DEFAULTPSK` traffic that fills this
+air: `rustmesh-meshtastic::crypto::default_psk` expands a 1-byte PSK exactly like
+firmware `Channels::getKey` (unnamed + PSK #1 is hash `02`, `"LongFast"` + #1 is
+`08`, both pinned by tests) and `rustmesh-meshcore::channel::PUBLIC_SECRET` is the group
+secret every client ships (on-air hash `0x11`), with `hashtag_secret()` deriving
+`sha256("#name")[..16]` for hashtag channels (`#test` → byte `0xd9`, recorded as
+`key.derived: "hashtag-sha256"`). These are armed for RX behind
+`[relay] default_channel` (default true) under one rule: a *published* key may be
+tried against a hash no operator row covers, and an operator-supplied key never may
+be. The **unnamed Meshtastic default (`02`)** stays RX-only and the one TX
+exception on that airframe is a separate built-in `LongFast` row (PSK #1, hash
+`08`) that `Config::tx_channels()` appends unless the file's own row already is
+that channel (same name and PSK #1), so a caller can POST `channel:"LongFast"`
+explicitly. **MeshCore's `Public` is no longer RX-only (2026-12-08, see the
+paragraph below this one).** The remaining RX-only defaults live outside
+`effective.channels` as `effective.default_channel` (the editor's half
+reads the file), are suppressed when the file's own row *is* that key, and
+`SnoopEntry.tried_default` is what lets the feed say "the default key didn't open
+it either" instead of a bare `encrypted`.
+Key *usability* errors stay **out** of `Config::validate` — putting them there
+broke `every_example_config_loads` through `config.fabric.toml`'s placeholder PSK —
+so they surface from `Config::mt_keyring()` at startup and as `key.ok`/`key.error`.
+(2) `[relay] role` is still the plan-wide default, but `Slot.role` (the
+**thirteenth** slot key) lets one radio play different parts on two airs.
+`Slot::role(plan)` is the one resolver, `slots_api::canonicalise()` the one place a
+spelling is normalised (both the preview and the rewrite call it), and
+`role_view()`/`role_row()` answer `role: null` for MeshCore rather than printing a
+role MeshCore does not have — and a `role` on a MeshCore slot stays **in the file**,
+`warning:`-ed at startup, never silently erased. `handle_rx` uses the slot's role
+for the dupe verdict and the rebroadcast delay, bridge shifts take `run.mt_role`,
+and the banner prints `role router_late (slot)` beside `role client`. The API
+answers the resolved value plus `role_source` (`"slot"`/`"relay"`) on `/api/config`,
+`/api/status` and `/api/config/slots` (top level of each view row, *not* inside
+`effective`, which is the physical derivation) — see *Meshtastic role* in
+`docs/web-api.md`.
+
+**A MeshCore send no longer needs a `[[mc_channels]]` row (2026-12-08, operator
+report: "couldn't transmit meshcore default, it says channel not defined").** The
+bench's own `config/bench-hw.toml` has never had a `[[mc_channels]]` table — every
+MeshCore proof in this file is RX, relay and advert — so `engine::mc_send`, which
+resolved its key solely from `cfg.mc_channels.first()`, answered *"meshcore TX has
+no channel"* while the run had already armed and printed the group key every
+MeshCore client ships. Meshtastic had been given a built-in `LongFast` TX row for
+exactly this case; MeshCore never got its twin. It has one now, and the reason it
+*may* have one is a protocol fact rather than a convenience: a Meshtastic hash is
+`name ⊕ key` and the name never travels, so the published PSK is a fallback tried
+against hashes it cannot name and naming it in a send would identify no channel —
+whereas MeshCore's hash is `sha256(secret)[0]`, so `Public` **is** one addressable
+channel (`0x11`) with a name. `Config::tx_channels()` appends the built-in `Public`
+row (`builtin: true`, `index: -1`, `is_tx_default: true`) unless a file row already
+*is* that key (`configured_is_public_mc`: the hash alone, since the hash is the key
+alone), `engine::mc_egress(cfg, asked)` is the one resolver for both the socket and
+the HTTP transport — an asked name wins, else `mc_channels[0]`, else `Public` — and
+an operator row always outranks the built-in, so this widens what a send *can* do
+without changing what an existing file does. `[relay] default_channel = false`
+removes the fallback outright, which is the operator's off switch and is the only
+case that still refuses; the refusal now says so (`…; this run can send on none`)
+instead of reading like a missing-configuration bug. Two surfaces had to move with
+it or they would have denied what the engine now does: `effective.channels` serves
+the `Public` row (so `/tx` offers it and the `/channels` egress badge counts it) and
+`effective.default_channel.meshcore.is_tx_default` answers `true` exactly while the
+file has no MeshCore rows — the card that said "receive only" over both published
+keys now says it per row. `remove` of the last `[[mc_channels]]` row warns that the
+egress has moved to `Public` rather than promising that sends are refused. Grade:
+`cargo test -p rr-daemon` 537 green, plus a live `backend = "sim"` MeshCore-only run
+with no `[[mc_channels]]` — `POST /api/send {"protocol":"meshcore"}` answered
+`channel:"Public", channel_hash:"11"` and the log printed
+`tx mc GRP_TXT [Public] hash=11 … mode=0x20 irq=0x0001`, while the same file with
+`default_channel = false` parked the request and the loop logged the refusal.
+
+**The overview's Events card was counting other processes' work, and the relay
+funnel had an uncounted term (2026-12-08, operator question: "why is events and
+number TX such a delta if it's repeating?").** `GET /api/status`'s `events` is the
+**cursor** — `Shared::events` is the monotonic `seq` counter `restore_log`
+deliberately carries across a restart so a `?since=` poll stays valid — and
+`Dashboard.tsx` printed it under the caption *"captured this run"*. The bench's
+tail of its own `[state]` settles it: at `t=19 845 s` of the current run the cursor
+was 57 426, while 0.155 events/s × 19 845 s is ~3 071, so **~51 900 of the 54 182
+shown belonged to earlier runs** whose tails `[state]` handed forward. Reproduced
+offline: a state file seeded to `seq = 54 002` restarts showing
+`events: 54 002 / events_this_run: 0`, and one send later `54 003 / 1`. `Shared`
+now keeps `restored` (the cursor `restore_log` found) beside `events`, answers
+**`events_this_run`** on `/api/status`, and the card reads it with the caption
+*log lines this run has written* — falling back to the cursor, and saying so in the
+caption, for a daemon older than the field. The other half of the operator's
+question was a real gap, not a misreading: under `role = client` a duplicate does
+not merely fail to add a transmit, it **pulls the queued relay back out of the TX
+queue** (`fw:src/mesh/FloodingRouter.cpp:52-58`), and that number was counted
+nowhere — the bench's tail reads **37 hearings → 19 distinct packets → 17 relays
+queued → 13 on air**, and the missing 4 were cancellations. `Stats::relay_cancelled`
+(the counter, beside `dup`/`skipped`), `StatsView::relay_cancelled`, and the TX
+card's four-term caption (`N failed · N yielded to another node · N duplicates · N
+not ours to repeat`) close it; `docs/web-api.md` gained a *Hearing vs. transmitting*
+section with the funnel table. The delta itself is correct behaviour for a
+single-radio `role = client` repeater: most hearings are copies of frames already
+repeated, `skip`ped ones, or CRC failures, which is why 977 RX → 244 TX is ~4
+hearings per transmit on this air. Graded on the rendered page in headless Chromium
+at 320/360/390/1440 px — both captions render, no horizontal overflow, no clipped
+`.n`, no card overlap — plus 538 `rr-daemon` tests green, one of them new
+(`a_duplicate_cancels_the_queued_relay_and_is_counted`, which also pins that a
+`role = router` run keeps its relay and so reports `0` forever).
+
+**The two identity broadcasts are now toggleable, the daemon publishes MQTT, and
+it containerises (2026-11-29).** (1) `POST /api/config/adverts` (`[mc_advertise]`)
+and `POST /api/config/nodeinfo` (`[nodeinfo]`) are the first routes in this codebase
+where **one route is the other one's guard**: `path_hash = "auto"` stamps a MeshCore
+forward with the advertising identity's own key prefix (fact 29), so disabling the
+advert would silently destroy the relay's stamp — the write is refused, and the only
+route that can answer that question is `[mc_relay]`'s writer, which therefore checks
+it too. One module (`web/advert_api.rs`), one body shape, `plan()` the one place a
+slot name is resolved; interval floors (60 s / 3600 s) and MeshCore/Meshtastic name
+rules are enforced at the route *and* in `Config::validate`. `key` is a **filesystem
+path**, never a key, so these routes are deliberately **not** gated by
+`[web] key_edits` (the gate exists to stop a secret crossing a cleartext link, and no
+secret is in the body) — but a file that no longer parses is refused **before** any
+value rule, so a browser tab's stale draft reads as a parse refusal instead of
+silently overwriting an operator who edited the file by hand. (2) The identity the
+API answers is the identity the loop is **using** (`server::IdentityView` beside
+`set_stats`, pushed from `engine::push_identity`): `/api/status` gained an `identity`
+block plus `now` (the clock `next_epoch` is a countdown against), and both
+`/api/config`'s and `/api/config/effective`'s `effective` block carry `nodeinfo` (the
+same `identity_view`, so the two routes cannot disagree about which `[nodeinfo]` is
+armed). `effective.channels_file` — the editor's half, read from the file because a
+write is pending until restart — is on **`/api/config/effective` only**, because that
+is the shape the `/channels` page reads. (3) `[mqtt]` publishes
+`status` (retained, and the Last Will), `rx`, `tx`, `metrics` over a **hand-rolled
+MQTT 3.1.1 codec** (`mqtt_proto.rs`, std only — no new dependency for a protocol this
+small), from a thread that is a *reader* of the same `Shared` the web API reads; the
+bus's `identity` block carries only `sent`/`next_epoch`, because a topic any LAN host
+can subscribe to is not where a node's name or key path belongs. See `docs/mqtt.md`.
+(4) `Dockerfile` + `docker-compose.yml` (`radio` and `sim` profiles) with the seeds as
+repo files (`container/*.toml`) so `every_example_config_loads` — which now walks
+`container/` as well as `examples/` — refuses to ship a seed that carries a secret.
+**Neither the image nor compose is verified: this session cannot reach the docker
+daemon**, and `docs/containerization.md` says so instead of implying otherwise.
+(5) The one thing a bus publisher cannot leave to chance is **the order of its own
+exit**: `mqtt::start` hands back a `Publisher`, and the scan loop's last act — after
+the final `flush_state` — is `publisher.finish(GOODBYE_GRACE)` (2800 ms), which waits
+for the retained `online:false reason:"clean"` PUBLISH to reach the broker *before* the
+session sends DISCONNECT. Exit first and the broker sees a socket closed with no
+DISCONNECT and publishes the Last Will over our own statement: an honest `shutdown`
+recorded as a crash. Measured both ways against mosquitto 2.0.22 (`reason:"clean"`
+after `ctl shutdown`, `reason:"connection-lost"` after `kill -9`); the same ordering is
+pinned offline by `mqtt::tests::a_clean_stop_publishes_the_goodbye_before_it_disconnects`
+against a stub broker that answers CONNACK and PubAck. A `[[radios]]` fabric runs one
+publisher per member, each with its own topic level and — because MQTT-3.1.4-2 evicts a
+duplicate identifier — its own client id; `[mqtt] client_id` is honoured only by a
+single-radio run, and the fabric case warns instead of silently colliding.
+
+**(6) A supervisor's stop is now the cooperative stop (fact 41)**: SIGTERM and
+SIGINT park `engine::Stop` (`crates/rr-daemon/src/signals.rs`), so `docker stop`,
+`systemctl stop` and Ctrl-C all write `[state]` and let the publisher say its
+good-bye before DISCONNECT — measured **305 ms** signal→exit, inside docker's 10 s
+default. A **second** signal restores `SIG_DFL` and re-raises (exit `128+signum`),
+which is the escape hatch and the one thing that still skips the flush. That is what
+makes the container story real rather than nominal: before it, `docker compose stop`
+was a crash by fact 40's own definition. `tools/mqtt-smoke/run.sh` is the live grader
+for the whole bus + identity + stop story — it needs a broker on `$BROKER`, prints
+`N checks / N failed`, and pkills the daemon between phases because the CLI has no
+`--pid-file`. **(7) The publisher now reports its own connection** —
+`GET /api/status` answers an `mqtt` block (`server::BusView`: `configured`,
+`connected`, `broker`, `client_id`, `publishes`, `since_epoch`, `last_error`, `note`)
+so `[mqtt]` silence is explainable from the API instead of only from a log that
+nobody is watching: the connection fields are pushed by the publisher thread at
+CONNACK / failed connect / clean DISCONNECT, `publishes` is a `Shared` atomic it
+bumps after each accepted row, a start that never spawned a thread answers the
+row from the table itself (`bus_view_off`), and `last_error` survives a reconnect
+because *why* is the operator's question. No field can carry a credential — the
+table's only secret is the **name** of an env var (fact 42).
+
+**A fixed position is a broadcast with its own timer, and the two airframes do not
+carry it the same way (2026-12-05).** `[position]`
+(`lat`/`lon`/`alt_m`/`interval_s`/`precision_bits`/`slot`) is armed **off** unless
+the file says; `POST /api/config/position` (`web/advert_api.rs`, `Target::Position`)
+is its write path and answers `restart_required` like every other config write.
+What rides the air is `position.rs`'s concern, and it is not one frame: Meshtastic
+sends a separate signed `POSITION_APP` (port 3) with a **new packet id each time**
+(`NodeDB` dedups ids, so a restart must not re-use one — persisted in `[state]` as
+`position: {sent,last_id,next_epoch}`), while **MeshCore has no position packet at
+all** — the pair lives inside the signed advert's `app_data`
+(`createSelfAdvert(name, lat, lon)`, deg×1e6, no altitude field), which is why
+`advertise.rs::from_config` reads `cfg.position.lat_lon_e6()` when the table is on.
+Two firmware facts are not optional: a **stationary** position is raised to
+`default_position_stationary_broadcast_secs` (**21 960 s** = 6 h + one dedup tick),
+so `FixedPosition::effective_interval_s` is the number that goes on air and the
+file's smaller value is kept rather than refused; and `precision_bits` above **15**
+is refused on a publicly-decryptable channel
+(`MAX_POSITION_PRECISION_PUBLIC_KEY`) — per channel, not the whole run. Two bugs
+took a debug session each, the same shape: the `Ok` arm of the position TX never
+wrote `run.pos_state`, so `flush_state` saved `sent: 0` beside a real burst and the
+*same* packet id survived to be re-sent after a restart; and the boot push passed
+`position: None`, so the dashboard's card stayed absent until the first frame a run
+happened to send — the position-less `push_identity` was deleted rather than kept
+as a trap (facts 38's rule, one scheduler over). **`POST /api/advert`** is the
+on-demand sibling of those timers (`protocol: "meshcore"|"meshtastic"|"both"`,
+parked as a `Shared` request; 409 `monitor`/`survey`/`not_armed`), and
+`IdentitySide.last_epoch` is what lets `/` print `last sent 12 s ago` beside
+`next in 3 h 59 min` — a `null` stamp after a restart is honest, because only the
+schedule persists and a run that has not sent says so instead of guessing.
+
+**Every scheduled broadcast is configurable, the default is twelve hours, and the
+dashboard can now change its own password (2026-12-09, operator ask: "add a way to
+configure advert thresholds … defaults 1 every twelve hours. Position … one every 12
+hours").** Three things landed, and the interesting one is the third.
+**(1) One default, three tables.** `config::BROADCAST_DEFAULT_INTERVAL_S` = 43200 is
+what `[mc_advertise]`, `[nodeinfo]` and `[position]` arm when the file says nothing.
+It replaced three unrelated numbers that no operator had chosen — advert **7200** (2 h),
+nodeinfo **14 400** (4 h), position **3600** (1 h, firmware's client-side
+`default_broadcast_interval_secs`) — and the bench's own explicit `interval_s = 7200`
+is untouched, because a file's value always outranks the default (that precedence is
+what `every_scheduled_broadcast_defaults_to_twelve_hours` asserts *beside* the
+default, so the two cannot be confused for each other). The floors stay where they
+were (advert 60 s, nodeinfo 3600 s) and `MAX_INTERVAL_S` = 2 592 000 (30 days) is the
+ceiling all three routes refuse past.
+**(2) The range is served, never copied.** `summary()` answers
+`interval_min_s` / `interval_max_s` / `interval_default_s` per table from the same
+constants the routes validate against, so `ui/src/components/IntervalPicker.tsx` has no
+number of its own; a picker with a hard-coded floor is a picker that offers a value the
+server answers 400 to. `[position]`'s `interval_min_s` is **1** and its
+`interval_floor_s` is 21 960 — deliberately different numbers, because firmware raises
+a *stationary* position rather than refusing a small one, so refusing 60 s in the editor
+would be wrong twice over (the write is legal, and the frame goes out on the raised
+timer). `every_table_publishes_the_range_its_route_takes` pins the served value against
+the route's constant, which is the only way those two cannot drift.
+**(3) `effective` grew the file's half of all three tables.** `mc_advertise_file` /
+`nodeinfo_file` / `position_file` describe the file; the plain keys describe what this
+run armed; after a cadence write they **disagree until restart**, and an editor reading
+the armed half would show the operator the same 12 h they started with — a dead button
+with a green checkmark. `channels_file`/`mqtt_file` already worked this way; the
+identity tables had not, and this was the bug the picker exposed.
+`the_identity_halves_separate_the_file_from_the_armed_run` pins all three values that
+disagree at once (file 3600 / armed 43200 / on-air 21960). Verified on air: a
+`[mc_advertise] interval_s = 60` run put adverts at `t=0.000s` and `t=60.002s` with
+`ts` 60 apart and `mode=0x20 irq=0x0001` on both (fact 32's receipt), `[nodeinfo]
+interval_s = 3600` fired at t=28 s, and `[position] interval_s = 60` armed as
+`every 21960 s` and still transmitted at t=0.106 s. **(4) `POST /api/config/password`**
+— see the auth paragraph above — is the reason `ui/src/components/PasswordCard.tsx`
+exists: setting a password used to require a shell on the radio's host, which is
+exactly what an operator holding a phone does not have.
+
+Modular refactor + protocol-layer crates (`rustmesh-meshtastic`, `rustmesh-meshcore`,
+`rustmesh-radio`) and the `rmesh` one-shot tool are done and pushed. **Phase 2
+started:** first finding — CAD appeared absent (fact 13; **retracted
+2026-11-27, it was our own SetFS byte**), so Phase-2 multi-slot scan used a
+time-sliced RX dwell (PLAN §1.3-17); a CAD_RX scanner is now possible. 2b multi-slot
+engine + 2c MeshCore RX codec are landed (`rustmesh-meshcore`: framing, dedup
+hash, AES-128-ECB group channels; MC air facts in PLAN §4). MC relay TX
+stays opt-in (`[mc_relay] enabled`, and `path_hash` is mandatory — fact
+20); it is now verified on air (see below). **`[mc_relay] same_slot` landed
+2026-11-25:** `mc_egress_slots` used to exclude the ingress slot outright, which
+made a **one-radio MeshCore repeater impossible** — every real MC repeater is
+single-radio, so the stamped copy has to leave by the air it came from. Off by
+default, because that direction is the classic storm shape; with it on, our own
+copy comes back as `mc dup` (the packet hash is recorded the instant we hear a
+frame), so the loop stays bounded. MC params
+are now live-confirmed bidirectionally (params 2026-11-24, and 2026-11-25 10:28Z
+with a real client both ways — their `dmb` text decoded `mac=ok` at SF7, their
+phone displayed our `mc-send`): 910.525 MHz /
+SF7 / BW62.5 / CR5, sync **0x1424**, preamble **32**, **LDRO off** —
+MeshCore's shipped region preset (the same net ran SF11 earlier that day:
+facts 16/17; long-form radio doc `docs/low-level-radio.md`).
+Phase-2 infra
+landed: companion socket `f153ce2` (newline-JSON status/packets/send +
+`rmesh ctl`), state persistence `fd1a9d2` (seen-cache + event-log tail,
+atomic flush, restore at start), MC RX-side relay helpers `ecc1734`
+(seen-ring dedup + advert logging in the engine; flood loop-guard
+helper). User-side RX/TX confirmation is DONE live on both airframes; the
+CLI is now symmetric per protocol (`mt-send`/`mc-send`,
+`mt-listen`/`mc-listen`, presets in `args::Proto`) and README.md documents
+usage. Per-slot duty accounting, `[neighbours]`, opt-in `[mc_relay]` and
+advert logging landed (`803c544`); device selection + the UNTESTED `rustmesh-spidev`
+backend (`c3f881a`); the `devices`/`probe` detectors (`579aeec`). **Scope decision 2026-11-25
+(operator):** the normal deployment is **one radio scanning multiple presets**; a
+second physical radio is a nice-to-have and is **out of scope** — the fabric stays
+in the tree (offline + `rustmesh-sim` tested) with nothing further scheduled against it,
+which also removes the last roadmap item that needed hardware we do not own.
+**A one-radio MeshCore repeater is now tested end to end** (2026-11-25,
+`engine::tests::a_one_radio_meshcore_repeater_repeats_on_the_air_it_heard_stamped`):
+a `backend = "sim"` daemon with one MeshCore preset, `[mc_relay] same_slot` and
+`path_hash = "auto"` against a seed file the test writes, a peer group text injected
+on that preset, and the copy graded by byte equality with
+`forward_for_relay(frame, keys.path_hash())` — which is itself pinned to two real
+repeaters' captured copies. That is the deployment shape this bench can physically
+be, and until now only its pieces were tested. Its expected log lines are the ones
+we want to see on air: `mc GRP_TXT … slot meshcore-us` then
+`mc fwd GRP_TXT -> slot meshcore-us len=38 hops=1 stamp=<our node id>`.
+
+**MeshCore TX IS NOW PROVEN RECEIVED** (2026-11-25, fact 31): thirty seconds after
+the sync-word fix the bench advertised as node `7d1b09` and both other repeaters
+re-forwarded our advert (`11 01 b4 …`, `11 01 35 …`, payload verbatim) — so our
+MeshCore TX reaches the net and shipped firmware accepts our signature. The bench runs
+one MeshCore preset with `[mc_relay] enabled+same_slot+path_hash="auto"` and
+`[mc_advertise] interval_s = 900`, `adverts = true`, and the engine prints
+`mc tx-witness` whenever a peer stamps on top of us.
+
+Phase-3 work is now single-radio multi-preset quality: RX coverage across slots,
+dwell tuning per preset family, MT relay + `[mc_relay]` + `[mc_advertise]` armed
+together on one slot plan, and `rustmesh-spidev` on real hardware (an SBC hat *is* the
+one-radio scenario). **Phase 3
+started:** multi-radio fabric — `[[radios]]` + `radio = "<name>"` on slots,
+`Config::per_radio()` derives one single-radio Config per radio so the proven
+scan loop runs N times unchanged; `fabric.rs` = one task per radio + one bridge
+task over bounded non-blocking channels; `bridge.rs` = the cross-radio policy
+(4 guards, digipeater hop rewrite, MC cross-radio opt-in). Policy and fabric are
+verified offline and by live smoke test with the 2nd adapter absent; **two
+physical boards on air together is deferred, not remaining work (scope decision
+above).** **MC relay TX is now
+verified ON AIR** (2026-11-24, `[mc_relay] enabled`+`path_hash` window): three
+`mc fwd GRP_TXT hops=1/2`, slot 1 `tx=3 tx_ms=942 tx_err=0`, each copy exactly
+1 byte longer than its ingress frame (fact 20), predicted byte-for-byte by
+`replay --relay` first. A 31-min passive capture then proved the net mirrors us
+(`🦊 Corruptedstack Rep` advert `node=b40142`, `mc dup … len=38` copies of every
+`len=37` text) — and why a *client* never sees those copies: the packet hash
+excludes the flood path, so its own `wasSeen` gate drops them. **`rustmesh-sim`
+landed** (fact-free lab backend): a `LoraBus` whose far end is another simulated
+SX1262 on a named in-process `medium`, selected ONLY by `backend = "sim"`
+(`[radio.sim]`/`[[radios.sim]]` = `medium`/`node`/`speed`), never auto-detected,
+loud `SIMULATED` banner; it keeps the arming/sync/RX-Done-gating rules so the
+fabric test means something. That unblocked the end-to-end fabric test: two
+simulated boards run the real `fabric::start_stop`, a frame injected at `up`
+leaves `down` hop-decremented + `relay_node`-stamped with the payload verbatim,
+and both then dedup the copies that come back (one TX each). The MeshCore fabric
+tests run on two boards on **different frequencies** (the air model matches
+frequency, so a copy cannot be heard back): `mc_shift = true` emits one byte
+longer with our path hash appended, `mc_shift = false` emits nothing, and with
+`[mc_relay] path_hash` unset the copy is **dropped** rather than put on air.
+Clean teardown is
+now cooperative, not a signal: `engine::Stop` is read at the top of the scan loop
+(one handle shared by a fabric) and both `rmesh ctl shutdown` and
+`--seconds <n>` set it (`Stop::request_after`), so the loop leaves via its normal
+exit path and still does the final `flush_state` — which is why an unattended
+capture is bounded with `monitor cfg.toml --seconds 25200`, not `timeout(1)`.
+**Advert identity landed 2026-11-25** (fact 23): `rustmesh-meshcore::identity` signs and
+verifies MeshCore adverts (our verifier accepts a *live captured* repeater advert,
+which cross-validates the layout and the curve against shipped firmware),
+`rmesh mc-advert` originates one from a `0600` seed file, and `[mc_advertise]`
+schedules them in the daemon — strictly increasing timestamps persisted in
+`[state]` (a peer drops a re-advert that is not newer), monitor mode refuses them
+even when configured, and a `[[radios]]` fabric must name `slot` so one identity is
+not advertised N times.
+Verified offline end-to-end twice: `tools/mc-advert-oracle/check.sh` (MeshCore's own
+ed25519 accepts our advert and a live captured one, and rejects a 1-bit-tampered
+copy), and a `backend = "sim"` daemon run of `[mc_advertise]` that created the key
+0600, put the advert on the simulated air at 723 ms, logged `mc advert node=…
+ts=… len=116 airtime=…`, showed it on `ctl packets`, and after a restart inside
+the interval did **not** advertise again (state: `last_ts`/`next_epoch`/`sent=1`).
+The bench's identity is node `7d1b09`, name **"rustrepeater bench"** (confirmed
+with the operator), key `~/.config/rustrepeater/mc-identity.key` — and that is now
+also the *default* path for both `mc-advert` and the daemon; a relative default
+had written a private key into the repo root. **CONFIRMED ON AIR 2026-11-25 21:15Z**:
+after a physical replug, `rspike` printed 6× `[PASS]` (TxDone in 563 ms), a 30 s
+`mc-listen` at the standard preset heard nothing (`rx=0 phy-err=0` — not even a
+preamble; fact 21, silence is not evidence), and one `mc-advert` as node `7d1b09`
+name **"rustrepeater bench"** made a **new node appear in the operator's MeshCore
+app**. That is shipped MeshCore firmware accepting one of our frames as an
+identity — signature verified, contact stored, name rendered — which is precisely
+what a forwarded flood copy can never show (facts 20/23). The radio had been off
+the bus since a clean disconnect at uptime 8068 s; see fact 26 for why that is not
+a driver bug.
+
+**The MeshCore relay gap is explained (2026-11-25 evening, fact 32).** Our forwarded
+copies had never been received *anywhere* while our own texts and adverts are copied by
+both repeaters, and the reason is a mode bug, not the wire format: the relay queue
+issued `SetTx` straight out of the RX dwell (the scan loop re-arms RX every iteration,
+and the queue re-tuned only on a *slot change*), this clone ignores SetTx from RX, and
+`tx_frame` still returned `Ok(())` because the airtime guard, not TxDone, is its
+completion condition (§1.3-16). `tx_frame` now does `standby_rc()` first like RadioLib,
+the queue re-asserts the slot's frequency and LoRa parameters through `tune_for_tx`, and
+`rustmesh-sim` refuses SetTx from RX so the rule has a failing-test proof. `rspike` 6x
+`[PASS]` afterwards. The witness for the fix on air is `tools/mc-node-watch` (a second
+MeshCore node's WebSocket companion bridge at `<witness-host>:8765`, read-only): it records
+every frame that node's radio receives, flood path included, and it is the instrument
+that measured zero `path=7d` copies before this fix — including our own texts and both
+repeaters' copies of the same frames, which is what ruled out timing, stamp value and
+     CONFIRMED ON AIR 2026-11-26 08:32Z: three relayed third-party texts, each
+     `on air ... mode=0x20 irq=0x0001 f=15017d...` and the node at `<witness-host>`
+     logged two `path=7d` records; the operator's app counted 3 repeats. The
+     standing config now runs `[mc_relay] contention = true` (fact 32's follow-up
+     on timing).
+
+Remaining Phase-2 items are listed in PLAN.md §4 (spidev on real hardware,
+yayrf-sim cross-check needs the absent repos — `rustmesh-sim` covers inject→expect
+meanwhile): the round-robin
+MT+MC verify and "MC decode inside the live scan loop" are DONE — one scan loop
+relayed MT frames and decoded MAC-ok MC group texts in the same run. **3c
+landed:** `replay` now drives the bridge for a `[[radios]]` config (dry, so the
+decision is the product; `engine::ingress_frame` + `Config::radio_slot_of` are the
+two hooks that made it the same code path as the live loop). Its first
+real-capture run showed the default channel guard was too strict for this bench:
+the air is all public channel (`ch=08`) while `[channel]` is `dmb` (`0x78`), so 42
+offers → 0 grants, all `channel`; the guard is now
+`[bridge] mt_require_channel` (default true) and with it off the same capture
+gives 31 grants / 15 ledger dedups (full 592-frame capture: 402 offered, 295
+granted, `seen=105`, and the two live MC adverts declined `wrong_proto` because
+`mc_shift = false`). **Overnight passive capture** (7 h, monitor,
+`tx=0` throughout): 589 Meshtastic + 3 MeshCore frames banked, 130 nodes, 73
+CRC-failed frames — and MeshCore came back on the **SF7** slot at 07:54Z and
+09:54Z (SF11 slot: nothing all night, fact 16 again). Two of those three frames
+are a live repeater advert and its stamped copy, now
+`examples/airframes-live.hexl` (hand-curated, unlike the `gen-frames` output in
+`airframes.hexl`) and green under `cargo test` as
+`live_capture_fixture_is_green`. **Both airframes are now peer-confirmed by a
+real device (2026-11-25):** a Meshtastic bot on the private `dmb` channel answered
+our `ping` and addressed our node id (fact 22), and a MeshCore client rendered our
+text while its app counted the two repeater copies as one bubble (fact 20 — both
+repeaters now named: `0xb4` Corruptedstack Rep, `0x35` Deadc0de).
+That overnight capture also
+caught a rot bug: `examples/config.scan.toml` had a duplicate `dwell_ms` and did
+not parse at all, so `Config` now has `every_example_config_loads`, which parses
+**and** validates every committed example.
+
+
+**PHASE 3 IS DONE except `rustmesh-spidev` (backlogged, no hat on the bench).**
+Single-radio multi-preset quality landed 2026-11-27:
+- **3a RX coverage is quantified, honestly.** New `coverage.rs` computes each
+  slot's usable window (`dwell − airtime` of a 128 B frame), the plan cycle
+  (`Σdwell + 15 ms/switch`), and `coverage% = window/cycle`; `relay_run_stop`
+  prints the table at startup and WARNs when a slot's window is 0 (dwell shorter
+  than the frame it expects ⇒ blind whatever the switch order). It is a model,
+  not a sim hit-rate: the loss is structural (a frame starting in the last
+  airtime of a dwell is lost), and a longer dwell trades one slot's share for
+  another's — the point is to *state* the number, not to claim it away.
+- **3b dwell is derived per family, and `rx_timeout_s` is wired.** `Slot.dwell_ms`
+  is `Option<u64>`; unset ⇒ airtime(128 B) + 250 ms headroom, floored at 500 ms
+  (SF11/250 ⇒ 2250 ms, SF7/62.5k ⇒ 1047 ms). The old flat 1500 ms was blind for
+  SF11 Meshtastic. `[relay] rx_timeout_s` (default 10 s, `0` = infinite) now arms
+  finite RX windows; the scan loop re-arms in the idle branch **standby-first**
+  (SetRx from RX is ignored by this clone, the fact-32 mode rule) so the radio is
+  never left deaf after its window expires.
+- **3c the combined plan is armed and verified.** MT relay + `[mc_relay]` +
+  `[mc_advertise]` on one scan plan (`examples/config.combined.toml` template;
+  operator's real secrets in gitignored `*.local.*`), with MT 909.375/SF11/250
+  and MC 910.525/SF7/62. The offline harness needed one fix to grade it:
+  `replay` now resolves `path_hash = "auto"` from an existing identity file
+  (read-only; it never creates a key), so an `auto` config's MC forwards are
+  exercised offline. A local combined config replays green: MT relay queued,
+  `mc fwd GRP_TXT`/`ADVERT … stamp=7d1b09`, echoed copies dedup. **On air**
+  (90 s + 130 s runs): both slots scan (`sw=0x24B4` and `0x1424` on the banner),
+  coverage table prints `cycle=3327 ms … 7.5%/slot @128 B`, and the signed advert
+  leaves from the MC slot with `mode=0x20 irq=0x0001` (a real 121 B / 760 ms
+  burst) while the plan scans the MT slot too. No peer copy of the advert was
+  heard in the 120 s combined window — expected: in the single-slot standing run
+  every advert was witnessed (`mc tx-witness ADVERT … path=35`) ~2.8 s after TX,
+  but under the 2-slot scan that copy can land on the MT dwell, and silence is
+  never evidence (fact 21). Repeating the two separate relay proofs (MT on the
+  dedicated 909.375 air, MC on the SF7 net) belongs to the operator's phone.
+  **3d the CAD scanner landed and is verified on air (2026-11-27).**
+  `[relay] scan = "cad"` replaces the time-sliced dwell with yayrf's shape:
+  `cad.rs` sizes one probe per slot (RadioLib's 4 symbols above SF9, halved
+  costliest-first until the cycle fits the shortest preamble — MT 2 + MC 2 ≈
+  54 ms under MC SF7/62.5's 65.5 ms), `cad_visit` runs `SetCadParams 0x88` +
+  `SetCAD 0xC5` from `CadStart::Current` with **RXEN HIGH** (the FEM RX enable
+  is low outside RX/TX — a CAD with it low latches detections on the noise
+  floor: 75 hits, 0 frames), and a hit arms the proven `set_rx()` (CAD_RX
+  `0x01` stays the dead end it is on the bench). A hit's short header window is
+  extended to the frame's full airtime once `IRQ_HEADER_VALID` latches, and a
+  hit is armed with an **8-symbol probe timeout + `SetStopRxTimerOnPreamble
+  Detect 0x9F`**: a real preamble stops the timer and keeps listening, while a
+  false alarm (2 symbols at SF11 false-alarms often) costs ~65 ms instead of a
+  whole header window. On air, monitor, two slots: `scan cad: symbols [2, 2]
+  cycle 54 ms … fits`, and two dmb texts (`--ch-index 5`, ch hash `0x78`)
+  decoded as `dec portnum=1 "cad scan alpha"` / `"cad scan beta"`, each heard
+  2–3 times including hop-decremented repeater copies. Offline: `rustmesh-sim` now
+  models both CAD exits and treats an injected frame or a peer mid-TX as
+  detection (`cad_is_not_modelled_yet` is gone), the engine has a sim CAD-scan
+  test, and `examples/config.cad-scan.toml` is the template. Default stays
+  `scan = "dwell"`; CAD is opt-in per config.
+  **LBT on TX matches yayrf's `TxScheduler` (fact 36)**, opt-in as
+  `[relay] lbt = true`: one CAD on the egress slot before a queued relay,
+  busy defers the item (120/240/360/480 ms retries) and forces it after
+  `lbt_force_ms` (4000 ms) of continuous busy. `rustmesh-sim` has a
+  foreign-carrier hook and `lbt_decide` is unit-tested; on air the CAD
+  clear path wraps a real relay TX (`on air … irq=0x0001`).
+  `rustmesh-spidev` on real hardware is the only Phase-3 item left and is explicitly
+  backlogged (PLAN §4).
+
+## Commands
+
+`monitor` really is RX-only from 2026-11-24 on (`main.rs::is_monitor`): the
+single-radio dispatch ignored the mode and ran the relay loop, so every bench
+log before that labelled "monitor" — including the Phase-2 on-air evidence
+above — actually transmitted relays. The header now prints `[monitor]` and the
+per-slot table stays `tx=0` while traffic is heard, which is how to prove it.
+
+```sh
+cargo fmt --all && cargo clippy --workspace   # must be clean before commit
+cargo clippy --workspace --all-targets -- -D warnings   # `-D` goes AFTER `--`: before it
+                       # cargo answers `error: unexpected argument '-D' found` and exits, which a
+                       # `| tail` reports as a clean run — the usage error IS the whole output
+cargo test --workspace                        # codec/dedup/queue/scheduler tests
+cargo run -p rustmesh-spike                         # full bring-up; expect 6× [PASS]
+cargo run -p rustmesh-spike -- --modes | --tcxo | --scan | --hyb
+cargo run -p rustmesh-spike -- --noise 30      # GetRssiInst in RX: is the opcode live, and is the floor plausible? (fact 43)
+cargo run -p rustmesh-spike -- --scan-probe      # survey-grid feasibility on air (fact 44); RR_SCAN_SCALE=0.5 halves it
+cargo run -p rr-daemon -- survey cfg.toml --seconds 3600  # passive survey run: never transmits, /api/scan answers the grid
+                       # (`--resume run` is what the dashboard's Start a scan adds: the window
+                       #  closes and the same PID execs back into the repeater — fact 45)
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.toml  # RX only ([monitor] in header)
+cargo run -p rr-daemon -- monitor cfg.toml --seconds 3600   # bounded capture: self-stops and flushes (not `timeout`)
+cargo run -p rr-daemon -- tx-test crates/rr-daemon/examples/config.toml
+cargo run -p rustmesh-cli -- mt-send "hello mesh"                       # Meshtastic TX
+cargo run -p rustmesh-cli -- mc-send --mc-secret 'name=<b64>' "hello"   # MeshCore TX
+cargo run -p rustmesh-cli -- mc-advert --name "bench" --verify-only          # build+verify, no TX
+./tools/mc-advert-oracle/check.sh                       # would a MeshCore build accept us?
+cargo run -p rustmesh-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
+cargo run -p rustmesh-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
+cargo run -p rustmesh-cli -- ctl status | packets | nodes | send | shutdown   # daemon socket
+cargo run -p rustmesh-cli -- ctl advert --protocol meshcore|meshtastic|both   # parked, sent between dwells
+                       # spellings are the full words (`bad_protocol` refuses `mc`/`mt`); `ctl --port N` when [server] port is not 7791
+cargo run -p rustmesh-cli -- ctl scan-start --minutes 20 | scan-stop   # stop relaying, walk [survey], come back
+cargo run -p rustmesh-cli -- <cmd> --help                               # all flags
+cargo run -p rustmesh-cli -- devices              # radios present + how to pick one
+cargo run -p rustmesh-cli -- devices --all-usb    # every USB device, CH34x ids annotated
+cargo run -p rustmesh-cli -- probe                # + reset each radio: does it answer?
+cargo run -p rr-daemon -- devices cfg.toml --probe   # same, probe EVERY radio cfg names
+cargo run -p rr-daemon -- passwd cfg.toml  # hash an admin password into [web] admin_password_hash
+                       # (no config = print the hash only; reads a pipe, or --password)
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.cad-scan.toml  # CAD-probe scanner
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.fabric.toml  # [[radios]] → N tasks + bridge
+cargo run -p rustmesh-cli -- ctl --port 7791 status       # per-radio socket (base port + radio index)
+cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml  # 2 sim boards + bridge, NO hardware
+cargo run -p rustmesh-cli -- ctl --port 7792 send "hi"    # sim: up TX → "down" hears → bridge shifts back
+cargo run -p rr-daemon -- replay cfg.toml capture.hexl --relay   # offline inject→expect; a [[radios]] config drives the bridge too
+cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml  # + HTTP/WS API on [web] listen
+curl -s localhost:8080/api/status | jq            # same payload as `ctl status` (examples/config.web.toml sets no password, so this is unauthenticated)
+curl -s -u admin:secret localhost:8080/api/status | jq   # the one credential, as HTTP Basic (`-u :secret` — empty user — is the same account)
+curl -s -X POST localhost:8080/api/config/password -H 'content-type: application/json' -d '{"password":"first-secret"}'   # first password: no `current` to confirm, arms the running listener, restart_required false
+curl -s -u admin:old -X POST localhost:8080/api/config/password -H 'content-type: application/json' -d '{"current":"old","password":"new-secret"}'   # a change needs `current`; the old password is refused from this response on
+curl -s "localhost:8080/api/packets?since=1400"   # cursor read; `truncated` says if the ring wrapped
+curl -s localhost:8080/api/config | jq '.data.redacted'   # the file, secrets redacted, paths listed
+curl -s -X POST localhost:8080/api/config/apply --data-binary @new.toml   # writes + restart_required
+curl -s localhost:8080/api/config/presets | jq '.data | {applies, caveats}'   # menu data: physical params only
+curl -s localhost:8080/api/config/presets | jq '.data.regions'   # the region menu a picker filters by (derived from the rows)
+curl -s localhost:8080/api/config/slots | jq '.data.starters'      # one-click plans resolved for THIS file
+curl -s 'localhost:8080/api/snoop?n=20' | jq '.data | {cursor, retained, heard}'   # every heard frame, as fields
+curl -s 'localhost:8080/api/metrics?minutes=180' | jq '.data.summary'   # per-minute deltas of the same counters
+curl -s localhost:8080/openapi.json | jq '.paths | keys'  # the contract (a test keeps it true)
+curl -s localhost:8080/api/status | jq '.data.identity.position'   # lat/lon/alt, both airframes' scales, next_epoch
+curl -s -X POST localhost:8080/api/advert -H 'content-type: application/json' -d '{"protocol":"both"}'   # one now
+curl -s -X POST localhost:8080/api/config/position -H 'content-type: application/json' -d '{"lat":48.8584,"lon":2.2945,"alt_m":35}'   # writes the file
+curl -s localhost:8080/api/status | jq '.data | {now, identity}'   # who this radio transmits as, and the clock its next_epoch counts down against
+curl -s -X POST localhost:8080/api/config/adverts -H 'content-type: application/json' -d '{"action":"disable"}'   # writes enabled=false, answers restart_required (refused if path_hash = "auto")
+curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":43200}'   # 43200 = the default for all three broadcast tables (12 h)
+docker compose --profile sim up --build      # lab profile: no device access, web on 127.0.0.1:8081
+docker compose --profile radio up --build    # the real radio: needs ./config/config.toml + RR_ADMIN_PASSWORD (the seed names it as [web] admin_password_env; unset = the daemon refuses to start)
+mosquitto_sub -h 127.0.0.1 -p 1883 -v -t '#'   # both trees: msh/… and rustrepeater/meshcore/…
+                       # (1883 is the MQTT default; this bench has no broker there —
+                       #  the captures were taken against `mosquitto -p 18841 -v`)
+BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh   # live bus/API/stop checks (needs a broker)
+```
+
+The dashboard can start a scan too (`POST /api/scan/start`, `POST /api/scan/stop`):
+the same parked request, plus the one thing only the HTTP side does — writing the
+default `[survey]` grid into a file that has none, through `config_api::write_toml`
+and only for the keys the request named. A `run` started from a file with no
+`[survey]` refuses the CLI verb with `no_survey` for exactly that reason. A scan
+that was stopped by a **signal** does not resume the repeater (fact 45): `docker
+stop` asks for the process to end.
+
+`[mqtt]` does **not** need `[web] listen` (an earlier note here said it did, which is
+wrong): the scan loop builds `server::Shared` for the companion socket anyway and hands
+that same view to the publisher, so `[mqtt]` with only `[server] port` publishes. A
+A credential missing from **both** the environment and the file is the case that
+disables it — `password_env` wins while its variable is set, and an unset one falls back
+to a stored `[mqtt] password` (fact 42, amended 2026-12-11) — and it says so out loud:
+grep for `mqtt publisher disabled`, not just `mqtt:`, when a run publishes nothing. It
+also warns (once per connection) when a `[[radios]]` member has
+no name of its own, because `[mqtt] client_id` is fabric-wide and MQTT-3.1.4-2 makes
+the broker drop one of two connections that share an identifier: the symptom is
+`broker closed the connection … a drop this soon after CONNECT is usually the
+identifier` and **zero** rows on the bus, not an error at startup.
+
+The HTTP API (`[web] listen`) is a *reader* of `server::Shared` and a writer of the
+same parked requests the companion socket uses; it never touches the radio, so a
+`backend = "sim"` run is an honest smoke test of it (`rustmesh-sim` emits no RF). A
+monitor run refuses `POST /api/send` with 409 — at the endpoint and again in the
+scan loop. `docs/web-api.md` is the endpoint reference.
+
+## The UI
+
+`ui/` is the dashboard — Vite + React + TypeScript, hand-rolled CSS design system
+(`ui/src/styles.css` for the tokens — **both palettes** — and the shared
+primitives; each page's own rules live in `ui/src/styles/<page>.css`, imported by
+the component that owns them),
+lucide-react icons, no component kit, no router library
+(eleven nav items over the history API: `/` `/events` `/scan` `/metrics` `/nodes`
+`/map` `/tx` `/slots` `/identities` `/channels` `/config`; `/snoop` is the old
+Packets deep link and `/log` opens Raw log, neither a separate nav item).
+**Identities are named rows and slots select them** (2026-12-12, semantics fixed
+2026-12-13): an identity is an **entity** — every enabled `[mc_advertise]` /
+`[nodeinfo]` / `[position]` table (implicit entity, `id` = the kind string) and
+every `[[identities]]` row (its own `id`). A declared row does **not** cover or
+replace its kind: `identity_entities()` is every enabled table **plus** every
+enabled row, **built-in tables first**, and that order is load-bearing, because
+the *first* entity of a kind is the identity this radio originates as (`run.my_id`
+is that nodeinfo key's node number) and the one `[mc_relay] path_hash = "auto"`
+stamps repeats with. The first version let one **disabled** added row shadow its
+kind, so the dashboard's *Add identity* click (which creates it off — a MeshCore
+advert with no name is refused by every peer) silently took the bench's own node
+id and its flood-path stamp away, and because `Config::validate` still keyed the
+`auto` and `[retry]` overhear checks off `mc_advertise.enabled` while the route
+armed the *row*, **every** add and remove on the deployed file answered
+`path_hash = "auto" … but [mc_advertise] is disabled`. Adding is now purely
+additive; to hand a row the run's identity, turn the table off, which is what
+`remove` on `mc_advertise`/`nodeinfo`/`position` writes (`enabled = false`, never
+a deleted block). `Config::mc_advert_armed()` is the one question for *"does
+anything stamp us?"*, so disabling one of two armed adverts is allowed and the
+write that leaves **none** is the refusal that stays. `add` honours `enabled` and
+answers the row it generated (`mc_advertise-1`, not `null`); `kind: "position"`
+is accepted **once** (`[position] enabled` counts, a second is 409); and
+`mc_advertise` / `nodeinfo` / `position` are ids in this API, so a declared row
+may not take one. MeshCore's `isValidName` rule now lives in
+`rustmesh_meshcore::identity::name_problem` and `Config::validate` applies it to **both**
+identity halves (it ran only on `[mc_advertise]` before, which is why the route
+accepted `a[b]c` and a hand-written row was never checked) — the peer **strips**
+those characters, so a name the air would rewrite can never be written at all.
+**Assignment is owned by the slot**: `Slot.identities` is a list of entity **ids**,
+but a slot carries **ONE** entity (2026-12-14, the operator's decision): the
+`/slots` picker is a single select, and `Config::validate` and the draft check
+refuse a second value by name (`slot "x" carries 2 identities (…) — a slot
+carries one`) — egress resolves by kind and the editor cannot show two; the
+picker still **moves** an id off its first carrier, and a draft holding a
+removed id shows as `<id> — no longer offered` with a refusal that names the
+fix (`… it was removed or renamed; pick another for this slot, or add it again
+on /identities`). `/slots` is therefore the only place an assignment is
+edited, and a removed slot simply drops its identities.
+The identity is then **dormant, not invalid**: no dangling `[mc_advertise]
+slot = …` refusal, no "Not applied". Old files keep their table-owned `slot`
+keys working until any slot has an explicit `identities` list, at which point
+the slot lists are authoritative and the old keys are ignored. `GET
+/api/config/effective` resolves `mc_advertise.slot` / `nodeinfo.slot` /
+`position.slot` from `Config::identity_egress`, so an unassigned identity
+answers `slot: null`. `/identities` edits only the definitions and states
+`carried by slot X` read-only (no picker, no slot write); `Send now` only
+queues (`POST /api/advert`) and never claims a transmit. The Overview renders a
+read-only `IdentitySummary` that links back to the definitions. The one non-local asset is
+the map's basemap: `/map` uses **Leaflet + OpenStreetMap raster tiles**, so the CSP
+in `web/assets.rs` names `https://tile.openstreetmap.org` in `img-src` and the page
+says out loud that the tiles come from there and are OSM's terms. **The same
+responses answer `Referrer-Policy: origin-when-cross-origin`, never
+`no-referrer`: their CDN refuses a referer-less tile request with HTTP 200 and a
+valid "Access blocked" placeholder PNG, so the browser reports no error, Leaflet's
+`tileerror` never fires, and the map only fills with grey tiles — which is what
+the operator saw. A test in `assets.rs` pins the header and
+`docs/osm-tile-usage.md` §1 carries the measurement.** It is Leaflet and
+not a charting library because Leaflet draws markers in **SVG by default**
+(`circleMarker`), which is what the design rules allow; it does not request images.
+It is **embedded into the daemon binary**
+(`crates/rr-daemon/build.rs` copies `ui/dist` into `OUT_DIR`; `web/assets.rs`
+serves it), so a daemon install is a single binary with no node toolchain:
+`cargo run -p rr-daemon -- monitor cfg.toml` with `[web] listen` serves the
+SPA at `/` (browser `Accept: text/html`) or the JSON index (curl), unknown
+extensionless paths fall through to `index.html`, unknown `/api/*` answers a
+JSON 404. `ui/dist` and `ui/node_modules` are build artifacts — never committed;
+a missing `ui/dist` yields a placeholder page (API unaffected).
+
+```sh
+cd ui && npm ci && npm run check:tokens && npm run build   # tokens, then tsc -b && vite build → ui/dist/
+cd ui && npm run dev               # Vite on 5173, /api proxied to the daemon
+```
+
+Rules: the page reads only the API (`/api/*`, `/api/events` WS); the one credential
+lives where its lifetime belongs — the admin password in `sessionStorage`
+(`rustrepeater.auth`, so a closed tab forgets it) — and travels as an
+`Authorization: Basic` header or as `?auth=<base64 admin:pw>` on the WS handshake,
+same origin only. There is no `localStorage` token any more and no `Bearer` path:
+`api.ts` has exactly one reader of the credential, so a request can never present
+something other than what this browser signed in with, which is also what makes a
+refusal attributable (`noteUnauthorized(offered)`); the config editor is a
+paste-a-candidate-TOML box (never a round-trip of the redacted file) and apply answers
+`restart_required`, never a live reload — the single exception is the password, which
+`PasswordCard` writes and adopts in the same round trip (`auth.setPassword`) because a
+page that changed the credential and kept offering the old one would log itself out;
+the gate renders on **one** fact — the daemon refused the credential this page sent
+(fact 47) — so a browser that answers for itself is never handed a second sign-in,
+and every refusal maps to the same gate. It records the refusal without erasing
+what the browser holds, because a mistyped password must not silently discard one
+that used to work; *Logout* drops it and shows the gate.
+The `/channels` editor
+asks for a key once (`type="password"`, no autofill, no `localStorage`, cleared
+on submit and unmount) and never renders one back, because no endpoint serves
+one. Tests: none — the
+build is `tsc -b && vite build`; UI logic is verified by the curl/WS smoke test
+against a `backend = "sim"` run, and now also by a real browser round-trip
+(Brave over the LAN, `[web] key_edits = "any"`) that added, renamed, rekeyed,
+regenerated and removed channels with an empty console.
+
+The two **live read surfaces share one scroll behaviour** (`ui/src/hooks/useFollowScroll.ts`):
+`/events` (`edge: "bottom"` — oldest-first, its `.event-list` is its own scrollbox)
+and `/snoop` (`edge: "top"` — newest-first, and `.snoop-list` has no height so the
+*document* scrolls, which is why it passes no ref). A view at the edge follows; a
+view the reader scrolled away is frozen *and* held still by compensating rows added
+above it; returning to the edge resumes. `seen` only advances while following, so
+the `Follow live` button's count is an honest "N new while you were reading".
+`/nodes` sorts on the server's rows (which are newest-`last_seen` first) with a
+picker over six keys and a direct-first checkbox that partitions on `hops === 0`;
+`rustrepeater.nodes.sort` / `.direct` hold it. Neither page has a control that hides
+rows: the console's old Pause kept its own frozen snapshot of the buffer, which is a
+second truth about what the daemon logged.
+
+**The console's live strip (2026-11-30, operator ask).** `/events` opens with
+five counters — `events` (with a per-minute rate), `heard` (`rx-*`), `decoded`
+(`dec-*`), `on air` (`tx`/`mc-adv`/`nodeinfo`, the receipt-only rule of fact 39)
+and `failed` (`tx-refused`, `tx-err`, `*-err`; attempts, never transmits) — plus
+an arrival plot. `ui/src/live.ts` is the single definition of those kinds and of
+the filter: `e.seq > liveFrom`, the same one `AirActivity` uses, so the REST
+seed, the WS backlog and the daemon's restored `[state]` tail are excluded, and
+the header says how many rows in the list are therefore history. The plot bins
+the live rows by **daemon** `ts` into at most 56 columns and prints each
+column's width and the peak; it never mixes in the client clock. Clear empties
+the buffer *and remounts* the strip, so the counters and their clock restart
+together; a page left open on a quiet air keeps ticking with zeros rather than
+inventing traffic. Layout moved from a `100vh - px` height to a flex column:
+`.console-wrap` fills the viewport minus its padding and `.event-list` is
+`flex: 1 1 0; min-height: 240px`, so the strip can wrap at 700 px without
+pushing the list off-screen. Browser-verified against a `backend = "sim"`
+daemon: three TX receipts made three bars and `events 3`; a reload seeded three
+rows and counted none of them; Clear reset to zero; the next two receipts were
+counted; a MeshCore send with no `[[mc_channels]]` table turned the
+`failed` cell red at 1.
+
+**The sidebar owns the run, not a page (2026-12-03).** `RunControls`
+(`ui/src/components/RunControls.tsx`) sits under the nav: the mode badge, one
+button that switches `monitor ⇄ run` through `POST /api/mode` (a parked
+`restart::Target::Mode`, so the loop leaves cooperatively and re-execs — the same
+mechanism a scan start uses), and `Stop daemon…` with a confirm step. Shutdown
+used to live in the Transmit page's right column, which made ending the daemon a
+control of a page about one message; it is a property of the *run*. The page
+proved a bug this round exposed: `web/config_api.rs::summary()` hardcoded
+`"monitor_only": false`, so every config view claimed "relay run" in a monitor
+run. `summary(cfg)` is a *file* view and cannot know the mode, so the run fact is
+set by the handlers (`effective_payload`, `get_config`) from `Shared` as
+`run_mode` (`run|monitor|survey`) and the derived `monitor_only`.
+
+**The sidebar slimmed to three things (2026-12-04, operator ask: "too crowded,
+needs scrolling").** (1) The run card prints **no sentence**: the badge is the
+mode word — `RELAYING` / `MONITORING` / `SCANNING` (was `run`/`monitor`/`survey`)
+— and the explanatory clause moved to its `title`. (2) **Stop daemon left the
+sidebar** for the two pages that own a run: Overview and Config render
+`<RunControls destructive />` in their page head, and the More sheet keeps the
+destructive copy for phones (`.page-head .run-card` is `display: none` under
+760 px). The mode switch and Restart stay everywhere. (3) **`Forget credential`
+is `Logout`** (`InstallApp.tsx::Logout`, formerly `ForgetCredential`): it
+subscribes to the auth store so it appears the moment a credential is held and
+disappears when it is dropped, instead of rendering a dead button. (4) The
+**live metrics strip** (`SidebarMetrics.tsx`, `styles/sidebar-metrics.css`) is
+`/api/status` (5 s) + `/api/noise` (10 s) in the columns convention: six
+counters on one wrapped line of `term value` chips (`RX`, `MT/MC`, `TX`, `CRC`,
+`Duty`, `Nodes`) rather than six rows, then a per-slot `floor / gap / use` table
+with the slot name as the row header and every unmeasured value an em dash. It
+is **hidden under 1200 px** — a narrow window has neither the width nor the
+vertical room, and `/metrics` carries the same numbers.
+
+**First run is a checklist, not a wall (2026-12-03).** `FirstRun.tsx` reads
+`/api/config/effective` and shows three steps — arm a channel key, set the scan
+plan, leave RX-only — each linking to the page that owns it, and disappears once
+all three are true. The auth gate also stopped blocking a daemon that configures
+no credential: `gateOpen()` asks `observeNeeded(effective.authenticated)` rather
+than inferring "a gate appears whenever nothing is stored", which put a modal in
+front of every page of a loopback bench with no credential to type.
+
+**`/scan` answers "what airs are here" (2026-12-03).** `GET /api/scan` carries
+`presets[]` — every firmware/MeshCore preset row joined to the survey table by
+`(kind == protocol) ∧ (sf,bw equal) ∧ |row.freq − preset.freq| ≤ bw_khz·500` (the
+±BW/2 CAD skirt of fact 44) — with `verdict` `heard` (a framed decoded),
+`detected` (CAD hits, nothing decoded), `quiet` (visited, nothing detected) or
+`unsampled`. `presets_note` repeats the join rule and says `quiet`/`unsampled`
+are this run's sampling, never proof a preset is unused. The page offers
+**Use in a slot** per row, which writes `rustrepeater.slots.prefill` and lets
+`/slots` pick it up once (and clears it), so finding an air and using it are
+one click apart.
+
+The `/slots` page is one edit surface. It holds the scan plan as structured
+drafts (the thirteen slot keys, optional keys absent not empty) in `localStorage`
+(`rustrepeater.slots`), shows the server-computed diff and per-slot view, and
+writes through `POST /api/config/slots` itself — one call, `restart_required` in
+the answer. **Preview is `dry_run` on that same route** (2026-12-14): the
+candidate is validated by the same `check`, so the refusal it shows is the
+refusal Apply would give, but the file, the `.bak` and the run are untouched —
+before the flag existed, Preview POSTed the write route and wrote the file,
+which made the sticky bar's "nothing is written until Apply" false. Drafts never
+silently become the file: the draft is dropped on a
+successful write, because the file on disk is then the draft, and reloading
+re-reads the file. Above the slots sits **Start from**, one button per starting
+plan from `slots.starters` (`Meshtastic LongFast`, `MeshCore US standard`,
+`Meshtastic + MeshCore`); a click fills the drafts with that plan's slots through the same
+`presetPatch` a picked preset uses, so the derived keys stay cleared and the
+daemon fills them in. There is deliberately no stored-plan/named-group surface:
+an operator asked for "an easy click", not a second noun to manage.
+
+**The other edit surface is `/channels`**, and it is the only page that ever
+handles a secret. It reads `effective.channels_file` (the file's table: hash,
+`key.ok`, bytes, `is_tx_default`) and offers five writes against
+`POST /api/config/channels`: Add (an upsert that appends a block; Meshtastic is
+one `[channel]`, so a second is refused in the panel), Set key… (a write-only
+`password` field whose value lives only inside the mounted dialog), Generate
+(two-step, because it replaces a key peers may be using), Rename… (name-only; the
+Meshtastic copy says the hash moves, `old → new`, and the MeshCore copy says it
+does not) and Remove (two-step, naming the successor egress or that the
+protocol's sends are refused until a row exists). Every action goes through one
+`write()`, one outcome notice and one refetch; `new_toml`/`diff` are deliberately
+not rendered, because the page must not paint server text that contains the key
+line on the assumption the server masked it. A 403 `not_loopback` notice repeats
+the server's remedy (`ssh -L …`, or `key_edits = "any"`).
+**`use_aead` rides `set`** (gap 10, 2026-12-08): a Meshtastic channel's cipher is
+a checkbox inside the key dialog, never a second write path — and it is
+`Option<bool>` all the way down, so an *absent* flag on a rekey leaves the file's
+line alone instead of writing `false` over it. Set-only and Meshtastic-only, and
+both refusals name the reason (MeshCore has no AEAD channel; a rename or remove
+does not touch a cipher). The row list badges an AEAD hash `AEAD`, because the
+header byte alone cannot say it and a peer that guesses wrong cannot open the
+channel. `set` is the only action that can carry it. `transport_codes` (gap 11)
+is **read-only in the GUI**: `mc_relay.transport_codes` is served as hex pairs
+with an empty array (never absent) when nothing is declared, and the config page
+prints `scopes <list>|none`; writing it is still `POST /api/config/apply` or a
+hand edit, because a list-of-pairs editor for one rarely-used setting is more
+surface than it is worth. An empty table still relays a **wildcard-scoped**
+flood (`codes[0] == 0`), because `findMatch` maps it to the flood-allowed
+wildcard region — the first gate refused it too, which silently stopped
+relaying scoped clients' frames on air until it was corrected 2026-12-10.
+A specific scope is relayed only when the table names its **first** code;
+`codes[1]` is the sender's return-region hint and never gates a forward.
+**The MeshCore relay switch is a write, on `/config` (2026-12-10).**
+`POST /api/config/mc_relay {"enabled":bool}` moves that one key through the one
+write path and answers `restart_required`; `McRelayToggle.tsx` shows the **file**
+value (the armed run's value until restart is a badge away), so a page cannot
+present the armed value as the edit. The route refuses to arm a copy with no
+stamp: no `path_hash` plus an enabled `[mc_advertise]` writes `"auto"` beside the
+bit and says so in `warnings`, and a one-slot plan with `same_slot = false` gets a
+warning naming `same_slot` (the route never makes a direction decision).
+**Meshtastic mute is a role now, not just `monitor` (2026-12-10).**
+`client_mute` is the fourth `[relay] role` / slot-role spelling
+(`ROLE_CHOICES`), ported from `FloodingRouter::isRebroadcaster()`
+(`:167-170`) and the upgrade gate that is false for it (`:74`): a muted slot
+hears, records the seen entry, and stops before the queue — unlike `monitor`,
+which keeps no relay state at all. `rustmesh-meshtastic::identity::role_number` maps it
+to firmware's `CLIENT_MUTE = 1`, so nodeinfo reports mute rather than client. The
+`/slots` picker is server-driven (`role_choices`), so the option appears without a
+UI code change; graded by `a_client_mute_role_hears_the_frame_and_airs_nothing`
+against a `role = "client"` contrast.
+**The published default keys are a separate read-only card**
+(`effective.default_channel`, from `config_api::default_channel_view`), because they
+are armed but not editable: it names each built-in RX row, the hash it answers,
+which protocol's rule that hash follows (Meshtastic tries a key for *any* hash it
+is not claimed by, MeshCore answers *one* hash), whether the file's own row already
+is that key (then the row is suppressed rather than doubled), and how to drop the
+whole behaviour. The unnamed Meshtastic default (`02`) and MeshCore `Public` stay
+RX-only; the one TX exception is the separate built-in `LongFast` row (PSK #1,
+`0x08`) in `effective.channels`, which `/tx` offers as an explicit selection and
+`POST /api/send` accepts as `channel: "LongFast"`. `/snoop` uses the matching flag:
+a frame no key opened says `encrypted — the default key didn't open it either` when
+`tried_default` is set, which is a different fact from "nothing is armed for hash
+0x…".
+
+**`GET /api/config/presets` is that page's menu data** (`web/presets_api.rs`):
+the curated tables from `rustmesh_meshtastic::presets` and `rustmesh_meshcore::presets`, every
+row cited line-by-line to `references/firmware` (`MeshRadio.h` for SF/BW/CR,
+`RadioInterface.cpp` for the band edges and the slot formula) or to MeshCore's
+docs and meshmonitor's picker, served as one envelope with `applies` — the five
+keys an editor copies — and a per-airframe `caveats`. The rule both tables are
+built around is the one this project already lives by: **a preset is the physical
+layer only.** `preamble`, `sync_word` and `ldro` are not fields anywhere, because
+the daemon derives them from the protocol and the SF and freezing a derived value
+is fact 30's deaf-MeshCore bug; choosing a preset therefore *clears* those three
+draft keys plus `dwell_ms`, so a dwell tuned for SF11/250 cannot survive a move to
+an SF7 slot and leave it blind. `verified` separates the three airs this bench has
+received itself (`longfast-us`, and the MeshCore net at both SFs it has run:
+`us-ca`, `us-ca-legacy-sf11`) from the cited ones, and each table leads with its
+verified row so a picker's default is measured air, not transcribed air. `bw_khz`
+stays integer kHz like the config file, so a 62.5 kHz row carries `62` and its
+`note` states the real bandwidth in words. It also carries `regions` (the menu a
+picker filters by, derived from the rows). `starters` is **not** served here: it
+lives on `GET /api/config/slots` because a starter is only valid for a file. The
+presets-side tests still pin that every preset id a starter could name exists.
+
+Design rules (see `ui/src/styles.css`): **two palettes, one token contract** —
+`--x` in `:root` (dark) and `[data-theme="light"]`; no gradients, no
+border+shadow pairs; body copy stays within 65 `ch` (`.n`, `.notice`,
+`.page-head .sub`, `.page-foot`); two type families max (sans + mono); emphasis
+is weight, never italic; one accent (`--teal`); state is never carried by color
+alone — counters, badges, and text accompany every tinted value; spacing is in
+multiples of 4 px; every interactive target is at least 44 px; press feedback is
+`scale(0.96)`; transitions are transform/opacity only, ≤300 ms, entry ease-out,
+and `prefers-reduced-motion` is honoured globally. The one deliberately unusual
+rule: hover filter transitions (`filter: brightness` on `.btn`) stay — they are
+state hover, not motion. One trap that bit here: **the shared stylesheet's
+single-word classes are global**, so a local element must not borrow one — the RSSI
+histogram gave an empty bucket `.empty` and inherited the padded "nothing here"
+placeholder block, which measured 88 px inside a 44 px strip and drew over the
+caption. Empty buckets are `.none` now.
+**A collapsed `<details>` is only hidden by the UA sheet, so any `display` on its
+content unhides it.** `.intv-body` and `.pw-body` both set `display: flex`, which
+overrides `details > :not(summary) { display: none }`, and the result was every closed
+interval picker painting its ten preset buttons plus Write as a row of empty bordered
+boxes under the summary (837 px of visible content in a closed element, measured). Both
+sheets now carry `details:not([open]) > .X-body { display: none }`. The reason this is a
+rule and not a one-off: `grep -rn "<details" ui/src/components/` finds twelve files that
+could take the same shape, and the symptom is invisible to `tsc`, to
+`npm run check:tokens` and to a text dump — it is only visible in a rendered page, which
+is why the closing check here is a DOM hit-test over all eleven routes
+(`paintedWhenClosed: []`), not a read of the stylesheet.
+
+**The palettes are rust now (2026-12-13, operator ask: "dark and light theme
+that is more rust like").** Both palettes were re-hued as *weathered iron*:
+warm charcoal-brown dark surfaces (`--bg #16110d`), a rust/iron-oxide accent
+(dark `#f08a52`, light `#9c4221`), warm paper light surfaces, warm-hued greys,
+and the logo tile/favicon/PWA icons regenerated from the same SVG (rust arcs on
+a warm-brown tile, amber sun kept). The accent token **keeps the name
+`--teal`** — it is the contract's accent slot and the value is the theme's;
+`badge.teal` / `tone="teal"` class names went with it, deliberately. Protocol
+identity colours did **not** move: Meshtastic keeps a patina green
+(`--map-mt #3ecfb2` — the colour rust leaves on copper, and unmistakably not
+the accent) and MeshCore keeps violet, because the two airframes must stay
+distinguishable on `/map` and in chips. Light amber moved to `#7a5400` (the
+warm `--surface-2` is darker than the old cool one, so the old `#8a5c00` fell
+to 4.3:1). Every pair was pre-verified numerically and then re-measured on the
+rendered page in both themes over CDP (`/`, `/config`, `/nodes`, `/events`:
+zero sub-AA entries; the two audit hits are a `disabled` button — WCAG-exempt —
+and the empty-state glyph's stylesheet `opacity: 0.35`). The fixed-colour
+sites that travel with a palette change, all updated together: `index.html`'s
+two `theme-color` metas, `theme.ts`'s runtime meta, the manifest splash,
+`sw.js`'s offline shell, `build.rs`'s placeholder page, `MapPage`'s Leaflet
+fallbacks and the six PNG icons (maskable recipe re-measured from the old PNG:
+512 `#16110d` canvas + logo rendered at 358 px centred).
+**Light, dark and auto landed 2026-12-06 (operator ask).** The dashboard had one
+palette ("dark surfaces only"); it now has a light one beside it, and three
+preferences — **Auto** (default: follow the OS), **Dark**, **Light** — stored per
+browser in `localStorage` `rustrepeater.theme`. The rule that made it cheap is that
+**a theme is a token swap**: `styles.css` gained the derived-role tokens a literal
+audit said were missing (`--well`, `--sidebar-bg`, `--hover`, `--chrome-bg`,
+`--chrome-bg-2`, `--scrim`, `--scrim-soft`, `--accent-line`, `--accent-rule`,
+`--accent-glow`, `--accent-spark`, `--accent-tint-row`, `--accent-line-soft`,
+`--selection`, `--on-accent`, `--warn-line`, `--danger-line`, `--danger-rule`,
+`--danger-glow`, `--on-danger`, `--ok-ink`/`--ok-ink-dim`, `--warn-ink`,
+`--err-ink`/`--err-ink-dim`, `--diff-add-ink`, `--diff-del-ink`, `--log-ink`,
+`--blue-line`/`--blue-rule`/`--blue-soft`, `--violet-line`/`--violet-soft`,
+`--map-mt`, `--map-mc`, `--shadow-up`), every page sheet was rewritten onto it
+(`npm run check:tokens` in `ui/scripts/check-colors.mjs` fails the build tree on a
+raw hex outside the palette block), and the light values were then *measured*, not
+eyeballed: an AA sweep over every rendered text node on all eleven routes in both
+themes found `--teal` at 4.3:1 and `--amber` at 4.1:1 on the tinted cards and
+`--dim` at 4.0:1 in the 9.5–11 px chrome labels, so those three tokens moved to
+`#0c7164` / `#8a5c00` / `#57627c` (5.2 / 4.8 / 5.4:1 on `--surface-2`). The same
+sweep then ran on the dark palette and moved its greys too — `--muted`
+`#8a94a8 → #9aa6bc`, `--dim` `#5d6a80 → #8a96ac` — because the 9.5–11 px chrome
+labels `--dim` paints were 3.2:1 on a card and 3.4:1 in the sidebar, i.e. below AA
+on text a literal audit never saw in a rendered page. Rule to keep: **contrast is
+measured on the rendered page in both themes, not inferred from a token table**.
+
+Three halves that must not drift apart, and one that cannot be merged:
+- **Pre-paint**: `ui/public/theme-init.js`, a *blocking* classic script in `<head>`
+  (`index.html`), writes the attribute before `<body>` exists. Without it a light
+  machine paints the dark palette until the deferred module graph arrives — the
+  exact flash a light theme exists to avoid. It is a file and not an inline block
+  because the CSP is `script-src 'self'`; an inline block would need a `sha256-`
+  hash recomputed on every edit, and a stale one fails closed to a dark flash.
+  `web/assets.rs` pins the contract (a test asserts the file is in the bundle, that
+  it names the same `rustrepeater.theme` key and the same `prefers-color-scheme`
+  query, that `<head>` loads it *without* `defer`/`async`, and that the document
+  declares `content="dark light"`), and it is `no-cache` like the other fixed-name
+  shell files.
+- **Runtime**: `ui/src/theme.ts` — the storage key's owner, `setTheme`/`initTheme`,
+  and one writer of `documentElement.dataset.theme` + `.style.colorScheme`. It
+  replaces `index.html`'s two media-tagged `theme-color` metas with the single
+  resolved one (a script cannot edit a media-tagged meta, and an installed window
+  must not keep a navy bar over a white page). A pinned choice ignores an OS flip;
+  only `auto` repaints. The OS answer is a live `matchMedia` subscription, not a
+  stylesheet, because a media query cannot be *switched off* by an explicit choice.
+- **Control**: `components/ThemePicker.tsx` (`ui/src/styles/theme.css`) — three
+  segmented buttons with `aria-pressed`, chosen state carried by word + weight +
+  rule, never tint alone; the sidebar's copy is the compact three words in its foot
+  (beside Logout/Install — browser facts live where the session ends), and the More
+  sheet carries the full card with the resolved answer printed in words.
+- **The one thing that cannot follow a token**: Leaflet writes SVG attributes, not
+  CSS, so `MapPage`'s `circleMarker` colours are read off the document
+  (`getPropertyValue("--map-mt"/"--map-mc")`) once per rebuild and the marker
+  effect depends on `useResolvedTheme()`, so a flip after mount re-reads instead of
+  leaving one theme's markers on the other theme's tiles.
+- Worker and no-build fallbacks follow the **OS**, not the operator's preference:
+  a service worker cannot read a page's `localStorage`, so `sw.js`'s offline 503
+  and `build.rs`'s placeholder page use `@media (prefers-color-scheme: light)`
+  and say so rather than pretending to know the override.
+- `theme-color`/`color-scheme`: two media-tagged `theme-color` metas for the
+  pre-bundle frame, `color-scheme: dark light` so the UA's own controls follow, and
+  the manifest's splash stays one dark value (a PWA has exactly one, and a second
+  manifest is the only way to move it — not worth a second document for one
+  splash screen).
+
+**The wording sweep landed 2026-12-09 (operator ask: "audit the entire UI,
+wording and sentences … nothing is wordy").** `docs/ui-audit.md` is the audit;
+the rules it settled are now the repo's copy contract, and `tools/ui-copy-lint.mjs`
+counts them (before: 5 page-footers / 37 strings over 25 words; after: 0 / 13):
+**one sentence per element** (head summary ≤12 words, tooltips ≤15);
+**a rule is stated once per page** (ChannelsPage said "a key is write-only" seven
+times, SlotsPage said "nothing is written until Apply" five — each now lives in
+one place, the sticky Apply bar carrying the slots one); **the page-footer
+reader-note paragraph is deleted** (it existed on five pages, ~35 sentences);
+**nulls are short chips** (`not measured`, `unknown`, `off`), a full sentence
+only where the user is blocked — with the two documented exceptions kept
+deliberate (IdentityCard's node-id absence line ≤10 words, ThemePicker's
+resolved word); **multi-term funnel captions zero-collapse** (the TX card
+printed `0 failed · 0 yielded to another node · 0 duplicates · 0 not ours to
+repeat` at zero; it now says `nothing on air yet`, and the full funnel appears
+only when a term is nonzero). The audit's two confirmed render bugs are fixed:
+`server_port: null` rendered **`127.0.0.1:null`** on /config (the row now
+omits the companion socket when there is none) — and the same null in the
+Overview's `Reachable at` row (`0.0.0.0:8099 · companion 127.0.0.1:null` →
+the companion clause is dropped) — and the CAD row printed
+**`131.1000010351562 ms`** (`format.ts::msTrim`). The radio-name rule: a
+nameless config's derived radio is `"a"`, which rendered as `a · relaying` in
+the Overview subtitle and as an `a · primary` chip on /slots; both omit the
+name at ≤2 chars. What must NOT change is the audit's *What works well*:
+daemon refusals shown verbatim, "written, not applied" semantics, honesty
+notes (silence-is-not-evidence once per page, names/positions are claims once,
+the OSM third-party-tiles line once on /map, `tried_default` ≠ "no armed key").
+
+Two more conventions this round settled, both learned from the operator reading the
+real screen at 900 px:
+- **A disclosure carries a word, never a lone glyph.** `.page-help`'s summary is a
+   `?` disc *plus the word* `Help` inside one pill on the title line (`.ph-title`,
+   and `[open]` takes the full line so the body reads under the heading); card-level
+  help is `.inline-help` with a `+`/`−` marker and a sentence summary (`About this
+  card`). The old `.help-note` glyph styles are deleted — grep finds no user, so do
+  not bring them back.
+- **A card's numbers live in columns, not in a run-on.** The noise brief is a
+  six-column `table.nb-table` with `table-layout: fixed`, numeric columns flush
+  right, and the spark filling its cell; `.cfg-row` is the same idea for the config
+  facts (`minmax(9rem,14rem) minmax(0,1fr)`, value on one left edge). Values the
+  daemon did not measure render as an em dash at `--dim`, never 0.
+- **The page head reserves room for its summary.** `.page-head > div:first-child`
+  is `flex: 1 1 26rem` and `.page-head .sub .mono` is `white-space: nowrap`, because
+  a control cluster on the right otherwise squeezed `05:10 PM` into an orphaned
+  "PM" line and pushed the Help pill onto a third row.
+- **A closed disclosure's summary must name what it edits, and a control to
+  change a setting must never be gated on that setting already being on.** The
+  operator's "is it possible to change broadcast/advert and position from ui? I
+  can't find it" had two causes, neither of them a missing feature — all three
+  tables already had `POST /api/config/{adverts,nodeinfo,position}` and an
+  `IntervalPicker`. (a) `Dashboard.tsx` gated `PositionCard` on
+  `data.identity?.position`, which is the **armed** schedule, so a file with no
+  `[position]` (or `enabled = false`) got no card, and that card is the only
+  surface that writes the table: the door to the feature was locked from inside
+  it. It now shows whenever the daemon answers either half of the table, and the
+  row heading moves with it so it never dangles over a `null` card — with the
+  card unarmed, the `sent` chip became an empty padded box because only its
+  *content* was conditional, not the chip. (b) Every picker's `<summary>` read
+  "every 12 h" with no noun, so three closed pickers looked identical;
+  `IntervalPicker` now prints `advert`/`nodeinfo`/`position` first, derived from
+  the `table` prop it was already given rather than a new prop a caller can lie
+  with. And `/config`, the page an operator reads while looking for "advert",
+  printed one read-only `MeshCore advert …` number with no pointer: it is now one
+  `Broadcasts` row covering all three tables plus a `btn sm ghost` to the page
+  that writes them.
+**The phone shell and the PWA landed 2026-12-03 (operator ask).** The wrapped rail
+of eleven 44 px nav pills under 760 px is gone: that width now gets a **phone
+shape**, behind one shell table (`ui/src/nav.ts` — `label` for the sidebar,
+`short` for a tab) so the three surfaces cannot disagree about what exists.
+(1) **One 54 px sticky header row** — logo, wordmark, one status dot plus word,
+and one `…` glyph that opens the sheet. No rail, no second row, no wrapped pills.
+(2) **A painted bottom tab bar** over three sections — Overview, Live, Nodes —
+plus More. `--tabbar-h` (`58px + env(safe-area-inset-bottom)`) is reserved
+as `.main-inner`'s bottom padding, so no page's last card sits under the bar, and
+the sticky Slots Apply bar is lifted to `bottom: var(--tabbar-h)`. A route outside
+the three tabs lights More, which is also the "where am I" answer; `/snoop`
+resolves to the Live tab through `tabOf`.
+`safe-area-inset-{top,bottom,left,right}` are padded once each, and
+`viewport-fit=cover` in `index.html` is what makes them non-zero in an installed
+window. The active tab is a word at full weight **and** a rule above the glyph —
+never tint alone.
+(3) **The More sheet** (`components/MoreSheet.tsx`): every section as a
+two-column grid of 46 px cells, then `RunControls destructive` (the sheet is the
+phone's only Stop), then the install block, then **Logout**. A run action parked
+from the sheet closes it (`onQueued`),
+and closing returns focus to the control that opened it. `role="dialog"`/`aria-modal` over a scrim — the auth gate and
+the packet viewer already use that shape, so this is a third user of one
+convention, not a second one. Escape and the backdrop close it, `body.sheet-open`
+freezes the page under a finger, and it closes on every navigation
+(`useEffect(…, [route])`). `run.css` no longer `display: none`s the card at this
+width: the shell hides the sidebar copy and the sheet shows it full width, so
+"switch to relaying" is reachable from every phone page — which the old rail never
+offered.
+(4) **The PWA** (`ui/public/manifest.webmanifest`, `ui/public/sw.js`,
+`ui/src/pwa.ts`): `display: standalone`, `start_url: "/"` with `scope: "/"`, 192
+and 512 `any` icons plus a 512 maskable one (from `favicon.svg`, 358 px inset on
+`#0B0F16`), and four shortcuts. The worker **never touches `/api/*`** — a cached
+status document read as "now" is exactly the lie this UI's rules forbid — it is
+network-first on navigations, cache-first on hashed `/assets/*`,
+stale-while-revalidate on named static files, and answers a readable 503 if a
+navigation finds no shell. Registered after hydration (`registerServiceWorker`,
+`main.tsx`), skipped in dev; the daemon serves the two fixed-name PWA files
+`no-cache` with `application/manifest+json` on the manifest (`web/assets.rs`,
+measured: `200`, `manifest+json`, `no-cache`), pinned by two tests — the document
+parses and every icon it names resolves through `serve` with one maskable, and
+both files revalidate. (5) **Two grid traps this pass fixed, both of them the same bug in
+different clothes:** a `1fr` track is `minmax(auto, 1fr)` and its automatic
+minimum is the track's *min-content*, so five tab labels and a 320 px slot card
+both pushed the document 16 px sideways at 320 px. The tab bar's
+`grid-auto-columns` is `minmax(0, 1fr)` and `.slot-grid`'s floor is
+`minmax(min(320px, 100%), 1fr)`; a full-width sweep over `/` `/events` `/snoop`
+`/scan` `/metrics` `/nodes` `/map` `/tx` `/slots` `/channels` `/config` at
+320/360/390 px now measures `scrollWidth == clientWidth` everywhere (it found
+`/` at 320 px before the fix: 336 vs 320). Re-tapping the **lit** tab scrolls to
+the top of its page — the scroller is asked for, not named (`.main` on a desk,
+the document on a phone).
+`useInstall()` holds the browser's own
+`beforeinstallprompt` open for one button in the sheet and the sidebar foot; the
+page never invents an install promise. Safari's route (Share ▸ Add to Home Screen
+/ File ▸ Add to Dock) and the hard gate — **a service worker is refused on plain
+`http` outside `localhost`, so a LAN dashboard cannot be installed until it is
+behind `https`** — are stated in words, not designed around. Browser-verified at
+390×844 over CDP (Chrome for Testing 150, signed in with the admin password, mobile+touch emulation):
+tab routing and the lit tab (`Live` from `/events` and from `/snoop`), the sheet opening over
+every page with all eleven sections and the run card, a sheet section navigating
+and closing it, Escape and backdrop close, focus returning to the opener, back
+button keeping the lit tab in sync, and the Slots Apply bar measuring
+`top: 655 / bottom: 786` against a tab bar at `786` with the bar itself under the
+pointer. Desktop 1440×900 unchanged, sidebar's own `Install app` present. Also
+measured: `isSecureContext` true on `127.0.0.1`, false on `http://<bench-host>:8110`,
+where the sheet states the https/LAN boundary instead of offering a dead button.
+
+**Identity generation and one Live screen landed 2026-12-13 (operator round:
+"revamp the identity section … easy to generate an identity from the UI …
+merge snoop and events … airframes renamed Mesh Protocol").** The two halves:
+
+- **`/identities` has a generator.** One card picks the **Mesh protocol**
+  (`Meshtastic nodeinfo` / `MeshCore advert`), takes the protocol's name fields,
+  and `Generate identity` runs `POST /api/config/identities` with
+  `"action":"generate"`. The route creates or adopts the key through the
+  schedulers' own loaders (`load_or_create_keys` / `load_or_create_key` — no
+  second key format), writes the row enabled, and answers
+  `identity {node_id, public_key, path_hash, key_path, created}`. MeshCore's
+  nameless-advert rule blocks Generate before a key exists; a position has no
+  key and is refused by name. The public facts are also served read-only per
+  entity, so a card reads `node !…` after a restart. `key` stays a path and the
+  key path lives under a closed **Advanced — key path** (a closed `<details>`
+  paints nothing; the `details:not([open])` rule is in `identities.css`). The
+  page's own help is one sentence: *A slot carries each identity. Writes apply
+  themselves.* A generated row is dormant until `/slots` assigns it, and the
+  generator's `Assign on Slots` button is the next click.
+- **Events and Snoop are one Live screen.** `ui/src/components/LivePage.tsx`
+  owns one page head and a two-button switch, **Packets** (`SnoopBody`, the
+  default) and **Raw log** (`EventsConsoleBody`); the old wrappers remain for a
+  standalone mount, but the consolidated screen embeds the bodies so no page
+  renders two titles. `/events` is the canonical Packets route, `/snoop` is the
+  old deep link and also opens Packets, and `/log` opens Raw log. `tabOf()` in
+  `nav.ts` makes all three light the one **Live** nav item and the one phone
+  tab. The bodies keep every control: kind chips, live strip, follow-scroll,
+  clear, re-sync, protocol/kind/decrypted filters, retention, ring facts and
+  the packet viewer. `events_this_run`/`liveFrom` rules are unchanged. The copy
+  stays short: one summary per view and one short help line.
+- **The Overview's slots now show their identities.** The separate
+  **Configured identity** card is gone. `SlotCard` renders the entities
+  assigned to that slot (`off` / `not armed` / `on`, label, name, node id); an
+  unassigned configured identity sits in a **Not on a slot** card beside the
+  slots. `GET /api/config/effective` supplies the configured slot and key-derived
+  node id; `/api/status`'s `identity.items` supplies the armed truth. On
+  `/slots`, carried identities are removable chips and another is added through
+  a **select** (`Add identity…`), because a radio may know many entities — a
+  wrapped rail of one toggle per entity stops being readable.
+- **Remove on a slot-carried identity was fixed.** Removing an entity that a
+  slot still named left a dangling `identities = […]` reference, so validation
+  refused the candidate and the card stayed. `POST /api/config/identities`
+  `remove` now detaches the id from every `[slot]` / `[[slots]]` table before
+  validating. The page also stopped falling back to legacy cards when
+  `/api/config/effective` answers an empty `identities` array: `[]` is a real
+  "none left", while `undefined` remains the old-daemon fallback.
+- **Notifications were left alone** (the operator corrected the earlier
+  "change notifications" request): identities still use the shared
+  `Config updated` / `No changes` confirmation box; this round did not add
+  per-action notice titles.
+- **Graded:** `cargo test --workspace` **943 passed, 0 failed**, clippy
+  `-D warnings` clean, `npm run check:tokens` and `npm run build` clean, and
+  CDP browser checks at 1440×900 and 390×844 on a `backend = "sim"` run:
+  identity generate → Remove made the generated card disappear; the new
+  `/slots` select assigned `nodeinfo-1`; Overview then read
+  `Meshtastic nodeinfo · … · !…` inside that slot. `/events` opened Packets,
+  `/log` opened Raw log, `/snoop` opened Packets; all three lit Live; no
+  horizontal overflow. Screenshots (the session's scratch directory):
+  `ui-identities-after.png`, `ui-overview-identities.png`, `ui-live-events.png`,
+  `ui-live-frames.png`, `ui-live-frames-phone.png`.
+
+- **`--screenshot` in a headless browser races hydration** and photographs a blank
+  page; capture UI evidence over CDP (`Page.captureScreenshot`) after the page has
+  mounted. **The headless browser needs no paired browser** (verified 2026-12-11):
+  when the `browse` server's Brave is offline, run any Chrome for Testing or
+  Chromium build (`chrome --headless=new --no-sandbox --user-data-dir=<tmp>
+  --remote-debugging-port=<port>`) and drive raw
+  CDP from Node (built-in `WebSocket`, no dependencies) — `Target.attachToTarget`
+  + `flatten`, wait `Page.loadEventFired` + the SPA's mount, then
+  `Page.captureScreenshot`. Fresh profile = no logins; authenticate the dashboard
+  with the `?auth=<base64>` handshake param or CDP input events. The full recipe lives in
+  the operator's own agent notes, not in this repository.
+
+A fabric replay prints `bridge would shift <radio>:<slot> -> …` per grant and a
+`bridge replay: N frame(s) offered, M shift(s) granted <reason>=n …` tally: that
+is how a two-radio pairing gets checked against a real capture before anything
+goes on air. `[bridge] mt_require_channel = false` lets a Meshtastic frame cross
+onto an egress armed with a *different* channel — a verbatim digipeat needs no
+key, which is how you bridge the public channel (`0x08`) whose PSK you do not
+hold. Default is `true` (same channel only).
+
+`shutdown` is how a bench run ends now (`server.rs` sets `engine::Stop`, the scan
+loop leaves at the top of its next iteration and does its final `flush_state`);
+since fact 41 SIGTERM and Ctrl-C park that same stop, so a signal flushes too —
+what skips the flush is a **second** signal (or `kill -9`), which is the escape
+hatch for a wedged run and exits `128+signum`. `backend = "sim"` is **lab-only**:
+nothing auto-detects it, a config
+has to name it, the banner prints `SIMULATED`, and `rustmesh-sim` never emits radio —
+it exists so the multi-radio fabric is testable on a host with one CH341 (or
+none). `speed` compresses wall clock only; airtime is still computed and gated.
+
+Device selection (two radios on the bench): `--usb <bus:addr|port=<path>|
+serial=<s>>` on any rmesh command and on the daemon (`monitor cfg.toml --usb
+port=3-2`), or `[radio.usb] port = "3-2"` in config. bus/address move on every
+replug/reboot — **port path is the stable one**; ambiguous/unmatched opens
+print the adapter list. `rspike --usb <sel>` probes one board. SPI: `[radio]
+backend = "spidev"` (+ `[radio.spi]` device/chip/pins) or `rmesh --spi
+<node> --pins reset=..,busy=..,irq=..` — compiles, never tested on hardware.
+
+The CH341 on the dev host is VID:PID `1a86:5512` (currently bus 3, address
+3 — bus/address change on every replug/reboot, the tools auto-scan;
+`lsusb` to confirm).
+
+**A containerised run is not the repo bench's identity** (2026-12-11): a deployed
+container creates its own identities in its volume
+(`/var/lib/rustrepeater/{mc,mt}-identity.key`) unless a file or a bind mount names
+them, so it signs as a **different node** on both airframes — and its MeshCore
+flood stamp, which is the leading byte of its own public key (fact 29), is
+therefore not `7d` either. Read `GET /api/status`'s `identity` block before
+grepping the air for a stamp: a `path=7d` witness search on a deployed run's air
+finds nothing **by construction** (fact 21). The repo bench's own identities are
+unchanged: Meshtastic `!150d024b` (`config/mt-identity.key`) and MeshCore
+`7d1b09` (`~/.config/rustrepeater/mc-identity.key`), which is what `rmesh
+mc-advert` signs with.
+
+## Verified hardware facts (do not re-debug)
+
+All in PLAN.md §1.3; highlights that bite hardest:
+
+ 1. **CS toggle per command + IN-echo drain are mandatory** (§1.3-15):
+    CS=GPIO0 must go low→high around every 0xA8 stream packet (commands
+    latch on the rising edge; our stack never touched CS → nothing ever
+    latched), and the CH341 echoes every EP2 OUT on IN — unread echoes
+    stall the bridge. The old "LSB glitch / bit-bang odd opcodes" theory
+    is RETRACTED; the bit-bang routing is retired (2026-11-22) — all
+    commands go through the CS-bracketed 0xA8 stream path now.
+ 2. **Unaddressed Get* reads WORK but need meshtasticd-exact framing**
+    (§1.3-16): bracket with `[11 00 00]` filler and clock EXACTLY
+    `out+read+1` IN bytes — longer clocks wedge MISO (that, not
+    "unimplemented opcodes", was the earlier wedge). Data at `miso[2]`
+    (`[stale, status, data...]`); GetRxBufferStatus 0x13 read2 →
+    `[payloadLen, bufPtr]`; GetPacketStatus 0x14 read3 → rssi=−raw/2,
+    snr=dB×4. Do NOT use the 0x076D/0x0904/0x0440 register mirrors —
+    stale/irrelevant on this clone.
+3. **Mode bits are `status & 0x70`** (0x20 RC, 0x30 XOSC, 0x40 FS,
+   0x50 RX, 0x60 TX), not `>>5`.
+4. **TCXO is mandatory** here (SetDio3Tcxo 0x97, voltage code 0x02,
+   ~100 ms settle) — without it SetTx/SetRx/Standby(XTN) are ignored.
+5. **Never gate on calibration** (0x89/0x98): fails on this unit and
+   aborts TX. openhop works because it (accidentally) never runs it.
+ 6. SPI reads are fine in RX mode when meshtasticd-framed (§1.3-16);
+    meshtasticd polls GetIRQ in-RX. Our stack readies standby-first too.
+7. GetVersion (0x01) unimplemented on this chip; use GetStatus mode bits.
+8. **RX gain reg 0x08AC resets to power-saving (0x94) on every standby** —
+   deaf RX unless boosted (0x96 + retention 0x029F=01 08 AC) before *every*
+   SetRx; `set_rx()` does it. RC64 errata (0x08B5 |= 0x01) in bring-up too.
+9. Bench is in the **US**: LongFast = **906.875 MHz** SF11/250/CR5
+   (openhop's checked-in 869.618 config is stale — do not trust it).
+10. RX-timeout IRQs arrive as 0x0263 (Timeout glued to stray
+   TxDone/RxDone/HdrErr/CrcErr bits) on this bridge — treat Timeout by
+   masking bit 9 first, and do not count 0x63 alone as RF activity.
+
+ 11. **SF quirk RETRACTED** (§1.3-13/15): write the true SF byte
+     (`sf_bias = 0`); the byte−1 theory was mis-derived airtime. Airtime
+     fingerprint still useful: SF11/255B ≈ 3.7 s + ~310 ms CH341 poll
+     overhead. BW bytes standard (0x05=250k). PA/ramp must be RadioLib's
+     exact `[04 07 00 01]` + `[22 04]` (`set_pa_hp22`). RXEN (GPIO1) is
+     the FEM RX-enable: LOW during TX, HIGH in RX — not "hold high".
+     Shadow-register readback is NOT reliable — fingerprint airtime.
+ 12. Channel crypto (CTR nonce, XOR hash, Data proto) is **cross-validated
+     byte-exact against corruptedmesh/meshmonitor + Node.js**; don't
+     re-audit it, extend it. Local PSK config: `examples/config.local.toml`
+     (gitignored, contains the user's dmb channel PSK).
+ 13. **CAD works — fact 13 was our own wrong command byte** (retracted
+     2026-11-27). The 2026-11-22 probe sent `0xC1` as SetCAD, but `0xC1`
+     is **SetFS**; SetCAD is **0xC5** and SetCadParams **0x88** (RadioLib,
+     openhop LoRaRF and yayrf's proven driver all agree). The old
+     `enter_cad` also had the params in the wrong order. With the
+     datasheet bytes, `rspike --cad 10` on the bench reports
+     `cad_done=50/50, detected=10, avg_visit=101 ms` at SF11/250 with 8
+     symbols — CADDone/CadDetected were never stripped. See fact 35.
+
+ 14. **Sync word is register 0x0740, and this clone HONOURS its writes**
+     (§1.3-18 revised 2026-11-24). It is NOT part of SetPacketParams.
+     Reset value is **0x1424**; writes stick (`0x0740 <- 14 24` / `24 B4`
+     / `34 44`). Meshtastic uses sync byte 0x2B -> **0x24B4**; stock
+     MeshCore/RadioLib private byte 0x12 -> **0x1424**. The old
+     "sync-locked to 0x3444 / writes ineffective" verdict was wrong — the
+     broken MC link was `open_radio` hardcoding 0x24B4 (MT's sync) for
+     MC slots. Public byte 0x34 -> **0x3444** is equally writable; nothing
+     on this clone is sync-locked.
+ 15. **Clone HONORS the LDRO bit** (SMP byte3, §1.3-19): openhop control
+     at SF11/250 — LDRO-forced-on heard only preamble+hdr-err (0x0024)
+     vs 26 decodes with LDRO-off. Our `ldro_auto()` encoding (byte3=1
+     when symbol ≥16 ms) matches openhop's `LDRO_ON=0x01`.
+ 16. **MeshCore local net = the region standard preset, SF7/62.5k** (revised
+     2026-11-24 evening; **confirmed bidirectionally 2026-11-25 10:28Z against a
+     real client** — their node's `dmb` group text arrived on this preset
+     `mac=ok` at RSSI −20 dBm / SNR +12.0 dB, and their phone then rendered
+     *our* `mc-send` frame. That is the first proof a MeshCore **client** accepts
+     our frames at SF7; the earlier receipt proof was an SF11 net). A three-slot
+     scan heard `meshcore-us` SF7 rx=6 → mc=6, two MAC-ok `dmb` decrypts
+     ("corruptedstack T114: Ok/Test", RSSI −22 dBm, SNR +12.25 dB, four
+     duplicates deduped) while the SF11 slot on the same frequency heard
+     nothing. Earlier the same day the identical
+     codec path decoded this net at SF11/62.5k LDRO-on (7 GRP_TXT, 6 MAC-ok,
+     RSSI −22..−28 dBm / SNR 7.25..8.5 dB) and the user's device received our
+     sync=0x1424 + LDRO-on TX — so the net's SF is a *user setting* that has
+     changed under us more than once; print the slot a frame arrived on, never
+     assume, and see fact 21 before blaming the link for silence.
+     Both decodes used sync 0x1424. RadioLib 7 has `ldroAuto = true`, so LDRO
+     follows the SF (on at SF11/62.5k, off at SF7/62.5k), and MeshCore passes
+     `RADIOLIB_SX126X_SYNC_WORD_PRIVATE` (0x12 -> **0x1424**). The old
+     "LDRO-off / sync 0x3444" openhop capture stays retracted (see fact 17).
+ 17. **MeshCore's region *standard* preset is SF7/BW62.5, where the preamble
+     is 32** (2026-11-24, upstream source; now the tool default, and fact 16
+     confirms the local net runs on it):
+     `docs/faq.md` — "USA/Canada (Recommended) preset is 910.525MHz, SF7,
+     BW62.5, CR5"; `RadioLibWrappers.h` — `preambleLengthForSF(sf) { return
+     sf <= 8 ? 32 : 16; }` and `setParams()` calls `updatePreamble(sf)`, so
+     the **preamble belongs to the SF** (16 at SF11, 32 at SF7) — never a
+     constant. Sync stays **0x1424** (the sync byte is not part of a region
+     preset; MeshCore passes `RADIOLIB_SX126X_SYNC_WORD_PRIVATE` in
+     `CustomSX1262.h`) and auto-LDRO is **off** at SF7/62.5k (2.05 ms
+     symbols); SMP fingerprint `8B 07 03 01 00`, packet params
+     `8C 00 20 00 <len> 01 00`. `rmesh` and the daemon both derive the
+     preamble when it is unstated and move it when the SF changes; an SF11 net
+     stays one flag away (`--sf 11` / `sf = 11`). Everything
+     (freq/SF/BW/CR/preamble/sync/LDRO) is a flag or a per-slot config key —
+     the preset is a starting point only.
+ 18. **An RX-buffer read is only meaningful after an RX-Done** (2026-11-24):
+     SX1262 SRAM on this clone survives the soft reset a new process does, and
+     the last TX frame is still sitting at the buffer offset, so a listener
+     that reads `GetRxBufferStatus`/`ReadBuffer` without gating on
+     `IRQ_RX_DONE` will "decode" the previous run's own transmissions. Proof:
+     the openhop reference listener replayed our earlier `mc-send` frames
+     byte-for-byte (3 distinct, then repeats) at a frozen rssi −115 / snr
+     −9.75 — an SNR below the SF7 demod floor. `engine.rs` and `rmesh listen`
+     gate on RX_DONE, which is why they correctly said rx=0 while the
+     reference driver "heard" 20 frames. Keep the gate; treat an
+     implausible-for-the-SF SNR or a byte-identical repeat as an artifact.
+ 19. **A MeshCore advert carries its sender's identity before the data**
+     (2026-11-24, live + upstream `Mesh.cpp:404`/`:252`): payload =
+     pub_key(32) | timestamp(4 LE) | Ed25519 signature(64) | advert data(≤32).
+     Parsing flags-first reads `pubkey[0]` as the flags byte, which is how real
+     adverts decoded as `adv repeater … name=None` while our (prefix-less)
+     fixture decoded names fine. Node id = **pubkey prefix** (`copyHashTo`:
+     "hash is just prefix of pub_key") — never the flood path (a zero-hop advert
+     has none; a relayed advert carries the relay's hash). Group texts carry no
+     identity at all. Signature is not verified: names/positions are claims.
+     Build test adverts with `relay::build_advert`, and put the real layout in
+     any fixture. See `docs/low-level-radio.md` (advert payload).
+ 20. **A forwarded MeshCore flood must carry our path hash** (2026-11-24,
+     `Mesh::routeRecvPacket` + `Packet.h`): the copy is the heard frame with our
+     hash **appended to the flood path** and the count bumped. `path_len =
+     ((hash_size-1)<<6)|count`; shipped builds use a **1-byte** hash, so each
+     relay adds one byte, and `MAX_PATH_SIZE` is 64. `relay::forward_for_relay`
+     does the stamp; `[mc_relay] path_hash` is required by `Config::validate`
+     because a verbatim copy is a storm generator (no repeater can see we
+     repeated it, and the hop count never ages). Only the leading byte is used on
+     a 1-byte mesh. Dedup is untouched: the packet hash is type+payload only, so
+     stamped copies still dedup (bench: `len=38` copy of our `len=37` frame →
+     `mc dup`). Upstream loop-detect strictness = one sighting of our hash.
+     See `docs/low-level-radio.md` (flood relaying).
+     **Corroborated by someone else's repeater** (captured 2026-11-25 09:54Z,
+     `examples/airframes-live.hexl`): node `b40142`'s advert `11 00 …` (134 B)
+     came back seconds later as `11 01 35 …` (135 B) — header untouched,
+     `path_len` `00`→`01`, hash `0x35` as the path entry, payload byte-identical
+     including the timestamp. Our engine logged `mc dup flood len=135` and stayed
+     off the air, which is the designed answer. Keep that pair as the fixture:
+     it is upstream behaviour we did not write. That capture also tells us which
+     path bytes are already spoken for here — `0x35` is in use by a live
+     repeater. **Reading that as "pick an unused byte" was the mistake corrected
+     by fact 29**: the stamp is not a label we choose, it is our public-key
+     prefix. Collisions are still a 1-in-256-per-entry accident with a benign
+     failure (a dropped forward), and that is a test:
+     `the_flood_loop_guard_fires_on_a_real_repeater_copy` runs that captured copy
+     both ways.
+     **Both repeaters on this net are now identified by path byte**: `0xb4` is
+     node `b40142` ("Corruptedstack Rep", the advert in the fixture) and `0x35`
+     is a second one the operator calls "Deadc0de" — seen stamping the *same*
+     group text seconds apart (`15 00 4d…` → `15 01 b4 4d…` → `15 01 35 4d…`,
+     payload byte-identical). The operator's app showed **one bubble with a repeat
+     count of two** for that text, which is the client-side half of fact 20: the
+     MeshCore node gates on the same type+payload hash we do, so copies are
+     counted and never re-displayed. It also meant an un-advertised relayer was
+     invisible by name — and, per fact 29, our `0xa7` stamp identified *no node at
+     all*, which is the leading explanation for the operator never seeing a third
+     repeat from this bench even while it was forwarding.
+
+ 21. **Check the peer's frequency before diagnosing a dead link** (2026-11-25;
+     and check *our own* slot config first — fact 30 put this one in reverse):
+     one-sided MeshCore results — our frames "not seen", the net heard only as
+     adverts — were at least partly explained by the operator's own node
+     still sitting on **915 MHz** from an earlier test, while the net and this
+     bench were on 910.525. MeshCore gives the sender no feedback about that: the
+     app shows nothing, the local node is happy, and our listener is correct. So
+     the order of diagnosis is (a) can we hear *them* (`mc-listen`, and
+     `--debug-phy` to tell "wrong SF" from "nothing transmitting"), (b) confirm the
+     preset with the human, (c) only then suspect PA/ramp, sync or framing. A
+     second symptom of the same class: after we TX, our own echo listen heard
+     nothing even though the client received the frame — a MeshCore node is not
+     obliged to repeat, and a repeater that advertises on a 2 h timer may simply
+     not be up. Silence on our side after a transmit is not evidence.
+
+ 22. **A peer's reply is the only real proof our Meshtastic TX is understood**
+     (2026-11-25 10:45Z, first time this has happened): `rmesh mt-send --channel
+     dmb --psk <dmb psk> "ping"` from node `f00d1a2b` on channel hash `0x78`
+     (906.875 MHz SF11/250) made the channel's bot (`40893fb6`) answer, and our
+     own echo listener decoded it: `from=40893FB6 … ch=78 dec portnum=1
+     "@!f00d1a2b 🏓PONG [RF]\nSNR:12.5 RSSI:-55"`. Two things follow. (a) The bot
+     addressed *our* node id, so a real Meshtastic node received and decoded our
+     header + AES-CTR payload — the cross-validation of fact 12 confirmed by
+     firmware, not just by other decoders. (b) The SNR/RSSI in its text is the
+     **bot's** view of our signal, which is a free link-budget measurement. The
+     same window also showed the MT digipeat semantics live: the reply arrived
+     with hop_limit decremented `6/7 → 5/7 → 4/7` across three repeaters, and our
+     own frame came back once as a loopback copy (`from=F00D1A2B hop=2/3`). To
+     re-prove TX decodability, use a bot that answers — a repeater echoing our
+     frame proves only that someone heard bits, not that anyone parsed them.
+
+ 23. **A signed advert is the only MeshCore TX a peer can attribute to us**
+    (2026-11-25, proven offline against MeshCore's own ed25519 **and then on air**:
+    one `mc-advert` and the operator's app listed node `7d1b09` "rustrepeater
+    bench"). Group texts carry no identity, and a forwarded flood copy has the
+    *same packet hash* as the original, so every node that already heard it drops
+    our copy via its `wasSeen` table — which is why "the companions don't see the
+    repeat" is structural, not a bug, and why no clean frequency fixes it (the
+    sender always dedups, and a repeater echo only proves bits arrived). An advert's
+    packet hash has never been seen anywhere, `Mesh::onRecvPacket` verifies its
+    signature before storing *or
+    forwarding* it, and a repeater that forwards it puts *its own* path hash on our
+    frame: that copy coming back is the deterministic witness. Layout facts that
+    bite: message = `pub_key || ts(u32 LE) || app_data`, no padding; `app_data[0]`
+    flags where `ADV_TYPE_REPEATER = 2` and `ADV_NAME_MASK = 0x80`, so a named
+    repeater advert with no position is `0x82` (the live Corruptedstack advert is
+    `0x92` = name+latlon+repeater); a name is mandatory (`onAdvertRecv` rejects a
+    nameless one) and `isValidName` forbids `[] \ : , ? *`; a re-advert needs a
+    **strictly newer** timestamp or it is dropped as a replay, so `last_ts` is
+    persisted in `[state]` and the next is `max(now, last+1)`.
+    `tools/mc-advert-oracle/check.sh` compiles the ed25519 from
+    `references/meshcore` (not vendored) and runs a node's own verify over our
+    bytes: ours VALID, a live captured advert VALID (control), a 1-bit-tampered
+    copy REJECTED. It grades the frame, not the radio.
+
+ 24. **Do not diagnose through the peer's own device port** (2026-11-25): opening
+    the T-Deck's `/dev/ttyACM0` asserts DTR/RTS, which on an ESP32-S3
+    USB-Serial-JTAG is EN/IO0 — it **reboots the node** (that is where a
+    `reboot reason: Unknown` in its log came from). A no-modem-line open
+    (`O_NOCTTY|O_NONBLOCK`, no `TIOCMBIS`) does not reset it, but its console CLI
+    answers `unknown command` to `ver`/`stats-*`/`help`, so it exposes nothing
+    useful; TCP `:5000` answers no companion frame in any framing tried; and the
+    `[WS] listening port=8765 (plain)` bridge accepts a WebSocket handshake but
+    replies to nothing. The instrument for "did the net accept us" is the
+    **operator's app** (a new node appearing, a repeat count), plus what our own
+    receiver hears. Silence on our side after a transmit is not evidence (fact 21).
+
+ 25. **Do not assert that a simulated frame was heard** (2026-11-25, fabric e2e
+    flaked 1 run in 12): at `speed = 50` a 5 s dwell is ~100 ms of wall clock and
+    two boards triggered by the same frame transmit milliseconds apart, so a board
+    can be legitimately deaf for the other's copy — a half-duplex radio is deaf
+    while it talks, and `rustmesh-sim` models that. Assert what is *causal* (it
+    transmitted, therefore it heard) plus the invariant (exactly one transmit,
+    dedup holds), and when a test needs a repeat, **re-offer** the frame instead of
+    assuming one landing was heard. Poll predicates must be `>=`, never `==`: an
+    exact count can be stepped over between polls, and then the wait burns its
+    whole budget and fails a run that was actually fine.
+
+ 26. **A bare `USB disconnect` with no error line is the cable or the power, not
+     the stack** (2026-11-25): the bench lost the MeshToad and reported it as
+     `usb 3-2: USB disconnect` at uptime 8068 s. Two seconds later the GPS on the
+     neighbouring port (`3-1`) dropped, and 21 s after that the T-Deck (`3-3`) —
+     three ports of one back-panel cluster inside 21 s, only the one that was
+     physically replugged came back, and the GPS stayed absent for the rest of the
+     day. `dmesg` had **zero** `device descriptor read`, `not accepting address`,
+     `over-current` or xHCI errors all session. Our own failure modes look
+     different: the driver's wedge was busy-timeouts *while still enumerated*, and
+     a transport bug shows as an error-bearing enumeration. So the order of
+     diagnosis for "the radio disappeared" is (a) is a *group* of ports gone — then
+     the wiring or a hub was disturbed, (b) `ls /sys/bus/usb/devices/` and `lsusb`
+     for `1a86`, and remember `rmesh devices` printing "no devices matched
+     0x1a86:0x5512" *is* an absent device, not a regression, (c) only then suspect
+     software. One real hardware cause to keep in mind: the SX1262 PA at +22 dBm
+     pulls a current spike, so a marginal cable or unpowered hub can brown out the
+     CH341's USB interface mid-TX with exactly this clean-disconnect signature — if
+     it ever happens *during* a transmit rather than while the bench is being
+     touched, the fix is a powered hub or a shorter, thicker cable.
+
+ 27. **An advert payload is not an air frame** (2026-11-25, found in the field by
+     its length): `identity::Keys::advert()` returns the MeshCore **payload**
+     (`pubkey|ts|signature|app_data`). What goes on air is the **packet**:
+     `[(payload_type << 2) | route] [path_len] [payload]`, i.e.
+     `build_flood_frame(PT_ADVERT, &payload)` → `11 00 …`. Handing the payload to
+     `tx_frame` puts `pubkey[0..2]` in the header's place — the type nibble
+     becomes something else and `path_len` claims a 27-entry flood path, so every
+     peer drops it in silence. Symptom, and nothing else: the daemon's advert was
+     **119 bytes** where `rmesh mc-advert`'s was **121** for the same name. The
+     unit test did not catch it because it indexed the pubkey at `[0..32]`, which
+     is the header once the frame is correct — a test written against the bug.
+     So: every TX path builds its frame through `build_flood_frame`, and a test
+     that inspects a frame goes through `Frame::parse` the way the scan loop and
+     the peer do, never a hardcoded offset into the payload. `rustmesh-sim` cannot catch
+     this class at all — it moves bytes and does not parse MeshCore — so the
+     length comparison against the CLI, or the oracle, is the check.
+ 28. **Compare a TX against the tool that already works before trusting a new
+     path** (2026-11-25): the daemon and the CLI signed identical adverts and only
+     one reached the net. Two independent implementations of the same intent, run
+     against each other, found in one number what no amount of unit testing found.
+
+ 29. **A MeshCore flood-path hash is the repeater's public-key prefix, not a
+     label we choose** (2026-11-25, the reason "nobody ever sees our repeat"):
+     `Mesh::routeRecvPacket` appends `self_id.copyHashTo(...)`, and
+     `Identity::copyHashTo` is `memcpy(dest, pub_key, len)` — "hash is just
+     prefix of pub_key". A repeater's 1-byte stamp is therefore its node id's
+     leading byte, and a peer resolves a path entry with `Identity::isHashMatch`,
+     which compares that entry against `pub_key`. Stamping a byte we invented
+     (`0xa7`) still produces a frame every node forwards and counts — dedup is
+     `sha256(type‖payload)`, path excluded — but it matches **no identity**, so a
+     client that counts or names repeats can never show us. The live pair proves
+     the rule: `b40142`'s advert pubkey starts `b4 01 42` and its copy of a group
+     text carries path byte `0xb4`; the same text carries `0x35` from the other
+     repeater. Fix: `[mc_relay] path_hash = "auto"` derives the stamp from the
+     `[mc_advertise]` identity (`Keys::path_hash()`, same bytes as the node id —
+     `0x7d` for node `7d1b09`), `Config::validate` refuses `auto` with no identity
+     to derive it from, and `engine` warns when hand-written bytes disagree with
+     the identity. Also pinned by a test that **grades our forward against
+     someone else's**: `forward_for_relay(original, [0xB4,0,0])` and
+     `[..., 0x35,0,0]` reproduce the two captured copies byte-for-byte, so if a
+     repeat goes unattributed the suspect is the *value* of the stamp, never the
+     framing. Two corollaries worth keeping: a repeater can only be attributed if
+     it also advertises (fact 23 — we do now), and **a node never repeats its own
+     frames** — the packet hash is recorded on transmit, so to watch our repeat
+     fire, the *operator* has to send the text.
+
+ 30. **A MeshCore slot left on Meshtastic's sync word is deaf, in both
+     directions, and looks exactly like a quiet net** (2026-11-25 — the real
+     reason the operator never saw a third repeat): `Slot::sync_word` defaulted to
+     `0x24B4` regardless of protocol, and every working MeshCore config in the
+     tree had set `sync_word = 5156` (0x1424) by hand. The standing run's config
+     omitted it, so the bench scanned MeshCore air with a sync word MeshCore never
+     transmits. The SX1262 filters RX on register 0x0740, so a non-matching sync
+     gives **rx=0, crc_err=0, not even a preamble** — the signature of silence,
+     which is what we kept reporting, right up to the moment the operator's app
+     was counting two repeaters copying their frame while our counter stayed at
+     zero. Same register on TX, so a MeshCore peer cannot receive us either: that
+     is why `rmesh mc-advert` (whose preset sets 0x1424) put a node in the
+     operator's app while the daemon's adverts, byte-identical and accepted by the
+     oracle, went unmentioned. The 2026-11-24 relay evidence is unaffected — that
+     config named the sync word. Fixes: the default follows `protocol` (like
+     `Slot::preamble()` already did), `Config::validate` **refuses** a slot whose
+     sync word cannot receive its own airframe, and
+     `examples/config.mc-scan.toml` scans the MeshCore presets (910.525/915 MHz ×
+     SF7/SF11 + a BW125 probe) as a monitor with `[capture]`, whose banner line
+     `meshcore … sw=0x24B4` is what surfaced this. Ordering rule to keep: **"the
+     air is silent" requires that we have proved we can hear something** — a
+     loopback (`tx-test`'s `[PASS] loopback echo`) or a peer the net confirms.
+     Then the differential is which air, not whether we are alive.
+
+ 31. **A peer's copy of our own advert is the MeshCore-TX witness this bench can
+     make alone** (2026-11-25, live ~30 s after fact 30's fix): we transmitted a
+     121-byte advert as node `7d1b09` and **both** repeaters put it back on air —
+     `11 01 b4 7d1b09…`, `11 01 35 7d1b09…`, payload verbatim. `Mesh::onRecvPacket`
+     verifies an advert's Ed25519 signature before it stores *or forwards* it, so a
+     copy proves receipt **and** accepted identity. The engine reports it as
+     `mc tx-witness <TYPE> hops=… path=… — repeated on by <stamp>`, printed *before*
+     dedup because a copy shares the packet hash of the frame it came from (fact 20);
+     `mc dup` now names type/hops/path, because these two landed as `mc dup flood
+     len=122` and said nothing. Two rules follow. (a) "our TX was not received" may
+     only be claimed when no witness appears **and** the air is proven live (fact 21).
+     (b) The missing third repeat is now known to be **client-side**: our copy is
+     structurally identical to the two foreign copies that do count, and at the pinned
+     SHA a duplicate group text is dropped by `_tables->wasSeen()` before it reaches
+     the chat layer (`Packet::calculatePacketHash` = SHA256(type||payload), path
+     excluded), so whatever increments the app's repeat badge lives below this
+     library (MeshFDK/MeshCoreApp, not vendored). Do not re-audit the wire format for
+     this symptom; ask the operator what the badge is counting instead.
+     **SUPERSEDED by fact 32** the same evening: our forwarded copies were not on
+     the air at all, so there was never a badge question to ask. What survives here is
+     the witness mechanism, rule (a), and the observation that our framing is
+     byte-identical to a foreign repeater's.
+ 32. **A transmit issued from the RX dwell never leaves this chip, and `tx_frame`
+     cannot tell you** (2026-11-25 — the explanation the MeshCore relay mystery was
+     waiting for). SetTx is valid only from STBY_RC/STBY_XOSC. `enter_rx(u32::MAX)`
+     runs at the end of every scan-loop iteration and the relay queue re-tuned only
+     when the *slot changed*, so on a one-radio bench a queued MeshCore forward wrote
+     the FIFO and issued SetTx **from RX**: the chip ignores it, no preamble goes out,
+     and because this clone never latches TxDone (§1.3-16) the airtime guard expiring
+     made `tx_frame` return `Ok(())`. Our own frames and adverts go through
+     `emit_frame`, which does standby→freq→params first, and both repeaters copy
+     those — which is how one radio came to have "proven MeshCore TX" next to a
+     relay nobody had ever received. The split is exact and it is not about content:
+     our copy's header, stamp and length are byte-identical to a foreign repeater's
+     (fact 20's fixture). Three fixes, each wanted on its own: `tx_frame` calls
+     `standby_rc()` before any TX register (as RadioLib does) so no caller can send
+     from RX; the queue re-asserts the slot's frequency and LoRa parameters through
+     `tune_for_tx`, the call `emit_frame` already made; and `rustmesh-sim` refuses SetTx
+     from RX, which turns the rule into a test —
+     `rustmesh-radio::tests::a_transmit_from_the_rx_dwell_reaches_the_air_because_tx_frame_leaves_rx`
+     fails the moment the standby is removed (verified by removing it). Afterwards
+     `rspike`: 6x `[PASS]`, TX one-shot TxDone in 562 ms.
+     **How to confirm it on air, and what does not count.** It needs a *third-party*
+     text (a node never repeats its own frames, fact 29): the operator sends on
+     `dmb`, our log shows `mc fwd ...` then `on air slot ... prio=Relay`, and
+     `tools/mc-node-watch` prints `RX GRP_TXT ... path=7d` — an independent node
+     holding our copy. Two tempting substitutes are invalid. A `path=7d b4` chain
+     cannot form, because both repeaters hear every original and drop our copy at
+     their own `wasSeen` gate without stamping it (fact 20). And the bench does not
+     reliably hear its own air — `tx-test` now reports "no echo heard (normal if the
+     antenna is radiating into free space)" — so the 2026-11-22 `[PASS] loopback
+     echo` was probably someone else copying us, not self-loopback. Silence after a
+     transmit is still not evidence (fact 21).
+     **CONFIRMED ON AIR 2026-11-26 08:32Z, and the instrument that proved it.**
+     `tx_frame` now returns a `TxReport`: GetStatus sampled immediately before SetTx
+     (reliable there — the chip is still in standby) and the IRQ word read after the
+     burst window closes. A real burst latches TxDone (`0x0001`) even on this clone,
+     so `irq=0x0000` against the register `tx_frame` cleared just before SetTx is the
+     fingerprint of a transmit that never happened, and `mode != 0x20` before SetTx
+     is the fingerprint of a chip that was somewhere else. Both print on the
+     `on air` line next to the first 8 frame bytes. Three relayed third-party texts
+     showed `mode=0x20 irq=0x0001 f=15017d...` every time, the witness node logged
+     `path=7d` records, and the app counted 3 repeats. **The residual flakiness is
+     the receiver's, not ours**: at `.162` every repeater's copy lands ~2 of 3 times
+     (b4 2/3, 35 2/3, ours 2/3 — identical), so the app shows 3 repeats only when it
+     catches all three, roughly 1 message in 3. **Timing**: the peers' copies leave
+     +0.0..+0.84 s after the original (measured at our antenna); the fixed
+     `forward_delay_ms = 1200` left ours at +1.22 s — the slowest on the air, and
+     only 70 ms ahead of the latest foreign copy in one capture — so the standing
+     config now runs `[mc_relay] contention = true`, the grid shipped firmware draws
+     from. The earlier "grid test also negative" was the app badge grading a TX path
+     that (fact 32) never left the chip; the grid was never the suspect. Witness-side
+     corrections that came with it: the two bytes after `0x88` in a record are SNR
+     (quarter-dB int8) and RSSI (dBm int8) — MeshCore's own companion codec calls
+     this `LogRxData` — not a record id plus an unidentified byte; `0x83` is the
+     companion push `MsgWaiting`, not junk; and the watcher is now supervised
+     (reconnects, stderr captured) because an instrument that exits quietly turns
+     "no `path=7d`" into a lie — the previous one died mid-capture at 23:59 and
+     07:15, and the 07:04 relays flew unwitnessed.
+
+ 33. **A rebroadcast is a role-derived delay, not a flat 200 ms** (2026-11-26;
+     the MT relay path now implements firmware's `DeviceConfig` roles). `[relay]
+     role` picks the rebroadcast window: `router` (early, `random(0, 2 * CWsize) *
+     slotTime`), `client` and `router_late` (late, `2 * CW_MAX * slotTime +
+     random(0, 2^CWsize) * slotTime`), with CWsize derived from the SNR the frame
+     arrived with (`map(trunc(snr), -20, 10, CW_MIN=3, CW_MAX=8)`). A frame with no
+     measured SNR (offline replay, a failed `GetPacketStatus` read) takes the
+     unweighted path — utilization 0 → CW_MIN — so `random(0, 2^CW_MIN) * slotTime`
+     for every role. Dupe handling: ROUTER never cancels a pending relay; CLIENT
+     cancels it (another node already rebroadcast it — repeating would storm the
+     net); ROUTER_LATE keeps it but pushes it out to the late window end
+     (`clampToLateRebroadcastWindow`, which reads the queued packet's own SNR).
+     `rebroadcast_verdict` now also rejects id-0 packets outright
+     (`NextHopRouter::perhapsRebroadcast`). A fixed `[relay] backoff_ms` pins the
+     delay as an escape hatch (lab configs); committed examples use the model
+     (`role = "client"`, the default). Documented deviations: the Arduino `map`
+     clamp, no CLIENT_BASE (no favorited-node rule), no `transport_mechanism` in
+     our header decode (the LoRa-only guard in `perhapsCancelDupe` cannot be
+     implemented — the dupe handling applies to every decodable broadcast frame),
+     no hop-upgrade path (`removePendingTXPacket`), no `isRepeated` re-relay, and
+     same-air bridge shifts carry no SNR (the egress radio never heard the frame,
+     so a SNR would be invented). MeshCore is unchanged: its forward delay keeps
+     the fixed-or-contention grid model, falling back to 200 ms (constant) when
+     `[relay] backoff_ms` is unset. The cost of the default-client path is real:
+     at SF11/250 with a good SNR, the late window is ~0.7 s floor and up to ~12 s;
+     a repeater that wants the early window sets `role = "router"`.
+
+ 34. **RX coverage is structural, and the dwell is derived per preset family**
+     (2026-11-27, Phase 3). Two facts the bench now states instead of discovering
+     the hard way. (a) `coverage.rs` models a slot as heard only if a frame
+     *completes* inside the dwell: usable window = `dwell − airtime`, cycle =
+     `Σdwell + 15 ms/switch`, coverage = `window/cycle`; a dwell below the frame
+     airtime is 0 % (the startup banner WARNs). For the two-slot combined plan at
+     a 128 B frame that is `cycle=3327 ms`, window `250 ms` per slot, **7.5 %**
+     each — the honest read of time-sliced RX. Smaller real frames score better
+     (a ~60 B MT text at SF11/250 is ~1.04 s ⇒ ~36 % for the same dwell), which
+     is why the dwell default assumes 128 B and prints its coverage rather than
+     hiding it. (b) Dwell is **derived, not a flat 1500 ms**: `dwell = airtime(128 B)
+     + 250 ms headroom`, floored at 500 ms — 2250 ms at SF11/250 (MT) vs 1047 ms
+     at SF7/62.5k (MC). The flat old value was *blind* for the SF11 slot (a
+     1500 ms window cannot hold a 2.0 s frame); with the derived values both slots
+     have a nonzero window. `[relay] rx_timeout_s` is now consumed (default 10 s;
+     `0` = infinite): the chip drops out of RX on its own and the idle branch
+     re-arms **after `standby_rc()`** — SetRx from RX is ignored by this clone,
+     exactly the fact-32 mode rule — so a finite window cannot leave the radio
+     deaf. `replay` also resolves `path_hash = "auto"` from an existing identity
+     file (read-only, never creating a key), so the combined shape is gradeable
+     with no radio. On-air smoke 2026-11-27: both slots armed (`sw=0x24B4` /
+     `0x1424`), coverage banner correct, advert TX `mode=0x20 irq=0x0001` on the
+     MC slot; a peer's copy (~2.8 s later in the single-slot run) can fall on the
+     other dwell in a 2-slot scan, and silence is still not evidence (fact 21).
+
+
+ 35. **CAD works; `CAD→set_rx` is the hand-off, and the "~36 ms fixed
+     cost" was our own TCXO delay** (revised 2026-11-27).
+     Fact 13's "CAD is absent" is retracted: the old probe sent `0xC1`
+     (SetFS) instead of SetCAD `0xC5`, and `enter_cad` had the
+     SetCadParams fields misordered. After the fix
+     (`0x88`+`0xC5`, standby first, `[symbols, detPeak, detMin,
+     exitMode, timeout24]`) the bench gives `cad_done=50/50` and real
+     detections. Three findings that shape the scanner:
+     - **`CAD_RX` (exit_mode `0x01`) is not usable here.** The chip
+       enters RX itself, bypassing this clone's `0x88/0x11/0x0736` RX
+       re-arm: mode becomes `0x50` and no RX_DONE ever follows (verified
+       twice, `SetTimerOnPreamble 0x9F` added). What works is yayrf's
+       "CAD decides" half only: CAD with exit `0x00`, then on
+       CAD_DETECTED call the known-good `set_rx()`; the bench decoded
+       2 of 3 detections (`[PASS] CAD->SetRx delivered a decodable
+       frame`). So the scanner may use CAD as the *trigger*, not as the
+       receive path.
+     - **The fixed visit cost was self-inflicted.** `rspike` called
+       `set_dio3_tcxo_voltage(0x02)`, whose bytes wrote a **21.5 ms**
+       TCXO start (`00 05 60`) while its doc comment claimed 5 ms.
+       CAD visit time tracks the *programmed* delay one-for-one: at
+       SF7/62 one symbol was 31 ms before and 12 ms after restoring the
+       verified 5 ms value (`00 01 40`), and 5.5 ms at 0.25 ms.
+       `open_radio` already wrote `00 01 40`, so the daemon never paid
+       the "36 ms"; the lab probe did. The helper now sends the 5 ms
+       value, and `--cad-cost` prints the real model.
+     - **The two-slot scan fits.** Measured full visits (retune from the
+       other slot + standby prelude + CAD params + CAD, median of 3,
+       5 ms TCXO): MT SF11/250 `n=1 28 ms`, `n=2 36`, `n=4 51`;
+       MC SF7/62 `n=1 16 ms`, `n=2 17`, `n=4 21` (`CadStart::Current`
+       is ~1 ms cheaper than `StandbyRc`; `StandbyXosc` is never
+       better). MT(2 sym)+MC(2 sym) ≈ **53 ms**, inside MeshCore SF7's
+       65.5 ms preamble minus a 3 ms margin (62.5 ms). yayrf's 4-symbol
+       SF≥9 default does *not* fit (≈68 ms), so the planner must halve
+       the costliest slot to 2 symbols. That makes the yayrf-shaped CAD
+       scan viable on this bench with the daemon's TCXO delay.
+       `CadStart::{StandbyRc, StandbyXosc, Current}` +`enter_cad_from`
+       expose the prelude, and `rspike --cad-cost` / `--cad-tcxo`
+       measure it; `RR_FREQ` moves a probe run off the primary channel.
+     - `rustmesh-sim` now models CAD (2026-11-27): exit `0x00` latches
+       CADDone/CadDetected and returns to standby, `CAD_RX` `0x01`
+       enters RX and never delivers a frame (fact 35's dead end),
+       and an injected frame or a peer mid-TX is detection. The
+       scanner path (`[relay] scan = "cad"`) is covered by an engine
+       sim test, so the offline suite means something.
+     - **The scanner is on air**: `[relay] scan = "cad"` (opt-in;
+       default stays `"dwell"`) reads `CadStart::Current` + 2 symbols
+       on SF11 and 2 on SF7, RXEN high, exit `0x00` then `set_rx()`.
+       On a two-slot monitor run the banner printed
+       `scan cad: symbols [2, 2] cycle 54 ms … fits` and both dmb
+       texts (`ch=78`) decoded, repeats included. Two fixes without
+       which it did not work: (a) **RXEN must be high during CAD**
+       (else the FEM is off and the chip detects noise: 75 hits, 0
+       frames); (b) a hit must be armed with a **short 8-symbol probe
+       window + `SetStopRxTimerOnPreambleDetect 0x9F`**, then extended
+       to the frame's full airtime once `HEADER_VALID` latches —
+       otherwise a 2-symbol false alarm pays a whole header window,
+       and a truncated header window cuts real SF11 frames before
+       RX_DONE.
+
+ 36. **LBT on TX is yayrf's scheduler, and a busy channel defers rather than
+     talks over it** (2026-11-27, opt-in `[relay] lbt = true`). Before a
+     queued relay leaves, one CAD on the egress slot (RadioLib's symbols
+     for the SF — 4 above SF9, 2 below) answers "is the air free". Busy
+     requeues the item with a 120/240/360/480 ms retry (`getCADFailRetryDelay`);
+     a channel continuously busy past `lbt_force_ms` (default 4000 ms, yayrf
+     `CAD_FAIL_MAX_MS = 4s`) is transmitted anyway (`TxForce`). A clear CAD,
+     a forced TX, or any other transmit ends the episode. A CAD *command*
+     error logs and transmits — a probe failure is not evidence of a busy
+     channel. Companion `ctl send` and scheduled adverts still leave at once
+     (operator/identity traffic) and reset the episode like `on_tx_done`.
+     Off by default so an existing deployment's air behaviour does not
+     change silently; `config.cad-scan.toml` and `config.combined.toml`
+     enable it. Testability was the design constraint: `lbt_decide` is a
+     pure function (retry spread and 4 s force pinned by tests), and
+     `rustmesh-sim` gained `Medium::set_channel_busy`, the foreign-carrier hook
+     that makes a CAD busy answer without a real transmitter — the engine
+     test proves a queued relay is deferred at 40 ms and then forced past
+     the cap. Do not put `set_channel_busy` into a production path: it is a
+     harness lie that only CAD is allowed to see.
+
+ 37. **"Am I still in RX?" is a question for the chip, not for the clock**
+    (2026-11-29). RX is armed with a *chip-side* timer (`SetRxTimeout` ticks in
+    `enter_rx`, from `[relay] rx_timeout_s`), so the chip goes back to standby by
+    itself and stops hearing, and nothing about `Instant::now()` says so. The
+    loop's own window test (`rx_armed_at.elapsed() >= rx_timeout_ms`) is a
+    different clock, and between them the radio could be mute for the rest of a
+    window the loop still believed was open. Under `[radio.sim] speed` that is
+    not theoretical: `speed` compresses the **chip's** timers and not the host's,
+    so a simulated board armed for 10 s was deaf 19 seconds of every 20 — which
+    is why a second sim board in a fabric test reported `rx = 0` while `rustmesh-sim`'s
+    own two-board test passed. On hardware the same gap is every unrequested exit
+    from RX — an expired timer, a mode that never took, a standby after a failed
+    read — and fact 32's rule is that a mode is something you read, not something
+    you remember. The loop now asks the chip: `radio.is_rx_mode()` (GetStatus,
+    mode bits `status & 0x70 == 0x50`, §1.3-3), under four constraints so it
+    cannot damage the proven RX path — it runs only on a poll with **no frame
+    event pending** (it must never delay a buffer read), it is rate-limited to
+    once per `RX_MODE_PROBE` (200 ms) against a loop that otherwise reads GetIRQ
+    every 20 ms (a GetStatus costs a busy-wait, so an eager probe lengthens the
+    dwell it is measuring), it needs **two** agreeing non-RX readings
+    (`RX_AWAY_READS`) because one odd readback is not evidence (§1.3-11), and a
+    read that *fails* is not evidence either, so that case falls back to the
+    clock. Re-arming goes through `standby_rc()` first — the fact-32 mode rule,
+    SetRx from RX is ignored. The elapsed-window test stays as well: it is also
+    the periodic refresh of the RX gain boost that every standby drops (§1.3-8).
+    `rustmesh-sim` expires an armed RX window for real and answers `is_rx_mode` false
+    afterwards, so the rule has an offline test
+    (`a_radio_that_left_rx_is_armed_again`).
+ 38. **Every transmit path must move every view that describes it** (2026-11-29):
+    the `[nodeinfo]` branch of the scan loop called `engine::push_identity` after
+    it transmitted, the `[mc_advertise]` branch did not — so a bench that
+    advertised on a 15-minute timer kept answering `sent = 0` and the *previous*
+    `next_epoch` on `GET /api/status` until something else pushed, which is a
+    page that lies about the one thing a scheduled identity is supposed to prove.
+    Both branches now end in the same
+    `push_identity(cfg, shared, nodeinfo, advert)`, whose two `Option`s *are* the
+    armed/disabled answer (a table that is enabled but has no scheduler — a
+    monitor run, a fabric radio whose slots belong to another board — is still a
+    row, with `armed: false`). Same shape as `set_stats`: the engine tells, the
+    API never infers. The same run also needed the loop to honour **both** stop
+    handles: the top of the scan loop read `shared.stop_requested()` (what
+    `rmesh ctl shutdown` parks) *or* the `Stop` it was handed, because a caller
+    that supplies a view of its own (a test, a future embedded start) must not
+    end up with a run nobody can stop.
+ 39. **A `tx` row on the MQTT bus is a receipt, never a decision** (2026-11-29).
+    `<root>/tx` publishes the three kinds the engine logs *after* a burst
+    (`tx`, `mc-adv`, `nodeinfo`) — the same list `AirActivity.tsx` calls `isTx`,
+    and now pinned by a test that scrapes `engine.rs` for `push_tx("<kind>", …)`
+    in the `Ok` arms and asserts the list both ways. The first version of the
+    filter also allowed `tx-mt`/`tx-mc`/`bridge`, which are the engine's
+    *decision and drop* lines ("relay queued", "mc fwd skip", "bridge drop → duty
+    budget"): a would-be transmit on a bus that claims transmits is the exact
+    dishonesty this project's UI rule forbids. The `chip` field on a row is the
+    fact-32 receipt (`mode`/`irq`) copied out of the line verbatim, and it is
+    **absent, never `0x0000`**, when the line carries neither — every on-air path
+    writes one today, so an absent one means a path that read no register.
+
+ 40. **A retained Last Will is the only evidence of a killed publisher, and a clean
+    stop has to beat process exit to say anything else** (2026-11-29, mosquitto
+    2.0.22). `kill -9` the daemon and the broker still answers `GET <root>/status`
+    with `online:false reason:"connection-lost"` — the will rode in the CONNECT,
+    retained, on that topic. Nothing else in that payload is true any more, so it
+    states no counters at all: a value frozen at the last poll would be read as
+    "still this". The ordering that matters: `rmesh ctl shutdown` parks the stop,
+    the scan loop leaves at the top of its next iteration, `flush_state` runs, and
+    then `Publisher::finish(GOODBYE_GRACE)` = **2800 ms** — the loop waits for the
+    publisher's last act, a retained `online:false reason:"clean"` PUBLISH, *before*
+    the session sends DISCONNECT. Without that wait the process exits first, the
+    broker sees a socket closed with no DISCONNECT, and puts the will over our own
+    statement: an honest run recorded as a crash. Measured on the test broker — the
+    retained document after `shutdown` is `reason:"clean"` with `"note":"the daemon
+    published this before it stopped, and cleared its own will"`; after `kill -9` it
+    is `reason:"connection-lost"`. Two corrections to how this was first read:
+    `mosquitto_sub` has **no `-1`** in 2.0.22 (`Error: Unknown option '-1'`) — read a
+    retained value with `-W 1` or `-C 1`; and the "a cleanly-disconnecting subscriber
+    erased it" mechanism did **not** reproduce (every subscriber CONNECT says *No will
+    message specified*, and the retained will survived repeated reads), so that
+    mechanism is unconfirmed. The rule to keep: read with `-W`/`-C`, and prefer
+    `shutdown` for any run you want an honest trail from (the same reason it is how
+    to get the `[state]` flush — see the `shutdown` note in Commands).
+
+ 41. **A supervisor's stop was a crash: SIGTERM now parks `engine::Stop`**
+    (2026-11-29). Nothing in the tree handled a signal (`libc::signal`,
+    `tokio::signal`, `ctrlc`, `signal_hook` — all absent), so SIGTERM took the
+    default action and the process died **102 ms** after `docker stop` began:
+    no `flush_state`, no `Publisher::finish`, so the broker answered
+    `reason:"connection-lost"` for a run that was stopped on purpose. Fact 40
+    described the ordering but assumed someone would ask politely; a container
+    host only ever asks with a signal, so that whole mechanism was unreachable in
+    the deployment it was written for. `signals::install(&stop)` (rr-daemon) puts
+    a `SIG_ACK` handler on SIGTERM and SIGINT that only stores the signum in an
+    atomic, plus one watcher thread that parks the same `engine::Stop` the socket
+    verb parks — signal-safe because nothing is allocated or locked inside the
+    handler. Measured after the fix: **305 ms** to exit, log lines `signal 15 —
+    stopping cooperatively…` then `stopping on request`, the `[state]` file
+    written, retained status `reason:"clean"`. Inside docker's default 10 s and
+    systemd's 90 s `TimeoutStopSec`, so neither needs tuning (the unit sets 15 s
+    only to make a wedged run quicker to kill). **A second signal restores
+    `SIG_DFL` and re-raises**, so Ctrl-C twice leaves immediately, exits 130, and
+    skips the flush — the escape hatch an operator with a wedged run needs, and
+    the reason the handler does not simply block the signal forever. Ctrl-C now
+    flushes, which reverses the old AGENTS.md caveat ("Ctrl-C skips the flush"):
+    what skips it now is a *second* signal or `kill -9`.
+
+ 42. **A bus publisher has to answer "is it publishing?" from the inside** (2026-11-29).
+    `GET /api/status` carries an `mqtt` block (`server::BusView`) whose whole purpose is
+    to separate *"no `[mqtt]` table"* from *"[mqtt] is configured and the broker is
+    refusing us"* — those two look identical in a log nobody is watching. The rule that
+    makes it honest is **who writes it**: the connection fields (`connected`, `broker`,
+    `client_id`, `since_epoch`, `last_error`) are pushed by the **publisher thread
+    only** — at CONNACK, at a failed connect, and at a clean DISCONNECT — because a
+    reader cannot know what the thread is between; `publishes` is the one exception, an
+    atomic on `Shared` that the publisher bumps once a PUBLISH has been written
+    (`Shared::note_bus_publish`). When `mqtt::start` never spawns a thread (disabled, no
+    `url`, or no credential in either the environment or the file) it answers the row itself:
+    `bus_view_off(&Mqtt, radio, fabric)` takes the table, not a bool, so a **refused**
+    start is `configured: true` + `last_error` naming the credential that is missing —
+    and it names
+    the broker, client id and topic root the file asked for, derived through the same
+    `broker()`/`client_id_for()`/`root_for()` calls `Session::new` makes, because a row
+    that says "this run wants a bus" beside an empty broker reads as "no broker was
+    configured" about a file that names `mqtt://broker.lan:1883`. `connected` and
+    `since_epoch` stay `false`/absent: no thread saw a CONNACK. An absent table is
+    `configured: false` with the
+    sentence `"[mqtt] is absent or has enabled = false: this run publishes nothing"` — a
+    TOML file with no `[mqtt]` deserialises to exactly the same `Mqtt::default()` as
+    `enabled = false`, so the view cannot tell those apart and must not pretend to. Two
+    details that are easy to get wrong: `last_error` is kept **through** a reconnect
+    (the operator's question is *why*, and a retry that clears it answers nothing —
+    `since_epoch` is what says how long the current state has held), and a live `note`
+    names the reconnect delay the thread is actually sleeping (`retry_delay`), so the
+    page cannot promise a reconnect later than the code will attempt. `publishes` is
+    **frames the broker's socket accepted**, not broker-acked: a QoS 1 PUBACK may still
+    be outstanding, and a PUBLISH whose write failed is not counted (default `[mqtt]
+    qos` is 0), which the docs and the field name say. Measured against mosquitto 2.0.22
+    in three states — connected (`publishes` climbing), broker down (`configured: true,
+    connected: false, last_error = "127.0.0.1:1 refused the connection — is the broker
+    running?"`), broker back up (connected **and** still carrying the old `last_error`)
+    — plus the no-table case; `tools/mqtt-smoke/run.sh` grades connected, refused and
+    absent. No field in this view can ever carry a password or a token: the table's own
+    credential is the name of an **env var**, and no web credential — the admin
+    password in any of its three forms, nor the bearer token that used to be a second
+    one — is in this struct at
+    all — the same rule that keeps a node's name and key path off the bus, because a
+    state anyone on the LAN can `curl` is not where a secret belongs.
+    **The dashboard row this feeds is a `Fact` in the overview's existing Runtime-policy
+    table** (`Dashboard.tsx::busNote`) — no new card, no new CSS — and it assembles only
+    the parts the daemon answered: broker · client id · root · QoS, uptime only with
+    `since_epoch`, the frame count spelled *"frames written to the broker … written, not
+    acknowledged"*, `decoded text goes on the bus` only when `plaintext`, the retained
+    `last_error` labelled `last failure this run recovered from` while connected, and
+    `no broker address was resolved` when `broker` is absent. With no `mqtt` block the row
+    is not rendered at all. Grading it needed three harness rules learned the hard way:
+    **one web port per phase** (a shared port let a phase read the *previous* phase's
+    daemon, whose cooperative stop takes up to a dwell), **events not sleeps** at phase
+    boundaries (poll `connected`, poll the broker's port — the reconnect backoff is
+    1/2/4/8 s, so a fixed sleep is either flaky or slow), and **a unique `[mqtt]
+    client_id` per invocation** — a straggler publisher from an earlier phase under the
+    same id evicts the new one (MQTT-3.1.4-2) and puts a `recovered from` note under the
+    `connected and publishing` heading, which reads as a daemon that both is and is not
+    connected. One daemon with one broker makes exactly **one** CONNECT, verified against
+    the broker log.
+
+ 43. **`GetRssiInst` (`0x15`) is real on this clone, and its answer is only a
+     level while the chip is in RX** (2026-11-29, `rspike --noise 30`). 30/30
+     reads on idle 906.875 MHz air were plausible and stable (raw `0xac`–`0xb0`
+     = −86…−88 dBm); the three reads taken once the chip had left RX answered raw
+     `0xff` → −127 dBm. So the failure mode is not "opcode absent" (the 2026-11-22
+     fear) but "read in the wrong mode" — fact 37's rule with a new value: the
+     *reading* is only valid in the mode you checked for. Consequences kept in
+     code: `get_rssi_inst_raw` returns the byte, `rssi_inst_plausible`
+     (−125…−20 dBm) decides, and an out-of-band read is **no sample** and is
+     counted, so `/api/noise` degrades to `source: "unavailable"` plus a rejected
+     count instead of a floor of 0 dBm. Measured floors through the daemon:
+     −84 dBm (MT SF11/250) and −98 dBm (MC SF7/62.5k), ~36 dB and ~28 dB above
+     the arithmetic thermal floor — noise figure plus environment, and nothing
+     here separates the two. Long-form: `docs/low-level-radio.md` §13.
+
+44. **The survey grid's physics, measured on air** (2026-12-01, `rspike
+    --scan-probe`, third run — the first run's arm code was right about the
+    hardware but wrong about its own bookkeeping, and the second run's rate
+    window never closed; see the probe's own comments). The MT air was busy
+    ~16% of the 90 s control window and every number below is from that run.
+    - **CAD sees its own air mid-payload.** 11 real frames (10 MT decodes +
+      1 CRC-fail) classified on the SF11/250 own-combo; hits began
+      +242…+1142 ms after frame start against a 131 ms preamble — a
+      2-symbol CAD window fires during the payload, not only at preamble.
+      Hit fraction 13.9% ≈ busy 16.2% ≫ preamble share 6.6%, which is the
+      fingerprint of payload-triggered detection.
+    - **Cross-combo CAD is blind, at every shape tested** (SF7/250,
+      SF11/125, SF11/62, SF7/62, SF9/125 against the SF11/250 air): target
+      hit rates ≈ the quiet side's false alarms, zero decodes, and no
+      at-arm separation (tgt 0–3 vs qui 0–4 arms ≥ floor+10 dB). LoRa CAD
+      correlates chirp slope (BW/2^SF) and no two grid combos share one.
+      **A survey must probe every (freq, SF, BW) combo itself.**
+    - **detPeak is the false-alarm lever, and real frames survive it**
+      (quiet side, 2-symbol CAD, SF11/250): sf+13 → 14.4%, sf+16 → 2.4%,
+      sf+19 → 1.6%, sf+22 → 0.8% per visit; **the busy target at sf+19
+      still answered 8.6% vs quiet 1.6%** (5.4×) — measured on live air,
+      not inferred. sf+16 is the survey default (9× fewer false arms than
+      sf+13, still catching frames); sf+19 costs ~half the detections.
+    - **False-alarm floors per combo** (per visit, sf+13): SF11/250 14%,
+      SF9/125 23%, SF7/250 4%, SF11/125 18%, SF11/62 17%, SF7/62 5%.
+      These are the survey's fixed cost per visit; baseline rows measure
+      them live.
+    - **At-arm RSSI separates strong frames from false alarms cleanly**:
+      real frames armed at −17…−26 dBm, false alarms at the −86…−88 dBm
+      floor. At floor+10 the separation catches strong frames only
+      (tgt 8 vs qui 3); weak frames (−86…−88 copies) need the outcome.
+    - **The energy map is SF-agnostic and cheap**: GetRssiInst sweep =
+      67 ms/frequency → a 902–928 MHz pass at 250 kHz steps ≈ 7 s, and the
+      busy MT air ranked first (906.750 MHz, −23 dBm). Absence of energy is
+      not emptiness (fact 21) — it is an ordering hint, never a verdict.
+    - **OPEN: BW62.5 arm reads are 100% rejected.** Every SF7/62 and
+      SF11/62 arm's GetRssiInst answered raw `0xff` (18/18 and 34/34) while
+      BW125/250 arms read fine. Cause unresolved; fact 43's rule already
+      handles it (rejected = no sample, counted), so the survey's level
+      evidence degrades on 62.5 kHz rows but decode evidence still works.
+    - The glue gate held under fire: 43 target-side arms on false alarms
+      all landed as honest `t/o`, and the quiet side decoded **zero** in
+      every phase — a quiet decode would have meant the gate leaked.
+    - **A coarse grid point can detect an air it cannot demodulate** (the
+      first trial's lesson, 2026-12-01): the survey sat on the 250 kHz-step
+      points 906.75/907.0 while the MT air's center sat at 906.875 — the
+      exact midpoint — and decoded **zero** across ten minutes of air the
+      `mt-listen` check proved live (3 frames/min). CAD detects through the
+      skirt (±BW/2 still answers), the demodulator does not. That is why the
+      engine survey grew the **refinement tier**: a coarse row that keeps
+      detecting (≥3 hits) or a frequency the energy map ranks ≥ floor+8 dB
+      earns a fine lattice walk — `bw/4` steps out to ±step/2, which always
+      contains the midpoint — and those points record their own rows. The
+      probe's own sweep labels knew this (`← MT air (off-center)` at
+      ±125 kHz); the survey had to learn it the hard way.
+    - Survey rows persist in `[state]` (`survey:` key) and a restarted run
+      restores them — a survey accumulates across bounded runs.
+    - **The trial verdicts, graded 2026-12-01 (900 s run, step 125 kHz,
+      detPeak sf+13, 3730 rows):** the survey DETECTED the live MT air at
+      its own grid point and DECODED one of its frames —
+      `906875000/11/250/meshtastic: 7 visits, 2 hits, 1 decoded` — while the
+      ±125 kHz skirt rows got hits with **zero decodes** (906.75: 2 hits/0
+      dec; 907.0: 3 hits/0 dec), fact 44's split confirmed live: detection
+      reaches ±BW/2, demodulation needs the center. With `step = 125` the
+      air sits ON a grid point, so the coarse arm itself is the decoder;
+      the operator's `step_khz` is the practical lever for any air. The
+      demod question at ±BW/4 (the fine lattice's farthest point) stayed
+      unmeasured — the fine tier fired and recorded rows, but this trial
+      could not grade it because the air no longer needed it. Overall
+      2007 hits / 16368 visits = 12.3%, the sf+13 false-alarm floor
+      dominating — which is exactly what the baseline rows price. The
+      engine's rotation behaved as designed: it moves a combination only
+      on detecting arms that produced no frame artifacts (the wrong-sync
+      signature), never on an arm that latched partial decodes (the
+      frequency skirt — rotating on it would hand the fine tier a wrong
+      sync word).
+    - **The sim's park model now mirrors this physics** (2026-12-01,
+      `657fd48`): parked/InFlight frames carry the sender's airframe
+      frozen at inject time; `hearable()` gives CAD detection the ±BW/2
+      skirt and demodulation ±BW/4; a skirt-only pull latches the
+      header-error artifact and re-parks the frame; `0x9F` holds a window
+      while a matching park is queued (the preamble is audible before the
+      frame arrives). The pull's `airframe: mine` stamp was the bug that
+      made every pull a full delivery — the survey sim tests were grading
+      a lie until it was removed.
+    - **The demod skirt is measured** (2026-12-01, `--demod-skirt`, direct-armed
+      RX at the MT air's center, ±BW/8, ±BW/4, 60 s each, air live — center
+      decoded 8): ±BW/8 demodulates **fully** (29 frames, zero partials);
+      ±BW/4 is **asymmetric** — the +62.5 kHz side never completed a frame
+      (8 header errors, the fact-44 partial signature), while the −62.5 kHz
+      side sometimes did (4 full + 3 partials) — an AFC pull that only
+      works one way. The reliable demod skirt is **±BW/8**, so
+      `survey_fine_offsets` steps at `bw/8` (9 points per refined row) and
+      the sim's `hearable(demod)` limit is `bw_khz * 125`. The probe's
+      first two runs were wasted by an offset bug (kHz×250/8 landed the
+      arms at 914/922/891 MHz, then ×1000 again at 938/875/969 MHz) — the
+      fixed run is the evidence; 844.375 MHz decoded 6 MT-shaped headers in
+      the ×1000 run, which is a *different* air, not this band's.
+
+45. **A mode switch is an `exec` in the same PID, and a signal means "end", not
+    "pause"** (2026-12-02, the mechanism behind "start the scan from the GUI").
+    `restart::Target` is one enum with two shapes: `Same` (re-exec the same argv —
+    the `/slots` restart button) and `Mode{mode, secs, resume}` — which is what
+    `POST /api/scan/start` and `rmesh ctl scan-start` park. Both leave through the
+    *cooperative* exit the socket `shutdown` already used (`engine::Stop` →
+    `flush_state` → `Publisher::finish`, fact 40's ordering), and only then does
+    `restart::apply` `exec` — so systemd's `Restart=` never fires, the supervisor
+    sees one continuous process, and the `[state]` file the child restores was
+    written by the parent. Measured on `backend = "sim"`: `run` → start → `survey
+    <file> --seconds 1200 --resume run` in the **same pid**, `mode:"survey"` inside
+    ~5 s; a 60 s window closed itself and the relay banner came back; `scan-stop`
+    returned to `run` in ~5 s. Three rules that are not obvious from the code:
+    - **A signal must not resume.** Fact 41 made SIGTERM the cooperative stop; for
+      a *scan* that is a fork in the intent — `docker stop` asks for this process to
+      end, so re-execing into the repeater would keep the container alive until
+      SIGKILL. `signals::stopped_by_signal()` is consulted before the resume, which
+      prints `not resuming 'run'` and exits. A window that closes on its own, or an
+      API `stop`, is what resumes relaying.
+    - **`--resume` belongs to `survey` alone.** A repeater resuming *from* a
+      repeater is a loop with nothing to come back from, so `run --resume` is
+      refused at startup instead of being ignored.
+    - **The web view lags the switch by a dwell**, because the loop notices the
+      parked request at the *top of its next iteration*: `/api/scan` answers the old
+      `mode` for up to `rx_timeout_s`. `start` therefore answers `switching: true`
+      and the page holds its pending state until `mode` moves away from the mode the
+      request was made in — clearing it when `mode` equals the *awaited* mode was the
+      first version, and the browser caught it dropping the message one dwell early.
+
+    The other half of the feature is a file write, because `[survey]` is config: the
+    route materialises the grid through `config_api::write_toml` (the one write path)
+    but **only the keys the request named**, re-reads the file as its own base (the
+    `apply` rule — a running config's text is not the operator's file), and refreshes
+    the `can_start` flag from the file it just read, since `dispatch`'s `no_survey`
+    gate reads what the engine pushed at startup. `same_text` ignores whitespace *and*
+    `_`, or `band = [906_000_000, …]` would count as a change every time it is
+    rewritten.
+
+46. **A −74 dBm plateau covers 898–926 MHz on this bench, and it is not coming
+    in through the antenna** (2026-12-03, `rspike --noise` with the bandwidth
+    actually programmed). It is the explanation for the survey rows that read as
+    "activity with nothing decoded", and it invalidates a level read as evidence.
+    Measured, SF7/BW125, 120–500 samples per point:
+    - The level sits at **−74 ± 1 dBm on every frequency from ~898 to ~926 MHz**
+      — inside the band and outside it (900 MHz: yes; 928, 930, 932: no; 820, 860,
+      880: no, floors −115…−119). A level that does not vary with frequency is not
+      an air, and 914.875/915.075 are not special inside that range.
+    - **Driving RXEN low makes it dominate, not disappear**: at 912 MHz with the
+      FEM RX enable off (antenna off the LNA, §1.3-11) 98/100 samples read −74/−73
+      versus 26/100 with it on; 928 MHz is unchanged either way. So the plateau is
+      generated at or after the front end — conducted, not radiated.
+    - What a **real** air looks like beside it: 906.875 MHz has a −87 dBm floor and
+      12 discrete bursts peaking at −20 dBm. The plateau has no such structure.
+    - Consequence for `GET /api/scan`: the CAD false-alarm floor is *this*, and it
+      is SF-dependent. Measured live on the designated quiet frequency across two
+      runs — **SF7/62k 4.3–5.6 %, SF9/125k 17–22 %, SF9/62k 24 %** per visit — and
+      every 915 MHz row sat at or below its own floor. `GET /api/scan` now answers
+      that per preset (`floor_pct`, `floor_visits`, `above_floor`) from the run's
+      **own** baseline rows rather than a quoted constant, because the floor is a
+      property of the receiver: another antenna or front end moves it. The page
+      badges a row `within noise floor` and says so in the heading when no row
+      clears, because "N presets showed something" counted false arms beside
+      decodes as one fact.
+    - **The verdict is a count, not a rate comparison — and both counts are
+      thin** (the live run caught the first version twice). (a) 3 hits in 13
+      visits against a 5.6 % floor is a 23 % rate, and comparing 23 % to 5.6 %
+      calls that evidence — but 13 visits predict 0.7 arms and cannot tell 0.7
+      from 3. (b) The fix's first version then graded a baseline that had not
+      false-armed yet: 0 arms in 18 visits is a 0 % floor and a threshold of 0, so
+      *one* hit anywhere cleared it. Zero observations bound a rate at ~3/n, not
+      at 0 (the rule of three). So the floor enters as its upper bound,
+      `(floor_hits + 3) / floor_visits`, and a row clears only when
+      `hits > expected + 3√expected` against that; pinned by tests running the
+      same hits at 13 and 400 visits, and a zero-arm baseline beside them.
+      `above_floor` is `null` (never `false`) when no baseline cycle at that shape
+      has completed — unknown is not "no". `floor_pct` still prints a *measured*
+      0.0, because that is an observation with a denominator.
+    - The **level chip on a survey row is not a frame level**: `last_rssi_dbm` is
+      `SurveyListen::rssi_dbm`, one `GetRssiInst` read taken immediately after
+      `enter_rx` with **no settle delay**, while `survey_energy_map` deliberately
+      waits `SURVEY_SAMPLE_SETTLE_MS` (60 ms) because "the AGC needs a moment to
+      stop chasing its own tail" (`probe_noise`'s own comment, and §1.3-8's gain
+      boost written on entry). So it reads as the arm's noise floor, not as the
+      signal that caused the arm — which is why it is harmless beside a
+      `within noise floor` badge and misleading on its own. The frame's own level
+      *is* measured (`SurveyListen::frame_rssi`, from `GetPacketStatus`) but only
+      reaches the `rx-survey` log line; it is not in `SurveyRow` and no endpoint
+      serves it. Wiring it through is a feature, not part of this fact.
+    - **A null from this stack is never evidence about non-LoRa air**: `set_gfsk`
+      exists in `rustmesh-sx1262` and is called by nothing — every path in the daemon,
+      the CLI and the survey arms LoRa only. A wideband hash on the band would be
+      invisible to every instrument here except as a level.
+    - Instrument fixes that came out of this, each wanted on its own:
+      `probe_noise` **never programmed the bandwidth it printed** (`RR_NOISE_BW`
+      only changed the thermal-floor caption, so every walk ran at the bring-up
+      SF11/250 — fixed, and `RR_NOISE_SF` added); `RR_NOISE_RXEN=0` drives the FEM
+      enable low, which is the only way this bench can tell a conducted level from
+      a radiated one. With a probe that genuinely arms BW62.5, the reads are
+      plausible (20/20 in-RX at four frequencies), so fact 44's open item
+      ("every BW62.5 arm answers `0xff`") does **not** extend to the `--noise`
+      path; it stays open for `--scan-probe`, which arms differently.
+    - What it does *not* explain: the plateau is a level, and CAD needs a chirp.
+      The 24–36 % SF9 hit rate is what the plateau costs the detector, but the
+      one phy-err seen in 25 minutes of continuous RX across the 914/915 MHz
+      points (18 listens; the one at 914.875 SF11/250, `irq=0x0056`, rssi −70) is
+      a real LoRa edge — one in 60 s, which fact 10 already warns can be a timeout
+      with stray bits glued on. Those 18 listens covered both quoted frequencies
+      and the two Meshtastic US centres (914.875, 915.125) at SF5–SF12, BW62–250
+      and all three sync words, and decoded **zero** frames; the positive control
+      was the MT air at 906.875, which heard **42 frames** in the same session.
+      (The MeshCore control at 910.525 heard nothing in its 100 s — fact 21: that
+      is the net being quiet, not the receiver being deaf.)
+
+47. **A `WWW-Authenticate` challenge is a second login screen** (2026-12-03, the
+    operator's "I get a browser basic auth box and then the page asks after").
+    `web::unauthorized` used to answer every `/api/*` refusal with
+    `WWW-Authenticate: Basic realm="rustrepeater"`. That is not a hint: a
+    `fetch()` that receives it makes the browser open its **own** credentials
+    dialog, and this dashboard already ships a sign-in page — so the operator
+    entered the password into the browser's box, the page then asked for the same
+    password again (its own store held nothing), and the browser's half cached a
+    credential the page cannot clear. The fix is to **stop challenging**: the
+    daemon still *accepts* Basic a client offers on its own (`curl -u`, a cached
+    credential, a script), it just never *demands* it. The schemes are named in
+    `x-auth-methods` and in the body's `auth_methods`, both derived from
+    `Api::credential_claims()` — the same list `/openapi.json` publishes — so a
+    machine client loses nothing it read before. Two tests pin it (a password-only
+    listener answers `x-auth-methods: Basic` and no challenge, and a stale
+    `Authorization: Bearer …` is refused as a scheme this listener does not hold —
+    the second test read `Bearer, Basic` until the bearer token was deleted on
+    2026-12-09, which is the same fact one round later).
+    The UI half was the other half of the same complaint, and the browser caught
+    two bugs the tests could not:
+    - **The gate keyed on the wrong fact.** `gateOpen` was "the daemon asks for a
+      credential **and** this browser holds none", so a browser that was already
+      answering for itself (a cached Basic credential) got a wall anyway. The gate
+      is now one fact: **the daemon refused us** (`noteUnauthorized`), with the
+      `authenticated: false` exemption kept so a credential-less loopback bench
+      still never shows a doorless modal. A fresh visitor to a guarded daemon gets
+      a 401 from the first poll and the gate with it — one prompt, later.
+    - **A refusal must be attributed to the credential that earned it.** With the
+      gate on "refused", a wrong password followed by the right one stayed locked:
+      a poll still in flight carried the *old* password and its late 401 reopened
+      the gate. `noteUnauthorized(offered)` now ignores a refusal of a credential
+      the store no longer holds (`api.ts` passes what it sent). Verified in a real
+      browser: gate → wrong password → gate still → right password → unlocked and
+      `live` → *Logout* → gate again.
+    - **The live stream keyed on `token` alone**, so a daemon guarded only by
+      `[web] admin_password_hash` (the token it keyed on does not exist) unlocked the page and left the
+      event stream dead — the sidebar sat on `reconnecting` forever. `useEvents`
+      now keys seed + handshake on `auth.header()`, the credential actually put on
+      the wire. Verified against a password-only daemon: sign in with the password
+      alone and the dot goes `live`.
+    `auth.dismiss()` ("close the gate while holding nothing") and `AuthApi.kind()`
+    are deleted: the first contradicts a refusal-based gate, the second had no
+    caller. `auth.forget()` sets the refusal itself, because the next request will
+    earn one and the operator just asked to be locked out.
+
+
+48. **An unplugged adapter is its own error class, and a chain walk does not
+    find it** (2026-12-07, the operator's "still showed connected" report —
+    the CH341 pulled while the daemon ran). Three things had to be true before
+    the run could survive a replug, and the middle one was not obvious:
+    - **The transport must classify the loss.** A libusb `NoDevice` is not a
+      timeout and not a generic io failure: `rustmesh-ch341` now has
+      `Error::Disconnected`, `classify_transfer` maps `NoDevice`/`NotFound` to
+      it, and it carries through every layer as `BusError::Disconnected`
+      (`rustmesh-sx1262`), preserved by `rustmesh-radio`'s `keep()` (`.context()` keeps
+      the cause; the old `anyhow!("{e}")` flattened it into a string and the
+      class was gone). `rustmesh-sim` models the same thing: `Medium::pull(node)`
+      makes every bus call answer `Disconnected` and `open` refuse (there is
+      no device to open), `replug(node)` puts it back — the claim is released
+      on pull because the kernel releases the interface on unplug, and a
+      generation counter keeps a replaced bus's `Drop` from freeing a claim
+      that is not its own.
+    - **The scan loop must stop pretending.** The 20 ms GetIRQ poll is the
+      loop's heartbeat, and its error arm used to swallow *every* error, so an
+      unplugged board made the run spin on a dead chip forever while
+      `/api/status` answered a healthy `radio` and the log stopped growing.
+      Every radio-touching error arm now runs `check_link` first: the loop
+      stops touching the chip, publishes `radio-lost` (event + view), and
+      retries `open_radio` every 1 s from the loop's top. A queued relay or a
+      broadcast that died mid-flight goes back to its queue/schedule; the
+      startup arm is loss-aware too (a replug between `open_radio` and the
+      first command is the same loss, and the run must not die over it).
+    - **The class must be matched by variant, not by walking the chain.**
+      Measured: the error chain has **one** element — the driver's
+      `rustmesh_sx1262::Error::Bus(..)` wrapper — because thiserror's
+      `#[error(transparent)]` delegates `Display` but registers no `source()`,
+      so `is::<BusError>()` is false at the only link that exists. `lost_in`
+      therefore matches `BusError::Disconnected`, `Error::Bus(Disconnected)`
+      and `rustmesh_ch341::Error::Disconnected` directly. A chain-walk-only matcher
+      compiles, looks right, and never fires — the first version of this fact
+      was exactly that, and the sim test caught it in one run.
+
+    The published half is `server::RadioLinkView` (`Shared::radio_link`,
+    pushed by the loop at each transition, read by `/api/status`, the MQTT
+    `status` row, the run card and the dashboard's Runtime-policy table):
+    `state` `up`/`lost`, `since_epoch`, `last_error` kept **through** a
+    successful reconnect (a board that flapped overnight is still explainable
+    in the morning — the `BusView` rule), `reconnect_attempts`, `note`. The
+    rule it exists for: a daemon whose adapter was unplugged must not look
+    *connected*, and the corollary is that it must not die either — the API,
+    views and bus keep answering while the chip waits. Pinned offline by
+    `engine::tests::an_unplugged_adapter_is_said_out_loud_and_a_replug_restores_the_run`
+    (pull → `lost` published + `radio-lost` logged + run alive; replug → `up`
+    + `radio-back` + RX re-armed, `last_error` kept).
+
+49. **A repeater's relay rule must not contain a broadcast test, and our
+    trace answer was a second request** (2026-12-09, the operator's
+    "traceroutes are still not working … I could see the tr message go out, and
+    come back"). Two independent defects, both found by one capture
+    (`meshmonitor` 4472551–4472553, 2026-12-09 00:53Z: a trace originated by a
+    **rustrepeater deployment** to another node on the same channel). That
+    deployment is not this checkout's bench: a container makes its own identities
+    in its volume, so its node id and its MeshCore stamp are its own. What the
+    capture is: a **reference** for a working trace, because the
+    unicast legs in it were relayed by *other* nodes (`route` grew `[dmbs]` →
+    `[dmbs, csbot]`) while our node was the trace's **originator** — so it does
+    not record our own relay behaviour, and the two defects below were still found
+    by reading firmware and a peer's frames, then checking our code against both.
+    (The two Meshtastic identities in this tree are `!150d024b`
+    (`config/mt-identity.key`, what `bench-hw.toml` signs with) and the sim
+    bench's, generated under whatever scratch path that run names.)
+
+    - **`rebroadcast_verdict` required `h.is_broadcast()`.** Firmware's condition
+      is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) and
+      contains **no broadcast test**. A repeater relays a unicast — that is the
+      only way a traceroute travels at all, because `TraceRouteModule::launch`
+      sends `p->to = node` (`:735`) and `setReplyTo` sends
+      `p->to = getFrom(&to)` (`fw:src/mesh/MeshModule.cpp:268`): **both legs are
+      unicast.** So this bench silently declined every private message and every
+      trace on the net, in both directions, while every gap-27 rewrite in the
+      tree stayed perfect and unreachable. The capture settles that a relay does
+      forward a unicast: 4472551 and 4472552 share one packet id and `to = 🦊`,
+      and `route` grew `[dmbs]` → `[dmbs, csbot]` between them. Fix: drop the
+      clause, and add `to == BROADCAST_NO_LORA` (`1`) to the early `Skip`
+      (`NextHopRouter.cpp:261-262`) — the one destination the broadcast test had
+      been accidentally protecting, which the audit's fine print had called "no
+      change needed". The `next_hop` byte is still honoured separately by
+      `relay_requested_elsewhere` (`:273`), so we do not flood a frame explicitly
+      addressed to another node's last byte. Graded by
+      `a_unicast_trace_for_another_node_is_relayed_not_skipped`, **verified to
+      fail with `rx=1, aired=0`** when the old clause is restored.
+    - **`offer_trace` swapped only the payload**, so the answer kept the
+      request's `want_response = true`, its `dest`, `bitfield: 3`, and set no
+      `request_id`. `Router::handleReceived` re-derives `want_response` from the
+      bitfield (`fw:src/mesh/Router.cpp:1088`), so an answer with that shape *is*
+      a new request as far as firmware is concerned: **the node we answered would
+      be obliged to answer our answer**, and the exchange has no terminating
+      condition. A reply's `Data` is built fresh:
+      `allocDataProtobuf` encodes into a zeroed packet from `allocForSending`
+      (`fw:src/mesh/ProtobufModule.h:43-55`, `fw:src/mesh/Router.cpp:372-386`)
+      and `setReplyTo` then adds only `request_id`. `crypto::data_reply` does
+      exactly that, and 🦊's 4472553 is the pinned reference (`request_id:
+      4219615896`, `bitfield: 1`, no `want_response`, no `dest`). This also made
+      the *relay* direction wrong: `rewrite_trace` chooses `route` vs `route_back`
+      on `request_id == 0`, so our answer was being extended as a request.
+
+    The general rule, and the audit-method lesson: **compare the condition set,
+    not the code we wrote.** A stricter-than-firmware gate reads as correct in a
+    review and only fails on air; silence after a transmit is still not evidence
+    (fact 21) — it took a peer's capture, not our counters, to see that `skip`
+    was counting traces. The cross-radio bridge deliberately keeps its
+    broadcast/flood gate (`engine::ingress_frame`): a unicast is now repeated on
+    the radio that heard it and goes no further, because shifting private traffic
+    between two of our own radios is a policy the operator has not asked for.
+    **Neither fix is yet witnessed on air** — the bench's next trace needs the
+    operator to originate one from a peer (a node never repeats its own, fact
+    29).
+
+50. **Four reliability gaps from `yaymesh-firmware` are ported as opt-in
+    behaviour, never as a silent change to this bench's air** (2026-12-11,
+    operator ask). Each is off by default or reproduces the old byte at offset
+    0, so an existing `bench-hw.toml` runs exactly as it did; every new surface
+    is additive.
+    - **Wake-slot / idle-probe (`[relay] wake_slot`, `wake_probe_ms` = 1000,
+      `wake_timeout_s` = 60, `wake_active_ms` = 200).** A two-slot CAD plan may
+      name one slot as the *probed* wake slot: the other stays in continuous RX,
+      a CAD hit arms RX, a frame heard on the wake slot extends the active
+      cadence, and a quiet `wake_timeout_s` returns to the idle cadence.
+      Validation refuses a one-slot plan, a name that resolves to nothing,
+      `scan = "dwell"`, zero cadences, a cadence shorter than one probe cycle,
+      and any fabric; `wake_slot` absent (the default) is byte-for-byte the old
+      plan. The CAD mechanics are the bench's proven ones (fact 35), but the
+      cadence/long-preamble/false-alarm close are graded on `rustmesh-sim` only — the
+      first `wake_slot` run on the bench is the real test (fact 21).
+    - **Adaptive CAD detection peak (`CadAdapt`, gap 2).** False detections
+      above 5 % of a 10 s window raise that slot's `detPeak` one step (cap +8);
+      six consecutive windows below 1 % lower it (floor 0). The byte programmed
+      is `sf + 13 + peak_adj`, so **offset 0 reproduces the pre-adaptive byte
+      exactly** and fact 44's measured air results stand. Run-local, never in
+      `[state]`; `SlotRow.peak_adj` is `Some(learned)` only for a CAD run and
+      `None` for dwell. The raise on real noise stays hardware-graded because
+      `rustmesh-sim`'s CAD detects frames and peers, never noise.
+    - **False-hit accounting (`cad_false_hits`, `cad_false_pre`, `cad_late`).**
+      The scanner's three CAD verdicts are kept apart instead of folded into
+      silence: a probe that found nothing, a detection whose probe window
+      closed with no header (with `PREAMBLE_DETECTED` counting as `false_pre`),
+      and a CAD command that never produced `CAD_DONE` (`late`). A failed
+      `GetIRQ` read still ends in `Err` so fact 48's link check rides that arm;
+      a late visit is not a probe and joins neither tally. `/api/noise`'s usage
+      block carries the three plus `false_pct` with its denominator and caveat;
+      `/api/metrics` carries per-minute **sums** (deltas, never gauges), `null`
+      when the minute holds no CAD observation; `/metrics` renders the three
+      columns beside the Use block. A dwell run answers no CAD fields rather
+      than a measured zero.
+    - **Relay retries and overhear route learning (`[retry]`, `retry.rs` /
+      `overhear.rs` / `rustmesh_meshcore::{links,routes}.rs`).** `mode = "off"` is the
+      default; the reference firmware's flood retry family is ported as
+      `off | keymind | heard | backbone | auto` (`echo` deliberately refused by
+      name), with `count`, `path`, `edge`, `client_min` and `duct`. MeshCore
+      overhear stand-ins are opt-in (`overhear = true`), need a MeshCore slot
+      and a resolvable path hash, are never longer than the original and never
+      route through the silent first hop; a further copy before send cancels
+      the stand-in (`late` after send). The retry queue reuses the same
+      `TxQueue`/LBT path (`tag` on `TxItem`), so budget and role windows still
+      apply. `/api/status` gains `retry_*` and `overhear_*` counters, each
+      documented as an **attempt, never a delivery**; the log lines say the
+      same. No retry or overhear state is persisted (per-run by design).
+    **Graded:** `cargo test --workspace` **874 passed, 0 failed** after the four
+    branches were merged, `cargo clippy --workspace --all-targets -D warnings`
+    clean. **Deployed 2026-12-11 17:24Z**: built `linux/arm64` on the dev host
+    (default buildx + `qemu-aarch64`), loaded on the bench host, retagged
+    `rustrepeater:local`, and recreated `rustrepeater-rustrepeater-1`. The live
+    `/api/status` now proves the build: `stats.retry_*` / `stats.overhear_*`
+    are present (all 0, because `[retry]` is off) and `slots[].peak_adj` reads
+    5 on `longfast` / 1 on `meshcore-us` after the first 10 s windows;
+    `/api/noise?window_s=120` answers live `cad_false_hits` (73 of 1159 probes
+    = 6.3 % on `longfast`; 18 of 1156 = 1.56 % on `meshcore-us`) and the log
+    carries the adaptive `cad peak slot …` raises. **The MeshCore relay is
+    witnessed on air**, not just queued: at `t=215.877s` the MeshCore slot heard
+    a third-party `mc GRP_TXT flood … len=38`, logged `mc fwd GRP_TXT -> slot
+    meshcore-us len=39 hops=2 stamp=<its own identity>`, and `t=216.186s` shows the receipt
+    `on air slot meshcore-us GRP_TXT len=39 … mode=0x20 irq=0x0001
+    f=1502b4024d15e911`. The wire bytes are fact 20/29's shape — path_len `02`,
+    path `b4 <our prefix>` — i.e. the heard relay's byte `b4` plus our own
+    identity's leading byte appended. (`mc dup … path=35` is another repeater's copy of the
+    original, not ours; no `mc tx-witness` came back in this window, so the
+    operator-app repeat count is still the peer-side check.) Wake cadence, a
+    peer echo stopping a retry, and a MeshCore stand-in accepted by shipped
+    firmware remain on-air witnesses we have not made yet (fact 21).
+
+**The meshmonitor view's "different packets" were the MQTT uplink's channel identity,
+not a radio relay (2026-12-11, operator report).** Two independent audits of
+`references/firmware` against `engine.rs` and `rustmesh-meshtastic` found the relay copy
+conformant: same `to`/`from`/`id`; `hop_limit − 1` on the TX copy only; `hop_start`
+untouched; `relay_node` = our node number's low byte; `next_hop` 0 on the flood
+path; ciphertext byte-for-byte (a traceroute's payload rewritten in place, as
+firmware does); and firmware's eligibility set (`!isToUs && !isFromUs`,
+`hop_limit > 0`, `id != 0`, `to != 1`, `next_hop == 0 || == us`, plus the
+`hop_start == 0` legacy exemption). So a relay can never look like an originator
+retransmit (`hop_start == hop_limit`) and dedup stays keyed on `(from, id)` — no
+storm shape, no extra air. What *was* different is the **MQTT uplink's channel
+identity**: a frame opened by the built-in published key was named with the key
+row's `default #1` label, so `channel_level` refused it as a topic level and
+published `0x08`, while every stock gateway published the *same hearing* as
+`LongFast`. The meshmonitor view (MQTT-ingesting) then held one
+`mesh_packet_id` under two channel ids (3148969/3148970 is one pair), which reads
+as "rustrepeater repeating differently". `rustmesh_meshtastic::presets::channel_name_for_hash` now resolves a
+published key's header hash to firmware's own factory channel name (`0x08 →
+LongFast`; no name for the unnamed `0x02`), the scan loop uses it, and a relayed
+**broadcast** drops `want_ack` the way `Router.cpp:528-531` does (a unicast keeps
+it). Graded by `the_published_default_key_reads_a_channel_we_could_not_predict`
+(now `LongFast`), `an_unnamed_default_channel_keeps_the_key_label`,
+`a_relayed_broadcast_strips_want_ack_and_keeps_the_hop_shape`, and
+`a_named_public_channel_is_the_topic_level`; `cargo test --workspace` 895 green,
+clippy `-D warnings` clean. Remaining relay deviations are feature gaps, not
+malformed frames: no favorite-router hop preservation, no next-hop re-resolution
+for a directed unicast, no `rebroadcast_mode`/favorites/auth gates, and
+`id as u8` where firmware maps a `0x00` low byte to `0xFF`. The deferred
+implementation list for those is tracked as **G1–G9** in `docs/TODO.md` under
+*Relay-policy gaps accepted at the 2026-12-11 meshmonitor audit*.
+
+**The uplink itself was the other half, and packet 4491089 proved both causes at
+once (2026-12-12).** The channel-name fix was necessary and not sufficient: meshmonitor
+still showed `0x9E` because a hearing this daemon could not open was being put on
+the bus as ciphertext under its header hash. Firmware uplinks a heard packet only
+on `decodedState == DECODE_SUCCESS` (`Router.cpp:1651`), and `MQTT::onSend` logs
+"nothing, pkt not decrypted" and returns for anything else (`MQTT.cpp:800`) —
+`encryption` chooses *which variant* of a decoded hearing goes up, not whether an
+unreadable broadcast does. (The one exception, an undecryptable PKI DM between two
+other nodes, is `perhapsUplinkOpaquePki`, a path this daemon does not answer.) It
+also dedups `(from, id)` in `PacketHistory` **before** decode or uplink
+(`wasSeenRecently`, `find(sender, id)`), exempting `id == 0`; our publisher walked
+every snoop row, so one packet heard five times became five receptions under one
+gateway. The operator's link is the proof of both: `/packet/4491089`
+(2026-12-12 03:47:55Z, a JRHY broadcast, port 0, 0 payload bytes) lists **5
+receptions / 1 gateway (rustrepeater)**, hops 5→6→6→6→7, channel `0x9E`. Fixed by
+`Session::envelope_for` returning `not_decrypted` for any `decoded: false` row
+under **either** `encryption` setting, `channel_level` no longer falling back to
+`0xhh` (a hearing with no truthful name is counted `no_channel_name`, never
+published under a hash — a hash identifies a channel, it is not one), and a
+bounded `(from, id)` FIFO in `Session` (`UPLINK_DEDUP_CAP` = 8192, `id == 0`
+exempt) so one MeshPacket id goes up once per gateway. Pinned by
+`a_reheard_meshtastic_packet_is_uplinked_once_per_gateway`,
+`a_still_encrypted_broadcast_is_counted_not_published`,
+`the_uplink_dedup_key_is_the_firmware_pair_and_exempts_id_zero`, and the reworked
+`a_firmware_uplink_names_the_channel_and_refuses_what_it_cannot_carry`;
+`cargo test --workspace` 898 green, clippy `-D warnings` clean, and
+`docs/mqtt.md` gained *One envelope per MeshPacket id*. The deployed daemon ran
+from 03:24:48 with MQTT on until an `exec` at 03:49:57 picked up the file's
+`[mqtt] enabled = false`, which is why `/api/status` answered `publishes: 0`
+while meshmonitor still held the rows from that 03:46–03:49 window. **Fixed image
+(`06793cc8b1be`) redeployed 2026-12-12 04:37Z with `[mqtt] enabled = true`
+(the prior deployed image is `rustrepeater:prev`, `2c02e4df94dc`). Verified two
+ways in the 04:40–04:44Z window:** meshmonitor's
+`GET /api/packets/data?gateway_id=!<the deployment's node id>` returned **15 receptions, all
+`channel: "LongFast"`, 15 distinct `mesh_packet_id`s, zero duplicates** (the old
+window is still visible as 5–6 repeats per id under `0x9E`/`0xBA`/`0x55` —
+historical rows meshmonitor does not rewrite), while an independent broker capture of
+`msh/US/NY/2/e/+/!<node-id>` held 12 `ServiceEnvelope`s, **all
+`…/2/e/LongFast/!<node-id>`, 12 distinct `(from, id)`, none repeated** — each
+matching one of the meshmonitor rows. `/api/status` carried `skipped:
+{"not_decrypted": 2}`: the frames it should not upload are counted, not renamed.
+`enabled = true` is a UI-writable setting (`MqttPanel`), so an operator who wants
+the bus off again can turn it off without a shell.
+
+**A write confirmation is a title, one clause and the paths (2026-12-11, operator
+screenshot: the MQTT card's `Written` notice was a tall wall of prose).** Three
+causes, three fixes. (1) Every config-write `note` is now **one short clause**
+(`restart to start broadcasting` / `stop broadcasting` / `apply what changed`,
+`restart to apply`, `the file already said this`), because `restart_required`,
+`changed` and `matches_running` are the fields that carry those facts and a note
+that restates them has to be read past to reach what is new; the two notes that
+pasted `last_error` beside a card that already prints it were deleted, and the
+companion-socket notes moved the same way (`queued — the loop sends it between
+dwells`). The vocabulary is the card's, not the scheduler's — a second operator
+report the same day (`Written [nodeinfo]` / `restart to stop the schedule — next
+frame due in 641 s` / `broadcasts no nodeinfo` = "confusing, what does this even
+mean") killed the table-name title and the `due in N s` clause that read as a
+contradiction: the identity and position boxes now title with **what the operator
+touched and the state it is in** (`Meshtastic nodeinfo off`, `MeshCore adverts
+on`, `Position updated`), the planned-table bullet only appears on a write that
+arms something (`after restart: nodeinfo every 12 h as "…"`), and a disable's
+countdown is phrased as a consequence of not restarting yet (`restart to stop
+broadcasting — until then, the next frame goes out in 641 s`). The same day the
+operator came back twice more — *"Can't we just say Config updated, and a restart
+button next to it to restart the daemon?"* and *"'restart to start the schedule;
+nothing is scheduled in this run' does not help the user, please remove that"* —
+and the box became two things: **`Config updated` / `Config unchanged` plus a
+`Restart daemon` button** (`ui/src/components/RestartButton.tsx`: `POST
+/api/restart`, then poll `/api/status` until the daemon answers again, because
+the reply and the exit race). The per-table state sentence, the `after restart:
+…` bullet and the note line all left the box — the card above it carries the
+state — and the unarmed `; nothing is scheduled in this run` clause left the
+daemon's note entirely (an unarmed run now gets the same one clause as an armed
+one; the countdown stays, gated on `armed`). The /slots box keeps its own richer
+phase UI (title `Restarted`, sticky-bar text); this is the same contract in the
+smaller shape. (2)
+`ui/src/components/WriteOutcome.tsx` is the one box every page uses —
+a short past-tense title, one line, ≤2 details, `warnings` verbatim, `wrote` and
+`backup` as chips, and the Restart button as its **child** — because `.notice` is
+`display: flex`, so every direct `<p>`/`<ul>` child was a narrow flex column, and a
+page-level `display: block` cannot fix that: `main.tsx` imports the component sheets
+before `./styles.css`, so a single-class override loses the cascade. **One body
+element is the rule**, so a page cannot reproduce the shape, and `.wo-body` needs
+`flex: 1 1 auto` — without it the body sizes to its content and a short confirmation
+draws 188 px of text inside a 470 px tinted card (measured). (3) A page may not
+restate the daemon: the identity card dropped *"a restart was already pending"*
+beside a line that said `restart to …`; that detail is a second fact only on a no-op
+write, where an earlier write is what is still pending. Graded over CDP on a
+`backend = "sim"` run: full-width body columns on `/config` `/slots` `/` (the MQTT
+panel, the plan write, the advert picker), `scrollWidth == clientWidth` at 360 px on
+`/channels` and `/slots`, the slots box 470×187 with its 158×44 Restart action, the
+no-op box 470×70. **Screenshot rule learned:** a `Page.captureScreenshot` clip
+outside the viewport photographs blank — `scrollIntoView` first (the first pass's
+676-byte PNG was that, not a broken card). Long form: *Write confirmations* in
+`docs/TODO.md`; `docs/web-api.md` quotes the new strings.
+
+**The protocol filter, one word for the protocol, a run control that says what it does,
+and the broker password as a field (2026-12-11, operator round of five UI asks).**
+(1) **`GET /api/nodes`' `relays[]` ignored `?protocol=` while `nodes[]`, `/api/snoop` and
+the snoop stream honoured it**, so a dashboard narrowed to MeshCore still printed every
+Meshtastic relay byte under one MeshCore node — the operator's "I select MeshCore and I
+see Meshtastic", and it was a server bug, not a filter that failed to apply. A relay row
+carries its protocol as a **string**, not as a node, so `Airframe::matches_protocol` is
+its own predicate and the same walk narrows both tables; `relays_note` names the protocol
+it counted, and `by_airframe` stays the **whole-table split on purpose** — it answers "how
+is this table divided", not "how is my filter doing" — with the All arm's word now
+`both protocols`. (2) **The rename is copy, not vocabulary**: a page prints *Mesh protocol*
+(a field label), *Protocol* (a table header or compact fact key) and *protocol* in prose,
+while `AirframeRule`, the `airframe` JSON fields and props, the CSS classes and
+`rustrepeater.nodes.airframe` stay, because renaming a `localStorage` key silently resets
+every browser's saved view. Daemon strings a page prints **verbatim** are in scope and
+moved with it — `Config::validate`'s sync-word refusal ("cannot receive its own
+protocol's frames"), `mqtt::start`'s no-slot note, the channels route's refusal — and
+`slots_api/tests.rs` asserts two of them, so those assertions moved too. (3) **A run
+control that disappears is not an answer**: during a survey the sidebar's button is
+**Stop scan now** (`POST /api/scan/stop`) and the mode switch spells itself out (**Switch
+to monitor mode** / **Switch to relay mode**), because the two mode words alone read as a
+label of the state the reader was already in. (4) `/config` is four open sections —
+**Effective plan** (which keeps the MeshCore relay toggle and the `Broadcasts` pointer),
+**Slots**, **Message bus**, **Admin credential** — and one closed **Advanced — editor,
+plan detail, sockets** for the paste-a-candidate box, the model readouts and the paths;
+the page's `Section` returns `null` when closed rather than hiding children, so a closed
+section cannot paint the way a `<details>` does (graded by a DOM hit-test).
+(5) **`[mqtt] password` is writable from the config screen**: `POST /api/config/mqtt`
+takes `password` (an empty string **removes** the stored one; there is no
+ `clear_password` field, and a page that invented one would be refused by
+ `deny_unknown_fields`) and `password_env`, is peer-gated by `[web] key_edits`
+**only when the body carries a secret** (a topic root and a variable *name* carry none),
+never serves the value back (`new_toml` and `diff` answer `password = "[redacted]"`), and
+a write that stores a password **removes a `password_env` line naming a variable absent
+from this daemon's environment**, silently, because a dead name would outrank the
+password just typed. That is half of a precedence footgun; the other half is
+`Mqtt::resolve_password()`, which now **falls back to the file's `password` when the named
+variable is unset** (the variable still wins while set, and a variable set to the *empty
+string* stays a hard refusal rather than buying a fallback). So fact 42's "a `password_env`
+naming an unset variable disables the publisher" is amended: it disables it only when there
+is no stored password either, which is what `bus_view_off` and `docs/web-api.md` now say,
+and `mqtt::start` prints which credential the run actually carries, once. The operator's
+own failure was the seed's `password_env = "RR_MQTT_PASSWORD"` line — compose passes a bare
+name, the host exported nothing, so both sessions answered `configured: true, connected:
+false` — and the radio seed **keeps** that line as the interlock that stops an
+un-configured run dialing the broker anonymously, while the sim seed ships
+`[mqtt] enabled = false`. **Graded:** `cargo test --workspace` **885 green** (625 in
+`rr-daemon`, one new: `nodes_filters_by_airframe_and_breaks_the_table_down`), clippy
+`-D warnings` clean, `tsc`/`check:tokens`/copy-lint at baseline (footers 0, long 13), and
+CDP-graded on a `backend = "sim"` run: the run card's wording in all three modes with
+**Stop scan now** in a real scan start/stop, `/nodes` requests carrying `protocol=` with
+the relay card retitling per protocol (3 relay rows → 1 MeshCore with its candidate → 2
+Meshtastic → 3), the closed Advanced section painting nothing, and the bus panel writing a
+password that no response ever returned.
+
+**The same ask came back the next day — "I asked to build something so user can set the
+mqtt password from UI, just as we can change the password today for the UI" — and the
+answer was that the route existed and the *control* did not** (2026-12-11). The password
+was one `type="password"` input inside `MqttPanel`, and that panel's **Save button only
+became live once some other field had moved**: a form the operator had not touched had
+nothing to save, so a filled-in password sat beside a dead button and read as "no such
+feature". `ui/src/components/MqttPasswordCard.tsx` is now the secret's own surface, on the
+same terms as `PasswordCard` for the admin credential — a closed `details.pw` whose summary
+names the state (`Set the broker password` / `Change the broker password`, badge `no
+password` / `env var` / `env + file` / `password set`), two masked fields with a Show
+toggle and a mismatch guard, **one write, one key** (`{"password": …}`, `{"password": ""}`
+to remove, nothing else in the body), the daemon's `warnings` verbatim, `Config updated` /
+`Config unchanged` and a `Restart daemon` child (the bus reads the credential at startup,
+so unlike the admin password this one cannot be hot-swapped), and the removal behind a
+two-step `Remove the stored password` → `Remove it` / `Keep it`. `MqttPanel` holds **no
+password field** any more — only the credential *state* line (file / variable / neither),
+which is not a secret and is what tells an operator whether the bus can dial at all — and
+its `not_loopback` branch went with it, because a body with no secret is never gated. Two
+rules worth keeping: a **secret needs its own button**, not a row in a grid whose Save
+belongs to other fields; and the **restart is the write's second half** here, so the card
+ends in the button rather than a sentence about restarting. Graded over CDP on a
+`backend = "sim"` run against a mosquitto that refuses anonymous connects: the card's
+summary and badge, a password-only change with an enabled `Save broker password` (the
+bug), `Config updated` + wrote/backup chips, `Confirm`-free one-click restart, the file
+gaining `password` and **losing a `password_env` naming a variable this host never
+exported**, both sessions `publishing` afterwards with no value in any response or in the
+DOM; then the reverse — mismatch disables Save (`The two do not match yet.`), re-typing the
+same value answers `Config unchanged` with no restart offered, `Keep it` writes nothing,
+and removing the password leaves the bus honestly saying `broker refused the connection:
+credentials are valid but not allowed to connect` until it is typed back. No horizontal
+overflow at 360 px.
+
+**The live bench then showed the card lying about the operator's own file**, which was a
+copy bug, not a missing control: the title was keyed on `pwStated || pwEnv`, so the
+deployed config — `password_env = "RR_MQTT_PASSWORD"`, no `password`, and that variable
+never exported into the container — read **"Change the broker password"** over a file that
+holds no password, and the field's placeholder promised `type to replace` what there is
+nothing to replace. The verb now follows the file's **own `password` line** (`pwStated`) and
+the badge carries the other half — where a credential would come from — because the card
+cannot know whether a named variable is set; the note under the summary already said *names
+`RR_MQTT_PASSWORD` and holds no password*, so the title and the placeholder now agree with
+it (`store one here` when nothing is stored). Two grading traps from the same pass: the
+card's `Restart daemon` child exists **only after a write** (by design — it is that write's
+second half), so a browser grader that wants to restart must write first, and it must
+scope the query to the card, because a page-wide `/Restart/` match lands on the sidebar's
+`Restart daemon…`, which is a two-step arm and does nothing on one click.
+
+**Each protocol can now dial its own MQTT broker (2026-12-11, operator ask: "separate
+mqtt broker for meshtastic vs meshcore").** The bus was already per airframe at the *topic*
+level (one `[mqtt]` table, two sessions, two trees); what was shared was the *connection*.
+Now `[mqtt.meshtastic] url` and `[mqtt.meshcore] url` (with their own `username`,
+`password`, `password_env`) override `[mqtt]`'s for that protocol's session alone — one
+protocol can publish to a LAN gateway while the other publishes elsewhere. The precedence
+rule is **shadowing, per chain**, and it exists so "which broker does MeshCore dial" has
+one answer per key: `url` and `username` fall back to the table's field by field, but a
+slice holding a `password` or a `password_env` resolves **its own chain alone** — the
+table's pair never leaks into a session the operator gave its own credential.
+`enabled = true` needs a broker *somewhere*, not everywhere: a slice-only-url file is
+valid, the other airframe answers a bus row saying it has no url, and a slice url is held
+to the table's parser and refusals with the refusal naming the key it read
+(`[mqtt.meshcore] url …`). `mqtt::start` resolves broker and password **per airframe**, so
+one protocol's unreachable broker is that protocol's `last_error` row and stderr line —
+the other session still starts; the startup banner prints each session's own address, and
+the `password_env` fallback notice names the chain that was resolved (`credential_label`).
+`connect()` dials `username_for(air)`, not the table's — a slice user would otherwise have
+been silently ignored. The route (`POST /api/config/mqtt`) takes the four keys inside the
+slice objects, gates a slice `password` by `[web] key_edits` exactly like the table's,
+removes a dead slice `password_env` in the same write as the password that outranks it
+(silently, as the table's does), refuses a slice `password_env` naming an unset variable
+with no slice password stored, and answers `mqtt_file.<air>.url` parsed (or
+`unparseable: true`) with `password` as `{set, len}` — a hand-written slice `password` was
+the one place the old slice loop would have served raw, and it is skipped like the table's.
+`bus_effective` answers each airframe's `broker` through `broker_for(air)`, and the write
+note names per-airframe brokers when they differ (`… publishes meshtastic to A + meshcore
+to B`). The dashboard's Message-bus panel carries a Broker URL field per airframe (blank =
+the shared broker; blanking a slice url is a real edit — it sends `""` and the airframe
+inherits, unlike the top-level field which cannot be cleared from the UI), and
+`MqttPasswordCard` grew a Default/Meshtastic/MeshCore target picker so a secret still gets
+its own card, its own button and its own write — switching target clears the typed fields,
+because a password typed for one broker must never be submittable to another. (That
+picker was replaced by one card per protocol on 2026-12-12; see the next paragraph.)
+`examples/config.mqtt-split.toml` is the two-broker template; `docs/mqtt.md` gained the
+*Two brokers* section. Graded offline: `config::tests::an_airframe_can_name_its_own_broker`
+(resolution, shadowing, slice-only `enabled`, the TLS refusal naming the slice's key),
+`mqtt::tests::each_airframe_dials_the_broker_its_own_slice_names` (two stub brokers,
+`start`, both rows `connected` through their own CONNACK, both goodbyes landed, each stub
+ended on its own DISCONNECT), the slice-only bus-view row test, and three route tests
+(slice url write/view/removal, slice password gated + write-only + dead-env removal, slice
+env refusal) — `cargo test --workspace` green.
+
+**A protocol's broker, a protocol's tunables, and a cadence menu that is not a
+validation rule (2026-12-12, operator round: "separate mqtt broker … url, advanced
+settings, password … one field for each protocol, not three" and "I don't see a way to
+set the broadcast name … no need for less than 3 hours").** Four things moved on top of
+the per-airframe broker above, each one a lesson this file already carried in another
+form. **(1) The tunables travel with the protocol they tune.** `[mqtt.<air>]` now
+carries `qos`, `keepalive_s`, `status_interval_s` and `metrics_interval_s` beside
+`url`/`username`/`password`, and `Mqtt::*_for(air)` are the **only** resolvers —
+`Session::new`, the startup banner, `bus_view_off` and `bus_effective` all go through
+them, so a form field and the socket that gets dialed cannot disagree. The top-level
+`[mqtt]` keys stay honoured as **defaults both sessions inherit**, because the deployed
+files say `qos = 1` at the table level and refusing that stops a working daemon at
+startup; the route refuses the eight moved keys **by name** and names the object that
+takes them, which reaches an operator who hand-edits far better than a warning in a log
+nobody reads. Password **shadowing stays per chain**: a slice with a credential resolves
+its own chain alone, because a password typed for broker A must never be offered to B.
+The dashboard is two `.mqtt-air` cards — each with its own URL, credential card, tree,
+live strip and a collapsed **Advanced** — plus one `Defaults both inherit` disclosure:
+**exactly two URL inputs on the page, no third shared one**, and `MqttPasswordCard`
+lost its target picker because a secret that needs its own button also needs its own
+protocol. **(2) A picker's minimum is not the route's floor, and both are now served.**
+`interval_min_s` is `config::BROADCAST_MIN_PICKER_S` (3 h) for all three broadcast
+tables — the operator's ask — while each route still accepts from its own validation
+floor, now served as **`interval_route_min_s`** (60 s / 3600 s / 1 s) so the picker's
+typed field validates against *that*. Neither number may replace the other: the bench
+advertises every 900 s, so a picker rule promoted to a validation rule would refuse a
+working file at startup, and a typed field keyed to 3 h would grey out Write over the
+daemon's own working number — the dead-button failure the operator has now reported
+twice. A file faster than the menu is not an error to fix, so the note says
+`File says 15 m — faster than this picker.` and no preset lights. **(3) The name is
+editable where the schedule is.** `nodeinfo names` and `advert name` are closed
+disclosures beside the interval pickers, seeded from the file when they open, posting
+`{long_name, short_name}` and `{name}` to the routes that already existed — the feature
+was there and the control was not, exactly the `MqttPasswordCard` story one round
+earlier. MeshCore's Curve25519 `public_key` is served on both identity halves and prints
+beside the node id like Meshtastic's; no key, no row. **(4) The copy sweep's one
+non-UI string:** the RX-only sentence the operator asked to shorten lives in
+`config_api::default_channel_view`, and its two notes are asserted **together** because
+their difference is the fact (Meshtastic's published PSK is tried on *any* unclaimed
+hash, MeshCore's answers *one*), so shortening them keeps that contrast. Copy-lint is at
+**footers 0, long strings 10** (from 37 at the audit's start); remaining hits are regex
+false positives on `=== "meshtastic"` expressions. Graded on a `backend = "sim"` run
+over CDP: both Advanced sections, `keepalive_s` written into one protocol's slice, a
+broker password absent from every response and the DOM, both name writes verified in the
+file, a preset click writing 21600, a typed 3600 under the menu accepted,
+`closedDetailsPainting: []`, no overflow at 360 px, and the shipped bundle carrying the
+new strings and none of the deleted ones. `cargo test --workspace` **901 green**, clippy
+`-D warnings` clean. Long form: *Two brokers, and a copy sweep* in `docs/TODO.md`.
+
+**"Everything should be just words, or max two/three words" — the same day, one round
+later (operator: "audit the entire UI and the copy the daemon serves … everything
+including notes").** Two halves, and the second was the real work: a dashboard that
+prints a daemon sentence **verbatim** (a refusal, a `note`, a `caveat`, a preset note)
+cannot shorten it locally, so the sweep went into the Rust. (1) **A label names what the
+write does, per protocol**: `Save Meshtastic broker info`, `Set the MeshCore broker
+password`, `Save Meshtastic broker password` — bare `Save Meshtastic` was the objection,
+and the verb still follows the file's own `password` line, not the existence of some
+other credential. (2) **Only strings that can reach a browser were trimmed**, and that
+line is now what the lint measures: `tools/ui-copy-lint.mjs` counts the daemon side in
+two buckets — **served** (`crates/rr-daemon/src/web/*`, `server.rs`, `viewer.rs`, the two
+`presets.rs`) and **log** (everything else) — because a startup `WARN:` about a config key
+is read once in a terminal and is worth its words, while a caveat on a phone is not. The
+ratchet is **footers 0 · UI strings over 25w 9 · served literals over 30w 4 · log
+literals 33**, from 15 UI / ~83 daemon before the sweep, and `UI_LINT_DETAIL=1` prints
+every one. The served four are the TLS refusal, the survey join rule and the two
+preset-table caveats; the remaining mass is `config.rs`'s 21 startup
+warnings, named as backlog and deliberately not touched. (3) **Shortening may not lose a
+fact**: silence is never evidence an air is quiet (both preset caveats, the survey note),
+`floor_pct` is this run's own CAD false-arm rate, `verified: false` already says *this
+bench never received it* — which is why the 16 MeshCore preset notes lost that sentence —
+`MeshCore's SF/BW/CR are owner settings`, and a wrong frequency, bandwidth or sync word
+reads as **silence, not an error**, which is why the sentence stays in both caveats.
+Tests moved with the strings they assert (`a_62_khz_entry_says_62_5_in_its_note` is
+satisfied by `presets()` appending the bandwidth, so a note must not repeat it; the scan
+note now says what counts as evidence instead of naming `floor_pct`, because the `/scan`
+badge titles carry the floor rule), and `docs/web-api.md`'s verbatim quotes moved with
+them. Graded on a `backend = "sim"` run: every read endpoint walked for prose and
+re-read, ten refusals and six confirmations exercised, and all eleven routes rendered at
+1440 and 360 px — `scrollWidth == clientWidth` everywhere, nothing painted inside a
+closed `<details>` (a `getBoundingClientRect().height` test is **wrong** on modern Chrome,
+which hides closed-details content with `content-visibility` and leaves the box sized:
+ask `innerText` and a hit-test instead), and only two rendered strings over 25 words,
+both daemon-served notes. **901 tests green**, clippy `-D warnings`, `tsc` and
+`check:tokens` clean. One shortening also **corrected a claim**: the all-reads-rejected
+noise note used to say the rejections "point at the clone not implementing opcode 0x15",
+but fact 43 proved that opcode live on this chip (30/30 plausible `rspike --noise`
+reads) and fact 44's open item says it is the 62.5 kHz arms that answer `0xff` — so the
+note now says *the read failed, not the air*, which is what the evidence supports. A
+sweep that only counts words would have kept that sentence and its wrong diagnosis.
+Long form: *"Everything should be just words"* in `docs/TODO.md`.
+
+**A config write applies itself, and the pending restart is a control rather than
+an instruction (2026-12-13, operator ask: "this whole asking user to restart think
+is awkward … or even better if apply button can just change it to begin with").**
+Both halves landed, and the mechanism is the one this file already trusts rather
+than a new one: every config route (`apply`, `/slots`, `/channels`, `/mc_relay`,
+`/mqtt`, `/adverts`, `/nodeinfo`, `/position`, `/identities`) writes the file
+**and** parks `restart::Target::Same` through `config_api::park_reload` — the
+identical request `POST /api/restart` parks — so the scan loop leaves at the top
+of its next iteration by the cooperative exit fact 40/41 already graded (`[state]`
+flush, then the MQTT good-bye before DISCONNECT) and `execvp`s its own argv.
+**Same PID, same ports, same supervisor**, and the `[state]` the child restores is
+the one the parent just wrote, so a reload cannot re-advertise on a stale
+`last_ts` or re-send a position packet id peers dedup on (fact 23's rule, one
+round later). **The exec keeps PID 1**, which is the deployment that matters:
+the deployed bench is a container, so the child is PID 1 and must still answer
+`docker stop`. Measured by running the daemon as the init pid of a fresh pid
+namespace (`unshare -r -p -f --mount-proc`), writing through `/api/config/slots`
+to make it exec, then signalling it: `signal 15 — stopping cooperatively…` →
+`stopping on request`, gone in **102 ms**, and `/proc/<pid>/status` shows SIGTERM
+in `SigCgt` afterwards (`signals::install` is in the one `main.rs` arm every mode
+runs, so the child reinstalls what its own exec reset). The residual window is
+between `execvp` and that `install` call, where the disposition is back to
+default — for a namespace init that is the case a container treats as ignored, so
+such a stop would fall through to docker's 10 s SIGKILL rather than being lost
+forever. Not measured; it is microseconds wide. A `survey` run reloads between
+grid steps, and — the half fact 45 already established — **a signal never
+resumes**: `docker stop` asks this process to end. An in-process hot reload was considered and refused: mode,
+`[radio] backend`, `[[radios]]`, `[server] port` and `[web] listen` are not
+movable by a running process, so an in-process path would be a partial mechanism,
+and fact 30 is the standing evidence that a partially-applied radio config reads
+as **silence, not an error**.
+
+Three fields, none a substitute for another, because a page needs to say one
+thing: **`changed`** (did the file move — `false` means no byte, no `.bak`, no
+reload), **`restarting`** (did *this* write park the reload), and
+**`restart_required`** (is the run still armed from other bytes — `true` even in
+the answer that started the reload, because the answer is written before the loop
+leaves). `restarting: false` is three facts told apart by `changed`: nothing
+moved, the caller staged it (`"restart": false`, and `?restart=false` for `apply`,
+whose body is raw TOML and so carries no JSON field), or the run refused — the
+refusal being a `[[radios]]` fabric, where one process owns every board and
+re-execing it on one member's write would drop the other radios' scan state.
+`POST /api/config/password` takes neither field and never answers `restarting`:
+the credential belongs to the listener, so it swaps the live `Verifier` (fact: the
+one write that was already self-applying). `restart` defaults **true** because a
+write is the operator asking the *run* to change, not only the file; the flag
+exists so a script staging five writes pays one radio gap rather than five.
+`restart_note` collapses a restarting write's note to the word `restarting` — a
+box that says the run is reloading and then promises `restart to apply what
+changed` is the daemon contradicting its own spinner — and every `restart to …`
+clause survives as what a **staged** write answers. The identities `remove` note
+is the deliberate exception: it states what a removed identity *is* (its carrier
+is dormant, not invalid), so it keeps its sentence mid-reload.
+
+`GET /api/status` (and so `rmesh ctl status`, one `dispatch` for both) grew
+`config: {path, pending}` from `Shared::config_pending()` — a **text** compare of
+the file against the bytes this process armed from, which is also the only way to
+notice a change `rmesh`, another tab or a hand edit made. `pending: null` is
+*unknown* (a run with no file), never *up to date*, and the UI lights its control
+only on `=== true`. The dashboard's half is `ui/src/hooks/useDaemonRestart.ts`,
+the one poller with two entry points: `waitForDaemon` **waits only** and
+`useDaemonRestart` **posts then waits** — a write confirmation must never POST
+`/api/restart`, because the write already parked one and a second request is a
+second radio gap (the reply and the exit also race, so a refused request counts as
+a connection attempt). `WriteOutcome.tsx` owns the words: `writeTitle` is
+**`Config updated` / `No changes`** for all nine routes, replacing `Written`,
+`Already saved`, `Already set` and a per-card sentence — the operator's "if the
+write changed nothing, say *No Changes*" — and a reloading write adds one live
+line, `Applying…` → `Live`. `restartLine()` is deleted: `restarting` replaced the
+guess it was making. `RunControls` carries the other half of the ask — when
+`config.pending` is true the sidebar's second control is **Restart to apply**,
+labelled for what it does, on any page and whoever made the change. All eight
+write surfaces converted (`/config` apply + mc_relay + bus panel + both broker
+password cards, `/slots`, `/channels`, `/identities`), each refetching on the
+proof so a "file vs armed" badge cannot keep describing the process that is gone;
+`PasswordCard` waits for nothing.
+
+Graded: `cargo test -p rr-daemon` **667** and `--workspace` green, clippy
+`-D warnings` clean, `tsc`/`check:tokens`/`vite build` clean, copy-lint at its
+baseline; new tests cover the router-driven `apply` (default reload, staged, no-op
+keeps no `.bak`), a new `web::identities_api::tests` module, and `restarting`
+assertions across the mqtt/slots/channels/mc_relay/advert suites, with refusals
+pinned to park nothing and the fabric pinned to stage. **Live, on a
+`backend = "sim"` run**: a `/slots` write moving `sf` answered `restarting: true`
+with the note `restarting`, and the plan the run is *armed with* read `sf: 10`
+(derived dwell 1324 ms, was 2250) with the **PID unchanged** and
+`config.pending` back to `false`. `tools/mqtt-smoke/run.sh` now has a phase for
+it — six checks including two startup banners in one log (`dwells=['2250',
+'1324']`). Two stale checks there were reworded because they had been failing at
+HEAD (they asserted the advert note said `this run` / `until restart`, wording the
+2026-12-11 copy sweep replaced), and that script also carried a broker bug that
+was invisible until a run with no pre-existing broker: its generated
+`mosquitto.conf` said `listener 127.0.0.1 1883`, while mosquitto's order is
+`listener <port> [<host>]`, so it opened "port 127." and died with
+`EADDRNOTAVAIL` — that harness has therefore only ever been able to run against a
+broker someone else started. What the reload costs is said rather than hidden: the
+dwell in progress is not interrupted (the gap is the rest of that dwell plus
+bring-up), **the in-memory TX queue does not survive** — which is exactly why a
+write is parked and not performed mid-frame — and `/api/metrics`, the snoop ring
+and `events_this_run` start over because they are per-process by contract. Long
+form: *Write, and it applies itself* in `docs/TODO.md`.
+
+## The operator round of 2026-11-29 (five features)
+
+All five asks in `docs/TODO.md` are landed and graded on air. What each one is
+built around, in one line each:
+
+- **TX channel picker.** `POST /api/send` takes a channel **name**, never a hash
+  or a key, validated against the `Shared::tx_channels` view the engine pushes at
+  startup; a refused name says what is available and never echoes a secret.
+- **Neighbours with state.** `neighbours.rs` is the store (names and positions
+  from nodeinfos/adverts, the relay bytes each node was heard through, per-node
+  hear counters, `hops`/`direct_seen`), fed only by the RX paths, persisted in
+  `[state]`, read by `GET /api/nodes`. A name is a **claim**: `name_source` and
+  `name_packet` are part of the shape so a page cannot present it as proof
+  (fact 19). Direct means *this radio heard zero relays*, which for MeshCore is
+  only true of an advert — a copy is a flood, so `via` says which one.
+- **Relay-byte intelligence.** `GET /api/nodes` also answers `relays[]`: per
+  observed path byte, its hear/hops/RSSI/SNR stats and `candidates[]` — rows
+  whose id matches that byte, ranked by ramble's `hops*32 − snr/8·32` rule
+  (`docs/ramble-relay-labeling-algorithm.md`). The match is per airframe: a
+  Meshtastic `relay_node` is the **last** byte of the id, a MeshCore path entry
+  is the **first** byte (fact 29), and a suffix-only match names nodes whose
+  `from` never equalled that byte, so the answer carries `matched` and
+  `unnamed_matches` instead of a confident single name.
+- **Noise floor and air condition.** `GetRssiInst` (fact 43) sampled at most
+  1/s in RX with no frame pending, never inside a dwell's frame read; the
+  inter-packet gap and busy fraction come from `SlotCtx`'s existing counters.
+  `GET /api/noise` answers per slot (floor as a **median**, gaps as min/median/
+  max, channel usage, rejected reads) and `/api/metrics?minutes=` carries a
+  `condition` block per slot so noise, usage and decoded ride one per-minute
+  series. A rejected or missing read is no sample — see fact 43.
+- **Packet viewer.** `viewer.rs` re-reads a stored frame by its snoop cursor and
+  renders the protocol truth: MeshCore group text as fields + MAC status +
+  plaintext + the flood path with each relay byte resolved against the neighbour
+  store, Meshtastic as header + `PortNum`-named decode + the
+  0xDE/0xC0 `RouteDiscovery` route. `GET /api/snoop/packet/<seq>` (and
+  `latest`) is the only new write-free surface; it **never decrypts** (the keys
+  are the scan loop's) and an evicted cursor is a `404` that says so. `/snoop`
+  rows and `/nodes` rows both open it, so *heard → which relay → this frame* is
+  one click path.
+- **`/map`.** Leaflet over OpenStreetMap raster tiles (`MapPage.tsx`) — the one
+  place the dashboard fetches a third-party asset. The CSP's `img-src` names
+  `https://tile.openstreetmap.org` explicitly, so it is a deliberate, documented
+  exception to "the daemon answers everything", and the page says so. A node is
+  plotted only with a position that is in range and not `0,0` (`Position::new`
+  refuses the rest at the boundary), unplaced nodes are **listed** with how their
+  position arrived (`pos_via`) rather than dropped, a sender-chosen name reaches
+  the map through `textContent` and never `innerHTML`, and the panel's packet
+  link is disabled when the frame has aged out of the ring.
+
+- **Positions, and their units.** One writer (`Store::note_position`), one unit
+  on disk (**degrees × 1e6**, field names `lat_e6`/`lon_e6`), one unit out of the
+  API (**f64 degrees**, `lat`/`lon`) — because Meshtastic advertises deg×1e-7 and
+  MeshCore deg×1e-6, and a caller must not have to know that to plot a point.
+  `Position::new` refuses out-of-range values and `0,0`, so the null island is
+  never a dot; `pos_via` says which airframe carried it and `pos_packet` is the
+  cursor of that frame. A position belongs to the node, not to a relay row: the
+  candidate table says so in words instead of leaving a blank that reads as a gap.
+
+## Code map
+
+- `crates/rustmesh-ch341/src/` — libusb transport. `device.rs` (open/lifecycle,
+  UIO plumbing), `spi.rs` (`spi_frame`: CS-bracketed 0xA8 stream,
+  bit-reversed bytes, 0x00 pads, exact `out+read+1` IN clocking),
+  `gpio.rs` (UIO pins + retired `bit_bang_bytes`), `enumerate.rs` (adapter
+  list + `Selector::parse` for `--usb`, port-path matching), `raw.rs` (lab
+  replay). Everything re-exported from `lib.rs`.
+- `crates/rustmesh-spidev/src/lib.rs` — `LoraBus` over `/dev/spidevX.Y` +
+  `/dev/gpiochipN` (SBC hats). **UNTESTED on hardware**; one spidev
+  `transfer()` per frame so CS stays held, MSB-first (no bit-reversal), and
+  unmapped reset/busy/irq lines are a hard error rather than a fake read.
+- `crates/rustmesh-sim/src/` — **lab-only** `LoraBus`: `lib.rs` (`Medium` = one shared
+  in-process air, keyed by name; `open`, `inject`/`aired`/`received`/`is_rx` for
+  harnesses, `SimBus` = the bus end with the NRST edge and DIO1 read) and
+  `chip.rs` (opcode emulation, `Mode`, `Airframe` matching, per-node claim so a
+  `(medium, node)` pair cannot be opened twice). Keeps the rules the fabric is
+  tested against: audible only to a node armed in RX on a matching
+  freq/SF/BW/CR/LDRO/sync/IQ, deaf outside RX, RX-buffer reads `(0, base)` until
+  RX-Done (fact 18), CAD silent (fact 13), sync reg `0x0740` reset `0x1424` with
+  writes honoured (fact 14), `GetStatus` `0x2A → 0x32` after the TCXO nudge
+  (fact 4), DIO1 pulse at TxDone. `speed` scales wall clock only. Selected only
+  by `backend = "sim"`; never auto-detected, never a fallback.
+- `crates/rustmesh-sx1262/src/` — driver. `bus.rs` (`LoraBus` trait), `ops.rs`
+  (opcode/IRQ constants, datasheet-verified), `radio.rs` (`Sx1262`:
+  `cmd`/`cmd_read` + `wait_busy` (GPIO4), md-exact Get* framing).
+  Re-exported from `lib.rs`.
+- `crates/rustmesh-airtime/src/` — protocol-agnostic math: `symbol_us`/`frame_airtime_ms`
+  (the SX126x formula with LoRaSymbolTime's +12.5 headroom), the bandwidth table
+  (`bw_khz` 62 ⇒ 62.5 kHz on air), `ldro_required`, and the per-slot duty budget
+  `SlotBudget`. Was `rr-core`, split by licence 2026-12-14: its `dedup.rs` and
+  `queue.rs` (priority + `not_before` ordering, `cancel_relays` / `retarget_relays`
+  for the dupe paths, `mt_from`/`mt_id`/`snr4` on `TxItem` so a dupe can find the
+  pending relay and the clamp can read the queued SNR) moved into `rr-daemon`,
+  because both are relay *policy* cited to GPL firmware — see
+  `docs/third-party-licenses.md`.
+- `crates/rustmesh-meshtastic/src/lib.rs` — Meshtastic 2.x air frames: header
+  codec, rebroadcast verdicts, channel crypto (AES-CTR, Node-validated
+  vectors).
+- `crates/rustmesh-meshtastic/src/role.rs` — device roles (CLIENT default / ROUTER /
+  ROUTER_LATE): slot-time math (`4.5 * 2^sf/bw + 7.6`), contention window from
+  SNR (`map(trunc(snr), -20, 10, 3, 8)`, clamped — firmware's Arduino `map` has
+  no clamp, deviation documented), the early (ROUTER) vs late (CLIENT /
+  ROUTER_LATE) rebroadcast delay, the late-window worst-case clamp, and the
+  unweighted path (no SNR → utilization 0 → CW_MIN → `random(0, 2^CW_MIN) * slot`). `rustmesh-meshcore` = MeshCore air frames: `Frame::parse`,
+  `packet_hash`, `channel::{channel_hash_variants, calc_mac,
+  decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC), `relay`
+  (SeenRing packet-hash dedup, flood_would_loop guard, parse_advert). Its two
+  YayRF-derived modules (`links.rs`, `routes.rs`) are now the daemon's
+  `mc_links.rs` / `mc_routes.rs` — see `docs/third-party-licenses.md`.
+- `crates/rustmesh-radio/src/probe.rs` — `devices`/`probe` backing: `discover(DeviceQuery)`
+  (id filters, `--all-usb`) and `probe`/`probe_with`, which reset the chip and read
+  GetStatus twice. Healthy = `0x2a (STBY_RC) → 0x32 (STBY_XOSC)`; 0x00/0xFF = MISO
+  stuck (no radio); unchanged = TCXO not powered (§1.3-4) and TX would be ignored.
+- `crates/rustmesh-radio/src/lib.rs` — board layer shared by daemon and CLI tools:
+  `Ch341Bus`, `Backend` (`Ch341(UsbMatch)` | `Spi(SpiConfig)` | `Sim(SimConfig)`),
+  `RadioSpec` (plain struct, no config dep), `Radio = Sx1262<Box<dyn LoraBus>>`,
+  `list_adapters`, `parse_usb_selector`, `open_radio` (the *verified* bring-up
+  sequence — do not clean up; a `Sim` backend prints the loud `SIMULATED` banner
+  there), `enter_rx`, `tx_frame`. Its `#[cfg(test)]` mod runs the real bring-up
+  and `tx_frame` against `rustmesh-sim`.
+- `crates/rr-daemon/src/` — `main.rs` (CLI; refuses `--usb`/`--spi` when
+  `[[radios]]` is set, and sends `monitor`/`run` to the fabric when
+  `cfg.is_fabric()`), `signals.rs` (`install(&Stop)`: SIGTERM/SIGINT park the
+  cooperative stop, a second signal restores `SIG_DFL` and re-raises — fact 41),
+  `queue.rs` (the TX queue: priority + `not_before` ordering, `cancel_relays` /
+  `retarget_relays` for the dupe paths, `mt_from`/`mt_id`/`snr4` on `TxItem` so a
+  dupe can find the pending relay and the clamp can read the queued SNR) and
+  `dedup.rs` (the `(from, id)` seen-cache both the relay and the MQTT uplink dedup
+  on) — both moved out of `rr-core` with the licence split because they are policy
+  cited to GPL firmware; `mt_presets.rs` (every modem preset firmware ships, the
+  `RDEF` region table and the `hash(name) % slots` frequency derivation — a
+  transcribed firmware table, so it lives here and not in `rustmesh-meshtastic`; its
+  `RegionInfo` is the wire shape `GET /api/config/presets` serves);
+  `mc_links.rs`/`mc_routes.rs` (the MeshCore overhear link model and detour router,
+  ported from YayRF and moved out of `rustmesh-meshcore` for the same reason),
+  `build.rs` (`ui/dist` → `OUT_DIR/dist`, placeholder when
+  absent), `web/assets.rs` (embedded SPA serving: `GET /` Accept branch,
+  `/api/*` JSON 404, extension fallback), `web/snoop_api.rs` (`/api/snoop` + the
+  `/api/snoop/events` stream: the same `SnoopFilter` walk as REST, `hello` carries
+  `capacity`/`retained`/`heard`, a live row is a bare `SnoopEntry`), `web/metrics_api.rs`
+  (`/api/metrics?minutes=`: per-minute deltas of the since-start counters, the
+  `frames == mt + mc + crc` identity, `decoded` event-driven and `neighbours` a gauge,
+  plus each slot's `condition` block — floor/usage/gaps for the `/metrics` charts),
+  `neighbours.rs` (the node store the operator asked for: `Neighbour` = what a
+  *hearing* tells us, `NodeExtra` = what a nodeinfo/advert *claims* (name, hardware,
+  role, position) plus the snoop cursors of the frames they came in on, `Store` =
+  one table per airframe keyed `mt:<hex>`/`mc:<hex>` with a `by_id` side map for the
+  MeshCore `!hex` form; `note_mt`/`note_mc` are fed only by the RX paths,
+  `note_position` is the one writer of coordinates — `Position::{from_mt, from_mc}`
+  convert deg×1e-7/1e-6 to the stored deg×1e-6 and `Position::new` refuses
+  out-of-range and `0,0`; `relay_views`/`relay_view` answer the path-byte table, with
+  `candidates` ranked by `relay_cost` = `hops − snr_db/8` (ramble's rule, unknown
+  hops = worst case, unknown SNR = 0 dB) and `unnamed_matches` counting the
+  nameless rows that also matched; `Direct` parses `direct_only`),
+  `viewer.rs` (the packet viewer's interpreter: `view(&SnoopEntry, plain)` → a JSON
+  document with the addressing the header carries, the `PortNum`/**type** name, the
+  decoded text, the protobuf wire tree with firmware names, and the resolved flood
+  path; **never decrypts** — it renders what the scan loop already put on the ring,
+  and an unreadable frame gets a `reason` naming which key was tried, never a blank;
+  `rustmesh-meshtastic::ports` supplies the `PortNum`/field tables cited line by line, and
+  an unknown port stays "port 67", not a guess),
+  `web/noise_api.rs` (`GET /api/noise?window_s=`: per slot the median floor /
+  min-median-max gap / channel usage the scan loop measured, `source`
+  `rssi_inst|heard_frames|unavailable` and a note whenever the number is a proxy —
+  the API never infers a floor from packet RSSI without saying so),
+  `web/packet_api.rs` (`GET /api/snoop/packet/<seq>`, `latest` accepted: a reader of
+  the same ring, never of the radio; an evicted cursor is a 404 `aged_out` naming the
+  oldest still held). The TX channel picker is **not** a new route: `dispatch("send")`
+  grew a `channel` field that is a **name**, checked against the engine-pushed
+  `Shared::tx_channels` (`note_tx_channels` at startup) so a wrong name is refused
+  before anything is queued and no request can carry a key),
+  `config.rs` (TOML + mapping to `rustmesh_radio::RadioSpec`,
+  `[[slots]]`/`[[mc_channels]]`/`ldro`, `[[radios]]` + `[bridge]`,
+  `[radio.sim]`/`[[radios.sim]]` (`medium`/`node`/`speed` → `Backend::Sim` via
+  `backend_sim()`; validate accepts `ch341 | spidev | sim` and rejects an empty
+  medium),
+  `Slot::preamble()` (unset ⇒ MT 16, MC 32 at SF≤8 else 16),
+  `Slot::dwell_ms()` (configured else airtime(128 B)+250 ms, floored),
+  `frame_airtime_ms()`/`symbol_us()`/`dwell_default_ms()`,
+  `cad.rs` (CAD scan planner + report: symbols per slot, visit cost, cycle vs
+  shortest preamble), `lbt_decide` in `engine.rs` (yayrf retry/force),
+  `coverage.rs` (pure coverage model: window = dwell−airtime(128 B),
+  cycle = Σdwell+15 ms/switch, coverage = window/cycle; startup table + blind
+  WARN), `advertise.rs` (`[mc_advertise]` scheduler: `due`/`plan_frame`/`note_sent`
+  /`note_failed`, monotonic `last_ts` persisted so a restart cannot re-advertise
+  inside the interval), `nodeinfo.rs` (`[nodeinfo]`: the signed Meshtastic identity,
+  `plan_frame` → `emit_frame`, same persistence; the key decides the node number),
+  `position.rs` (`[position]`: the fixed-position broadcast — `FixedPosition::
+  effective_interval_s` applies firmware's 21 960 s stationary raise instead of
+  refusing the file's smaller number; `plan_frame` builds a **signed** Meshtastic
+  `POSITION_APP` through `rustmesh_meshtastic::position`, `precision_bits` is clamped to
+  15 on a publicly-decryptable channel, and the MeshCore half is not a frame at all:
+  `lat_lon_e6()` reaches the advert's `app_data` only; `due`/`note_sent`/`last_id`
+  ride `[state]` as `position:` so a restart neither re-sends an id nor reuses one),
+  `mqtt.rs` (the publisher thread: a *reader* of `Shared`, reconnecting with
+  exponential backoff, `ON_AIR_KINDS`/`is_on_air` = the receipts the engine pushes,
+  `chip_receipt` lifting `mode`/`irq` out of a line without inventing them,
+  `bus_view_off(&Mqtt, radio, fabric)` (the self-report row for a run that never
+  started a publisher thread — fact 42),
+  `Session::status_json` (the retained document — online and offline from one
+  writer, every field cumulative or absolute because a subscriber may hold it for
+  hours) and `offline_status(radio, client_id, ts, Why::{Will, Clean})` for the two
+  ways this client stops), `mqtt_proto.rs` (MQTT 3.1.1
+  codec, std only: CONNECT/CONNACK/PUBLISH/PINGREQ/DISCONNECT, remaining-length
+  varint both ways, UTF-8 validated on decode; QoS 2, `Receive Maximum` and shared
+  subscriptions are deliberately absent), `web/advert_api.rs` (**three** tables
+  behind one writer: the two identity toggles and `[position]` — `Target` is the
+  enum (`McAdvertise`/`NodeInfo`/`Position`), so `min_interval`/`default_interval`/
+  `label` carry each table's own floor and a position's floor names the stationary
+  dedup tick rather than channel filler; `plan()` resolves a slot name once for
+  preview and rewrite, `identity_view` is the bus-free shape the routes answer),
+  `POST /api/advert` is not a table write at all: it parks a `Shared` request
+  (`both`/`meshcore`/`meshtastic`, `bad_protocol` for `mc`/`mt`), and the engine's
+  loop-top hook takes the next iteration — that is the whole "send one now" story,
+  `replay.rs` resolves `path_hash="auto"` from an existing identity
+  (read-only; `Run::set_own_path_hash`),
+  `per_radio()` = one derived Config per radio: `[server] port + n`,
+  `path-<radio>.json`), `engine.rs` (relay/monitor scan loop, handle_rx,
+  companion-socket TX between dwells; `Stop` = the cooperative stop the loop
+  reads at the top of each iteration, which is also what keeps the final
+  `flush_state`; `relay_run_stop(…, Option<Link>, Stop)` is the fabric hook —
+  `offer()` publishes ingress frames (via `ingress_frame()`, which
+  replay also uses so both build the same offer), `queue_shifts()` drains
+  bridge shifts into the local TxQueue *and pre-records them* so our own air
+  copy dedups), `bridge.rs` (cross-radio policy: `Policy`/`Bridge`/`Ingress`/
+  `Action` + the four guards — including `mt_require_channel`, the opt-out that
+  lets a verbatim digipeat cross onto an egress armed with another channel — and
+  the (packet, radio) shift ledger — pure, no
+  I/O, unit-tested), `fabric.rs` (`Plan::build` egress table, `Link`/
+  `IngressFrame`/`Shift` over `sync_channel` 256/64 with `try_send` + drop
+  counters, `route()` = the whole decision path for tests, `start()`/
+  `start_stop(…, Stop)` = N radio tasks + the bridge task; its tests run the
+  whole fabric on two `rustmesh-sim` boards; `Replay` = that same `Plan`+`Bridge`
+  driven offline by `replay.rs`, always dry), `server.rs` (newline-JSON companion
+  socket on
+  127.0.0.1 — `[server] port`; status/packets/nodes/send/shutdown; `rmesh ctl`
+  client; status names its `radio`, carries bridge_offer/tx/drop, and answers the
+  `identity` (`IdentityView`) and `mqtt` (`BusView`) blocks the engine and the
+  publisher push into `Shared`; `ChannelCondition` (per slot, in `Shared`) is where
+  the scan loop's `GetRssiInst` reads (fact 43) and heard-frame arrivals become the
+  `NoiseRow` that `/api/noise` and the metrics `condition` block serve — the floor is
+  a **median** over `NOISE_SAMPLE_CAP` samples so one frame's level cannot drag it,
+  and `reads`/`rejected`/`away` are kept apart because "the opcode answered the wrong
+  thing" and "the chip was not in RX so we did not ask" are different diagnoses),
+  `replay.rs` (offline inject→expect: one `Session` = one run's decode state, and
+  a `[[radios]]` config offers every frame to `fabric::Replay` too, printing
+  `bridge would shift …` and a tally; it silences `[mc_relay]` for a bridged
+  config because MeshCore crossing is `[bridge] mc_shift`'s decision there),
+  `txtest.rs`.
+- `Dockerfile` (3-stage: node builds `ui/dist` → cargo builds the daemon → a
+  Debian-slim runtime with `libusb` and no toolchain; image `CMD` is
+  `run /etc/rustrepeater/config.toml`), `docker-compose.yml` (two profiles: `radio`,
+  which bind-mounts `./config` and grants the CH341 by device *type* —
+  `device_cgroup_rules: ["c 189:* rmw"]` — not by host path, and `sim`, which needs
+  no device access at all), `container/config.example.toml` +
+  `container/config.sim.toml` (**seeds, `COPY`'d into the image** and copied out to
+  `./config/config.toml` by the documented first-run step — `docker run --entrypoint
+  cat`, not a `sed` rewrite; they are repo files rather than Dockerfile heredocs so
+  `every_example_config_loads` parses and validates them,
+  and that test refuses any seed containing a `psk`, a `token` line (kept as a guard
+  after the bearer token's removal) or a cleartext `admin_password =`),
+  `.env.example` (`RR_ADMIN_PASSWORD`, which both seeds name as
+  `[web] admin_password_env`, is **not** enforced by compose — `${VAR:?…}`
+  broke the other profile, so the refusal lives in the daemon, which is the thing that
+  reads it), and
+  `docs/containerization.md`. **The image is built and running** (2026-12-11 on):
+  `docker build --platform linux/arm64` on this host (qemu-aarch64 in `binfmt_misc`;
+  note `docker buildx build` fails here — it tries to pull a builder image and Docker
+  Hub answers `toomanyrequests`). **The binfmt handlers do not survive a host reboot**
+  (2026-12-14: `ls /proc/sys/fs/binfmt_misc/` was empty and every arm64 `RUN` died with
+  `exec /bin/sh: exec format error` — while earlier layers stayed CACHED, which looks
+  like a Dockerfile problem and is not); re-register first with
+  `docker run --privileged --rm tonistiigi/binfmt --install arm64` (the image is local)
+  and smoke-test with `docker run --rm --platform linux/arm64 debian:bookworm-slim uname -m`
+  before building. Loaded on the bench host, where the container is
+  `healthy` on `0.0.0.0:8081→8080` with the config mounted from the checkout's
+  `config/` directory and `[state]`/identity keys in a named volume.
+  The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
+  omits `docker`); the bench host's is still root-only, so load and recreate there are
+  `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-13,
+   the rust-palettes round: `rustrepeater:local` =
+   `arm64-20261213f` = image `5e1728dffc1e` on the dev host; the served bundle is
+   `index-DRg4-aWD.js` + `index-CMVPBbP6.css`, sha256-identical to the local
+   `ui/dist`, and the served CSS carries the rust tokens
+   (`16110d`/`f08a52`/`9c4221`). Note `docker save | docker load`
+   gives a different id on each host, so an id never proves a deploy landed. The
+   previous run is `rustrepeater:prev` = `arm64-20261213e` (the one-identity-per-slot +
+   dry-run-Preview round, `67d807513e29` dev / `24153024d3da` <bench-host>), with
+   `arm64-20261213d` (the slot-identity +
+   Packets/Raw-log round), with `arm64-20261213c` (the generator / one-Live-screen
+   round), `arm64-20261213b` (the identity-add fix: adding an entity is additive,
+   so it cannot take the run's identity), `arm64-20261213a` (named identity
+   entities and the slot picker) and `arm64-20261212g` (slot-owned kinds) behind
+   it, so a rollback is one retag), and a merged change is a *running* change
+  until something older replaces it — check `docker ps` before blaming a restart
+  step that was skipped. The deploy was proved by the served bundle: local
+  `ui/dist/assets/index-DRg4-aWD.js` / `index-CMVPBbP6.css` are byte-identical
+  to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal), and the
+  served CSS carries the rust palette hexes; the container is `healthy` after
+  `--force-recreate`. **A deploy of an identity change is verified by the startup
+  banner, not just the bundle**: `[mc_advertise] node <id> …` / `[nodeinfo]
+  !<id> …` / `mc relay ENABLED … path_hash=<id> (our identity)` must read
+  exactly as they did before, because that trio is what the entity ordering
+  decides — an image that renumbered the run or moved the stamp would still serve
+  a byte-identical dashboard. Still unrun: the `sim` profile, an amd64 image,
+  `rustmesh-spidev` nodes in a container, and a fabric in a container.
+- `crates/rustmesh-cli/src/` — one-shot CLI ("runs and dies"), symmetric per
+  airframe: `mt-send` (alias `send`) and `mc-send` for TX, `mt-listen`
+  (alias `listen`) and `mc-listen` for RX (`listen --protocol mt|mc` is the
+  generic form), plus `ctl` for the daemon companion socket (`status`,
+  `packets --n`, `nodes --n`, `send [--protocol]`, `shutdown`). `args.rs` holds
+  the tiny flag parser
+  and `args::Proto` — the two live-confirmed presets (MT 906.875/SF11/250/
+  0x24B4, MC standard 910.525/SF7/62/0x1424 with the preamble derived from
+  the SF) that every `--freq/--sf/--bw/--cr/
+  --preamble/--sync-word/--ldro/--usb` flag can override. Repeatable
+  multi-slot listening is still the daemon's job.
+- `crates/rustmesh-spike/src/main.rs` — the lab notebook. `main()` runs the
+  full bring-up in the *verified order*; the other flags are diagnostics
+  (`--cad` = Phase-2 CAD feasibility, see fact 13). When you learn
+  something new about the chip, add a probe here first.
+
+## Pin map (MeshToad V3, `ch341-usb-sx1262`)
+
+GPIO0 CS (toggle per command!) · GPIO1 RXEN (FEM RX-en: low in TX) · GPIO2 NRST · GPIO3 SCK · GPIO4 BUSY ·
+GPIO5 MOSI · GPIO6 DIO1/IRQ (input) · GPIO7 MISO. DIO2 drives the RF
+switch; DIO3 powers the TCXO at 1.8 V. The board's own reference settings
+are the `radio-settings.json` in an `openhop_repeater` checkout.
+
+## Reference material
+
+- Run `./scripts/get-references.sh` after a fresh clone/boot: it restores
+  everything under `references/` (gitignored): the three GPL mesh repos
+  (pinned SHAs) **and** the openhop venv (`references/ohvenv`, MIT
+  `openhop-core==1.1.3` from PyPI + pyusb). Nothing in `/tmp` is trusted
+    to survive anymore.
+- `tools/openhop-lab/` (committed): scripts that drive the same board via
+  openhop's own driver — the byte-level ground truth for SX1262 sequences
+  when `rspike` behavior is in question (`oh_trace.py` logs every SPI
+  byte). Ideas only, and cited: the project is GPL-3.0-or-later, so GPL code
+  *could* be taken, and nothing has been — the discipline is to read a reference
+  for behaviour, re-implement it, and cite it in docs/protocol-adherence.md.
+- Sibling projects checked out **beside** this repo (authoritative
+  references, not vendored): `../corruptedmesh` (yaymesh client + meshmonitor
+  gateway-side decrypt/decode reference) and
+  `../ramble` (Kotlin Multiplatform Meshtastic+MeshCore
+  chat client, hand-in-hand with yaymesh — client-side framing/handshake
+  ideas for both protocols). Ideas only; mind licenses. Every project this
+  repo drew on, with its licence, is listed in
+  [`docs/third-party-licenses.md`](docs/third-party-licenses.md).
+- `docs/low-level-radio.md` (committed): the long-form hardware behaviour
+  document — CH341 transport rules, proven bring-up/RX/TX byte sequences,
+  SetModulation/SetPacket/sync encodings, register errata, failure→cause
+  table. Read it before touching `rustmesh-ch341`/`rustmesh-sx1262`/`rustmesh-radio`; update
+  it when you learn something new (probe it in `rspike` first).
+- `docs/protocol-adherence.md` (committed, 2026-12-06, statuses updated
+  2026-12-09): the audit of our Meshtastic and MeshCore codecs against
+  `references/firmware` and `references/meshcore`, cited line-by-line to those
+  checkouts. Every one of its 31 gaps carries a **Status** column: **28 landed,
+  1 kept deliberate (21), 2 open (23, 24)**, with the commit named for each
+  landed one. P0, P1 and the whole relay-policy block are closed. Read it before
+  changing a codec constant, a relay gate, or a TX frame size — and note its
+  *Verified correct* list, which is the part that saves re-auditing. What is
+  left is the ACK responder (24) and two decode-coverage items (AEAD channels
+  10, the multipart-ACK dedup key 23). Three landed gaps have
+  a *half*-grade un-run and say so in the row (4's and 15's sim shapes, 3's live
+  witness) — do not claim those proven. It also corrects three claims our own
+  comments made about upstream (no PKCS#7 in firmware's CTR path; firmware's
+  default signature policy is COMPATIBLE, not STRICT; the TRACE hash gap is a
+  false dupe, not a false recompute) — all three now applied in the code, and a
+  fourth, the audit's own gap-5 clause, which read firmware's RX-edge
+  `hop_start == 0` nulling as a TX stamp rule.
+- `docs/ui-audit.md` (committed, 2026-12-09): the full UI/wording audit — every
+  user-facing string in `ui/src/` inventoried, all 11 routes rendered at
+  1440×900 and 390×844, two confirmed render bugs (null companion port,
+  unrounded CAD preamble float) and the sweep's copy rules: one sentence per
+  element, nulls as chips not sentences, no footer reader-notes, each rule
+  stated once per page, zero-collapsed captions. Read its *What works well*
+  before trimming anything — the verbatim-refusal and null-honesty invariants
+  there must not be weakened.
+- `tools/mc-advert-oracle/` (committed, our own C): compiles the ed25519 from
+  `references/meshcore/lib/ed25519` at build time (nothing vendored) and asks the
+  question our Rust tests cannot — does *MeshCore's* verifier accept the advert
+  *our* signer produces? `./tools/mc-advert-oracle/check.sh` grades three vectors
+  (ours, a live capture, a tampered copy). Same pattern as `tools/openhop-lab/`.
+- `docs/meshtoad/` (committed): MeshToad schematic PDF/txt + bbox.
+
+## Workflow rules
+
+- **Use the `todowrite` tool for session task tracking (operator instruction,
+  2026-12-11).** For any task with three or more distinct steps, create the
+  list with `todowrite` before starting and send the full list on every call.
+  Mark an item `in_progress` when its work starts and `completed` the moment
+  it is verified, not in a batch at the end. This is the session-visible
+  working plan; the project's own `docs/TODO.md` stays the durable repo
+  record, and `todowrite` never replaces it. `todowrite` is enabled by
+  `experimental.todo: true` (or `OPENCODE_FLAGS=todo`) in the OpenCode config.
+- Commit small, push to `origin` after every verified milestone — the user
+  asked for regular pushes.
+- **After every verified featureset, restart the bench daemon so the operator
+  sees the change**: kill every running `rustrepeater`/`rr-daemon` instance
+  (`pkill -f rustrepeater`), rebuild release (`cargo build --release -p
+  rr-daemon`), and relaunch with `setsid nohup ./target/release/rustrepeater
+  run config/bench-hw.toml` (bind is `0.0.0.0:8099`; log `/tmp/ui/hw.log`).
+  The running daemon is the *old* binary until it is restarted — a feature that
+  is merged but not running reads as "the change did not land". If the operator
+  needs a password, set a fresh one with
+  `./target/release/rustrepeater passwd config/bench-hw.toml --password <pw>`
+  (the old Argon2 hash is not invertible; restart again to apply it) and tell
+  the operator the new one.
+- **The sidebar is not a control panel.** It carries exactly three things: the
+  nav, the run card (mode badge + the mode switch) and the live metrics strip,
+  plus the browser facts that end with the session — the **Auto/Dark/Light**
+  theme picker and **Logout** in the foot.
+  Destructive run actions (Stop daemon) belong to the pages that own a run —
+  Overview and Config — behind `RunControls destructive`, and a browser
+  credential belongs where a session ends (the foot's **Logout**), not in
+  constant chrome. The run card prints **no explanatory sentence**: the badge
+  says `RELAYING` / `MONITORING` / `SCANNING` and the tooltip carries the clause.
+  The live strip hides under 1200 px — every number it prints is on `/metrics`.
+- Keep `cargo fmt --all` + `cargo clippy --workspace` warning-free. The whole
+  list CI runs is `sh tools/ci.sh` (dashboard, fmt, clippy `--all-targets -D
+  warnings`, test, doc with `RUSTDOCFLAGS=-D warnings`), and it is the same file
+  both published pipelines call — do not add a step to a CI YAML instead of
+  adding it there. `cargo doc` runs twice inside it, with and without default
+  features: a doc link to something the non-default build does not have
+  (`mt_presets`, behind `meshtastic`) is fine in one and a broken link in the
+  other, and the published documentation is built from both.
+- Two repositories are published from this one tree, `rustmesh` (permissive) and
+  `rustrepeater` (GPL), generated by `tools/make-libs-tree.py` /
+  `tools/make-app-tree.py` and never hand-maintained. `docs/publishing.md` is the
+  record: GitLab primary, GitHub mirror, forced order (push and tag A, *then*
+  generate B so its `Cargo.lock` resolves), one initial commit, and never
+  `--mirror` / `--all` to a public remote, because the pre-split history is in
+  this clone's object store.
+- Never gate a commit on `cargo test --workspace | tail` (or `| grep`): a pipeline
+  reports the *last* command's status, so a compile error passes the `&&` and lands
+  on origin — this happened with `f49d48e`. Use `cargo test --workspace 2>&1 | tail`
+  only to read output, and check `${pipestatus[1]}`, or run it unpiped first.
+- `rspike` prints `[PASS]`/`[FAIL]` steps; a change to driver code is
+  only real when the full probe still prints 6× `[PASS]` on hardware.
+- Update PLAN.md (and this file) whenever a hardware assumption changes.
+- The user's client sometimes re-sends stale messages in a loop; do not
+  redo finished work when that happens — continue the current phase.

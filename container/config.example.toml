@@ -1,0 +1,305 @@
+# rustrepeater — container seed config: CH341/MeshToad + SX1262. NO SECRETS.
+#
+# Copy this to the host config dir the compose stack mounts at
+# /etc/rustrepeater, edit it, then `docker compose --profile radio up`:
+#
+#   mkdir -p config
+#   cp container/config.example.toml config/config.toml
+#   $EDITOR config/config.toml
+#
+# A daemon that cannot parse or validate this file exits at once and prints why,
+# so `docker compose logs` is where a mistake shows up. This file is also under
+# test — `config::tests::every_example_config_loads` parses and validates it, as
+# one of the seeds the image bakes — which is the only reason it is safe to
+# present as the thing to copy first.
+#
+# No PSK, no identity key and no token is ever baked into the image: the secrets
+# in this file are *paths* and environment names, which is exactly the level of
+# detail the WebUI is allowed to display. The test that keeps that true fails the
+# build on any `psk` or `token =` line in `container/`, so what you are reading is
+# enforced, not promised.
+
+[device]
+name = "rustrepeater"
+# The node number this radio stamps on forwarded packets as `relay_node`. Leave
+# it out while `[nodeinfo]` is enabled below: the identity key decides the node
+# number, and a `[device] node_id` next to it is two answers to one question.
+# node_id = "0xDEADBEEF"
+
+# One adapter on the host: leave [radio.usb] out and it auto-detects. Two
+# adapters: name the PHYSICAL PORT PATH, not bus/address — those move on every
+# replug and reboot. `rmesh devices --all-usb` prints the path.
+#
+# This is *inside* the container, and the container now sees exactly one USB
+# device node (docker-compose.yml), so auto-detect can only find the radio. The
+# path here is still the honest way to pin an adapter on a host that has two: the
+# node the container was granted may be the wrong one, and then nothing matches.
+[radio]
+backend = "ch341"
+sf_bias = 0
+# [radio.usb]
+# port = "3-2"
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+# dwell_ms left unset: the loop derives it from the frame's airtime, and the
+# startup banner prints each slot's coverage.
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62                 # 62.5 kHz; the file keeps whole kHz like every config
+sf = 7
+cr = 5
+# Leave sync_word out and it follows the protocol (0x24B4 for Meshtastic, 0x1424
+# for MeshCore). A MeshCore slot on Meshtastic's sync word hears nothing at all —
+# not even a preamble — and its TX is equally inaudible.
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+# `client` is the default (leave the key out and you get it): the late rebroadcast
+# window, and a pending relay is CANCELLED when a dupe arrives because another node
+# already repeated it. `router` is the early window and never cancels — for an air
+# where this radio is the only path; `router_late` waits late and keeps a dupe,
+# pushing it to the end of the late window.
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10           # 0 = stay in RX until a frame arrives
+default_channel = true      # try the published DEFAULTPSK, for RX only
+
+# The two scheduled identity broadcasts. `[mc_advertise]` is ON, because a
+# repeater nobody can name is a repeater nobody can see: a MeshCore peer resolves
+# a flood-path stamp against a public-key prefix, so unless this node advertises,
+# a copy it forwards is attributed to no node at all. `[nodeinfo]` is the
+# Meshtastic half of the same idea, and it is OFF — the block below explains
+# exactly why, and what to add locally to turn it on.
+#
+# Each one creates its signing key on first run, mode 0600, and the key IS the
+# node: delete it and this radio becomes a different node to every peer. Both are
+# also the tables that put a name on the air on a timer, so both are toggleable
+# from the dashboard or POST /api/config/{adverts,nodeinfo}, and the identity card
+# shows which are armed and when the next one is due.
+[mc_advertise]
+enabled = true
+
+# Name peers show. MeshCore requires one and forbids `[] \ : , ? *`.
+name = "rustrepeater"
+
+# Seconds between flood adverts. 169200 = 47 h, the cadence MeshCore's own
+# repeater ships with and what this table arms if the key is left out. A shorter
+# value is not better coverage — every repeater on the net re-forwards each one.
+# Minimum 60.
+interval_s = 169200
+
+# The seed file, under /var/lib/rustrepeater because that is the one writable
+# volume in the container (the rootfs is read-only) and it is the volume the
+# compose stack names, so the identity survives `down` and `up --build`. It is a
+# PATH, never a key: nothing here is secret, and no endpoint serves one.
+key = "/var/lib/rustrepeater/mc-identity.key"
+
+# Which MeshCore slot carries it. Defaults to the first MeshCore slot in the plan
+# — named here so a later slot reorder cannot silently move our identity to
+# another frequency.
+slot = "meshcore-us"
+
+# This one is OFF, and not by oversight — it is the only table in this seed that
+# cannot be turned on without a secret, and the reason is a rule in the daemon:
+#
+#   Config::validate  →  "[nodeinfo] enabled but no [channel] is configured:
+#   nodeinfo is encrypted like every other Meshtastic frame"
+#                        → [channel] requires psk_b64
+#                        → every_example_config_loads refuses any line in
+#                          container/*.toml that starts with "psk"
+#
+# A signed nodeinfo is encrypted to the TX egress, which is `[channel]` for every
+# Meshtastic send, so enabling it means committing a channel key into a seed the
+# image ships. That is the one thing this file is not allowed to do (and no
+# committed config in the repo enables `[nodeinfo]`, for the same reason). The
+# workaround is not a formatting trick to get a `psk_b64` line past the test — it
+# is to make the edit where the secret belongs, in the mounted config:
+#
+#   # config/config.toml  (gitignored, not scanned, this file's copy)
+#   [channel]
+#   name = "dmb"
+#   psk_b64 = "<base64, 16 or 32 bytes, or a short index like \"Cw==\">"
+#   [nodeinfo]
+#   enabled = true
+#
+# Until then this radio relays and advertises as a MeshCore node and stays
+# anonymous to Meshtastic apps: it has no channel to speak with them on.
+[nodeinfo]
+enabled = false
+
+# `User.long_name` (firmware caps it at 24 UTF-8 bytes) and `User.short_name`
+# (1–4). Firmware rejects a nodeinfo with no name, so neither may be empty.
+long_name = "rustrepeater"
+short_name = "RR"
+
+# Seconds between signed nodeinfos. 10800 = 3 h, firmware's own default for this
+# frame (`Default.h:34`); the floor is 3600 because this is the payload that makes
+# us visible, not filler.
+interval_s = 10800
+
+# The slot to send on. Defaults to the first Meshtastic slot; named for the same
+# reason as above.
+slot = "longfast"
+
+# Same rule as the MeshCore key: a path in the state volume, created 0600 when
+# missing. This key also decides the node number this radio transmits as, and
+# therefore the `!<node>` level of the MQTT uplink topic below.
+key = "/var/lib/rustrepeater/mt-identity.key"
+
+# Relaying someone else's MeshCore traffic off the air it arrived on. Off in a
+# seed: it needs a path hash, and the only value peers can attribute is this
+# node's own identity prefix — which is what `[mc_advertise]` above creates.
+# Turning the advert off again while this says "auto" is refused for that reason.
+[mc_relay]
+enabled = false
+same_slot = false
+contention = true
+# path_hash = "auto"        # valid now that [mc_advertise] is enabled: it resolves
+                            # to the identity key's leading byte (the node id)
+
+# The companion socket binds 127.0.0.1 inside the container, so it is reachable
+# with `docker compose exec rustrepeater rmesh ctl --port 7790 status`, not
+# through a published port.
+[server]
+port = 7790
+
+[web]
+# 0.0.0.0 is required for a published port to reach the container at all. A bind
+# outside loopback with no credential is allowed and warned about — a credential over
+# cleartext authenticates without encrypting — but this seed names
+# `admin_password_env`, and a variable that is not in the environment is a startup
+# error, so a container started from it always has a password. It comes from the
+# environment (compose: RR_ADMIN_PASSWORD), never from this file. The host side of
+# the mapping is 8081 by default; this number is the container's own.
+#
+# That is the one credential this API has. Sign in as `admin` (or an empty user)
+# with that password. Two alternatives, both fine: `admin_password_hash` — an
+# Argon2id PHC string, which the dashboard's first-run step writes for you, or
+# `rustrepeater passwd <this file>` prints — and `admin_password` in cleartext,
+# which works with a startup warning and a 0600 file. A hash written by the
+# dashboard outranks the variable; delete it to hand the credential back.
+listen = "0.0.0.0:8080"
+admin_password_env = "RR_ADMIN_PASSWORD"
+live_capacity = 512
+# key_edits stays "loopback": in bridge network mode a browser's peer address is
+# the docker gateway, not loopback, so channel-key writes are refused.
+# docs/containerization.md has the two honest remedies.
+
+# Publish what this radio hears and sends onto an MQTT broker, so a gateway that
+# is not sitting in front of a dashboard can consume it. `docs/mqtt.md` is the
+# topic reference; `tools/mqtt-smoke/run.sh` grades a live broker end to end.
+#
+# **A broker is per protocol.** Each airframe is its own connection, so a protocol
+# that states `url`, `username`, a credential or `qos`/`keepalive_s`/
+# `status_interval_s`/`metrics_interval_s` in its own `[mqtt.meshtastic]` /
+# `[mqtt.meshcore]` table dials with those; anything it leaves out falls back to
+# this table. The config screen writes the per-protocol tables, so a broker url or
+# a password set from a browser lands there and not here. This table stays the
+# shared default a one-broker file has.
+#
+# The seed carries no credential, and it keeps the interlock that stops an
+# un-configured run dialing the broker with none: `password_env` names a variable,
+# and a run with neither that variable nor a stored password refuses to publish and
+# says why, rather than connecting anonymously. Set the password on the config
+# screen — it lands in the protocol's own table, written 0600, and no endpoint
+# serves it back — or export RR_MQTT_PASSWORD, which wins while it is set. Note
+# that a protocol's own password **replaces** this line for that protocol alone:
+# set it for both protocols if both are to publish, or export the variable that
+# both fall back to. `GET /api/status`' `mqtt` block answers each protocol's own
+# broker and state, which is the whole reason that block exists.
+[mqtt]
+enabled = true
+
+# Cleartext TCP. `mqtt://`, `tcp://` and a bare `host:port` all work; a TLS
+# scheme (`mqtts://`, `ssl://`, `tls://`) is REFUSED at startup rather than
+# downgraded, because this build has no TLS and a quiet fallback to cleartext on
+# a remote host is worse than a refusal. There is deliberately no `tls` key to
+# turn on: there is nothing behind it.
+url = "tcp://mqtt.example.net:1883"
+
+# The bus is **per airframe**: one `[mqtt]` table, two sessions, two trees.
+# Meshtastic publishes firmware's shape — the binary `ServiceEnvelope` a stock
+# Meshtastic client, `meshmonitor` or `mesh_web_client` subscribes to — under
+# firmware's own root (`msh` by default, `Default.h:80`, gaining a region level
+# on a region change). MeshCore's reference tree ships no MQTT to follow, so its
+# rows are this project's own JSON, under their own root so they never land
+# where Meshtastic clients look. A radio's rows land under `<root>/<radio>/…`,
+# so two runs on one broker do not overwrite each other's retained `status`.
+#
+# The per-airframe slices (`[mqtt.meshtastic]`, `[mqtt.meshcore]`, each with its
+# own `[mqtt.<airframe>.air]` table carrying `topic_root` and `client_id`) are below.
+# Broker user: firmware's own default (`Default.h:78-79` — `meshdev` and the
+# password it ships by default, `large4cats`), so a stock gateway accepts
+# the pair. The seed carries no password: export the variable below, or set the
+# password on the config screen (which removes a name this host never exported).
+username = "meshdev"
+
+# Name of the environment variable that holds the password. Compose passes it
+# through from the host environment / ./.env; it is not in this file, not in the
+# image, and not served by any endpoint. The variable wins while it is set; unset,
+# a `[mqtt] password` from the config screen is what the run carries, and with
+# neither the publisher refuses rather than connecting anonymously.
+password_env = "RR_MQTT_PASSWORD"
+
+# 0 = fire and forget, 1 = PUBACK. 2 is refused: nothing here implements the
+# four-way handshake, and publishing at 1 while reporting 2 would put a weaker
+# guarantee on the bus than the operator configured.
+qos = 1
+
+# Firmware's `encryption_enabled` — the app's "Send encrypted packets to MQTT".
+# On (the default): every Meshtastic frame goes up as the ciphertext it arrived
+# with, so the bus carries the air whether or not we hold the key, and cannot
+# carry a plaintext we never had. Off: only frames we can decrypt publish, as
+# decoded rows.
+# encryption = true
+
+# The node id the uplink topic's last level and ServiceEnvelope.gateway_id carry.
+# Order of resolution: this key, then `[device] node_id`, then the node number of
+# an existing `[nodeinfo]` key file. Left out on purpose: a `2/e/` topic whose last
+# level was invented is a phantom node on everybody's node list.
+#
+# But it has to come from *somewhere*, and as shipped this seed has none of the
+# three — `[nodeinfo]` is off (see above) and `[device] node_id` is commented out.
+# The consequence is specific and the daemon prints it at startup: with no
+# gateway id the run publishes `status`, `tx` and `metrics` and **no heard frames
+# at all**, because there is no `2/e/…` topic to put them on. So before expecting
+# traffic on the bus, do one of:
+#
+#   gateway_id = "!f00d1a2b"      # publish as this gateway, explicitly
+#   [device] node_id = "0xf00d1a2b"
+#   …or enable [nodeinfo] with a [channel], which creates the identity that
+#      decides it
+#
+# `GET /api/status`'s `mqtt` block and `mosquitto_sub -v -t '<root>/#'` both show
+# which of the two states a run is in.
+# gateway_id = "!f00d1a2b"
+
+# Per-airframe MQTT client identifiers, one under each slice below. They default
+# to `rustrepeater-<radio>-<mt|mc>` because two runs that connect under one
+# identifier disconnect each other in a loop (MQTT-3.1.4-2). Set them when this
+# host has more than one deployment on one broker; on a `[[radios]]` fabric the
+# radio name is appended automatically, because each member needs its own.
+# client_id = "rustrepeater-ny-1"
+[mqtt.meshtastic.air]
+topic_root = "msh/rustrepeater/NY"
+
+[mqtt.meshcore.air]
+topic_root = "rustrepeater/meshcore"
+
+
+# State, the seen-cache tail and any identity key live in the writable volume —
+# the rootfs is read-only.
+[state]
+path = "/var/lib/rustrepeater/state.json"

@@ -1,0 +1,294 @@
+/* The `[mqtt]` card (`components/MqttPanel.tsx`).
+ *
+ * Every class here is `mqtt-`-prefixed: styles.css is global and a local element
+ * that borrows a single-word class inherits a layout it was never meant to have
+ * (the histogram's `.empty` is the cautionary tale in AGENTS.md). Colours are the
+ * tokens styles.css already defines; this file invents none.
+ *
+ * The card is one header row of the two switches that are one decision for both
+ * sessions, then two self-contained protocol sections. Inside a section the live
+ * strip is the **run** (what the publisher thread reported) and the form below
+ * it is the **file** (what a restart will arm) — two subjects, kept visibly
+ * apart, because a single surface for both implies that saving a field moved the
+ * socket.
+ *
+ * A closed `<details>` is only hidden by the UA sheet, so every body here that
+ * carries a `display` is paired with a `details:not([open])` rule — the trap
+ * that bit `.intv-body` and `.pw-body` (AGENTS.md).
+ */
+
+.mqtt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ── the header row ─────────────────────────────────────────────────────── */
+
+/* The two shared switches side by side: one column each on a desk, one on a
+   phone. They span the full card width so they read as the gate above the
+   sections, not as fields inside one. */
+.mqtt-head {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+  gap: 12px;
+}
+
+/* A write is already pending a restart — one chip, never a sentence. */
+.mqtt-pending {
+  align-self: flex-start;
+}
+
+/* The master switch spans its cell so it reads as the gate above the
+   fields, not as a fourth field among them. */
+.mqtt-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: filter 160ms ease-out;
+}
+
+/* Label and the one-line sub stack; the sub is prose, never an inline
+   run-on after the title. */
+.mqtt-toggle > span {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mqtt-toggle:hover {
+  filter: brightness(1.12);
+}
+
+.mqtt-toggle:active {
+  transform: scale(0.96);
+}
+
+.mqtt-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--teal);
+  flex: none;
+}
+
+/* ── the shared defaults ────────────────────────────────────────────────── */
+
+/* Chips only — the route no longer writes the top level, so there is nothing
+   here to edit. `.chips` puts a `display` on this body, which the UA sheet's
+   closed state would otherwise not survive: hence the pairing rule. */
+.mqtt-defaults:not([open]) > .mqtt-defaults-body {
+  display: none;
+}
+
+/* ── the file: one protocol's fields ────────────────────────────────────── */
+
+/* One column per box: label (uppercase, via `label.field`), input, hint. The
+   toggle box lives in the same grid, so a row is three boxes tall and the
+   row heights match. */
+.mqtt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-auto-rows: 1fr;
+  gap: 12px;
+  align-items: stretch;
+}
+
+/* A field in the grid is a column of three things; the hint takes whatever room
+   is left under the input. */
+.mqtt-grid .field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mqtt-grid .field .mqtt-key-note {
+  margin-top: auto;
+}
+
+/* ── the per-airframe sections ───────────────────────────────────────────── */
+
+/* Each section is self-contained: its live row, its fields, its Advanced
+   tunables, its password card and its own Save. The flex column's gap is the
+   section's whole vertical rhythm — no child carries a margin of its own. */
+.mqtt-air {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mqtt-air-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.mqtt-air-head b {
+  font-weight: 700;
+}
+
+.mqtt-air-sub {
+  color: var(--dim);
+  font-size: 11.5px;
+}
+
+/* The airframe sections reuse `.mqtt-grid`, but their boxes are four or six
+   rather than five or six, so `auto-fit` would stretch one wide field across a
+   row meant for four. Fixed columns keep every box the same width here too. */
+.mqtt-air .mqtt-grid {
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+
+/* The toggle boxes carry their own one-line sub, so they stretch to match the
+   tallest field in their row instead of collapsing to 44 px. */
+.mqtt-grid .mqtt-toggle {
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.mqtt-grid .mqtt-toggle > span {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mqtt-grid .mqtt-toggle b {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.mqtt-grid .mqtt-toggle i {
+  font-style: normal;
+  color: var(--dim);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* A label that wraps a control uppercases everything inside it (`label.field`),
+   so the value you type is reset to normal casing here rather than in the field. */
+.mqtt-grid .field input,
+.mqtt-grid .field select {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 14px;
+  font-weight: 400;
+  min-height: 44px;
+}
+
+.mqtt-grid .field > span:first-child {
+  text-transform: uppercase;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ── the live strip ─────────────────────────────────────────────────────── */
+
+/* One airframe's publisher row: the state badge and the written count on one
+   line, then the daemon's own `note` / `last_error` verbatim underneath. */
+.mqtt-air-live {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.mqtt-air-live .n {
+  margin: 0;
+  font-size: 12px;
+}
+
+.mqtt-live-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ── the Advanced disclosure ────────────────────────────────────────────── */
+
+/* Four tunables, seeded from `mqtt_effective` so the box is never empty over a
+   connection that runs at a value. Short labels only — the daemon refuses the
+   values out of range and says so. */
+.mqtt-adv-body {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+  gap: 12px;
+  padding-top: 8px;
+}
+
+.mqtt-adv:not([open]) > .mqtt-adv-body {
+  display: none;
+}
+
+/* Same casing reset as the field grid: `label.field` uppercases the input's
+   value otherwise. */
+.mqtt-adv-body .field input {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 14px;
+  font-weight: 400;
+  min-height: 44px;
+}
+
+/* ── hints, keys, foot ──────────────────────────────────────────────────── */
+
+.mqtt-key-note {
+  color: var(--dim);
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-width: 65ch;
+}
+
+/* The hint and the toggle's sub are prose, not labels: `label.field`'s
+   uppercase would otherwise shout them at half size. */
+.mqtt-grid label.field .mqtt-key-note,
+.mqtt-grid .mqtt-toggle > span > i {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+}
+
+.mqtt-key-note.warn {
+  color: var(--amber);
+}
+
+.mqtt-key-note code,
+.mqtt-air-live code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.mqtt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .mqtt-grid {
+    grid-template-columns: 1fr;
+    grid-auto-rows: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mqtt-toggle:hover {
+    filter: none;
+  }
+}

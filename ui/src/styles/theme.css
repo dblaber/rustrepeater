@@ -1,0 +1,87 @@
+/* The theme picker (`components/ThemePicker.tsx`). Three states, one row, every
+ * target ≥44 px, state carried by aria-pressed + weight + a rule, never by tint
+ * alone. Colours are the tokens in styles.css; this file invents none. */
+
+.theme {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The sidebar's copy: three cells on one line of a 132 px column, so the words
+   are the label and the glyph is the reminder of which is which. */
+.theme-seg {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.theme-pick {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+}
+
+.theme-pick:hover { color: var(--text); }
+.theme-pick:active { transform: scale(0.96); }
+
+/* Chosen: a rule above the glyph *and* full weight *and* the accent — the same
+   three-signal rule the phone's tab bar uses, so a reader who cannot see the
+   tint still sees which state is set. */
+.theme-pick.on {
+  color: var(--teal);
+  border-color: var(--accent-line);
+  background: var(--teal-soft);
+  font-weight: 700;
+}
+
+.theme-pick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The sheet's copy: a heading line plus the resolved sentence. A phone has no
+   hover, so the tooltip that carries "which one is dark right now" on a desk
+   becomes a printed line here. */
+.theme-lead {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 65ch;
+}
+
+.theme-lead b { color: var(--text); }
+
+.theme-state {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.theme-state b { color: var(--text); font-weight: 650; }
+
+/* The sidebar is 132 px wide inside its own padding, so the three words do not
+   fit beside three glyphs: the glyph is dropped there and the word carries it,
+   which is what `compact` is for. The sheet gets the full control. */
+.theme-compact .theme-pick { font-size: 11.5px; padding: 4px 2px; }
+.theme-compact .theme-pick svg { display: none; }

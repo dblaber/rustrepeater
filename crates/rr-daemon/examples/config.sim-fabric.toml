@@ -1,0 +1,98 @@
+# THE SAME FABRIC WITH NO RADIO HARDWARE — `backend = "sim"` (`rustmesh-sim`).
+#
+# Two simulated SX1262 boards on one shared in-process air medium, so the
+# Phase-3 fabric — hear on radio A, decide in the bridge, shift on radio B —
+# runs end to end on a host with zero radios attached:
+#
+#   cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml
+#   cargo run -p rustmesh-cli -- ctl --port 7792 status          # radio "up"
+#   cargo run -p rustmesh-cli -- ctl --port 7793 status          # radio "down"
+#   cargo run -p rustmesh-cli -- ctl --port 7792 send "hello"    # heard by "down"
+#
+# A frame transmitted by "up" is only heard by "down" if "down" is sitting in RX
+# on a matching airframe, which is why both slots below deliberately share one
+# air: on real hardware you would split the frequencies (see config.fabric.toml)
+# and the shift would be a real frequency-shifted repeater.
+#
+# The MeshCore version of this — two boards on different frequencies, so the
+# shift is a real channel bridge and the copy cannot be heard back — is in
+# `fabric::tests` (`a_meshcore_shift_crosses_radios_with_our_path_hash_appended`),
+# where the byte-level assertions belong.
+#
+# This is a LAB HARNESS, never a fallback. Nothing selects it automatically, a
+# config has to name it, the run banner prints `SIMULATED`, and a frame put on
+# this air can be heard by nothing outside the process. The point is testing the
+# fabric, not emitting radio.
+
+[device]
+name = "rustrepeater-sim-fabric"
+node_id = "0xDEADBEEF"
+
+[radio]
+backend = "sim"
+name = "up"
+
+[radio.sim]
+medium = "bench"            # boards sharing a medium name share air
+node = 0                    # which board this one is (`Medium::inject(node, ..)`)
+speed = 20                  # wall-clock compression: an airtime is 20x shorter
+
+[[radios]]
+name = "down"
+backend = "sim"
+
+[radios.sim]
+medium = "bench"
+node = 1
+speed = 20
+
+# A test PSK, not a secret: a Meshtastic shift requires an armed channel, and the
+# bridge refuses every MT frame when there is none. Real PSKs stay in gitignored
+# local configs.
+[channel]
+name = "sim"
+psk_b64 = "dGVzdGVkLWZhYnJpYy1rZXktMDEyMzQ1Njc4OWFiY2Q="
+
+# Short airtime on purpose (SF7/500 kHz): the physics are the same as LongFast,
+# an exchange costs milliseconds instead of four seconds.
+[slot]
+name = "sim-up"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 500
+sf = 7
+cr = 5
+preamble = 16
+sync_word = 0x24B4
+radio = "up"
+
+[[slots]]
+name = "sim-down"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 500
+sf = 7
+cr = 5
+preamble = 16
+sync_word = 0x24B4
+radio = "down"
+
+[bridge]
+enabled = true
+mt_shift = true
+mt_repeats = 0              # one shift per packet per radio
+mt_hop_cost = 1
+
+[duty]
+window_s = 3600
+budget_pct = 30
+
+[relay]
+backoff_ms = 100
+seen_ttl_s = 600
+
+[server]
+port = 7792                 # per radio: up 7792, down 7793
+
+[state]
+path = "/tmp/rustrepeater-sim.json"

@@ -1,0 +1,532 @@
+/* Scan: the survey run's table — one row per (frequency, SF, bandwidth,
+   airframe) combination this run has visited.
+
+   Every class here is `sc-`-prefixed: the shared stylesheet's single-word
+   classes are global, and a page element that borrows one inherits a layout it
+   was never meant to have (the RSSI histogram's `.empty` is the cautionary tale
+   in the design notes). The table itself is the shared `table.data`, the same
+   one `/nodes`, `/channels` and `/metrics` answer with.
+
+   The styling rule that follows from what this page is for: a tint never says
+   something the words do not also say. `air decoded` and `floor` are badges,
+   the sort order is an `aria-sort` header plus a glyph, and the polling state
+   is a sentence — the dot only marks which sentence is being told. */
+
+/* The head's control cluster: the poll cadence and a manual re-read. */
+.sc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sc-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.sc-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--dim);
+}
+
+/* The loop is moving the table, so the cadence is live. No pulse: a pulse would
+   claim frames are arriving, and that is what the rows say. */
+.sc-live-dot.on { background: var(--teal); }
+
+/* ── the status line ─────────────────────────────────────────────────────── */
+
+.sc-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 16px;
+}
+
+.sc-status-line {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-status-line code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--text);
+}
+
+/* ── the run control ─────────────────────────────────────────────────────── */
+
+/* Starting a scan stops the repeater, so the sentence that says so is the widest
+   thing in the card and the buttons sit under it: a control a reader can press
+   without having read the cost is the one thing this card must not be. */
+.sc-run {
+  display: grid;
+  gap: 12px;
+}
+
+.sc-say {
+  margin: 0;
+  max-width: 65ch;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-say code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--text);
+}
+
+.sc-run-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sc-run-min {
+  width: 120px;
+}
+
+.sc-run-min .input {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── the filter bar ──────────────────────────────────────────────────────── */
+
+.sc-bar {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.sc-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.sc-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.sc-chip:active { transform: scale(0.96); }
+
+/* Pressed (`aria-pressed`) plus a border and a tint: the word is the state. */
+.sc-chip.on {
+  color: var(--teal);
+  border-color: var(--accent-line);
+  background: var(--teal-soft);
+}
+
+.sc-chip .n {
+  color: var(--dim);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-chip.on .n { color: var(--teal); opacity: 0.8; }
+
+.sc-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sc-check input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--teal);
+  cursor: pointer;
+}
+
+/* The frequency field is a substring box, not a number: an operator types the
+   digits they remember (`906.8`) and the run answers in Hz. */
+.sc-field { flex: 1 1 220px; min-width: 200px; max-width: 320px; }
+.sc-field .input { text-transform: none; letter-spacing: 0; }
+
+.sc-tally {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.sc-tally .badge { white-space: nowrap; }
+
+/* A caveat belongs under the controls that produced it. */
+.sc-note { margin: 16px 0 0; }
+
+/* ── the table ───────────────────────────────────────────────────────────── */
+
+/* Hundreds of combinations is normal for a survey (coarse probes, the fine
+   lattice around anything that keeps detecting, a floor row per probe shape),
+   so the table scrolls sideways rather than crushing eleven columns into a
+   phone — the sideways scroll itself is the shared `.table-wrap` the wrapper
+   carries, and only the width the eleven columns need is declared here. */
+.sc-scroll table.data { min-width: 920px; }
+.sc-scroll .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* A header is a control: the whole cell answers a click, so the target is the
+   cell's own height rather than a 12 px glyph. `aria-sort` on the `th` carries
+   the order; the arrow is a second, redundant cue. */
+.sc-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.sc-sort:hover { color: var(--text); }
+.sc-sort:active { transform: scale(0.96); }
+.sc-arrow { font-size: 9px; color: var(--teal); }
+
+.sc-kind { color: var(--text); font-size: 12.5px; margin-right: 8px; }
+
+/* The row that found an air AND read it. The inset bar is decoration: the row
+   also carries the words `air decoded`, and the default order puts these rows
+   first. A bar on the first cell rather than a border, so it never pairs with
+   the row hover's background as a second box would. */
+.sc-air td { background: var(--accent-tint-row); }
+.sc-air td:first-child { box-shadow: inset 3px 0 0 var(--teal); }
+
+/* ── the cap ─────────────────────────────────────────────────────────────── */
+
+.sc-more {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding: 16px;
+}
+
+.sc-more .n { margin: 0; }
+
+@media (max-width: 700px) {
+  .sc-bar { gap: 12px; }
+  .sc-field { flex-basis: 100%; max-width: none; }
+  /* The action takes the row's remaining width so it stays a thumb target; the
+     minutes field keeps its 120 px because a two-digit number is all it holds. */
+  .sc-run-row > .btn { flex: 1 1 auto; justify-content: center; }
+  .sc-tally { margin-left: 0; }
+  .sc-scroll table.data { font-size: 12.5px; }
+  .sc-scroll table.data td { padding: 8px; }
+  .sc-more { padding: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sc-chip:active,
+  .sc-sort:active { transform: none; }
+}
+
+/* ── the rewrites of 2026-12-03 ─────────────────────────────────────────────
+   The page now reads as three blocks (the run control, the airs found, and one
+   disclosure holding the raw table), so the old `.sc-run` / `.sc-bar` / `.sc-chip`
+   rules above are superseded here where they are still reached. Everything is
+   still `sc-`- or `scan-`-prefixed: a single-word class in this app is global. */
+
+.scan-run { display: grid; gap: 12px; }
+
+/* One line: the sentence, then the buttons — the button does not wrap under the
+   sentence on a desk, and stacks on a phone (see below). */
+.scan-run-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 100%;
+}
+
+.scan-run-line b { color: var(--text); }
+.scan-run-line code {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--text);
+}
+
+/* The duration picker + the one primary action. Wraps before it crushes the
+   labels; every button keeps 44 px. */
+.scan-pick {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scan-pick .btn.on {
+  border-color: var(--accent-line);
+  background: var(--teal-soft);
+  color: var(--teal);
+}
+
+.scan-meters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  color: var(--dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.scan-meters b {
+  color: var(--text);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.scan-aside { margin: 0; }
+
+/* ── airs found ──────────────────────────────────────────────────────────── */
+
+.scan-hits {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+/* One preset per tile: title line, a row of chips, and the one button that
+   turns "I found an air" into "I armed it". */
+.scan-hits > li {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.scan-hit-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.scan-hit-name {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.scan-hit-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.scan-hit-foot {
+  margin-top: auto;
+}
+
+/* ── not heard yet, and the raw table ─────────────────────────────────────── */
+
+/* The disclosure that holds the "everything else" list: its summary is a 44 px
+   row, and the list is a plain ul — no chips, no sort controls, because this is
+   the part nobody is meant to read twice. */
+.scan-quiet {
+  display: block;
+}
+
+.scan-quiet > summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.scan-quiet > summary:hover { color: var(--text); }
+.scan-quiet > summary b { color: var(--text); }
+
+.scan-quiet ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  max-height: 340px;
+  overflow-y: auto;
+}
+
+.scan-quiet li {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.scan-q-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.scan-q-what { color: var(--dim); }
+
+.scan-q-verdict {
+  color: var(--muted);
+  justify-self: start;
+  white-space: nowrap;
+}
+
+/* The raw table's own toggle, same 44 px row as the quiet list. */
+.scan-table-wrap > summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.scan-table-wrap > summary:hover { color: var(--text); }
+.scan-table-wrap > summary b { color: var(--text); }
+
+/* A wide table is the one thing that cannot be squeezed: the same `.table-wrap`
+   the other pages use, so it scrolls inside its card. */
+.scan-scroll { max-height: 60vh; overflow: auto; }
+.scan-scroll table.data th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+
+/* ── narrow ──────────────────────────────────────────────────────────────── */
+
+@media (max-width: 700px) {
+  /* A row that was a line becomes a stack: the sentence first, the buttons
+     under it. The duration buttons stay one target high. */
+  .scan-run-line { align-items: stretch; }
+
+  .scan-pick { width: 100%; }
+
+  .scan-quiet li {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
+  }
+
+  .scan-q-verdict { justify-self: start; }
+}
+
+@media (max-width: 420px) {
+  /* A 320 px tile plus the card's padding is wider than a 390 px phone once
+     the page gutter is counted — one column is the honest fallback. */
+  .scan-hits { grid-template-columns: 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-quiet > summary,
+  .scan-table-wrap > summary { transition: none; }
+}
+
+/* The disclosure rows above carry a "show/hide" word on the right, so the row
+   says what a click does even where the marker is hidden. */
+.scan-quiet > summary,
+.scan-table-wrap > summary {
+  justify-content: space-between;
+  gap: 12px;
+  list-style: none;
+}
+
+.scan-quiet > summary::-webkit-details-marker,
+.scan-table-wrap > summary::-webkit-details-marker {
+  display: none;
+}
+
+.scan-open {
+  color: var(--teal);
+  font-size: 12px;
+  font-weight: 650;
+  flex: none;
+}
+
+/* The one row per table that decoded: an inset bar on the first cell, not a
+   tint across the row — a tinted row is read as "selected". */
+tr.scan-air td:first-child { box-shadow: inset 3px 0 0 var(--teal); }
+
+/* The parked request's answer, under the run card. The shared box carries no
+   outer margin, so the page places it. */
+.scan-outcome {
+  margin-top: 12px;
+}

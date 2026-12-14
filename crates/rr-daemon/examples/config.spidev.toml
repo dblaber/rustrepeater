@@ -1,0 +1,50 @@
+# SPI hat config (Raspberry-Pi-class board wired to the SX1262 header).
+#
+# UNTESTED ON HARDWARE: `backend = "spidev"` compiles, is selectable, and has
+# never clocked a byte on this bench — the dev host has no SPI radio. Treat a
+# first run as bring-up: watch the frames under RR_SPI_TRACE=1 and record what
+# you find in docs/low-level-radio.md §2a. The bring-up sequence it runs is the
+# one proven on the CH341 clone, and several verified facts there (TCXO code,
+# RX-gain retention, never gating on calibration) are board-specific.
+
+[device]
+name = "rustrepeater-spi"
+
+[radio]
+backend = "spidev"
+tx_power_dbm = 22
+
+[radio.spi]
+device = "/dev/spidev0.0"   # ls /dev/spidev*; `raspinfo`/dtoverlay=dspi0 if off
+gpio_chip = "/dev/gpiochip0" # gpioinfo  → which chip owns your lines
+speed_hz = 1000000           # SX1262 takes 8 MHz; 1 MHz survives jumper wires
+
+# gpiochip line per radio signal. reset/busy/irq are REQUIRED: without them the
+# driver would clock commands blind, so nothing is guessed on your behalf.
+# cs is omitted here = use the spidev node's own hardware CS (recommended: the
+# kernel holds it low for the whole frame, which is what the SX1262 needs).
+# rxen is omitted = the hat's FEM is not software-controlled.
+reset = 22
+busy = 17
+irq = 27
+# cs = 8
+# rxen = 24
+
+[slot]
+name = "longfast"
+protocol = "meshtastic"
+freq_hz = 906_875_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[duty]
+window_s = 3600
+budget_pct = 1
+
+[relay]
+# Role model (default). The fixed `backoff_ms`
+# escape hatch is kept for lab configs; it also pins the bridge-shift delay.
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10

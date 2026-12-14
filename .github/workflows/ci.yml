@@ -1,0 +1,57 @@
+name: ci
+
+# Runs on the GitHub mirror. The primary is GitLab, whose pipeline is
+# `.gitlab-ci.yml` beside this file — and both are thin callers of one script,
+# `tools/ci.sh`, so the step list cannot be true on one host and stale on the
+# other. What is *not* shared is the image config and the container job, which
+# only runs here (see the note on that job).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  workspace:
+    name: fmt · clippy · test · doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # `tools/ci.sh` builds `ui/dist` before `cargo test`, because the tests that
+      # grade the bundle embedded by crates/rr-daemon/build.rs skip when it is
+      # absent and a skipped test says nothing. It fails outright if npm is missing.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      # The `rustmesh-*` crates are a public git dependency, so this resolves over
+      # https with no token. A private library repository would need a deploy key
+      # and CARGO_NET_GIT_FETCH_WITH_CLI=true here and in the Dockerfile's builder
+      # stage.
+      - run: sh tools/ci.sh
+
+  image:
+    name: container build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Proves the thing a README claim cannot: that the published tree builds a
+      # working container from a published tag of the library repository, on a
+      # clone with no local checkouts of anything. `tools/build-bins.sh` takes the
+      # same URL and tag the manifest names, baked in by the generator.
+      #
+      # This job exists on GitHub only. On GitLab it needs a Docker executor or a
+      # dind service, which the mirror's runner is not configured for; the
+      # container is therefore graded here and by `tools/build-bins.sh` locally.
+      - run: docker build -t rustrepeater:ci .
+      - run: |
+          docker run --rm --entrypoint /usr/local/bin/rustrepeater rustrepeater:ci --help > /dev/null
+          docker run --rm --entrypoint /usr/local/bin/rmesh rustrepeater:ci --help > /dev/null

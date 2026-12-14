@@ -1,0 +1,95 @@
+# Combined one-radio deployment shape: a Meshtastic relay slot and the MeshCore
+# US preset scanned by the same radio, with MT relay + [mc_relay] +
+# [mc_advertise] armed together (PLAN §3c). Committed only in template form:
+# a real deployment needs the operator's channel PSK and MeshCore secret, so it
+# lives in a gitignored `config.local.combined.toml` copied from this file.
+#
+# Why 909.375 MHz for Meshtastic: it is an unused LongFast air, so the bench is
+# the only repeater on it and a phone's repeat count is attributable to this
+# radio (AGENTS fact 22/33). One flag away from the usual 906.875 net air.
+#
+# Dwells are omitted: each slot derives its own from its airtime (128 B frame +
+# 250 ms headroom), so the SF11 Meshtastic slot is not made blind by a flat
+# number that suits the SF7 MeshCore slot (PLAN §3b). The startup banner prints
+# the per-slot coverage table.
+[device]
+name = "rustrepeater-combined"
+node_id = "0xf00d1a2b"
+
+[radio]
+backend = "ch341"
+sf_bias = 0
+
+[slot]
+name = "longfast-30"
+protocol = "meshtastic"
+freq_hz = 909_375_000
+bw_khz = 250
+sf = 11
+cr = 5
+
+[[slots]]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+ldro = "auto"
+# sync 0x1424 and preamble 32 are the MeshCore defaults; not written on purpose.
+
+# Replace with the operator's channel PSK (base64, 16 or 32 bytes). The dummy
+# below is a valid 16-byte value purely so this committed example parses.
+[channel]
+name = "LongFast"
+psk_b64 = "AAECAwQFBgcICQoLDA0ODw=="
+
+[[mc_channels]]
+name = "dmb"
+secret_b64 = "VVVVVVVVVVVVVVVVVVVVVQ=="
+
+[relay]
+# `client` is the deployment default — and the code default if this key is left
+# out — so a template that named anything else would be a silent timing choice.
+# The three roles pick the rebroadcast window and the dupe handling (AGENTS fact
+# 33): `client` waits in the late window and CANCELS a pending relay when a dupe
+# arrives (someone already repeated it; repeating again would storm the net),
+# `router` rebroadcasts in the early window and never cancels, `router_late`
+# waits late and keeps a dupe but pushes it to the end of the late window. Set
+# `router` on an air where this radio is the only path. MeshCore forwarding keeps
+# its own grid (`contention` below).
+role = "client"
+seen_ttl_s = 600
+rx_timeout_s = 10
+# yayrf's listen-before-talk: CAD on the egress slot first; a busy channel
+# defers a relay (bounded retries) and forces it after 4 s of continuous
+# busy. Keeps a repeater from talking over a frame already on the air.
+lbt = true
+
+[mc_relay]
+enabled = true
+same_slot = true
+# Our stamp is our identity's public-key prefix (fact 29); `auto` needs the
+# advert identity below.
+path_hash = "auto"
+max_hops = 3
+adverts = true
+contention = true
+
+[mc_advertise]
+enabled = true
+name = "rustrepeater bench"
+type = "repeater"
+interval_s = 900
+# key defaults beside [state] path (mc-identity.key) and is created 0600 on
+# first run. Point it at the operator's seed file explicitly for a known node id.
+
+[duty]
+window_s = 3600
+budget_pct = 20
+
+[server]
+port = 7789
+
+[state]
+path = "rustrepeater-combined.json"
