@@ -30,11 +30,11 @@ GitLab is the primary because that is where the pipeline that gates a change
 runs and where issues are answered. The GitHub copies are to receive pushes from
 the primary's mirror job and are not a place to commit; nothing resolves a
 dependency from them, because a mirror's freshness is a property of a job, not of
-a person's intent. **As of this writing the mirror is not configured and neither
-GitHub repository exists**, so the GitHub Actions workflows in these trees have
-never run: they are written so the mirror is tested the day it exists, and a
-reader who lands on a `github.com` URL for either name today gets a 404, not a
-green check.
+a person's intent. **As of this writing the two GitHub repositories exist and are
+empty and the mirror is not configured**, so the Actions workflows in these trees
+have never run. They are written so the mirror is tested the day it is wired up;
+until then, treat a green check on `github.com` as something this project does not
+have rather than as something it promises.
 
 ## Generating a tree
 

@@ -38,6 +38,7 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | Same round, follow-up: "merge slots and configured entity on the overview … a slot has an identity, show it in slot info"; "call it packets not frames under new Live tab, default Packets, call log raw"; "remove is not working under new identities UI"; "slot identity selection should be a dropdown, there can be many identities" (2026-12-13) | **done, browser-graded 2026-12-13** — `/` now has one **Slots & identities** section: each slot card shows its assigned identity (`off` / `not armed` / `on`, label, name, node id) and any unassigned identity appears in a **Not on a slot** card; the old Configured-identity card was removed. Live's tabs are **Packets** (default for `/events` and `/snoop`) and **Raw log** (`/log`). Identity **Remove** was failing whenever a slot still named the entity: the route now detaches the id from `[slot]`/`[[slots]]` before validating, and the page no longer falls back to legacy cards when `/api/config/effective` answers an empty `identities` array. `/slots` now keeps carried identities as removable chips and adds another through a **select** ("Add identity…"), rather than a wrapped rail of one toggle per entity. Verified `cargo test --workspace` 943 passed, clippy `-D warnings`, UI build/tokens, and CDP: generate → remove round-trip, slot identity assigned through the select, overview slot card reading `Meshtastic nodeinfo · … · !…`, `/events` Packets, `/log` Raw log, `/snoop` Packets. See *Identity generation and one Live screen* below |
 
 | — | "I generated an identity, then Preview on Slots said `identity \"nodeinfo-1\" is not a known identity entity`" + "slot identity should be ONE at a time" (2026-12-14) | **done, browser-graded 2026-12-14** — a slot carries **one** identity entity now: `Config::validate` and the draft check refuse a second by name, the `/slots` picker is a single select (pick replaces the assignment; a legacy >1 draft shows an amber `carries 2: …` badge and collapses on the next pick). The unknown-entity refusal names the fix (`… removed or renamed; pick another for this slot, or add it again on /identities`), and a carried value the daemon no longer offers stays a **select option** (`<id> — no longer offered` / `rides another airframe`) instead of an unremovable chip — the operator's trap was a draft in `localStorage` naming a row an identities `remove` had deleted. **Preview no longer writes**: `POST /api/config/slots {"dry_run":true}` validates and answers the same document with no file, no `.bak`, no parked reload — before it, Preview POSTed the write route and moved the file, which made the sticky bar's promise false. 947 workspace tests green; CDP-graded on a sim run (pick → Preview left the file's sha256 untouched, Apply wrote and answered `Restarted Live`, stale draft recovered in one pick). See *A slot carries one identity* below |
+| — | "Publish this as two repositories, with nothing about this machine or this operator in either" (2026-12-14) | **published 2026-12-14** — `gitlab.com/dblaber/rustmesh` (MIT OR Apache-2.0, eight libraries + `rmesh`/`rspike`) and `gitlab.com/dblaber/rustrepeater` (GPL-3.0-or-later, the daemon + dashboard), both Public, both CI-green on `main`, the second one resolving the first as a git dependency pinned to tag `v0.1.0` and proven to do it **anonymously**. The first published pair was red in its own CI and that took a runner to find; the corrections are a **second commit**, because `main` on gitlab.com cannot be force-pushed by its own maintainer over SSH. **One step open, blocked on the operator:** the GitLab → GitHub push mirror is a web-UI-only setting (the mirrors API is Premium) and two forms need clicking — the exact values are in *Published as two repositories* below and in `docs/publishing.md` |
 
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
@@ -45,6 +46,48 @@ and the whole of `ui/` are the second attempt at those. The 2026-12-11 confirmat
 round adds the other failure mode: a delegated doc session that reported changing
 five lines and deleting one it had invented, having actually edited one row and
 deleted nothing (`git diff` shows it). Same rule, same reason.
+
+## Published as two repositories (2026-12-14)
+
+`docs/publishing.md` is the record — the split and why the licence forces it, the
+generators, the forced order, the scans, the CI, the mirror. What belongs here is
+what was asked, what is blocked on a human, and the two decisions that changed the
+plan on the day.
+
+**Asked:** publish the workspace as `rustmesh` (permissive libraries) and
+`rustrepeater` (the GPL application) from one development tree, with nothing
+machine-, operator- or secret-specific in either. GitLab is primary; GitHub is a
+read-only mirror; the pre-public history stays on the private origin.
+
+**Delivered:** both repositories are public and green on `main`; `rustmesh`'s tag
+`v0.1.0` resolves from a clean host with no credential, which is the release check
+that matters (a pipeline runs with its owner's token, so a private tag looks green).
+Both trees carry `tools/scan-clean.sh` and its self-test. The GitHub Actions
+workflows are shipped but have never run, and the published page says so.
+
+**Two decisions that changed the plan:**
+
+1. **Two commits, not one.** `main` is protected against force-pushing and a
+   maintainer cannot lift that for its own branch over SSH, so the corrections
+   landed as a second commit on top of the published first one. Tags are
+   unprotected, so `v0.1.0` moved to the corrected tree — and since the
+   application's `Cargo.lock` pins a tag's *commit*, that move makes regenerating
+   the application tree mandatory, not optional. The recipe is in
+   `docs/publishing.md` under *The recipe for a correction after the first push*.
+2. **`tools/scan-clean.sh` is a push gate, not a CI step.** A tree generated
+   against a local bare repository carries that local path by construction, so a
+   check that is red on every generated tree gets commented out within a day. CI
+   runs only its `--self-test` and refuses a tree that lacks the script.
+
+**Open, and it needs a mouse:** Settings → Repository → *Mirroring repositories*
+on each GitLab project — URL `ssh://git@github.com/<owner>/<repo>.git` (not the
+SCP form), direction push, auth **SSH public key**, username `git`, *keep divergent
+refs* on, *only mirror protected branches* on. GitLab then shows a public key that
+has to become a **deploy key with write access** on the matching GitHub repository;
+that is the form of credential that can push a commit containing
+`.github/workflows/ci.yml`, which a personal access token without the `workflow`
+scope cannot. Until it is configured, `github.com/<owner>/rustmesh` and
+`github.com/<owner>/rustrepeater` are empty and nothing published claims otherwise.
 
 ## A slot carries one identity, Preview is a dry run, and the refusal names the fix (2026-12-14, operator report: "I generated an identity, then Preview on Slots said `slot \"meshtastic-1\": identity \"nodeinfo-1\" is not a known identity entity`")
 
