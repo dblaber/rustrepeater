@@ -1,0 +1,21 @@
+[package]
+name = "rustmesh-meshcore"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: read from MeshCore, which is MIT. The two modules that
+# were ported from GPL-licensed YayRF (the overhear link/route models) live in the
+# daemon, not here.
+license = "MIT OR Apache-2.0"
+description = "MeshCore (T2x3/T3x3) air-frame codec: packet framing, dedup hashes, AES-128-ECB group channels"
+
+[dependencies]
+aes.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

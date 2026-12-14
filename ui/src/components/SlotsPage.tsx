@@ -367,7 +367,7 @@ export function SlotsPage() {
   }, [invalidate]);
 
   /** Order is not cosmetic here: slot 0 becomes the file's `[slot]` table — the
-   * one the derived single-radio plan and `rr-cli` treat as primary — and the
+   * one the derived single-radio plan and `rmesh` treat as primary — and the
    * scan visits slots in plan order. So moving a slot is how you switch the
    * primary slot; there is deliberately no separate "make primary" toggle that
    * would have to reorder behind the operator's back. */

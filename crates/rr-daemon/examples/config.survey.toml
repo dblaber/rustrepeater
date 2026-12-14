@@ -12,7 +12,7 @@
 # SF11/250); a GetRssiInst energy pass (~67 ms per frequency, ~7 s for the
 # whole band) orders targets loud-first as a hint; and `baseline_hz` rows
 # measure the per-combo false-alarm floor live. Bounded with `--seconds`;
-# stop it with `rr-cli ctl shutdown`.
+# stop it with `rmesh ctl shutdown`.
 [device]
 name = "rustrepeater-survey"
 

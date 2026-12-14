@@ -3,7 +3,7 @@
 //! The loop is not interrupt-driven — it owns the radio and must not be killed
 //! mid-command — so a stop has to be *requested* and leave through the loop's
 //! own exit path. [`crate::engine::Stop`] is that request, and until now only two
-//! things could set it: `rr-cli ctl shutdown` and `--seconds`. That left the
+//! things could set it: `rmesh ctl shutdown` and `--seconds`. That left the
 //! common one out: `docker stop` and `systemctl stop` send **SIGTERM**, and with
 //! no handler installed the default disposition ends the process in about a
 //! hundred milliseconds — skipping the final `flush_state` (fact 38's stop note)
@@ -48,7 +48,7 @@ fn take_signal() -> Option<i32> {
 }
 
 /// Watch SIGTERM and SIGINT for the life of the process, and park the same
-/// cooperative stop `rr-cli ctl shutdown` parks: the loop leaves at the top of
+/// cooperative stop `rmesh ctl shutdown` parks: the loop leaves at the top of
 /// its next iteration, does its final `flush_state`, and the MQTT publisher gets
 /// its good-bye in before the session disconnects.
 ///

@@ -44,7 +44,7 @@ expect-not adv
 mc 110135b40142eeddfc48b5cc5f55407c10fa0602245ac8d49a2dc1098826f9e5a5e3503ab0066baf6d73607d0f2cefb08133a6701ae921f5beb84199bb4094e4c4501d4c807d6b40740084b73439f83f9ed90273cc717b7f14f9dc65a0baa2859ff0b1ec62450a926a3e6e023e238ffbf09fa68a20436f72727570746564737461636b20526570
 
 # A group text *and both repeaters' copies of it*, heard seconds apart by
-# `rr-cli mc-listen --raw` on the same slot (2026-11-25 10:41Z). Payload type
+# `rmesh mc-listen --raw` on the same slot (2026-11-25 10:41Z). Payload type
 # and bytes are identical in all three — only `path_len` and the one path entry
 # differ — so all three have the same packet hash (type+payload, Packet.cpp
 # `calculatePacketHash`). The two path bytes identify two DIFFERENT repeaters on

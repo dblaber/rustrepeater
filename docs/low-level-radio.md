@@ -4,7 +4,7 @@
 hard-won, bench-verified behaviour of the MeshToad V3 / CH341 / SX1262 stack.
 It exists because several plausible-looking ideas (bit-banging, CAD, sync
 writes in packet params, LDRO-off MeshCore) were wrong on this hardware.
-Everything below is either verified on the bench (`rr-spike` 6× `[PASS]`) or
+Everything below is either verified on the bench (`rspike` 6× `[PASS]`) or
 explicitly marked uncertain.
 
 Last verified on air: **2026-11-24** — bidirectional MeshCore link with
@@ -27,13 +27,13 @@ MeshToad V3 (`ch341-usb-sx1262`) on the dev host:
 
 - USB: CH341 bridge, VID:PID `1a86:5512`. Bus/address changes on every
   replug; never hardcode it in tools. The stack auto-scans, and one adapter
-  needs no selector at all. `rr-cli devices` (or `rustrepeater devices`) lists
+  needs no selector at all. `rmesh devices` (or `rustrepeater devices`) lists
   what is present with the flag that selects it; with two radios on the bench,
   pin one by **physical topology** — `--usb port=3-2` /
   `[radio.usb] port = "3-2"` — because that survives replugs and reboots while
   bus/address do not. This unit also answers `iSerialNumber`
   (`--usb serial=20003089`), so a serial selector works here even though bare
-  CH341 parts usually expose none. `rr-cli devices` prints all of this;
+  CH341 parts usually expose none. `rmesh devices` prints all of this;
   `--all-usb` widens the scan to every device and annotates the WCH ids, which
   is how you find a bridge that answers a `pid` other than 5512 (a CH341 left in
   serial mode answers `7523` and is not an SPI bus at all).
@@ -61,7 +61,7 @@ the sibling `openhop_repeater` checkout's `radio-settings.json`.
 
 ## 2a. Transport backends: one contract, three implementations
 
-`Sx1262<B: LoraBus>` sits on a four-method contract (`rr-sx1262::bus`):
+`Sx1262<B: LoraBus>` sits on a four-method contract (`rustmesh-sx1262::bus`):
 `gpio_dir/gpio_write/gpio_read` plus `frame(cs, out, read_len)`. A frame is
 **one** CS-bracketed transaction with a fixed shape:
 
@@ -71,26 +71,26 @@ out bytes …                                                (read_len == 0)
 ```
 
 `frame` returns only the `read_len` payload bytes — the status byte is
-skipped — so `rr-sx1262`'s Get* helpers are identical on both transports.
+skipped — so `rustmesh-sx1262`'s Get* helpers are identical on both transports.
 The CS rising edge is what latches a command (§1.3-15), so a frame must never
 be split across transactions that release CS.
 
 | Backend | Proven? | Notes |
 |---|---|---|
-| `rr-ch341` (`[radio] backend = "ch341"`) | **yes** — everything in this document | Every byte is bit-reversed by the bridge (it shifts LSB-first), CS is GPIO0 toggled around each 0xA8 stream, and IN is clocked `out+read+1` (§1.3-16) |
-| `rr-spidev` (`backend = "spidev"`) | **no — never run on hardware** | `/dev/spidevX.Y` + `/dev/gpiochipN`, mode 0, MSB-first (no bit reversal), one `transfer()` per frame so the kernel holds CS. `reset`/`busy`/`irq` lines must be configured: an unmapped BUSY/IRQ read is an error rather than a silent `false`, because a blind busy-wait reproduces the “commands never latch” failure this file already documents |
-| `rr-sim` (`backend = "sim"`) | **lab harness, not hardware** — deliberate | A simulated SX1262 whose far end is another simulated chip on a named in-process `Medium`, so N boards share one air with no radio attached. It exists because this bench has one CH341 and the multi-radio fabric needs two: it is selected only by config (never auto-detected, never a fallback), the banner prints `SIMULATED`, and nothing it puts on air leaves the process. It reproduces the rules in this file that the fabric is tested against — sync word is register `0x0740` (reset `0x1424`, writes honoured, §7), CAD never fires (§12), an RX-buffer read before RX-Done returns `(0, base)` because SRAM surviving a soft reset is what makes stale-buffer "decodes" look real (§13), `GetStatus` goes `0x2A → 0x32` only after the TCXO nudge (§11), DIO1 pulses at TxDone, and a frame is audible only to a node armed in RX on a matching freq/SF/BW/CR/LDRO/sync/IQ. `speed` compresses wall clock only: airtime is still computed, and TX still takes it |
+| `rustmesh-ch341` (`[radio] backend = "ch341"`) | **yes** — everything in this document | Every byte is bit-reversed by the bridge (it shifts LSB-first), CS is GPIO0 toggled around each 0xA8 stream, and IN is clocked `out+read+1` (§1.3-16) |
+| `rustmesh-spidev` (`backend = "spidev"`) | **no — never run on hardware** | `/dev/spidevX.Y` + `/dev/gpiochipN`, mode 0, MSB-first (no bit reversal), one `transfer()` per frame so the kernel holds CS. `reset`/`busy`/`irq` lines must be configured: an unmapped BUSY/IRQ read is an error rather than a silent `false`, because a blind busy-wait reproduces the “commands never latch” failure this file already documents |
+| `rustmesh-sim` (`backend = "sim"`) | **lab harness, not hardware** — deliberate | A simulated SX1262 whose far end is another simulated chip on a named in-process `Medium`, so N boards share one air with no radio attached. It exists because this bench has one CH341 and the multi-radio fabric needs two: it is selected only by config (never auto-detected, never a fallback), the banner prints `SIMULATED`, and nothing it puts on air leaves the process. It reproduces the rules in this file that the fabric is tested against — sync word is register `0x0740` (reset `0x1424`, writes honoured, §7), CAD never fires (§12), an RX-buffer read before RX-Done returns `(0, base)` because SRAM surviving a soft reset is what makes stale-buffer "decodes" look real (§13), `GetStatus` goes `0x2A → 0x32` only after the TCXO nudge (§11), DIO1 pulses at TxDone, and a frame is audible only to a node armed in RX on a matching freq/SF/BW/CR/LDRO/sync/IQ. `speed` compresses wall clock only: airtime is still computed, and TX still takes it |
 
 The bring-up sequence `open_radio` runs is the CH341/clone-proven one, and it
-is what an SPI board would receive too. It is also what `rr-sim` receives:
-`rr-radio`'s tests run the real `open_radio` and `tx_frame` against a simulated
+is what an SPI board would receive too. It is also what `rustmesh-sim` receives:
+`rustmesh-radio`'s tests run the real `open_radio` and `tx_frame` against a simulated
 chip and assert the chip ends up on the requested airframe and that the frame is
 what the far board's RX-Done-gated read gets back — so the sequence this document
 proves is pinned by a test, not just by bench logs. Several verified facts are
 board-specific (TCXO voltage code, RX-gain retention, the clone's
 unimplemented `GetVersion`, never gating on calibration) and may or may not
 apply to genuine silicon — treat a first SPI run as bring-up, and start with
-`rr-spike`-equivalent steps under `RR_SPI_TRACE=1`.
+`rspike`-equivalent steps under `RR_SPI_TRACE=1`.
 
 ---
 
@@ -99,7 +99,7 @@ apply to genuine silicon — treat a first SPI run as bring-up, and start with
 These rules came from hours of “nothing ever latches” debugging.
 
 1. **CS toggles per command.** The CH341 does not generate a usable
-   per-command CS. `rr-ch341::spi_frame` drives GPIO0 low, streams the packet,
+   per-command CS. `rustmesh-ch341::spi_frame` drives GPIO0 low, streams the packet,
    then high. The clone latches commands on the **rising** CS edge. A command
    without the toggle is a no-op.
 2. **Drain the IN echo.** The CH341 returns an IN packet for every EP2 OUT
@@ -119,13 +119,13 @@ These rules came from hours of “nothing ever latches” debugging.
    theory was really the missing CS toggle. Do not resurrect it.
 
 `RR_SPI_TRACE=1` prints every logical SPI frame (`spi out=… read=… in=…`)
-from `crates/rr-radio/src/lib.rs`; use it when comparing against openhop.
+from `crates/rustmesh-radio/src/lib.rs`; use it when comparing against openhop.
 
 ---
 
 ## 3. Opcode summary used by this stack
 
-From `crates/rr-sx1262/src/ops.rs` (datasheet/RadioLib/MeshCore verified):
+From `crates/rustmesh-sx1262/src/ops.rs` (datasheet/RadioLib/MeshCore verified):
 
 | Opcode | Command |
 |---|---|
@@ -442,9 +442,9 @@ C0                                # GetStatus
   exactly like one that went out and was not heard. RadioLib calls
   `setMode(RF_MODE_STANDBY)` before it configures TX; `tx_frame` now does the same
   (`standby_rc()` first, before any TX register), so no caller can send from the RX
-  dwell, and `rr-sim` refuses `SetTx` unless the modelled chip is in standby — which is
+  dwell, and `rustmesh-sim` refuses `SetTx` unless the modelled chip is in standby — which is
   what gives the rule a failing test
-  (`rr-radio::tests::a_transmit_from_the_rx_dwell_reaches_the_air_because_tx_frame_leaves_rx`).
+  (`rustmesh-radio::tests::a_transmit_from_the_rx_dwell_reaches_the_air_because_tx_frame_leaves_rx`).
   Re-assert the slot's frequency and `SetModulationParams`/`SetPacketParams` too, not
   just the mode: the engine's `tune_for_tx` does standby → freq → params on every
   transmit, because the RX gain errata (§13) already proved this chip drops register
@@ -510,7 +510,7 @@ FS (`status & 0x70 == 0x40`) with a zero IRQ. That is exactly what
   SF7/62.5: 32 symbols = 65.5 ms, minus a ~3 ms margin). MT(2)+MC(2)
   symbols ≈ 53 ms on this bench, so 2 symbols on the SF11 slot is the
   workable plan; 4 does not fit.
-- `rr-spike --cad-cost` prints the model per preset/symbol count and
+- `rspike --cad-cost` prints the model per preset/symbol count and
   `--cad-tcxo` isolates the TCXO-delay term; `RR_FREQ` moves a probe run
   off the primary channel.
 
@@ -543,7 +543,7 @@ probe did not:
   above).
 - **Banner and budget.** `cad::plan` prints
   `scan cad: symbols [2, 2] cycle 54 ms vs shortest preamble 66 ms — fits`
-  at startup. `rr-sim` reproduces the two CAD exits (working `0x00`,
+  at startup. `rustmesh-sim` reproduces the two CAD exits (working `0x00`,
   dead-end `0x01`) and treats an injected frame as CAD activity, so the
   scanner path is tested offline; `examples/config.cad-scan.toml` is the
   committed template.
@@ -569,7 +569,7 @@ and the daemon now does the same when `[relay] lbt = true`:
   `on_tx_done`.
 - Off by default; `config.cad-scan.toml` / `config.combined.toml` enable
   it. The decision half (`lbt_decide`) is pure and unit-tested, and
-  `rr-sim`'s `Medium::set_channel_busy` supplies a foreign-carrier busy
+  `rustmesh-sim`'s `Medium::set_channel_busy` supplies a foreign-carrier busy
   answer so the defer/force paths are tested without racing a sender.
 
 RX duty-cycle (`0x94`) exists but is not the slot-scan mechanism; use it
@@ -596,7 +596,7 @@ required RX payload length follows from them. Our RX keeps `payload_len 0xFF`
 Rules for this bench:
 
 - Never read the RX buffer unless `IRQ_RX_DONE` fired since the last TX
-  (`engine.rs` and `rr-cli listen` gate on it; that is why they reported
+  (`engine.rs` and `rmesh listen` gate on it; that is why they reported
   `rx=0` while the reference driver "heard" 20 frames).
 - Sanity-check every decode: the SNR must be plausible for the SF, and a
   byte-identical repeat of the previous frame is an artifact, not a mesh.
@@ -625,7 +625,7 @@ Rules for this bench:
 This is the only thing on the chip that answers *"how loud is the air with
 nothing addressed to me"* — `GetPacketStatus` (0x14) answers only about a frame
 that completed, and the register mirrors in the list above are stale. Measured on
-the bench with `rr-spike --noise 30`, after the noise slice had already landed
+the bench with `rspike --noise 30`, after the noise slice had already landed
 (the API refuses to publish a number nobody has measured on this chip):
 
 | chip state | raw byte | `−raw/2` | verdict |
@@ -638,7 +638,7 @@ Framing is the same as every other unaddressed read (§1.3-16): the `[11 00 00]`
 spacer and exactly `out + read + 1` IN bytes, data at `miso[2]`. It is a real
 opcode on this clone — the 2026-11-22 lesson that we have "assumed an opcode
 before" is why the driver returns the *raw byte* (`get_rssi_inst_raw`) and the
-plausibility gate is a separate function (`rr_sx1262::rssi_inst_plausible`,
+plausibility gate is a separate function (`rustmesh_sx1262::rssi_inst_plausible`,
 accepting −125 …= −20 dBm) rather than an `unwrap` on a hope.
 
 What the daemon does with it (`[relay]` scan, both modes): at most one read per
@@ -841,7 +841,7 @@ with `MAX_PATH_SIZE 64` as the ceiling.
 
 A repeater's copy is the received frame with **its own hash appended to the path
 and the count bumped**, from `Mesh::routeRecvPacket` ("append this node's hash to
-'path'", then `ACTION_RETRANSMIT_DELAYED`); `rr_meshcore::relay::
+'path'", then `ACTION_RETRANSMIT_DELAYED`); `rustmesh_meshcore::relay::
 forward_for_relay` mirrors it. Forwarding **verbatim** is not merely unfaithful:
 
 - the hash is the only thing that tells the next repeater we already repeated
@@ -914,7 +914,7 @@ Old SF11 parameters, still valid for any net configured that way:
 - Sync register `0x0740 = 14 24` (private sync byte `0x12`).
 - **LDRO ON** (RadioLib `ldroAuto = true`; 2^11 / 62.5k = 32.77 ms).
 - CRC on, explicit header, IQ standard.
-- Channel/secret and frame codec are separate; see `rr-meshcore` and PLAN
+- Channel/secret and frame codec are separate; see `rustmesh-meshcore` and PLAN
   §4. Never transmit relay traffic on a live MC net without a flood-loop
   guard; relay TX is intentionally disabled.
 
@@ -935,7 +935,7 @@ Old SF11 parameters, still valid for any net configured that way:
 
 ## 15. Diagnostic recipes
 
-### Presence probe (`rr-cli probe`, `rustrepeater devices --probe`)
+### Presence probe (`rmesh probe`, `rustrepeater devices --probe`)
 
 Three bring-up steps, no frequency: reset → GetStatus → SetDio3Tcxo + SetStandby(XTN)
 → GetStatus. The healthy fingerprint on this board is
@@ -955,24 +955,24 @@ daemon already holds — stop the daemon first.
 
 ```sh
 # 1. Full bring-up (must print 6x [PASS])
-cargo run -p rr-spike
+cargo run -p rustmesh-spike
 
 # 2. Raw SPI trace (logical bytes, before bit reversal)
-RR_SPI_TRACE=1 cargo run -q -p rr-cli -- listen --protocol meshcore \
+RR_SPI_TRACE=1 cargo run -q -p rustmesh-cli -- listen --protocol meshcore \
   --mc-secret 'dmb=<secret>' --seconds 10
 
 # 3. MeshCore RX
-cargo run -q -p rr-cli -- listen --protocol meshcore \
+cargo run -q -p rustmesh-cli -- listen --protocol meshcore \
   --mc-secret 'dmb=<secret>' --seconds 120
 # optional: --ldro on|off|auto --sync-word 0x1424 --preamble 16
 
 # 4. MeshCore TX (defaults now: MC private net)
-cargo run -q -p rr-cli -- mc-send --mc-secret 'dmb=<secret>' \
+cargo run -q -p rustmesh-cli -- mc-send --mc-secret 'dmb=<secret>' \
   --count 2 --gap-ms 800 "hello mesh"
 
 # 5. Meshtastic proof
-cargo run -q -p rr-cli -- send "hello mesh"
-cargo run -q -p rr-cli -- listen --seconds 30
+cargo run -q -p rustmesh-cli -- send "hello mesh"
+cargo run -q -p rustmesh-cli -- listen --seconds 30
 
 # 6. Pin a device if auto-scan is ambiguous
 ... --usb 3:3
@@ -1012,21 +1012,21 @@ Useful checks:
 
 ## 17. Source map / where to look
 
-- `crates/rr-ch341/src/` — CH341/libUSB transport (`spi.rs` CS framing,
+- `crates/rustmesh-ch341/src/` — CH341/libUSB transport (`spi.rs` CS framing,
   `gpio.rs`, `device.rs`). CS toggle lives here.
-- `crates/rr-sx1262/src/` — opcodes (`ops.rs`), driver (`radio.rs`):
+- `crates/rustmesh-sx1262/src/` — opcodes (`ops.rs`), driver (`radio.rs`):
   `set_sync_word`, `set_lora_params`, `set_packet_params`, `set_rx`,
   `set_rx_gain_boosted`, IRQ/buffer helpers.
-- `crates/rr-radio/src/lib.rs` — board layer: `open_radio` bring-up,
+- `crates/rustmesh-radio/src/lib.rs` — board layer: `open_radio` bring-up,
   `enter_rx`, `tx_frame`, `RR_SPI_TRACE`.
-- `crates/rr-cli/src/` — `send`, `listen`, `mc-send`, `ctl`.
-- `crates/rr-spike/src/main.rs` — lab probes; add new hardware learnings
+- `crates/rustmesh-cli/src/` — `send`, `listen`, `mc-send`, `ctl`.
+- `crates/rustmesh-spike/src/main.rs` — lab probes; add new hardware learnings
   here first, never in the daemon.
 - `tools/openhop-lab/` — openhop reference scripts (`oh_trace.py` logs
   every SPI byte). Never vendor GPL code; ideas only.
 - `PLAN.md` §1.3 and §4, `AGENTS.md` “Verified hardware facts” — short
   canonical summaries; this document is the long-form version.
 
-If you learn a new hardware fact, add a probe in `rr-spike`, update this
+If you learn a new hardware fact, add a probe in `rspike`, update this
 document, then `PLAN.md`/`AGENTS.md`. Keep the radio facts ahead of the
 protocol stories.

@@ -1,22 +1,30 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rr-ch341",
-    "crates/rr-spidev",
-    "crates/rr-sx1262",
-    "crates/rr-spike",
-    "crates/rr-core",
-    "crates/rr-meshtastic",
-    "crates/rr-meshcore",
-    "crates/rr-radio",
-    "crates/rr-sim",
+    "crates/rustmesh-ch341",
+    "crates/rustmesh-spidev",
+    "crates/rustmesh-sx1262",
+    "crates/rustmesh-spike",
+    "crates/rustmesh-airtime",
+    "crates/rustmesh-meshtastic",
+    "crates/rustmesh-meshcore",
+    "crates/rustmesh-radio",
+    "crates/rustmesh-sim",
     "crates/rr-daemon",
-    "crates/rr-cli",
+    "crates/rustmesh-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# The workspace default, which is what `rr-daemon` and the dashboard are under.
+# It is NOT the whole tree's licence: the reusable driver and codec crates each
+# declare `license = "MIT OR Apache-2.0"` in their own manifest instead of
+# inheriting this, because a permissive crate may not depend on a GPL one and the
+# dependency direction here is daemon -> protocols -> radio -> chip. A new crate
+# therefore starts GPL and has to say otherwise on purpose.
+# `docs/third-party-licenses.md` is the per-crate table; `LICENSE` is the GPL text,
+# `LICENSE-MIT` and `LICENSE-APACHE` the permissive ones.
 license = "GPL-3.0-or-later"
 # `repository` is deliberately unset: set it when this lands somewhere public.
 
@@ -38,14 +46,14 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # X25519 public key, and XEdDSA signs with that same scalar (identity.rs).
 curve25519-dalek = "4"
 
-rr-ch341 = { path = "crates/rr-ch341" }
-rr-spidev = { path = "crates/rr-spidev" }
-rr-sx1262 = { path = "crates/rr-sx1262" }
-rr-core = { path = "crates/rr-core" }
-rr-meshtastic = { path = "crates/rr-meshtastic" }
-rr-meshcore = { path = "crates/rr-meshcore" }
-rr-radio = { path = "crates/rr-radio" }
-rr-sim = { path = "crates/rr-sim" }
+rustmesh-ch341 = { path = "crates/rustmesh-ch341" }
+rustmesh-spidev = { path = "crates/rustmesh-spidev" }
+rustmesh-sx1262 = { path = "crates/rustmesh-sx1262" }
+rustmesh-airtime = { path = "crates/rustmesh-airtime" }
+rustmesh-meshtastic = { path = "crates/rustmesh-meshtastic" }
+rustmesh-meshcore = { path = "crates/rustmesh-meshcore" }
+rustmesh-radio = { path = "crates/rustmesh-radio" }
+rustmesh-sim = { path = "crates/rustmesh-sim" }
 
 [profile.release]
 lto = true

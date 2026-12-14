@@ -18,15 +18,20 @@ mod bridge;
 mod cad;
 mod config;
 mod coverage;
+mod dedup;
 mod engine;
 mod fabric;
+mod mc_links;
+mod mc_routes;
 mod mqtt;
 mod mqtt_proto;
+mod mt_presets;
 mod neighbours;
 mod nodeinfo;
 mod overhear;
 mod passwd;
 mod position;
+mod queue;
 mod replay;
 mod responder;
 mod restart;
@@ -91,7 +96,7 @@ fn main() -> Result<()> {
     let mut usb: Option<String> = None;
     let mut spi: Option<String> = None;
     // `devices` listing options (filters + presence probe).
-    let mut query = rr_radio::DeviceQuery::default();
+    let mut query = rustmesh_radio::DeviceQuery::default();
     let mut do_probe = false;
     // `--seconds N`: stop a `run`/`monitor` after N seconds, cooperatively.
     let mut run_for: Option<u64> = None;
@@ -390,11 +395,11 @@ fn apply_overrides(
         // Retuning only `[radio]` would silently retarget one radio of several,
         // which is worse than refusing: the run looks like it worked.
         anyhow::bail!(
-            "--usb/--spi select one radio and this config has [[radios]] — set              [radios.usb] per radio instead (`rr-cli devices` prints each port)"
+            "--usb/--spi select one radio and this config has [[radios]] — set              [radios.usb] per radio instead (`rmesh devices` prints each port)"
         );
     }
     if let Some(sel) = usb {
-        let m = rr_radio::parse_usb_selector(sel)?;
+        let m = rustmesh_radio::parse_usb_selector(sel)?;
         cfg.radio.backend = "ch341".into();
         cfg.radio.usb.port = m.port;
         cfg.radio.usb.serial = m.serial;
@@ -421,15 +426,15 @@ fn apply_overrides(
 
 /// What is plugged in, and the flag that selects each one.
 fn list_devices(
-    q: &rr_radio::DeviceQuery,
+    q: &rustmesh_radio::DeviceQuery,
     do_probe: bool,
     cfg: Option<&config::Config>,
 ) -> Result<()> {
     let want = (
-        q.vid.unwrap_or(rr_radio::DEFAULT_VID),
-        q.pid.unwrap_or(rr_radio::DEFAULT_PID),
+        q.vid.unwrap_or(rustmesh_radio::DEFAULT_VID),
+        q.pid.unwrap_or(rustmesh_radio::DEFAULT_PID),
     );
-    match rr_radio::discover(q) {
+    match rustmesh_radio::discover(q) {
         Err(e) => println!("CH341 enumeration failed: {e}"),
         Ok(devs) if devs.is_empty() => {
             println!(
@@ -477,7 +482,7 @@ fn list_devices(
                     println!("     flag:   --usb serial={s}");
                 }
                 if do_probe {
-                    print_probe("     probe", rr_radio::probe_adapter(d));
+                    print_probe("     probe", rustmesh_radio::probe_adapter(d));
                 }
             }
             let radios = devs.iter().filter(|d| (d.vid, d.pid) == want).count();
@@ -495,7 +500,7 @@ fn list_devices(
         }
     }
 
-    let spi = rr_spidev::list_spi_nodes();
+    let spi = rustmesh_spidev::list_spi_nodes();
     if spi.is_empty() {
         println!("\nno /dev/spidev* nodes (SPI backend unavailable on this host)");
     } else {
@@ -514,7 +519,7 @@ fn list_devices(
             }
         }
     }
-    let chips = rr_spidev::list_gpio_chips();
+    let chips = rustmesh_spidev::list_gpio_chips();
     if !chips.is_empty() {
         println!("gpiochips ({}):", chips.len());
         for c in &chips {
@@ -540,7 +545,7 @@ fn list_devices(
                     sub.radio.name,
                     sub.backend().name()
                 ),
-                rr_radio::probe_with(&sub.backend(), &spec.pins),
+                rustmesh_radio::probe_with(&sub.backend(), &spec.pins),
             );
         }
     }
@@ -550,7 +555,7 @@ fn list_devices(
 /// One presence-probe line: `label: radio alive — status … → …`. The failure
 /// case prints the whole anyhow chain, because "opening CH341" without the
 /// reason underneath it is not an actionable message.
-fn print_probe(label: &str, r: Result<rr_radio::ProbeReport>) {
+fn print_probe(label: &str, r: Result<rustmesh_radio::ProbeReport>) {
     match r {
         Ok(rep) => println!("{label}: {rep}"),
         Err(e) => println!("{label}: failed — {e:#}"),

@@ -223,7 +223,7 @@ mod tests {
         e.hops = Some(5);
         e.hop_start = Some(7);
         e.raw = Some(vec![0xa5; 42]);
-        e.decoded_payload = Some(rr_meshtastic::crypto::data_packet(1, b"ping"));
+        e.decoded_payload = Some(rustmesh_meshtastic::crypto::data_packet(1, b"ping"));
         e
     }
 

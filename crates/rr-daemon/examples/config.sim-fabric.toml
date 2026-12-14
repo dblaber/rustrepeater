@@ -1,13 +1,13 @@
-# THE SAME FABRIC WITH NO RADIO HARDWARE — `backend = "sim"` (`rr-sim`).
+# THE SAME FABRIC WITH NO RADIO HARDWARE — `backend = "sim"` (`rustmesh-sim`).
 #
 # Two simulated SX1262 boards on one shared in-process air medium, so the
 # Phase-3 fabric — hear on radio A, decide in the bridge, shift on radio B —
 # runs end to end on a host with zero radios attached:
 #
 #   cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml
-#   cargo run -p rr-cli -- ctl --port 7792 status          # radio "up"
-#   cargo run -p rr-cli -- ctl --port 7793 status          # radio "down"
-#   cargo run -p rr-cli -- ctl --port 7792 send "hello"    # heard by "down"
+#   cargo run -p rustmesh-cli -- ctl --port 7792 status          # radio "up"
+#   cargo run -p rustmesh-cli -- ctl --port 7793 status          # radio "down"
+#   cargo run -p rustmesh-cli -- ctl --port 7792 send "hello"    # heard by "down"
 #
 # A frame transmitted by "up" is only heard by "down" if "down" is sitting in RX
 # on a matching airframe, which is why both slots below deliberately share one

@@ -610,7 +610,7 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
         if let Some(r) = d.role.as_deref() {
             // Same list as `[relay] role` and `Config::validate`, so a picker's
             // value cannot be a 400 here and a startup failure there.
-            if rr_meshtastic::role::Role::parse(r).is_none() {
+            if rustmesh_meshtastic::role::Role::parse(r).is_none() {
                 return Some(format!(
                     "slot {:?}: role must be one of {} (omit it for [relay] role)",
                     d.name,
@@ -712,7 +712,10 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
 /// there is nothing true to say: a MeshCore slot (MeshCore has no roles), and a
 /// Meshtastic slot that names none while `[relay] role` is unknown because no
 /// file could be read.
-fn role_row(s: &Slot, plan_role: Option<rr_meshtastic::role::Role>) -> Option<(String, bool)> {
+fn role_row(
+    s: &Slot,
+    plan_role: Option<rustmesh_meshtastic::role::Role>,
+) -> Option<(String, bool)> {
     if s.protocol == "meshcore" {
         return None;
     }
@@ -721,7 +724,7 @@ fn role_row(s: &Slot, plan_role: Option<rr_meshtastic::role::Role>) -> Option<(S
         // The slot names its own: the plan's fallback cannot change it, so the
         // file is not needed to state it.
         (Some(name), None) => {
-            rr_meshtastic::role::Role::parse(name).map(|r| (r.name().to_string(), true))
+            rustmesh_meshtastic::role::Role::parse(name).map(|r| (r.name().to_string(), true))
         }
         (None, Some(fallback)) => Some((fallback.name().to_string(), false)),
         (None, None) => None,
@@ -958,7 +961,7 @@ pub(crate) fn canonicalise(drafts: &mut [SlotDraft]) {
             *l = l.to_ascii_lowercase();
         }
         if let Some(r) = d.role.as_deref() {
-            if let Some(parsed) = rr_meshtastic::role::Role::parse(r) {
+            if let Some(parsed) = rustmesh_meshtastic::role::Role::parse(r) {
                 d.role = Some(parsed.name().to_string());
             }
         }

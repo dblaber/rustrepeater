@@ -1,5 +1,5 @@
-# LAB PROFILE — backend = "sim" (rr-sim). This run opens NO radio and puts
-# NOTHING on air: rr-sim is an in-process simulated SX1262 on a named in-process
+# LAB PROFILE — backend = "sim" (rustmesh-sim). This run opens NO radio and puts
+# NOTHING on air: rustmesh-sim is an in-process simulated SX1262 on a named in-process
 # medium, selected only by naming it here, and the run banner says SIMULATED. It
 # exists so the dashboard, the websocket streams and the HTTP API can be driven
 # with no hardware attached, and it is what `docker compose --profile sim` runs.
@@ -57,7 +57,7 @@ rx_timeout_s = 10
 
 # The MeshCore identity broadcast, on. In this profile it costs nothing and shows
 # something real: the advert is signed, scheduled, counted and put on the
-# *simulated* medium (rr-sim emits no RF), so the dashboard's identity card, the
+# *simulated* medium (rustmesh-sim emits no RF), so the dashboard's identity card, the
 # `mc advert` log line and `[state]`'s monotonic `last_ts` are all exercised with
 # no antenna. It creates its seed file at 0600 on first run.
 [mc_advertise]

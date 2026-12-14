@@ -9,7 +9,7 @@
 //! when it cannot. The three rules this file is written around:
 //!
 //! * **A name we did not earn is not printed.** Port and field names come from
-//!   the firmware tables in [`rr_meshtastic::ports`], cited there line by line;
+//!   the firmware tables in [`rustmesh_meshtastic::ports`], cited there line by line;
 //!   anything outside them is shown as the number it is.
 //! * **An unreadable frame gets a reason, not a blank.** "Encrypted with the
 //!   PSK of channel hash `0x08`, which no armed channel holds" is actionable;
@@ -25,14 +25,14 @@
 //! for a frame that opened to nothing.
 
 use crate::server::SnoopEntry;
-use rr_meshtastic::ports::{self, Decoded, Msg, Value as Pv};
+use rustmesh_meshtastic::ports::{self, Decoded, Msg, Value as Pv};
 use serde_json::{json, Value};
 
 /// Interpret one snoop row.
 ///
 /// `plain` is the bytes an armed channel opened the frame to — for a Meshtastic
 /// frame that is `Data`, exactly what the engine stored when it decoded the
-/// payload ([`rr_meshtastic::ports::decode`]'s contract). `None` for a frame
+/// payload ([`rustmesh_meshtastic::ports::decode`]'s contract). `None` for a frame
 /// that never opened, which is the case `reason` exists for.
 pub fn view(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     match e.protocol.as_str() {
@@ -140,7 +140,7 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
 
     // The request fields come from the same opened `Data` the port decoder read,
     // so one decode serves both the summary and the `request` block below.
-    let req = plain.and_then(rr_meshtastic::crypto::data_request);
+    let req = plain.and_then(rustmesh_meshtastic::crypto::data_request);
 
     // --- the summary: one line that says what this frame is -----------------
     let port_name = portnum.map(ports::portnum);
@@ -887,15 +887,15 @@ mod tests {
             .expect("the fixture has an mt frame")
             .to_string();
         let frame = decode_hex(&line).expect("a hex frame");
-        let h = rr_meshtastic::RadioHeader::decode(&frame).expect("a 16-byte header");
-        let mut plain = frame[rr_meshtastic::HEADER_LEN..].to_vec();
-        rr_meshtastic::crypto::aes_ctr(
+        let h = rustmesh_meshtastic::RadioHeader::decode(&frame).expect("a 16-byte header");
+        let mut plain = frame[rustmesh_meshtastic::HEADER_LEN..].to_vec();
+        rustmesh_meshtastic::crypto::aes_ctr(
             &psk,
-            &rr_meshtastic::crypto::nonce(h.from, h.id),
+            &rustmesh_meshtastic::crypto::nonce(h.from, h.id),
             &mut plain,
         );
         let (portnum, payload) =
-            rr_meshtastic::crypto::data_decode(&plain).expect("the fixture frame decrypts");
+            rustmesh_meshtastic::crypto::data_decode(&plain).expect("the fixture frame decrypts");
 
         // The row exactly as `handle_rx` fills it, from the header just read.
         let mut e = SnoopEntry::new("meshtastic", "longfast", frame.len());
@@ -941,8 +941,8 @@ mod tests {
             .expect("the fixture has an mc frame")
             .to_string();
         let frame = decode_hex(&line).expect("a hex frame");
-        let f = rr_meshcore::Frame::parse(&frame).expect("a real MeshCore frame");
-        let adv = rr_meshcore::relay::parse_advert(f.payload).expect("a real advert");
+        let f = rustmesh_meshcore::Frame::parse(&frame).expect("a real MeshCore frame");
+        let adv = rustmesh_meshcore::relay::parse_advert(f.payload).expect("a real advert");
         let mut e = SnoopEntry::new("meshcore", "meshcore-us", frame.len());
         e.route = Some(if f.is_flood() { "flood" } else { "direct" }.into());
         e.hops = Some(f.path_hops() as u8);
@@ -994,7 +994,7 @@ mod tests {
             .expect("the fixture has a stamped copy")
             .to_string();
         let frame = decode_hex(&line).expect("a hex frame");
-        let f = rr_meshcore::Frame::parse(&frame).expect("a real MeshCore frame");
+        let f = rustmesh_meshcore::Frame::parse(&frame).expect("a real MeshCore frame");
         let mut e = SnoopEntry::new("meshcore", "meshcore-us", frame.len());
         e.route = Some("flood".into());
         e.hops = Some(f.path_hops() as u8);

@@ -7,8 +7,10 @@
 #   3. a secret that must never end up in an image layer.
 #
 # What the build DOES need: Cargo.toml, Cargo.lock, every crates/**/Cargo.toml,
-# crates/**/src, crates/rr-daemon/build.rs, and the `ui/dist` the `ui` stage
-# builds inside the image.
+# crates/**/src, crates/rr-daemon/build.rs, tools/build-bins.sh (the builder
+# stage runs it), and the `ui/dist` the `ui` stage builds inside the image.
+# That is why `tools/` is NOT excluded here even though no Rust build reads it:
+# excluding the directory would take the one script the build executes with it.
 
 # --- 1. build artifacts -------------------------------------------------------
 target/
@@ -50,7 +52,6 @@ Dockerfile
 Dockerfile.*
 docker-compose*.yml
 docs/
-tools/
 assets/
 .tavily/
 AGENTS.md

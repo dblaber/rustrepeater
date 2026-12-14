@@ -16,7 +16,8 @@ pub struct StateFile {
     /// shape: one row per hearing, no names. Still written and still read,
     /// because a file from an older daemon has only this, and a newer daemon
     /// reading it must not lose who it had heard. The merged rows, with the names
-    /// and hardware each node announced, are in [`StoreState::nodes`].
+    /// and hardware each node announced, are the `nodes` rows of
+    /// [`crate::neighbours::Store`], which is `flatten`ed into this file.
     #[serde(default)]
     pub neighbours: Vec<crate::neighbours::Neighbour>,
     /// The same table's merged rows, plus the relay-byte table. `flatten`ed, so

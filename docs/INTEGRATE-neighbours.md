@@ -7,7 +7,7 @@ store's contract, what is **already wired**, what is **left**, and the semantics
 caller must not break. Written against the tree on 2026-11-29; line numbers move,
 so each anchor is quoted too.
 
-Scope of the store work: `neighbours.rs`, `crates/rr-cli/src/ctl.rs`, and this
+Scope of the store work: `neighbours.rs`, `crates/rustmesh-cli/src/ctl.rs`, and this
 document. The wiring in `server.rs`/`web.rs`/`engine.rs`/`state.rs` landed
 alongside it (another session) and is described here as it now stands.
 
@@ -40,7 +40,7 @@ document's checklist.**
 | `server.rs` | `"nodes"`: `direct_only` (bool **or** string, via `Direct::from_query`), `n`, then `name_packet`/`last_packet` per row, plus `relays[]` | One verb, extended rather than duplicated. |
 | `web.rs` | `NodesQ { n, direct_only }`, 400 on an unparseable filter | `GET /api/nodes?direct_only=1\|ever\|0`. |
 | `web/openapi.rs` | `Neighbour` (with `short_name`, `name_packet`, …), `Relay`, `Candidate` | The contract, checked against `ROUTES` by a test. |
-| `rr-cli` | `ctl nodes --table` | Column view; every field is read out of the reply, so it printed `short_name`/`via` the day the daemon answered them and `-` before. |
+| `rmesh` | `ctl nodes --table` | Column view; every field is read out of the reply, so it printed `short_name`/`via` the day the daemon answered them and `-` before. |
 
 Verified by `timeout 900 cargo test -q -p rr-daemon --bin rustrepeater neighbours`
 (21 tests) and the whole binary's suite.
@@ -74,7 +74,7 @@ a file written before it existed loads):
 | `name_seq` | Snoop cursor of the packet the name came from. |
 | `last_seq` | Snoop cursor of the last frame heard *from* this node. |
 | `direct_heard` / `relayed_heard` / `hops_unknown_heard` | The split of `heard`. For hearings this store counted, `heard == direct + relayed + unknown`; a row restored from a file that predates the split keeps `heard` with the split at zero. |
-| `hw_model`, `mt_role` | `User.hw_model` / `User.role`, as published. Spell `mt_role` with `rr_meshtastic::nodeinfo::role_name`. |
+| `hw_model`, `mt_role` | `User.hw_model` / `User.role`, as published. Spell `mt_role` with `rustmesh_meshtastic::nodeinfo::role_name`. |
 | `via` | Relay/path bytes seen in front of this node's frames, order first seen, raw `u8`. |
 | `snr_last4` | The **last** frame's SNR (dB × 4) — the contract's `snr`, where `Neighbour::snr4` is `best_snr`. A failed `GetPacketStatus` moves neither. |
 | `advert_ts` | Newest MeshCore advert timestamp seen (peers drop a re-advert that is not strictly newer — fact 23). |
@@ -254,7 +254,7 @@ Fixtures are captured air, not invented bytes: `CAPTURED_ADVERT` (`11 00 b4 …`
    `cargo clippy --workspace --all-targets` does not flag them (`needless_update`
    does not fire on those structs), so the note here was wrong about the lint, and
    an unnecessary-but-harmless literal in a test is not worth touching a file for.
-4. **Already true.** `rr-cli ctl nodes --table` reads fields out of the reply, so
+4. **Already true.** `rmesh ctl nodes --table` reads fields out of the reply, so
    `hops`, `direct_seen` and `via` reached the table with no change — and an
    unreadable hop pair prints `?`, not `0`, because "we could not read it" is not
    "it was direct".

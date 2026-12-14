@@ -4,10 +4,10 @@
 # socket (`[server] port` is the base: radio "up" gets 7790, "down" 7791) and
 # its own state file (`path` gains `-<radio>`).
 #
-# Pin every radio by USB port — `rr-cli devices` prints them, and bus/address
+# Pin every radio by USB port — `rmesh devices` prints them, and bus/address
 # move on every replug while the port path does not:
 #
-#   cargo run -p rr-cli -- devices --probe
+#   cargo run -p rustmesh-cli -- devices --probe
 
 [device]
 name = "rustrepeater-fabric"

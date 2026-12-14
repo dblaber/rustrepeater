@@ -23,7 +23,8 @@ directory; none of them is vendored — ideas only, and the licences are listed 
 
 ### 1.1 YayRF (yaymesh-firmware) — the protocol brain, reusable almost as-is
 
-A `no_std`/`no_alloc` workspace built around a hardware-agnostic event engine:
+A `no_std`/`no_alloc` workspace built around a hardware-agnostic event engine
+(paths below are inside *that* workspace, not this one):
 
 - `crates/yayrf-core/src/engine.rs` — `Engine` state machine. Input `Event`
   (`RxPacket{bytes,rssi,snr_x4}`, `TxDone{airtime_ms}`, `TxBusy{bytes}`,
@@ -100,7 +101,7 @@ SX1262 directly**. Sold explicitly for `meshtasticd` *and* `pyMC_Repeater`
 class: CH341/MeshStick, RPi-native SPI hats (RAK etc. via SPI), plus (later) any
 ESP32 running a **KISS modem** firmware over serial.
 
-#### Verified on real hardware (rr-spike, amd64 dev host, 2026-11)
+#### Verified on real hardware (rspike, amd64 dev host, 2026-11)
 
 Full bring-up passing on this host: reset, TCXO, FIFO round-trip, **TX
 one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
@@ -148,14 +149,14 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
      SF11/255B). meshtasticd writes SF byte 11 for LongFast and is heard
      mesh-side. Keep `sf_bias = 0`. BW byte map standard (0x04=125k,
      0x05=250k, 0x06=500k).
-14. Channel crypto is byte-exact cross-validated: rr-core AES-128/256-CTR +
+14. Channel crypto is byte-exact cross-validated: rustmesh-meshtastic AES-128/256-CTR +
     XOR channel hash + `Data` protobuf match Node.js `createCipheriv`
     (gateway-side impls, per corruptedmesh/meshmonitor reference) on live
     frames — "no gateway heard my TX" is range, not crypto. Monitor
     decrypts configured channels on RX.
  15. **meshtasticd USB wire trace = ground truth** (an LD_PRELOAD shim that
     logs libusb transfers, `usbtrace.so`; traces named `md_*.txt`; replayed
-    byte-exactly by `rr-spike --replay`, which produced the first-ever
+    byte-exactly by `rspike --replay`, which produced the first-ever
     rustrepeater TX heard: 3 direct gateway receptions of !f00d1a2b):
     - **CS is GPIO0 and RadioLib toggles it around EVERY command packet**
       (`ab 87 6f 20` = CS high, `ab 86 6f 20` = CS low; the command is
@@ -164,7 +165,7 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
       "phantom command" / "LSB glitch" symptoms trace back to this.
     - **The CH341 returns an IN echo for EVERY EP2 OUT packet** (len-in =
       len-out). Any unread echo stalls the bridge; drain it (even after
-      0xAB UIO writes). `rr-ch341::raw_out/raw_xfer` implement this.
+      0xAB UIO writes). `rustmesh-ch341::raw_out/raw_xfer` implement this.
     - **RXEN (GPIO1) is driven LOW during TX** (RadioLib pair `ab 85/84`),
       high in RX idle — it is the FEM RX-enable, not "hold high".
     - RadioLib writes PA `[04 07 00 01]` + ramp `0x04` verbatim (clone
@@ -178,14 +179,14 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
       (byte 0x12), so slots must re-assert it on retune. The length must be
       re-issued with the real frame size before *every* WriteBuf; 0xFF is
       for RX only.
-    - The native stack (rr-sx1262 + rr-daemon), rebuilt on this ground
+    - The native stack (rustmesh-sx1262 + rr-daemon), rebuilt on this ground
       truth (CS toggle, drain, 6-byte PktP + per-frame length, RadioLib
       bring-up/TX ordering incl. the unknown 0x00/0x07/0x11/0x88/0x89/0x93
       commands and reg writes 0x0740/0x0736/0x08E7/0x0889), is now heard
       mesh-side too: 6 direct receptions across 3 gateways, 2026-11-22.
     - Clone-only bring-up extras worth copying: reg 0x0704/0x0736/0x08D8/
       0x08E7 writes, opcodes 0x93/0x88/0x89/0x11 with their payloads; see
-      the trace decode in commit history / `rr-spike --replay`.
+      the trace decode in commit history / `rspike --replay`.
  12. **"Bench hears zero" — RESOLVED 2026-11-22**: RX now works
     end-to-end. Monitor decodes live LongFast frames (nodeinfo/position,
     SNR matches gateway DB to 0.25 dB); tx-test on the private dmb
@@ -258,7 +259,7 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     `scan cad: symbols [2, 2] cycle 54 ms … fits`; two dmb texts
     (`--ch-index 5`, ch hash `0x78`) decoded as
     `dec portnum=1 "cad scan alpha"` / `"cad scan beta"`, each heard
-    2–3 times including hop-decremented repeater copies. `rr-sim`
+    2–3 times including hop-decremented repeater copies. `rustmesh-sim`
     now models CAD: exit `0x00` latches CADDone/CadDetected and
     returns to standby; `CAD_RX` (`0x01`) enters RX and never delivers
     a frame; an injected frame or a peer mid-TX is detected. The
@@ -278,7 +279,7 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
     the episode like `on_tx_done`. Off by default so an existing
     deployment's air behaviour does not change silently; enabled in
     `examples/config.cad-scan.toml` and `config.combined.toml`.
-    `rr-sim` gained a foreign-carrier hook (`Medium::set_channel_busy`)
+    `rustmesh-sim` gained a foreign-carrier hook (`Medium::set_channel_busy`)
     so the defer and force paths are tested without racing a real
     transmitter, and `lbt_decide` is a pure function with the yayrf
     retry/force semantics pinned by tests.
@@ -291,7 +292,7 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
      clock, and the two need not agree: under `[radio.sim] speed` the
      compression applies to the chip's timers and not to `Instant`, so a board
      armed for 10 s was deaf 19 seconds of every 20 — which is how a second
-     simulated board came to report `rx = 0` in a fabric test that `rr-sim`'s own
+     simulated board came to report `rx = 0` in a fabric test that `rustmesh-sim`'s own
      two-board test passed. On hardware the same gap is every *unrequested* exit
      from RX: an expired timer, a mode that never took, a standby after a failed
      read. Fact 32's rule generalises — a mode is something you read, not
@@ -305,12 +306,12 @@ one-shot TxDone**, RX entry. Hard-won facts (all baked into the crates):
      *failed* read falls back to the clock rather than counting as evidence.
      Re-arming goes `standby_rc()` first, the fact-32 mode rule. The
      elapsed-window test stays: it is also the periodic refresh of the RX gain
-     boost every standby drops (§1.3-8). `rr-sim` expires an armed window for
+     boost every standby drops (§1.3-8). `rustmesh-sim` expires an armed window for
      real and answers `is_rx_mode` false afterwards, which is what makes the rule
      testable offline (`a_radio_that_left_rx_is_armed_again`).
 
  38. **`GetRssiInst` (`0x15`) works, and its answer is only a level in RX**
-     (2026-11-29; = AGENTS.md fact 43). `rr-spike --noise 30`: 30/30 in-RX reads
+     (2026-11-29; = AGENTS.md fact 43). `rspike --noise 30`: 30/30 in-RX reads
      plausible (raw `0xac`–`0xb0` = −86…−88 dBm on idle 906.875 MHz air), and the
      three reads taken after the chip had left RX answered raw `0xff` (−127 dBm),
      which the gate rejects. So the opcode exists on this clone, and the failure
@@ -387,10 +388,10 @@ web (axum: REST + WS + static SPA)      cli (local)      mqtt (later)
 
 | crate | role |
 |---|---|
-| `rr-core` | glue: fabric, bridge policy, shared dedup, metrics structs |
-| `rr-radio-sx1262` | re-export/vendor `yayrf-sx1262` w/ Linux HAL adapters |
-| `rr-ch341` *(built)* | libusb CH341 SPI+GPIO; adapter discovery + selectors by bus/addr, USB port path or serial |
-| `rr-spidev` *(built, UNTESTED)* | `/dev/spidevX.Y` + `/dev/gpiochipN` backend for SBC SPI hats |
+| `rustmesh-airtime` | LoRa airtime/symbol-time math and the duty budget (was `rr-core`, whose `dedup.rs`/`queue.rs` moved into `rr-daemon` when the tree was split by licence — see `docs/third-party-licenses.md`) |
+| `rustmesh-radio-sx1262` | re-export/vendor `yayrf-sx1262` w/ Linux HAL adapters |
+| `rustmesh-ch341` *(built)* | libusb CH341 SPI+GPIO; adapter discovery + selectors by bus/addr, USB port path or serial |
+| `rustmesh-spidev` *(built, UNTESTED)* | `/dev/spidevX.Y` + `/dev/gpiochipN` backend for SBC SPI hats |
 | `rr-backend-kiss` | KISS serial modem (stretch) |
 | `rr-daemon` | tokio supervisor, config, web (axum+ws), cli |
 | `rr-web` | SPA (leptos or react, TBD) |
@@ -458,7 +459,8 @@ for the UI (openhop pattern).
   concurrent-open test (USB bandwidth: SPI polled-over-USB, keep ≤~1 MHz equiv.).
 
 **Phase 1 — single MeshToad, single Meshtastic slot** *(in progress 2026-11-22)*
-- Clean-room `rr-core` (header codec, dedup, TX queue, airtime/duty budget) +
+- Clean-room `rr-core` (header codec, dedup, TX queue, airtime/duty budget — that crate is
+  since split: `rustmesh-airtime` + `rr-daemon`'s `dedup.rs`/`queue.rs`) +
   `rr-daemon` (config, bring-up, run/monitor/tx-test, systemd unit example).
   TX verified on hardware (TxDone); RX path parity-checked against openhop but
   not yet verified live — bench hears zero traffic (see §1.3-11).
@@ -475,10 +477,10 @@ for the UI (openhop pattern).
   relays, seen-ring, loop-detect, regions), PSK config, yayrf CLI over
   local socket (LANDED: companion socket `server.rs` — `[server] port`,
   newline-JSON status/packets/send, TX executed between dwells by the
-  engine; `rr-cli ctl` client), state persist (LANDED: rr-core SeenCache
+  engine; `rmesh ctl` client), state persist (LANDED: the SeenCache in `dedup.rs`
   snapshot/restore + `state.rs` atomic JSON flush at the 30 s tick,
   restore at start; `[state] path`). RX-side relay helpers LANDED:
-  `rr-meshcore::relay` SeenRing packet-hash dedup wired into the MC RX
+  `rustmesh-meshcore::relay` SeenRing packet-hash dedup wired into the MC RX
   branch (`mc_dup`, upstream `_tables->wasSeen` parity) + advert
   name/type/lat/lon logging; MC relay TX stays disabled.
   Use `yayrf-sim` as regression harness (inject→expect).
@@ -494,8 +496,8 @@ for the UI (openhop pattern).
   USA preset list (api.meshcore.nz) says 910.525 MHz SF7/62.5k/CR5 — the
   local net runs **SF11** at that frequency (a deliberate user/net setting,
   not the shipped preset).
-  RX path + unit tests landed (`rr-meshcore`, engine `mc` lines,
-  `rr-cli listen --protocol meshcore`); on-air MC validation is now
+  RX path + unit tests landed (`rustmesh-meshcore`, engine `mc` lines,
+  `rmesh listen --protocol meshcore`); on-air MC validation is now
   bidirectional (2026-11-24): local net is **SF11/62.5 LDRO-ON**
   (RadioLib `ldroAuto`, 32.8 ms symbols), sync **0x1424**, preamble 16.
   The earlier "LDRO-off" / "sync 0x3444" readings were stale artifacts
@@ -522,26 +524,26 @@ for the UI (openhop pattern).
   were simply a quiet net. The "openhop decoded MC at SF7" note is retracted
   for a different reason: those were stale RX-buffer reads of our own
   transmissions (stale RX-buffer reads, `docs/low-level-radio.md` §13), not RF.
-  2e Device selection + SPI backend LANDED (2026-11-24): `rr-cli devices` /
+  2e Device selection + SPI backend LANDED (2026-11-24): `rmesh devices` /
   `rustrepeater devices` list every CH341 with the selector that picks it;
   `--usb bus:addr|port=<path>|serial=<s>` (CLI) and `[radio.usb]
   bus/address/port/serial` (daemon, also overridable with `--usb`) make two
   attached radios unambiguous — ambiguous or unmatched opens now print the
-  adapter list instead of "ambiguous". `rr-spike --usb <sel>` targets one
-  board. New `rr-spidev` crate implements `LoraBus` over `/dev/spidevX.Y` +
+  adapter list instead of "ambiguous". `rspike --usb <sel>` targets one
+  board. New `rustmesh-spidev` crate implements `LoraBus` over `/dev/spidevX.Y` +
   `/dev/gpiochipN` and is selectable via `[radio] backend = "spidev"`
   (+ `--spi`), but **has never clocked a byte**: there is no SPI hardware on
   this bench, so it ships marked untested and refuses to guess reset/busy/irq
   lines.
-  2f Detection/probe LANDED (2026-11-24): `rr-cli devices` /
+  2f Detection/probe LANDED (2026-11-24): `rmesh devices` /
   `rustrepeater devices` filter by id (`--vid/--pid`, default `1a86:5512`), can
   scan **every** USB device with the WCH ids annotated (`--all-usb`), and
-  `--probe` (alias `rr-cli probe`) resets each radio to check it answers —
+  `--probe` (alias `rmesh probe`) resets each radio to check it answers —
   `0x2a (STBY_RC) → 0x32 (STBY_XOSC)` on this board, `0x00/0xff` = MISO stuck,
   unchanged = TCXO unpowered. SPI is visible too: `/dev/spidev*` nodes and
   `/dev/gpiochip*` are listed with a sysfs hint and whether we may open them,
   and `--spi <node> --pins …` probes a hat (still unverified: no SPI hardware).
-  2d Test surface + docs LANDED (2026-11-24): `rr-cli` is symmetric per
+  2d Test surface + docs LANDED (2026-11-24): `rmesh` is symmetric per
   airframe (`mt-send`/`mc-send`, `mt-listen`/`mc-listen`, preset-driven by
   `args::Proto`, `--mc-secret` accepts several channels), README.md
   documents usage, `docs/low-level-radio.md` is the long-form radio
@@ -561,7 +563,7 @@ for the UI (openhop pattern).
   relay copies deduped), and they exposed a parser bug: we read the advert
   payload flags-first, but MeshCore puts `pub_key(32) | timestamp(4) |
   signature(64)` in front of the advert data, so name, position and node id all
-  came back empty (`rr-meshcore::relay::parse_advert` now follows
+  came back empty (`rustmesh-meshcore::relay::parse_advert` now follows
   `Mesh::createAdvert`, node id = public-key prefix as in `Identity::copyHashTo`,
   AGENTS fact 19). Locked in by `relay::build_advert` plus a new replay
   expectation (`expect dd51ed`); the committed fixture now carries a real advert.
@@ -607,7 +609,7 @@ for the UI (openhop pattern).
   gate drops it — our bench has no such gate, which is exactly why it prints
   `mc dup` instead. 45 MT + 7 MC frames banked, replayed clean.
   **MeshCore verified bidirectionally with a real client 2026-11-25 10:28Z**
-  (one CH341, `rr-cli mc-listen` then `rr-cli mc-send`, 910.525 MHz SF7/62.5
+  (one CH341, `rmesh mc-listen` then `rmesh mc-send`, 910.525 MHz SF7/62.5
   LDRO-off sync `0x1424`): their node's `dmb` group text decoded `mac=ok` at
   RSSI −20 dBm / SNR +12.0 dB, with two `hops=1` copies one byte longer arriving
   behind it (fact 20 again, live), and the phone then displayed our
@@ -616,7 +618,7 @@ for the UI (openhop pattern).
   earlier exchanges look one-sided: the peer node had been left on 915 MHz by a
   previous test — see AGENTS fact 21, check the peer's preset first.
   **Meshtastic TX is now confirmed by firmware, not just by our own decoder**
-  (2026-11-25 10:45Z, `rr-cli mt-send --channel dmb --psk <dmb> "ping"`, node
+  (2026-11-25 10:45Z, `rmesh mt-send --channel dmb --psk <dmb> "ping"`, node
   `f00d1a2b`, channel hash `0x78`, 906.875 MHz SF11/250): the channel's bot
   `40893fb6` answered and our echo listener decoded the reply — `@!f00d1a2b
   PONG [RF] SNR:12.5 RSSI:-55` — addressed to our node id, with the SNR/RSSI the
@@ -628,7 +630,7 @@ for the UI (openhop pattern).
   cross-validation, now endorsed by firmware).
   **Remaining Phase 2:** a first run of the spidev backend on real SPI hardware,
   and a cross-check against upstream `yayrf-sim` if those repos come back into
-  `references/` — tonight's `rr-sim` (Phase 3) covers the inject→expect role
+  `references/` — tonight's `rustmesh-sim` (Phase 3) covers the inject→expect role
   meanwhile. Done since: `flood_would_loop`, which had been armed on air but had
   never had to fire, is now exercised against a *real* repeater's copy
   (`the_flood_loop_guard_fires_on_a_real_repeater_copy`): that capture proves
@@ -701,7 +703,7 @@ under it started 2026-11-24)*
 > scanning multiple presets** — Meshtastic LongFast, MeshCore SF7, MeshCore SF11,
 > whatever else the operator arms — time-sliced by the scan loop. Two physical
 > radios is a *nice to have*: the fabric (`[[radios]]` + bridge) stays in the tree,
-> tested offline and on `rr-sim`, and nothing more is scheduled against it. That
+> tested offline and on `rustmesh-sim`, and nothing more is scheduled against it. That
 > removes the last hardware dependency from the roadmap. What "Phase 3 done" means
 > now is single-radio multi-preset quality: RX coverage across slots, duty honesty
 > per slot, and the identity/relay features working together on one air-busy slot
@@ -737,8 +739,8 @@ under it started 2026-11-24)*
   cases, shift queuing) and a live two-radio run with the second adapter absent
   (healthy radio scans, missing radio reports at once, `ctl status` names its
   radio).
-- 3b `rr-sim` LANDED (same day): the bench has one CH341, so the second board was
-  the blocker for everything above the transport. `rr-sim` is a `LoraBus` whose
+- 3b `rustmesh-sim` LANDED (same day): the bench has one CH341, so the second board was
+  the blocker for everything above the transport. `rustmesh-sim` is a `LoraBus` whose
   far end is another simulated SX1262 on a named **medium**; boards that name one
   medium share one in-process air. It keeps the rules the fabric is tested
   against — audible only to a node armed in RX with matching
@@ -749,7 +751,7 @@ under it started 2026-11-24)*
   `speed` compresses wall-clock only, never the airtime math. It is selected
   **only** by `backend = "sim"` in config (`[radio.sim]` / `[[radios.sim]]`:
   `medium`/`node`/`speed`), never auto-detected and never a fallback, and the run
-  banner says `SIMULATED`. Verified: 11 sim tests + 3 rr-radio tests (the proven
+  banner says `SIMULATED`. Verified: 11 sim tests + 3 rustmesh-radio tests (the proven
   `open_radio` bring-up leaves the chip on the requested airframe; a `tx_frame`
   is what the far board's RX-Done-gated read gets back), and **the fabric end to
   end**: two simulated boards on one medium running the real `start_stop` (two
@@ -814,12 +816,12 @@ under it started 2026-11-24)*
     A peer's advert copy is not caught in the 2-slot window because it can land on
     the other dwell (~2.8 s after TX in the single-slot run) — silence remains no
     evidence (fact 21); the phone confirms the relay legs.
-  - **(d) `rr-spidev` on real hardware — BACKLOG** (no SBC hat on the bench; an
+  - **(d) `rustmesh-spidev` on real hardware — BACKLOG** (no SBC hat on the bench; an
     SBC hat is the normal one-radio deployment, so this is the one still-open
     Phase-3 item).
   - **(e) Per-slot views in one socket/WebUI** — Phase 4 (observability + WebUI).
 
-- 3c **`replay` speaks fabric** (2026-11-24, same night as `rr-sim`): a
+- 3c **`replay` speaks fabric** (2026-11-24, same night as `rustmesh-sim`): a
   `[[radios]]` config now drives the real `Plan` + `Bridge` + `route()` over a
   capture, dry, printing `bridge would shift up:0 -> down:0 hop=Some(2) …` for
   `expect` to match plus a tally line. `engine::ingress_frame()` was pulled out
@@ -866,8 +868,8 @@ under it started 2026-11-24)*
   checks *before* storing or forwarding, and which a repeater therefore stamps with
   **its** path hash when it forwards it: the copy coming back is a deterministic
   witness that real firmware parsed us.
-  Landed: `rr-meshcore::identity` (`Keys` from seed/random, `advert_message`,
-  `verify`, `advert_data`, `advert`), `rr-cli mc-advert` (identity file `create_new`
+  Landed: `rustmesh-meshcore::identity` (`Keys` from seed/random, `advert_message`,
+  `verify`, `advert_data`, `advert`), `rmesh mc-advert` (identity file `create_new`
   + `0600`, `--verify-only`, `--echo-seconds`, self-echo filtered so a third
   repeater's stamp shows as `[PASS]`), and `[mc_advertise]` in the daemon
   (`name`/`type`/`interval_s`/`key`/`slot`; default off; `monitor` refuses it;
@@ -883,9 +885,9 @@ under it started 2026-11-24)*
 
   **Done on air (2026-11-25 21:15Z).** After the bench radio was physically
   replugged (a clean `USB disconnect` that took three ports of one cluster —
-  `AGENTS.md` fact 26), `rr-spike` printed 6× `[PASS]`, a 30 s `mc-listen` at the
+  `AGENTS.md` fact 26), `rspike` printed 6× `[PASS]`, a 30 s `mc-listen` at the
   standard preset heard nothing (`rx=0 phy-err=0`, not even a preamble: silence is
-  not evidence, fact 21), and one `rr-cli mc-advert --name "rustrepeater bench"`
+  not evidence, fact 21), and one `rmesh mc-advert --name "rustrepeater bench"`
   (node `7d1b09`, identity `~/.config/rustrepeater/mc-identity.key`, 121 B on air)
   put a **new node in the operator's MeshCore app**. Shipped firmware verified our
   Ed25519 signature, stored the contact and rendered the name — the first
@@ -914,7 +916,7 @@ under it started 2026-11-24)*
   to pick the rebroadcast window (early vs late), the contention window size, and
   the dupe handling. This lands the same semantics on the MT relay path.
 
-  What landed (`rr-meshtastic::role`, ~150 lines, 18 tests; engine + queue +
+  What landed (`rustmesh-meshtastic::role`, ~150 lines, 18 tests; engine + queue +
   config):
   - **`role = "client"` default** (`[relay] role`, case-insensitive, accepts
     `router_late`/`router-late`/`routerlate`, rejects anything else —
@@ -943,7 +945,7 @@ under it started 2026-11-24)*
     `GetPacketStatus` read) takes the unweighted path: utilization 0 → CW_MIN →
     `random(0, 2^CW_MIN) * slotTime`, identical for every role.
 
-  Escape hatch: `[relay] backoff_ms = N` pins the delay (lab configs — rr-sim
+  Escape hatch: `[relay] backoff_ms = N` pins the delay (lab configs — rustmesh-sim
   reports a fixed +10 dB SNR, and a weighted CLIENT path would delay seconds per
   relay in a test). The MeshCore path is untouched: it keeps its own grid/fixed
   delay model (`[mc_relay] forward_delay_ms`/`contention`), falling back to 200
@@ -965,7 +967,7 @@ under it started 2026-11-24)*
 **Phase 4 — observability + WebUI**
 - **Backend landed 2026-11-27** (`[web]`, `crates/rr-daemon/src/web/`): axum REST
   + websocket over the *same* views the companion socket serves — `server::dispatch`
-  is one implementation with two transports, so `rr-cli ctl status` and
+  is one implementation with two transports, so `rmesh ctl status` and
   `GET /api/status` cannot drift. Routes: `/`, `/openapi.json`, `/api/status`,
   `/api/packets` (newest-first or `?since=` cursor + `truncated`), `/api/nodes`,
   `/api/send`, `/api/shutdown`, `/api/events` (WS: `hello`/`backlog`/event/`lag`),
@@ -1051,7 +1053,7 @@ under it started 2026-11-24)*
   put on air, with failures counted beside the TX mark rather than as a
   transmit. Verified in a real browser on live air (RX LED hot, `air-flash`
   0.26 s, 24 trail marks, rows carrying `channel 0x08` unreadable because only
-  `dmb` is armed) and on two `rr-sim` boards (TX LED hot, decoded snoop rows,
+  `dmb` is armed) and on two `rustmesh-sim` boards (TX LED hot, decoded snoop rows,
   charts with positioned nonzero columns).
 - **Identity broadcasts became operable, and the daemon speaks MQTT**
   (2026-11-29). The two scheduled transmits — the signed MeshCore advert and the
@@ -1116,7 +1118,7 @@ under it started 2026-11-24)*
   built or run here**: `/var/run/docker.sock` is `root:docker` 0660 and this user is
   not in that group, and
   `docs/containerization.md` states that instead of implying otherwise.
-- **Still open**: `rr-spidev` on real hardware (3d). The per-slot views landed
+- **Still open**: `rustmesh-spidev` on real hardware (3d). The per-slot views landed
   with the slot editor (`/slots`), and browser-side validation is no longer
   open — the dashboard has been driven in a real browser over the LAN and in a
   headless one against both live air and the sim fabric.
@@ -1138,7 +1140,7 @@ under it started 2026-11-24)*
   confirming `docker compose --profile radio` actually gets the CH341 through
   `device_cgroup_rules`, is the operator's first job on a real deploy.
 - **`docker stop` and `systemctl stop` stop us cooperatively** (fact 41): SIGTERM and
-  SIGINT park the same `engine::Stop` that `rr-cli ctl shutdown` parks, so the state
+  SIGINT park the same `engine::Stop` that `rmesh ctl shutdown` parks, so the state
   file is written and the bus good-bye is published — measured 305 ms from signal to
   exit, well inside docker's 10 s and systemd's 90 s defaults. A second signal restores
   `SIG_DFL` and re-raises (`128+signum`), which is the operator's escape hatch and the
@@ -1165,7 +1167,7 @@ under it started 2026-11-24)*
   hits means "sampled and heard nothing", not proof of emptiness. Sync
   rotation (Meshtastic 0x24B4 / MeshCore-private 0x1424 / LoRaWAN-public
   0x3444) turns repeated undecodable hits into airframe identification.
-  Verified offline on `rr-sim` (injected frame decoded, zero on-air
+  Verified offline on `rustmesh-sim` (injected frame decoded, zero on-air
   transmits); the on-air trial is the operator's next datum. The trial's
   own finding then shaped the second tier: a coarse point half a bandwidth
   off-center CAD-detects an air all day and demodulates nothing (the trial
@@ -1181,7 +1183,7 @@ idea was tried and **removed** the same day — the operator wanted an easy clic
 not a named-plan surface, so `[[slot_groups]]` and `/api/config/groups` were
 deleted and replaced by `starters` (three plans, one button each, drafts only,
 never a write on their own).
-1. **The full Meshtastic preset table** (`rr_meshtastic::presets`) with firmware's
+1. **The full Meshtastic preset table** (`rustmesh_meshtastic::presets`) with firmware's
    own slot arithmetic, MeshCore's region presets, and `GET /api/config/presets`
    serving `regions` derived from the rows. Region is view state; it is never
    written into a draft or the file.

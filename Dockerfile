@@ -5,12 +5,12 @@
 # (this repo's dev host has the docker CLI but no buildx plugin).
 #
 #   docker build -t rustrepeater:local .
-#   docker run --rm --entrypoint /usr/local/bin/rr-cli rustrepeater:local --help
+#   docker run --rm --entrypoint /usr/local/bin/rmesh rustrepeater:local --help
 #
 # Three stages:
 #   ui        npm ci + vite build  -> /ui/dist
-#   builder   cargo build --release, with /ui/dist staged in FIRST so
-#             crates/rr-daemon/build.rs embeds the dashboard in the binary
+#   builder   tools/build-bins.sh (cargo build --release), with /ui/dist staged
+#             in FIRST so crates/rr-daemon/build.rs embeds the dashboard
 #   runtime   debian slim + the two binaries + the runtime libs ldd needs
 #
 # The dashboard is compiled into the binary (rust-embed, `$OUT_DIR/dist`), so
@@ -56,6 +56,19 @@ RUN apt-get update \
 
 WORKDIR /src
 
+# Which tree this is. In the development workspace both binaries come from
+# members of this workspace, so both ARGs stay empty. In the published
+# application tree `tools/make-app-tree.py` fills them with the same URL and tag
+# the root Cargo.toml resolves the `rustmesh-*` crates from, and `rmesh` is
+# installed from there — see tools/build-bins.sh for why `cargo build -p` cannot
+# reach a dependency's binary. Passing them on the command line overrides.
+ARG LIBS_URL=
+ARG LIBS_TAG=
+ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG}
+
+# `git` is in the rust image already, which is what cargo needs to fetch a git
+# dependency. A *private* library repository would additionally need a deploy
+# key and CARGO_NET_GIT_FETCH_WITH_CLI=true, here and in the CI workflow.
 COPY . .
 
 # The dashboard has to be in place before cargo runs: build.rs copies
@@ -63,8 +76,9 @@ COPY . .
 # when it is absent. That placeholder still compiles, so the absence of the
 # dashboard is silent — hence the explicit test rather than a bare COPY.
 COPY --from=ui /ui/dist ./ui/dist
-RUN test -f ui/dist/index.html \
-    && cargo build --release --locked -p rr-daemon -p rr-cli
+# The binaries go to /artifacts/bin so this stage's COPY lines do not have to
+# know which of the two trees built them.
+RUN test -f ui/dist/index.html && BIN_DIR=/artifacts/bin ./tools/build-bins.sh
 
 # ---------------------------------------------------------------------------
 # stage 3 — runtime
@@ -79,7 +93,7 @@ FROM debian:bookworm-slim AS runtime
 #     graph makes an outbound TLS connection. It is here so an operator
 #     debugging inside the container can reach a TLS endpoint.
 # No curl: the healthcheck uses the daemon's own companion-socket client
-# (rr-cli ctl), so the image carries no HTTP client and no healthcheck that
+# (rmesh ctl), so the image carries no HTTP client and no healthcheck that
 # would 401 against a token-gated /api/status.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -88,15 +102,15 @@ RUN apt-get update \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/target/release/rustrepeater /usr/local/bin/rustrepeater
-COPY --from=builder /src/target/release/rr-cli /usr/local/bin/rr-cli
+COPY --from=builder /artifacts/bin/rustrepeater /usr/local/bin/rustrepeater
+COPY --from=builder /artifacts/bin/rmesh /usr/local/bin/rmesh
 
 # Assert the package list above instead of claiming it: ldd prints the resolved
 # library set (so it lands in the build log) and the second half fails the
 # build if anything is still unresolved.
 RUN ldd /usr/local/bin/rustrepeater \
-    && ldd /usr/local/bin/rr-cli \
-    && ! ldd /usr/local/bin/rustrepeater /usr/local/bin/rr-cli | grep 'not found'
+    && ldd /usr/local/bin/rmesh \
+    && ! ldd /usr/local/bin/rustrepeater /usr/local/bin/rmesh | grep 'not found'
 
 # Two config seeds, neither of which holds a secret:
 #   config.example.toml  the ch341 shape, for seeding a host config dir

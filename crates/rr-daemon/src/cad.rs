@@ -5,7 +5,7 @@
 //! difference this bench forces: yayrf prices a visit as
 //! `(n + 1.75) symbols + 1 ms` on an nRF52, but a CH341 visit also pays USB
 //! commands and the TCXO start, so the planner works from measured
-//! milliseconds (`rr-spike --cad-cost`) rather than scaling their constant.
+//! milliseconds (`rspike --cad-cost`) rather than scaling their constant.
 //! With the verified 5 ms TCXO delay the measured visit is
 //! `VISIT_FIXED_MS + (n + tail) * symbol_ms`, which is what makes a two-slot
 //! plan fit (MT SF11 2 sym + MC SF7/62 2 sym ≈ 54 ms inside 65.5 ms).
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn visit_cost_matches_the_bench_measurements() {
         let (mt, mc) = bench();
-        // rr-spike --cad-cost medians with the 5 ms TCXO delay.
+        // rspike --cad-cost medians with the 5 ms TCXO delay.
         assert!(
             (visit_ms(&mt, 1) - 28.0).abs() < 2.5,
             "{}",

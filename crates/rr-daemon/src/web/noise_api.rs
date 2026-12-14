@@ -9,7 +9,8 @@
 //! same 4 dB / −124 dBm grid so a page can put them on one axis, and both stay
 //! where they are because they are different questions.
 //!
-//! Like every read surface here, this handler only reads [`Shared`]. The scan
+//! Like every read surface here, this handler only reads
+//! [`crate::server::Shared`]. The scan
 //! loop owns the radio, so there is no endpoint that goes and measures something
 //! on demand — the numbers are what the loop noticed while it was doing its job,
 //! which is also why two of the three blocks carry a caveat about our own scan
@@ -518,7 +519,7 @@ mod tests {
         // The absence this row must not misattribute: the read worked, it is just
         // older than the window being asked about. Saying "every reading was
         // implausible, this clone may not implement 0x15" about a chip that
-        // answered correctly would send an operator to `rr-spike` for nothing.
+        // answered correctly would send an operator to `rspike` for nothing.
         let mut c = ChannelCondition::default();
         c.note_noise(Some(-95));
         let in_window = c.view(unix_now(), 60, false, 250);

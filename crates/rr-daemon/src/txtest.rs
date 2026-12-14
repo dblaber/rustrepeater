@@ -4,12 +4,12 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rr_meshtastic::{crypto, RadioHeader, BROADCAST};
+use rustmesh_meshtastic::{crypto, RadioHeader, BROADCAST};
 
 use crate::config::Config;
 use crate::hex;
-use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
-use rr_sx1262::{IRQ_RX_DONE, IRQ_TIMEOUT};
+use rustmesh_radio::{airtime_of, enter_rx, open_radio, tx_frame};
+use rustmesh_sx1262::{IRQ_RX_DONE, IRQ_TIMEOUT};
 
 pub fn tx_test(cfg: &Config) -> Result<()> {
     if cfg.is_fabric() {
@@ -104,7 +104,7 @@ pub fn tx_test(cfg: &Config) -> Result<()> {
         }
         if irq & IRQ_RX_DONE != 0 {
             radio.standby_rc().ok();
-            radio.clear_irq(rr_sx1262::IRQ_ALL).ok();
+            radio.clear_irq(rustmesh_sx1262::IRQ_ALL).ok();
             {
                 let (len, offset) = radio.rx_buffer_status().unwrap_or((0, 0));
                 let dbg = std::env::var("RR_DEBUG_IRQ").is_ok();

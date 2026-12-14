@@ -1,0 +1,21 @@
+[package]
+name = "rustmesh-cli"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: a tool over the permissive crates; it links no GPL code.
+license = "MIT OR Apache-2.0"
+description = "One-shot MeshToad CLI: `rmesh send` transmits a Meshtastic frame, `rmesh listen` dumps/decrypts a slot; everything via flags, runs and exits"
+
+[[bin]]
+name = "rmesh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde_json.workspace = true
+base64.workspace = true
+rustmesh-radio.workspace = true
+rustmesh-spidev.workspace = true
+rustmesh-meshtastic.workspace = true
+rustmesh-meshcore.workspace = true
+rustmesh-sx1262.workspace = true

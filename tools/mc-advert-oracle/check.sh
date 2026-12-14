@@ -14,8 +14,8 @@ repo=$(cd "$here/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-echo "== our advert (built by rr-cli mc-advert, no radio involved)"
-cargo run -q -p rr-cli -- mc-advert \
+echo "== our advert (built by rmesh mc-advert, no radio involved)"
+cargo run -q -p rustmesh-cli -- mc-advert \
 	--name "${RR_ADVERT_NAME:-rustrepeater bench}" \
 	--key "${RR_ADVERT_KEY:-$tmp/throwaway.key}" \
 	--verify-only --debug-hex |

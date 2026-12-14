@@ -582,7 +582,7 @@ pub struct MqttBroker {
 /// values, both airframes share the table exactly as before.
 ///
 /// The publisher is a **reader**, exactly like the HTTP API: it walks the same
-/// `server::Shared` views `rr-cli ctl` reads and never touches the radio. That
+/// `server::Shared` views `rmesh ctl` reads and never touches the radio. That
 /// is why it polls those rings by cursor instead of being handed frames by the
 /// scan loop — the loop owns the chip, and a broker that is down or slow must
 /// not be able to slow it down or make it drop a frame. Everything it publishes
@@ -1038,7 +1038,7 @@ impl Mqtt {
             .iter()
             .find(|s| s.protocol.eq_ignore_ascii_case("meshtastic"))
             .copied()?;
-        rr_meshtastic::presets::ALL
+        crate::mt_presets::ALL
             .iter()
             .find(|p| {
                 p.freq_hz == slot.freq_hz
@@ -1556,7 +1556,7 @@ impl NodeInfo {
     /// from, and it belongs with the rest of that radio's state. With no state
     /// file either, it is the per-user config dir
     /// ([`crate::nodeinfo`]'s default, mirroring
-    /// `rr_meshtastic::identity::default_key_path`).
+    /// `rustmesh_meshtastic::identity::default_key_path`).
     pub fn key_path(&self, state_path: Option<&str>) -> std::path::PathBuf {
         if let Some(k) = self.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return expand_home(k);
@@ -1567,7 +1567,7 @@ impl NodeInfo {
                 path.set_file_name("mt-identity.key");
                 path
             }
-            None => rr_meshtastic::identity::default_key_path()
+            None => rustmesh_meshtastic::identity::default_key_path()
                 .unwrap_or_else(|| std::path::PathBuf::from("mt-identity.key")),
         }
     }
@@ -1588,8 +1588,11 @@ impl NodeInfo {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&cfg.device.name);
-        rr_meshtastic::identity::truncate_utf8(name, rr_meshtastic::identity::LONG_NAME_MAX)
-            .to_string()
+        rustmesh_meshtastic::identity::truncate_utf8(
+            name,
+            rustmesh_meshtastic::identity::LONG_NAME_MAX,
+        )
+        .to_string()
     }
 
     /// `User.short_name` after the `long_name[..4]` default and the 4-byte cap.
@@ -1600,13 +1603,14 @@ impl NodeInfo {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(s) => {
-                rr_meshtastic::identity::truncate_utf8(s, rr_meshtastic::identity::SHORT_NAME_MAX)
-                    .to_string()
-            }
-            None => rr_meshtastic::identity::truncate_utf8(
+            Some(s) => rustmesh_meshtastic::identity::truncate_utf8(
+                s,
+                rustmesh_meshtastic::identity::SHORT_NAME_MAX,
+            )
+            .to_string(),
+            None => rustmesh_meshtastic::identity::truncate_utf8(
                 &self.long_name_for(cfg),
-                rr_meshtastic::identity::SHORT_NAME_MAX,
+                rustmesh_meshtastic::identity::SHORT_NAME_MAX,
             )
             .to_string(),
         }
@@ -1622,8 +1626,8 @@ impl NodeInfo {
 ///   metres, and the two protocols' units differ by three orders of magnitude
 ///   (Meshtastic `latitude_i` is deg×1e-7, a MeshCore advert's `lat` is
 ///   deg×1e-6). Storing degrees means the conversion lives at exactly two
-///   places — [`rr_meshtastic::position`] and
-///   [`rr_meshcore::identity::advert_data_at`]'s caller — instead of in a config
+///   places — [`rustmesh_meshtastic::position`] and
+///   [`rustmesh_meshcore::identity::advert_data_at`]'s caller — instead of in a config
 ///   file a human types into.
 /// * **The cadence is firmware's, not a preference.** `interval_s` defaults to
 ///   `default_broadcast_interval_secs` — 3600 s on a client, 12 h on a router
@@ -1784,7 +1788,7 @@ pub struct McRelay {
     /// repeat to us.
     ///
     /// Only the leading bytes the on-air hash size uses are compared or appended
-    /// ([`rr_meshcore::relay::forward_for_relay`]) — MeshCore's shipped builds use
+    /// ([`rustmesh_meshcore::relay::forward_for_relay`]) — MeshCore's shipped builds use
     /// 1-byte path hashes (`PATH_HASH_SIZE 1`), so on such a mesh this is the
     /// first byte that identifies us. Keep it three bytes so a wider mesh also
     /// works.
@@ -1949,7 +1953,7 @@ pub struct McAdvertise {
     pub enabled: bool,
     /// Name peers show. MeshCore requires one (`onAdvertRecv` rejects a nameless
     /// advert) and rejects `[] \ : , ? *`, which
-    /// [`rr_meshcore::identity::advert_data`] strips.
+    /// [`rustmesh_meshcore::identity::advert_data`] strips.
     pub name: Option<String>,
     /// `"repeater"` (the default) or `"chat"`.
     #[serde(rename = "type")]
@@ -2004,7 +2008,7 @@ impl McAdvertise {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("[mc_advertise] enabled needs a name"))?;
-        rr_meshcore::identity::advert_data(name, self.is_repeater())
+        rustmesh_meshcore::identity::advert_data(name, self.is_repeater())
             .ok_or_else(|| anyhow::anyhow!("[mc_advertise] name {name:?} has no usable chars"))?;
         Ok(name)
     }
@@ -2013,7 +2017,7 @@ impl McAdvertise {
     /// a private key should not appear in whatever directory a daemon happened
     /// to be started from, and it belongs with the rest of that radio's state.
     /// With no state file either, it is the per-user config dir — see
-    /// `rr_meshcore::identity::default_key_path`.
+    /// `rustmesh_meshcore::identity::default_key_path`.
     pub fn key_path(&self, state_path: Option<&str>) -> std::path::PathBuf {
         if let Some(k) = self.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return expand_home(k);
@@ -2024,7 +2028,7 @@ impl McAdvertise {
                 path.set_file_name("mc-identity.key");
                 path
             }
-            None => rr_meshcore::identity::default_key_path()
+            None => rustmesh_meshcore::identity::default_key_path()
                 .unwrap_or_else(|| std::path::PathBuf::from("mc-identity.key")),
         }
     }
@@ -2065,7 +2069,7 @@ impl McChannel {
                     self.name
                 );
             }
-            return Ok(rr_meshcore::channel::hashtag_secret(&self.name).to_vec());
+            return Ok(rustmesh_meshcore::channel::hashtag_secret(&self.name).to_vec());
         }
         use base64::Engine as _;
         let k = base64::engine::general_purpose::STANDARD
@@ -2124,7 +2128,7 @@ impl Channel {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(self.psk_b64.trim())
             .map_err(|e| anyhow::anyhow!("channel.psk_b64: {e}"))?;
-        let (key, note) = rr_meshtastic::crypto::expand_psk(&raw)
+        let (key, note) = rustmesh_meshtastic::crypto::expand_psk(&raw)
             .map_err(|e| anyhow::anyhow!("channel.psk_b64: {e}"))?;
         Ok(Psk {
             index: (raw.len() == 1).then(|| raw[0]),
@@ -2237,7 +2241,7 @@ pub struct Usb {
     /// Device address on that bus (changes on replug).
     pub address: Option<u8>,
     /// Physical topology, e.g. `"3-2.4"` (bus 3, hub port 2, port 4). A bare
-    /// `"2.4"` matches the same socket chain on any bus. `rr-cli devices`
+    /// `"2.4"` matches the same socket chain on any bus. `rmesh devices`
     /// prints it for every adapter present.
     pub port: Option<String>,
     /// `iSerialNumber`, when the adapter exposes one (bare CH341 parts,
@@ -2259,7 +2263,7 @@ impl Default for Usb {
 }
 
 /// `backend = "spidev"` transport: `/dev/spidevX.Y` plus gpio-cdev lines.
-/// UNTESTED on hardware — see `crates/rr-spidev`.
+/// UNTESTED on hardware — see `crates/rustmesh-spidev`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Spi {
@@ -2280,7 +2284,7 @@ impl Default for Spi {
         Self {
             device: "/dev/spidev0.0".into(),
             gpio_chip: "/dev/gpiochip0".into(),
-            speed_hz: rr_spidev::DEFAULT_SPEED_HZ,
+            speed_hz: rustmesh_spidev::DEFAULT_SPEED_HZ,
             // No guessed header lines: [radio.spi] must say what is wired.
             cs: None,
             rxen: None,
@@ -2292,7 +2296,7 @@ impl Default for Spi {
 }
 
 /// `backend = "sim"`: a simulated board on a shared in-process air medium
-/// (`rr-sim`). A lab harness, not a runtime option — it exists so the multi-radio
+/// (`rustmesh-sim`). A lab harness, not a runtime option — it exists so the multi-radio
 /// fabric can be run end to end on a host with one (or zero) radios. Nothing
 /// auto-selects it, `open_radio` prints `SIMULATED` in the banner, and a frame
 /// transmitted on it can never be heard by anything but another simulated board.
@@ -2386,7 +2390,7 @@ impl Default for RadioDef {
 }
 
 impl RadioDef {
-    /// As the `[radio]` shape the engine and `rr-radio` already speak.
+    /// As the `[radio]` shape the engine and `rustmesh-radio` already speak.
     fn as_radio(&self) -> Radio {
         Radio {
             name: self.name.clone(),
@@ -2503,7 +2507,7 @@ pub struct Slot {
     pub radio: Option<String>,
     /// TX airtime budget for this slot as a % of `[duty] window_s`.
     /// Defaults to `[duty] budget_pct`; the radio-wide total is enforced on
-    /// top of it (see `rr_core::airtime::SlotBudgets`).
+    /// top of it (see `rustmesh_airtime::SlotBudgets`).
     #[serde(default)]
     pub duty_pct: Option<u8>,
     /// Meshtastic rebroadcast role **for this slot's air**, overriding
@@ -2671,12 +2675,12 @@ impl IdentityEntity {
             "mc_advertise" => (
                 "mc-identity.key",
                 "mc-identity",
-                rr_meshcore::identity::default_key_path(),
+                rustmesh_meshcore::identity::default_key_path(),
             ),
             "nodeinfo" => (
                 "mt-identity.key",
                 "mt-identity",
-                rr_meshtastic::identity::default_key_path(),
+                rustmesh_meshtastic::identity::default_key_path(),
             ),
             _ => return None,
         };
@@ -2702,8 +2706,11 @@ impl IdentityEntity {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&cfg.device.name);
-        rr_meshtastic::identity::truncate_utf8(name, rr_meshtastic::identity::LONG_NAME_MAX)
-            .to_string()
+        rustmesh_meshtastic::identity::truncate_utf8(
+            name,
+            rustmesh_meshtastic::identity::LONG_NAME_MAX,
+        )
+        .to_string()
     }
 
     /// `User.short_name` after the `long_name[..4]` default and the 4-byte cap —
@@ -2715,13 +2722,14 @@ impl IdentityEntity {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(s) => {
-                rr_meshtastic::identity::truncate_utf8(s, rr_meshtastic::identity::SHORT_NAME_MAX)
-                    .to_string()
-            }
-            None => rr_meshtastic::identity::truncate_utf8(
+            Some(s) => rustmesh_meshtastic::identity::truncate_utf8(
+                s,
+                rustmesh_meshtastic::identity::SHORT_NAME_MAX,
+            )
+            .to_string(),
+            None => rustmesh_meshtastic::identity::truncate_utf8(
                 &self.long_name_for(cfg),
-                rr_meshtastic::identity::SHORT_NAME_MAX,
+                rustmesh_meshtastic::identity::SHORT_NAME_MAX,
             )
             .to_string(),
         }
@@ -2736,7 +2744,7 @@ impl IdentityEntity {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("[[identities]] {} needs a name", self.id))?;
-        rr_meshcore::identity::advert_data(name, self.is_repeater())
+        rustmesh_meshcore::identity::advert_data(name, self.is_repeater())
             .ok_or_else(|| anyhow::anyhow!("name {name:?} has no usable chars"))?;
         Ok(name)
     }
@@ -2763,8 +2771,8 @@ impl IdentityEntity {
     /// the pair is not a coordinate. Both halves are required together: half a
     /// coordinate is not a place.
     pub fn lat_lon_i(&self) -> Option<(i32, i32)> {
-        let lat = rr_meshtastic::position::lat_from_deg(self.lat?)?;
-        let lon = rr_meshtastic::position::lon_from_deg(self.lon?)?;
+        let lat = rustmesh_meshtastic::position::lat_from_deg(self.lat?)?;
+        let lon = rustmesh_meshtastic::position::lon_from_deg(self.lon?)?;
         Some((lat, lon))
     }
 
@@ -2788,13 +2796,13 @@ impl IdentityEntity {
     /// publicly-decryptable channel to 15 bits) — any listener can read it, so
     /// a fine fix there is a privacy accident.
     pub fn precision_for(&self, is_public: bool) -> u32 {
-        rr_meshtastic::position::clamp_for_channel(self.precision_bits, is_public)
+        rustmesh_meshtastic::position::clamp_for_channel(self.precision_bits, is_public)
     }
 }
 
 /// The role names `[relay] role` and a slot's `role` accept. One list so the
 /// config error, the startup banner and the API's slot views cannot drift from
-/// what [`rr_meshtastic::role::Role::parse`] accepts.
+/// what [`rustmesh_meshtastic::role::Role::parse`] accepts.
 pub const ROLE_CHOICES: &[&str] = &["client", "client_mute", "router", "router_late"];
 
 /// The same roles as a picker's rows: name plus the one line that says when to
@@ -2822,9 +2830,12 @@ impl Slot {
     /// rewritten here — `Config::validate` refuses it — but a caller that has
     /// no validation in its path (a draft being assembled) must not panic, so
     /// the fallback wins and the operator sees the config error elsewhere.
-    pub fn role(&self, fallback: rr_meshtastic::role::Role) -> rr_meshtastic::role::Role {
+    pub fn role(
+        &self,
+        fallback: rustmesh_meshtastic::role::Role,
+    ) -> rustmesh_meshtastic::role::Role {
         match self.role.as_deref() {
-            Some(name) => rr_meshtastic::role::Role::parse(name).unwrap_or(fallback),
+            Some(name) => rustmesh_meshtastic::role::Role::parse(name).unwrap_or(fallback),
             None => fallback,
         }
     }
@@ -2833,7 +2844,7 @@ impl Slot {
     /// from the slot or from `[relay] role`. MeshCore slots answer `None`:
     /// printing a Meshtastic role against MeshCore air would be a claim the
     /// daemon cannot support.
-    pub fn role_view(&self, fallback: rr_meshtastic::role::Role) -> Option<(String, bool)> {
+    pub fn role_view(&self, fallback: rustmesh_meshtastic::role::Role) -> Option<(String, bool)> {
         if self.protocol == "meshcore" {
             return None;
         }
@@ -2910,9 +2921,9 @@ impl Slot {
         let ldro = self
             .ldro()
             .unwrap_or(symbol_us(self.sf, self.bw_khz) >= 16_000);
-        let ms = rr_core::airtime::airtime_ms(
+        let ms = rustmesh_airtime::airtime_ms(
             payload_bytes,
-            &rr_core::airtime::AirtimeParams {
+            &rustmesh_airtime::AirtimeParams {
                 sf: self.sf,
                 bw_khz: self.bw_khz,
                 cr: self.cr,
@@ -2926,11 +2937,11 @@ impl Slot {
     }
 }
 
-/// The dwell policy's and CAD planner's symbol time is `rr_core`'s — one
+/// The dwell policy's and CAD planner's symbol time is `rustmesh_airtime`'s — one
 /// formula for the whole tree, bandwidth correction included (`bw_khz` is the
 /// integer kHz spelling; 62 spreads at 62.5 kHz, and the local copy of this
 /// formula used to make every CAD visit 0.8 % optimistic on a MeshCore slot).
-pub use rr_core::airtime::symbol_us;
+pub use rustmesh_airtime::symbol_us;
 
 /// The payload size the dwell policy assumes — 128 bytes. Real Meshtastic
 /// payloads cap out well below that; MeshCore group texts and adverts sit
@@ -2945,9 +2956,9 @@ pub(crate) const DWELL_FRAME_BYTES: usize = 128;
 /// number — SF11/250 takes ~2.0 s to demodulate 128 B while SF7/62.5k takes
 /// ~0.8 s, and a flat dwell would make one family blind.
 pub fn dwell_default_ms(sf: u8, bw_khz: u32, cr: u8, preamble: u16, ldro_on: bool) -> u64 {
-    let ms = rr_core::airtime::airtime_ms(
+    let ms = rustmesh_airtime::airtime_ms(
         DWELL_FRAME_BYTES,
-        &rr_core::airtime::AirtimeParams {
+        &rustmesh_airtime::AirtimeParams {
             sf,
             bw_khz,
             cr,
@@ -2962,11 +2973,11 @@ pub fn dwell_default_ms(sf: u8, bw_khz: u32, cr: u8, preamble: u16, ldro_on: boo
 
 /// MeshCore's `RadioLibWrappers.h`: `preambleLengthForSF(sf) { return sf <= 8
 /// ? 32 : 16; }`, applied by `setParams()` on every SF change. The rule lives in
-/// [`rr_meshcore::preamble_for_sf`] because the MeshCore presets table has to
+/// [`rustmesh_meshcore::preamble_for_sf`] because the MeshCore presets table has to
 /// state the same consequence — this is the derivation those presets leave
 /// unstated on purpose.
 pub fn meshcore_preamble(sf: u8) -> u16 {
-    rr_meshcore::preamble_for_sf(sf)
+    rustmesh_meshcore::preamble_for_sf(sf)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2994,7 +3005,7 @@ pub struct Relay {
     pub role: String,
     /// Pin the Meshtastic relay delay to a fixed number of milliseconds.
     /// `None` (the default) derives the delay from the role model (firmware's
-    /// slot-time × CW math — see `rr-meshtastic::role`). A fixed value is
+    /// slot-time × CW math — see `rustmesh-meshtastic::role`). A fixed value is
     /// kept as an escape hatch for lab configs; it also pins the
     /// bridge-shift delay.
     pub backoff_ms: Option<u64>,
@@ -3205,11 +3216,11 @@ impl Duty {
 }
 
 impl Config {
-    /// Board bring-up parameters for `rr-radio` (verified sequence lives
+    /// Board bring-up parameters for `rustmesh-radio` (verified sequence lives
     /// there, not here).
-    /// SlotSpec for any configured slot (primary slot = scan_plan()[0]).
-    pub fn slot_spec(s: &Slot) -> rr_radio::SlotSpec {
-        rr_radio::SlotSpec {
+    /// SlotSpec for any configured slot (primary slot = `scan_plan()[0]`).
+    pub fn slot_spec(s: &Slot) -> rustmesh_radio::SlotSpec {
+        rustmesh_radio::SlotSpec {
             freq_hz: s.freq_hz,
             bw_khz: s.bw_khz,
             sf: s.sf,
@@ -3220,11 +3231,11 @@ impl Config {
         }
     }
 
-    /// RadioSpec for any configured slot (primary slot = scan_plan()[0]).
-    pub fn slot_radio_spec(&self, s: &Slot) -> rr_radio::RadioSpec {
-        rr_radio::RadioSpec {
+    /// RadioSpec for any configured slot (primary slot = `scan_plan()[0]`).
+    pub fn slot_radio_spec(&self, s: &Slot) -> rustmesh_radio::RadioSpec {
+        rustmesh_radio::RadioSpec {
             backend: self.backend(),
-            pins: rr_radio::Pins {
+            pins: rustmesh_radio::Pins {
                 cs: self.radio.pins.cs,
                 reset: self.radio.pins.reset,
                 busy: self.radio.pins.busy,
@@ -3238,14 +3249,14 @@ impl Config {
     }
 
     /// Transport selector for `[radio]`.
-    pub fn backend(&self) -> rr_radio::Backend {
+    pub fn backend(&self) -> rustmesh_radio::Backend {
         if self.radio.backend == "spidev" {
-            return rr_radio::Backend::Spi(self.backend_spi());
+            return rustmesh_radio::Backend::Spi(self.backend_spi());
         }
         if self.radio.backend == "sim" {
-            return rr_radio::Backend::Sim(self.backend_sim());
+            return rustmesh_radio::Backend::Sim(self.backend_sim());
         }
-        rr_radio::Backend::Ch341(rr_radio::UsbMatch {
+        rustmesh_radio::Backend::Ch341(rustmesh_radio::UsbMatch {
             vid: self.radio.usb.vid,
             pid: self.radio.usb.pid,
             bus: self.radio.usb.bus,
@@ -3257,7 +3268,7 @@ impl Config {
 
     /// `[radio.spi]` as the transport crate's config (used by `backend()` and
     /// by `validate()`, which needs to ask it what is unwired).
-    fn backend_spi(&self) -> rr_spidev::SpiConfig {
+    fn backend_spi(&self) -> rustmesh_spidev::SpiConfig {
         use std::collections::BTreeMap;
         let sp = &self.radio.spi;
         let mut pins = BTreeMap::new();
@@ -3266,7 +3277,7 @@ impl Config {
         pins.insert(2u8, sp.reset);
         pins.insert(4u8, sp.busy);
         pins.insert(6u8, sp.irq);
-        rr_spidev::SpiConfig {
+        rustmesh_spidev::SpiConfig {
             spidev: sp.device.clone().into(),
             gpio_chip: sp.gpio_chip.clone().into(),
             speed_hz: sp.speed_hz,
@@ -3275,9 +3286,9 @@ impl Config {
     }
 
     /// `[radio.sim]` as the harness crate's config.
-    fn backend_sim(&self) -> rr_sim::SimConfig {
+    fn backend_sim(&self) -> rustmesh_sim::SimConfig {
         let sim = &self.radio.sim;
-        rr_sim::SimConfig {
+        rustmesh_sim::SimConfig {
             medium: sim.medium.clone(),
             node: sim.node,
             speed: sim.speed,
@@ -3286,7 +3297,7 @@ impl Config {
     }
 
     /// Primary slot's RadioSpec (same as `slot_radio_spec(scan_plan()[0])`).
-    pub fn radio_spec(&self) -> rr_radio::RadioSpec {
+    pub fn radio_spec(&self) -> rustmesh_radio::RadioSpec {
         self.slot_radio_spec(&self.slot)
     }
 
@@ -3297,9 +3308,9 @@ impl Config {
     /// rebroadcast window, and `[nodeinfo]`, for the `User.role` number we
     /// publish — one value decides when we repeat and what we tell peers we are,
     /// so the dashboard cannot show one role while the air sees another.
-    pub fn mt_role(&self) -> rr_meshtastic::role::Role {
-        rr_meshtastic::role::Role::parse(&self.relay.role)
-            .unwrap_or(rr_meshtastic::role::Role::Client)
+    pub fn mt_role(&self) -> rustmesh_meshtastic::role::Role {
+        rustmesh_meshtastic::role::Role::parse(&self.relay.role)
+            .unwrap_or(rustmesh_meshtastic::role::Role::Client)
     }
 
     pub fn node_id(&self) -> Option<u32> {
@@ -3562,7 +3573,7 @@ impl Config {
         self.scan_plan().iter().position(|s| s.name == want.trim())
     }
 
-    /// Every radio in the fabric, primary `[radio] first. A single-radio
+    /// Every radio in the fabric, primary `[radio]` first. A single-radio
     /// config yields exactly one entry, so callers handle both shapes the
     /// same way.
     pub fn radios(&self) -> Vec<RadioDef> {
@@ -3851,7 +3862,7 @@ impl Config {
         if let Some(c) = &self.channel {
             let (hash, ok) = match c.key() {
                 Ok(psk) => (
-                    Some(rr_meshtastic::crypto::channel_hash(
+                    Some(rustmesh_meshtastic::crypto::channel_hash(
                         c.name.as_bytes(),
                         &psk.key,
                     )),
@@ -3871,8 +3882,8 @@ impl Config {
         if self.relay.default_channel && !self.configured_is_public_longfast() {
             rows.push(crate::server::ArmedChannel {
                 protocol: "meshtastic",
-                name: rr_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME.to_string(),
-                hash: Some(rr_meshtastic::crypto::default_public_channel_hash()),
+                name: rustmesh_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME.to_string(),
+                hash: Some(rustmesh_meshtastic::crypto::default_public_channel_hash()),
                 key_ok: true,
                 // The unnamed default channel is RX-only; this row is a
                 // deliberate choice a caller makes by naming `LongFast`.
@@ -3883,7 +3894,7 @@ impl Config {
         for (i, c) in self.mc_channels.iter().enumerate() {
             let (hash, ok) = match c.secret() {
                 Ok(secret) => (
-                    Some(rr_meshcore::channel::channel_hash_variants(&secret).0),
+                    Some(rustmesh_meshcore::channel::channel_hash_variants(&secret).0),
                     true,
                 ),
                 Err(_) => (None, false),
@@ -3907,9 +3918,9 @@ impl Config {
         if self.relay.default_channel && !self.configured_is_public_mc() {
             rows.push(crate::server::ArmedChannel {
                 protocol: "meshcore",
-                name: rr_meshcore::channel::PUBLIC_CHANNEL_NAME.to_string(),
-                hash: Some(rr_meshcore::channel::channel_hash(
-                    &rr_meshcore::channel::PUBLIC_SECRET,
+                name: rustmesh_meshcore::channel::PUBLIC_CHANNEL_NAME.to_string(),
+                hash: Some(rustmesh_meshcore::channel::channel_hash(
+                    &rustmesh_meshcore::channel::PUBLIC_SECRET,
                 )),
                 key_ok: true,
                 is_default: self.mc_channels.is_empty(),
@@ -3924,7 +3935,7 @@ impl Config {
     /// second built-in row beside it would put the same hash on air under a
     /// second label, so it is suppressed rather than listed twice.
     pub(crate) fn configured_is_public_longfast(&self) -> bool {
-        use rr_meshtastic::crypto;
+        use rustmesh_meshtastic::crypto;
         self.channel.as_ref().is_some_and(|c| {
             c.name
                 .eq_ignore_ascii_case(crypto::DEFAULT_PUBLIC_CHANNEL_NAME)
@@ -3940,7 +3951,7 @@ impl Config {
     /// on air under a second label. That row is then the egress by the file-order
     /// rule, which is the honest answer.
     pub(crate) fn configured_is_public_mc(&self) -> bool {
-        use rr_meshcore::channel::{channel_hash, channel_hash_variants, PUBLIC_SECRET};
+        use rustmesh_meshcore::channel::{channel_hash, channel_hash_variants, PUBLIC_SECRET};
         let public = channel_hash(&PUBLIC_SECRET);
         self.mc_channels.iter().any(|c| {
             c.secret().is_ok_and(|s| {
@@ -3961,7 +3972,7 @@ impl Config {
     /// operator has said what that key is called here, and a second, vaguer row
     /// beside it would only invent a label for a frame we already named.
     pub fn mt_keyring(&self) -> anyhow::Result<Vec<MtKey>> {
-        use rr_meshtastic::crypto;
+        use rustmesh_meshtastic::crypto;
         let mut keys = Vec::new();
         if let Some(c) = &self.channel {
             let psk = c.key()?;
@@ -4015,7 +4026,7 @@ impl Config {
         // with the slot named, because a typo in one slot would otherwise change
         // that air's rebroadcast window silently — invisible in a log.
         if let Some(r) = s.role.as_deref() {
-            if rr_meshtastic::role::Role::parse(r).is_none() {
+            if rustmesh_meshtastic::role::Role::parse(r).is_none() {
                 anyhow::bail!(
                     "{where_} {:?} role {r:?} unrecognised — want {} (omit the key to take \
                      [relay] role {:?})",
@@ -4365,7 +4376,7 @@ impl Config {
                 );
             }
         }
-        if rr_meshtastic::role::Role::parse(&self.relay.role).is_none() {
+        if rustmesh_meshtastic::role::Role::parse(&self.relay.role).is_none() {
             anyhow::bail!(
                 "[relay] role {:?} unrecognised — want client | router | router_late",
                 self.relay.role
@@ -4545,7 +4556,7 @@ impl Config {
                             anyhow::anyhow!("[[identities]] {id:?} (mc_advertise): {e}")
                         })?;
                         if let Some(problem) =
-                            rr_meshcore::identity::name_problem(e.advertised_name()?.trim())
+                            rustmesh_meshcore::identity::name_problem(e.advertised_name()?.trim())
                         {
                             anyhow::bail!("[[identities]] {id:?} name: {problem}");
                         }
@@ -4591,7 +4602,7 @@ impl Config {
             // Refused rather than sanitised: `advert_data` strips what MeshCore
             // forbids and truncates what it cannot fit, so a name that trips the
             // rule would make the file and the air disagree about who we are.
-            if let Some(problem) = rr_meshcore::identity::name_problem(name) {
+            if let Some(problem) = rustmesh_meshcore::identity::name_problem(name) {
                 anyhow::bail!("[mc_advertise] name {name:?}: {problem}");
             }
             if !matches!(
@@ -4933,7 +4944,7 @@ impl Config {
                 if let Some(prev) = keys.iter().position(|k: &String| k == &key) {
                     anyhow::bail!(
                         "radios {:?} and {:?} select the same transport ({key}) — one \
-                         process cannot claim an adapter twice. `rr-cli devices` prints \
+                         process cannot claim an adapter twice. `rmesh devices` prints \
                          each adapter's USB port; pin them apart with [radios.usb] port",
                         radios[prev].name,
                         r.name
@@ -5759,7 +5770,7 @@ cr = 5
         cfg.validate().expect("validates");
         assert_eq!(cfg.radio.backend, "sim");
         match cfg.backend() {
-            rr_radio::Backend::Sim(ref s) => {
+            rustmesh_radio::Backend::Sim(ref s) => {
                 assert_eq!((s.medium.as_str(), s.node, s.speed), ("lab", 3, 20.0));
             }
             ref other => panic!("{other:?}"),
@@ -5768,7 +5779,7 @@ cr = 5
         let defaults = SIM.replace("medium = \"lab\"\nnode = 3\nspeed = 20\n", "");
         let cfg: Config = toml::from_str(&defaults).expect("parses");
         match cfg.backend() {
-            rr_radio::Backend::Sim(ref s) => {
+            rustmesh_radio::Backend::Sim(ref s) => {
                 assert_eq!((s.medium.as_str(), s.node, s.speed), ("bench", 0, 1.0));
             }
             ref other => panic!("{other:?}"),
@@ -6358,7 +6369,7 @@ path = "/tmp/opencode/captured.hexl"
         let cfg = parse("");
         let b = cfg.backend();
         match b {
-            rr_radio::Backend::Ch341(m) => {
+            rustmesh_radio::Backend::Ch341(m) => {
                 assert_eq!((m.vid, m.pid), (Some(0x1A86), Some(0x5512)));
                 assert_eq!((m.bus, m.address), (None, None));
                 assert_eq!((m.port.as_deref(), m.serial.as_deref()), (None, None));
@@ -6377,7 +6388,7 @@ serial = "ABC123"
 "#,
         );
         match cfg.backend() {
-            rr_radio::Backend::Ch341(m) => {
+            rustmesh_radio::Backend::Ch341(m) => {
                 assert_eq!(m.port.as_deref(), Some("3-2.4"));
                 assert_eq!(m.serial.as_deref(), Some("ABC123"));
                 assert_eq!(m.bus, None);
@@ -6386,7 +6397,7 @@ serial = "ABC123"
         }
         // and through the spec every caller uses
         match cfg.radio_spec().backend {
-            rr_radio::Backend::Ch341(m) => assert_eq!(m.port.as_deref(), Some("3-2.4")),
+            rustmesh_radio::Backend::Ch341(m) => assert_eq!(m.port.as_deref(), Some("3-2.4")),
             _ => panic!("radio_spec lost the port"),
         }
     }
@@ -6416,7 +6427,7 @@ cr = 5
         let cfg: Config = toml::from_str(doc).unwrap();
         cfg.validate().unwrap();
         match cfg.backend() {
-            rr_radio::Backend::Spi(sp) => {
+            rustmesh_radio::Backend::Spi(sp) => {
                 assert_eq!(sp.spidev.to_str(), Some("/dev/spidev1.0"));
                 assert_eq!(sp.gpio_chip.to_str(), Some("/dev/gpiochip1"));
                 assert_eq!(sp.speed_hz, 500_000);
@@ -6486,7 +6497,7 @@ cr = 5
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.spidev.toml");
         let cfg = load(std::path::Path::new(path)).expect("example config must load");
         match cfg.backend() {
-            rr_radio::Backend::Spi(sp) => {
+            rustmesh_radio::Backend::Spi(sp) => {
                 assert_eq!(sp.spidev.to_str().unwrap(), "/dev/spidev0.0");
                 assert!(
                     sp.missing_required().is_empty(),
@@ -6504,9 +6515,9 @@ cr = 5
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.toml");
         let cfg = load(std::path::Path::new(path)).expect("example config must load");
         match cfg.backend() {
-            rr_radio::Backend::Ch341(m) => {
+            rustmesh_radio::Backend::Ch341(m) => {
                 assert!(
-                    rr_radio::selector_of(&m).is_open(),
+                    rustmesh_radio::selector_of(&m).is_open(),
                     "the default example must not pin a device"
                 );
                 assert_eq!(
@@ -6556,7 +6567,7 @@ cr = 5
 
     #[test]
     fn symbol_time_is_the_bandwidth_on_air() {
-        // `rr_core::airtime::symbol_us` — the one formula the dwell policy, the
+        // `rustmesh_airtime::symbol_us` — the one formula the dwell policy, the
         // CAD planner and the TX path share, so the 16 ms LDRO line means the
         // same thing in all three. SF7/62.5k is 2048 µs there, not the 2064 the
         // integer `bw_khz * 1000` produced: the value 62 programs a 62.5 kHz
@@ -6639,14 +6650,14 @@ cr = 5
             "vid=0x1a86,pid=0x5512,port=2.4",
         ];
         for c in cases {
-            let m = rr_radio::parse_usb_selector(c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
-            let s = rr_radio::selector_of(&m);
+            let m = rustmesh_radio::parse_usb_selector(c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+            let s = rustmesh_radio::selector_of(&m);
             // every form ends up constraining something
             assert!(!s.is_open(), "{c:?} constrains nothing");
         }
-        assert!(rr_radio::parse_usb_selector("nonsense").is_err());
-        assert!(rr_radio::parse_usb_selector("bus=abc").is_err());
-        assert!(rr_radio::parse_usb_selector("mode=3").is_err());
+        assert!(rustmesh_radio::parse_usb_selector("nonsense").is_err());
+        assert!(rustmesh_radio::parse_usb_selector("bus=abc").is_err());
+        assert!(rustmesh_radio::parse_usb_selector("mode=3").is_err());
     }
 
     /// `[web] key_edits` decides whether a channel key may cross a network, so
@@ -6767,12 +6778,12 @@ cr = 5
         // #1 leaves it unchanged and the hash is over *their* name.
         assert_eq!(
             keys[0].psk,
-            rr_meshtastic::crypto::DEFAULTPSK.to_vec(),
+            rustmesh_meshtastic::crypto::DEFAULTPSK.to_vec(),
             "the expanded key is firmware's, unchanged"
         );
         assert_eq!(
             keys[0].hash,
-            rr_meshtastic::crypto::channel_hash(b"public", &keys[0].psk)
+            rustmesh_meshtastic::crypto::channel_hash(b"public", &keys[0].psk)
         );
     }
 
@@ -6782,8 +6793,8 @@ cr = 5
     /// leaving a configured row's default alone.
     #[test]
     fn tx_rows_offer_both_public_rows_without_touching_the_file() {
-        use rr_meshcore::channel::PUBLIC_CHANNEL_NAME;
-        use rr_meshtastic::crypto;
+        use rustmesh_meshcore::channel::PUBLIC_CHANNEL_NAME;
+        use rustmesh_meshtastic::crypto;
 
         // No `[channel]`, no `[[mc_channels]]`: the two built-in rows are the
         // only TX rows — and the MeshCore one is the default, because with no row
@@ -7033,7 +7044,7 @@ cr = 5
     /// address does not, because the AAD covers both ends.
     #[test]
     fn an_aead_channel_row_arms_the_aead_hash_and_opens_its_own_frames() {
-        use rr_meshtastic::crypto;
+        use rustmesh_meshtastic::crypto;
         let dir = std::env::temp_dir();
         let _ = dir;
         let cfg = parse(
@@ -7089,7 +7100,7 @@ psk_b64 = "EREREREREREREREREREREQ=="
         assert!(!row.use_aead, "the default is CTR");
         assert_eq!(
             row.hash,
-            rr_meshtastic::crypto::channel_hash(b"dmb", &row.psk),
+            rustmesh_meshtastic::crypto::channel_hash(b"dmb", &row.psk),
             "no differentiation without the flag"
         );
     }

@@ -1,0 +1,13 @@
+[package]
+name = "rustmesh-sim"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: a model of the chip's observable behaviour, written
+# against measurements taken on this bench (AGENTS.md facts 13/14/18/35/37).
+license = "MIT OR Apache-2.0"
+description = "Simulated SX1262 + shared air medium behind LoraBus: runs N radios in one process, no hardware (lab harness, never a fallback)"
+
+[dependencies]
+rustmesh-airtime.workspace = true
+rustmesh-sx1262.workspace = true
+

@@ -51,7 +51,7 @@ if [ "${FRESH:-0}" = "1" ]; then
   ( cd "$root" && target/debug/rustrepeater run /tmp/opencode/mqtt-fw-crypt.toml \
       --seconds 22 >"$tmp/daemon.log" 2>&1 ) &
   sleep 5
-  ( cd "$root" && target/debug/rr-cli ctl --port 7795 send "envelope oracle" >/dev/null )
+  ( cd "$root" && target/debug/rmesh ctl --port 7795 send "envelope oracle" >/dev/null )
   wait
   capture="$tmp/raw"
 fi

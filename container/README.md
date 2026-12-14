@@ -172,7 +172,7 @@ so a lab run cannot put frames on the shared broker by accident.
 
 ```sh
 docker compose --profile radio logs | head -40      # banner, coverage table, mqtt line
-docker compose --profile radio exec rustrepeater rr-cli ctl --port 7790 status
+docker compose --profile radio exec rustrepeater rmesh ctl --port 7790 status
 curl -s -u "admin:$RR_ADMIN_PASSWORD" localhost:8081/api/status | jq '.data | {now, identity, mqtt}'
 ```
 
@@ -198,7 +198,7 @@ docker compose --profile sim up -d --build
 # which compose defaults to the public literal sim-dev-password-not-a-secret
 ```
 
-No udev rule, no device, no config dir, no RF (`rr-sim` emits none; the banner
+No udev rule, no device, no config dir, no RF (`rustmesh-sim` emits none; the banner
 prints `SIMULATED`). Both profiles default to host port `127.0.0.1:8081`, so
 running both at once needs `RR_SIM_PORT=8082` on one of them.
 

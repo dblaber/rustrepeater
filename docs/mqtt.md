@@ -16,7 +16,7 @@ Three rules, all of them ones this project already lives by.
 
 * **The scan loop owns the radio.** The publisher thread never touches the chip and
   is never handed frames by the loop: it *polls* the snoop ring, the event ring, the
-  counters and the identity view — the same `server::Shared` that `rr-cli ctl` and
+  counters and the identity view — the same `server::Shared` that `rmesh ctl` and
   `/api/status` read. So a broker that is down, slow or firewalled costs the relay
   nothing: not a frame, not a dwell. The worst it can do is fall behind, and falling
   behind means a bounded ring wrapped, which the publisher reports on the bus as a
@@ -246,7 +246,7 @@ msh/US/NY/2/e/dmb/!24680bdf
 subscriber as if it had just been heard.
 
 The payload is `meshtastic.ServiceEnvelope`, hand-encoded in
-`crates/rr-meshtastic/src/envelope.rs` (no protobuf dependency):
+`crates/rustmesh-meshtastic/src/envelope.rs` (no protobuf dependency):
 
 | message | field | number | wire | ours |
 | --- | --- | --- | --- | --- |
@@ -512,7 +512,7 @@ One message per row of the snoop ring, which is where "which slot heard it" and
  "chip":{"mode":"0x20","irq":"0x0001"}}
 ```
 
-`line` is verbatim from the daemon's event ring — the same text `rr-cli ctl packets`
+`line` is verbatim from the daemon's event ring — the same text `rmesh ctl packets`
 and the console show — so a bus subscriber and a person reading the page have one
 account of the transmit.
 
@@ -617,9 +617,9 @@ record → DISCONNECT.
   which of the two wrote the value it is holding. It is the only offline evidence a
   `kill -9` leaves, which is why nothing else may overwrite it (see the gotcha below).
 * **Reconnect backs off** 1 s → 2 → 4 … capped at 120 s, and the sleep is sliced so a
-  `rr-cli ctl shutdown` that lands mid-backoff is served within a fifth of a second.
+  `rmesh ctl shutdown` that lands mid-backoff is served within a fifth of a second.
   Each failed episode prints **one** line, on the console and in the event ring
-  (`rr-cli ctl packets` shows the publisher is gone without a broker that has been
+  (`rmesh ctl packets` shows the publisher is gone without a broker that has been
   dead since yesterday producing a line every second). The rings keep rolling and the
   relay keeps relaying while the bus is down. Those lines are kind `mqtt`, which is
   not an on-air receipt — the publisher reporting on itself never reaches
@@ -666,7 +666,7 @@ record → DISCONNECT.
   Will on top of our own statement of what just happened, and pushes
   `publisher: disconnected cleanly` into the event ring.
 * **The run waits for that goodbye before it exits** (`Publisher::finish`, bounded by
-  `mqtt::GOODBYE_GRACE` = 2800 ms) — `rr-cli ctl shutdown` is usually the caller's last
+  `mqtt::GOODBYE_GRACE` = 2800 ms) — `rmesh ctl shutdown` is usually the caller's last
   act, and a process that exits first leaves a *clean* run recorded as
   `connection-lost`. When the wait runs out the run says so out loud (`publisher for
   radio … did not finish within 2800 ms — the broker's Last Will is what subscribers
@@ -693,7 +693,7 @@ record → DISCONNECT.
   the thing that overwrote it. Treat that mechanism as unconfirmed (it may have been
   another client, or `-c`); what is confirmed is the ordering the next bullet states.
 * **The goodbye was measured, not assumed.** One `backend = "sim"` publisher against
-  this broker, stopped with `rr-cli ctl shutdown`: while it runs, the retained
+  this broker, stopped with `rmesh ctl shutdown`: while it runs, the retained
   `<root>/status` is the live document (`online:true`, `uptime_s`); after it exits the
   retained document is
   `{"online":false,"reason":"clean","note":"the daemon published this before it stopped, and cleared its own will",…}`.
@@ -719,7 +719,7 @@ mosquitto_sub -h 127.0.0.1 -p 1883 -v -t '#'                   # everything, bot
 mosquitto_sub -h 127.0.0.1 -p 1883 -W 1 -v -t 'rustrepeater/meshcore/status'   # retained, one tree
 mosquitto_sub -h 127.0.0.1 -p 1883 -W 1 -v -t 'msh/+/status'                   # the other tree
 cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.mqtt.toml
-cargo run -p rr-cli -- ctl send "mqtt smoke"                   # one tx row, with chip
+cargo run -p rustmesh-cli -- ctl send "mqtt smoke"                   # one tx row, with chip
 ```
 
 `1883` is the MQTT default and the number every example uses; **nothing on the
@@ -730,7 +730,7 @@ against `1883` on this host answers `Error: Connection refused` — that is an a
 broker, not a broken publisher.
 
 A `backend = "sim"` run is an honest smoke test of this publisher, exactly as it is
-of the HTTP API: `rr-sim` emits no RF, so whatever arrives on the bus is what the
+of the HTTP API: `rustmesh-sim` emits no RF, so whatever arrives on the bus is what the
 views knew, and `ctl send` still produces a real `tx` row.
 
 The offline suite pins the parts that are easy to get wrong and impossible to see
@@ -759,7 +759,7 @@ ships no broker service (its two services are the radio and sim daemon profiles)
 MQTT deployment brings its own broker and points `url` at it. As
 `docs/containerization.md` says, the image has never been built on the verification host
 — treat a containerised publisher as unverified, not as a passing test. Nothing here was
-measured on hardware either: every capture is from `rr-sim`, which emits no RF.
+measured on hardware either: every capture is from `rustmesh-sim`, which emits no RF.
 
 ## What is deliberately not here
 

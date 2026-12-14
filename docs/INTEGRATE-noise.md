@@ -424,7 +424,7 @@ still guarded by a test.
   needs a demodulator, the third is a different storage decision than the one
   this ring is.
 * **No `0x15` verdict.** Whether this clone implements `GetRssiInst` is answered
-  by `rr-spike --noise` on the bench, not by this API. Until someone runs it,
+  by `rspike --noise` on the bench, not by this API. Until someone runs it,
   the daemon reports what its reads did — including "all N of them were
   implausible", which is the sentence that means "go run the probe".
 
@@ -432,11 +432,11 @@ still guarded by a test.
 
 | What | Where |
 | --- | --- |
-| the read | `rr-sx1262::Sx1262::get_rssi_inst` / `get_rssi_inst_raw`, `rssi_inst_plausible` |
-| the opcode | `rr-sx1262::ops::OP_GET_RSSI_INST` (documented as unproven on this clone) |
-| the model | `rr-sim` `OP_GET_RSSI_INST` arm; `Medium::set_noise_floor`, `Medium::set_rssi_inst_absent` |
+| the read | `rustmesh-sx1262::Sx1262::get_rssi_inst` / `get_rssi_inst_raw`, `rssi_inst_plausible` |
+| the opcode | `rustmesh-sx1262::ops::OP_GET_RSSI_INST` (documented as unproven on this clone) |
+| the model | `rustmesh-sim` `OP_GET_RSSI_INST` arm; `Medium::set_noise_floor`, `Medium::set_rssi_inst_absent` |
 | the sampling | `rr-daemon/src/engine.rs`: `NOISE_PROBE`, `WATCH_TICK_MAX`, the `note_*` calls |
 | the rings and views | `rr-daemon/src/server.rs`: `ChannelCondition`, `NoiseRow`, `CadenceRow`, `UsageRow`, `ConditionView` |
 | the route | `rr-daemon/src/web/noise_api.rs` |
 | the series | `rr-daemon/src/web/metrics_api.rs` + `SlotMinute` |
-| the probe | `rr-spike --noise [n]` |
+| the probe | `rspike --noise [n]` |

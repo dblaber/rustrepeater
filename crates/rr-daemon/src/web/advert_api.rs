@@ -549,7 +549,7 @@ struct Answer<'a> {
 /// armed: the combined smoke run had `sent = 1` and a next frame 52 s out while
 /// the route that had just disabled it claimed nothing was scheduled. That is
 /// the same class of error as fact 38 — a surface asserting what the daemon
-/// never told it — so the note reads [`Shared::identity`], the very view
+/// never told it — so the note reads [`crate::server::Shared::identity`], the very view
 /// `/api/status` answers, and says what that run is doing.
 ///
 /// What it stopped carrying is the boilerplate around that fact ("this writes
@@ -824,7 +824,11 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
         });
     }
     if let Some(name) = &req.long_name {
-        let name = check_len(name, rr_meshtastic::identity::LONG_NAME_MAX, "long_name")?;
+        let name = check_len(
+            name,
+            rustmesh_meshtastic::identity::LONG_NAME_MAX,
+            "long_name",
+        )?;
         edits.push(Edit {
             key: "long_name",
             value: Tv::from(name.as_str()),
@@ -832,7 +836,11 @@ fn plan(target: Target, req: &Body) -> Result<(Action, Vec<Edit>), Refusal> {
         });
     }
     if let Some(name) = &req.short_name {
-        let name = check_len(name, rr_meshtastic::identity::SHORT_NAME_MAX, "short_name")?;
+        let name = check_len(
+            name,
+            rustmesh_meshtastic::identity::SHORT_NAME_MAX,
+            "short_name",
+        )?;
         edits.push(Edit {
             key: "short_name",
             value: Tv::from(name.as_str()),
@@ -963,7 +971,7 @@ fn check_advert_name(raw: &str) -> Result<String, Refusal> {
             "an empty advert name is refused by every peer: omit `name` to keep the file's".into(),
         ));
     }
-    if let Some(problem) = rr_meshcore::identity::name_problem(name) {
+    if let Some(problem) = rustmesh_meshcore::identity::name_problem(name) {
         return Err(Refusal::Bad(problem));
     }
     Ok(name.to_string())

@@ -837,32 +837,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rr-ch341"
-version = "0.1.0"
-dependencies = [
- "rusb",
- "thiserror",
-]
-
-[[package]]
-name = "rr-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "rr-meshcore",
- "rr-meshtastic",
- "rr-radio",
- "rr-spidev",
- "rr-sx1262",
- "serde_json",
-]
-
-[[package]]
-name = "rr-core"
-version = "0.1.0"
-
-[[package]]
 name = "rr-daemon"
 version = "0.1.0"
 dependencies = [
@@ -874,15 +848,15 @@ dependencies = [
  "http-body-util",
  "libc",
  "rand_core 0.6.4",
- "rr-ch341",
- "rr-core",
- "rr-meshcore",
- "rr-meshtastic",
- "rr-radio",
- "rr-sim",
- "rr-spidev",
- "rr-sx1262",
  "rust-embed",
+ "rustmesh-airtime",
+ "rustmesh-ch341",
+ "rustmesh-meshcore",
+ "rustmesh-meshtastic",
+ "rustmesh-radio",
+ "rustmesh-sim",
+ "rustmesh-spidev",
+ "rustmesh-sx1262",
  "serde",
  "serde_json",
  "similar",
@@ -890,86 +864,6 @@ dependencies = [
  "toml",
  "toml_edit",
  "tower",
-]
-
-[[package]]
-name = "rr-meshcore"
-version = "0.1.0"
-dependencies = [
- "aes",
- "base64",
- "ed25519-dalek",
- "hmac",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "rr-meshtastic"
-version = "0.1.0"
-dependencies = [
- "aes",
- "base64",
- "ccm",
- "ctr",
- "curve25519-dalek",
- "ed25519-dalek",
- "rand_core 0.6.4",
- "rr-core",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "rr-radio"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rr-ch341",
- "rr-core",
- "rr-sim",
- "rr-spidev",
- "rr-sx1262",
-]
-
-[[package]]
-name = "rr-sim"
-version = "0.1.0"
-dependencies = [
- "rr-core",
- "rr-sx1262",
-]
-
-[[package]]
-name = "rr-spidev"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gpio-cdev",
- "rr-sx1262",
- "spidev",
-]
-
-[[package]]
-name = "rr-spike"
-version = "0.1.0"
-dependencies = [
- "rr-ch341",
- "rr-core",
- "rr-meshcore",
- "rr-meshtastic",
- "rr-sx1262",
-]
-
-[[package]]
-name = "rr-sx1262"
-version = "0.1.0"
-dependencies = [
- "rr-core",
- "thiserror",
 ]
 
 [[package]]
@@ -1025,6 +919,112 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustmesh-airtime"
+version = "0.1.0"
+
+[[package]]
+name = "rustmesh-ch341"
+version = "0.1.0"
+dependencies = [
+ "rusb",
+ "thiserror",
+]
+
+[[package]]
+name = "rustmesh-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "rustmesh-meshcore",
+ "rustmesh-meshtastic",
+ "rustmesh-radio",
+ "rustmesh-spidev",
+ "rustmesh-sx1262",
+ "serde_json",
+]
+
+[[package]]
+name = "rustmesh-meshcore"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64",
+ "ed25519-dalek",
+ "hmac",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "rustmesh-meshtastic"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64",
+ "ccm",
+ "ctr",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "rand_core 0.6.4",
+ "rustmesh-airtime",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "rustmesh-radio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rustmesh-airtime",
+ "rustmesh-ch341",
+ "rustmesh-sim",
+ "rustmesh-spidev",
+ "rustmesh-sx1262",
+]
+
+[[package]]
+name = "rustmesh-sim"
+version = "0.1.0"
+dependencies = [
+ "rustmesh-airtime",
+ "rustmesh-sx1262",
+]
+
+[[package]]
+name = "rustmesh-spidev"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpio-cdev",
+ "rustmesh-sx1262",
+ "spidev",
+]
+
+[[package]]
+name = "rustmesh-spike"
+version = "0.1.0"
+dependencies = [
+ "rustmesh-airtime",
+ "rustmesh-ch341",
+ "rustmesh-meshcore",
+ "rustmesh-meshtastic",
+ "rustmesh-sx1262",
+]
+
+[[package]]
+name = "rustmesh-sx1262"
+version = "0.1.0"
+dependencies = [
+ "rustmesh-airtime",
+ "thiserror",
 ]
 
 [[package]]

@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Gap 13's framing as the API serves it: a tagged object per payload type,
-/// built by [`From<rr_meshcore::McFraming>`] so the codec stays free of serde
+/// built by [`From<rustmesh_meshcore::McFraming>`] so the codec stays free of serde
 /// and the wire shape is decided in exactly one place.
 ///
 /// Every field is public air — the header `Mesh::onRecvPacket` reads before any
@@ -51,8 +51,8 @@ pub enum McFramingView {
 impl McFramingView {
     /// `None` for a payload type this module frames nothing of — the row's field
     /// is an `Option` for exactly that, rather than an invented variant.
-    pub fn of(f: rr_meshcore::McFraming) -> Option<Self> {
-        use rr_meshcore::McFraming as F;
+    pub fn of(f: rustmesh_meshcore::McFraming) -> Option<Self> {
+        use rustmesh_meshcore::McFraming as F;
         Some(match f {
             F::Ack { crc } => McFramingView::Ack { crc },
             F::Multipart {
@@ -399,7 +399,7 @@ pub struct SnoopEntry {
     pub protocol: String,
     pub slot: String,
     /// The semantic bucket the frame belongs to. Meshtastic: the port's own
-    /// [`rr_meshtastic::ports::kind`] (`text`, `position`, `nodeinfo`,
+    /// [`rustmesh_meshtastic::ports::kind`] (`text`, `position`, `nodeinfo`,
     /// `routing`, `telemetry`, `traceroute`, `waypoint`, `admin`, `packet`),
     /// not "any decoded packet is text". MeshCore: `text`, `advert`, or
     /// `frame`. A frame that decrypted is still labelled by what it carried,
@@ -437,7 +437,7 @@ pub struct SnoopEntry {
     pub mc_src_hash: Option<u8>,
     /// Gap 13's framing for the five MeshCore types past their type byte: the
     /// cleartext header `Mesh::onRecvPacket` reads before any secret is touched
-    /// ([`rr_meshcore::McFraming`]). Absent on every other row, and absent for a
+    /// ([`rustmesh_meshcore::McFraming`]). Absent on every other row, and absent for a
     /// type this daemon does not frame — the count is small and explicit rather
     /// than a guessed shape.
     ///
@@ -974,7 +974,7 @@ impl ChannelCondition {
     /// Both are counted and neither becomes a sample.
     pub fn note_noise(&mut self, read: Option<i16>) {
         self.reads += 1;
-        let Some(v) = read.filter(|v| rr_sx1262::rssi_inst_plausible(*v)) else {
+        let Some(v) = read.filter(|v| rustmesh_sx1262::rssi_inst_plausible(*v)) else {
             self.rejected += 1;
             return;
         };
@@ -1212,7 +1212,7 @@ impl ChannelCondition {
             return format!(
                 "no floor: {}/{} GetRssiInst (opcode 0x15) reads this run were rejected as \
                      implausible (outside -125..=-20 dBm) while the chip reported RX — the \
-                     read failed, not the air; `rr-spike --noise` answers it on this chip",
+                     read failed, not the air; `rspike --noise` answers it on this chip",
                 self.rejected, self.reads
             );
         }
@@ -2405,7 +2405,7 @@ pub struct Shared {
     can_start: AtomicBool,
     /// The survey run's table (see [`SurveyState`]).
     survey_state: Mutex<SurveyState>,
-    /// When set, [`crate::engine::emit`] skips its `println!` because the
+    /// When set, `engine::emit` skips its `println!` because the
     /// caller (the offline replay harness) prints the captured lines itself.
     quiet: AtomicBool,
     /// Set by `shutdown`; the scan loop leaves at the top of its next
@@ -3828,7 +3828,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 if shared.is_survey() {
                     return json!({"ok": false, "code": "scanning", "error":
                         "this run is already walking the survey grid — stop it first \
-                         (POST /api/scan/stop, or `rr-cli ctl scan-stop`)"});
+                         (POST /api/scan/stop, or `rmesh ctl scan-stop`)"});
                 }
                 if !shared.can_start.load(Ordering::Relaxed) {
                     return json!({"ok": false, "code": "no_survey", "error":

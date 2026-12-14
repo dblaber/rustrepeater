@@ -25,7 +25,7 @@ PORT = int(os.environ.get("MC_PORT", "8765"))
 RAW = os.environ.get("MC_RAW", "")
 
 # MeshCore payload types — the nibble of the header byte, i.e. (header >> 2),
-# mirroring rr-meshcore::type_name so this tool and the daemon name a frame the
+# mirroring rustmesh-meshcore::type_name so this tool and the daemon name a frame the
 # same way.
 TYPES = {
     0x00: "REQ",

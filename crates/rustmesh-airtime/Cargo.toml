@@ -1,0 +1,13 @@
+[package]
+name = "rustmesh-airtime"
+version.workspace = true
+edition.workspace = true
+# Deliberately permissive, and deliberately not `license.workspace`: the time-on-air
+# formula is the LoRa modulation parameterisation from the Semtech SX1262/SX126x
+# datasheet and the `bwCodeToKHz` bandwidth table, so this crate has no GPL-derived
+# content, and it is the one piece of maths every other crate in the tree repeats.
+# See LICENSE-APACHE / LICENSE-MIT at the repository root.
+license = "MIT OR Apache-2.0"
+description = "LoRa time-on-air and symbol-time math: airtime_ms, symbol_us, per-slot duty budgets"
+
+[dependencies]

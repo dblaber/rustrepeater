@@ -1,0 +1,169 @@
+# rustmesh
+
+The Rust LoRa-mesh stack: drivers for an SX1262 radio on a USB or SPI bridge,
+the LoRa timing math it needs, and the Meshtastic and MeshCore air frames —
+each one usable on its own, none of them requiring the repeater that this
+project also ships.
+
+If you want the repeater, see the application repository: `rustrepeater` is the
+daemon, the web API and the dashboard, and it is GPL-3.0-or-later. Everything
+here is **MIT OR Apache-2.0** and is designed to be taken without it: a
+permissive crate cannot depend on a GPL one, and the dependency direction is
+protocols → radio → chip.
+
+```
+rustmesh-ch341    CH341 USB→SPI bridge: libusb transport, CS-bracketed stream
+                  framing, UIO GPIO, adapter enumeration and selection
+rustmesh-sx1262   SX126x driver over a bus trait: bring-up ops, sync word,
+                  RX/TX entry, IRQ, buffer and packet-status reads
+rustmesh-spidev   the same bus trait on /dev/spidevX.Y + /dev/gpiochipN, for
+                  SPI hats on an SBC  (never yet run on hardware)
+rustmesh-radio    board layer over both buses: the verified bring-up sequence,
+                  RX entry, TX, backend selection, USB selectors
+rustmesh-airtime  LoRa time-on-air and symbol-time math, the bandwidth table,
+                  a per-slot duty budget  (no hardware dependency at all)
+rustmesh-sim      a simulated SX1262 whose far end is another simulated chip on
+                  a shared in-process air, so multi-radio behaviour is testable
+                  with no hardware  (lab-only, never auto-detected)
+rustmesh-meshtastic  Meshtastic 2.x air frames: header codec, AES-CTR channel
+                  crypto, roles and rebroadcast delays, presets, signed nodeinfo
+rustmesh-meshcore    MeshCore air frames: framing, AES-128-ECB group channels
+                  + MAC, advert signing and verification, flood-path stamping
+rustmesh-cli      the `rmesh` binary: one-shot TX/RX tools and the companion-
+                  socket client — mt-send, mc-send, mc-advert, mt-listen,
+                  mc-listen, ctl
+rustmesh-spike    the `rspike` binary: a bring-up probe that prints [PASS]/[FAIL]
+                  for the chip, in the order that is known to work
+```
+
+## Where this repository lives
+
+{{LIBS_URL}} is the **primary**: it is what `Cargo.toml`'s `repository` names and
+what the lines above resolve from. {{SELF_MIRROR}} is a read-only mirror, kept
+for CI and for people who live on GitHub. Pin a tag, not a branch: `main` moves,
+and a build that tracks it will one day break on someone else's push.
+
+Issues and merge requests belong on the primary, which is where they get answered.
+
+## Using it as a dependency
+
+```toml
+[dependencies]
+rustmesh-radio = { git = "{{LIBS_URL}}", tag = "{{LIBS_TAG}}" }
+rustmesh-meshtastic = { git = "{{LIBS_URL}}", tag = "{{LIBS_TAG}}" }
+```
+
+The crates are also published independently: `cargo add rustmesh-meshtastic`
+works once they are on crates.io.
+
+## Installing the two tools
+
+`rustmesh-cli` builds `rmesh`, `rustmesh-spike` builds `rspike`. From a clone of
+this workspace, `cargo run -p rustmesh-cli -- devices` works; from anywhere else,
+name the **package**, because a `--git` source is searched whole and holds two
+packages with binaries, so a bare `--git … --bins` refuses with *multiple packages
+with binaries found*:
+
+```sh
+cargo install --git {{LIBS_URL}} --tag {{LIBS_TAG}} rustmesh-cli     # rmesh
+cargo install --git {{LIBS_URL}} --tag {{LIBS_TAG}} rustmesh-spike   # rspike
+```
+
+Both need permission to open the adapter (`1a86:5512` for the MeshToad), which on
+Linux means a udev rule — the application repository's README carries one — or a
+one-off `sudo -E`; the SPI backend additionally needs `/dev/spidevX.Y` and a
+`/dev/gpiochipN`. Neither takes a config file: `devices` and `probe` invent
+nothing, they read what is plugged in. `rspike` is the one to run first — it
+prints `[PASS]`/`[FAIL]` for the chip in the order that is known to work, and it
+is the check this project uses before believing any change to the driver.
+
+## What each crate actually needs to be useful
+
+`rustmesh-meshtastic` and `rustmesh-meshcore` are pure codecs — no I/O, no
+hardware, no async runtime — and they are the part most projects want. They
+decode what a radio of *any* make received:
+
+```rust
+use rustmesh_meshtastic::{crypto, RadioHeader, HEADER_LEN};
+
+/// `frame` is one LoRa payload: the 16-byte radio header, then the channel's
+/// ciphertext. `psk` is the channel key: firmware's published `LongFast` key
+/// for a public frame, the operator's own bytes for a private one.
+pub fn open(frame: &[u8], psk: &[u8]) -> Option<(u32, Vec<u8>)> {
+    let header = RadioHeader::decode(frame)?;
+    // AES-CTR is symmetric, so this is also the decrypt; the key check is
+    // `data_decode`, which fails on a frame this key did not open.
+    let mut plain = crypto::encrypt_channel(psk, header.from, header.id, &frame[HEADER_LEN..]);
+    crypto::data_decode(&mut plain)
+}
+
+let psk = crypto::default_psk(crypto::DEFAULT_PSK_INDEX).expect("index #1 is a key");
+```
+
+`rustmesh-airtime` answers the question a scheduler has to ask before it
+transmits — how long this frame will hold the air — with no dependency on a
+radio:
+
+```rust
+use rustmesh_airtime::{airtime_ms, AirtimeParams};
+
+let ms = airtime_ms(
+    59,
+    &AirtimeParams {
+        sf: 11,
+        bw_khz: 250,
+        cr: 5,
+        preamble: 16,
+        crc: true,
+        ldro: false,
+        explicit_header: true,
+    },
+);
+assert!(ms > 1000.0, "SF11/250 kHz holds the air for over a second");
+```
+
+`rustmesh-radio` is what you need when you own the chip. `open_radio` is the
+sequence proven on this bench, in the order that works, and its comments say
+why each step is there. `rustmesh-sim` gives you the same trait with a fake
+chip, which is how this project tests a two-radio fabric on a host with one
+adapter.
+
+## Hardware this was written against
+
+One board: a **MeshToad V3** — an SX1262 on a CH341 USB bridge — in the **US**,
+so LongFast is 906.875 MHz and the MeshCore US preset 910.525 MHz. The driver
+targets that clone specifically, including the quirks that are not in the
+datasheet: CS must toggle around every command, unaddressed register reads work
+only with exact-length clocking, the sync word lives at register `0x0740` and
+its writes are honoured, the RX gain register resets to a power-saving value on
+every standby, and a transmit issued from the RX mode is silently ignored
+because the chip accepts `SetTx` only from standby. Those behaviours are
+measured, not read, and each one is written where the code that depends on it
+lives.
+
+Nothing here claims to have been verified on hardware it has not held:
+`rustmesh-spidev` compiles and has never run on a hat.
+
+## Licence and provenance
+
+Dual-licensed as MIT OR Apache-2.0 — see `LICENSE-MIT` and `LICENSE-APACHE`.
+
+Two of these crates read GPL source while they were written: the Meshtastic
+firmware, for channel hashing, the PSK derivation, preset tables and the
+rebroadcast window, and the openhop Python library, for the CH341 byte sequence.
+In both cases the code here is a Rust re-implementation, not a translation, and
+every place where firmware behaviour is reproduced says so with a `fw:` citation
+to the file and line. The CH341 transport's framing also matches a **meshtasticd**
+SPI trace — GPL software — and is therefore stated as derived: see
+`NOTICE.md`, which sits beside this README.
+
+Because these crates are permissive, the GPL-cited *policy* (a relay's
+eligibility rules, the firmware preset tables, MeshCore's link and route model)
+does not live here: it lives in the GPL application, where it can stay honest
+about where it came from. What is here is the airframe, the math and the
+hardware facts.
+
+## Contributing
+
+See `CONTRIBUTING.md`. The one rule that matters: a hardware claim has to be
+measured on this bench, or it does not go in.

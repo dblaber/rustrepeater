@@ -1,8 +1,8 @@
 //! `GET /api/config/presets` — the curated radio presets a slot editor can
 //! pre-populate from.
 //!
-//! The data lives in the protocol crates (`rr_meshtastic::presets`,
-//! `rr_meshcore::presets`), cited to the vendored references; this module only
+//! The data lives in the protocol crates (`crate::mt_presets`,
+//! `rustmesh_meshcore::presets`), cited to the vendored references; this module only
 //! merges the two tables into the API envelope and states the one rule the
 //! tables are built around: **a preset carries only the physical radio
 //! parameters.** `preamble`, `sync_word` and `ldro` are deliberately absent,
@@ -89,7 +89,7 @@ struct Air {
 
 fn airs(protocol: &str, id: &str) -> Option<Air> {
     if protocol == "meshtastic" {
-        rr_meshtastic::presets::ALL
+        crate::mt_presets::ALL
             .iter()
             .find(|p| p.id == id)
             .map(|p| Air {
@@ -99,7 +99,7 @@ fn airs(protocol: &str, id: &str) -> Option<Air> {
                 cr: p.cr,
             })
     } else {
-        rr_meshcore::presets::ALL
+        rustmesh_meshcore::presets::ALL
             .iter()
             .find(|p| p.id == id)
             .map(|p| Air {
@@ -195,17 +195,17 @@ pub async fn presets() -> Response {
     Json(json!({
         "ok": true,
         "data": {
-            "meshtastic": rr_meshtastic::presets::presets(),
-            "meshcore": rr_meshcore::presets::presets(),
+            "meshtastic": crate::mt_presets::presets(),
+            "meshcore": rustmesh_meshcore::presets::presets(),
             "regions": {
-                "meshtastic": rr_meshtastic::presets::regions(),
-                "meshcore": rr_meshcore::presets::regions(),
+                "meshtastic": crate::mt_presets::regions(),
+                "meshcore": rustmesh_meshcore::presets::regions(),
             },
             "applies": APPLIES,
             "note": NOTE,
             "caveats": {
-                "meshtastic": rr_meshtastic::presets::UNLISTED,
-                "meshcore": rr_meshcore::presets::UNLISTED,
+                "meshtastic": crate::mt_presets::UNLISTED,
+                "meshcore": rustmesh_meshcore::presets::UNLISTED,
             },
         }
     }))

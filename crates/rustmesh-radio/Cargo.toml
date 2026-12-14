@@ -1,0 +1,16 @@
+[package]
+name = "rustmesh-radio"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: the bring-up sequence is this bench's own verified
+# sequence; the 255-byte frame limit is MeshCore's MIT `MAX_TRANS_UNIT`.
+license = "MIT OR Apache-2.0"
+description = "MeshToad (CH341 + SX1262 clone) board bring-up and TX/RX plumbing shared by the daemon and CLI tools"
+
+[dependencies]
+anyhow = "1"
+rustmesh-ch341.workspace = true
+rustmesh-spidev.workspace = true
+rustmesh-sim.workspace = true
+rustmesh-sx1262.workspace = true
+rustmesh-airtime.workspace = true

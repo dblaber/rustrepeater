@@ -24,7 +24,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
+use rustmesh_meshtastic::{crypto, RadioHeader, HEADER_LEN};
 
 use crate::bridge::{Action, Bridge, Candidate, FrameKey, Ingress, Proto};
 use crate::config::Config;
@@ -167,7 +167,7 @@ impl Plan {
         }
     }
 
-    /// "any -> down:down-link [meshtastic ch 78], any -> up:mc-up [meshcore]"
+    /// `"any -> down:down-link [meshtastic ch 78], any -> up:mc-up [meshcore]"`
     fn describe(&self) -> String {
         if self.cands.is_empty() {
             return "none".into();
@@ -208,7 +208,7 @@ pub fn start_stop(cfg: &Config, monitor: bool, stop: engine::Stop) -> Result<()>
     let subs = cfg.per_radio();
     anyhow::ensure!(
         subs.len() > 1,
-        "the fabric needs 2+ radios with slots; got {} — run `rr-cli devices` \
+        "the fabric needs 2+ radios with slots; got {} — run `rmesh devices` \
          to see what is plugged in",
         subs.len()
     );
@@ -654,7 +654,7 @@ radio = "down"
         assert_eq!(subs[1].scan_plan().len(), 2, "down has down-link + mc-down");
         // The transport follows the radio instead of staying on the primary's.
         match subs[1].radio_spec().backend {
-            rr_radio::Backend::Ch341(ref m) => assert_eq!(m.port.as_deref(), Some("3-3")),
+            rustmesh_radio::Backend::Ch341(ref m) => assert_eq!(m.port.as_deref(), Some("3-3")),
             ref other => panic!("{other:?}"),
         }
         // ... and a sub-config must never spawn a fabric of its own.
@@ -795,7 +795,7 @@ radio = "down"
         let cfg: Config = toml::from_str(&bad).expect("parses");
         let e = cfg.validate().unwrap_err().to_string();
         assert!(e.contains("same transport"), "{e}");
-        assert!(e.contains("rr-cli devices"), "{e}");
+        assert!(e.contains("rmesh devices"), "{e}");
     }
 
     #[test]
@@ -838,8 +838,8 @@ cr = 5
     }
 
     fn mt_ingress(radio: usize, hop: u8, hash: u8) -> IngressFrame {
-        let h = rr_meshtastic::RadioHeader {
-            to: rr_meshtastic::BROADCAST,
+        let h = rustmesh_meshtastic::RadioHeader {
+            to: rustmesh_meshtastic::BROADCAST,
             from: 0xDEAD_BEEF,
             id: 0x1234_5678,
             hop_limit: hop,
@@ -899,7 +899,7 @@ cr = 5
         assert_eq!(got[0].0, "down");
         assert_eq!(got[0].1.slot, 0, "down's own slot index");
         assert_eq!(got[0].1.hop_limit, Some(2), "one hop consumed");
-        let h = rr_meshtastic::RadioHeader::decode(&got[0].1.frame).unwrap();
+        let h = rustmesh_meshtastic::RadioHeader::decode(&got[0].1.frame).unwrap();
         assert_eq!((h.hop_limit, h.channel_hash), (2, armed));
         assert_eq!(got[0].1.mt_ids, Some((0xDEAD_BEEF, 0x1234_5678)));
 
@@ -1021,8 +1021,8 @@ cr = 5
     fn a_shift_rewrites_the_hop_field_and_nothing_else() {
         let cfg = cfg();
         let plan = Plan::build(&cfg);
-        let h = rr_meshtastic::RadioHeader {
-            to: rr_meshtastic::BROADCAST,
+        let h = rustmesh_meshtastic::RadioHeader {
+            to: rustmesh_meshtastic::BROADCAST,
             from: 0xDEAD_BEEF,
             id: 0x1234_5678,
             hop_limit: 3,
@@ -1054,7 +1054,7 @@ cr = 5
         assert_eq!(eg.radio_name, "down");
         assert_eq!(hop, Some(2));
         assert_eq!(out.len(), frame.len());
-        let h2 = rr_meshtastic::RadioHeader::decode(&out).unwrap();
+        let h2 = rustmesh_meshtastic::RadioHeader::decode(&out).unwrap();
         assert_eq!(h2.hop_limit, 2);
         assert_eq!(h2.relay_node, 0x0B, "our node id stamped as the relay");
         assert_eq!(
@@ -1072,7 +1072,7 @@ cr = 5
     /// engine task per radio plus the bridge.
     ///
     /// This is the check the second physical MeshToad would give us, and the
-    /// reason `rr-sim` exists — everything above the transport was testable
+    /// reason `rustmesh-sim` exists — everything above the transport was testable
     /// offline and everything below it is proven on air, but only two boards
     /// together exercise the wiring between them. The airframe is SF7/500 kHz so
     /// a whole frame costs milliseconds, and `[relay] backoff_ms = 0` keeps the
@@ -1155,9 +1155,9 @@ mt_shift = true
     }
 
     /// A Meshtastic broadcast on the channel the config arms.
-    fn mt_frame(hash: u8) -> (rr_meshtastic::RadioHeader, Vec<u8>) {
-        let h = rr_meshtastic::RadioHeader {
-            to: rr_meshtastic::BROADCAST,
+    fn mt_frame(hash: u8) -> (rustmesh_meshtastic::RadioHeader, Vec<u8>) {
+        let h = rustmesh_meshtastic::RadioHeader {
+            to: rustmesh_meshtastic::BROADCAST,
             from: 0xCAFE_F00D,
             id: 0x0102_0304,
             hop_limit: 3,
@@ -1181,7 +1181,7 @@ mt_shift = true
 
         // The medium is this process's shared air: the daemon's simulated boards
         // are opened by name, so the harness reaches the same one.
-        let air = rr_sim::medium("fabric-e2e");
+        let air = rustmesh_sim::medium("fabric-e2e");
         let stop = engine::Stop::default();
         let run = {
             let cfg = cfg.clone();
@@ -1207,7 +1207,7 @@ mt_shift = true
 
         let mut aired = air.aired(1);
         let out = aired.remove(0);
-        let out_h = rr_meshtastic::RadioHeader::decode(&out).expect("the shift has a header");
+        let out_h = rustmesh_meshtastic::RadioHeader::decode(&out).expect("the shift has a header");
         assert_eq!(out_h.hop_limit, 2, "a shift costs a hop");
         assert_eq!((out_h.from, out_h.id), (h.from, h.id), "same packet");
         assert_eq!(out_h.channel_hash, hash, "same armed channel");
@@ -1272,9 +1272,9 @@ mt_shift = true
         // question, and it has its own test.
         let _ = air.rx_count(0);
         let mut echo = frame.clone();
-        let mut eh = rr_meshtastic::RadioHeader::decode(&echo).expect("our own frame");
+        let mut eh = rustmesh_meshtastic::RadioHeader::decode(&echo).expect("our own frame");
         eh.hop_limit -= 1;
-        echo[..rr_meshtastic::HEADER_LEN].copy_from_slice(&eh.encode());
+        echo[..rustmesh_meshtastic::HEADER_LEN].copy_from_slice(&eh.encode());
         let again = air.inject(0, &echo);
         assert!(again, "node 0 is still open to receive our re-offer");
         thread::sleep(Duration::from_millis(400));
@@ -1296,7 +1296,7 @@ mt_shift = true
 
     /// Two simulated MeshCore boards on **different frequencies**, which is the
     /// shape a MeshCore repeater actually has: it bridges two channel presets,
-    /// not the same air twice. `rr-sim` matches frequency, so `in` cannot hear
+    /// not the same air twice. `rustmesh-sim` matches frequency, so `in` cannot hear
     /// what `out` transmits — "did the copy come back and get relayed again?" is
     /// answered by the air here rather than assumed.
     const SIM_MC: &str = r#"
@@ -1382,14 +1382,15 @@ PATH_HASH
     /// air, on the channel `SIM_MC` arms (`[0..16)` as the group secret).
     fn mc_frame() -> Vec<u8> {
         let secret: Vec<u8> = (0..16u8).collect();
-        let payload = rr_meshcore::channel::build_group_txt(&secret, "fabric", "cross radio", 0);
-        rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload)
+        let payload =
+            rustmesh_meshcore::channel::build_group_txt(&secret, "fabric", "cross radio", 0);
+        rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload)
     }
 
     #[test]
     fn a_meshcore_shift_crosses_radios_with_our_path_hash_appended() {
         let cfg = sim_mc("mc-e2e", true, Some("0xa7c3f1"));
-        let air = rr_sim::medium("mc-e2e");
+        let air = rustmesh_sim::medium("mc-e2e");
         let stop = engine::Stop::default();
         let run = {
             let cfg = cfg.clone();
@@ -1410,8 +1411,8 @@ PATH_HASH
         );
 
         let out = air.aired(1).remove(0);
-        let in_f = rr_meshcore::Frame::parse(&frame).expect("the fixture parses");
-        let out_f = rr_meshcore::Frame::parse(&out).expect("the copy parses");
+        let in_f = rustmesh_meshcore::Frame::parse(&frame).expect("the fixture parses");
+        let out_f = rustmesh_meshcore::Frame::parse(&out).expect("the copy parses");
         // The MeshCore copy is the heard frame plus one path entry: a verbatim
         // copy reads as a fresh zero-hop flood to the next repeater, which is
         // the storm both guards exist to prevent.
@@ -1428,8 +1429,8 @@ PATH_HASH
             "the encrypted payload is copied verbatim"
         );
         assert_eq!(
-            rr_meshcore::packet_hash(out_f.payload_type(), out_f.payload),
-            rr_meshcore::packet_hash(in_f.payload_type(), in_f.payload),
+            rustmesh_meshcore::packet_hash(out_f.payload_type(), out_f.payload),
+            rustmesh_meshcore::packet_hash(in_f.payload_type(), in_f.payload),
             "and it still dedups against the original: the hash covers type+payload"
         );
 
@@ -1453,7 +1454,7 @@ PATH_HASH
         // The default: MC is flood-routed already, so a second carrier of the
         // same flood has to be asked for, not assumed.
         let cfg = sim_mc("mc-off", false, Some("0xa7c3f1"));
-        let air = rr_sim::medium("mc-off");
+        let air = rustmesh_sim::medium("mc-off");
         let stop = engine::Stop::default();
         let run = {
             let cfg = cfg.clone();
@@ -1490,7 +1491,7 @@ PATH_HASH
         // Asymmetric risk: a path-less copy is a storm generator, so the bridge
         // would rather emit nothing. Same config, one key missing.
         let cfg = sim_mc("mc-nohash", true, None);
-        let air = rr_sim::medium("mc-nohash");
+        let air = rustmesh_sim::medium("mc-nohash");
         let stop = engine::Stop::default();
         let run = {
             let cfg = cfg.clone();
@@ -1530,7 +1531,7 @@ PATH_HASH
             let stop = stop.clone();
             thread::spawn(move || start_stop(&cfg, false, stop))
         };
-        let air = rr_sim::medium("fabric-stop");
+        let air = rustmesh_sim::medium("fabric-stop");
         until(&mut || air.is_rx(0) && air.is_rx(1), 5_000);
         stop.request();
         let ended = until(&mut || run.is_finished(), 5_000);

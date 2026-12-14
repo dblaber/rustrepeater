@@ -18,11 +18,11 @@
 #
 #   ./target/debug/rustrepeater run \
 #       crates/rr-daemon/examples/config.local.mc-sweep.toml --seconds 1500
-#   cargo run -p rr-cli -- ctl --port 7790 status
+#   cargo run -p rustmesh-cli -- ctl --port 7790 status
 #
 # Same `[state]` file as the standing run, so the 2 h advert timer survives
 # switching between the two configs instead of advertising twice in half an hour.
-# One radio: stop the standing run before starting this (`rr-cli ctl shutdown`).
+# One radio: stop the standing run before starting this (`rmesh ctl shutdown`).
 
 [device]
 name = "rustrepeater-mc-sweep"

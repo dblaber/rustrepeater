@@ -26,7 +26,7 @@
 //! ## Names are claims, and two rules follow from that
 //!
 //! A Meshtastic `User` is not verified against the packet's key (what
-//! [`rr_meshtastic::nodeinfo`] documents about its own reader) and a MeshCore
+//! [`rustmesh_meshtastic::nodeinfo`] documents about its own reader) and a MeshCore
 //! advert's Ed25519 signature is not checked on the RX path (AGENTS fact 19/23),
 //! so every name here is *what a node announced*, never proof of who sent a
 //! frame. Two mechanical rules keep that from turning into a wrong table:
@@ -251,7 +251,7 @@ pub struct NodeExtra {
     #[serde(default)]
     pub hw_model: Option<u32>,
     /// `User.role` (`DeviceConfig.Role`), as published. Spell it with
-    /// [`rr_meshtastic::nodeinfo::role_name`]; the number is kept because a
+    /// [`rustmesh_meshtastic::nodeinfo::role_name`]; the number is kept because a
     /// firmware newer than this tree can add one.
     #[serde(default)]
     pub mt_role: Option<u32>,
@@ -380,10 +380,10 @@ impl Position {
     }
 
     /// A Meshtastic `POSITION_APP` payload's `Position`, decoded by
-    /// [`rr_meshtastic::ports`]. A `Position` with no `latitude_i`/`longitude_i`
+    /// [`rustmesh_meshtastic::ports`]. A `Position` with no `latitude_i`/`longitude_i`
     /// field is a *telemetry-only* update (altitude, or a time bump), and reports
     /// no position rather than reporting the epoch as a coordinate.
-    pub fn from_mt(p: &rr_meshtastic::ports::Position) -> Option<Self> {
+    pub fn from_mt(p: &rustmesh_meshtastic::ports::Position) -> Option<Self> {
         let (lat_i, lon_i) = (p.latitude_i?, p.longitude_i?);
         Self::new(
             f64::from(lat_i) / 1e7,
@@ -659,10 +659,10 @@ impl Airframe {
 /// What a packet announced about a node, from whichever decoder read it.
 ///
 /// It exists so this table does not have to know which of the crate's two `User`
-/// shapes the RX path used: [`rr_meshtastic::nodeinfo::User`] (the
+/// shapes the RX path used: [`rustmesh_meshtastic::nodeinfo::User`] (the
 /// neighbour-oriented reader, with `node_num()`),
-/// [`rr_meshtastic::ports::User`] (the packet viewer's shape) and
-/// [`rr_meshcore::relay::Advert`] all convert into it.
+/// [`rustmesh_meshtastic::ports::User`] (the packet viewer's shape) and
+/// [`rustmesh_meshcore::relay::Advert`] all convert into it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NameClaim<'a> {
     pub long_name: Option<&'a str>,
@@ -892,7 +892,7 @@ impl Store {
     /// whom, and a row for byte `0x00` would be an invented relay.
     pub fn note_mt_path(
         &mut self,
-        h: &rr_meshtastic::RadioHeader,
+        h: &rustmesh_meshtastic::RadioHeader,
         rssi: Option<i8>,
         snr4: Option<i8>,
         now: u64,
@@ -908,7 +908,7 @@ impl Store {
     }
 
     /// A Meshtastic `NODEINFO_APP` packet (portnum 4 — *not* 6, which is
-    /// `ADMIN_APP`; see [`rr_meshtastic::nodeinfo`]) that we could decrypt.
+    /// `ADMIN_APP`; see [`rustmesh_meshtastic::nodeinfo`]) that we could decrypt.
     ///
     /// The name is attached to `from`, the node the header says sent it: that is
     /// the node we heard, and it is how every client names nodes. When the
@@ -921,7 +921,7 @@ impl Store {
     pub fn note_mt_name(
         &mut self,
         from: u32,
-        user: &rr_meshtastic::nodeinfo::User,
+        user: &rustmesh_meshtastic::nodeinfo::User,
         seq: Option<u64>,
         now: u64,
     ) -> NameUpdate {
@@ -947,7 +947,7 @@ impl Store {
     pub fn note_mc_advert(
         &mut self,
         key: &str,
-        a: &rr_meshcore::relay::Advert,
+        a: &rustmesh_meshcore::relay::Advert,
         rssi: Option<i8>,
         snr4: Option<i8>,
         hops: Option<u8>,
@@ -974,7 +974,7 @@ impl Store {
         // the peer's claim, and a replayed frame is still a frame we heard.
         let current = r.extra.advert_ts.is_none_or(|t| a.timestamp > t);
         if current {
-            r.base.kind = Some(rr_meshcore::relay::adv_type_name(a.adv_type).to_string());
+            r.base.kind = Some(rustmesh_meshcore::relay::adv_type_name(a.adv_type).to_string());
             // A name is a claim (fact 19/23): the signature is not verified here,
             // so this is "what this node announced", and `name_source` says as
             // much.
@@ -1003,7 +1003,7 @@ impl Store {
     /// direction for a list that is never an answer.
     pub fn note_mc_path(
         &mut self,
-        f: &rr_meshcore::Frame,
+        f: &rustmesh_meshcore::Frame,
         origin: Option<&str>,
         rssi: Option<i8>,
         snr4: Option<i8>,
@@ -1341,8 +1341,8 @@ impl Store {
         out
     }
 }
-impl<'a> From<&'a rr_meshtastic::nodeinfo::User> for NameClaim<'a> {
-    fn from(u: &'a rr_meshtastic::nodeinfo::User) -> Self {
+impl<'a> From<&'a rustmesh_meshtastic::nodeinfo::User> for NameClaim<'a> {
+    fn from(u: &'a rustmesh_meshtastic::nodeinfo::User) -> Self {
         Self {
             long_name: u.long_name.as_deref(),
             short_name: u.short_name.as_deref(),
@@ -1354,8 +1354,8 @@ impl<'a> From<&'a rr_meshtastic::nodeinfo::User> for NameClaim<'a> {
     }
 }
 
-impl<'a> From<&'a rr_meshtastic::ports::User> for NameClaim<'a> {
-    fn from(u: &'a rr_meshtastic::ports::User) -> Self {
+impl<'a> From<&'a rustmesh_meshtastic::ports::User> for NameClaim<'a> {
+    fn from(u: &'a rustmesh_meshtastic::ports::User) -> Self {
         Self {
             long_name: u.long_name.as_deref(),
             short_name: u.short_name.as_deref(),
@@ -1367,8 +1367,8 @@ impl<'a> From<&'a rr_meshtastic::ports::User> for NameClaim<'a> {
     }
 }
 
-impl<'a> From<&'a rr_meshcore::relay::Advert> for NameClaim<'a> {
-    fn from(a: &'a rr_meshcore::relay::Advert) -> Self {
+impl<'a> From<&'a rustmesh_meshcore::relay::Advert> for NameClaim<'a> {
+    fn from(a: &'a rustmesh_meshcore::relay::Advert) -> Self {
         Self {
             long_name: a.name.as_deref(),
             // MeshCore has no short name: the advert's `name` is the whole claim.
@@ -1499,19 +1499,20 @@ fn apply_name(base: &mut Neighbour, extra: &mut NodeExtra, claim: NameClaim<'_>)
 /// Whether a node *describes itself* as infrastructure.
 ///
 /// Both halves are claims — a Meshtastic `User.role` is unauthenticated
-/// ([`rr_meshtastic::nodeinfo`]'s own docs) and a MeshCore advert's signature is
+/// ([`rustmesh_meshtastic::nodeinfo`]'s own docs) and a MeshCore advert's signature is
 /// not verified on the RX path (fact 19/23) — and that is fine, because this is
 /// only the first tie-break in a candidate list that is never an answer. The
 /// numbers are firmware's, not ours: `ROLE_ROUTER`, `ROLE_REPEATER` and
-/// `ROLE_ROUTER_LATE` from [`rr_meshtastic::nodeinfo`].
+/// `ROLE_ROUTER_LATE` from [`rustmesh_meshtastic::nodeinfo`].
 ///
 /// A MeshCore `room` is deliberately **not** included: a room is an always-on
 /// chat endpoint that happens to flood, and the claim a path byte needs is "I
 /// repeat". A repeater advert is the one MeshCore says about itself.
 fn is_infrastructure(proto: &str, kind: Option<&str>, mt_role: Option<u32>) -> bool {
-    use rr_meshtastic::nodeinfo::{ROLE_REPEATER, ROLE_ROUTER, ROLE_ROUTER_LATE};
+    use rustmesh_meshtastic::nodeinfo::{ROLE_REPEATER, ROLE_ROUTER, ROLE_ROUTER_LATE};
     if proto == PROTO_MC {
-        let repeater = rr_meshcore::relay::adv_type_name(rr_meshcore::relay::ADV_TYPE_REPEATER);
+        let repeater =
+            rustmesh_meshcore::relay::adv_type_name(rustmesh_meshcore::relay::ADV_TYPE_REPEATER);
         return kind == Some(repeater);
     }
     matches!(
@@ -1616,8 +1617,8 @@ fn merge_row(base: &mut Neighbour, extra: &mut NodeExtra, incoming: &NodeRow) {
 mod tests {
     use super::*;
 
-    fn advert(name: &str, adv_type: u8) -> rr_meshcore::relay::Advert {
-        rr_meshcore::relay::Advert {
+    fn advert(name: &str, adv_type: u8) -> rustmesh_meshcore::relay::Advert {
+        rustmesh_meshcore::relay::Advert {
             pubkey: [0xAA; 32],
             timestamp: 1_795_572_832,
             adv_type,
@@ -1632,8 +1633,8 @@ mod tests {
     /// re-sends an identical advert, so an equal-or-older stamp is a replay and
     /// its claims are dropped (gap 22). A fixture that wants a second advert to
     /// be believed has to ask for one that is actually newer.
-    fn advert_at(name: &str, adv_type: u8, timestamp: u32) -> rr_meshcore::relay::Advert {
-        rr_meshcore::relay::Advert {
+    fn advert_at(name: &str, adv_type: u8, timestamp: u32) -> rustmesh_meshcore::relay::Advert {
+        rustmesh_meshcore::relay::Advert {
             timestamp,
             ..advert(name, adv_type)
         }
@@ -1672,10 +1673,10 @@ mod tests {
         short: &str,
         role: u32,
         hw: u32,
-    ) -> rr_meshtastic::nodeinfo::User {
-        let payload = rr_meshtastic::identity::user_payload(
+    ) -> rustmesh_meshtastic::nodeinfo::User {
+        let payload = rustmesh_meshtastic::identity::user_payload(
             id,
-            &rr_meshtastic::identity::UserProfile {
+            &rustmesh_meshtastic::identity::UserProfile {
                 long_name: long,
                 short_name: short,
                 role,
@@ -1683,8 +1684,8 @@ mod tests {
             },
             &[0x11; 32],
         );
-        rr_meshtastic::nodeinfo::nodeinfo_user(
-            rr_meshtastic::nodeinfo::PORTNUM_NODEINFO_APP,
+        rustmesh_meshtastic::nodeinfo::nodeinfo_user(
+            rustmesh_meshtastic::nodeinfo::PORTNUM_NODEINFO_APP,
             &payload,
         )
         .expect("our own encoder's output must decode")
@@ -1768,7 +1769,7 @@ mod tests {
         assert_eq!(row.extra.short_name.as_deref(), Some("BCH"));
         assert_eq!(
             row.extra.mt_role,
-            Some(rr_meshtastic::nodeinfo::ROLE_ROUTER)
+            Some(rustmesh_meshtastic::nodeinfo::ROLE_ROUTER)
         );
         assert_eq!(row.extra.hw_model, Some(12));
         assert_eq!(
@@ -1872,7 +1873,7 @@ mod tests {
         // A `User` with neither name: proto3 elides both, and this is a real
         // message (a `User` carrying only `id` and a public key is what a PKC
         // exchange sends).
-        let blank = rr_meshtastic::nodeinfo::User {
+        let blank = rustmesh_meshtastic::nodeinfo::User {
             id: Some("!f00d1a2b".into()),
             ..Default::default()
         };
@@ -1907,7 +1908,7 @@ mod tests {
         // A name-only announcement keeps the long name and updates the short one:
         // proto3 absence is per field, and a node that renames its OLED label has
         // really said something.
-        let only_short = rr_meshtastic::nodeinfo::User {
+        let only_short = rustmesh_meshtastic::nodeinfo::User {
             short_name: Some("BCH2".into()),
             ..Default::default()
         };
@@ -2112,8 +2113,8 @@ mod tests {
 
         // Hear the node: the captured advert, parsed the way the scan loop does.
         let raw = unhex(CAPTURED_ADVERT);
-        let f = rr_meshcore::Frame::parse(&raw).expect("a real frame parses");
-        let a = rr_meshcore::relay::parse_advert(f.payload).expect("an advert parses");
+        let f = rustmesh_meshcore::Frame::parse(&raw).expect("a real frame parses");
+        let a = rustmesh_meshcore::relay::parse_advert(f.payload).expect("an advert parses");
         assert_eq!(
             a.node_id(),
             "b40142",
@@ -2136,7 +2137,7 @@ mod tests {
         // Hear the byte: a third party's group text that `b4` stamped. It carries
         // no identity, so the path byte is all the relay table can ever be given.
         let raw = unhex(CAPTURED_STAMPED_TEXT);
-        let f = rr_meshcore::Frame::parse(&raw).unwrap();
+        let f = rustmesh_meshcore::Frame::parse(&raw).unwrap();
         assert_eq!(f.path_hops(), 1);
         store.note_mc_path(&f, None, Some(-80), Some(12), 1_040);
 
@@ -2177,8 +2178,8 @@ mod tests {
         // Our own advert, copied by the same repeater: the byte is seen again, at
         // position 0, and the node it stamps is a *different* row.
         let raw = unhex(CAPTURED_OURS_RELAYED);
-        let f = rr_meshcore::Frame::parse(&raw).unwrap();
-        let a = rr_meshcore::relay::parse_advert(f.payload).unwrap();
+        let f = rustmesh_meshcore::Frame::parse(&raw).unwrap();
+        let a = rustmesh_meshcore::relay::parse_advert(f.payload).unwrap();
         assert_eq!(a.node_id(), "7d1b09");
         store.note_mc_advert(
             &a.node_id(),
@@ -2225,7 +2226,7 @@ mod tests {
     fn a_meshtastic_relay_byte_is_the_low_byte_of_a_node_id() {
         let mut store = Store::new(64, 86_400);
         // Node 0x00B40142, heard once directly and once through relay 0x42.
-        let mut h = rr_meshtastic::RadioHeader {
+        let mut h = rustmesh_meshtastic::RadioHeader {
             to: u32::MAX,
             from: 0x00B4_0142,
             id: 0x1234_5678,
@@ -2283,7 +2284,7 @@ mod tests {
             &mut store,
             0x1111_11B4,
             "Router",
-            Some(rr_meshtastic::nodeinfo::ROLE_ROUTER),
+            Some(rustmesh_meshtastic::nodeinfo::ROLE_ROUTER),
             1_000,
         );
         store.note_mt(0x2222_22B4, Some(-50), Some(40), Some(1), 1_000);
@@ -2703,7 +2704,7 @@ mod tests {
         assert_eq!(row.extra.first_seen, 500);
         // A relay byte for a node we have never heard creates no row: `via`
         // describes a frame we heard.
-        let h = rr_meshtastic::RadioHeader {
+        let h = rustmesh_meshtastic::RadioHeader {
             to: u32::MAX,
             from: 0x0000_00FE,
             id: 1,
@@ -2737,7 +2738,7 @@ mod tests {
         store.note_mt(0x8A20_0B4D, Some(-70), Some(20), Some(0), 1_000);
 
         // 40°N 8°W to the 7th decimal, which is what firmware's `latitude_i` is.
-        let p = rr_meshtastic::ports::Position {
+        let p = rustmesh_meshtastic::ports::Position {
             latitude_i: Some(400_000_000),
             longitude_i: Some(-80_000_000),
             altitude_m: Some(120),
@@ -2811,7 +2812,7 @@ mod tests {
     #[test]
     fn a_coordinate_that_is_not_a_place_is_refused_rather_than_plotted() {
         assert!(
-            crate::neighbours::Position::from_mt(&rr_meshtastic::ports::Position {
+            crate::neighbours::Position::from_mt(&rustmesh_meshtastic::ports::Position {
                 latitude_i: Some(0),
                 longitude_i: Some(0),
                 ..Default::default()
@@ -2820,7 +2821,7 @@ mod tests {
             "0,0 is firmware's zero value, not the Gulf of Guinea"
         );
         assert!(
-            crate::neighbours::Position::from_mt(&rr_meshtastic::ports::Position {
+            crate::neighbours::Position::from_mt(&rustmesh_meshtastic::ports::Position {
                 latitude_i: Some(900_000_000), // 90.0° exactly is the edge …
                 longitude_i: Some(1_800_000_000),
                 ..Default::default()
@@ -2828,7 +2829,7 @@ mod tests {
             .is_some()
         );
         assert!(
-            crate::neighbours::Position::from_mt(&rr_meshtastic::ports::Position {
+            crate::neighbours::Position::from_mt(&rustmesh_meshtastic::ports::Position {
                 latitude_i: Some(910_000_000), // … 91° is a bug
                 longitude_i: Some(0),
                 ..Default::default()
@@ -2836,7 +2837,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            crate::neighbours::Position::from_mt(&rr_meshtastic::ports::Position {
+            crate::neighbours::Position::from_mt(&rustmesh_meshtastic::ports::Position {
                 latitude_i: None,
                 longitude_i: Some(-80_000_000),
                 altitude_m: Some(120),

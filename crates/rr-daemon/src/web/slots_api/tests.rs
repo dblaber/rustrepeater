@@ -531,7 +531,7 @@ fn a_slot_that_names_its_role_keeps_it_and_the_view_says_where_it_came_from() {
     assert_eq!(plan[0].role, Some("router".into()));
     assert_eq!(
         plan[0].role(cfg.mt_role()),
-        rr_meshtastic::role::Role::Router,
+        rustmesh_meshtastic::role::Role::Router,
         "this air plays router even though [relay] role is client"
     );
 
@@ -575,7 +575,7 @@ fn an_unknown_role_is_refused_by_name_and_the_canonical_spelling_is_written() {
     let cfg = parse(&new);
     assert_eq!(
         cfg.scan_plan()[0].role(cfg.mt_role()),
-        rr_meshtastic::role::Role::RouterLate
+        rustmesh_meshtastic::role::Role::RouterLate
     );
 }
 

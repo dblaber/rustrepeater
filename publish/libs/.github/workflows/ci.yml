@@ -1,0 +1,30 @@
+name: ci
+
+# Runs on the GitHub mirror. The primary is GitLab, whose pipeline is
+# `.gitlab-ci.yml` beside this file, and both are thin callers of one script —
+# `tools/ci.sh` — so a step added there lands on both hosts and cannot be true on
+# one and stale on the other.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt · clippy · test · doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # fmt --check · clippy -D warnings · test --workspace · doc with
+      # RUSTDOCFLAGS=-D warnings. Nothing in it needs a radio: every
+      # hardware-touching test runs against rustmesh-sim's modelled chip, and
+      # `rspike` is built and never run.
+      - run: sh tools/ci.sh

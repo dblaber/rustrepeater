@@ -1,8 +1,0 @@
-[package]
-name = "rr-core"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Protocol-agnostic repeater core: dedup, airtime budget, TX queue"
-
-[dependencies]

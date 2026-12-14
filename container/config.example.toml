@@ -28,7 +28,7 @@ name = "rustrepeater"
 
 # One adapter on the host: leave [radio.usb] out and it auto-detects. Two
 # adapters: name the PHYSICAL PORT PATH, not bus/address — those move on every
-# replug and reboot. `rr-cli devices --all-usb` prints the path.
+# replug and reboot. `rmesh devices --all-usb` prints the path.
 #
 # This is *inside* the container, and the container now sees exactly one USB
 # device node (docker-compose.yml), so auto-detect can only find the radio. The
@@ -170,7 +170,7 @@ contention = true
                             # to the identity key's leading byte (the node id)
 
 # The companion socket binds 127.0.0.1 inside the container, so it is reachable
-# with `docker compose exec rustrepeater rr-cli ctl --port 7790 status`, not
+# with `docker compose exec rustrepeater rmesh ctl --port 7790 status`, not
 # through a published port.
 [server]
 port = 7790

@@ -10,7 +10,7 @@
 //! where a channel actually opened the frame.
 //!
 //! The rule the rest of the API obeys still applies here: this handler only
-//! reads [`Shared`]. The scan loop owns the radio, and a page that wants a
+//! reads [`crate::server::Shared`]. The scan loop owns the radio, and a page that wants a
 //! frame heard differently changes the config and restarts.
 //!
 //! Plaintext appears only for frames an armed channel decrypted. There is no

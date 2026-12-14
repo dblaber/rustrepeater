@@ -62,7 +62,7 @@
 #     /usr/lib/udev/rules.d/50-udev-default.rules:74  MODE="0664" Set mode: 0664
 #
 #   which is why the node is `crw-rw-r-- root:usb` today and a user in the `usb`
-#   group can already run rr-cli. A rule numbered 99 wins over both, so adding
+#   group can already run rmesh. A rule numbered 99 wins over both, so adding
 #   GROUP="plugdev", MODE="0660" — the Debian idiom — silently moved the node to
 #   another group and dropped the world read bit; anyone who relied on `usb` and
 #   was not in `plugdev` lost the radio. So the shipped rule adds only the name.
@@ -88,19 +88,19 @@
 #
 #   (verified the same way: the matching serial fires, a non-matching one does
 #   not). Whether two of these clones carry *different* serials is not something
-#   one adapter can prove — check with `rr-cli devices`, which prints the
+#   one adapter can prove — check with `rmesh devices`, which prints the
 #   iSerialNumber rusb reads. The alternatives, both weaker:
 #
 #     * KERNEL=="3-2" — a USB device's kernel name *is* its topology path, the
-#       same string `rr-cli devices` prints and `[radio.usb] port` takes. Stable
+#       same string `rmesh devices` prints and `[radio.usb] port` takes. Stable
 #       while the adapter stays in that socket; the bus number is part of the
 #       name, so a controller that enumerates differently needs the rule re-read.
 #     * ATTR{devnum} — moves on every replug. Not an identity.
 #
 #   Note the same split inside the daemon: `[radio.usb] serial` is documented in
 #   crates/rr-daemon/src/config.rs as absent on the MeshToad, and
-#   crates/rr-ch341/src/enumerate.rs documents it as present. This bench's adapter
-#   has one (ID_SERIAL_SHORT above), which is the second comment. `rr-cli devices`
+#   crates/rustmesh-ch341/src/enumerate.rs documents it as present. This bench's adapter
+#   has one (ID_SERIAL_SHORT above), which is the second comment. `rmesh devices`
 #   is the arbiter on your host.
 
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1a86", ATTR{idProduct}=="5512", SYMLINK+="rustrepeater-radio"

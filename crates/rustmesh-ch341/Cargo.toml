@@ -1,0 +1,12 @@
+[package]
+name = "rustmesh-ch341"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: the framing here was measured on this board's USB traces
+# (AGENTS.md §Verified facts 1/2), not read out of any GPL driver.
+license = "MIT OR Apache-2.0"
+description = "Userspace CH341 USB-to-SPI/GPIO driver (UIO/SPI stream protocol) via rusb"
+
+[dependencies]
+rusb = "0.9"
+thiserror.workspace = true

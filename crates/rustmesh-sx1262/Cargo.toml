@@ -1,0 +1,15 @@
+[package]
+name = "rustmesh-sx1262"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: opcodes and registers from the Semtech SX1262
+# datasheet, cross-checked against RadioLib (MIT) and openhop (MIT).
+license = "MIT OR Apache-2.0"
+description = "SX1261/SX1262/SX1268 LoRa radio driver over an abstract bus (SPI + out-of-band CS/RESET/BUSY)"
+
+[dependencies]
+# Symbol time / LDRO threshold come from rustmesh-airtime's bandwidth table: the integer
+# `bw_khz` spelling (62) is not the bandwidth on air (62.5 kHz), and one table
+# has to hold that fact for the whole tree. rustmesh-airtime is dependency-free math.
+rustmesh-airtime.workspace = true
+thiserror.workspace = true

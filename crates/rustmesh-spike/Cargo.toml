@@ -1,0 +1,19 @@
+[package]
+name = "rustmesh-spike"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: a lab probe over the permissive crates; it links no GPL
+# code, and what it measures is the chip.
+license = "MIT OR Apache-2.0"
+description = "Phase-0 bring-up probe: CH341 + SX1262 (MeshToad) sanity tests"
+
+[[bin]]
+name = "rspike"
+path = "src/main.rs"
+
+[dependencies]
+rustmesh-ch341.workspace = true
+rustmesh-sx1262.workspace = true
+rustmesh-airtime.workspace = true
+rustmesh-meshtastic.workspace = true
+rustmesh-meshcore.workspace = true

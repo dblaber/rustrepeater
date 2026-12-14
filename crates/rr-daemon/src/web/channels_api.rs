@@ -726,7 +726,10 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
 
 /// The two hex digits a frame header carries for (name, key).
 fn hex_hash(name: &[u8], psk: &[u8]) -> String {
-    format!("{:02X}", rr_meshtastic::crypto::channel_hash(name, psk))
+    format!(
+        "{:02X}",
+        rustmesh_meshtastic::crypto::channel_hash(name, psk)
+    )
 }
 
 /// The key material: the operator's own bytes, or a fresh CSPRNG draw.
@@ -1727,7 +1730,7 @@ admin_password = "fixture-password"
             ch["hash"].as_str().expect("a 2-hex hash"),
             format!(
                 "{:02X}",
-                rr_meshcore::channel::channel_hash_variants(&key).0
+                rustmesh_meshcore::channel::channel_hash_variants(&key).0
             )
         );
 
@@ -1877,7 +1880,10 @@ admin_password = "fixture-password"
         assert_eq!(psk.len(), 16, "AES-128 as asked");
         assert_eq!(
             v["data"]["channel"]["hash"].as_str().unwrap(),
-            format!("{:02X}", rr_meshtastic::crypto::channel_hash(b"dmb", &psk))
+            format!(
+                "{:02X}",
+                rustmesh_meshtastic::crypto::channel_hash(b"dmb", &psk)
+            )
         );
 
         // In place, not appended: one line, and still exactly one `[channel]`.
@@ -2637,8 +2643,14 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         let run = Run::new(MT);
         let before = run.text();
         let psk = decode(KEY32);
-        let old = hex(&[rr_meshtastic::crypto::channel_hash(b"dmb", &psk)], true);
-        let new = hex(&[rr_meshtastic::crypto::channel_hash(b"dmb-2", &psk)], true);
+        let old = hex(
+            &[rustmesh_meshtastic::crypto::channel_hash(b"dmb", &psk)],
+            true,
+        );
+        let new = hex(
+            &[rustmesh_meshtastic::crypto::channel_hash(b"dmb-2", &psk)],
+            true,
+        );
         assert_ne!(old, new, "the fixture would not be testing anything");
 
         let (status, v, raw) = post(

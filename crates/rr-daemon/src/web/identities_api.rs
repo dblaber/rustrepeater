@@ -1231,8 +1231,8 @@ listen = "127.0.0.1:0"
     }
 
     /// The seed line of a key file — the last non-comment, non-empty line, the
-    /// shape [`rr_meshcore::identity::format_seed_file`] and
-    /// [`rr_meshtastic::identity::format_secret_file`] both write. What a test
+    /// shape [`rustmesh_meshcore::identity::format_seed_file`] and
+    /// [`rustmesh_meshtastic::identity::format_secret_file`] both write. What a test
     /// asserts never appears in an answer.
     fn seed_line(path: &std::path::Path) -> String {
         let text = std::fs::read_to_string(path).expect("the key file");

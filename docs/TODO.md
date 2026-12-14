@@ -14,7 +14,7 @@ has to respect, and where it landed when it landed.
 | 2 | TX page: choose which channel to send on | done — `POST /api/send` takes a channel **name**, validated against the rows the engine pushed; `/tx` has the picker and the send receipt |
 | — | "Couldn't transmit meshcore default — it says channel not defined" (2026-12-08) | **fixed** — MeshCore's published `Public` group key was armed for RX and never for TX, and a MeshCore send resolved its key solely from `[[mc_channels]]`, which the bench file has never had. MeshCore's hash is `sha256(secret)[0]`, so that key *is* one addressable channel (`0x11`) with a name, unlike Meshtastic's unnamed default, and it is now a built-in row: `POST /api/send {"protocol":"meshcore"}` answers `channel:"Public", channel_hash:"11"` on a file with no MeshCore rows, `/tx` offers it, and `remove` of the last row warns that the egress moved there. `[relay] default_channel = false` is still the off switch. See *A MeshCore send no longer needs a `[[mc_channels]]` row* in AGENTS.md |
 | — | "Traceroutes are still not working — I could see the tr message go out and come back, but rustrepeater can't handle it" (2026-12-09) | **fixed 2026-12-09, not yet witnessed on air** — two defects. (1) **`rebroadcast_verdict` required `is_broadcast()`, so no unicast was ever relayed.** Firmware's rule is `!isToUs(p) && !isFromUs(p)` (`fw:src/mesh/NextHopRouter.cpp:266`) with no broadcast test, and a traceroute is unicast on **both** legs (`TraceRouteModule.cpp:735`, `MeshModule.cpp:268`) — so every trace and every private message between two other nodes was counted `skip`ped here in both directions, while gap 27's correct rewrite stayed unreachable. `to == 1` (`BROADCAST_NO_LORA`) moved into the early `Skip` as the one destination the broadcast test had been protecting. (2) **Our trace answer carried the request's `Data` envelope** — `want_response` set, the request's `dest`, `bitfield: 3`, no `request_id` — which firmware reads as a *new request* (`Router.cpp:1088` re-derives `want_response` from the bitfield), so the node we answered was obliged to answer our answer; `crypto::data_reply` now builds the fresh `Data` that `allocDataProtobuf` + `setReplyTo` build. Graded by `a_unicast_trace_for_another_node_is_relayed_not_skipped` (verified to fail `rx=1, aired=0` with the old clause restored) plus envelope assertions on the reply test; reasoning in rows 30/31 of [`protocol-adherence.md`](protocol-adherence.md) and AGENTS.md fact 49. Cross-radio is unchanged deliberately — `engine::ingress_frame` still offers only broadcast/flood frames to the bridge, so a unicast is repeated on the radio that heard it and no further. Grading on air needs a trace **from a peer through us** (a node never repeats its own frames, fact 29); the capture sent with the report (`meshmonitor` 4472551–4472553) is a working trace between two *other* nodes, sent by **a deployment, not this checkout's bench** — this tree's Meshtastic identities are `!150d024b` (`config/mt-identity.key`) and the sim bench's |
-| 3 | Noise floor, packet cadence and channel usage: show and graph them | done — `GetRssiInst` sampled in RX, gaps and busy fraction derived per slot; `/api/noise` plus the `condition` block on `/api/metrics`, the overview's air-activity row and the `/metrics` panels. **The opcode is now proven on this clone**: `rr-spike --noise 30` on the bench read −86…−88 dBm across 30 in-RX reads (all plausible) and −127 dBm / raw `0xff` on the three reads taken outside RX, which its plausibility gate rejects — see §1.3-43 |
+| 3 | Noise floor, packet cadence and channel usage: show and graph them | done — `GetRssiInst` sampled in RX, gaps and busy fraction derived per slot; `/api/noise` plus the `condition` block on `/api/metrics`, the overview's air-activity row and the `/metrics` panels. **The opcode is now proven on this clone**: `rspike --noise 30` on the bench read −86…−88 dBm across 30 in-RX reads (all plausible) and −127 dBm / raw `0xff` on the three reads taken outside RX, which its plausibility gate rejects — see §1.3-43 |
 | 3b | Snoop: packet viewer dialog for decrypted packets — the decoded content, not just the protobuf dump | done — `viewer.rs` builds the `view`, `GET /api/snoop/packet/<seq>` serves it, `PacketViewerDialog.tsx` opens it from a `/snoop` row, a neighbour row and a map marker |
 | 4 | Neighbours page: click a row for details/metrics, with a link into the packet viewer for the packet the name came from and the last packet heard | done — the row opens a detail dialog; its two links are resolved against the ring at read time, so an aged-out frame says so instead of pointing at nothing |
 | — | Neighbours on a map: a new webserver tab plotting the positions neighbours report | **done** — `/map` is Leaflet over OpenStreetMap raster tiles with pan/zoom and click-through to the node panel and the packet viewer. It is the dashboard's only third-party asset, so the CSP names `https://tile.openstreetmap.org` in `img-src` and `docs/osm-tile-usage.md` records the attribution. **The tiles were blocked until 2026-12-03: the daemon's `Referrer-Policy: no-referrer` made OSM's CDN answer every tile with a 200-status "Access blocked" placeholder, so nothing reported an error. Fixed to `origin-when-cross-origin` and browser-verified — 12/12 tiles, no `x-blocked`, referer = the daemon's origin** |
@@ -28,7 +28,7 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "Add a way to configure advert thresholds … defaults 1 every twelve hours. Position … one every 12 hours" (2026-12-09) | **done and verified on air 2026-12-09** — three things. (1) `BROADCAST_DEFAULT_INTERVAL_S` = **43200 s (12 h)** is now the `interval_s` default for `[mc_advertise]`, `[nodeinfo]` **and** `[position]`, replacing three numbers no operator chose (advert 7200, nodeinfo 14 400, position 3600); a file's own value still outranks it, so the bench's explicit `interval_s = 7200` is untouched. The floors are unchanged and per table (advert 60 s, nodeinfo 3600 s, and firmware's 21 960 s stationary-position **raise** for `[position]`, which lifts rather than refuses), ceiling `MAX_INTERVAL_S` 30 d. (2) The range is **served**, not copied: `GET /api/config/effective` answers `interval_min_s` / `interval_max_s` / `interval_default_s` per table from the same constants the routes validate against, and `[position]` adds `interval_floor_s` (21 960) beside `effective_interval_s` — its `interval_min_s` is **1** on purpose, because the write is legal and the air raises it. (3) `effective` grew `mc_advertise_file` / `nodeinfo_file` / `position_file` — the file's half, which is the editor's subject, because every identity write is a file write and an editor that re-read the armed table shows the operator no change at all (`channels_file`/`mqtt_file` already worked this way; the identity tables had not). Measured on air: `[mc_advertise] interval_s = 60` put adverts at `t=0.000 s` and `t=60.002 s` with `ts` 60 apart and `mode=0x20 irq=0x0001` on both; `[nodeinfo] interval_s = 3600` sent at t=28 s; `[position] interval_s = 60` armed and announced as `every 21960 s` and still transmitted at t=0.106 s. Plus **`POST /api/config/password`** — the dashboard can now set its own credential (see the auth round in AGENTS.md and *Changing the admin password* in `docs/web-api.md`) |
 
 | — | "This whole asking user to restart thing is awkward … make the apply button just change it to begin with" (2026-12-13) | **done, graded live 2026-12-13** — a config write now **applies itself**: every config route writes the file *and* parks the run's own cooperative reload (the same request `POST /api/restart` parks), so the loop flushes `[state]`, publishes the MQTT good-bye, and `exec`s its own argv in the same PID armed from the new file. `"restart": false` stages a write for a script doing several at once; `restarting` says whether *this* write parked one; `GET /api/status` grew `config: {path, pending}` so the pending state is visible from any page (`RunControls` shows **Restart to apply**). A `[[radios]]` fabric stages rather than reloading — one process owns every board. No-op wording is one pair everywhere: **`Config updated` / `No changes`**. Graded: 667 `rr-daemon` tests, a live sim run whose armed plan moved `sf 11 → 10` with the PID unchanged, and a new `tools/mqtt-smoke/run.sh` phase. See *Write, and it applies itself* below |
-| — | "i tried adding an identity and its buggy … error when adding and removing identities" (2026-12-13) | **fixed 2026-12-13, graded live on a sim run in the deployed file's shape** — the refusal was `[mc_relay] path_hash = "auto" … but [mc_advertise] is disabled`, and it answered *every* add and remove because two halves of the new entity model disagreed about a legacy file. A declared `[[identities]]` row **covered its kind**, so the one the dashboard creates (switched off, because a MeshCore advert with no name is refused by every peer) silently silenced the identity the run broadcasts with, moved `run.my_id` and the node id, and took the relay's stamp away — while `Config::validate` still asked `mc_advertise.enabled` about that stamp and about `[retry]` overhear, so a file whose MeshCore identity was a row refused to load and every identity write (which revalidates the whole file) answered it. A declared row is now just **added**: `identity_entities()` is every enabled table plus every enabled row, built-in first, so the first entity of a kind — what this radio originates as and what the relay stamps with — is exactly what it was before the click; handing a row the run's identity means turning the table off. `Config::mc_advert_armed()` is the one question for "does anything stamp us", so disabling one of two armed adverts is allowed and only the write leaving none is refused. Four more things the flow (not the reading) found: `add` honours `enabled` and answers the row it generated (`mc_advertise-1`, not `entity: null`); `kind: "position"` is accepted and **once** (`[position] enabled` counts; a second is 409, `validate` holds the same rule); an id that names a built-in identity is refused; and MeshCore's `isValidName` rule moved to `rr_meshcore::identity::name_problem` and now runs in `Config::validate` over **both** identity halves — `advert_data` *strips* `[ ] \ : , ? *` and truncates a long one, so the file and the peer's display would disagree about who we are. 906 workspace tests green; the operator's own click sequence on a sim run started from the deployed file's shape. See *Identities are named rows and slots select them* in AGENTS.md |
+| — | "i tried adding an identity and its buggy … error when adding and removing identities" (2026-12-13) | **fixed 2026-12-13, graded live on a sim run in the deployed file's shape** — the refusal was `[mc_relay] path_hash = "auto" … but [mc_advertise] is disabled`, and it answered *every* add and remove because two halves of the new entity model disagreed about a legacy file. A declared `[[identities]]` row **covered its kind**, so the one the dashboard creates (switched off, because a MeshCore advert with no name is refused by every peer) silently silenced the identity the run broadcasts with, moved `run.my_id` and the node id, and took the relay's stamp away — while `Config::validate` still asked `mc_advertise.enabled` about that stamp and about `[retry]` overhear, so a file whose MeshCore identity was a row refused to load and every identity write (which revalidates the whole file) answered it. A declared row is now just **added**: `identity_entities()` is every enabled table plus every enabled row, built-in first, so the first entity of a kind — what this radio originates as and what the relay stamps with — is exactly what it was before the click; handing a row the run's identity means turning the table off. `Config::mc_advert_armed()` is the one question for "does anything stamp us", so disabling one of two armed adverts is allowed and only the write leaving none is refused. Four more things the flow (not the reading) found: `add` honours `enabled` and answers the row it generated (`mc_advertise-1`, not `entity: null`); `kind: "position"` is accepted and **once** (`[position] enabled` counts; a second is 409, `validate` holds the same rule); an id that names a built-in identity is refused; and MeshCore's `isValidName` rule moved to `rustmesh_meshcore::identity::name_problem` and now runs in `Config::validate` over **both** identity halves — `advert_data` *strips* `[ ] \ : , ? *` and truncates a long one, so the file and the peer's display would disagree about who we are. 906 workspace tests green; the operator's own click sequence on a sim run started from the deployed file's shape. See *Identities are named rows and slots select them* in AGENTS.md |
 | — | "Fix the UI feedback when changes are applied/restarted — quick and simple, not wordy" (2026-12-11, with a screenshot of the MQTT card) | **done, browser-graded 2026-12-11** — the notice the operator photographed was three sentences saying one thing, and it was drawn as three narrow columns because `.notice` is `display: flex`. One box now (`ui/src/components/WriteOutcome.tsx`): a two-word past-tense title, one clause, at most two short details, the daemon's `warnings` verbatim, the paths as chips, and the Restart button as the box's own child. Every server `note` was cut to one short clause (`restart to start the schedule`, `restart to apply`, `the file already said this`), because `restart_required` / `changed` / `matches_running` are the fields that carry those facts. See *Write confirmations* below |
 | — | "This is confusing and not clear … simplify this and make it easier to understand what this even means" — the identity card's `[nodeinfo]` box (2026-12-11, pasted in full) | **done** — the box said `Written [nodeinfo]` / `restart to stop the schedule — next frame due in 641 s` / `broadcasts no nodeinfo`: a TOML key as the title, a countdown that read as a contradiction of the clause beside it, and a fragment restating the title. The title now names what the operator touched and the state it is in (`Meshtastic nodeinfo off`, `MeshCore adverts on`, `Position updated`), the note's vocabulary is the card's own (`restart to stop broadcasting`), a disable's countdown is phrased as a consequence of not restarting yet (`until then, the next frame goes out in 641 s`), and the planned bullet only appears on a write that arms something (`after restart: nodeinfo every 12 h as "…"`). See *Write confirmations, round two* below |
 | — | "Separate MQTT broker for meshtastic vs meshcore" (2026-12-11) | **done 2026-12-11, browser-verified** — `[mqtt.meshtastic] url` / `[mqtt.meshcore] url` (with their own `username`/`password`/`password_env`) override `[mqtt]`'s for that protocol's session alone. Shadowing per chain: a slice holding a `password`/`password_env` resolves its own chain alone, `url`/`username` fall back field by field; `enabled = true` needs a broker *somewhere*, not everywhere. `mqtt::start` resolves broker and password per airframe, so one protocol's dead broker is that protocol's row while the other keeps publishing; each session dials its own username. The route takes the slice keys, gates a slice `password` by `key_edits`, removes a dead slice `password_env` silently in the same write, refuses an unset slice env with no slice password; `mqtt_file.<air>.url` is served parsed and a slice `password` as `{set, len}` (a hand-written one was the place the old slice loop served raw). Dashboard: a Broker URL field per airframe (blank = the shared broker; clearing one is a real edit) and a Default/Meshtastic/MeshCore picker on the broker-password card. Graded: two mosquitto instances (18841/18842), both sessions connected to their own broker with a retained status on each, and 27/27 CDP checks on `/config` — seeds, the two live rows, the picker's per-target write, the slice-url write and clear, no overflow at 360 px. See the 2026-12-11 paragraph in AGENTS.md |
@@ -173,7 +173,7 @@ restart would do, and keeps its sentence mid-reload.
 
 `GET /api/status` grew a `config` block — `{path, pending}` — from
 `Shared::config_pending()`, a **text** compare of the file on disk against the
-bytes this process armed from. `rr-cli ctl status` answers it too, because
+bytes this process armed from. `rmesh ctl status` answers it too, because
 `dispatch("status")` is one payload for both transports. `pending: null` means
 unknown (a run with no file), never *up to date*; the UI lights the control only
 on `=== true`.
@@ -199,7 +199,7 @@ on `=== true`.
   contains that string anywhere.
 * `RunControls` carries the operator's other half: when `config.pending` is
   **Restart to apply**, the sidebar's second control is that, labelled for what
-  it does, whatever page you are on and whoever made the change (`rr-cli`,
+  it does, whatever page you are on and whoever made the change (`rmesh`,
   another tab, a hand edit).
 * All eight write surfaces converted — `/config` (apply, mc_relay, MQTT panel,
   broker passwords), `/slots`, `/channels`, `/identities` — each refetches on the
@@ -390,7 +390,7 @@ new keys.
 
 | Gap | What landed | Status |
 |---|---|---|
-| 1 | `[relay] wake_slot` + `wake_probe_ms` / `wake_timeout_s` / `wake_active_ms`: one slot continuously received, the named slot probed; a hit extends the active cadence | code + `rr-sim` tests; **not on air** |
+| 1 | `[relay] wake_slot` + `wake_probe_ms` / `wake_timeout_s` / `wake_active_ms`: one slot continuously received, the named slot probed; a hit extends the active cadence | code + `rustmesh-sim` tests; **not on air** |
 | 2 | Adaptive CAD `detPeak` per slot (`peak_adj`, 10 s window, >5 % raises, six <1 % windows lower, offset 0 = old byte) | pure/unit/sim tests; real-noise raise **not on air** |
 | 3 | `false_hits` / `false_pre` / `late` kept apart per slot, in `/api/noise`, `/api/metrics` (minute sums) and `/metrics` | unit + API + sim tests |
 | 4 | `[retry]` modes (off default) + MeshCore overhear stand-ins; same queue/LBT path; `/api/status` retry/overhear attempt counters | unit + sim tests; peer echo and firmware acceptance **not on air** |
@@ -519,7 +519,7 @@ it in `/tmp/opencode`. Both now read `client`.
 ## 1 — Neighbours: state, names, direct-only, relay bytes
 
 - **Keep state**: neighbours are already persisted and restored
-  (`rr-cli ctl nodes`), so this is about what is stored per neighbour, not new
+  (`rmesh ctl nodes`), so this is about what is stored per neighbour, not new
   plumbing. Names collected from nodeinfo must survive a restart.
 - **Names**: Meshtastic `NODEINFO_APP` (**portnum 4**, from firmware's own
   `PortNum` enum — an earlier note here said 6, which is `ADMIN_APP`) packets
@@ -629,7 +629,7 @@ of them packet RSSI:
      clone has caught us assuming an opcode before (§1.3-2), so the read is
      cheap, rate-limited, never on a poll with a frame event pending (fact 37),
      and a failed or implausible read is **no sample**, never 0 dBm.
-     `rr-spike --noise` prints 20 real reads to settle whether `0x15` exists
+     `rspike --noise` prints 20 real reads to settle whether `0x15` exists
      here.
    - `heard_frames`: the floor implied by what the PHY reported, CRC failures
      included. Real, and useful, but it is a *consequence* of the floor.
@@ -643,7 +643,7 @@ per-*frame* signal, a different thing, and the page labels them apart.
 
 **Landed, and the opcode question is settled.** `GetRssiInst` (`0x15`) is real on
 this clone and its answer is only a level **while the chip is in RX** (fact 43,
-`docs/low-level-radio.md` §13): `rr-spike --noise 30` got 30/30 plausible in-RX
+`docs/low-level-radio.md` §13): `rspike --noise 30` got 30/30 plausible in-RX
 reads at −86…−88 dBm on idle 906.875 MHz air, and the three reads taken after the
 chip had left RX answered raw `0xff` → −127 dBm. So the driver returns the raw
 byte, `rssi_inst_plausible` (−125…−20 dBm) decides, and an out-of-band read is **no
@@ -689,7 +689,7 @@ The offline suite pins both airframes and both outcomes: text, a position, a
 nodeinfo, a `Routing` **ack** (an empty `Routing` *is* firmware's success answer), a
 `RouteDiscovery` with its route, an advert, a resolved flood path, a MAC-failed
 frame, an undecodable payload and a MeshCore frame no key opens. `PORT_NUM_ENUMS`
-became `rr-meshtastic/src/ports.rs`, cited line by line to `PortNum.proto` and
+became `rustmesh-meshtastic/src/ports.rs`, cited line by line to `PortNum.proto` and
 `Telemetry.proto`, with `AdminMessage`'s 100+ variant list deliberately **not**
 transcribed: an unknown enum value answers `"unknown"` and an unknown port stays
 `"port 67"`, which is the difference between a viewer and a guesser.
@@ -890,14 +890,14 @@ daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
 
 | # | Ask | Status |
 |---|---|---|
-| 1 | A scanner that sweeps whatever the LoRa radio supports (frequencies, spread factors, …), to find what is out there | **landed and graded on air (fact 44)** — `rr-spike --scan-probe` measured the physics first: cross-combo CAD is blind at every shape tested, detPeak sf+16 cuts false alarms at center but the probe's off-center phases ran sf+13 and saw the ±125 kHz air at a 21% hit rate, so the survey probes at **sf+13** with baseline rows pricing the floor. `[survey]` config + `/api/scan` + a `/scan` dashboard page landed; the engine walks the grid (every-cycle energy map, fine lattice at **bw/8** steps — the demod skirt is measured (`--demod-skirt`): ±BW/8 demodulates fully, ±BW/4 is asymmetric (only the −side sometimes completes, an AFC pull), per-row persistence across restarts, sync rotation gated on no-frame-artifacts arms) and is sim-green; the 900 s on-air trial detected the live MT air at its own grid point and decoded one of its frames (`906875000/11/250/meshtastic: 7 visits, 2 hits, 1 decoded`) while the ±125 kHz rows got hits with zero decodes — detection reaches ±BW/2, demodulation needs ±BW/8, and `step_khz` is the operator's lever |
-| 2 | A restart button on the slots page, instead of just "restart required" | **done and verified end to end on a sim run** — `POST /api/restart` parks like shutdown; the loop exits cooperatively (state flush + MQTT goodbye) and the process re-execs itself with the same argv in the same PID (806959 before and after, state written then restored, socket rebound); `rr-cli ctl restart` sends it; `/slots` has the button that polls `matches_running` until it flips true. A `[[radios]]` fabric run refuses it at loop-top with the message naming why (verified: parked, refused, daemon stayed alive) |
+| 1 | A scanner that sweeps whatever the LoRa radio supports (frequencies, spread factors, …), to find what is out there | **landed and graded on air (fact 44)** — `rspike --scan-probe` measured the physics first: cross-combo CAD is blind at every shape tested, detPeak sf+16 cuts false alarms at center but the probe's off-center phases ran sf+13 and saw the ±125 kHz air at a 21% hit rate, so the survey probes at **sf+13** with baseline rows pricing the floor. `[survey]` config + `/api/scan` + a `/scan` dashboard page landed; the engine walks the grid (every-cycle energy map, fine lattice at **bw/8** steps — the demod skirt is measured (`--demod-skirt`): ±BW/8 demodulates fully, ±BW/4 is asymmetric (only the −side sometimes completes, an AFC pull), per-row persistence across restarts, sync rotation gated on no-frame-artifacts arms) and is sim-green; the 900 s on-air trial detected the live MT air at its own grid point and decoded one of its frames (`906875000/11/250/meshtastic: 7 visits, 2 hits, 1 decoded`) while the ±125 kHz rows got hits with zero decodes — detection reaches ±BW/2, demodulation needs ±BW/8, and `step_khz` is the operator's lever |
+| 2 | A restart button on the slots page, instead of just "restart required" | **done and verified end to end on a sim run** — `POST /api/restart` parks like shutdown; the loop exits cooperatively (state flush + MQTT goodbye) and the process re-execs itself with the same argv in the same PID (806959 before and after, state written then restored, socket rebound); `rmesh ctl restart` sends it; `/slots` has the button that polls `matches_running` until it flips true. A `[[radios]]` fabric run refuses it at loop-top with the message naming why (verified: parked, refused, daemon stayed alive) |
 
 ## 2026-12-02 round — starting a scan from the dashboard
 
 | # | Ask | Status |
 |---|---|---|
-| 1 | "Can't the scan start from the GUI? I would like to start the scan from the GUI, which would stop the repeater for the duration of the scan." | **done and verified end to end on a sim run** — `POST /api/scan/start` parks a mode switch (`server::dispatch("scan")`, so `rr-cli ctl scan-start` is the same request) and the scan loop's last act execs `survey <file> --seconds <window> --resume <mode>` **in the same PID**, after the cooperative exit (state flush + retained `reason:"clean"` before DISCONNECT — fact 40's ordering). Measured on `backend = "sim"`: `run` → start → `mode:"survey"`, `phase:"scanning"`, `until` set, `POST /api/send` `409 code=survey`, double start `409 scanning`; a 1-minute window closed itself and the log came back with the relay banner and `mode:"run"`; `POST /api/scan/stop` from a 10-minute window returned to `run` in ~5 s. A file with no `[survey]` is handled the way `/slots` handles a plan: the route writes the default grid through `config_api::write_toml` (`.bak` at `0600`, `moved`/`written`/`diff` in the answer) — **only the keys the request named**, so `{}` against a file that already walks a grid writes nothing. The page's Start/Stop lives in a card above the table, holds its pending state until `mode` moves *away from the mode the request was made in* (the view lags a dwell — clearing on the awaited mode was the first version and it dropped the message early), and counts the window down from the daemon's `until`. A signal still **ends** the process rather than resuming: `docker stop` on a scanning run must not leave a repeater the supervisor asked to kill. |
+| 1 | "Can't the scan start from the GUI? I would like to start the scan from the GUI, which would stop the repeater for the duration of the scan." | **done and verified end to end on a sim run** — `POST /api/scan/start` parks a mode switch (`server::dispatch("scan")`, so `rmesh ctl scan-start` is the same request) and the scan loop's last act execs `survey <file> --seconds <window> --resume <mode>` **in the same PID**, after the cooperative exit (state flush + retained `reason:"clean"` before DISCONNECT — fact 40's ordering). Measured on `backend = "sim"`: `run` → start → `mode:"survey"`, `phase:"scanning"`, `until` set, `POST /api/send` `409 code=survey`, double start `409 scanning`; a 1-minute window closed itself and the log came back with the relay banner and `mode:"run"`; `POST /api/scan/stop` from a 10-minute window returned to `run` in ~5 s. A file with no `[survey]` is handled the way `/slots` handles a plan: the route writes the default grid through `config_api::write_toml` (`.bak` at `0600`, `moved`/`written`/`diff` in the answer) — **only the keys the request named**, so `{}` against a file that already walks a grid writes nothing. The page's Start/Stop lives in a card above the table, holds its pending state until `mode` moves *away from the mode the request was made in* (the view lags a dwell — clearing on the awaited mode was the first version and it dropped the message early), and counts the window down from the daemon's `until`. A signal still **ends** the process rather than resuming: `docker stop` on a scanning run must not leave a repeater the supervisor asked to kill. |
 
 ## UI audit round — 2026-12-03 (operator-driven)
 
@@ -989,7 +989,7 @@ picker still reported `Auto` pressed.
 
 | # | Ask | Status |
 |---|---|---|
-| 1 | On-demand "send advert" from Overview | **done** — `POST /api/advert` parks a request (`protocol: "meshcore" \| "meshtastic" \| "both"`), each identity half on `/` has a **Send now** button, and `rr-cli ctl advert --protocol …` does it from the shell |
+| 1 | On-demand "send advert" from Overview | **done** — `POST /api/advert` parks a request (`protocol: "meshcore" \| "meshtastic" \| "both"`), each identity half on `/` has a **Send now** button, and `rmesh ctl advert --protocol …` does it from the shell |
 | 2 | Overview: when the last advert went out, and when the next is due | **done** — `IdentitySide.last_epoch` beside `next_epoch`; each half prints `last sent 12 s ago` / `next in 3 h 59 min`, and `sent N this run` remains the run's own counter |
 | 3 | Fixed position: configure lat/lon/alt, publish it | **done** — `[position]` table, `POST /api/config/position` (preview/rewrite, `.bak`, `restart_required`), and a **Fixed position** card on `/` |
 
@@ -1181,13 +1181,13 @@ this bench today. They are deliberately outside the current round's scope.
 | G2 | **No directed-unicast next-hop re-resolution or ACK-tracked retransmission.** For `next_hop == our last byte` we relay with `next_hop = 0` (flood); firmware re-resolves a next hop for the destination and starts retransmissions until ACK/heard delivery. | `NextHopRouter::sendWithNextHop` (`NextHopRouter.cpp:116-128`), dispatch (`:293-294`), `getNextHop` (`:315-378`), `doRetransmissions` (`:455-562`) | A directed unicast may take a flood path instead of the sender's requested next hop, and a lost relayed unicast is not retried by us. | ~1 day (needs a next-hop/route table + per-relay state) | medium only if deployments need next-hop routing or reliable relayed DMs; otherwise low |
 | G3 | **No `rebroadcast_mode = NONE`.** `isRebroadcaster()` is false for `CLIENT_MUTE` **or** `rebroadcast_mode == NONE`; we only model the role, so `CLIENT_MUTE` is the only “never rebroadcast” spelling and it also keeps relay state. | `FloodingRouter::isRebroadcaster` (`FloodingRouter.cpp:167-171`) | A file cannot express “decode and observe but never repeat” except as `client_mute`; a decodes-but-never-relays switch is missing. | ~2 h (key + validate + role/slot resolver + test) | low — no operator ask yet |
 | G4 | **No CLIENT_BASE role or favourited-node dupe rules.** Firmware’s CLIENT_BASE cancels a queued relay on a dupe *unless* the packet is from/to a favourited node, in which case it clamps to the late window. | `FloodingRouter::roleAllowsCancelingDupe` / `perhapsCancelDupe` (`FloodingRouter.cpp:128-146`, `:158-164`) | A client-base-like deployment cannot be expressed, and “keep the pending relay only for favourites” has no input. | ~½ day with a favourites store | low — belongs with G1’s favourites model |
-| G5 | **Relay-byte edge `0x00 → 0xFF`.** Firmware’s `getLastByteOfNodeNum` maps a node id whose low byte is `0x00` to `0xFF`; we use plain `id as u8`, so a 0x00 low byte collides with `NO_RELAY_NODE`. The same mapped byte feeds `next_hop == our byte`. | `NodeDB.h:443` (`getLastByteOfNodeNum`); `NextHopRouter.cpp:273` | For ~1/256 node ids our relay copy carries `relay_node = 0` (unattributable) instead of `0xFF`, and a `next_hop` comparison against that node misses. No airtime difference. | ~1 h (one helper in `rr-meshtastic`; use in `queue_mt_relay`, `relay_requested_elsewhere`, nodeinfo/position/`txtest` stamps) | low–medium — correctness edge; our id (`…4e`) is unaffected |
+| G5 | **Relay-byte edge `0x00 → 0xFF`.** Firmware’s `getLastByteOfNodeNum` maps a node id whose low byte is `0x00` to `0xFF`; we use plain `id as u8`, so a 0x00 low byte collides with `NO_RELAY_NODE`. The same mapped byte feeds `next_hop == our byte`. | `NodeDB.h:443` (`getLastByteOfNodeNum`); `NextHopRouter.cpp:273` | For ~1/256 node ids our relay copy carries `relay_node = 0` (unattributable) instead of `0xFF`, and a `next_hop` comparison against that node misses. No airtime difference. | ~1 h (one helper in `rustmesh-meshtastic`; use in `queue_mt_relay`, `relay_requested_elsewhere`, nodeinfo/position/`txtest` stamps) | low–medium — correctness edge; our id (`…4e`) is unaffected |
 | G6 | **No routing-auth gate on the hop-upgrade path.** Firmware verifies the replacement before deleting the queued copy; we have no PKI/routing-auth cache, so an upgraded copy replaces the relay without a gate. | `FloodingRouter.cpp:78-80` (`passesRoutingAuthGate`), `:74` | A malicious/forged “upgrade” copy can pull a queued relay we would otherwise send. | high (PKI + auth cache) | low — tracked already under `docs/protocol-adherence.md` gap 5 |
 | G7 | **No `transport_mechanism` gate on dupe cancellation.** Only a LoRa duplicate proves another station relayed over RF; an MQTT-injected copy must not cancel. | `FloodingRouter.cpp:149-151` | None today — this daemon has no downlink/injection path; if a listener/injector is added, cancel must consult it. | small once such a path exists | low |
 | G8 | **No traffic-management / event-mode hop controls.** Optional firmware builds can force `hop_limit = 0` (`exhaustHops`) or shrink `hop_start`/`hop_limit` for event mode to bound airtime. | `NextHopRouter.cpp:277-282` (`exhaustHops`), `:15-26` (`capEventRelayHops`) | None on stock defaults; only nets running those compile-gated options. | small feature if asked | low |
 | G9 | **No opaque-relay identity gating.** An undecryptable frame is repeated whenever eligible; firmware’s LOCAL_ONLY / KNOWN_ONLY policies can refuse to relay an opaque packet whose sender/dest is unknown or not local. | `NextHopRouter::relayOpaquePacket` (`NextHopRouter.cpp:34-50`) | We may repeat some opaque traffic a stock LOCAL_ONLY/KNOWN_ONLY node would drop; small airtime on distant unknown senders. | ~½ day (policy input + known-node set) | low–medium; the item closest to “wasting airtime” |
 
-**Where these would land:** G1/G3/G4/G8 touch `rr-meshtastic::role`, `config.rs` (new `[relay]`/role keys) and the `engine.rs` dupe/relay path, with sim tests beside `a_relayed_broadcast_strips_want_ack_and_keeps_the_hop_shape`; G2 wants a new next-hop/routing-table module (and a `[state]` or in-memory route store); G5 is one helper in `rr-meshtastic` used by every stamp/comparison; G6 needs the PKI work already priced in `docs/protocol-adherence.md`; G7 is cheap only if an MQTT/downlink injection path is ever added; G9 needs a known/local policy input (the neighbours store is the natural home).
+**Where these would land:** G1/G3/G4/G8 touch `rustmesh-meshtastic::role`, `config.rs` (new `[relay]`/role keys) and the `engine.rs` dupe/relay path, with sim tests beside `a_relayed_broadcast_strips_want_ack_and_keeps_the_hop_shape`; G2 wants a new next-hop/routing-table module (and a `[state]` or in-memory route store); G5 is one helper in `rustmesh-meshtastic` used by every stamp/comparison; G6 needs the PKI work already priced in `docs/protocol-adherence.md`; G7 is cheap only if an MQTT/downlink injection path is ever added; G9 needs a known/local policy input (the neighbours store is the natural home).
 
 **Not gaps:** the `want_ack` strip on a relayed broadcast and the channel-name resolution landed 2026-12-11 (`e95d24b`); a relayed broadcast no longer asks for an ACK, and a published-default hearing now names `LongFast`, not `0x08`.
 
@@ -1339,7 +1339,7 @@ verbatim quotes moved with the strings.
 **Shortening caught one wrong claim.** The note a `/noise` slot answers when *every*
 `GetRssiInst` read was rejected used to say the rejections "point at the clone not
 implementing opcode 0x15". Fact 43 proved that opcode live on this chip (30 of 30
-plausible reads from `rr-spike --noise`), and fact 44's open item is that the 62.5 kHz
+plausible reads from `rspike --noise`), and fact 44's open item is that the 62.5 kHz
 arms answer `0xff`. The note now says the read failed, not the air — which is what the
 bench actually measured, and is shorter. A word-count sweep alone would have kept the
 sentence.
@@ -1466,3 +1466,147 @@ adds `nodeinfo-1`, Apply, and the Overview slot card reads
 `/snoop` opens Packets; all three light Live; no horizontal overflow.
 Screenshots: `/tmp/opencode/ui-identities-after.png`, `ui-overview-identities.png`,
 `ui-live-events.png`, `ui-live-frames.png`, `ui-live-frames-phone.png`.
+
+
+## Publishing as two repositories, and the licence that forced it (2026-12-14, operator decision)
+
+The question came from the operator: licence the reusable crates permissively
+("MIT/Apache for the libs") and keep the application copyleft ("rr-daemon and ui
+gpl3"). That is not a comment change. A `MIT OR Apache-2.0` crate may not depend
+on a GPL-3.0-or-later crate — the GPL's downstream terms are incompatible with
+the permissive licences' upstream freedom to sublicense — and this workspace had
+exactly that: `rr-meshtastic` depended on a crate whose tree was GPL-default, and
+every crate inherited `[workspace.package] license = "GPL-3.0-or-later"`.
+
+### Where the line fell, and why it is a provenance line
+
+Not "drivers good, application bad": what each file was **read against**.
+
+| Permissive, `MIT OR Apache-2.0` | GPL-3.0-or-later |
+| --- | --- |
+| Chip and transport: `rustmesh-ch341`, `-sx1262`, `-spidev`, `-radio`, `-sim`; the timing math `rustmesh-airtime`; both codecs `rustmesh-meshtastic`, `-meshcore`; the tools `rustmesh-cli` (bin `rmesh`), `rustmesh-spike` (bin `rspike`) | `crates/rr-daemon` (bin `rustrepeater`) and `ui/`, with `docs/`, `examples/`, `container/`, `tools/` |
+
+The five modules that made that line real were **moved, not relicensed**, because
+each is cited line-by-line to GPL firmware or YayRF and moving is the honest
+option — a file whose comments say `fw:src/mesh/FloodingRouter.cpp:52` cannot
+travel under a licence that grants more than its source's terms allowed:
+
+| From | To | Read against |
+| --- | --- | --- |
+| `rr-core::queue` | `rr-daemon/src/queue.rs` | `fw:src/mesh/ReliableRouter.cpp:171`, `Queue.h` |
+| `rr-core::dedup` | `rr-daemon/src/dedup.rs` | `fw:src/mesh/PacketHistory.cpp` |
+| `rr-meshcore::links` | `rr-daemon/src/mc_links.rs` | `yayrf/src/meshcore/MeshCorePhoneClient.cpp` |
+| `rr-meshcore::routes` | `rr-daemon/src/mc_routes.rs` | same |
+| `rr-meshtastic::presets` | `rr-daemon/src/mt_presets.rs` | `fw:src/mesh/PhoneAPI.cpp` + `RegionInfo.pb.h` |
+
+`rr-core`'s remaining content became `rustmesh-airtime`, because LoRa symbol and
+on-air time math is datasheet arithmetic with no firmware in it — and that is the
+same distinction in the other direction. Two things were checked rather than
+assumed: `rustmesh-radio`'s TX receipt cites **RadioLib** (MIT) and **openhop**
+(MIT), and its framing bytes were read off a **meshtasticd** (GPL) USB trace — a
+transcript of a chip's SPI responses, re-implemented, recorded in the library
+tree's `NOTICE.md` rather than quietly filed under "measurements".
+
+`rustmesh-meshtastic`'s per-crate `license` was **already** dual when the
+workspace default moved to GPL on 2026-12-14, so it had a dependency on GPL
+crates for a week without anyone noticing. Cargo does not check licences and
+`cargo deny` is not in this tree. That is the reason for this section: the
+constraint is real and nothing in the build enforces it.
+
+### What changed in the tree
+
+- Renamed: `crates/rr-*` → `crates/rustmesh-*`; package names `rustmesh-cli` and
+  `rustmesh-spike`. **Library crates take the prefix; tool binaries are the short
+  `rmesh` / `rspike`** (operator decision), declared as `[[bin]] name`, so the
+  shipped binary names did not move at all: `rustrepeater`, `rmesh`, `rspike`.
+- New files that exist only in the published trees, kept next to each other in
+  `publish/` so they cannot drift from their subject:
+  `publish/libs/{README,NOTICE,CONTRIBUTING,.gitignore,.github/workflows/ci.yml}`
+  and `publish/app/{README-workspace,README-license}.md` + `.github/workflows/ci.yml`.
+- `README.md`'s workspace and licence sections are now marked regions
+  (`<!-- workspace:begin -->` … `end`, `<!-- license:begin -->` … `end`) that the
+  app generator swaps. A published tree cannot then claim a directory it does not
+  contain, or name a licence file it dropped.
+- `Dockerfile` takes `ARG LIBS_URL` / `ARG LIBS_TAG` and the builder stage runs
+  `tools/build-bins.sh`, which asks `cargo metadata` which tree it is in:
+  build `rustmesh-cli` from the workspace, or `cargo install --git … --tag …
+  --bin rmesh`. `cargo build -p` cannot reach a **dependency's** binary, and
+  `rmesh` is load-bearing — the compose healthcheck runs `rmesh ctl`. The script
+  then requires both binaries to answer `--help`, because a missing `rmesh`
+  marks a healthy daemon unhealthy forever. `.dockerignore` no longer excludes
+  `tools/`, which is why the build can run that script at all.
+- Two `web/assets.rs` tests now **skip with a note** when `build.rs` embedded its
+  placeholder page. A missing `ui/dist` is a supported build (`build.rs` writes a
+  "UI not built" page and the API works), so those tests may only grade the
+  bundle when a bundle is there; they still run in full here, where `ui/dist` is
+  built. `bundle_is_built()` is the one answer they ask for.
+
+### Two trees, generated, never hand-maintained
+
+```sh
+tools/make-libs-tree.py . ../rustmesh        # --repository / --mirror / --tag default to puburl
+tools/make-app-tree.py  . ../rustrepeater    # --git / --tag / --self-url likewise
+```
+
+Every published URL lives in **`tools/puburl.py`** and nowhere else: the same
+value lands in A's `Cargo.toml` `repository`, in A's README install lines, in B's
+`[workspace.dependencies]`, in B's `Dockerfile` `ARG LIBS_URL` and in both
+READMEs' "where this lives" paragraphs. **GitLab is the primary** for both
+repositories and GitHub is a read-only mirror (operator decision, 2026-12-14) —
+so nothing resolves a dependency from the mirror, because a mirror's freshness is
+a property of a job. `--repository ""` / `--git <UNPUBLISHED>` generate a tree
+that claims no URL at all, which is the honest shape before a remote exists.
+
+The app generator rewrites the path dependencies to one git dep **for the eight
+libraries only** — `rustmesh-cli` and `rustmesh-spike` are binaries, nothing here
+links them, so they are absent from `[workspace.dependencies]` and arrive through
+`cargo install --git … --tag … rustmesh-cli`, which is also what
+`tools/build-bins.sh` does for the image. It bakes the same URL and tag into the
+`Dockerfile`, swaps both README regions, banners `AGENTS.md` and `PLAN.md` (they
+name crates that are a dependency over there), drops `publish/`, and **refuses to
+run** if a `{{TOKEN}}` or a library crate survived in the output. It then deletes
+the workspace `Cargo.lock` (which pins the libraries by path and has no git source
+at all), runs cargo far enough to resolve the URL it just wrote, and asserts that
+the resulting lock names that source — so **B cannot be generated before A is
+pushed and tagged**, and the lock it writes is what makes the image's `--locked`
+build mean "this source".
+
+### CI is one script, not two pipelines
+
+`tools/ci.sh` holds the step list — the dashboard first when `ui/` is present
+(the bundle tests skip without a bundle, and a skipped test says nothing), then
+`fmt --check`, `clippy --all-targets -D warnings`, `test --workspace`, `doc` with
+`RUSTDOCFLAGS=-D warnings`. It is what the development workspace runs, and both
+shipped pipelines are thin callers: `.gitlab-ci.yml` on the primary,
+`.github/workflows/ci.yml` on the mirror. A container-build job exists on the
+mirror only, because that is where a Docker runner is configured, and the file
+says so rather than pretending to parity. Writing the same four steps out twice
+is how one host ends up green on a check the other deleted.
+
+The harness got the same lesson. `sh /tmp/opencode/grade-split.sh` used to end
+each step with `| grep` or `| tail`, so it printed **`ALL STEPS PASSED`** over a
+run in which clippy had failed with two errors and `cargo install` had refused
+outright: a pipeline reports its last command's status. This is the trap this
+file already names, caught in the grading harness rather than in the code. Every
+step now runs unpiped through a `run` helper that checks the status itself and
+dies with the log tail. Graded that way: the source workspace, then the library
+tree committed, tagged and bare-cloned, then the application tree **built and
+tested against that tag as a git dependency** — an rsync path dependency would
+have proven nothing about a clone — then `tools/build-bins.sh` on the install
+path, producing both binaries.
+`rustdoc` links are graded with `RUSTDOCFLAGS=-D rustdoc::broken_intra_doc_links
+cargo doc --no-deps --workspace`, and repo A's CI runs `cargo doc` so a public
+documentation page cannot ship an unresolvable link.
+
+### Deferred to the operator, not to this tree
+
+- Creating the two GitLab projects (the primary) and the two GitHub mirrors, and
+  in which order to announce them. Repo B's manifest, README and Dockerfile all
+  name repo A's URL, so **A first, tagged, then regenerate B and commit its
+  `Cargo.lock`.** Then GitLab's *Mirror a repository* job to GitHub, whose token
+  needs the `workflow` scope or GitHub refuses the push — this tree ships
+  `.github/workflows/ci.yml` on purpose. `docs/publishing.md` is the long form.
+- The commit author for both initial commits.
+- `rustmesh` and the whole `rustmesh-*` family are unclaimed on crates.io as of
+  2026-12-14 (`meshstack` is taken). Nothing here publishes to the index: B
+  consumes A as a git dependency, which is what keeps the tag the pin.

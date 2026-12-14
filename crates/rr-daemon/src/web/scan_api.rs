@@ -3,7 +3,8 @@
 //!
 //! One row per (frequency, SF, bandwidth, airframe) combination the survey
 //! loop has visited, with how many times it sampled each and what it heard
-//! there. Like every read surface here, this handler only reads [`Shared`]:
+//! there. Like every read surface here, this handler only reads
+//! [`crate::server::Shared`]:
 //! the survey loop owns the radio, so a page that wants a combination
 //! re-checked waits for the loop's next cycle — there is no endpoint that
 //! goes and samples on demand.
@@ -16,7 +17,7 @@
 //!
 //! `POST /api/scan/start` does not retune anything. It writes the `[survey]`
 //! grid the file is missing (through [`write_toml`], the config API's one write
-//! path) and then parks the same request `rr-cli ctl scan-start` parks: the
+//! path) and then parks the same request `rmesh ctl scan-start` parks: the
 //! scan loop's loop-top hook leaves through its normal exit — state flush, MQTT
 //! good-bye — and `main` re-execs the process as
 //! `survey <config> --seconds <n> --resume <mode>` in the same PID. That is
@@ -86,7 +87,7 @@ struct Air {
 }
 
 fn airs() -> Vec<Air> {
-    let mt = rr_meshtastic::presets::presets().into_iter().map(|p| Air {
+    let mt = crate::mt_presets::presets().into_iter().map(|p| Air {
         protocol: p.protocol,
         id: p.id,
         label: p.label,
@@ -97,17 +98,19 @@ fn airs() -> Vec<Air> {
         region: p.region,
         verified: p.verified,
     });
-    let mc = rr_meshcore::presets::presets().into_iter().map(|p| Air {
-        protocol: p.protocol,
-        id: p.id,
-        label: p.label,
-        freq_hz: p.freq_hz,
-        bw_khz: p.bw_khz,
-        sf: p.sf,
-        cr: p.cr,
-        region: p.region,
-        verified: p.verified,
-    });
+    let mc = rustmesh_meshcore::presets::presets()
+        .into_iter()
+        .map(|p| Air {
+            protocol: p.protocol,
+            id: p.id,
+            label: p.label,
+            freq_hz: p.freq_hz,
+            bw_khz: p.bw_khz,
+            sf: p.sf,
+            cr: p.cr,
+            region: p.region,
+            verified: p.verified,
+        });
     mt.chain(mc).collect()
 }
 

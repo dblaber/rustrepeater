@@ -180,7 +180,7 @@ obscure:
 | Check | Result |
 | --- | --- |
 | `BROKER=127.0.0.1:18841 tools/mqtt-smoke/run.sh` | **36 checks, 0 failed.** A `backend = "sim"` run on this host: the bus rows graded against `GET /api/status`, the toggles' written file graded on disk, both stop paths graded from the broker's retained copy, the forced leave graded from the log and the exit status, and the bus view graded in the three states a run of its own needs (broker refusing, no `[mqtt]` table, and a start refused before a socket opened) |
-| `kill -TERM` a real `backend = "ch341"` monitor run | **252 ms** to exit: `signal 15 — stopping cooperatively…`, then `stopping on request`, `[state]` written. `rr-spike` immediately afterwards: **6× `[PASS]`**, so the stop left the chip usable |
+| `kill -TERM` a real `backend = "ch341"` monitor run | **252 ms** to exit: `signal 15 — stopping cooperatively…`, then `stopping on request`, `[state]` written. `rspike` immediately afterwards: **6× `[PASS]`**, so the stop left the chip usable |
 | The same against a simulated run, twice more | 503 ms with the retained `reason:"clean"`; and with a **second** `kill -TERM`, `again — leaving now` and death **by** the signal (`rc` 143) rather than exit 0 — the escape hatch. What is graded there is the forced leave and the exit status, not the state file: the cooperative stop flushes within a few hundred ms, so a file on disk says nothing about which signal won |
 
 So the *daemon's* behaviour under the signal `docker stop` sends is measured; what
@@ -208,7 +208,7 @@ still* inference rather than *what was all* inference:
   [USB: giving the container exactly one radio](#usb-giving-the-container-exactly-one-radio).
 * **A container has touched a radio**: the deployed bench runs the radio profile
   and its frames are the ones the operator's apps see. What has *not* happened is
-  a container started on this dev host, or one given a `rr-spidev` node.
+  a container started on this dev host, or one given a `rustmesh-spidev` node.
 
 What *was* verified, and how:
 
@@ -224,7 +224,7 @@ What *was* verified, and how:
       /lib64/ld-linux-x86-64.so.2
       libudev.so.1   => /usr/lib64/libudev.so.1
   ```
-  `ldd target/debug/rr-cli` is the same set. That is the whole native
+  `ldd target/debug/rmesh` is the same set. That is the whole native
   dependency list: **libusb-1.0** (via `rusb` → `libusb1-sys`), which itself
   pulls **libudev**, plus the C runtime and the GCC unwinder. Nothing else in
   the dependency graph (`axum`, `tokio`, `rust-embed`, `ed25519-dalek`,
@@ -357,7 +357,7 @@ What *was* verified, and how:
   `/dev/bus/usb/%03u/%03u`, because that is the path libusb builds in
   `get_usbfs_fd` — a symlink name is not it. And a device whose node is absent is
   *enumerated and unopenable*, which is the failure mode an operator sees when
-  `RR_RADIO_NODE` points at a stale node: `rr-cli devices` lists the adapter,
+  `RR_RADIO_NODE` points at a stale node: `rmesh devices` lists the adapter,
   opening it fails.
 * **What the container runtime does with a `devices:` entry**, read from the two
   sources that decide it rather than from a blog post. moby's
@@ -384,12 +384,12 @@ What *was* verified, and how:
   `require_credential` — the middleware that checks the one credential). That is why the
   healthcheck probes the companion socket instead of HTTP — see
   [Healthcheck](#healthcheck).
-* **`rr-cli` is the real binary name** (`crates/rr-cli/Cargo.toml`:
-  `[[bin]] name = "rr-cli"`), so the healthcheck's `rr-cli` and the
-  `--entrypoint /usr/local/bin/rr-cli` in the build test both resolve.
+* **`rmesh` is the real binary name** (`crates/rustmesh-cli/Cargo.toml`:
+  `[[bin]] name = "rmesh"`), so the healthcheck's `rmesh` and the
+  `--entrypoint /usr/local/bin/rmesh` in the build test both resolve.
 * **`--entrypoint` is a `docker run`/`docker create` flag, not part of the
   image** (`docker --help` lists it under both), so the `docker run --rm
-  --entrypoint /usr/local/bin/rr-cli … --help` test below exercises the flag, not
+  --entrypoint /usr/local/bin/rmesh … --help` test below exercises the flag, not
   an image assumption.
 
 Once this user may reach the daemon (`usermod -aG docker` and a new login, as quoted
@@ -410,9 +410,20 @@ Three stages, one output binary pair.
 | Stage | Base | Produces |
 | --- | --- | --- |
 | `ui` | `node:26-bookworm-slim` | `/ui/dist` from `npm ci && npm run build` (`ui/package.json`: `build` = `tsc -b && vite build`) |
-| `builder` | `rust:1.99.1-slim-bookworm` | `target/release/rustrepeater` and `target/release/rr-cli` |
-| `runtime` | `debian:bookworm-slim` | `/usr/local/bin/{rustrepeater,rr-cli}` + `libusb-1.0-0`, `libgcc-s1`, `ca-certificates` |
+| `builder` | `rust:1.99.1-slim-bookworm` | `/artifacts/bin/{rustrepeater,rmesh}`, written by `tools/build-bins.sh` |
+| `runtime` | `debian:bookworm-slim` | `/usr/local/bin/{rustrepeater,rmesh}` + `libusb-1.0-0`, `libgcc-s1`, `ca-certificates` |
 
+`tools/build-bins.sh` is what keeps one Dockerfile valid in both published trees.
+In the development workspace both binaries are workspace members, so it runs one
+`cargo build --release --locked`. In the application-only tree the library crates
+are a git dependency, and `cargo build -p rustmesh-cli` cannot reach a
+dependency's binary at all — `cargo install --git … --tag … rustmesh-cli --bin rmesh` can (the package is required: a `--git` source holds two packages with binaries, and cargo refuses to guess), and
+it takes the URL and tag from the `ARG LIBS_URL` / `ARG LIBS_TAG` lines, which the
+generator fills with the same values the root `Cargo.toml` names. The script then
+asserts both binaries exist and answer `--help`, because the compose healthcheck
+runs `rmesh ctl` and a missing `rmesh` marks a healthy daemon unhealthy forever.
+A *private* library repository would additionally need a deploy key and
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` in this stage.
 **The UI is built before cargo, and that ordering is load-bearing.**
 `crates/rr-daemon/build.rs` copies `<workspace>/ui/dist` into `OUT_DIR/dist`
 and `web/assets.rs` embeds it with `rust-embed` (`#[folder = "$OUT_DIR/dist"]`).
@@ -434,7 +445,7 @@ Build:
 
 ```sh
 docker build -t rustrepeater:local .
-docker run --rm --entrypoint /usr/local/bin/rr-cli rustrepeater:local --help
+docker run --rm --entrypoint /usr/local/bin/rmesh rustrepeater:local --help
 ```
 
 No BuildKit-only syntax is used (no `# syntax=` line, no heredocs, no
@@ -614,7 +625,7 @@ every slot's `tx` stays 0), which is how you prove it to yourself.
 ### 5. Check it
 
 ```sh
-docker compose exec rustrepeater rr-cli ctl --port 7790 status
+docker compose exec rustrepeater rmesh ctl --port 7790 status
 # The one credential, in the shape a script sends. Both spellings below expand in
 # the shell before exec, so the password is visible in `ps` and in history either
 # way; where that matters, keep it out of argv with a curl config file
@@ -679,7 +690,7 @@ timestamps.
 ```sh
 # Per-protocol bus rows, the identity pair, and the CAD adaptivity, over the
 # companion socket (no web credential needed inside the container).
-ssh root@<bench-host> 'docker exec rustrepeater-rustrepeater-1 rr-cli ctl --port 7790 status' \
+ssh root@<bench-host> 'docker exec rustrepeater-rustrepeater-1 rmesh ctl --port 7790 status' \
   | jq '.data | {mode, slots: [.slots[].name], bus: .mqtt | {meshtastic, meshcore}, id: .identity}'
 
 # The dashboard the daemon embeds, compared by hash — not by which URL you happened
@@ -781,12 +792,12 @@ on every replug and reboot, so the stable way to say *which* adapter is the
 a hub), or `--usb port=3-2` on the command line. Inside a container:
 
 ```sh
-docker compose exec rustrepeater rr-cli devices              # what is here, and its port path
-docker compose exec rustrepeater rr-cli devices --all-usb    # every USB device, CH34x ids annotated
-docker compose exec rustrepeater rr-cli probe                # reset each chip and read GetStatus twice
+docker compose exec rustrepeater rmesh devices              # what is here, and its port path
+docker compose exec rustrepeater rmesh devices --all-usb    # every USB device, CH34x ids annotated
+docker compose exec rustrepeater rmesh probe                # reset each chip and read GetStatus twice
 ```
 
-`rr-cli probe` is the one that answers "is the chip answering" — healthy is
+`rmesh probe` is the one that answers "is the chip answering" — healthy is
 `0x2a` (STBY_RC) → `0x32` (STBY_XOSC) after the TCXO nudge; `0x00`/`0xFF` means
 MISO is stuck, unchanged means the TCXO is not powered and TX would be ignored.
 
@@ -829,11 +840,11 @@ direction.
 docker compose --profile sim up --build
 # dashboard: http://127.0.0.1:8081/   sign in as admin with $RR_ADMIN_PASSWORD,
 # which compose defaults to the public literal sim-dev-password-not-a-secret
-docker compose --profile sim exec rustrepeater-sim rr-cli ctl --port 7799 status
+docker compose --profile sim exec rustrepeater-sim rmesh ctl --port 7799 status
 ```
 
-This runs `backend = "sim"` (`rr-sim`): an in-process simulated SX1262 on a
-named in-process medium. **It opens no radio and puts nothing on air** — `rr-sim`
+This runs `backend = "sim"` (`rustmesh-sim`): an in-process simulated SX1262 on a
+named in-process medium. **It opens no radio and puts nothing on air** — `rustmesh-sim`
 emits no RF at all, nothing auto-detects it, a config has to name it, and the run
 banner prints `SIMULATED`. It exists so the dashboard, the websocket streams, the
 REST API and the config endpoints can be driven on a machine with no MeshToad
@@ -930,9 +941,9 @@ docker run -d --name rr-fabric \
   --read-only --tmpfs /tmp \
   rustrepeater:local run /etc/rustrepeater/sim-fabric.toml
 
-docker exec rr-fabric rr-cli ctl --port 7792 status        # radio "up"
-docker exec rr-fabric rr-cli ctl --port 7793 status        # radio "down"
-docker exec rr-fabric rr-cli ctl --port 7792 send "hello"  # up TX -> down hears -> bridge shifts back
+docker exec rr-fabric rmesh ctl --port 7792 status        # radio "up"
+docker exec rr-fabric rmesh ctl --port 7793 status        # radio "down"
+docker exec rr-fabric rmesh ctl --port 7792 send "hello"  # up TX -> down hears -> bridge shifts back
 docker rm -f rr-fabric
 ```
 
@@ -1009,12 +1020,12 @@ it would forward to nothing — publishing it would be theatre. It stays
 unpublished and you reach it the way the daemon's threat model expects:
 
 ```sh
-docker compose exec rustrepeater rr-cli ctl --port 7790 status
-docker compose exec rustrepeater rr-cli ctl --port 7790 nodes --n 20
-docker compose exec rustrepeater rr-cli ctl --port 7790 shutdown
+docker compose exec rustrepeater rmesh ctl --port 7790 status
+docker compose exec rustrepeater rmesh ctl --port 7790 nodes --n 20
+docker compose exec rustrepeater rmesh ctl --port 7790 shutdown
 ```
 
-**If you genuinely want it on the host loopback** (so `rr-cli ctl` from your
+**If you genuinely want it on the host loopback** (so `rmesh ctl` from your
 shell and `ssh -L` work unchanged), use host networking instead of publishing:
 
 ```yaml
@@ -1058,11 +1069,11 @@ network. The daemon has no TLS of its own.
 ## Healthcheck
 
 ```yaml
-test: ["CMD-SHELL", "rr-cli ctl --port 7790 status > /dev/null 2>&1"]
+test: ["CMD-SHELL", "rmesh ctl --port 7790 status > /dev/null 2>&1"]
 ```
 
 It runs the daemon's own companion-socket client, which is already in the image
-because operators need `rr-cli` anyway.
+because operators need `rmesh` anyway.
 
 * **Why not `curl /api/status`?** Two reasons, both verified in this tree. The
   image has no curl (and installing one just for a probe is a bigger attack
@@ -1078,7 +1089,7 @@ because operators need `rr-cli` anyway.
 * **Why a literal port and not `$RR_CTL_PORT`?** Because the companion socket is
   the only thing this probe can reach, a wrong port is not a harmless fallback —
   it is a permanently unhealthy container. `RR_CTL_PORT` is still exported into
-  the container for the operator's own `rr-cli ctl` invocations; the healthcheck
+  the container for the operator's own `rmesh ctl` invocations; the healthcheck
   just does not depend on it. (Compose also interpolates `${…}` in the file
   itself, so a `$` there needs `$$` to reach the container's shell at all —
   another way for a variable-based probe to silently test the wrong thing.)
@@ -1171,7 +1182,7 @@ because operators need `rr-cli` anyway.
 
 **`docker compose stop` is a cooperative stop.** `docker stop` sends SIGTERM and
 waits `stop_grace_period` (default **10 s**) before SIGKILL. The daemon installs a
-SIGTERM/SIGINT handler that parks the same `engine::Stop` that `rr-cli ctl shutdown`
+SIGTERM/SIGINT handler that parks the same `engine::Stop` that `rmesh ctl shutdown`
 parks, so the loop leaves at the top of its next iteration, writes the state file,
 and lets the MQTT publisher finish its good-bye. Measured on this host: **305 ms**
 from `kill -TERM` to the process being gone, against docker's 10 s — the flush and
@@ -1179,7 +1190,7 @@ the good-bye both happen well inside the grace.
 
 ```sh
 docker compose stop rustrepeater        # SIGTERM: flush + good-bye, then gone
-docker compose exec rustrepeater rr-cli ctl --port 7790 shutdown
+docker compose exec rustrepeater rmesh ctl --port 7790 shutdown
                                         # same stop, but the API/socket path
 ```
 
@@ -1222,7 +1233,7 @@ are the same namespace to Compose, so keep profile names out of your env file.
 
 * **Nothing here has been executed.** No image built, no container run, no
   compose file rendered by compose. See [Status](#status-what-is-verified-and-what-is-not).
-* **`rr-spidev` in a container is not claimed to work.** The crate itself is
+* **`rustmesh-spidev` in a container is not claimed to work.** The crate itself is
   labelled UNTESTED on hardware in this repo, so "container + spidev works"
   would be two unverified things stacked. Mechanically you would add
   `devices: ["/dev/spidev0.0", "/dev/gpiochip0"]` (and whichever `gpiochipN`

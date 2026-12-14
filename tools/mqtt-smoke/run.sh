@@ -57,9 +57,9 @@ if ! command -v mosquitto_sub >/dev/null 2>&1; then
 fi
 
 echo "== build"
-cargo build -q -p rr-daemon -p rr-cli
+cargo build -q -p rr-daemon -p rustmesh-cli
 bin=$repo/target/debug/rustrepeater
-cli=$repo/target/debug/rr-cli
+cli=$repo/target/debug/rmesh
 
 port_open() {
 	python3 - "$1" "$2" <<'PY'

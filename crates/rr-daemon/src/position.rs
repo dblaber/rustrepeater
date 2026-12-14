@@ -37,8 +37,8 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rr_meshtastic::identity::{self, Identity};
-use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
+use rustmesh_meshtastic::identity::{self, Identity};
+use rustmesh_meshtastic::{crypto, RadioHeader, HEADER_LEN};
 
 use crate::config::{Config, IdentityEntity};
 use crate::state::PositionState;
@@ -98,7 +98,7 @@ pub struct Planned {
 /// portnum *value* where the tag belonged, and the sim test caught it.
 fn position_data(payload: &[u8]) -> Vec<u8> {
     crypto::data_packet(
-        u16::try_from(rr_meshtastic::position::PORTNUM_POSITION_APP)
+        u16::try_from(rustmesh_meshtastic::position::PORTNUM_POSITION_APP)
             .expect("POSITION_APP is a port a u16 holds"),
         payload,
     )
@@ -119,7 +119,7 @@ pub struct Position {
     pub lon_i: i32,
     pub alt_m: Option<i32>,
     /// The per-channel precision firmware would apply — already clamped for a
-    /// public channel by [`crate::config::FixedPosition::precision_for`].
+    /// public channel by [`crate::config::IdentityEntity::precision_for`].
     pub precision_bits: u32,
     /// The pair in MeshCore's deg×1e6 units, handed to `[mc_advertise]` (which
     /// builds its own advert app_data) rather than re-derived there.
@@ -332,7 +332,7 @@ impl Position {
         self.last_id = id;
         self.next_at = now + self.interval;
 
-        let spec = rr_meshtastic::position::Spec {
+        let spec = rustmesh_meshtastic::position::Spec {
             lat_i: self.lat_i,
             lon_i: self.lon_i,
             alt_m: self.alt_m,
@@ -341,14 +341,14 @@ impl Position {
             seq: self.sent.wrapping_add(1) as u32,
             next_update_s: self.interval.as_secs() as u32,
         };
-        let payload = rr_meshtastic::position::encode_truncated(&spec);
+        let payload = rustmesh_meshtastic::position::encode_truncated(&spec);
 
         let (from, data) = match &self.ident {
             Some(me) => {
                 let bc = identity::signed_position(
                     me,
                     id,
-                    rr_meshtastic::BROADCAST,
+                    rustmesh_meshtastic::BROADCAST,
                     &payload,
                     false,
                     false,
@@ -373,7 +373,7 @@ impl Position {
             )?
         };
         let header = RadioHeader {
-            to: rr_meshtastic::BROADCAST,
+            to: rustmesh_meshtastic::BROADCAST,
             from,
             id,
             hop_limit: HOP_LIMIT,
@@ -427,7 +427,7 @@ impl Position {
             anyhow::bail!("position: our packet is not a Data message");
         };
         anyhow::ensure!(
-            portnum == rr_meshtastic::position::PORTNUM_POSITION_APP,
+            portnum == rustmesh_meshtastic::position::PORTNUM_POSITION_APP,
             "position: portnum {portnum} is not POSITION_APP"
         );
         anyhow::ensure!(
@@ -461,5 +461,5 @@ impl Position {
 pub fn signer(cfg: &Config) -> Option<Identity> {
     let path = cfg.nodeinfo.key_path(cfg.state.path.as_deref());
     let text = std::fs::read_to_string(path).ok()?;
-    rr_meshtastic::identity::parse_secret_text(&text).map(Identity::from_secret)
+    rustmesh_meshtastic::identity::parse_secret_text(&text).map(Identity::from_secret)
 }

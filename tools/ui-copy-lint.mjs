@@ -45,8 +45,8 @@ const DAEMON_DIRS = [
   "crates/rr-daemon/src",
   "crates/rr-daemon/src/web",
   "crates/rr-daemon/src/slots_api",
-  "crates/rr-meshtastic/src",
-  "crates/rr-meshcore/src",
+  "crates/rustmesh-meshtastic/src",
+  "crates/rustmesh-meshcore/src",
 ];
 const DAEMON_SKIP = new Set(["openapi.rs", "assets.rs"]);
 

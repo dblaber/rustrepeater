@@ -1,0 +1,56 @@
+# CI for the primary. This repository is published on GitLab and mirrored to
+# GitHub, where `.github/workflows/ci.yml` runs the same source checks plus the
+# container build — both call `tools/ci.sh`, so the step list exists in one file.
+#
+# Grading note, said plainly: no GitLab runner was available where this was
+# written, so what is *known* to pass is `sh tools/ci.sh` on a developer
+# checkout, which is the one command the job below runs. The image, the rustup
+# bootstrap and the cache configuration are the parts that have not been
+# exercised.
+
+default:
+  interruptible: true
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+daemon:
+  name: dashboard · fmt · clippy · test · doc
+  # The node image rather than the rust one, because the dashboard has to be
+  # built *before* `cargo test`: crates/rr-daemon/build.rs embeds `ui/dist` into
+  # the binary and the tests that grade that bundle — the install document and
+  # every icon it names, the blocking pre-paint theme script — skip when the
+  # binary holds only build.rs's placeholder. A job that cannot run npm would
+  # report those as passing; this one runs them. `tools/ci.sh` refuses outright
+  # if npm is missing, so a wrong image is a failure, not a skip.
+  image: node:22-bookworm
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cache/cargo
+    CARGO_TERM_COLOR: "always"
+  cache:
+    key:
+      files:
+        - Cargo.lock
+        - ui/package-lock.json
+    paths:
+      - .cache/cargo/registry
+      - .cache/cargo/git
+      - target/
+      - ui/node_modules/
+  before_script:
+    # node:22-bookworm carries git, curl and npm but no Rust toolchain.
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
+        | sh -s -- -y --profile minimal --component clippy --component rustfmt
+    - . "$CARGO_HOME/env"
+    - rustc --version && cargo --version && npm --version
+  script:
+    # The `rustmesh-*` crates are a public git dependency, so this resolves over
+    # https with no token. A private library repository would need a deploy key
+    # and CARGO_NET_GIT_FETCH_WITH_CLI=true here and in the Dockerfile's builder
+    # stage.
+    - sh tools/ci.sh
+  # The container build is graded on the GitHub mirror (a Docker executor or a
+  # dind service is not configured for this runner) and locally through
+  # `tools/build-bins.sh`.

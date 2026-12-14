@@ -11,18 +11,18 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::dedup::SeenCache;
+use crate::queue::{Priority, TxItem, TxQueue};
 use anyhow::{Context, Result};
-use rr_core::airtime::SlotBudgets;
-use rr_core::dedup::SeenCache;
-use rr_core::queue::{Priority, TxItem, TxQueue};
-use rr_meshcore::relay::{flood_would_loop, SeenRing};
-use rr_meshtastic::identity::Identity;
-use rr_meshtastic::ports;
-use rr_meshtastic::{
+use rustmesh_airtime::SlotBudgets;
+use rustmesh_meshcore::relay::{flood_would_loop, SeenRing};
+use rustmesh_meshtastic::identity::Identity;
+use rustmesh_meshtastic::ports;
+use rustmesh_meshtastic::{
     crypto, is_originator_retransmit, rebroadcast_verdict, relay_requested_elsewhere, RadioHeader,
     Verdict, BROADCAST, HEADER_LEN,
 };
-use rr_sx1262::{
+use rustmesh_sx1262::{
     is_rx_mode, CadStart, IRQ_ALL, IRQ_CAD_DETECTED, IRQ_CAD_DONE, IRQ_CRC_ERROR, IRQ_HEADER_ERROR,
     IRQ_HEADER_VALID, IRQ_PREAMBLE_DETECT, IRQ_RX_DONE, IRQ_SYNC_WORD_VALID, IRQ_TIMEOUT,
 };
@@ -35,8 +35,8 @@ use crate::neighbours::{mc_id, mt_id, Table as Neighbours};
 use crate::retry::Jitter as _;
 use crate::server;
 use crate::state::unix_now;
-use rr_radio::{airtime_of, enter_rx, open_radio, tx_frame};
-use rr_sx1262::LoRaParams;
+use rustmesh_radio::{airtime_of, enter_rx, open_radio, tx_frame};
+use rustmesh_sx1262::LoRaParams;
 
 /// Radio-wide counters (per-slot breakdown lives in [`SlotCount`]).
 #[derive(Default)]
@@ -112,7 +112,12 @@ fn slot_params(s: &Slot) -> LoRaParams {
 /// is dead on this clone, §1.3-17). ~10-15 ms over USB incl. freq lock.
 /// `set_lora_params` re-writes sync-word register 0x0740, so each switch
 /// re-asserts the protocol's sync word (MT 0x24B4 / MC 0x1424, §1.3-18).
-fn apply_slot(radio: &mut rr_radio::Radio, rxen: u8, s: &Slot, timeout_ms: u32) -> Result<()> {
+fn apply_slot(
+    radio: &mut rustmesh_radio::Radio,
+    rxen: u8,
+    s: &Slot,
+    timeout_ms: u32,
+) -> Result<()> {
     radio.standby_rc().context("slot standby")?;
     radio.set_rf_frequency(s.freq_hz).context("slot freq")?;
     radio
@@ -166,7 +171,7 @@ pub enum CadOutcome {
 /// transport — which is why failed `GetIRQ` reads still end in `Err` here
 /// (AGENTS fact 48's link check rides that arm).
 fn cad_visit(
-    radio: &mut rr_radio::Radio,
+    radio: &mut rustmesh_radio::Radio,
     rxen: u8,
     s: &Slot,
     symbols: u8,
@@ -557,28 +562,32 @@ fn extend_wake(active_until: &mut Option<Instant>, timeout_s: u16) {
 /// unplugged, or the simulated board was pulled? AGENTS fact 48's class,
 /// matched at every layer it can sit in:
 ///
-/// * `rr_sx1262::BusError::Disconnected` — the raw bus (a pulled sim board,
+/// * `rustmesh_sx1262::BusError::Disconnected` — the raw bus (a pulled sim board,
 ///   or a CH341 whose libusb handle went away);
-/// * `rr_sx1262::Error::Bus(..)` — the driver's wrapper, which renders the
+/// * `rustmesh_sx1262::Error::Bus(..)` — the driver's wrapper, which renders the
 ///   bus error transparently but does **not** expose it as `source()`, so a
 ///   chain walk alone stops at the wrapper (measured: one chain element,
 ///   `is::<BusError>()` false);
-/// * `rr_ch341::Error::Disconnected` — the transport's own classification,
+/// * `rustmesh_ch341::Error::Disconnected` — the transport's own classification,
 ///   which is what `open_radio`'s reconnect attempt fails with.
 ///
 /// The class is matched by variant, never by message: a busy bridge and an
 /// unplugged adapter render differently enough, but only the variant is the
 /// fact (AGENTS fact 48).
 fn lost_in(c: &(dyn std::error::Error + 'static)) -> Option<String> {
-    if let Some(rr_sx1262::BusError::Disconnected(msg)) = c.downcast_ref::<rr_sx1262::BusError>() {
-        return Some(msg.clone());
-    }
-    if let Some(rr_sx1262::Error::Bus(rr_sx1262::BusError::Disconnected(msg))) =
-        c.downcast_ref::<rr_sx1262::Error>()
+    if let Some(rustmesh_sx1262::BusError::Disconnected(msg)) =
+        c.downcast_ref::<rustmesh_sx1262::BusError>()
     {
         return Some(msg.clone());
     }
-    if let Some(rr_ch341::Error::Disconnected(msg)) = c.downcast_ref::<rr_ch341::Error>() {
+    if let Some(rustmesh_sx1262::Error::Bus(rustmesh_sx1262::BusError::Disconnected(msg))) =
+        c.downcast_ref::<rustmesh_sx1262::Error>()
+    {
+        return Some(msg.clone());
+    }
+    if let Some(rustmesh_ch341::Error::Disconnected(msg)) =
+        c.downcast_ref::<rustmesh_ch341::Error>()
+    {
         return Some(msg.clone());
     }
     None
@@ -737,7 +746,7 @@ fn publish_up(link: &LinkState, shared: Option<&server::Shared>) {
 /// than on most chips because [`tx_frame`] reports success without proof — the
 /// clone never latches TxDone (§1.3-16) — so an untuned transmit is indistinguishable
 /// in our own log from one the air swallowed.
-fn tune_for_tx(radio: &mut rr_radio::Radio, s: &Slot) -> Result<()> {
+fn tune_for_tx(radio: &mut rustmesh_radio::Radio, s: &Slot) -> Result<()> {
     radio.standby_rc().context("tx standby")?;
     radio.set_rf_frequency(s.freq_hz).context("tx freq")?;
     radio.set_lora_params(&slot_params(s)).context("tx params")
@@ -758,7 +767,7 @@ pub(crate) struct Run {
     own_path_hash: Option<[u8; 3]>,
     /// The `[relay] role` — CLIENT (default), ROUTER or ROUTER_LATE. Parsed
     /// once here; config.validate guarantees it parses.
-    pub(crate) mt_role: rr_meshtastic::role::Role,
+    pub(crate) mt_role: rustmesh_meshtastic::role::Role,
     /// Other radios (Phase 3 fabric). `None` = standalone: the single-radio
     /// path every bench run uses, with no bridge bookkeeping at all.
     pub(crate) link: Option<Link>,
@@ -809,14 +818,14 @@ pub(crate) struct Run {
     pub(crate) retries: crate::retry::Retries,
     /// `[retry] overhear`: watched stand-in sends (MeshCore directed).
     pub(crate) overhear: crate::overhear::Watches,
-    /// `[retry] overhear`: links proven by flood paths (`rr_meshcore::links`).
-    pub(crate) mc_links: rr_meshcore::links::Links,
+    /// `[retry] overhear`: links proven by flood paths (`crate::mc_links`).
+    pub(crate) mc_links: crate::mc_links::Links,
     /// `[retry] overhear`: routes learned the way we would send
-    /// (`rr_meshcore::routes`).
-    pub(crate) mc_routes: rr_meshcore::routes::Routes,
+    /// (`crate::mc_routes`).
+    pub(crate) mc_routes: crate::mc_routes::Routes,
 }
 
-/// Fixed-window counter, ported from the reference repeater's [`RateLimiter`]:
+/// Fixed-window counter, ported from the reference repeater's `RateLimiter`:
 /// at most `max` replies per `window_s`, with the window restarting once it
 /// expires. `denied` is not an error — a skipped reply is the design.
 #[derive(Debug, Clone, Copy)]
@@ -875,7 +884,7 @@ impl Run {
             counts: vec![SlotCount::default(); cfg.scan_plan().len()],
             neighbours: Neighbours::new(cfg.neighbours.capacity, cfg.neighbours.ttl_s),
             own_path_hash: cfg.mc_relay.parsed_path_hash(),
-            mt_role: rr_meshtastic::role::Role::parse(&cfg.relay.role)
+            mt_role: rustmesh_meshtastic::role::Role::parse(&cfg.relay.role)
                 .expect("config::validate parses the role"),
             link: None,
             adv: Vec::new(),
@@ -890,8 +899,8 @@ impl Run {
             retry_cfg: cfg.retry.config(),
             retries: crate::retry::Retries::default(),
             overhear: crate::overhear::Watches::default(),
-            mc_links: rr_meshcore::links::Links::default(),
-            mc_routes: rr_meshcore::routes::Routes::default(),
+            mc_links: crate::mc_links::Links::default(),
+            mc_routes: crate::mc_routes::Routes::default(),
         }
     }
 
@@ -971,7 +980,7 @@ pub(crate) fn mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
     load_mc_channels(cfg)
 }
 
-/// [`Config::mc_relay`]`'s path hash, resolved: the configured hex, or our
+/// [`Config::mc_relay`]'s path hash, resolved: the configured hex, or our
 /// `[mc_advertise]` identity's public-key prefix when it says `"auto"`.
 /// `None` means "no hash available", which the relay treats as a refusal to
 /// forward — a copy without our stamp is what storms a net.
@@ -1822,7 +1831,7 @@ pub fn relay_run_view(
     // command): a reply on the wake slot is caught by the next probe within
     // one cadence, and the TX paths extend the woken window themselves when
     // the send left from the wake slot.
-    let arm_after_tx = |radio: &mut rr_radio::Radio| -> bool {
+    let arm_after_tx = |radio: &mut rustmesh_radio::Radio| -> bool {
         if wake_mode {
             apply_slot(radio, rxen_pin, plan[main_idx], rx_timeout_ms).is_ok()
         } else if cad_mode {
@@ -2092,7 +2101,7 @@ pub fn relay_run_view(
             continue;
         }
 
-        // An operator's `POST /api/advert` (or `rr-cli ctl advert`) asks for the
+        // An operator's `POST /api/advert` (or `rmesh ctl advert`) asks for the
         // scheduled identity frame *now*, not on its timer. It is a parked
         // request for the same reason every other write is: only this loop can
         // reach the air through `emit_frame` (standby → freq → params, fact 32),
@@ -2624,7 +2633,7 @@ pub fn relay_run_view(
                 // reply as `ACK` (`0x0B << 2 | route`) and the line named a frame
                 // that was never on this air.
                 let kind = if plan[idx].protocol == "meshcore" {
-                    rr_meshcore::Frame::parse(&item.frame)
+                    rustmesh_meshcore::Frame::parse(&item.frame)
                         .map(|f| f.type_name().to_string())
                         .unwrap_or_else(|| "mc".to_string())
                 } else {
@@ -3295,7 +3304,7 @@ pub fn relay_run_view(
         // open, which is wrong twice over: under `[radio.sim] speed` the
         // compression applies to the chip's timers and not to `Instant`, so a
         // board armed for 10 s is deaf 19 seconds out of every 20 (that is why
-        // a simulated second board reported `rx=0` while `rr-sim`'s own
+        // a simulated second board reported `rx=0` while `rustmesh-sim`'s own
         // two-board test passed), and on hardware it is what any unrequested
         // exit from RX does — a timeout, a mode that never took, a standby from
         // a failed read — the fact-32 rule being that a mode is something you
@@ -3753,7 +3762,7 @@ pub fn relay_run_view(
     // Then let the bus say the same thing. The publisher writes its own retained
     // `online: false` before DISCONNECT so the broker does not fire the Last Will
     // over it, and that needs a tick or two of the process still being alive:
-    // `rr-cli ctl shutdown` is usually the caller's last act, and a process that
+    // `rmesh ctl shutdown` is usually the caller's last act, and a process that
     // exits first leaves a *clean* run recorded as `connection-lost` (fact 40 —
     // the retained record is a subscriber's only offline evidence). Bounded, and
     // said out loud when it times out, because a broker that has stopped reading
@@ -3956,7 +3965,7 @@ fn push_identity_with(
             last_epoch: None,
             next_epoch: None,
             slot: cfg.nodeinfo.slot_of(cfg).and_then(slot_name),
-            role: Some(rr_meshtastic::identity::role_number(cfg.mt_role())),
+            role: Some(rustmesh_meshtastic::identity::role_number(cfg.mt_role())),
             slot_source: None,
             // The path is what the config resolves to even when nothing is
             // armed; the hash and the key bytes belong to a key this run never
@@ -4212,7 +4221,7 @@ fn flush_state(cfg: &Config, run: &mut Run, shared: Option<&server::Shared>) {
     }
 }
 
-/// A [`McChannel`] resolved for RX: secret bytes plus the 1–2 plausible
+/// A [`crate::config::McChannel`] resolved for RX: secret bytes plus the 1–2 plausible
 /// on-air hash bytes (16-byte key hash, and for 32-byte secrets also the
 /// full-secret hash).
 pub(crate) struct McChan {
@@ -4227,7 +4236,7 @@ pub(crate) struct McChan {
     builtin: bool,
 }
 
-fn slot_row(s: &Slot, plan_role: rr_meshtastic::role::Role) -> server::SlotRow {
+fn slot_row(s: &Slot, plan_role: rustmesh_meshtastic::role::Role) -> server::SlotRow {
     let (role, role_source) = match s.role_view(plan_role) {
         Some((name, from_slot)) => (
             Some(name),
@@ -4271,7 +4280,7 @@ fn load_mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
         .iter()
         .map(|c| {
             let secret = c.secret()?;
-            let (a, full) = rr_meshcore::channel::channel_hash_variants(&secret);
+            let (a, full) = rustmesh_meshcore::channel::channel_hash_variants(&secret);
             let b = full.unwrap_or(a);
             Ok(McChan {
                 name: c.name.clone(),
@@ -4289,15 +4298,15 @@ fn load_mc_channels(cfg: &Config) -> Result<Vec<McChan>> {
     // default has to answer any (its hash mixes in a channel name that never
     // travels on air).
     if cfg.relay.default_channel {
-        let secret = rr_meshcore::channel::PUBLIC_SECRET;
-        let (a, full) = rr_meshcore::channel::channel_hash_variants(&secret);
+        let secret = rustmesh_meshcore::channel::PUBLIC_SECRET;
+        let (a, full) = rustmesh_meshcore::channel::channel_hash_variants(&secret);
         let b = full.unwrap_or(a);
         // A configured row that answers this same hash *is* this key: the
         // operator has named it, and their name is the honest label rather than a
         // second, vaguer row for the same byte.
         if !chans.iter().any(|c| c.hashes.contains(&a)) {
             chans.push(McChan {
-                name: rr_meshcore::channel::PUBLIC_CHANNEL_NAME.to_string(),
+                name: rustmesh_meshcore::channel::PUBLIC_CHANNEL_NAME.to_string(),
                 secret: secret.to_vec(),
                 hashes: [a, b],
                 builtin: true,
@@ -4363,7 +4372,7 @@ fn mt_hops(hop_limit: u8, hop_start: u8) -> Option<u8> {
 /// the pair has been seen as `rssi=0 snr=+12.00 dB`, and a genuine 0 dBm at
 /// SF7/62.5k would be a near-saturating signal — the very same frame's copy
 /// measured −17 dBm here and −26 dBm at a second receiver seconds apart.
-fn packet_status_opt(radio: &mut rr_radio::Radio) -> (Option<i8>, Option<i8>) {
+fn packet_status_opt(radio: &mut rustmesh_radio::Radio) -> (Option<i8>, Option<i8>) {
     radio
         .packet_status()
         .ok()
@@ -4392,7 +4401,7 @@ struct MtSnoop {
 /// Fill what a Meshtastic port carried for the snoop feed.
 ///
 /// `packet` is firmware's exact `PortNum` name, `kind` the semantic bucket from
-/// [`rr_meshtastic::ports::kind`], and `text`/`preview` are set only from a
+/// [`rustmesh_meshtastic::ports::kind`], and `text`/`preview` are set only from a
 /// real decode. Every "we do not decode this" branch names the packet and its
 /// byte count — never a string built from the payload.
 fn mt_snoop(portnum: u32, payload: &[u8]) -> MtSnoop {
@@ -4617,7 +4626,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
     let mut tried_default = false;
     let mut heard_bytes: Option<Vec<u8>> = None;
     if frame.len() > HEADER_LEN {
-        use rr_meshtastic::crypto::{data_decode, encrypt_channel};
+        use rustmesh_meshtastic::crypto::{data_decode, encrypt_channel};
         let ct = &frame[HEADER_LEN..];
         // Kept for the MQTT uplink: firmware's `encryption_enabled` row *is*
         // these bytes, so a gateway that holds no key can still uplink the air
@@ -4644,7 +4653,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
         // both, which is why the branch lives here and nowhere else.
         let open = |k: &crate::config::MtKey| {
             let data = if k.use_aead {
-                rr_meshtastic::crypto::decrypt_channel_aead(
+                rustmesh_meshtastic::crypto::decrypt_channel_aead(
                     &k.psk,
                     h.from,
                     h.to,
@@ -4709,7 +4718,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                     // session does too. A hash no preset claims falls back to the
                     // key label, and `mqtt::channel_level` then says `0x<hh>`.
                     channel_name = Some(if k.builtin {
-                        rr_meshtastic::presets::channel_name_for_hash(h.channel_hash)
+                        crate::mt_presets::channel_name_for_hash(h.channel_hash)
                             .map(str::to_owned)
                             .unwrap_or_else(|| k.name.clone())
                     } else {
@@ -4730,7 +4739,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
     // so the neighbour row can name the packet its name came from instead of
     // claiming a cursor it never saw.
     let node_user = match (&decoded, &decoded_bytes) {
-        (Some((4, _)), Some(plain)) => rr_meshtastic::nodeinfo::decode_user(plain),
+        (Some((4, _)), Some(plain)) => rustmesh_meshtastic::nodeinfo::decode_user(plain),
         _ => None,
     };
     // A `POSITION_APP` payload (portnum 3) is the same kind of claim: a node
@@ -4739,7 +4748,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
     // `Position` is refused by [`Position::new`] before it reaches a row — a map
     // that drew firmware's "no fix" `0,0` would put a node in the Gulf of Guinea.
     let node_pos = match (&decoded, &decoded_bytes) {
-        (Some((3, _)), Some(plain)) => rr_meshtastic::ports::decode_position(plain)
+        (Some((3, _)), Some(plain)) => rustmesh_meshtastic::ports::decode_position(plain)
             .as_ref()
             .and_then(crate::neighbours::Position::from_mt),
         _ => None,
@@ -4768,7 +4777,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
         );
     }
     if let (Some((portnum, _)), Some(data)) = (&decoded, decoded_data.as_deref()) {
-        let bits = rr_meshtastic::crypto::data_request(data);
+        let bits = rustmesh_meshtastic::crypto::data_request(data);
         if *portnum == crate::engine::PORT_TRACEROUTE {
             // The trace half: a `TRACEROUTE_APP` request addressed to us is
             // answered, not relayed — a relay appends its hop and passes the
@@ -5004,7 +5013,7 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                 // Two of firmware's three entry gates are already true here: we
                 // are in a relaying run (`monitor` returned above, and no
                 // rebroadcast-mode setting exists to be off) and `hop_limit > 0`
-                // (`Verdict::Skip` takes the zero case, rr-meshtastic
+                // (`Verdict::Skip` takes the zero case, rustmesh-meshtastic
                 // `lib.rs:122`). The third — `passesRoutingAuthGate` — has no
                 // counterpart: this daemon implements no routing authentication
                 // (docs/protocol-adherence.md), so there is no verdict to consult.
@@ -5100,20 +5109,21 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
                         // above returns before anything is queued); grouping it
                         // with the roles that keep a pending relay is the only
                         // honest answer for a dupe with no queue to act on.
-                        rr_meshtastic::role::Role::Router
-                        | rr_meshtastic::role::Role::ClientMute => None,
-                        rr_meshtastic::role::Role::Client => {
+                        rustmesh_meshtastic::role::Role::Router
+                        | rustmesh_meshtastic::role::Role::ClientMute => None,
+                        rustmesh_meshtastic::role::Role::Client => {
                             let n = run.queue.cancel_relays(pred);
                             run.stats.relay_cancelled += n as u64;
                             (n > 0).then(|| {
                                 format!("relay cancelled ({n}) — another node rebroadcast it")
                             })
                         }
-                        rr_meshtastic::role::Role::RouterLate => {
-                            let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
+                        rustmesh_meshtastic::role::Role::RouterLate => {
+                            let slot_ms =
+                                rustmesh_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
                             let n = run.queue.retarget_relays(pred, |item| {
-                                let delay = rr_meshtastic::clamp_delay_ms(
-                                    item.snr4.map(rr_meshtastic::snr_db),
+                                let delay = rustmesh_meshtastic::clamp_delay_ms(
+                                    item.snr4.map(rustmesh_meshtastic::snr_db),
                                     slot_ms,
                                 );
                                 now + Duration::from_millis(delay)
@@ -5212,8 +5222,8 @@ fn rewrite_trace(
     key: &[u8],
     opened: &[u8],
 ) -> Result<(Vec<u8>, String), String> {
-    use rr_meshtastic::crypto as mtc;
-    use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery, hops_away};
+    use rustmesh_meshtastic::crypto as mtc;
+    use rustmesh_meshtastic::ports::{decode_route_discovery, encode_route_discovery, hops_away};
     // No identity, no entry to append — firmware always has a node number, a
     // bench with no `[device] node_id` has none. Writing 0 would claim a hop
     // that is not a node; `NODENUM_BROADCAST` is reserved for "unknown hop",
@@ -5248,10 +5258,10 @@ fn rewrite_trace(
         .ok_or("could not rebuild the Data message around the new payload")?;
     let ct = mtc::encrypt_channel(key, h.from, h.id, &data);
     let total = HEADER_LEN + ct.len();
-    if total > rr_radio::MAX_FRAME_LEN {
+    if total > rustmesh_radio::MAX_FRAME_LEN {
         return Err(format!(
             "rewritten frame {total} B exceeds the {}-byte LoRa ceiling",
-            rr_radio::MAX_FRAME_LEN
+            rustmesh_radio::MAX_FRAME_LEN
         ));
     }
     Ok((
@@ -5286,7 +5296,7 @@ impl crate::retry::Jitter for OsJitter {
 
 /// MeshCore's flood budget: the most path entries a flood may carry before
 /// the net refuses it (the reference's `flood_max` default, and the byte
-/// ceiling [`rr_meshcore::MAX_PATH_BYTES`] states for 1-byte hashes). A
+/// ceiling [`rustmesh_meshcore::MAX_PATH_BYTES`] states for 1-byte hashes). A
 /// MeshCore flood carries no hop field — the path length *is* the budget — so
 /// a copy with more path entries than ours is a copy a relay further on
 /// stamped, which is the echo the retry tracker waits for.
@@ -5302,7 +5312,7 @@ fn mt_retry_key(from: u32, id: u32) -> u64 {
 /// payload with the flood path **excluded**, which is exactly what a retry key
 /// needs: every copy of one packet — ours, a sibling's, the echo further on —
 /// shares it (fact 20), so one key names the packet across all of them.
-fn mc_retry_key(f: &rr_meshcore::Frame) -> u64 {
+fn mc_retry_key(f: &rustmesh_meshcore::Frame) -> u64 {
     u64::from_le_bytes(f.dedup_hash())
 }
 
@@ -5311,9 +5321,9 @@ fn mc_retry_key(f: &rr_meshcore::Frame) -> u64 {
 /// hash for the addressing types, the advertiser's key prefix for a
 /// chat/sensor advert, `Some(None)` for a group text (a client, but one that
 /// does not name itself), `None` for a type that says nothing.
-fn mc_client_id(f: &rr_meshcore::Frame) -> Option<Option<u8>> {
-    use rr_meshcore::relay::{parse_advert, ADV_TYPE_CHAT, ADV_TYPE_SENSOR};
-    use rr_meshcore::{
+fn mc_client_id(f: &rustmesh_meshcore::Frame) -> Option<Option<u8>> {
+    use rustmesh_meshcore::relay::{parse_advert, ADV_TYPE_CHAT, ADV_TYPE_SENSOR};
+    use rustmesh_meshcore::{
         PT_ADVERT, PT_ANON_REQ, PT_GRP_DATA, PT_GRP_TXT, PT_PATH, PT_REQ, PT_TXT_MSG,
     };
     match f.payload_type() {
@@ -5376,7 +5386,7 @@ fn retry_on_air(cfg: &Config, run: &mut Run, item: &TxItem, sink: Option<&server
     // Keymind's "full frame": 255 B on this slot's air, the same shape the
     // reference prices (`MAX_TRANS_UNIT`).
     let full_ms = airtime_of(&spec, 255).as_millis() as u64;
-    let slot_ms = rr_meshtastic::slot_time_ms(slot.sf, slot.bw_khz) as u64;
+    let slot_ms = rustmesh_meshtastic::slot_time_ms(slot.sf, slot.bw_khz) as u64;
     let mut jitter = OsJitter;
     let was_retry = run.retries.attempt_of(item.tag) > 0;
     let next = run
@@ -5433,7 +5443,7 @@ fn retry_on_air(cfg: &Config, run: &mut Run, item: &TxItem, sink: Option<&server
 /// link proves hears us) is the same kind of evidence, chosen by its sender
 /// from an exchange that worked. TRACE teaches nothing (its path is a level
 /// list, not an identity list).
-fn learn_links_routes(run: &mut Run, f: &rr_meshcore::Frame, now_ms: u64) {
+fn learn_links_routes(run: &mut Run, f: &rustmesh_meshcore::Frame, now_ms: u64) {
     let Some(own3) = run.own_path_hash else {
         return;
     };
@@ -5457,7 +5467,7 @@ fn learn_links_routes(run: &mut Run, f: &rr_meshcore::Frame, now_ms: u64) {
         if let Some(k) = at {
             run.mc_routes.note_forward(&path[(k + 1) * hs..], hs, now_s);
         }
-    } else if f.payload_type() != rr_meshcore::PT_TRACE {
+    } else if f.payload_type() != rustmesh_meshcore::PT_TRACE {
         // A directed path from our own hash on, or from a hop on it that a
         // link proves hears us.
         let at = (0..m).rev().find(|&i| entry(i) == own);
@@ -5477,7 +5487,7 @@ fn learn_links_routes(run: &mut Run, f: &rr_meshcore::Frame, now_ms: u64) {
 /// different path (a hop passed it on another way); for one sent, a copy past
 /// our stand-in's own position but not the whole way — the packet may have
 /// gone on without us.
-fn overheard_copy(run: &mut Run, f: &rr_meshcore::Frame, sink: Option<&server::Shared>) {
+fn overheard_copy(run: &mut Run, f: &rustmesh_meshcore::Frame, sink: Option<&server::Shared>) {
     let key = mc_retry_key(f);
     let c = f.path_hops() as u8;
     let sig = crate::overhear::path_sig(f.path);
@@ -5520,8 +5530,8 @@ fn overheard_copy(run: &mut Run, f: &rr_meshcore::Frame, sink: Option<&server::S
 /// fewest hops first:
 ///
 /// - our hash further down the path: on from there;
-/// - straight to N2 when it hears us ([`rr_meshcore::links`]);
-/// - our route to a later Nj ([`rr_meshcore::routes`]), then the rest of the
+/// - straight to N2 when it hears us ([`crate::mc_links`]);
+/// - our route to a later Nj ([`crate::mc_routes`]), then the rest of the
 ///   path.
 ///
 /// A stand-in is never longer than the path it replaces and never goes through
@@ -5533,7 +5543,7 @@ fn mc_overhear(
     cfg: &Config,
     run: &mut Run,
     slot: usize,
-    f: &rr_meshcore::Frame<'_>,
+    f: &rustmesh_meshcore::Frame<'_>,
     now: u64,
     sink: Option<&server::Shared>,
 ) {
@@ -5558,7 +5568,7 @@ fn mc_overhear(
     let mut best: Option<(Vec<u8>, usize)> = None;
     let mut consider = |head: &[u8], from: usize| {
         let count = head.len() / hs + (m - from);
-        if count > m || (count + 1) * hs > rr_meshcore::MAX_PATH_BYTES {
+        if count > m || (count + 1) * hs > rustmesh_meshcore::MAX_PATH_BYTES {
             return;
         }
         if best.as_ref().is_none_or(|(_, c)| count < *c) {
@@ -5593,7 +5603,7 @@ fn mc_overhear(
     // The stand-in frame: the heard bytes with the new path. The dedup hash
     // excludes the path for every type but TRACE, so the stand-in and the
     // original are the same packet as far as every node's seen table.
-    let Some(out) = rr_meshcore::relay::rewrite_path(f, &way) else {
+    let Some(out) = rustmesh_meshcore::relay::rewrite_path(f, &way) else {
         return;
     };
     let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
@@ -5764,11 +5774,11 @@ fn queue_mt_relay(
     let delay = match cfg.relay.backoff_ms {
         Some(ms) => Duration::from_millis(ms),
         None => {
-            let slot_ms = rr_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
+            let slot_ms = rustmesh_meshtastic::slot_time_ms(slot_def.sf, slot_def.bw_khz);
             let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
-            let ms = rr_meshtastic::tx_delay_ms(
+            let ms = rustmesh_meshtastic::tx_delay_ms(
                 slot_role,
-                snr4.map(rr_meshtastic::snr_db),
+                snr4.map(rustmesh_meshtastic::snr_db),
                 slot_ms,
                 &mut roll,
             );
@@ -5824,15 +5834,15 @@ fn queue_mt_relay(
 /// the last frame heard.
 fn redraw_window(
     cfg: &Config,
-    mt_role: rr_meshtastic::role::Role,
+    mt_role: rustmesh_meshtastic::role::Role,
     slot: usize,
     snr4: Option<i8>,
-) -> (rr_meshtastic::role::Role, f32, Option<f32>) {
+) -> (rustmesh_meshtastic::role::Role, f32, Option<f32>) {
     let egress = &cfg.scan_plan()[slot];
     (
         egress.role(mt_role),
-        rr_meshtastic::slot_time_ms(egress.sf, egress.bw_khz),
-        snr4.map(rr_meshtastic::snr_db),
+        rustmesh_meshtastic::slot_time_ms(egress.sf, egress.bw_khz),
+        snr4.map(rustmesh_meshtastic::snr_db),
     )
 }
 
@@ -5880,7 +5890,7 @@ fn redraw_front_relay(
     // nothing, so the fresh draw starts from `now`.
     let remaining = not_before.saturating_duration_since(at).as_millis() as u64;
     let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
-    let ms = rr_meshtastic::redraw_delay_ms(role, snr, slot_ms, remaining, &mut roll);
+    let ms = rustmesh_meshtastic::redraw_delay_ms(role, snr, slot_ms, remaining, &mut roll);
     let at_new = at + Duration::from_millis(ms);
     let old = run.queue.reschedule_front(at_new)?;
     // Firmware logs the move too (`"Move queued packet to late rebroadcast
@@ -5915,7 +5925,7 @@ fn note_frame_cursor(
     run: &mut Run,
     id: &str,
     seq: u64,
-    user: Option<(u32, &rr_meshtastic::nodeinfo::User)>,
+    user: Option<(u32, &rustmesh_meshtastic::nodeinfo::User)>,
     pos: Option<crate::neighbours::Position>,
 ) {
     run.neighbours.note_seq(id, Some(seq));
@@ -5936,7 +5946,7 @@ fn note_frame_cursor(
 /// someone else's" means a peer received a frame we had stamped and put it on
 /// air again. Our own copy coming back (a `same_slot` echo) lists no peers, and
 /// neither does a peer's copy of a frame we never touched.
-fn peer_repeaters(f: &rr_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String> {
+fn peer_repeaters(f: &rustmesh_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String> {
     let Some(own) = own else {
         return Vec::new();
     };
@@ -5966,10 +5976,10 @@ fn mc_discover_reply(
     run: &mut Run,
     slot: usize,
     snr4: Option<i8>,
-    f: &rr_meshcore::Frame<'_>,
+    f: &rustmesh_meshcore::Frame<'_>,
     sink: Option<&server::Shared>,
 ) -> bool {
-    let Ok(req) = rr_meshcore::parse_discover_req(f.payload) else {
+    let Ok(req) = rustmesh_meshcore::parse_discover_req(f.payload) else {
         // Not a CONTROL discover request: every other sub-type asks for
         // something this daemon does not answer (a companion app's job), so the
         // direct frame still stops here.
@@ -5985,9 +5995,9 @@ fn mc_discover_reply(
         );
         return false;
     };
-    if let Err(why) = rr_meshcore::should_answer_discover(
+    if let Err(why) = rustmesh_meshcore::should_answer_discover(
         &req,
-        rr_meshcore::relay::ADV_TYPE_REPEATER,
+        rustmesh_meshcore::relay::ADV_TYPE_REPEATER,
         // The primary advert's timestamp — the same identity `run.adv_pubkey`
         // answers with, so a requester compares against the advert we would
         // actually send. The first book is the first armed entity.
@@ -6023,7 +6033,7 @@ fn mc_discover_reply(
         );
         return false;
     };
-    let frame = rr_meshcore::build_discover_resp(&req, snr4, &key);
+    let frame = rustmesh_meshcore::build_discover_resp(&req, snr4, &key);
     let spec = cfg.slot_radio_spec(cfg.scan_plan()[egress]);
     let airtime = airtime_of(&spec, frame.len());
     let now = Instant::now();
@@ -6074,11 +6084,11 @@ fn mc_discover_reply(
 /// the strongest one-radio-bench witness there is, and the reason the first one
 /// was worth looking for (AGENTS fact 21: silence after our own TX proves
 /// nothing). Empty unless the frame is a flood copy that carries a stamp.
-fn advert_copied_by(f: &rr_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String> {
+fn advert_copied_by(f: &rustmesh_meshcore::Frame, own: Option<[u8; 3]>) -> Vec<String> {
     let Some(own) = own else {
         return Vec::new();
     };
-    if f.payload_type() != rr_meshcore::PT_ADVERT || !f.is_flood() {
+    if f.payload_type() != rustmesh_meshcore::PT_ADVERT || !f.is_flood() {
         return Vec::new();
     }
     // The advertised identity is the payload's public-key prefix (fact 19), and a
@@ -6111,7 +6121,7 @@ fn mc_trace_relay(
     run: &mut Run,
     slot: usize,
     snr4: Option<i8>,
-    f: &rr_meshcore::Frame<'_>,
+    f: &rustmesh_meshcore::Frame<'_>,
     frame: &[u8],
     own: &[u8; 3],
     sink: Option<&server::Shared>,
@@ -6119,16 +6129,15 @@ fn mc_trace_relay(
     // `NotOurs` is the normal case — every node a trace crossed hears it — so it
     // is not an error and gets no counter. A full path is different: the trace
     // could be joined and cannot be, which is worth counting.
-    let copy = match rr_meshcore::relay::relay_trace(frame, own, snr4) {
-        rr_meshcore::relay::TraceRelay::Reforward(bytes) => bytes,
-        rr_meshcore::relay::TraceRelay::PathFull => {
+    let copy = match rustmesh_meshcore::relay::relay_trace(frame, own, snr4) {
+        rustmesh_meshcore::relay::TraceRelay::Reforward(bytes) => bytes,
+        rustmesh_meshcore::relay::TraceRelay::PathFull => {
             run.stats.mc_fwd_drop += 1;
             emit(sink, "tx-mc", "    mc trace skip: path full".to_string());
             return;
         }
-        rr_meshcore::relay::TraceRelay::NotOurs | rr_meshcore::relay::TraceRelay::TooShort => {
-            return
-        }
+        rustmesh_meshcore::relay::TraceRelay::NotOurs
+        | rustmesh_meshcore::relay::TraceRelay::TooShort => return,
     };
     let now = Instant::now();
     let mut sent = 0u32;
@@ -6192,7 +6201,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         ..
     } = ev;
     run.stats.mc_raw += 1;
-    let Some(f) = rr_meshcore::Frame::parse(frame) else {
+    let Some(f) = rustmesh_meshcore::Frame::parse(frame) else {
         let head = hex::encode(&frame[..frame.len().min(24)]);
         emit(
             sink,
@@ -6237,12 +6246,12 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     // a byte it was never handed.
     sn.mc_framing = server::McFramingView::of(f.framing());
     sn.kind = match pt {
-        rr_meshcore::PT_GRP_TXT | rr_meshcore::PT_TXT_MSG => "text",
-        rr_meshcore::PT_ADVERT => "advert",
+        rustmesh_meshcore::PT_GRP_TXT | rustmesh_meshcore::PT_TXT_MSG => "text",
+        rustmesh_meshcore::PT_ADVERT => "advert",
         _ => "frame",
     }
     .into();
-    if pt == rr_meshcore::PT_GRP_TXT {
+    if pt == rustmesh_meshcore::PT_GRP_TXT {
         sn.channel_hash = f.payload.first().copied();
     } else if let Some((dest, src)) = f.unicast_hashes() {
         // The two addressing bytes of a REQ/RESPONSE/TXT_MSG/PATH, which are in
@@ -6254,9 +6263,9 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         sn.mc_dest_hash = Some(dest);
         sn.mc_src_hash = Some(src);
         let verb = match pt {
-            rr_meshcore::PT_PATH => "a return path to",
-            rr_meshcore::PT_RESPONSE => "a reply to",
-            rr_meshcore::PT_TXT_MSG => "a direct text to",
+            rustmesh_meshcore::PT_PATH => "a return path to",
+            rustmesh_meshcore::PT_RESPONSE => "a reply to",
+            rustmesh_meshcore::PT_TXT_MSG => "a direct text to",
             _ => "a request to",
         };
         // Short, because this string is a feed row's face; the packet viewer
@@ -6265,7 +6274,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             "{verb} 0x{dest:02x} from 0x{src:02x}, {} B encrypted",
             f.payload.len()
         ));
-    } else if pt != rr_meshcore::PT_ADVERT {
+    } else if pt != rustmesh_meshcore::PT_ADVERT {
         // A frame type this daemon does not parse: name it and its length,
         // never a string decoded from bytes that are not text.
         sn.preview = Some(format!(
@@ -6357,7 +6366,12 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                     run.retries.heard_client(id, now);
                 }
             }
-        } else if overhear_on && !matches!(pt, rr_meshcore::PT_TRACE | rr_meshcore::PT_MULTIPART) {
+        } else if overhear_on
+            && !matches!(
+                pt,
+                rustmesh_meshcore::PT_TRACE | rustmesh_meshcore::PT_MULTIPART
+            )
+        {
             // A copy of a directed packet: cancel or count late the stand-in
             // we may have queued for it.
             overheard_copy(run, &f, sink);
@@ -6369,11 +6383,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 f.payload.first() == Some(&own[0])
                     && matches!(
                         pt,
-                        rr_meshcore::PT_ANON_REQ
-                            | rr_meshcore::PT_REQ
-                            | rr_meshcore::PT_TXT_MSG
-                            | rr_meshcore::PT_PATH
-                            | rr_meshcore::PT_RESPONSE
+                        rustmesh_meshcore::PT_ANON_REQ
+                            | rustmesh_meshcore::PT_REQ
+                            | rustmesh_meshcore::PT_TXT_MSG
+                            | rustmesh_meshcore::PT_PATH
+                            | rustmesh_meshcore::PT_RESPONSE
                     )
             });
             if !names_us {
@@ -6430,7 +6444,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             snr_s(snr4)
         ),
     );
-    if pt == rr_meshcore::PT_GRP_TXT {
+    if pt == rustmesh_meshcore::PT_GRP_TXT {
         if let Some(&hb) = f.payload.first() {
             // Which armed row answers this frame's hash byte, if any. MeshCore
             // selects on that byte alone (its hash is `sha256(secret)[0]`, so one
@@ -6439,7 +6453,9 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             let hit = mc_chans.iter().position(|mc| mc.hashes.contains(&hb));
             if let Some(i) = hit {
                 let mc = &mc_chans[i];
-                if let Some(msg) = rr_meshcore::channel::decrypt_group_txt(&mc.secret, f.payload) {
+                if let Some(msg) =
+                    rustmesh_meshcore::channel::decrypt_group_txt(&mc.secret, f.payload)
+                {
                     emit(
                         sink,
                         "dec-mc",
@@ -6472,8 +6488,8 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 None => mc_chans.iter().any(|c| c.builtin),
             };
         }
-    } else if pt == rr_meshcore::PT_ADVERT {
-        if let Some(a) = rr_meshcore::relay::parse_advert(f.payload) {
+    } else if pt == rustmesh_meshcore::PT_ADVERT {
+        if let Some(a) = rustmesh_meshcore::relay::parse_advert(f.payload) {
             // The advertiser's identity is in the payload (its public key),
             // not the flood path: a zero-hop advert has no path, and a
             // relayed one carries the *relay's* hash. So the neighbour key is
@@ -6494,7 +6510,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
                 "dec-mc",
                 format!(
                     "    adv {} node={key}{} name={:?} lat={:?} lon={:?} ts={}",
-                    rr_meshcore::relay::adv_type_name(a.adv_type),
+                    rustmesh_meshcore::relay::adv_type_name(a.adv_type),
                     if fresh_node { " NEW" } else { "" },
                     a.name.as_deref(),
                     a.lat,
@@ -6537,7 +6553,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         // Gap 29: a zero-hop CONTROL `DISCOVER_REQ` is answered in kind. It is
         // the one direct frame this daemon *originates* rather than forwards,
         // and it is what makes us findable by a MeshCore app's search.
-        if f.payload_type() == rr_meshcore::PT_CONTROL
+        if f.payload_type() == rustmesh_meshcore::PT_CONTROL
             && mc_discover_reply(cfg, run, slot, snr4, &f, sink)
         {
             return;
@@ -6590,7 +6606,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     // flood arm never sets an action (`:300-325`). Carrying a
     // CONTROL/MULTIPART/RAW_CUSTOM/reserved flood onward is traffic no MeshCore
     // node will accept, so we would be relaying it for nobody (gap 6).
-    if !rr_meshcore::flood_is_forwardable(pt) {
+    if !rustmesh_meshcore::flood_is_forwardable(pt) {
         skip(
             &format!("{} ({pt:#04X}) upstream refuses", f.type_name()),
             run,
@@ -6599,7 +6615,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     }
     // The config answer goes before the crypto: a run that has said it will not
     // forward adverts should not pay an ed25519 verify for one.
-    if pt == rr_meshcore::PT_ADVERT && !rl.adverts {
+    if pt == rustmesh_meshcore::PT_ADVERT && !rl.adverts {
         skip("advert (mc_relay.adverts=false)", run);
         return;
     }
@@ -6609,7 +6625,9 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     // a forged advert is the one lie this radio can amplify: every real node
     // drops it, so we alone would carry it to hop N (gap 3). One verify per
     // advert per hop is a budget MeshCore itself already pays.
-    if pt == rr_meshcore::PT_ADVERT && !rr_meshcore::relay::advert_signature_ok(f.payload) {
+    if pt == rustmesh_meshcore::PT_ADVERT
+        && !rustmesh_meshcore::relay::advert_signature_ok(f.payload)
+    {
         skip("advert (signature does not verify)", run);
         return;
     }
@@ -6623,7 +6641,7 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     }
     // A repeater's copy is the frame with our hash appended to the path and the
     // hop count bumped (Mesh::routeRecvPacket), not a verbatim replay.
-    let Some(egress) = rr_meshcore::relay::forward_for_relay(frame, &own) else {
+    let Some(egress) = rustmesh_meshcore::relay::forward_for_relay(frame, &own) else {
         skip("path full", run);
         return;
     };
@@ -6740,7 +6758,7 @@ pub(crate) fn ingress_frame(
     frame: &[u8],
 ) -> Option<IngressFrame> {
     Some(if slot_protocol == "meshcore" {
-        let f = rr_meshcore::Frame::parse(frame)?;
+        let f = rustmesh_meshcore::Frame::parse(frame)?;
         if !f.is_flood() {
             return None;
         }
@@ -6811,19 +6829,20 @@ fn queue_shifts(
         // reads as a fresh zero-hop flood to every repeater on the far air,
         // which is precisely the storm both guards exist to prevent.
         let out = match (def.protocol.as_str(), run.own_path_hash) {
-            ("meshcore", Some(own)) => match rr_meshcore::relay::forward_for_relay(&sh.frame, &own)
-            {
-                Some(f) => f,
-                None => {
-                    run.stats.bridge_drop += 1;
-                    emit(
-                        sink,
-                        "tx-mc",
-                        format!("    bridge drop -> slot {} (flood path full)", def.name),
-                    );
-                    continue;
+            ("meshcore", Some(own)) => {
+                match rustmesh_meshcore::relay::forward_for_relay(&sh.frame, &own) {
+                    Some(f) => f,
+                    None => {
+                        run.stats.bridge_drop += 1;
+                        emit(
+                            sink,
+                            "tx-mc",
+                            format!("    bridge drop -> slot {} (flood path full)", def.name),
+                        );
+                        continue;
+                    }
                 }
-            },
+            }
             ("meshcore", None) => {
                 run.stats.bridge_drop += 1;
                 emit(
@@ -6869,9 +6888,9 @@ fn queue_shifts(
         let delay = match cfg.relay.backoff_ms {
             Some(ms) => Duration::from_millis(ms),
             None => {
-                let slot_ms = rr_meshtastic::slot_time_ms(def.sf, def.bw_khz);
+                let slot_ms = rustmesh_meshtastic::slot_time_ms(def.sf, def.bw_khz);
                 let mut roll = |n: u32| rand_core::RngCore::next_u32(&mut rand_core::OsRng) % n;
-                Duration::from_millis(rr_meshtastic::tx_delay_ms(
+                Duration::from_millis(rustmesh_meshtastic::tx_delay_ms(
                     def.role(run.mt_role),
                     None,
                     slot_ms,
@@ -6958,7 +6977,7 @@ fn emit(sink: Option<&server::Shared>, kind: &str, line: String) {
 /// and the path guard cannot see that we are its origin.
 fn emit_frame(
     cfg: &Config,
-    radio: &mut rr_radio::Radio,
+    radio: &mut rustmesh_radio::Radio,
     rxen: u8,
     run: &mut Run,
     slot_idx: usize,
@@ -6990,7 +7009,7 @@ fn emit_frame(
     c.tx += 1;
     c.tx_ms += airtime.as_millis() as u64;
     if meshcore {
-        if let Some(f) = rr_meshcore::Frame::parse(frame) {
+        if let Some(f) = rustmesh_meshcore::Frame::parse(frame) {
             run.mc_seen.check_and_record(f.dedup_hash(), unix_now());
         }
     }
@@ -7031,7 +7050,7 @@ pub(crate) fn mt_egress(
     cfg: &Config,
     asked: Option<&str>,
 ) -> anyhow::Result<(String, Vec<u8>, u8)> {
-    use rr_meshtastic::crypto;
+    use rustmesh_meshtastic::crypto;
 
     let builtin = || -> (String, Vec<u8>, u8) {
         let psk = crypto::default_psk(crypto::DEFAULT_PSK_INDEX)
@@ -7105,7 +7124,7 @@ pub(crate) fn mt_egress(
 /// the names it does, because the alternative is a frame signed under a channel
 /// nobody chose.
 pub(crate) fn mc_egress(cfg: &Config, asked: Option<&str>) -> anyhow::Result<(String, Vec<u8>)> {
-    use rr_meshcore::channel::{PUBLIC_CHANNEL_NAME, PUBLIC_SECRET};
+    use rustmesh_meshcore::channel::{PUBLIC_CHANNEL_NAME, PUBLIC_SECRET};
 
     let builtin = || (PUBLIC_CHANNEL_NAME.to_string(), PUBLIC_SECRET.to_vec());
 
@@ -7153,7 +7172,7 @@ pub(crate) fn mc_egress(cfg: &Config, asked: Option<&str>) -> anyhow::Result<(St
 /// Returns the log line plus the slot it went out on.
 fn tx_from_socket(
     cfg: &Config,
-    radio: &mut rr_radio::Radio,
+    radio: &mut rustmesh_radio::Radio,
     rxen: u8,
     req: &server::TxRequest,
     run: &mut Run,
@@ -7176,9 +7195,14 @@ fn tx_from_socket(
                 .iter()
                 .position(|s| s.protocol == "meshcore")
                 .context("no meshcore slot in the plan")?;
-            let payload =
-                rr_meshcore::channel::build_group_txt(&secret, "rustrepeater", &req.text, now);
-            let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+            let payload = rustmesh_meshcore::channel::build_group_txt(
+                &secret,
+                "rustrepeater",
+                &req.text,
+                now,
+            );
+            let frame =
+                rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
             // The hash rides the log line because it is the fact a peer reads:
             // `0x11` says this left on the public channel, whatever the row was
             // called here.
@@ -7265,7 +7289,7 @@ pub(crate) fn mt_socket_frame(
 // The grid is walked one combination at a time because there is no shortcut:
 // CAD correlates the chirp slope (`BW / 2^SF`), and no two points on the grid
 // share one, so a probe at SF7/250 on an SF11/250 air detects at exactly the
-// rate it does on a quiet frequency (`rr-spike --scan-probe`). Every
+// rate it does on a quiet frequency (`rspike --scan-probe`). Every
 // (frequency, SF, bandwidth) point has to be visited on its own terms, which
 // is also why the loop keeps its own baseline rows: they say what a *false*
 // alarm costs per combination, and without them a hit rate cannot be read.
@@ -7502,7 +7526,7 @@ fn survey_kind_of(sync_word: u16) -> &'static str {
 /// whole bench afternoon once (fact 35): a CAD run with the front end disabled
 /// still latches CAD_DONE/DETECTED, but it hears its own noise floor.
 fn survey_probe(
-    radio: &mut rr_radio::Radio,
+    radio: &mut rustmesh_radio::Radio,
     rxen: u8,
     p: &LoRaParams,
     symbols: u8,
@@ -7584,7 +7608,7 @@ struct SurveyListen {
 /// that gate returns the previous packet (fact 18) — the first probe run
 /// manufactured eleven "decoded" frames that way.
 fn survey_listen(
-    radio: &mut rr_radio::Radio,
+    radio: &mut rustmesh_radio::Radio,
     rxen: u8,
     p: &LoRaParams,
     decode_ms: u64,
@@ -7596,7 +7620,7 @@ fn survey_listen(
         frame_rssi: None,
         frame_snr4: None,
     };
-    let ap = rr_core::airtime::AirtimeParams {
+    let ap = rustmesh_airtime::AirtimeParams {
         sf: p.sf,
         bw_khz: p.bw_khz,
         cr: p.cr,
@@ -7608,7 +7632,7 @@ fn survey_listen(
     let sym_ms = p.symbol_us() as f64 / 1000.0;
     // A fresh packet cannot complete before the shortest possible frame, and
     // its header cannot fail before preamble + sync + header symbols.
-    let done_min_ms = rr_core::airtime::airtime_ms(1, &ap).ceil() as u64 + 40;
+    let done_min_ms = rustmesh_airtime::airtime_ms(1, &ap).ceil() as u64 + 40;
     let hdr_min_ms = ((f64::from(p.preamble) + 10.0) * sym_ms).ceil() as u64;
 
     radio.set_stop_rx_timer_on_preamble(true).ok();
@@ -7619,7 +7643,7 @@ fn survey_listen(
     }
     let arm_at = Instant::now();
     if let Ok(dbm) = radio.get_rssi_inst() {
-        if rr_sx1262::rssi_inst_plausible(dbm) {
+        if rustmesh_sx1262::rssi_inst_plausible(dbm) {
             out.rssi_dbm = Some(dbm);
         }
     }
@@ -7646,7 +7670,7 @@ fn survey_listen(
                 if let Ok(f) = radio.read_buffer(off, len as usize) {
                     if RadioHeader::decode(&f).is_some() {
                         out.decoded = Some(("meshtastic", f.len()));
-                    } else if rr_meshcore::Frame::parse(&f).is_some() {
+                    } else if rustmesh_meshcore::Frame::parse(&f).is_some() {
                         out.decoded = Some(("meshcore", f.len()));
                     }
                 }
@@ -7694,7 +7718,7 @@ fn survey_listen(
 /// never reported; the latter records nothing at all, because a visit that did
 /// not complete is not a sample of the combination.
 fn survey_scan(
-    radio: &mut rr_radio::Radio,
+    radio: &mut rustmesh_radio::Radio,
     rxen: u8,
     shared: &server::Shared,
     link: &mut LinkState,
@@ -7793,7 +7817,7 @@ fn survey_note(
 /// quiet line here has cost the frequency its place in the order and nothing
 /// more. A sample that is not plausible is dropped, never stored as 0 dBm.
 fn survey_energy_map(
-    radio: &mut rr_radio::Radio,
+    radio: &mut rustmesh_radio::Radio,
     rxen: u8,
     freqs: &[u32],
     stop: &Stop,
@@ -7819,7 +7843,7 @@ fn survey_energy_map(
         }
         radio.bus().delay_ms(SURVEY_SAMPLE_SETTLE_MS);
         if let Ok(dbm) = radio.get_rssi_inst() {
-            if rr_sx1262::rssi_inst_plausible(dbm) {
+            if rustmesh_sx1262::rssi_inst_plausible(dbm) {
                 // The loudest sample wins: one pass sees a burst once, and the
                 // honest reading of "was it ever loud" is the highest level it
                 // was loud at.
@@ -8426,8 +8450,8 @@ mod tests {
     /// An MT SF11/250 frame's airframe, as the MT slot arms it — what a
     /// fixture rides when the board it lands on re-tunes (the survey run's
     /// energy map arms SF7/250 mid-cycle; the cad-scan's MC slot arms
-    /// SF7/62), and what [`rr_sim::Medium::inject_as`] exists for.
-    const MT_AIRFRAME: rr_sim::Airframe = rr_sim::Airframe {
+    /// SF7/62), and what [`rustmesh_sim::Medium::inject_as`] exists for.
+    const MT_AIRFRAME: rustmesh_sim::Airframe = rustmesh_sim::Airframe {
         freq_hz: 906_875_000,
         sf: 11,
         bw_khz: 250,
@@ -8439,7 +8463,7 @@ mod tests {
 
     /// The MeshCore fixture's airframe (the one-radio MC repeater test's
     /// slot): the same rule [`MT_AIRFRAME`] states, for an MC-shaped frame.
-    const MC_AIRFRAME: rr_sim::Airframe = rr_sim::Airframe {
+    const MC_AIRFRAME: rustmesh_sim::Airframe = rustmesh_sim::Airframe {
         freq_hz: 910_525_000,
         sf: 7,
         bw_khz: 62,
@@ -8487,26 +8511,27 @@ mod tests {
     /// be ruled out by name, which is what the empty cases below are.
     #[test]
     fn a_peer_stamping_our_frame_is_recognised_and_our_own_echo_is_not() {
-        let text = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, b"a group text");
+        let text =
+            rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, b"a group text");
         let own = [0x7d, 0x1b, 0x2c];
-        let ours = rr_meshcore::relay::forward_for_relay(&text, &own).expect("stampable");
+        let ours = rustmesh_meshcore::relay::forward_for_relay(&text, &own).expect("stampable");
         let on_top_of_ours =
-            rr_meshcore::relay::forward_for_relay(&ours, &[0xb4, 0, 0]).expect("stampable");
+            rustmesh_meshcore::relay::forward_for_relay(&ours, &[0xb4, 0, 0]).expect("stampable");
 
         // A repeater put our frame on air and a second one added its own stamp:
         // the only path shape that proves our transmit was received.
-        let f = rr_meshcore::Frame::parse(&on_top_of_ours).expect("parses");
+        let f = rustmesh_meshcore::Frame::parse(&on_top_of_ours).expect("parses");
         assert_eq!(peer_repeaters(&f, Some(own)), vec!["b4".to_string()]);
 
         // Our own `same_slot` copy coming back off the air says nothing: nobody
         // else handled it.
-        let echo = rr_meshcore::Frame::parse(&ours).expect("parses");
+        let echo = rustmesh_meshcore::Frame::parse(&ours).expect("parses");
         assert!(peer_repeaters(&echo, Some(own)).is_empty());
 
         // A peer's copy of a frame we never touched says nothing about our TX.
         let not_us =
-            rr_meshcore::relay::forward_for_relay(&text, &[0xb4, 0, 0]).expect("stampable");
-        let not_us = rr_meshcore::Frame::parse(&not_us).expect("parses");
+            rustmesh_meshcore::relay::forward_for_relay(&text, &[0xb4, 0, 0]).expect("stampable");
+        let not_us = rustmesh_meshcore::Frame::parse(&not_us).expect("parses");
         assert!(peer_repeaters(&not_us, Some(own)).is_empty());
 
         // No identity armed => no stamp to look for => never claim a witness.
@@ -8529,10 +8554,12 @@ mod tests {
         let mut advertised = 0;
         for line in text.lines().filter_map(|l| l.strip_prefix("mc ")) {
             let raw = crate::replay::decode_hex(line.trim()).expect("hex");
-            let Some(f) = rr_meshcore::Frame::parse(&raw) else {
+            let Some(f) = rustmesh_meshcore::Frame::parse(&raw) else {
                 continue;
             };
-            if f.payload_type() != rr_meshcore::PT_ADVERT || f.payload.get(..3) != Some(&ours[..]) {
+            if f.payload_type() != rustmesh_meshcore::PT_ADVERT
+                || f.payload.get(..3) != Some(&ours[..])
+            {
                 continue;
             }
             if f.path_hops() == 0 {
@@ -8579,7 +8606,7 @@ mod tests {
         // A seed we know, so the expected stamp is known before the run starts.
         std::fs::write(
             &key,
-            rr_meshcore::identity::format_seed_file(&[9u8; 32], "sim"),
+            rustmesh_meshcore::identity::format_seed_file(&[9u8; 32], "sim"),
         )
         .expect("write the identity");
         let key_s = key.to_string_lossy().into_owned();
@@ -8630,7 +8657,7 @@ path = "{state_s}"
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -8641,8 +8668,8 @@ path = "{state_s}"
         // keeps our injected frame from landing while the board is deaf in TX.
         let advert = until(&mut || {
             air.aired(0).iter().any(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
             })
         });
         assert!(advert, "the run put no advert on the air");
@@ -8654,8 +8681,9 @@ path = "{state_s}"
         // A fresh group text from someone else, on the armed preset. No channel
         // secret is configured: forwarding needs none, and that is the point.
         let secret: Vec<u8> = (0..16u8).collect();
-        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "third repeat", 0);
-        let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+        let payload =
+            rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "third repeat", 0);
+        let frame = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
         assert!(air.inject_as(0, &frame, MC_AIRFRAME), "node 0 is not open");
 
         let copies = until(|| !grp_copies(&air, 0).is_empty());
@@ -8668,14 +8696,14 @@ path = "{state_s}"
 
         let got = grp_copies(&air, 0);
         assert_eq!(got.len(), 1, "exactly one copy, not a burst");
-        let want = rr_meshcore::relay::forward_for_relay(&frame, &keys.path_hash())
+        let want = rustmesh_meshcore::relay::forward_for_relay(&frame, &keys.path_hash())
             .expect("the fixture is forwardable");
         assert_eq!(
             got[0], want,
             "our copy is not merely similar to a repeater's — it is the frame a \
              repeater builds, byte for byte"
         );
-        let out = rr_meshcore::Frame::parse(&got[0]).expect("the copy parses");
+        let out = rustmesh_meshcore::Frame::parse(&got[0]).expect("the copy parses");
         assert_eq!(
             out.path,
             &keys.path_hash()[..1],
@@ -8726,7 +8754,7 @@ path = "{state_s}"
         let _ = std::fs::remove_file(&state);
         std::fs::write(
             &key,
-            rr_meshcore::identity::format_seed_file(&[7u8; 32], "sim"),
+            rustmesh_meshcore::identity::format_seed_file(&[7u8; 32], "sim"),
         )
         .expect("write the identity");
         let key_s = key.to_string_lossy().into_owned();
@@ -8781,7 +8809,7 @@ path = "{state_s}"
             "nothing has been published before the run arms it"
         );
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let run = {
             let stop = stop.clone();
             let view = view.clone();
@@ -8791,8 +8819,8 @@ path = "{state_s}"
 
         let aired = until(|| {
             air.aired(0).iter().any(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
             })
         });
         let refreshed = until_ms(|| view.identity().meshcore.sent >= 1, 2_000);
@@ -8836,11 +8864,11 @@ path = "{state_s}"
             .aired(0)
             .into_iter()
             .find(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
             })
             .expect("the run's advert, which the `aired` check above already found");
-        let frame = rr_meshcore::Frame::parse(&aired_advert).expect("a MeshCore frame");
+        let frame = rustmesh_meshcore::Frame::parse(&aired_advert).expect("a MeshCore frame");
         let payload = frame.payload;
         assert_eq!(
             pk,
@@ -8919,7 +8947,7 @@ rx_timeout_s = 10
             Vec::new(),
             stop.clone(),
         ));
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let run = {
             let stop = stop.clone();
             let view = view.clone();
@@ -8990,12 +9018,12 @@ rx_timeout_s = 10
     /// Frames a simulated node transmitted that parse as MeshCore group texts,
     /// so an advert (which the same run also sends) cannot be mistaken for a
     /// forward.
-    fn grp_copies(air: &std::sync::Arc<rr_sim::Medium>, node: usize) -> Vec<Vec<u8>> {
+    fn grp_copies(air: &std::sync::Arc<rustmesh_sim::Medium>, node: usize) -> Vec<Vec<u8>> {
         air.aired(node)
             .into_iter()
             .filter(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_GRP_TXT)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_GRP_TXT)
             })
             .collect()
     }
@@ -9102,7 +9130,7 @@ cr = 5
     /// the names this run actually has.
     #[test]
     fn mt_egress_resolves_longfast_and_refuses_an_unknown_name() {
-        use rr_meshtastic::crypto;
+        use rustmesh_meshtastic::crypto;
 
         let cfg = mt_cfg(
             "[channel]\nname = \"dmb\"\n\
@@ -9148,7 +9176,7 @@ cr = 5
     /// whenever the file has one, and `Public` stays nameable either way.
     #[test]
     fn mc_egress_falls_back_to_the_published_public_key() {
-        use rr_meshcore::channel::{PUBLIC_CHANNEL_NAME, PUBLIC_SECRET};
+        use rustmesh_meshcore::channel::{PUBLIC_CHANNEL_NAME, PUBLIC_SECRET};
 
         let cfg_with = |extra: &str| {
             let text = format!(
@@ -9205,7 +9233,7 @@ cr = 5
 
         // The bytes that go out are the ones a MeshCore client opens: the frame
         // this resolver feeds `build_group_txt` carries hash `0x11`.
-        let payload = rr_meshcore::channel::build_group_txt(
+        let payload = rustmesh_meshcore::channel::build_group_txt(
             &PUBLIC_SECRET,
             "rustrepeater",
             "hello",
@@ -9227,7 +9255,7 @@ cr = 5
     /// produces a header addressed to it.
     #[test]
     fn a_send_with_no_node_number_is_refused_not_invented() {
-        use rr_meshtastic::RadioHeader;
+        use rustmesh_meshtastic::RadioHeader;
 
         let cfg = mt_cfg(
             "[channel]\nname = \"dmb\"\n\
@@ -9301,7 +9329,7 @@ path = "/tmp/opencode/captured.hexl"
     /// which is how a repeater digipeats a channel it cannot read.
     fn mt_frame(hops: u8) -> Vec<u8> {
         let h = RadioHeader {
-            to: rr_meshtastic::BROADCAST,
+            to: rustmesh_meshtastic::BROADCAST,
             from: 0xDEAD_BEEF,
             id: 0x1234_5678,
             hop_limit: hops,
@@ -9420,8 +9448,8 @@ cr = 5
         let mut run = Run::new(&cfg);
         // dest 0x4d, src 0x7d, then MAC + ciphertext. Nothing is armed, so the
         // payload stays shut — the addressing is the only fact available.
-        let frame = rr_meshcore::build_flood_frame(
-            rr_meshcore::PT_TXT_MSG,
+        let frame = rustmesh_meshcore::build_flood_frame(
+            rustmesh_meshcore::PT_TXT_MSG,
             &[0x4d, 0x7d, 0xaa, 0xbb, 0xcc],
         );
         let (lines, rows) = hear_row(&cfg, 0, &frame, &mut run);
@@ -9459,8 +9487,10 @@ cr = 5
     fn a_meshcore_group_text_invents_no_addresses() {
         let cfg = mc_cfg();
         let mut run = Run::new(&cfg);
-        let frame =
-            rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &[0x11, 0x00, 0x7d, 0x4d]);
+        let frame = rustmesh_meshcore::build_flood_frame(
+            rustmesh_meshcore::PT_GRP_TXT,
+            &[0x11, 0x00, 0x7d, 0x4d],
+        );
         let (lines, rows) = hear_row(&cfg, 0, &frame, &mut run);
         let r = rows.first().expect("the group text is a row");
         assert_eq!(
@@ -9709,8 +9739,8 @@ cr = 5
         // Bounds from the untruncated slot time, rounded outward — the helper
         // truncates only its final sum, so a `u64` slot time here would make the
         // window tighter than the code can possibly be.
-        let slot = f64::from(rr_meshtastic::slot_time_ms(11, 250));
-        let cw = f64::from(rr_meshtastic::cw_size_for_snr(8.0));
+        let slot = f64::from(rustmesh_meshtastic::slot_time_ms(11, 250));
+        let cw = f64::from(rustmesh_meshtastic::cw_size_for_snr(8.0));
         let floor = (16.0 * slot) as u64; // 2*CW_MAX, the late window's floor
         let ceil = ((16.0 + 2f64.powf(cw)) * slot) as u64 + 1;
         let got = u64::try_from(moved.saturating_duration_since(now).as_millis()).unwrap();
@@ -9761,11 +9791,11 @@ cr = 5
         let cfg: Config = toml::from_str(SLOW_AND_FAST).expect("parses");
         cfg.validate().expect("validates");
         let snr = 8.0;
-        let cw = u64::from(rr_meshtastic::cw_size_for_snr(snr));
+        let cw = u64::from(rustmesh_meshtastic::cw_size_for_snr(snr));
         // Bounds from the untruncated slot time, rounded outward: the helper
         // truncates only its final millisecond sum, never the slot time itself.
         let window = |sf: u8, bw: u32| {
-            let slot = rr_meshtastic::slot_time_ms(sf, bw) as f64;
+            let slot = rustmesh_meshtastic::slot_time_ms(sf, bw) as f64;
             (16.0 * slot) as u64..((16.0 + (1u64 << cw) as f64) * slot) as u64 + 1
         };
         let fast = window(7, 62);
@@ -9810,16 +9840,21 @@ cr = 5
     fn the_redraw_window_reads_the_egress_slot_and_the_items_snr() {
         let cfg: Config = toml::from_str(SLOW_AND_FAST).expect("parses");
         cfg.validate().expect("validates");
-        let (role, fast_ms, snr) = redraw_window(&cfg, rr_meshtastic::Role::Client, 1, Some(32));
-        assert_eq!(role, rr_meshtastic::Role::Client, "no slot role: plan-wide");
+        let (role, fast_ms, snr) =
+            redraw_window(&cfg, rustmesh_meshtastic::Role::Client, 1, Some(32));
+        assert_eq!(
+            role,
+            rustmesh_meshtastic::Role::Client,
+            "no slot role: plan-wide"
+        );
         assert!(
-            (fast_ms - rr_meshtastic::slot_time_ms(7, 62)).abs() < 0.01,
+            (fast_ms - rustmesh_meshtastic::slot_time_ms(7, 62)).abs() < 0.01,
             "{fast_ms} is not the SF7/62.5k slot time"
         );
         assert_eq!(snr, Some(8.0), "the item's own SNR, quarter-dB decoded");
-        let (_, slow_ms, none) = redraw_window(&cfg, rr_meshtastic::Role::Client, 0, None);
+        let (_, slow_ms, none) = redraw_window(&cfg, rustmesh_meshtastic::Role::Client, 0, None);
         assert!(
-            (slow_ms - rr_meshtastic::slot_time_ms(11, 250)).abs() < 0.01,
+            (slow_ms - rustmesh_meshtastic::slot_time_ms(11, 250)).abs() < 0.01,
             "{slow_ms} is not the SF11/250 slot time"
         );
         assert_eq!(none, None, "an unmeasured SNR stays the unweighted path");
@@ -9840,12 +9875,16 @@ cr = 5
         ))
         .expect("parses");
         cfg.validate().expect("validates");
-        let (role, _, _) = redraw_window(&cfg, rr_meshtastic::Role::Client, 2, None);
-        assert_eq!(role, rr_meshtastic::Role::Router, "the slot's own role");
-        let (role, _, _) = redraw_window(&cfg, rr_meshtastic::Role::RouterLate, 0, None);
+        let (role, _, _) = redraw_window(&cfg, rustmesh_meshtastic::Role::Client, 2, None);
         assert_eq!(
             role,
-            rr_meshtastic::Role::RouterLate,
+            rustmesh_meshtastic::Role::Router,
+            "the slot's own role"
+        );
+        let (role, _, _) = redraw_window(&cfg, rustmesh_meshtastic::Role::RouterLate, 0, None);
+        assert_eq!(
+            role,
+            rustmesh_meshtastic::Role::RouterLate,
             "a slot with no role takes the plan-wide one"
         );
     }
@@ -9914,7 +9953,7 @@ cr = 5
     /// slot, and on a detection the driver's own `set_rx` delivers the frame.
     /// A time-sliced dwell would also receive, so the assertion that matters
     /// is that this path went through `cad_visit` — which the sim can now
-    /// model (rr-sim: CAD exit `0x00` resolves, `CAD_RX` stays the dead end).
+    /// model (rustmesh-sim: CAD exit `0x00` resolves, `CAD_RX` stays the dead end).
     #[test]
     fn a_cad_scan_detects_and_receives_an_injected_frame() {
         let tag = "cad-scan-sim";
@@ -9952,7 +9991,7 @@ rx_timeout_s = 10
         cfg.validate().expect("validates");
         assert_eq!(cfg.relay.scan, "cad");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -9986,7 +10025,7 @@ rx_timeout_s = 10
     // The rule, the constants and the direction are pinned here; the byte on
     // the wire is graded by [`cad_det_peak`] against the helper `cad_visit`
     // programs from, and the wiring end-to-end by the two sim runs below.
-    // What no test here can grade is the *raise on real noise*: rr-sim's CAD
+    // What no test here can grade is the *raise on real noise*: rustmesh-sim's CAD
     // detects injected frames and peers mid-TX, never noise (fact 35), so a
     // simulated slot never earns a false hit. The false-alarm floors the
     // constants were measured against are on-air measurements (fact 44), and
@@ -10195,7 +10234,7 @@ rx_timeout_s = 10
         for (scan, expect) in [("cad", Some(0u8)), ("dwell", None)] {
             let tag = format!("peak-{scan}-sim");
             let cfg = peak_plan_cfg(scan, &tag);
-            let _air = rr_sim::medium(&tag);
+            let _air = rustmesh_sim::medium(&tag);
             let stop = Stop::default();
             let view =
                 std::sync::Arc::new(server::Shared::with_stop("peak", Vec::new(), stop.clone()));
@@ -10270,7 +10309,7 @@ rx_timeout_s = 10
             Vec::new(),
             stop.clone(),
         ));
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let run = {
             let stop = stop.clone();
             let view = view.clone();
@@ -10411,7 +10450,7 @@ rx_timeout_s = 0
         cfg.validate().expect("validates");
         assert_eq!(cfg.relay.wake_slot.as_deref(), Some("mc"));
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let shared = Arc::new(server::Shared::new("wake-test", Vec::new()));
         let run = {
@@ -10432,13 +10471,13 @@ rx_timeout_s = 0
         // secret, so the built-in RX channel decodes it. Injected while the
         // board sits in continuous RX on the main slot, it rides the park
         // until a wake probe arms the wake airframe and detects it.
-        let payload = rr_meshcore::channel::build_group_txt(
-            &rr_meshcore::channel::PUBLIC_SECRET,
+        let payload = rustmesh_meshcore::channel::build_group_txt(
+            &rustmesh_meshcore::channel::PUBLIC_SECRET,
             "peer",
             "wake test",
             0,
         );
-        let frame = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+        let frame = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
         let mut injected = false;
         assert!(
             until(&mut || {
@@ -10542,7 +10581,7 @@ precision_bits = 32
         // reads it from the medium's own log of what a receiver heard.
         let psk: Vec<u8> = cfg.channel.as_ref().expect("channel").psk().expect("key");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -10569,7 +10608,7 @@ precision_bits = 32
                     let Some((portnum, payload)) = crypto::data_decode(&plain) else {
                         continue;
                     };
-                    if portnum != rr_meshtastic::position::PORTNUM_POSITION_APP {
+                    if portnum != rustmesh_meshtastic::position::PORTNUM_POSITION_APP {
                         continue;
                     }
                     let Some(p) = ports::decode_position(&payload) else {
@@ -10645,7 +10684,7 @@ path = "{state_s}"
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -10717,7 +10756,7 @@ rx_timeout_s = 60
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -10771,7 +10810,7 @@ rx_timeout_s = 60
     /// a test calling `note_*` by hand.
     ///
     /// This is the integration half: the accumulator's arithmetic is unit-tested
-    /// in `web/noise_api.rs`, and the driver's read in `rr-radio`, but neither
+    /// in `web/noise_api.rs`, and the driver's read in `rustmesh-radio`, but neither
     /// proves the scan loop actually reaches the code that calls them — a sample
     /// taken in a branch the loop never enters, or credited to the wrong slot
     /// index, is invisible to both. A simulated board dwelling in RX is enough to
@@ -10807,7 +10846,7 @@ cr = 5
             Vec::new(),
             stop.clone(),
         ));
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let run = {
             let stop = stop.clone();
             let view = view.clone();
@@ -10839,7 +10878,7 @@ cr = 5
         );
         let floor = row.noise.floor_dbm.expect("a floor after a sample");
         assert!(
-            rr_sx1262::rssi_inst_plausible(floor),
+            rustmesh_sx1262::rssi_inst_plausible(floor),
             "the loop's read passed the plausibility gate: {floor} dBm"
         );
 
@@ -10930,7 +10969,7 @@ lbt_force_ms = 200
         cfg.validate().expect("validates");
         assert!(cfg.relay.lbt, "the flag must survive config mapping");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -11077,7 +11116,7 @@ decode_ms = 3000
             Vec::new(),
             stop.clone(),
         ));
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let run = {
             let stop = stop.clone();
             let view = view.clone();
@@ -11245,7 +11284,7 @@ decode_ms = 200
             Vec::new(),
             stop.clone(),
         ));
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let run = {
             let stop = stop.clone();
             let view = view.clone();
@@ -11373,7 +11412,7 @@ decode_ms = 3000
             Vec::new(),
             stop.clone(),
         ));
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let run = {
             let (cfg, stop, view) = (cfg.clone(), stop.clone(), view.clone());
             thread::spawn(move || survey_run_view(&cfg, stop, Some(view)))
@@ -11622,7 +11661,7 @@ cr = 5
     /// RouteDiscovery}`, sealed with `key` for `from`/`id` exactly as the peer's
     /// own AES-CTR would seal it.
     fn trace_data(rd: &[u8]) -> Vec<u8> {
-        rr_meshtastic::crypto::data_packet(PORT_TRACEROUTE as u16, rd)
+        rustmesh_meshtastic::crypto::data_packet(PORT_TRACEROUTE as u16, rd)
     }
 
     /// Gap 27, end to end on the bytes: a peer's TRACEROUTE_APP request relayed
@@ -11631,13 +11670,13 @@ cr = 5
     /// invisible because we copied the ciphertext verbatim.
     #[test]
     fn a_relayed_traceroute_leaves_with_our_node_number_appended() {
-        use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+        use rustmesh_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
 
         let key = [0x11u8; 16];
         let (from, id) = (0x4089_3FB6u32, 0x1234_ABCDu32);
         // The peer's own RouteDiscovery: two nodes already on the route and one
         // SNR for it — 49/4 = 12.25 dB, the shape `TraceRouteModule.cpp:190` prints.
-        let peer = rr_meshtastic::ports::RouteDiscovery {
+        let peer = rustmesh_meshtastic::ports::RouteDiscovery {
             route: vec![0xAAAA_AAAA, 0xBBBB_BBBB],
             snr_towards: vec![49],
             ..Default::default()
@@ -11651,7 +11690,7 @@ cr = 5
         );
 
         let h = RadioHeader {
-            to: rr_meshtastic::BROADCAST,
+            to: rustmesh_meshtastic::BROADCAST,
             from,
             id,
             hop_limit: 2,
@@ -11677,9 +11716,9 @@ cr = 5
         // What we transmitted must open with the same key and the same nonce:
         // `from`/`id` are preserved by the relay header, so a far node's CTR
         // keystream lines up with ours and the frame stays whatever length the rewritten trace needs.
-        let data = rr_meshtastic::crypto::encrypt_channel(&key, from, id, &ct);
+        let data = rustmesh_meshtastic::crypto::encrypt_channel(&key, from, id, &ct);
         let (port, payload) =
-            rr_meshtastic::crypto::data_decode(&data).expect("still a Data message");
+            rustmesh_meshtastic::crypto::data_decode(&data).expect("still a Data message");
         assert_eq!(port, PORT_TRACEROUTE, "the port did not move");
         let rd = decode_route_discovery(&payload).expect("still a RouteDiscovery");
 
@@ -11693,21 +11732,21 @@ cr = 5
         );
         assert_eq!(rd.snr_towards.len(), 4, "one SNR per route entry");
         assert_eq!(
-            rr_meshtastic::ports::route_snr(rd.snr_towards[0]),
+            rustmesh_meshtastic::ports::route_snr(rd.snr_towards[0]),
             Some(12.25)
         );
         assert_eq!(
-            rr_meshtastic::ports::route_snr(rd.snr_towards[1]),
+            rustmesh_meshtastic::ports::route_snr(rd.snr_towards[1]),
             None,
             "a hop we never heard is unknown, not 0 dB"
         );
         assert_eq!(
-            rr_meshtastic::ports::route_snr(rd.snr_towards[2]),
+            rustmesh_meshtastic::ports::route_snr(rd.snr_towards[2]),
             None,
             "a padded hop has no measurement either"
         );
         assert_eq!(
-            rr_meshtastic::ports::route_snr(rd.snr_towards[3]),
+            rustmesh_meshtastic::ports::route_snr(rd.snr_towards[3]),
             Some(-9.25)
         );
         assert!(rd.route_back.is_empty(), "a request fills `route`");
@@ -11725,7 +11764,7 @@ cr = 5
     /// was always correct, and it simply never touched the payload.
     #[test]
     fn the_scan_loop_puts_the_rewritten_trace_on_the_air() {
-        use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+        use rustmesh_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
 
         let dir = std::env::temp_dir();
         let tag = "rr-trace-relay";
@@ -11772,7 +11811,7 @@ path = "{state_s}"
         let psk = cfg.mt_keyring().expect("the dmb row")[0].psk.clone();
         assert_eq!(cfg.node_id(), Some(0x0BAD_F00D));
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -11785,13 +11824,13 @@ path = "{state_s}"
         // hash is the byte `dmb` ^ this psk actually produces (0x6B); a frame
         // stamped 0x78 opens with no key we hold and is relayed verbatim, which
         // is the shape this test exists to tell apart.
-        let peer = rr_meshtastic::ports::RouteDiscovery {
+        let peer = rustmesh_meshtastic::ports::RouteDiscovery {
             route: vec![0xAAAA_AAAA],
             snr_towards: vec![20],
             ..Default::default()
         };
         let h = RadioHeader {
-            to: rr_meshtastic::BROADCAST,
+            to: rustmesh_meshtastic::BROADCAST,
             from: 0x4089_3FB6,
             id: 0x0BAD_1234,
             hop_limit: 2,
@@ -11803,11 +11842,11 @@ path = "{state_s}"
             relay_node: 0,
         };
         let mut frame = h.encode().to_vec();
-        frame.extend_from_slice(&rr_meshtastic::crypto::encrypt_channel(
+        frame.extend_from_slice(&rustmesh_meshtastic::crypto::encrypt_channel(
             &psk,
             h.from,
             h.id,
-            &rr_meshtastic::crypto::data_packet(
+            &rustmesh_meshtastic::crypto::data_packet(
                 PORT_TRACEROUTE as u16,
                 &encode_route_discovery(&peer),
             ),
@@ -11819,8 +11858,8 @@ path = "{state_s}"
         let aired = until(|| {
             air.aired(0).iter().any(|f| {
                 f.get(HEADER_LEN..)
-                    .map(|ct| rr_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, ct))
-                    .and_then(|d| rr_meshtastic::crypto::data_decode(&d))
+                    .map(|ct| rustmesh_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, ct))
+                    .and_then(|d| rustmesh_meshtastic::crypto::data_decode(&d))
                     .and_then(|(_, p)| decode_route_discovery(&p))
                     .is_some_and(|rd| rd.route.len() > 1)
             })
@@ -11835,9 +11874,13 @@ path = "{state_s}"
         );
         // …and the entry is ours, on the array the request's own direction names.
         let ours = air.aired(0).iter().find_map(|f| {
-            let d =
-                rr_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, f.get(HEADER_LEN..)?);
-            let (_, p) = rr_meshtastic::crypto::data_decode(&d)?;
+            let d = rustmesh_meshtastic::crypto::encrypt_channel(
+                &psk,
+                h.from,
+                h.id,
+                f.get(HEADER_LEN..)?,
+            );
+            let (_, p) = rustmesh_meshtastic::crypto::data_decode(&d)?;
             decode_route_discovery(&p)
         });
         let rd = ours.expect("no aired copy was a readable RouteDiscovery");
@@ -11871,7 +11914,7 @@ path = "{state_s}"
     /// behaviour this test grades us against.
     #[test]
     fn a_unicast_trace_for_another_node_is_relayed_not_skipped() {
-        use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+        use rustmesh_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
 
         let dir = std::env::temp_dir();
         let tag = "rr-trace-unicast";
@@ -11923,7 +11966,7 @@ path = "{state_s}"
         assert_ne!(target, me);
         assert_ne!(peer, me);
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -11943,28 +11986,32 @@ path = "{state_s}"
             next_hop: 0,
             relay_node: 0x4E,
         };
-        let req = rr_meshtastic::ports::RouteDiscovery {
+        let req = rustmesh_meshtastic::ports::RouteDiscovery {
             route: vec![0x8273_4654],
             snr_towards: vec![24, 35],
             ..Default::default()
         };
         // A request's `Data`: portnum 70, the route collected so far, and
         // `want_response` (field 3) — what `launch` sets and `setReplyTo` clears.
-        let mut data = rr_meshtastic::crypto::data_packet(
+        let mut data = rustmesh_meshtastic::crypto::data_packet(
             PORT_TRACEROUTE as u16,
             &encode_route_discovery(&req),
         );
         data.extend_from_slice(&[0x18, 0x01]);
         let mut frame = h.encode().to_vec();
-        frame.extend_from_slice(&rr_meshtastic::crypto::encrypt_channel(
+        frame.extend_from_slice(&rustmesh_meshtastic::crypto::encrypt_channel(
             &psk, h.from, h.id, &data,
         ));
         assert!(air.inject_as(0, &frame, MT_AIRFRAME), "node 0 is not open");
 
-        let read = |f: &[u8]| -> Option<rr_meshtastic::ports::RouteDiscovery> {
-            let d =
-                rr_meshtastic::crypto::encrypt_channel(&psk, h.from, h.id, f.get(HEADER_LEN..)?);
-            let (port, p) = rr_meshtastic::crypto::data_decode(&d)?;
+        let read = |f: &[u8]| -> Option<rustmesh_meshtastic::ports::RouteDiscovery> {
+            let d = rustmesh_meshtastic::crypto::encrypt_channel(
+                &psk,
+                h.from,
+                h.id,
+                f.get(HEADER_LEN..)?,
+            );
+            let (port, p) = rustmesh_meshtastic::crypto::data_decode(&d)?;
             (port == PORT_TRACEROUTE).then(|| decode_route_discovery(&p))?
         };
         let aired = until(|| {
@@ -12060,7 +12107,7 @@ path = "{state_s}"
         cfg.validate().expect("validates");
         let me = cfg.node_id().expect("our id");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -12160,7 +12207,7 @@ path = "{state_s}"
             ))
             .expect("parses");
             cfg.validate().expect("validates");
-            let air = rr_sim::medium(tag);
+            let air = rustmesh_sim::medium(tag);
             let stop = Stop::default();
             let handle = {
                 let stop = stop.clone();
@@ -12212,7 +12259,7 @@ path = "{state_s}"
         assert!(rx_mute > 0, "the mute run never heard the frame");
         assert_eq!(aired_mute, 0);
 
-        let (rx_client, aired_client) = run_role("rr-client-role", "client");
+        let (rx_client, aired_client) = run_role("client-role", "client");
         assert!(rx_client > 0);
         assert!(aired_client > 0, "a client run must relay the same frame");
     }
@@ -12233,7 +12280,7 @@ path = "{state_s}"
         let _ = std::fs::remove_file(&state);
         std::fs::write(
             &key,
-            rr_meshcore::identity::format_seed_file(&[7u8; 32], "sim"),
+            rustmesh_meshcore::identity::format_seed_file(&[7u8; 32], "sim"),
         )
         .expect("write the identity");
         let (keys, _) = advertise::load_or_create_keys(&key).expect("load the identity");
@@ -12287,7 +12334,7 @@ path = "{state_s}"
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -12296,17 +12343,18 @@ path = "{state_s}"
         // The `[mc_advertise]` row puts one advert on the air; waiting for it
         // keeps our injected frame from landing while the board is deaf in TX.
         assert!(
-            until(
-                &mut || air.aired(0).iter().any(|f| rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT))
-            ),
+            until(&mut || air
+                .aired(0)
+                .iter()
+                .any(|f| rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT))),
             "the run put no advert on the air"
         );
         assert!(until(|| air.is_rx(0)), "the board never settled into RX");
 
         // A direct TRACE carrying our hash in its one collected entry, with one
         // level for that hop. `Packet::writeTo` order in `direct_trace`.
-        let mut trace = vec![(rr_meshcore::PT_TRACE << 2) | 0x02u8, 0x01, own[0]];
+        let mut trace = vec![(rustmesh_meshcore::PT_TRACE << 2) | 0x02u8, 0x01, own[0]];
         trace.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes()); // trace_tag
         trace.extend_from_slice(&0u32.to_le_bytes()); // auth_code
         trace.push(0); // flags: path_sz 0
@@ -12315,8 +12363,10 @@ path = "{state_s}"
 
         let aired = until(|| {
             air.aired(0).iter().any(|f| {
-                rr_meshcore::Frame::parse(f).is_some_and(|p| {
-                    p.payload_type() == rr_meshcore::PT_TRACE && p.is_direct() && p.path_hops() == 2
+                rustmesh_meshcore::Frame::parse(f).is_some_and(|p| {
+                    p.payload_type() == rustmesh_meshcore::PT_TRACE
+                        && p.is_direct()
+                        && p.path_hops() == 2
                 })
             })
         });
@@ -12324,8 +12374,8 @@ path = "{state_s}"
             .aired(0)
             .into_iter()
             .filter(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_TRACE)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_TRACE)
             })
             .collect();
         assert!(
@@ -12339,7 +12389,7 @@ path = "{state_s}"
         // Our level is on the path, and it is the sentinel-free byte we measured
         // nothing for — so the exact value is whatever the run heard, which this
         // test cannot predict. Only its presence is ours to assert.
-        let copy = rr_meshcore::Frame::parse(&copies[0]).expect("the copy parses");
+        let copy = rustmesh_meshcore::Frame::parse(&copies[0]).expect("the copy parses");
         assert_eq!(copy.path.len(), 2, "one entry gained, nothing else");
         assert_eq!(copy.path[0], own[0], "the hop that named us survives");
 
@@ -12351,7 +12401,7 @@ path = "{state_s}"
     /// Gap 29 end to end on a simulated board: a zero-hop `DISCOVER_REQ` for
     /// repeaters draws a zero-hop `DISCOVER_RESP` that carries our own public
     /// key and echoes the request's tag. The `snr == None` skip and the rate
-    /// limit are graded in `rr-meshcore`/unit tests above, so what is proved
+    /// limit are graded in `rustmesh-meshcore`/unit tests above, so what is proved
     /// here is that the *scan loop* answers at all — the half no codec test
     /// can reach.
     #[test]
@@ -12365,7 +12415,7 @@ path = "{state_s}"
         let _ = std::fs::remove_file(&state);
         std::fs::write(
             &key,
-            rr_meshcore::identity::format_seed_file(&[0x2Au8; 32], "sim"),
+            rustmesh_meshcore::identity::format_seed_file(&[0x2Au8; 32], "sim"),
         )
         .expect("write the identity");
         let key_s = key.to_string_lossy().into_owned();
@@ -12415,7 +12465,7 @@ path = "{state_s}"
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -12425,8 +12475,8 @@ path = "{state_s}"
         // injected during it would be missed by a run that is genuinely fine.
         assert!(
             until(|| air.aired(0).iter().any(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_ADVERT)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
             })),
             "the run put no advert on the air"
         );
@@ -12435,17 +12485,17 @@ path = "{state_s}"
         // A DISCOVER_REQ: sub-type | 1 (prefix only), filter, tag. `payload_len
         // >= 6` is firmware's own floor, so the fixture pads to 6.
         let mut payload = vec![
-            rr_meshcore::CTL_DISCOVER_REQ | 1,
-            1 << rr_meshcore::relay::ADV_TYPE_REPEATER,
+            rustmesh_meshcore::CTL_DISCOVER_REQ | 1,
+            1 << rustmesh_meshcore::relay::ADV_TYPE_REPEATER,
         ];
         payload.extend_from_slice(&0x0BADF00Du32.to_le_bytes());
-        let req = rr_meshcore::build_zero_hop_frame(rr_meshcore::PT_CONTROL, &payload);
+        let req = rustmesh_meshcore::build_zero_hop_frame(rustmesh_meshcore::PT_CONTROL, &payload);
         assert!(air.inject_as(0, &req, MC_AIRFRAME), "node 0 is not open");
 
         let reply = until(|| {
             air.aired(0).iter().any(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_CONTROL)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_CONTROL)
             })
         });
         // The advert is also PT_ADVERT, so the first CONTROL frame aired is ours.
@@ -12455,11 +12505,11 @@ path = "{state_s}"
             .aired(0)
             .into_iter()
             .find(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_CONTROL)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_CONTROL)
             })
             .expect("a CONTROL frame on the air");
-        let resp = rr_meshcore::Frame::parse(&got).expect("the reply parses");
+        let resp = rustmesh_meshcore::Frame::parse(&got).expect("the reply parses");
         assert!(
             resp.is_direct(),
             "a DISCOVER_RESP is zero-hop: sendZeroHop's route, never a flood"
@@ -12467,7 +12517,7 @@ path = "{state_s}"
         assert_eq!(resp.path_hops(), 0, "`path_len` of zero means zero hop");
         assert_eq!(
             resp.payload[0],
-            rr_meshcore::CTL_DISCOVER_RESP | rr_meshcore::relay::ADV_TYPE_REPEATER,
+            rustmesh_meshcore::CTL_DISCOVER_RESP | rustmesh_meshcore::relay::ADV_TYPE_REPEATER,
             "sub-type OR'd with the node type that answered"
         );
         assert_eq!(
@@ -12477,7 +12527,7 @@ path = "{state_s}"
         );
         assert_eq!(
             &resp.payload[6..],
-            &keys.pubkey()[..rr_meshcore::PREFIX_ONLY_KEY_SIZE],
+            &keys.pubkey()[..rustmesh_meshcore::PREFIX_ONLY_KEY_SIZE],
             "prefix-only ask ({}) gets the leading 8 bytes of our own key",
             keys.node_id()
         );
@@ -12506,7 +12556,7 @@ path = "{state_s}"
         let _ = std::fs::remove_file(&key);
         std::fs::write(
             &key,
-            rr_meshtastic::identity::format_secret_file(&[0x71u8; 32], "sim"),
+            rustmesh_meshtastic::identity::format_secret_file(&[0x71u8; 32], "sim"),
         )
         .expect("write the identity");
         // A private key with group/other bits is refused by `load_or_create_key`
@@ -12561,7 +12611,7 @@ path = "{state_s}"
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -12597,15 +12647,15 @@ path = "{state_s}"
         // zero-length CTR stream against a key we do hold here: the point of the
         // test is the *reply*, so what matters is that a decodable nodeinfo
         // request reaches the scan loop's decision.
-        let psk = rr_meshtastic::crypto::default_psk(1).expect("PSK #1 is firmware's");
-        let cipher = rr_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &request);
-        let mut frame = rr_meshtastic::RadioHeader {
+        let psk = rustmesh_meshtastic::crypto::default_psk(1).expect("PSK #1 is firmware's");
+        let cipher = rustmesh_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &request);
+        let mut frame = rustmesh_meshtastic::RadioHeader {
             to: me,
             from,
             id: packet_id,
             hop_limit: 3,
             hop_start: 5,
-            channel_hash: rr_meshtastic::crypto::channel_hash(b"LongFast", &psk),
+            channel_hash: rustmesh_meshtastic::crypto::channel_hash(b"LongFast", &psk),
             next_hop: 0,
             relay_node: 0,
             want_ack: false,
@@ -12660,13 +12710,13 @@ path = "{state_s}"
             me,
             "from = us"
         );
-        let opened = rr_meshtastic::crypto::encrypt_channel(&psk, me, id, &got[HEADER_LEN..]);
-        let (portnum, _) = rr_meshtastic::crypto::data_decode(&opened)
+        let opened = rustmesh_meshtastic::crypto::encrypt_channel(&psk, me, id, &got[HEADER_LEN..]);
+        let (portnum, _) = rustmesh_meshtastic::crypto::data_decode(&opened)
             .expect("a Data message: the reply decrypts with our own channel key");
         assert_eq!(portnum, 4, "a nodeinfo reply carries NODEINFO_APP");
         // `request_id` is inside the signature, so a wrong value means a frame
         // nobody can pair with its request.
-        let bits = rr_meshtastic::crypto::data_request(&opened).expect("a Data with fields");
+        let bits = rustmesh_meshtastic::crypto::data_request(&opened).expect("a Data with fields");
         assert_eq!(
             bits.request_id,
             Some(42),
@@ -12674,9 +12724,9 @@ path = "{state_s}"
         );
         // And the signature verifies over the requester's envelope: `to` is the
         // requester, so the meta must be built with those, not a broadcast's.
-        let signed = rr_meshtastic::identity::parse_data(&opened).expect("a signed Data");
+        let signed = rustmesh_meshtastic::identity::parse_data(&opened).expect("a signed Data");
         assert!(
-            rr_meshtastic::identity::Identity::verify(
+            rustmesh_meshtastic::identity::Identity::verify(
                 &public,
                 &signed.meta(me, id, from),
                 &signed.payload,
@@ -12696,7 +12746,7 @@ path = "{state_s}"
     /// requester — so the header's `to` is the thing to check, not the length.
     #[test]
     fn a_trace_request_addressed_to_us_is_answered() {
-        use rr_meshtastic::ports::{encode_route_discovery, RouteDiscovery};
+        use rustmesh_meshtastic::ports::{encode_route_discovery, RouteDiscovery};
 
         let dir = std::env::temp_dir();
         let tag = "rr-trace-reply";
@@ -12707,7 +12757,7 @@ path = "{state_s}"
         let _ = std::fs::remove_file(&key_path);
         std::fs::write(
             &key_path,
-            rr_meshtastic::identity::format_secret_file(&[0x72u8; 32], "sim"),
+            rustmesh_meshtastic::identity::format_secret_file(&[0x72u8; 32], "sim"),
         )
         .expect("write the identity");
         #[cfg(unix)]
@@ -12759,7 +12809,7 @@ path = "{state_s}"
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -12768,7 +12818,7 @@ path = "{state_s}"
         assert!(until(|| air.is_rx(0)), "the board never settled into RX");
 
         // A trace **request**: `request_id` absent (0), two hops already seen.
-        let psk = rr_meshtastic::crypto::default_psk(1).expect("PSK #1");
+        let psk = rustmesh_meshtastic::crypto::default_psk(1).expect("PSK #1");
         let rd = RouteDiscovery {
             route: vec![0x0000_000B, 0x0000_000C],
             snr_towards: vec![16, -8],
@@ -12795,14 +12845,14 @@ path = "{state_s}"
 
         let from = 0x0B0C_0D0E;
         let packet_id = 0x0F0E_0D0C;
-        let cipher = rr_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &data);
-        let mut frame = rr_meshtastic::RadioHeader {
+        let cipher = rustmesh_meshtastic::crypto::encrypt_channel(&psk, from, packet_id, &data);
+        let mut frame = rustmesh_meshtastic::RadioHeader {
             to: me,
             from,
             id: packet_id,
             hop_limit: 2,
             hop_start: 4,
-            channel_hash: rr_meshtastic::crypto::channel_hash(b"LongFast", &psk),
+            channel_hash: rustmesh_meshtastic::crypto::channel_hash(b"LongFast", &psk),
             next_hop: 0,
             relay_node: 0,
             want_ack: false,
@@ -12836,8 +12886,8 @@ path = "{state_s}"
             .expect("the answer frame");
         // Decrypt it as the client does: our key, nonce from (me, id).
         let id = u32::from_le_bytes([got[8], got[9], got[10], got[11]]);
-        let opened = rr_meshtastic::crypto::encrypt_channel(&psk, me, id, &got[HEADER_LEN..]);
-        let bits = rr_meshtastic::crypto::data_request(&opened).expect("a Data");
+        let opened = rustmesh_meshtastic::crypto::encrypt_channel(&psk, me, id, &got[HEADER_LEN..]);
+        let bits = rustmesh_meshtastic::crypto::data_request(&opened).expect("a Data");
         // The **envelope**, not only the payload. An answer that inherits the
         // request's `want_response`/`dest` and omits `request_id` still decodes
         // to a fine `RouteDiscovery` — and is a *new request* as far as firmware
@@ -12865,8 +12915,8 @@ path = "{state_s}"
             "`bitfield` is present on everything we originate, with bit 1 (want_response) clear"
         );
         assert_eq!(bits.portnum, PORT_TRACEROUTE, "the port did not move");
-        let (_, payload) = rr_meshtastic::crypto::data_decode(&opened).expect("decrypted");
-        let reply = rr_meshtastic::ports::decode_route_discovery(&payload)
+        let (_, payload) = rustmesh_meshtastic::crypto::data_decode(&opened).expect("decrypted");
+        let reply = rustmesh_meshtastic::ports::decode_route_discovery(&payload)
             .expect("the answer carries a RouteDiscovery");
         // Firmware's answer to a request addressed to us
         // (`TraceRouteModule.cpp:143-146`, `isToUs` → `SNRonly`): the hop list
@@ -12911,7 +12961,7 @@ path = "{state_s}"
         let _ = std::fs::remove_file(&state);
         std::fs::write(
             &key,
-            rr_meshcore::identity::format_seed_file(&[0x51u8; 32], "sim"),
+            rustmesh_meshcore::identity::format_seed_file(&[0x51u8; 32], "sim"),
         )
         .expect("write the identity");
         #[cfg(unix)]
@@ -12967,7 +13017,7 @@ path = "{state_s}"
         .expect("parses");
         cfg.validate().expect("validates");
 
-        let air = rr_sim::medium(tag);
+        let air = rustmesh_sim::medium(tag);
         let stop = Stop::default();
         let run = {
             let stop = stop.clone();
@@ -12976,11 +13026,11 @@ path = "{state_s}"
         assert!(until(|| air.is_rx(0)), "the board never settled into RX");
 
         let secret: Vec<u8> = (0..16u8).collect();
-        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "scoped", 0);
+        let payload = rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "scoped", 0);
 
         // 1. A scoped flood: not forwarded, because the file names no scope.
-        let scoped = rr_meshcore::build_transport_flood_frame(
-            rr_meshcore::PT_GRP_TXT,
+        let scoped = rustmesh_meshcore::build_transport_flood_frame(
+            rustmesh_meshcore::PT_GRP_TXT,
             [0x1234, 0x5678],
             &payload,
         );
@@ -12995,8 +13045,8 @@ path = "{state_s}"
         //    scope, not the traffic. A *different* text is required: the packet
         //    hash is `sha256(type‖payload)` with the path and codes excluded, so
         //    re-offering the same payload is a dupe by design (fact 20).
-        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "unscoped", 0);
-        let plain = rr_meshcore::build_flood_frame(rr_meshcore::PT_GRP_TXT, &payload);
+        let payload = rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "unscoped", 0);
+        let plain = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
         assert!(air.inject_as(0, &plain, MC_AIRFRAME), "node 0 is not open");
         assert!(
             until(|| !grp_fwds(&air).is_empty()),
@@ -13008,9 +13058,9 @@ path = "{state_s}"
         //    resolves it to the wildcard region, whose shipped flags allow
         //    flooding (`RegionMap.cpp:191`), so dropping it is a relay bug that
         //    only shows on a net whose clients scope their sends.
-        let payload = rr_meshcore::channel::build_group_txt(&secret, "peer", "wildcard", 0);
-        let wildcard = rr_meshcore::build_transport_flood_frame(
-            rr_meshcore::PT_GRP_TXT,
+        let payload = rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "wildcard", 0);
+        let wildcard = rustmesh_meshcore::build_transport_flood_frame(
+            rustmesh_meshcore::PT_GRP_TXT,
             [0x0000, 0x0000],
             &payload,
         );
@@ -13031,12 +13081,12 @@ path = "{state_s}"
 
     /// Group-text copies this board put on the air — the same shape
     /// [`grp_copies`] looks for, counted only, which is all this test needs.
-    fn grp_fwds(air: &rr_sim::Medium) -> Vec<Vec<u8>> {
+    fn grp_fwds(air: &rustmesh_sim::Medium) -> Vec<Vec<u8>> {
         air.aired(0)
             .into_iter()
             .filter(|f| {
-                rr_meshcore::Frame::parse(f)
-                    .is_some_and(|p| p.payload_type() == rr_meshcore::PT_GRP_TXT)
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_GRP_TXT)
             })
             .collect()
     }
@@ -13046,7 +13096,7 @@ path = "{state_s}"
     /// that makes it decode at all.
     #[test]
     fn an_aead_channel_frame_decodes_through_handle_rx() {
-        use rr_meshtastic::crypto;
+        use rustmesh_meshtastic::crypto;
         let psk = [0x5Au8; 16];
         let cfg: Config = toml::from_str(
             r#"
@@ -13077,7 +13127,7 @@ use_aead = true
         data.extend_from_slice(b"hello");
         let (from, to, id) = (0x1111_2222u32, 0x3333_4444u32, 0x5555_6666u32);
         let body = crypto::encrypt_channel_aead(&psk, from, to, u64::from(id), &data).expect("key");
-        let header = rr_meshtastic::RadioHeader {
+        let header = rustmesh_meshtastic::RadioHeader {
             to,
             from,
             id,
@@ -13134,7 +13184,7 @@ use_aead = true
     /// instead of into `route` with only our level.
     #[test]
     fn a_trace_request_to_a_node_with_no_nodeinfo_is_still_answered() {
-        use rr_meshtastic::ports::{encode_route_discovery, RouteDiscovery};
+        use rustmesh_meshtastic::ports::{encode_route_discovery, RouteDiscovery};
         let cfg: Config = toml::from_str(
             r#"
 [device]
@@ -13167,10 +13217,10 @@ cr = 5
             snr_back: Vec::new(),
         };
         let body = encode_route_discovery(&rd);
-        let data = rr_meshtastic::crypto::data_packet(PORT_TRACEROUTE as u16, &body);
+        let data = rustmesh_meshtastic::crypto::data_packet(PORT_TRACEROUTE as u16, &body);
         let (from, id) = (0x0B0C_0D0E_u32, 0x0102_0304_u32);
-        let ct = rr_meshtastic::crypto::encrypt_channel(&row.psk, from, id, &data);
-        let mut frame = rr_meshtastic::RadioHeader {
+        let ct = rustmesh_meshtastic::crypto::encrypt_channel(&row.psk, from, id, &data);
+        let mut frame = rustmesh_meshtastic::RadioHeader {
             to: me,
             from,
             id,
@@ -13215,10 +13265,10 @@ cr = 5
         let id2 = u32::from_le_bytes([f[8], f[9], f[10], f[11]]);
         assert_ne!(id2, id, "a fresh packet id, or the client dedups it");
 
-        let opened = rr_meshtastic::crypto::encrypt_channel(&row.psk, me, id2, &f[16..]);
-        let (port, payload) = rr_meshtastic::crypto::data_decode(&opened).expect("a Data");
+        let opened = rustmesh_meshtastic::crypto::encrypt_channel(&row.psk, me, id2, &f[16..]);
+        let (port, payload) = rustmesh_meshtastic::crypto::data_decode(&opened).expect("a Data");
         assert_eq!(port, PORT_TRACEROUTE);
-        let reply = rr_meshtastic::ports::decode_route_discovery(&payload)
+        let reply = rustmesh_meshtastic::ports::decode_route_discovery(&payload)
             .expect("the answer carries a RouteDiscovery");
         assert_eq!(
             reply.route, rd.route,
@@ -13248,7 +13298,7 @@ cr = 5
     /// overhear path reads the header and the path, never the body).
     fn mc_direct_frame(dest: u8, src: u8, path: &[[u8; 2]]) -> Vec<u8> {
         let mut f = vec![
-            (rr_meshcore::PT_TXT_MSG << 2) | rr_meshcore::ROUTE_DIRECT,
+            (rustmesh_meshcore::PT_TXT_MSG << 2) | rustmesh_meshcore::ROUTE_DIRECT,
             (1 << 6) | path.len() as u8,
         ];
         for h in path {
@@ -13263,7 +13313,7 @@ cr = 5
     /// A flood with 2-byte path hashes and the given payload.
     fn mc_flood_path(path: &[[u8; 2]], payload: &[u8]) -> Vec<u8> {
         let mut f = vec![
-            (rr_meshcore::PT_GRP_TXT << 2) | rr_meshcore::ROUTE_FLOOD,
+            (rustmesh_meshcore::PT_GRP_TXT << 2) | rustmesh_meshcore::ROUTE_FLOOD,
             (1 << 6) | path.len() as u8,
         ];
         for h in path {
@@ -13394,8 +13444,8 @@ overhear = true
         assert_eq!(run.queue.len(), 1, "a stand-in is queued");
         let item = run.queue.pop_ready(far_future()).unwrap();
         assert_ne!(item.tag, 0, "and watched under a fresh tag");
-        let g = rr_meshcore::Frame::parse(&item.frame).expect("the stand-in parses");
-        let fo = rr_meshcore::Frame::parse(&orig).expect("the original parses");
+        let g = rustmesh_meshcore::Frame::parse(&item.frame).expect("the stand-in parses");
+        let fo = rustmesh_meshcore::Frame::parse(&orig).expect("the original parses");
         assert!(g.is_direct());
         assert_eq!(g.path, n3, "the path is what remains after our hash");
         assert_eq!(g.path_hops(), 1);
@@ -13429,8 +13479,9 @@ overhear = true
         assert_eq!(run.overhear.stats.cancelled, 1);
         assert_eq!(run.overhear.stats.late, 0);
         assert!(
-            run.overhear
-                .has(mc_retry_key(&rr_meshcore::Frame::parse(&orig).unwrap())),
+            run.overhear.has(mc_retry_key(
+                &rustmesh_meshcore::Frame::parse(&orig).unwrap()
+            )),
             "the watch stays"
         );
         // A second copy changes nothing: the packet is not taken on again.
@@ -13510,7 +13561,7 @@ overhear = true
         hear(&cfg, &direct, &mut run);
         assert_eq!(run.queue.len(), 1, "the stand-in is queued");
         let item = run.queue.pop_ready(far_future()).unwrap();
-        let g = rr_meshcore::Frame::parse(&item.frame).unwrap();
+        let g = rustmesh_meshcore::Frame::parse(&item.frame).unwrap();
         assert_eq!(g.path, b, "the silent hop is skipped for a proven link");
         assert_eq!(g.path_hops(), 1, "one hash left of the original two");
     }

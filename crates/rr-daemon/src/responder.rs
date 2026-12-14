@@ -23,13 +23,13 @@
 //!
 //! This module only *decides and frames*. The scan loop owns the radio, so a
 //! reply leaves through the same parked-request queue an advert does — the
-//! engine calls [`Decision::reply`] between dwells.
+//! engine takes the framed bytes off it between dwells.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use rr_meshtastic::crypto::DataBits;
-use rr_meshtastic::identity::PORTNUM_NODEINFO_APP;
+use rustmesh_meshtastic::crypto::DataBits;
+use rustmesh_meshtastic::identity::PORTNUM_NODEINFO_APP;
 
 /// How many senders the suppression table keeps before it forgets the expired
 /// ones. A busy net is bounded by `REPLY_SUPPRESS_S` anyway; this only stops the
@@ -231,9 +231,9 @@ pub(crate) fn offer(
     // Parked, never transmitted here: the scan loop owns the radio, and a reply
     // queued from inside the RX path leaves on its next dwell like a relay.
     let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
-    let airtime = rr_radio::airtime_of(&spec, frame.len());
-    run.queue.push(rr_core::queue::TxItem {
-        priority: rr_core::queue::Priority::Direct,
+    let airtime = rustmesh_radio::airtime_of(&spec, frame.len());
+    run.queue.push(crate::queue::TxItem {
+        priority: crate::queue::Priority::Direct,
         frame,
         airtime,
         not_before: Instant::now(),
@@ -256,7 +256,7 @@ pub(crate) fn offer(
 ///
 /// A relay appends its hop and passes the frame on; a **target** must answer,
 /// because a trace nobody answers leaves the client with an incomplete route and
-/// no second level list. The answer is [`rr_meshtastic::ports::trace_route_reply`]
+/// no second level list. The answer is [`rustmesh_meshtastic::ports::trace_route_reply`]
 /// — the request walked backwards — turned into a `Data` message on the same
 /// channel and queued on the air it arrived on, exactly like the nodeinfo reply.
 ///
@@ -268,14 +268,14 @@ pub(crate) fn offer_trace(
     cfg: &crate::config::Config,
     run: &mut crate::engine::Run,
     slot: usize,
-    h: &rr_meshtastic::RadioHeader,
+    h: &rustmesh_meshtastic::RadioHeader,
     psk: &[u8],
     payload: &[u8],
     snr4: Option<i8>,
     bits: &DataBits,
 ) -> Option<()> {
-    use rr_meshtastic::crypto as mtc;
-    use rr_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
+    use rustmesh_meshtastic::crypto as mtc;
+    use rustmesh_meshtastic::ports::{decode_route_discovery, encode_route_discovery};
     // A **request** is `request_id == 0`; a reply is not. Only the request is
     // answered — answering a reply is a second hop nobody asked for.
     if bits.request_id.unwrap_or(0) != 0 {
@@ -292,7 +292,7 @@ pub(crate) fn offer_trace(
     // reused packet id is a frame the client's dupe table drops.
     let id = crate::nodeinfo::next_id(run.last_reply_id);
     run.last_reply_id = id;
-    let reply = rr_meshtastic::ports::trace_route_reply(&rd, me, snr4);
+    let reply = rustmesh_meshtastic::ports::trace_route_reply(&rd, me, snr4);
     // A **fresh** `Data`, not the request's with the payload swapped:
     // `allocDataProtobuf` encodes into a zeroed packet from `allocForSending`,
     // and `setReplyTo` then adds only `request_id` on the way out
@@ -321,7 +321,7 @@ pub(crate) fn offer_trace(
     // different route, so it gets `hopsUsed + 2` capped at the configured limit
     // — and a request that asked for a local-only frame gets 0, not 1.
     let hop = hop_limit_for_response(h.hop_start, h.hop_limit, crate::nodeinfo::HOP_LIMIT);
-    let header = rr_meshtastic::RadioHeader {
+    let header = rustmesh_meshtastic::RadioHeader {
         to: h.from,
         from: me,
         // A fresh packet id: firmware answers a trace with a new one, and a
@@ -338,13 +338,13 @@ pub(crate) fn offer_trace(
     let ct = mtc::encrypt_channel(psk, header.from, header.id, &data);
     let mut frame = header.encode().to_vec();
     frame.extend_from_slice(&ct);
-    if frame.len() > rr_radio::MAX_FRAME_LEN {
+    if frame.len() > rustmesh_radio::MAX_FRAME_LEN {
         return None;
     }
     let spec = cfg.slot_radio_spec(cfg.scan_plan()[slot]);
-    let airtime = rr_radio::airtime_of(&spec, frame.len());
-    run.queue.push(rr_core::queue::TxItem {
-        priority: rr_core::queue::Priority::Direct,
+    let airtime = rustmesh_radio::airtime_of(&spec, frame.len());
+    run.queue.push(crate::queue::TxItem {
+        priority: crate::queue::Priority::Direct,
         frame,
         airtime,
         not_before: Instant::now(),

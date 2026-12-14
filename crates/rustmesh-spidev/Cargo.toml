@@ -1,0 +1,14 @@
+[package]
+name = "rustmesh-spidev"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose: this is the Linux spidev/gpiochip ABI and the SX1262
+# pin wiring. Untested on hardware, and derived from no one's driver.
+license = "MIT OR Apache-2.0"
+description = "Linux spidev + gpio-cdev LoraBus backend for SX1262 radios on an SBC header (untested on hardware)"
+
+[dependencies]
+anyhow = "1"
+gpio-cdev = "0.6"
+spidev = "0.7"
+rustmesh-sx1262.workspace = true

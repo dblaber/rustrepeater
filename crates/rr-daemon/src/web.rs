@@ -12,7 +12,7 @@
 //! file instead of retuning one.
 //!
 //! The read endpoints are thin adapters over [`crate::server::dispatch`], so the
-//! socket (`rr-cli ctl`) and the API cannot drift apart: one implementation,
+//! socket (`rmesh ctl`) and the API cannot drift apart: one implementation,
 //! two transports.
 //!
 //! Off by default: no `[web] listen`, no server. A credential is *wanted* outside
@@ -98,7 +98,7 @@ pub const ROUTES: &[(&str, Method)] = &[
     // now" endpoint.
     ("/api/scan", Method::GET),
     // Start and stop a scan from the dashboard. `start` is the same parked
-    // request `rr-cli ctl scan-start` parks — the loop-top hook exits
+    // request `rmesh ctl scan-start` parks — the loop-top hook exits
     // cooperatively and the process re-execs as a survey run — plus the one
     // thing only the HTTP side can do: write the `[survey]` grid the file is
     // missing, through the config API's single write path.

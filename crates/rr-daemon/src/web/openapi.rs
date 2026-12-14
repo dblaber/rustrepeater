@@ -84,7 +84,7 @@ pub fn doc(claims: &[Credential]) -> Value {
             "/api/status",
             json!({"get": {
             "summary": "Run status: version, radio, mode, per-slot counters, duty, stats",
-            "description": "The same payload as the companion socket's `status` command, so `rr-cli ctl status` and this endpoint cannot disagree.",
+            "description": "The same payload as the companion socket's `status` command, so `rmesh ctl status` and this endpoint cannot disagree.",
             "responses": ok(json!({
                 "type": "object",
                 "properties": {
@@ -401,7 +401,7 @@ pub fn doc(claims: &[Credential]) -> Value {
             "/api/scan/start",
             json!({"post": {
             "summary": "Stop the repeater and walk the survey grid for a bounded window",
-            "description": "A **mode switch**, not a radio command: the request writes the `[survey]` grid if the file lacks one (through the config API's single write path, `.bak` and file mode included) and parks the same request `rr-cli ctl scan-start` parks. The scan loop leaves at the top of its next iteration — state flush, MQTT goodbye — and the process re-execs as `survey <config> --seconds <n> --resume <mode>`. Relaying is **off** for the duration; the window always has an end, and `--resume` brings the previous mode back by itself. A `[[radios]]` fabric member refuses the switch at the top of its loop and logs why — one process serves every board, so a re-exec would drop the other radios' state — which is why `queued` there is not a promise.",
+            "description": "A **mode switch**, not a radio command: the request writes the `[survey]` grid if the file lacks one (through the config API's single write path, `.bak` and file mode included) and parks the same request `rmesh ctl scan-start` parks. The scan loop leaves at the top of its next iteration — state flush, MQTT goodbye — and the process re-execs as `survey <config> --seconds <n> --resume <mode>`. Relaying is **off** for the duration; the window always has an end, and `--resume` brings the previous mode back by itself. A `[[radios]]` fabric member refuses the switch at the top of its loop and logs why — one process serves every board, so a re-exec would drop the other radios' state — which is why `queued` there is not a promise.",
             "requestBody": {"required": false, "content": {"application/json": {
                 "schema": {
                     "type": "object",

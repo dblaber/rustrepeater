@@ -15,7 +15,7 @@
 #
 # Then see which slot heard what — every `mc`/`phy-err` line names its slot:
 #
-#   cargo run -p rr-cli -- ctl --port 7790 status
+#   cargo run -p rustmesh-cli -- ctl --port 7790 status
 #   cargo run -p rr-daemon -- replay crates/rr-daemon/examples/config.mc-scan.toml \
 #       ~/.local/state/rustrepeater/mc-scan-capture.hexl
 #

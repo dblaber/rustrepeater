@@ -10,7 +10,7 @@
 //! shipped default is COMPATIBLE, which accepts it unverified. A host-side
 //! repeater that wants to appear in someone's node list therefore needs a Curve25519
 //! identity and an XEdDSA signature over the header values the packet travels in,
-//! which [`rr_meshtastic::identity`] produces — pinned there against the vendored
+//! which [`rustmesh_meshtastic::identity`] produces — pinned there against the vendored
 //! `XEdDSA.cpp` and `ed25519_dalek`'s strict verifier.
 //!
 //! The identity is **not** `[device] node_id`. A node number is
@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rand_core::RngCore as _;
-use rr_meshtastic::identity::{self, Identity, UserProfile};
-use rr_meshtastic::{crypto, RadioHeader, HEADER_LEN};
+use rustmesh_meshtastic::identity::{self, Identity, UserProfile};
+use rustmesh_meshtastic::{crypto, RadioHeader, HEADER_LEN};
 
 use crate::config::{Config, IdentityEntity};
 use crate::state::NodeInfoState;
@@ -380,7 +380,7 @@ impl NodeInfo {
         let bc = identity::signed_nodeinfo(
             &self.ident,
             id,
-            rr_meshtastic::BROADCAST,
+            rustmesh_meshtastic::BROADCAST,
             &profile,
             false,
             false,
@@ -445,7 +445,7 @@ impl NodeInfo {
             role: self.role,
             hw_model: identity::HW_MODEL_UNSET,
         };
-        let bc = rr_meshtastic::identity::signed_nodeinfo_reply(
+        let bc = rustmesh_meshtastic::identity::signed_nodeinfo_reply(
             &self.ident,
             id,
             to_from,
@@ -1069,14 +1069,14 @@ short_name = "RPT""#,
         let bc = identity::signed_nodeinfo(
             &ident,
             0x1234,
-            rr_meshtastic::BROADCAST,
+            rustmesh_meshtastic::BROADCAST,
             &profile,
             false,
             false,
         );
         let build = |from: u32| {
             let header = RadioHeader {
-                to: rr_meshtastic::BROADCAST,
+                to: rustmesh_meshtastic::BROADCAST,
                 from,
                 id: 0x1234,
                 hop_limit: HOP_LIMIT,

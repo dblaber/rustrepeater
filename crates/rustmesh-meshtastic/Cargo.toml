@@ -1,0 +1,30 @@
+[package]
+name = "rustmesh-meshtastic"
+version.workspace = true
+edition.workspace = true
+# Permissive, on purpose — but read the provenance note in
+# docs/third-party-licenses.md before relying on that. This crate re-implements a
+# published wire format, and Meshtastic firmware (GPL-3.0-or-later) was its
+# documentation: no firmware code, comment or prose is here. It does transcribe
+# numbers out of firmware's generated protobuf headers — the `PortNum` enum and the
+# `Data`/`Position`/`User`/`RouteDiscovery` field numbers in `ports.rs` — because
+# those numbers *are* the interface this crate has to match to interoperate. The one
+# firmware table that is not an interface fact, the `RDEF` modem-preset compilation,
+# lives in the daemon instead, under GPL.
+license = "MIT OR Apache-2.0"
+description = "Meshtastic 2.x air-frame codec: radio header, rebroadcast verdicts, channel crypto (AES-CTR), minimal Data proto, XEdDSA identity + signed NodeInfo"
+
+[dependencies]
+rustmesh-airtime.workspace = true
+aes.workspace = true
+ccm.workspace = true
+base64.workspace = true
+ctr.workspace = true
+curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

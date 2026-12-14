@@ -13,8 +13,8 @@
 //!
 //! The stand-in is never a fabricated route: the engine builds its path only
 //! from a hash further down the heard path, a link proven to work
-//! ([`rr_meshcore::links`]) or a route learned the way we would send
-//! ([`rr_meshcore::routes`]) — and `no_route` is a counted, valid outcome.
+//! ([`crate::mc_links`]) or a route learned the way we would send
+//! ([`crate::mc_routes`]) — and `no_route` is a counted, valid outcome.
 
 /// Sends watched at once.
 pub const WATCHES: usize = 8;

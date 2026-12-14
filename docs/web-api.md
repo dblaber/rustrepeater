@@ -1,6 +1,6 @@
 # rustrepeater HTTP + websocket API
 
-Phase 4's backend: the same views `rr-cli ctl` reads over the companion socket,
+Phase 4's backend: the same views `rmesh ctl` reads over the companion socket,
 plus a live stream, a config surface, and a machine-readable contract.
 
 * **Off unless you ask.** No `[web] listen`, no server. The dashboard is served
@@ -23,7 +23,7 @@ plus a live stream, a config surface, and a machine-readable contract.
   into someone else's page.
 * **One set of views, three readers.** The companion socket, this API and the MQTT
   publisher (`docs/mqtt.md`) all read the same `server::Shared`, and none of them
-  owns it or feeds it. So a counter `rr-cli ctl status` prints is the counter
+  owns it or feeds it. So a counter `rmesh ctl status` prints is the counter
   `/api/status` prints is the counter `<root>/status` publishes — with one
   deliberate exception, stated in that document: the identity key's *path* is
   served here and kept off the bus.
@@ -180,14 +180,14 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | `POST /api/scan/stop` | close the scan window now; relaying resumes |
 
 `/api/status` is byte-for-byte the companion socket's `status` reply — both call
-`server::dispatch`, so `rr-cli ctl status` and the API cannot drift apart.
+`server::dispatch`, so `rmesh ctl status` and the API cannot drift apart.
 
 Its `config` block is what makes a pending change visible from outside the page
 that made it: `path` is the file the run was started from (absent for a run with
 no file, which is why `pending` is `null` there rather than `false`) and
 `pending` compares the file's current bytes with the ones this process armed
 from. `true` is the fact a page can act on — the dashboard offers **Restart to
-apply** whenever it sees one, including after a write made by `rr-cli`, another
+apply** whenever it sees one, including after a write made by `rmesh`, another
 browser tab, or a hand edit. `null` means *unknown*, never *up to date*.
 
 Every slot row carries `sync_word`, because a slot on a foreign sync word reports
@@ -277,7 +277,7 @@ packet, and running out of attempts proves only that no echo was heard:
 
 No retry or overhear state is persisted: a restart starts a new run with a
 new echo expectation. The dashboard does not render these counters yet; they
-are served for a script or a later page, and `rr-cli ctl status` answers the
+are served for a script or a later page, and `rmesh ctl status` answers the
 same fields because it calls the same `server::dispatch`.
 
 
@@ -324,7 +324,7 @@ would otherwise be shown every node and told it was shown one protocol.
 | field | meaning |
 | --- | --- |
 | `id`, `node`, `proto` | the store key (`mt:A20A12D0`, `mc:b40142`), the bare hex id, the airframe |
-| `name`, `short_name`, `hw_model`, `mt_role`, `kind` | what the node **published**: a Meshtastic `User` packet or a MeshCore advert. MeshCore has no short name; `mt_role` stays the published number and `rr_meshtastic::nodeinfo::role_name` spells it |
+| `name`, `short_name`, `hw_model`, `mt_role`, `kind` | what the node **published**: a Meshtastic `User` packet or a MeshCore advert. MeshCore has no short name; `mt_role` stays the published number and `rustmesh_meshtastic::nodeinfo::role_name` spells it |
 | `name_source` | `"mt-nodeinfo"`, `"mc-advert"`, or absent — a row we have only ever heard a header from has no name *and no name source*, which is a different statement from a name that arrived and expired |
 | `infrastructure` | the node describes itself as a repeater/ROUTER. A claim, and the first tie-break the candidate ranking applies |
 | `advert_ts` | newest MeshCore advert timestamp from this node — peers drop a re-advert that is not strictly newer (fact 23), so this distinguishes "it re-advertised" from "we heard it twice" |
@@ -1803,7 +1803,7 @@ plus one `view` object:
 | `summary` | one line that reads as English: `Meshtastic position update from 433A9874 to the broadcast address on default #1 (hash 0x08), 6 relay(s) in`, `MeshCore advert (an identity announcement), 1 relay(s) in (0xb4) — a repeat hearing of a frame already seen` |
 | `reason` | **present only when nothing opened the frame**, and every branch names the key that was tried and the hash the air carried — "encrypted" alone sends an operator hunting for a setting they already changed. `tried_default` says whether the published default key was tried too |
 | `address` | the header: `from`, `to`, `broadcast`, `hop_start`/`hop_limit`, `relays_in` on Meshtastic; `hops`, `path[]`, `route` on MeshCore, plus `mc_dest_hash`/`mc_src_hash` and a `unicast_note` on the four unicast types. The header is public air, so an unreadable frame still gets its full addressing |
-| `port` | Meshtastic only: `{number, name, known, carries}` — `3` becomes `POSITION_APP` with a cited note about what that port carries, from `rr_meshtastic::ports`; an unknown port stays `number: 67, known: false` with no invented name |
+| `port` | Meshtastic only: `{number, name, known, carries}` — `3` becomes `POSITION_APP` with a cited note about what that port carries, from `rustmesh_meshtastic::ports`; an unknown port stays `number: 67, known: false` with no invented name |
 | `content` | what it carries, as a tagged object: `kind: "text"` + the string, `"position"` + `{lat, lon, altitude_m, precision_bits, location_source, time}`, `"nodeinfo"` + the claimed `nodeinfo` (`long_name`, `short_name`, `hw_model` and `role` each as `{raw, name}`), `"routing"` (an `error_reason`, a route request/reply, or `{kind: "ack"}` — an empty `Routing` *is* firmware's success ack), `"route_discovery"` + `{route[], snr_towards[], route_back[], snr_back[]}` with node ids as `!aabbccdd`, `"waypoint"`, `"advert"` + the claimed `name`/`node_id`, or `"undecoded"` + a length when the port parsed but this build names no decoder for it. **Absent, not empty**, when nothing opened the frame |
 | `content`'s route SNRs | `snr_towards` / `snr_back` are **dB**, index-aligned with the node list beside them, and a `null` at a position is firmware's `INT8_MIN` sentinel — that hop's level was never measured (`insertUnknownHops` pads it, `fw:src/modules/TraceRouteModule.cpp:398-404`) — not a reading of 0 dB and not a gap in our decode. `snr_note` carries the same sentence in the reply. On the wire these are `repeated int32` at quarter-dB scale (`mesh.pb.h:2603-2607`), which is a different shape from the `route` arrays beside them; reading them as `fixed32` returned an empty list on every real frame, because a two-hop SNR run is 11 bytes |
 | `request` | **only when the opened `Data` asked for something** — `want_response` set, or a `request_id`/`reply_id` present. `want_response`, `request_id`, `reply_id`, `in_message_dest`, `in_message_source`, `bitfield` and a `note` saying what firmware does with them (`setReplyTo`: `to` = the requester, `request_id` = the request's id) and that **this daemon relays and has no TX path for a frame its scan loop did not schedule** (audit gaps 24/26). The in-message `dest`/`source` are the `Data`'s own fields and are *not* the header's `to`/`from`, which `address` carries; firmware builds a reply from the header's `from`, not from `source`. `bitfield` bit 2 (`is_automation`) is self-reported and the note says so. A plain text packet has no `request` key at all — proto3 never writes a false `want_response`, so absence is the normal case and an empty block would read as a second answer. Only ever present on a frame a key opened: these fields live in the encrypted payload, not the header |
@@ -1864,7 +1864,7 @@ MC SF7/62.5 kHz, ~36 dB and ~28 dB above the arithmetic floor, noise figure plus
 environment, with nothing here separating the two (AGENTS fact 43).
 
 An implausible read is **no sample**. Fact 43 measured that opcode 0x15 answers raw
-`0xff` (−127 dBm) the moment the chip leaves RX, so `rr_sx1262::rssi_inst_plausible`
+`0xff` (−127 dBm) the moment the chip leaves RX, so `rustmesh_sx1262::rssi_inst_plausible`
 (−125…−20 dBm) decides, and a rejected read is counted and named in the caveats
 ("32 of 462 `GetRssiInst` reads this run were rejected") rather than averaged in.
 That is also the difference between "this clone does not implement 0x15" and "the
@@ -2019,8 +2019,8 @@ bug waiting to be read as a feature.
 curl -s -X POST localhost:8080/api/scan/start -H 'content-type: application/json' \
   -d '{"minutes": 20}' | jq '.data | {queued, minutes, resumes, written, moved}'
 curl -s -X POST localhost:8080/api/scan/stop -d '{}' | jq '.data'
-rr-cli ctl scan-start --minutes 20    # the same parked request over the socket
-rr-cli ctl scan-stop
+rmesh ctl scan-start --minutes 20    # the same parked request over the socket
+rmesh ctl scan-stop
 ```
 
 The body is optional; `minutes` is clamped to 1-1440 (default 20), because that is
@@ -2044,7 +2044,7 @@ answers `written`, `backup`, `diff` and `moved`. Two rules it holds to:
   that carries the text and the diff, and leaves both the file and the running
   loop untouched.
 
-`rr-cli ctl scan-start` deliberately does **not** write: a CLI flag silently
+`rmesh ctl scan-start` deliberately does **not** write: a CLI flag silently
 editing the operator's config is a different kind of tool. It refuses with the
 same `no_survey` sentence and points at the dashboard.
 

@@ -118,7 +118,7 @@ function nameSourceShort(source: string | null | undefined): string {
 
 /**
  * `User.role` spelled out by the same table the daemon's own reader uses
- * (`rr_meshtastic::nodeinfo::role_name`, cited there to `config.pb.h`). An
+ * (`rustmesh_meshtastic::nodeinfo::role_name`, cited there to `config.pb.h`). An
  * unknown number says `role-<n>` rather than falling back to CLIENT: a firmware
  * newer than this tree can add a role, and a page that quietly relabelled it
  * would have invented an answer.

@@ -1,7 +1,7 @@
 //! Phase 3: the cross-radio bridge — what may leave on *another* radio.
 //!
 //! One radio's engine already decides whether to rebroadcast on the air it
-//! just heard a frame on ([`rr_meshtastic::rebroadcast_verdict`]). A second
+//! just heard a frame on ([`rustmesh_meshtastic::rebroadcast_verdict`]). A second
 //! radio turns that into a different question, and the answer has to be
 //! explicit because the failure mode is a flood loop between our own radios.
 //!
@@ -122,7 +122,7 @@ pub enum Reason {
 pub enum Action<'a> {
     /// Re-transmit on that radio/slot. Meshtastic keeps its bytes; a MeshCore
     /// flood additionally gets our path hash stamped on at the egress radio
-    /// (`rr_meshcore::relay::forward_for_relay`), because a path-less copy is
+    /// (`rustmesh_meshcore::relay::forward_for_relay`), because a path-less copy is
     /// what storms a net.
     Forward {
         radio: &'a str,
@@ -258,7 +258,7 @@ impl Bridge {
 
     /// Decide every candidate for one ingress frame, in the order the guards
     /// are listed at the top of this module. Counts skips; grants are counted
-    /// when the fabric reports them (see [`Bridge::note_granted`]).
+    /// when the fabric reports them, on the way to the `granted` count below.
     pub fn verdict<'a>(
         &mut self,
         ing: &Ingress,

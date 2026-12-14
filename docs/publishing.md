@@ -1,0 +1,168 @@
+# Publishing these two repositories
+
+This codebase is developed as one workspace and published as two repositories.
+That split exists for one reason: the reusable crates are **MIT OR Apache-2.0**
+and the repeater that uses them is **GPL-3.0-or-later**, and a permissive crate
+may not depend on a GPL one. A single repository with both would have a default
+licence that is wrong for half its crates and a dependency graph that cannot be
+described honestly. So:
+
+| | What it holds | Licence |
+|---|---|---|
+| **`rustmesh`** — the library workspace | the eight `rustmesh-*` libraries, plus the `rustmesh-cli` (`rmesh`) and `rustmesh-spike` (`rspike`) packages, `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE.md` | MIT OR Apache-2.0 |
+| **`rustrepeater`** — this repository | `crates/rr-daemon` (the `rustrepeater` binary), `ui/` (the dashboard), the docs, examples, container files and tools, `LICENSE` (GPL) and the two permissive texts | GPL-3.0-or-later |
+
+This repository consumes the other as a **git dependency pinned to one tag**. It
+does not vendor it, and it does not build it from a sibling checkout: the tag is
+the whole interface, which is what makes `Cargo.lock` a statement about the
+source of a published binary.
+
+## The URLs, and which one is authoritative
+
+`tools/puburl.py` holds them; nothing else defines a URL by hand.
+
+* `https://gitlab.com/dblaber/rustmesh` — primary
+* `https://github.com/dblaber/rustmesh` — read-only mirror
+* `https://gitlab.com/dblaber/rustrepeater` — primary
+* `https://github.com/dblaber/rustrepeater` — read-only mirror
+
+GitLab is the primary because that is where the pipeline that gates a change
+runs and where issues are answered. The GitHub copies receive pushes from the
+primary's mirror job and are not a place to commit; nothing resolves a dependency
+from them, because a mirror's freshness is a property of a job, not of a person's
+intent. The GitHub Actions workflows exist so the mirror is tested too, and so a
+reader who arrives there sees a green check rather than silence.
+
+## Generating a tree
+
+Neither published tree is maintained by hand. Each is produced from a development
+checkout of this code — the one tree that holds both halves — by a generator, so
+a crate cannot drift between them:
+
+```sh
+python3 tools/make-libs-tree.py . /path/to/rustmesh         [--repository URL] [--tag TAG]
+python3 tools/make-app-tree.py   . /path/to/rustrepeater    [--git URL] [--tag TAG]
+```
+
+Both default to the URLs in `tools/puburl.py`. Each refuses to write an output
+that still contains a `{{TOKEN}}`, and the application generator refuses to leave
+a library crate in its tree. The application generator also **resolves** the
+dependency it just declared: it deletes the development `Cargo.lock` (which pins
+the libraries by path and has no git source at all) and runs cargo far enough to
+write a lock against the URL in its own manifest, then asserts that lock names
+that source. A tree generated against a URL that does not exist yet cannot
+produce that lock, which is the first of several reasons the order below is not
+optional.
+
+## The order, and why it is forced
+
+```text
+1. development workspace: sh tools/ci.sh          green
+2. make-libs-tree.py → commit → tag v0.1.0
+3. push the tag to the primary; the mirror job picks it up
+4. make-app-tree.py against that tag → Cargo.lock → commit → push
+```
+
+Step 4 cannot precede step 3: a `Cargo.lock` that names `file:///tmp/…` is a
+broken repository, and a lock written by hand is not a lock. Step 2 cannot precede
+step 1 because the same four checks are what CI runs.
+
+Tag from a clean tree, and only move forwards: `rustrepeater`'s lock names one
+tag, and a tag that changes under a release makes that statement false.
+
+## The first commit, and the history that does not go out
+
+Both published trees start from a **single initial commit**. The development
+history does not: it predates the licence split and contains hostnames, private
+addresses and node identifiers from the bench this project was developed on. It
+lives on the private origin, tagged `legacy-history-2026-12-14`, and it is not
+pushed anywhere public.
+
+That means the public remotes of these repositories must receive **exactly the
+branches and tags that were built from the generated trees**:
+
+```sh
+git push origin main --tags          # never --mirror, never --all
+```
+
+A `--mirror` or `--all` push from a development checkout would publish every
+ref it holds, including the legacy history, and `--mirror` on the public remote
+would also delete anything that should exist there. The discipline is: generate →
+`git init` (or a fresh clone) → one commit → push that.
+
+The initial commit is built as an orphan, with `git commit-tree`:
+
+```sh
+git commit-tree "$(git rev-parse 'public-libs^{tree}')" -F initial-commit.txt
+git branch -f main <that commit>
+```
+
+Do **not** build it by checking a tree out and amending: a checkout cannot
+un-delete a file that the branch removed, so the amended commit silently carries
+the library crates into the application repository. That happened once.
+
+Before any push, scan the tree for everything that identifies **a machine rather
+than the program**: a private key, an absolute home path, a hostname or a LAN
+address this project is deployed at, a broker URL, a credential in
+`NAME=value` form, a username that is a person's. Write the pattern list for your
+own host rather than copying one from a document — a committed pattern list
+announces exactly the things worth grepping for:
+
+```sh
+git grep -nI -e 'BEGIN .*PRIVATE KEY' -e '/home/' -e 'amqp://' -e 'BROKER=' -- .
+```
+
+Then grep for each of your own hostnames and addresses by name, because the class
+patterns above will not catch a bare hostname. `meshdev` and `large4cats` are
+expected hits and not secrets: firmware ships them as its default MQTT username
+and password, so they are in the tree deliberately, like `DEFAULTPSK`.
+
+## CI
+
+Both hosts run one script: `tools/ci.sh` (`cargo fmt --check` · `clippy -D
+warnings` · `test --workspace` · `doc` with `RUSTDOCFLAGS=-D warnings`, and the
+dashboard first when `ui/` is present, because `build.rs` embeds `ui/dist` and the
+bundle tests skip when it is absent). `.gitlab-ci.yml` runs it on the primary,
+`.github/workflows/ci.yml` on the mirror; the container build is graded on the
+mirror, where a Docker runner exists. Keeping the list in one file is the point —
+two pipelines written out twice drift, and a step that passes on one host while
+it has been deleted on the other is a claim about a check nobody runs.
+
+`tools/ci.sh` is what the development workspace runs too, so CI is not a third
+definition of "green".
+
+## Mirroring GitLab → GitHub
+
+GitLab does this natively: **Settings → Repository → Mirror a repository**, push
+direction, target `https://github.com/<user>/<repo>.git`, auth type *GitHub* with
+a fine-grained or classic token, branch filter `protected_branches` or `main`, and
+**keep divergent refs off** so a mirror cannot overwrite the primary. Two things
+about the token:
+
+* it needs `repo`, and also `workflow` if the repository contains
+  `.github/workflows/` — without that scope GitHub **rejects the push** and the
+  mirror's only symptom is GitLab's own error row. This repository does contain
+  `.github/workflows/ci.yml`, deliberately.
+* GitLab stores it encrypted and rotates nothing for you; when it expires, the
+  mirror stops quietly. `Settings → Repository → Mirroring` shows the last push
+  status, and that is the page to look at when GitHub looks stale.
+
+Mirroring is one-directional. A pull request opened on the GitHub mirror is a
+conversation in a place that will be overwritten: close it and ask for a merge
+request on the primary.
+
+## Releasing
+
+1. bump `version` in the development workspace's `[workspace.package]`;
+2. regenerate and push `rustmesh`, tag it `v<version>`;
+3. regenerate this tree with `--git <that URL> --tag v<version>`, which rewrites
+   `Cargo.toml`, the Dockerfile's `ARG LIBS_TAG`, the README's workspace and
+   licence regions, and the CI file — then commit the regenerated tree **with its
+   new `Cargo.lock`**;
+4. push, and note in the release that the image published from it corresponds to
+   this commit: GPL-3.0's §6 means a distributed container image carries an
+   obligation to keep its source reachable and named.
+
+Crates.io is a separate decision from a git tag: nothing here is published there
+yet, and the `rustmesh-*` names are reserved for that case. `Cargo.lock` is
+committed in both trees because both ship binaries.

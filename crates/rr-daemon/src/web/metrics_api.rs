@@ -15,7 +15,8 @@
 //!   for ten minutes and then one frame shows the frame at the end of the gap —
 //!   which is when we learned about it, and the only thing a passive reader can
 //!   claim.
-//! - `decoded` is counted where the decrypt happens ([`Shared::push_snoop`])
+//! - `decoded` is counted where the decrypt happens
+//!   ([`crate::server::Shared::push_snoop`])
 //!   because no engine counter tracks it, and `neighbours` is a gauge, not a
 //!   delta: it is how many nodes were known at the end of the minute.
 //! - Each per-slot row also carries the channel-condition columns

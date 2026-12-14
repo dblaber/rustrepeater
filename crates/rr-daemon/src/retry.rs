@@ -291,7 +291,7 @@ impl RetryConfig {
 /// the full count; responses, direct text, anonymous requests and path returns
 /// 2 once relayed; requests and adverts none; anything else 1.
 pub fn keymind_mc_cap(payload_type: u8) -> u8 {
-    use rr_meshcore::{
+    use rustmesh_meshcore::{
         PT_ADVERT, PT_ANON_REQ, PT_GRP_TXT, PT_PATH, PT_REQ, PT_RESPONSE, PT_TXT_MSG,
     };
     match payload_type {
@@ -1327,7 +1327,7 @@ mod tests {
 
     #[test]
     fn keymind_caps_follow_the_packet_type() {
-        use rr_meshcore::{
+        use rustmesh_meshcore::{
             PT_ADVERT, PT_ANON_REQ, PT_GRP_TXT, PT_PATH, PT_REQ, PT_RESPONSE, PT_TRACE, PT_TXT_MSG,
         };
         assert_eq!(keymind_mc_cap(PT_GRP_TXT), MAX_COUNT);

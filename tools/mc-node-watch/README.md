@@ -92,7 +92,7 @@ airframe at MeshCore air settings is demodulated and *reparsed* as MeshCore, so
 MeshCore read `0xFC` as payload type `0x3F` (loop test) and our destination,
 source and plaintext payload as a 3-entry flood path. So a `path=` worth believing
 has to be plausible as well as present: check the type byte against
-`rr-meshcore`'s list and the length against the frame it claims to be. A `path`
+`rustmesh-meshcore`'s list and the length against the frame it claims to be. A `path`
 that decodes as ASCII text is a mis-parse, not a repeater.
 
 Also visible in the raw dump: one WebSocket message can carry several records, so

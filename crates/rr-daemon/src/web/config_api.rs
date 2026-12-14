@@ -348,13 +348,13 @@ fn key_public_facts(
         return (None, None);
     };
     let facts = match e.kind.as_str() {
-        "mc_advertise" => rr_meshcore::identity::parse_seed_text(&text).map(|seed| {
-            let keys = rr_meshcore::identity::Keys::from_seed(seed);
+        "mc_advertise" => rustmesh_meshcore::identity::parse_seed_text(&text).map(|seed| {
+            let keys = rustmesh_meshcore::identity::Keys::from_seed(seed);
             let pk = keys.pubkey();
             (keys.node_id(), hex_bytes(&pk))
         }),
-        "nodeinfo" => rr_meshtastic::identity::parse_secret_text(&text).map(|secret| {
-            let ident = rr_meshtastic::identity::Identity::from_secret(secret);
+        "nodeinfo" => rustmesh_meshtastic::identity::parse_secret_text(&text).map(|secret| {
+            let ident = rustmesh_meshtastic::identity::Identity::from_secret(secret);
             (ident.node_id(), hex_bytes(&ident.public_key()))
         }),
         _ => None,
@@ -446,9 +446,9 @@ pub fn summary(cfg: &Config) -> Value {
                 Some(format!(
                     "{:02X}",
                     if c.use_aead {
-                        rr_meshtastic::crypto::channel_hash_aead(c.name.as_bytes(), &psk.key)
+                        rustmesh_meshtastic::crypto::channel_hash_aead(c.name.as_bytes(), &psk.key)
                     } else {
-                        rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk.key)
+                        rustmesh_meshtastic::crypto::channel_hash(c.name.as_bytes(), &psk.key)
                     }
                 )),
                 json!({
@@ -495,18 +495,20 @@ pub fn summary(cfg: &Config) -> Value {
     // suppressed when the file's own `[channel]` already *is* this channel,
     // and it exists only while `[relay] default_channel` arms it.
     if cfg.relay.default_channel && !cfg.configured_is_public_longfast() {
-        let psk = rr_meshtastic::crypto::default_psk(rr_meshtastic::crypto::DEFAULT_PSK_INDEX)
-            .expect("index #1 is a key, not \"no encryption\"");
+        let psk = rustmesh_meshtastic::crypto::default_psk(
+            rustmesh_meshtastic::crypto::DEFAULT_PSK_INDEX,
+        )
+        .expect("index #1 is a key, not \"no encryption\"");
         channels.push(json!({
             "protocol": "meshtastic",
-            "name": rr_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME,
+            "name": rustmesh_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME,
             "index": -1,
-            "hash": format!("{:02X}", rr_meshtastic::crypto::default_public_channel_hash()),
+            "hash": format!("{:02X}", rustmesh_meshtastic::crypto::default_public_channel_hash()),
             "key": {
                 "ok": true,
                 "error": null,
                 "bytes": psk.len(),
-                "psk_index": rr_meshtastic::crypto::DEFAULT_PSK_INDEX,
+                "psk_index": rustmesh_meshtastic::crypto::DEFAULT_PSK_INDEX,
                 "note": "firmware's published default key (PSK #1)",
                 "builtin": true,
             },
@@ -521,7 +523,7 @@ pub fn summary(cfg: &Config) -> Value {
             Ok(s) => (
                 Some(format!(
                     "{:02X}",
-                    rr_meshcore::channel::channel_hash_variants(&s).0
+                    rustmesh_meshcore::channel::channel_hash_variants(&s).0
                 )),
                 json!({
                     "ok": true,
@@ -567,16 +569,16 @@ pub fn summary(cfg: &Config) -> Value {
     if cfg.relay.default_channel && !cfg.configured_is_public_mc() {
         channels.push(json!({
             "protocol": "meshcore",
-            "name": rr_meshcore::channel::PUBLIC_CHANNEL_NAME,
+            "name": rustmesh_meshcore::channel::PUBLIC_CHANNEL_NAME,
             "index": -1,
             "hash": format!(
                 "{:02X}",
-                rr_meshcore::channel::channel_hash(&rr_meshcore::channel::PUBLIC_SECRET)
+                rustmesh_meshcore::channel::channel_hash(&rustmesh_meshcore::channel::PUBLIC_SECRET)
             ),
             "key": {
                 "ok": true,
                 "error": null,
-                "bytes": rr_meshcore::channel::AES_KEY_LEN,
+                "bytes": rustmesh_meshcore::channel::AES_KEY_LEN,
                 "derived": serde_json::Value::Null,
                 "builtin": true,
                 "note": "MeshCore's published group secret",
@@ -681,14 +683,14 @@ pub fn summary(cfg: &Config) -> Value {
             // The claim in the published `User` follows `[relay] role`, so one
             // knob decides when we repeat and what peers are told we are.
             "role": cfg.relay.role,
-            "role_number": rr_meshtastic::identity::role_number(cfg.mt_role()),
+            "role_number": rustmesh_meshtastic::identity::role_number(cfg.mt_role()),
             // Which hash the frame will carry, when the row's key decodes: the
             // page says "on dmb (0x78)" instead of implying a choice.
             "channel": cfg.channel.as_ref().map(|c| {
                 json!({
                     "name": c.name,
                     "hash": c.key().ok()
-                        .map(|p| format!("{:02X}", rr_meshtastic::crypto::channel_hash(c.name.as_bytes(), &p.key))),
+                        .map(|p| format!("{:02X}", rustmesh_meshtastic::crypto::channel_hash(c.name.as_bytes(), &p.key))),
                 })
             }),
         },
@@ -754,13 +756,13 @@ pub fn summary(cfg: &Config) -> Value {
 /// (`LongFast`, or MeshCore's `Public`) by name and the daemon signs with the
 /// key behind it; this object only says what the run can open.
 ///
-/// Derived straight from [`rr_meshtastic::crypto`] and
-/// [`rr_meshcore::channel`], not from [`Config::mt_keyring`] or
+/// Derived straight from [`rustmesh_meshtastic::crypto`] and
+/// [`rustmesh_meshcore::channel`], not from [`Config::mt_keyring`] or
 /// [`crate::engine::mc_channels`]: the built-in rows' own bytes do not depend on
 /// the configured channels, so a `[channel]` whose key will not decode cannot
 /// make this answer unknowable.
 fn default_channel_view(cfg: &Config) -> Value {
-    use rr_meshtastic::crypto;
+    use rustmesh_meshtastic::crypto;
     if !cfg.relay.default_channel {
         // One flag, both airframes — the same opt-out, stated in both halves so
         // a reader never has to know that the other one exists to be sure.
@@ -784,13 +786,14 @@ fn default_channel_view(cfg: &Config) -> Value {
     // The MeshCore test is on the hash byte rather than the bytes, because that
     // is what the engine compares and because a 32-byte secret whose first 16
     // bytes are these keys the same channel.
-    let mc_hash = rr_meshcore::channel::channel_hash(&rr_meshcore::channel::PUBLIC_SECRET);
+    let mc_hash =
+        rustmesh_meshcore::channel::channel_hash(&rustmesh_meshcore::channel::PUBLIC_SECRET);
     let mc_owner = cfg
         .mc_channels
         .iter()
         .find(|c| {
             c.secret().is_ok_and(|s| {
-                let (a, full) = rr_meshcore::channel::channel_hash_variants(&s);
+                let (a, full) = rustmesh_meshcore::channel::channel_hash_variants(&s);
                 a == mc_hash || full == Some(mc_hash)
             })
         })
@@ -803,7 +806,7 @@ fn default_channel_view(cfg: &Config) -> Value {
     // the run signs with that key either way, and `is_tx_default: false` would
     // claim a transmit path this run does not have.
     let mc_egress_hash = match cfg.mc_channels.first().and_then(|c| c.secret().ok()) {
-        Some(s) => rr_meshcore::channel::channel_hash_variants(&s).0,
+        Some(s) => rustmesh_meshcore::channel::channel_hash_variants(&s).0,
         None => mc_hash,
     };
     let mc_is_egress = mc_egress_hash == mc_hash;
@@ -838,9 +841,9 @@ fn default_channel_view(cfg: &Config) -> Value {
         "meshcore": {
             "armed": true,
             "builtin": mc_owner.is_none(),
-            "name": mc_owner.unwrap_or_else(|| rr_meshcore::channel::PUBLIC_CHANNEL_NAME.into()),
+            "name": mc_owner.unwrap_or_else(|| rustmesh_meshcore::channel::PUBLIC_CHANNEL_NAME.into()),
             "hash": format!("{mc_hash:02X}"),
-            "bytes": rr_meshcore::channel::AES_KEY_LEN,
+            "bytes": rustmesh_meshcore::channel::AES_KEY_LEN,
             "source": "meshcore-firmware",
             // The MeshCore half is *not* RX-only the way the Meshtastic one is.
             // A MeshCore hash is the key alone, so `Public` is one addressable
@@ -2482,13 +2485,16 @@ use_aead = true
             row["hash"].as_str().unwrap(),
             format!(
                 "{:02X}",
-                rr_meshtastic::crypto::channel_hash_aead(b"dmb", &psk)
+                rustmesh_meshtastic::crypto::channel_hash_aead(b"dmb", &psk)
             ),
             "the served hash is the AEAD one"
         );
         assert_ne!(
             row["hash"].as_str().unwrap(),
-            format!("{:02X}", rr_meshtastic::crypto::channel_hash(b"dmb", &psk)),
+            format!(
+                "{:02X}",
+                rustmesh_meshtastic::crypto::channel_hash(b"dmb", &psk)
+            ),
             "and it differs from the CTR hash — that is the point of the flag"
         );
     }

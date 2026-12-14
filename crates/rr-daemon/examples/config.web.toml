@@ -1,4 +1,4 @@
-# The HTTP/WS API (`[web]`): the same views `rr-cli ctl` reads, plus a live
+# The HTTP/WS API (`[web]`): the same views `rmesh ctl` reads, plus a live
 # stream and the config endpoints. Copy this, add your channels, and serve it:
 #
 #   cargo run -p rr-daemon -- monitor crates/rr-daemon/examples/config.web.toml

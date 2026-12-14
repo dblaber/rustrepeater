@@ -17,32 +17,36 @@ included), a companion socket, an MQTT publisher, and a container image.
 
 | Phase | State |
 |---|---|
-| 0 — hardware bring-up | **complete**: 6× `[PASS]` from `rr-spike`, every CH341/SX1262 clone quirk worked around |
+| 0 — hardware bring-up | **complete**: 6× `[PASS]` from `rspike`, every CH341/SX1262 clone quirk worked around |
 | 1 — single-radio Meshtastic relay | **complete**: TX and RX both verified on air (LongFast, 906.875 MHz) — and a live node answered our `ping` on the private `dmb` channel (2026-11-25), so TX + channel crypto are confirmed by Meshtastic firmware, not only by our own decoder |
 | 2 — multi-slot single radio | **in progress**: MT+MC slots, MeshCore RX codec, companion socket, state persistence. MeshCore **verified bidirectionally** on air with a real client at the SF7 preset (2026-11-25): their group text decoded `mac=ok`, their phone rendered ours, and their app showed one bubble with two repeater repeats — client-side dedup agrees with our packet hash. MeshCore *relay* TX intentionally off (flood-loop risk). The bench is also a **named MeshCore node** now: one signed advert put `rustrepeater bench` (`7d1b09`) in the operator's app, so shipped firmware verified our Ed25519 and stored the contact |
 | 3 — one radio, many presets | **re-scoped 2026-11-25**: the deployment is one radio scanning several presets (MT LongFast, MeshCore SF7, …), time-sliced by the scan loop — that path is in use daily. The multi-radio fabric (one task per radio + the cross-radio bridge: Meshtastic frequency shift, per-slot duty and dedup, own socket/state per radio) is implemented and verified offline and on two simulated boards, and stays as an extra; **two physical boards on air is out of scope**|
 
+<!-- workspace:begin — tools/make-app-tree.py replaces everything between the
+     markers with publish/app/README-workspace.md when it builds the
+     application-only tree. Keep the two versions' facts in step. -->
 ## Workspace
 
 | Crate | Role |
 |---|---|
-| `rr-ch341` | libusb driver for the CH341 bridge: CS-bracketed 0xA8 stream frames, UIO GPIO, exact IN clocking |
-| `rr-sx1262` | SX126x driver on a bus trait: bring-up ops, sync word, RX/TX entry, IRQ/buffer/status reads |
-| `rr-core` | protocol-agnostic pieces: airtime math, seen-cache/dedup, TX queue |
-| `rr-meshtastic` | Meshtastic 2.x air frames: header codec, channel crypto (AES-CTR), rebroadcast verdicts |
-| `rr-meshcore` | MeshCore air frames: framing, dedup hash, AES-128-ECB group channels + MAC, advert parse, flood loop-guard |
-| `rr-radio` | board layer shared by daemon and CLI: `open_radio` (verified bring-up), `enter_rx`, `tx_frame`, backend choice + adapter selectors |
-| `rr-spidev` | optional `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — **never run on hardware** |
-| `rr-sim` | lab-only `LoraBus` backend: simulated SX1262 chips on a shared in-process air medium, so multi-radio behaviour is testable with zero hardware |
+| `rustmesh-ch341` | libusb driver for the CH341 bridge: CS-bracketed 0xA8 stream frames, UIO GPIO, exact IN clocking |
+| `rustmesh-sx1262` | SX126x driver on a bus trait: bring-up ops, sync word, RX/TX entry, IRQ/buffer/status reads |
+| `rustmesh-airtime` | LoRa time-on-air and symbol-time math, the bandwidth table, per-slot duty budgets |
+| `rustmesh-meshtastic` | Meshtastic 2.x air frames: header codec, channel crypto (AES-CTR), rebroadcast verdicts |
+| `rustmesh-meshcore` | MeshCore air frames: framing, dedup hash, AES-128-ECB group channels + MAC, advert parse, flood loop-guard |
+| `rustmesh-radio` | board layer shared by daemon and CLI: `open_radio` (verified bring-up), `enter_rx`, `tx_frame`, backend choice + adapter selectors |
+| `rustmesh-spidev` | optional `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — **never run on hardware** |
+| `rustmesh-sim` | lab-only `LoraBus` backend: simulated SX1262 chips on a shared in-process air medium, so multi-radio behaviour is testable with zero hardware |
 | `rr-daemon` | the `rustrepeater` binary: `run` (relay) / `monitor` / `tx-test` + companion socket, the embedded web API and dashboard, and the `[mqtt]` publisher (`mqtt_proto.rs` is its own 3.1.1 codec) |
-| `rr-cli` | one-shot test tools: `mt-send`, `mc-send`, `mc-advert`, `mt-listen`, `mc-listen`, `ctl` |
-| `rr-spike` | hardware lab notebook: full bring-up probe + `--cad`/`--modes`/`--tcxo`/`--scan`/`--hyb` |
+| `rustmesh-cli` | the `rmesh` binary: one-shot test tools `mt-send`, `mc-send`, `mc-advert`, `mt-listen`, `mc-listen`, `ctl` |
+| `rustmesh-spike` | the `rspike` binary: hardware lab notebook, full bring-up probe + `--cad`/`--modes`/`--tcxo`/`--scan`/`--hyb` |
+<!-- workspace:end -->
 
 ## Requirements
 
 - A CH341-based SX1262 board (MeshToad V3) — VID:PID `1a86:5512`. With one
   adapter nothing has to be configured; bus/address change on every replug, so
-  pin a second adapter by its USB port (`rr-cli devices`, see
+  pin a second adapter by its USB port (`rmesh devices`, see
   [Choosing which radio](#choosing-which-radio)). An SPI hat works in principle
   (`backend = "spidev"`) but has never been tested here.
 - Permission to claim the device (udev rule, or run once with elevated
@@ -60,14 +64,14 @@ included), a companion socket, an MQTT publisher, and a container image.
 
 - No radio at all? The daemon still builds, runs and can be exercised end to end
   against simulated chips (`[radio] backend = "sim"`, see
-  [Testing a fabric with no radio](#testing-a-fabric-with-no-radio-rr-sim)). It is
+  [Testing a fabric with no radio](#testing-a-fabric-with-no-radio-rustmesh-sim)). It is
   a lab harness for multi-radio logic, not a way to move real air.
 
 Always sanity-check the radio first:
 
 ```sh
-cargo run -p rr-spike                         # expect 6x [PASS]
-cargo run -p rr-spike -- --usb port=5-2.1     # with two adapters, which one to probe
+cargo run -p rustmesh-spike                         # expect 6x [PASS]
+cargo run -p rustmesh-spike -- --usb port=5-2.1     # with two adapters, which one to probe
 ```
 
 ## What this repository never contains
@@ -89,7 +93,7 @@ Two things it writes are yours to keep: `~/.config/rustrepeater/mc-identity.key`
 peer) and the `[state]` file beside the config. A `~` in a `[state] path` or
 `[capture] path` is expanded when the file is read.
 
-## `rr-cli` — testing one thing at a time
+## `rmesh` — testing one thing at a time
 
 Every subcommand initialises the radio, does one job, and exits. Each
 airframe has a **preset** (the live-confirmed bench nets); any parameter can
@@ -97,15 +101,15 @@ still be overridden by a flag.
 
 | Command | Does |
 |---|---|
-| `rr-cli mt-send <text...>` | transmit one **Meshtastic** frame (alias: `send`) |
-| `rr-cli mc-send <text...>` | transmit one **MeshCore** group-channel frame |
-| `rr-cli mc-advert` | TX a signed MeshCore advert (makes us a named node) |
-| `rr-cli mt-listen` | RX dump on the Meshtastic slot (alias: `listen`) |
-| `rr-cli mc-listen` | RX dump on the MeshCore slot |
-| `rr-cli listen --protocol <mt\|mc>` | same as the two listen aliases |
-| `rr-cli ctl <status\|packets\|nodes\|send\|shutdown>` | talk to a running daemon's socket |
-| `rr-cli devices` | list the radios present + the flag that picks each one |
-| `rr-cli probe` | the same listing, and reset each radio to check it answers |
+| `rmesh mt-send <text...>` | transmit one **Meshtastic** frame (alias: `send`) |
+| `rmesh mc-send <text...>` | transmit one **MeshCore** group-channel frame |
+| `rmesh mc-advert` | TX a signed MeshCore advert (makes us a named node) |
+| `rmesh mt-listen` | RX dump on the Meshtastic slot (alias: `listen`) |
+| `rmesh mc-listen` | RX dump on the MeshCore slot |
+| `rmesh listen --protocol <mt\|mc>` | same as the two listen aliases |
+| `rmesh ctl <status\|packets\|nodes\|send\|shutdown>` | talk to a running daemon's socket |
+| `rmesh devices` | list the radios present + the flag that picks each one |
+| `rmesh probe` | the same listing, and reset each radio to check it answers |
 
 Presets:
 
@@ -126,51 +130,51 @@ Shared slot flags (all subcommands): `--freq <hz> --sf <n> --bw <khz>
 --cr <n> --preamble <n> --sync-word <hex> --ldro auto|on|off`. Device
 selection: `--usb <bus:addr|port=<path>|serial=<s>>`, or `--spi
 <node> [--spi-chip <chip>] [--pins reset=..,busy=..,irq=..]` (see
-[Choosing which radio](#choosing-which-radio)). `rr-cli <cmd> --help` lists
+[Choosing which radio](#choosing-which-radio)). `rmesh <cmd> --help` lists
 the per-command flags.
 
 ### Meshtastic
 
 ```sh
 # TX on the default channel (firmware default PSK, LongFast name)
-cargo run -p rr-cli -- mt-send "hello mesh"
+cargo run -p rustmesh-cli -- mt-send "hello mesh"
 
 # TX on your own channel (channel name matters: it XOR-hashes into the header)
-cargo run -p rr-cli -- mt-send --channel mychan --psk '<b64-psk>' "hello" \
+cargo run -p rustmesh-cli -- mt-send --channel mychan --psk '<b64-psk>' "hello" \
     --node 0x12345678 --hop-limit 3
 
 # Every send also listens for its own frame afterwards (--echo-seconds,
 # default 5, 0 or --no-echo to skip). On a live net that match is usually the
 # packet digipeated back by someone else's node — proof of both directions.
-cargo run -p rr-cli -- mt-send "hello" --echo-seconds 20
+cargo run -p rustmesh-cli -- mt-send "hello" --echo-seconds 20
 
 # RX + decrypt your channel; --raw hex-dumps frames, --from filters a node
-cargo run -p rr-cli -- mt-listen --channel mychan --psk '<b64-psk>' --seconds 120
-cargo run -p rr-cli -- mt-listen --seconds 30 --debug-phy   # count CRC/header errors too
+cargo run -p rustmesh-cli -- mt-listen --channel mychan --psk '<b64-psk>' --seconds 120
+cargo run -p rustmesh-cli -- mt-listen --seconds 30 --debug-phy   # count CRC/header errors too
 ```
 
 ### MeshCore
 
 ```sh
 # TX a group text (flood-routed, unverified-channel semantics like the firmware)
-cargo run -p rr-cli -- mc-send --mc-secret 'mychan=<b64-or-hex-secret>' "hello"
+cargo run -p rustmesh-cli -- mc-send --mc-secret 'mychan=<b64-or-hex-secret>' "hello"
 
 # ... and the same post-TX listen for a MeshCore frame
-cargo run -p rr-cli -- mc-send --mc-secret 'mychan=<secret>' "hello" --echo-seconds 20
+cargo run -p rustmesh-cli -- mc-send --mc-secret 'mychan=<secret>' "hello" --echo-seconds 20
 
 # RX + decrypt; several group channels can be armed at once (comma-separated)
-cargo run -p rr-cli -- mc-listen --mc-secret 'a=<secret-a>,b=<secret-b>' --seconds 300
+cargo run -p rustmesh-cli -- mc-listen --mc-secret 'a=<secret-a>,b=<secret-b>' --seconds 300
 
 # The one MeshCore TX a peer can attribute to us: a signed advert. It creates (or
 # reuses) an identity file and asks the net to list us as a node — publishing, so
 # it is a command you run, never something the daemon does on its own.
-cargo run -p rr-cli -- mc-advert --name "rustrepeater bench" --verify-only
-cargo run -p rr-cli -- mc-advert --name "rustrepeater bench" \
+cargo run -p rustmesh-cli -- mc-advert --name "rustrepeater bench" --verify-only
+cargo run -p rustmesh-cli -- mc-advert --name "rustrepeater bench" \
     --key ~/.config/rustrepeater/mc-identity.key --echo-seconds 120
 
 # Not on the standard preset? Override the slot, nothing else changes
-cargo run -p rr-cli -- mc-listen --sf 11 --mc-secret 'mychan=<secret>' --seconds 300
-cargo run -p rr-cli -- mc-listen --freq 915000000 --sf 9 --bw 62 --cr 5 \
+cargo run -p rustmesh-cli -- mc-listen --sf 11 --mc-secret 'mychan=<secret>' --seconds 300
+cargo run -p rustmesh-cli -- mc-listen --freq 915000000 --sf 9 --bw 62 --cr 5 \
     --mc-secret 'mychan=<secret>' --seconds 300
 ```
 
@@ -181,8 +185,8 @@ hash it recognises.
 ### Cross-checking when something is deaf
 
 ```sh
-RR_SPI_TRACE=1 cargo run -q -p rr-cli -- mc-listen --seconds 10   # logical SPI frames
-cargo run -q -p rr-cli -- mc-send --mc-secret '<secret>' --debug-hex "probe"
+RR_SPI_TRACE=1 cargo run -q -p rustmesh-cli -- mc-listen --seconds 10   # logical SPI frames
+cargo run -q -p rustmesh-cli -- mc-send --mc-secret '<secret>' --debug-hex "probe"
 ```
 
 If TX is not heard, check in this order: **sync word (`--sync-word`), then
@@ -195,7 +199,7 @@ One adapter needs no addressing; two need exactly one line of config, so the
 rule is: **ask the tools what is plugged in, then pin the socket it is in.**
 
 ```sh
-cargo run -p rr-cli -- devices
+cargo run -p rustmesh-cli -- devices
 # USB adapters (0x1a86:0x5512):
 #   1. bus 5 addr 4 port 5-2.1 1a86:5512 "USB2.0-Serial"
 #      id:   CH341 in USB→SPI/parallel mode (what this stack drives)
@@ -219,12 +223,12 @@ is what tells a live SX1262 from a dead radio, wrong CS, or a TCXO that DIO3
 does not power:
 
 ```sh
-cargo run -p rr-cli -- probe                 # devices, probing on by default
-cargo run -p rr-cli -- devices --probe        # same thing, spelled explicitly
-cargo run -p rr-cli -- devices --all-usb      # every USB device, CH34x ids annotated
-cargo run -p rr-cli -- devices --vid 0x1a86 --pid 0x7523   # any id, not just the defaults
+cargo run -p rustmesh-cli -- probe                 # devices, probing on by default
+cargo run -p rustmesh-cli -- devices --probe        # same thing, spelled explicitly
+cargo run -p rustmesh-cli -- devices --all-usb      # every USB device, CH34x ids annotated
+cargo run -p rustmesh-cli -- devices --vid 0x1a86 --pid 0x7523   # any id, not just the defaults
 cargo run -p rr-daemon -- devices my.toml --probe          # also probe the radio my config drives
-cargo run -p rr-cli -- probe --spi /dev/spidev0.0 --pins reset=22,busy=17,irq=27
+cargo run -p rustmesh-cli -- probe --spi /dev/spidev0.0 --pins reset=22,busy=17,irq=27
 ```
 
 ```
@@ -280,13 +284,13 @@ explicitly (nothing is guessed, because reading a floating BUSY line would
 silently blind the driver); omit `cs` to use the spidev node's own hardware
 CS. A worked config ships as
 [`examples/config.spidev.toml`](crates/rr-daemon/examples/config.spidev.toml);
-the transport itself is [`crates/rr-spidev`](crates/rr-spidev/src/lib.rs).
+the transport itself is [`crates/rustmesh-spidev`](crates/rustmesh-spidev/src/lib.rs).
 
 ## Two radios, one process (the fabric)
 
 > **Optional.** One radio scanning many presets is the deployment; two radios are a
 > nice to have (2026-11-25 scope decision). Everything here works and is tested —
-> offline against captures and end to end on `rr-sim` — it is just not what the
+> offline against captures and end to end on `rustmesh-sim` — it is just not what the
 > roadmap aims at, so treat it as available capability rather than the plan.
 
 A second board turns the question from *"should I repeat this?"* into *"may this
@@ -333,7 +337,7 @@ mc_shift = false              # MeshCore is flood-routed: opt-in only
 
 Worked example: [`examples/config.fabric.toml`](crates/rr-daemon/examples/config.fabric.toml).
 Each radio keeps its own companion socket (`[server] port` is the base: `up`
-gets 7790, `down` 7791 — `rr-cli ctl --port 7791 status`, and the reply names
+gets 7790, `down` 7791 — `rmesh ctl --port 7791 status`, and the reply names
 its radio) and its own state file (`[state] path` gains `-<radio>`), so the
 process cannot fight itself over either.
 
@@ -367,19 +371,19 @@ run on the bench with the second adapter absent — the healthy radio scans
 normally, the missing one says so. Two *physical* boards on air together is still
 to be done.
 
-## Testing a fabric with no radio: `rr-sim`
+## Testing a fabric with no radio: `rustmesh-sim`
 
 The bench has one CH341, so the second radio was the blocker for everything above
-the transport. `rr-sim` removes it: a `LoraBus` whose far end is another simulated
+the transport. `rustmesh-sim` removes it: a `LoraBus` whose far end is another simulated
 SX1262 on a named **medium**, and any number of boards that name the same medium
 share one air.
 
 ```sh
 cargo run -p rr-daemon -- run crates/rr-daemon/examples/config.sim-fabric.toml
-cargo run -p rr-cli -- ctl --port 7792 status     # radio "up"
-cargo run -p rr-cli -- ctl --port 7793 status     # radio "down"
-cargo run -p rr-cli -- ctl --port 7792 send "hi"  # heard by "down", shifted back
-cargo run -p rr-cli -- ctl --port 7792 shutdown   # clean stop: state flushed
+cargo run -p rustmesh-cli -- ctl --port 7792 status     # radio "up"
+cargo run -p rustmesh-cli -- ctl --port 7793 status     # radio "down"
+cargo run -p rustmesh-cli -- ctl --port 7792 send "hi"  # heard by "down", shifted back
+cargo run -p rustmesh-cli -- ctl --port 7792 shutdown   # clean stop: state flushed
 ```
 
 ```toml
@@ -413,7 +417,7 @@ matches frequency and so the copy genuinely cannot be heard back): with
 hash appended and a packet hash that still dedups against the original; with
 `mc_shift = false` nothing moves; and with `[mc_relay] path_hash` unset the copy
 is dropped rather than transmitted, because a path-less flood is what storms a
-net. `rr-radio`'s own sim tests pin the driver against the
+net. `rustmesh-radio`'s own sim tests pin the driver against the
 same chip: the proven `open_radio` bring-up leaves it on the requested airframe,
 and a frame written with `tx_frame` is what the other board's RX-Done-gated read
 gets back.
@@ -439,7 +443,7 @@ cargo run -p rr-daemon -- passwd my.toml                                 # store
 `--seconds` bounds a `run`/`monitor` session **cooperatively**: the loop notices
 at the top of an iteration and still writes its state, so the seen-cache and
 event tail a night's capture learned survive it. The socket verb
-(`rr-cli ctl shutdown`) is the same stop, just triggered by hand, and so is
+(`rmesh ctl shutdown`) is the same stop, just triggered by hand, and so is
 **SIGTERM or Ctrl-C** — `docker stop` and `systemctl stop` send the former. A
 second signal is taken as "now, not politely" and exits without the flush, which
 is the escape hatch for a wedged run; `kill -9` is the same but unlistenable.
@@ -577,7 +581,7 @@ means a new node id, because peers hold the advert the old key signed. The defau
 path is never the current directory — beside `[state] path` for the daemon,
 otherwise `$XDG_CONFIG_HOME`/`~/.config/rustrepeater/mc-identity.key` — because a
 relative default puts a private key in whatever tree the tool was started from.
-`rr-cli mc-advert` uses the same default, so `mc-advert --verify-only` prints the
+`rmesh mc-advert` uses the same default, so `mc-advert --verify-only` prints the
 node id the bench would advertise as.
 
 To check the signature without radio hardware at all — the question "would a real
@@ -637,11 +641,11 @@ With `[server] port` set, the daemon accepts newline-JSON commands on
 `127.0.0.1` (TX is executed between RX dwells):
 
 ```sh
-cargo run -p rr-cli -- ctl status
-cargo run -p rr-cli -- ctl packets --n 40
-cargo run -p rr-cli -- ctl nodes                  # neighbours: MT nodes + MC adverts
-cargo run -p rr-cli -- ctl send "queued text" --protocol meshcore
-cargo run -p rr-cli -- ctl shutdown               # finish this iteration, flush, exit
+cargo run -p rustmesh-cli -- ctl status
+cargo run -p rustmesh-cli -- ctl packets --n 40
+cargo run -p rustmesh-cli -- ctl nodes                  # neighbours: MT nodes + MC adverts
+cargo run -p rustmesh-cli -- ctl send "queued text" --protocol meshcore
+cargo run -p rustmesh-cli -- ctl shutdown               # finish this iteration, flush, exit
 ```
 
 `shutdown` is a request, not a signal: the scan loop owns the radio and must not
@@ -764,7 +768,7 @@ The deployment shape is **one container**, and there are two profiles of the
 same image:
 
 ```sh
-# No radio, no RF — the lab profile (rr-sim emits nothing):
+# No radio, no RF — the lab profile (rustmesh-sim emits nothing):
 docker compose --profile sim up -d --build
 #   dashboard: http://127.0.0.1:8081/   sign in as admin with $RR_ADMIN_PASSWORD,
 #   which compose defaults to the public literal sim-dev-password-not-a-secret
@@ -799,30 +803,68 @@ observed and which are derived from reading the tree.
 ## Development
 
 ```sh
-cargo fmt --all && cargo clippy --workspace   # must stay warning-free
-cargo test --workspace
-cargo run -p rr-spike                         # driver changes are only real at 6x [PASS]
+sh tools/ci.sh                 # fmt · clippy -D warnings · test · doc — what CI runs
+cargo run -p rustmesh-spike    # driver changes are only real at 6x [PASS]
 ```
+
+`tools/ci.sh` is the one step list: the development workspace, the published
+library workspace and the published application tree all run it, and so do both
+CI pipelines, which are thin callers rather than second definitions of "green".
 
 Nothing is vendored from the reference projects. They live in the gitignored
 `references/` directory, are read for behaviour, and every constant or rule they
 answered is cited line-by-line in [`docs/protocol-adherence.md`](docs/protocol-adherence.md).
 
+This workspace is published as **two repositories** — `rustmesh` (MIT OR
+Apache-2.0) and `rustrepeater` (GPL-3.0-or-later) — because a permissive crate
+may not depend on a GPL one. Neither published tree is maintained by hand: both
+come out of `tools/make-libs-tree.py` and `tools/make-app-tree.py`. The order the
+two are pushed in is forced by `Cargo.lock`, and the history that predates the
+split is not published: [`docs/publishing.md`](docs/publishing.md).
+
+<!-- license:begin — tools/make-app-tree.py replaces everything between the
+     markers with publish/app/README-license.md when it builds the
+     application-only tree, where the libraries are a dependency and not a
+     directory. Keep the two versions' facts in step. -->
 ## License
 
-**GPL-3.0-or-later** — the full text is [`LICENSE`](LICENSE) (`SPDX:
-GPL-3.0-or-later`). You may copy, distribute and modify this program under those
-terms; there is no warranty.
+Two licences, split by what the code is:
+
+| | Licence |
+| --- | --- |
+| **The repeater** — `crates/rr-daemon` and the dashboard in `ui/` | **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) |
+| **The libraries** — the CH341/SX1262/spidev transport, the radio bring-up layer, the simulated chip, the LoRa airtime math, both protocol codecs, and the CLI and lab probe | **MIT OR Apache-2.0** ([`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)) |
+
+This checkout is where both halves are written and tested, and it is the source
+of truth for both. It also **publishes as two trees**, because a permissive
+crate must not depend on a GPL one and this workspace contains both:
+`tools/make-libs-tree.py` produces the library workspace (every permissive crate
+plus its own README, contributing notes, `NOTICE.md` and CI) and
+`tools/make-app-tree.py` produces the application tree, where those crates are
+dependencies of one tag instead of directories. Neither generated tree is
+maintained by hand, so a crate cannot say one thing in one repository and
+another in the other.
+
+Each crate declares its own in `Cargo.toml`. Take `rustmesh-radio` or `rustmesh-meshtastic` on
+its own under either permissive term — Apache-2.0 carries the patent grant, which is
+the one worth having for chip-control code. The `cargo build --release` binary links
+the permissive crates and embeds the GPL dashboard, so **the built program goes out
+under GPL-3.0-or-later**, and a published container image owes Corresponding Source
+like any other GPL conveyance.
 
 This project was developed against Meshtastic firmware and YayRF (GPL), MeshCore
-(MIT), `meshmonitor_reference` (BSD-3) and openhop (MIT), reading their source for
-behaviour rather than taking their code. The licence is GPL so that the terms match
-the references that are GPL whatever the boundary of a derivative work turns out to
-be, and so a downstream GPL project can take this one without a licence question.
-Every dependency that ships in the binary is permissive (MIT / Apache-2.0 / BSD /
-ISC, one MPL-2.0 at file level) and compatible with it.
+(MIT), `meshmonitor_reference` (BSD-3), Ramble (CC0) and openhop (MIT), reading their
+source for behaviour rather than taking their code. The parts that came out of reading
+GPL firmware — the relay and rebroadcast policy, the CAD/LBT scheduler, the firmware
+preset table — are the GPL crate and the modules that moved into it; the driver and
+codec layers are permissive because their sources are the datasheet, MIT MeshCore, MIT
+RadioLib/openhop and this bench's own measurements. That is a real distinction, not a
+label: [`docs/third-party-licenses.md`](docs/third-party-licenses.md) states exactly
+which numbers in the permissive crates were read off a GPL project's generated headers,
+so you can judge it rather than trust it.
 
-[`docs/third-party-licenses.md`](docs/third-party-licenses.md) is the notice: each
-reference's licence, what came out of it, the licences of the crates and npm
-packages that end up in the binary, and **what redistributing this program obliges
-you to do** — which, for a GPL program, includes shipping its source.
+That file is also the notice: each reference's licence, what came out of it, the
+licences of the crates and npm packages that end up in the binary, and **what
+redistributing this program obliges you to do** — which, for a GPL program, includes
+shipping its source.
+<!-- license:end -->

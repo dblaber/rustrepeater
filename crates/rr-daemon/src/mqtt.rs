@@ -3,7 +3,7 @@
 //! Three rules, all of them ones this project already lives by.
 //!
 //! **The scan loop owns the radio.** This thread never touches it, and it is not
-//! handed frames by the loop either: it *polls* the same rings `rr-cli ctl` and
+//! handed frames by the loop either: it *polls* the same rings `rmesh ctl` and
 //! the dashboard read — the snoop ring for RX, the event ring for TX, the
 //! counters, the identity view. That is what makes a broker that is down, slow or
 //! firewalled harmless to the air: the worst it can do is fall behind, and falling
@@ -65,7 +65,7 @@ use crate::engine::Stop;
 use crate::mqtt_proto::{self as proto, Packet, Publish};
 use crate::server::{BusView, Shared, SnoopEntry, SnoopFilter};
 use crate::state::unix_now;
-use rr_meshtastic::envelope::{self, AirPayload, Heard};
+use rustmesh_meshtastic::envelope::{self, AirPayload, Heard};
 
 impl Air {
     /// The bus view's airframe key for this session's airframe.
@@ -445,7 +445,7 @@ pub(crate) fn bus_view_off(mqtt: &Mqtt, cfg: &Config, fabric: bool, air: Air) ->
 /// A running publisher, and the only way to make leaving the process and saying
 /// goodbye on the bus happen in the right order.
 ///
-/// The scan loop is the one that stops: `rr-cli ctl shutdown` parks the request,
+/// The scan loop is the one that stops: `rmesh ctl shutdown` parks the request,
 /// the loop leaves at the top of its next iteration, flushes state and returns,
 /// and the process is gone. The publisher needs a tick or two to notice the same
 /// flag — and a goodbye it never got to write means the broker publishes the Last
@@ -1903,8 +1903,8 @@ cr = 5
     #[test]
     fn a_named_public_channel_is_the_topic_level() {
         let mut row = snoop_row(Some("public air"));
-        row.channel = Some(rr_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME.into());
-        row.channel_hash = Some(rr_meshtastic::crypto::default_public_channel_hash());
+        row.channel = Some(rustmesh_meshtastic::crypto::DEFAULT_PUBLIC_CHANNEL_NAME.into());
+        row.channel_hash = Some(rustmesh_meshtastic::crypto::default_public_channel_hash());
         assert_eq!(channel_level(&row).as_deref(), Some("LongFast"));
     }
 
@@ -1932,7 +1932,7 @@ cr = 5
 
     /// The firmware shape's routing and its refusals, with no socket involved.
     ///
-    /// The **bytes** are pinned where they belong — `rr-meshtastic::envelope`'s own
+    /// The **bytes** are pinned where they belong — `rustmesh-meshtastic::envelope`'s own
     /// tests grade them against the official python `mqtt_pb2`. What this module
     /// owns, and what is asserted here, is which topic a hearing goes to and which
     /// hearings must not be put there at all.

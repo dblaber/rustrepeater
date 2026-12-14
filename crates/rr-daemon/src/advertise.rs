@@ -20,7 +20,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rr_meshcore::identity::{self, Keys, SEED_LEN};
+use rustmesh_meshcore::identity::{self, Keys, SEED_LEN};
 
 use crate::config::{Config, IdentityEntity};
 use crate::state::AdvertState;
@@ -186,7 +186,7 @@ impl Advertiser {
 
     /// The flood-path hash this identity must stamp forwarded frames with: its
     /// public-key prefix, which is also its node id. See
-    /// [`rr_meshcore::identity::Keys::path_hash`] for why the bytes are not a
+    /// [`rustmesh_meshcore::identity::Keys::path_hash`] for why the bytes are not a
     /// free choice.
     pub fn path_hash(&self) -> [u8; 3] {
         self.keys.path_hash()
@@ -251,13 +251,13 @@ impl Advertiser {
     /// `Keys::advert()` gives only the payload. Handing that straight to the
     /// radio sends `pubkey[0..2]` in the header's place, which a peer decodes as
     /// some other payload type with a bogus flood path — silently dropped, and
-    /// the reason the daemon's advert was two bytes shorter than `rr-cli
+    /// the reason the daemon's advert was two bytes shorter than `rmesh
     /// mc-advert`'s on the same name.
     ///
     /// The bookkeeping advances before the self-check, deliberately: an advert
     /// that refuses to go out must not turn into a TX retry loop on a live net.
     pub fn plan_frame(&mut self, now: Instant, now_epoch: u64) -> Result<(Vec<u8>, u32)> {
-        use rr_meshcore::relay::{ADVERT_DATA_OFF, ADVERT_SIG_OFF};
+        use rustmesh_meshcore::relay::{ADVERT_DATA_OFF, ADVERT_SIG_OFF};
         let ts = now_epoch.max(u64::from(self.last_ts) + 1) as u32;
         self.last_ts = ts;
         self.next_at = now + self.interval;
@@ -265,7 +265,7 @@ impl Advertiser {
         self.now_epoch = now_epoch;
 
         let blob = self.keys.advert(ts, &self.data);
-        // Same rule as `rr-cli mc-advert`: a wrong message layout is not a
+        // Same rule as `rmesh mc-advert`: a wrong message layout is not a
         // warning on our side, it is a "forged signature" drop on theirs, so we
         // refuse to spend the airtime rather than transmit it.
         anyhow::ensure!(
@@ -278,7 +278,7 @@ impl Advertiser {
             "our own advert signature did not verify — not transmitting"
         );
         Ok((
-            rr_meshcore::build_flood_frame(rr_meshcore::PT_ADVERT, &blob),
+            rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_ADVERT, &blob),
             ts,
         ))
     }
@@ -487,7 +487,7 @@ dwell_ms = 2000
         // (`[(type<<2)|flood][path_len][payload]`). Transmitting the payload put
         // pubkey[0..2] in the header's place — a peer read a different payload
         // type with a bogus flood path and dropped it, with nothing on our side
-        // to show but an advert two bytes shorter than `rr-cli mc-advert`'s.
+        // to show but an advert two bytes shorter than `rmesh mc-advert`'s.
         let key = tmp("framing");
         let _ = std::fs::remove_file(&key);
         let cfg = cfg_with(&key, "interval_s = 3600");
@@ -496,21 +496,21 @@ dwell_ms = 2000
         let (frame, ts) = adv.plan_frame(Instant::now(), 1_795_607_000).unwrap();
         assert_eq!(
             frame[0],
-            (rr_meshcore::PT_ADVERT << 2) | rr_meshcore::ROUTE_FLOOD,
+            (rustmesh_meshcore::PT_ADVERT << 2) | rustmesh_meshcore::ROUTE_FLOOD,
             "header byte: advert, flood-routed"
         );
         assert_eq!(frame[1], 0x00, "zero-hop flood path");
         assert_eq!(
             frame.len(),
-            rr_meshcore::relay::ADVERT_DATA_OFF + 2 + adv.data.len(),
+            rustmesh_meshcore::relay::ADVERT_DATA_OFF + 2 + adv.data.len(),
             "header + path_len + payload"
         );
 
         // And a peer's view of it: parse it the way the scan loop parses air.
-        let f = rr_meshcore::Frame::parse(&frame).expect("a MeshCore node can parse it");
-        assert_eq!(f.payload_type(), rr_meshcore::PT_ADVERT);
+        let f = rustmesh_meshcore::Frame::parse(&frame).expect("a MeshCore node can parse it");
+        assert_eq!(f.payload_type(), rustmesh_meshcore::PT_ADVERT);
         let (node, name) = {
-            let a = rr_meshcore::relay::parse_advert(f.payload).expect("advert data decodes");
+            let a = rustmesh_meshcore::relay::parse_advert(f.payload).expect("advert data decodes");
             (a.node_id(), a.name)
         };
         assert_eq!(
@@ -523,8 +523,9 @@ dwell_ms = 2000
             identity::verify(
                 &adv.keys.pubkey(),
                 ts,
-                &f.payload[rr_meshcore::relay::ADVERT_DATA_OFF..],
-                &f.payload[rr_meshcore::relay::ADVERT_SIG_OFF..rr_meshcore::relay::ADVERT_DATA_OFF],
+                &f.payload[rustmesh_meshcore::relay::ADVERT_DATA_OFF..],
+                &f.payload[rustmesh_meshcore::relay::ADVERT_SIG_OFF
+                    ..rustmesh_meshcore::relay::ADVERT_DATA_OFF],
             ),
             "the signature over the bytes we transmit verifies"
         );
@@ -554,13 +555,13 @@ dwell_ms = 2000
         // this test used to index the pubkey at `[0..32]`, which is the *header*
         // once the frame is a real packet, and it is exactly why the
         // missing-header bug stayed green here while the CLI caught it by length.
-        let f = rr_meshcore::Frame::parse(&frame).expect("a MeshCore node can parse it");
-        assert_eq!(f.payload_type(), rr_meshcore::PT_ADVERT);
+        let f = rustmesh_meshcore::Frame::parse(&frame).expect("a MeshCore node can parse it");
+        assert_eq!(f.payload_type(), rustmesh_meshcore::PT_ADVERT);
         let payload = f.payload;
         assert_eq!(&payload[..32], &adv.keys.pubkey()[..]);
-        let adv_data = &payload[rr_meshcore::relay::ADVERT_DATA_OFF..];
+        let adv_data = &payload[rustmesh_meshcore::relay::ADVERT_DATA_OFF..];
         assert_eq!(
-            rr_meshcore::relay::parse_advert(payload)
+            rustmesh_meshcore::relay::parse_advert(payload)
                 .unwrap()
                 .name
                 .as_deref(),
@@ -570,7 +571,8 @@ dwell_ms = 2000
             &adv.keys.pubkey(),
             ts,
             adv_data,
-            &payload[rr_meshcore::relay::ADVERT_SIG_OFF..rr_meshcore::relay::ADVERT_DATA_OFF]
+            &payload[rustmesh_meshcore::relay::ADVERT_SIG_OFF
+                ..rustmesh_meshcore::relay::ADVERT_DATA_OFF]
         ));
         std::fs::remove_file(&key).ok();
     }
