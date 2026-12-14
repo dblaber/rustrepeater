@@ -59,10 +59,13 @@ A `no_std`/`no_alloc` workspace built around a hardware-agnostic event engine:
   (works on Linux via `linux-embedded-hal` spidev/gpiod, or a custom CH341
   adapter).
 
-**Lesson:** we do not need to write Meshtastic/MeshCore relay logic, crypto, or
-scheduling from scratch. Reuse `yayrf-core` (+ `yayrf-sx1262` behind an HAL
-adapter). License is **GPL-3.0-or-later** → rustrepeater inherits that choice
-(see Open Questions).
+**Lesson:** we did not need to write Meshtastic/MeshCore relay logic, crypto or
+scheduling from scratch — YayRF had already worked out the behaviour. **What we
+did with that is not reuse**: `yayrf-core` is GPL-3.0-or-later and nothing of it
+is in this tree (no crate, no header, no generated table). Its CAD-probe
+cadence and its LBT retry/force rule were re-implemented in Rust from what its
+source describes, each cited in `docs/protocol-adherence.md`, and the project is
+**MIT OR Apache-2.0**. See [`docs/third-party-licenses.md`](docs/third-party-licenses.md).
 
 ### 1.2 openhop_repeater — the Linux product shape
 
@@ -1199,8 +1202,10 @@ region filter.
 1. **Hardware on hand**: which and how many? (MeshToad V1/V2/V3 ×N? RPi SPI hat?
    ESP32 for KISS? Host = RPi or x86?) Decides backend priority & allows the
    Phase-0 spike; without any hardware I can only build sim-tested code.
-2. **License**: reuse `yayrf-core` under GPL-3.0-or-later (project becomes GPL —
-   recommended, saves ~months)? Or clean-room permissive (huge extra work)?
+2. **License** — *answered*: clean-room permissive. No GPL crate was taken, so
+   rustrepeater is MIT OR Apache-2.0 and the GPL projects stay references
+   (read, cited, re-implemented). What the ~months would have bought is in
+   `docs/protocol-adherence.md` instead.
 3. **"Work with both meshtastic and meshcore"**: per §2.1 — assume isolated
    networks (v1)? Any desire for an app-level bridge?
 4. **Frequency-shift repeater** (same Meshtastic network across two radios/
@@ -1223,8 +1228,10 @@ region filter.
   times ≥ 320 µs at SF7/62.5k, but TX must start ≤ a few ms after CAD clear).
 - **CH341 concurrent USB bandwidth** with 2+ adapters at 2 Mbps SPI — fine for
   255-byte frames but measure.
-- **GPL contamination** if any permissive-licensed component links the vendored
-  core.
+- **GPL contamination** — closed by the licence decision, not by luck: nothing
+  is vendored, the GPL checkouts live in the gitignored `references/`, and no
+  GPL text, constant table or generated header may enter the tree. The
+  pre-release check is to grep for a reference project's identifiers.
 - Meshtastic firmware changes (2.5→2.7: portnum/role additions) — track
   upstream `device-ui` protos; yayrf-core constants may need refresh.
 - Slot-scan duty cost: scanning 3 slots loses RX on others (YayRF's known
