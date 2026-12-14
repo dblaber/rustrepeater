@@ -3301,17 +3301,18 @@ built around, in one line each:
   `/root/Projects/rustrepeater/config` and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); `fadeface`'s is still root-only, so load and recreate there are
-  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-13,
-  the slot-identity + Packets/Raw-log round: `rustrepeater:local` =
-  `arm64-20261213d` = image `276b0d17106d` on fadeface, which the dev host calls
-  `707c8838a494`: `docker save | docker load` gives a different id on each host,
-  so an id never proves a deploy landed; the previous run is
-  `rustrepeater:prev` = `arm64-20261213c` = `0e47950b5cf6` — the generator /
-  one-Live-screen round — with `arm64-20261213b` = `9798592cd315` (the
-  identity-add fix: adding an entity is additive, so it cannot take the run's
-  identity), `arm64-20261213a` = `e212b701bba4` (named identity entities and the
-  slot picker) and `arm64-20261212g` = `f533922cb415` (slot-owned kinds) behind
-  it, so a rollback is one retag), and a merged change is a *running* change
+  `ssh root@fadeface` work. **Today's build is what the bench runs** (2026-12-14,
+   the one-identity-per-slot + dry-run-Preview round: `rustrepeater:local` =
+   `arm64-20261213e` = image `67d807513e29` on the dev host; the served bundle is
+   `index-CQLq6eKO.js`, byte-identical to the CDP-verified local build, and the
+   startup banner's identity trio is unchanged. Note `docker save | docker load`
+   gives a different id on each host, so an id never proves a deploy landed. The
+   previous run is `rustrepeater:prev` = `arm64-20261213d` (the slot-identity +
+   Packets/Raw-log round), with `arm64-20261213c` (the generator / one-Live-screen
+   round), `arm64-20261213b` (the identity-add fix: adding an entity is additive,
+   so it cannot take the run's identity), `arm64-20261213a` (named identity
+   entities and the slot picker) and `arm64-20261212g` (slot-owned kinds) behind
+   it, so a rollback is one retag), and a merged change is a *running* change
   until something older replaces it — check `docker ps` before blaming a restart
   step that was skipped. The deploy was proved by the served bundle: local
   `ui/dist/assets/index-mQyKUqdN.js` / `index-CVubyHlD.css` are byte-identical
