@@ -220,6 +220,32 @@ it has been deleted on the other is a claim about a check nobody runs.
 `tools/ci.sh` is what the development workspace runs too, so CI is not a third
 definition of "green".
 
+**The toolchain is pinned, and the components are installed by the job.** Both
+definitions name one patch release (currently 1.99.1 — the version the checkout
+is graded with) rather than "latest stable", because `cargo fmt --all --check`
+and clippy with `-D warnings` grade the tree with whatever rustfmt and clippy
+happen to be present: an unpinned tag can redden a tree that has not changed, on
+the day upstream ships. And the official `rust` image did **not** carry them —
+the first push failed with `'rustfmt' is not installed for the toolchain
+'1.100.1'`, at 1.99.1 too — so `rustup component add clippy rustfmt` is part of
+the library job, and the daemon job's `rustup-init` line passes
+`--default-toolchain` (`--toolchain` is `rustup toolchain install`'s flag, and
+rustup-init answers "unexpected argument"). `tools/ci.sh` prints rustc, cargo,
+rustfmt and clippy as its first step for the same reason: a failure that is not
+about this tree reads exactly like one that is.
+
+**Reading a failed run without a token.** The API's `/jobs/:id/trace` answers 401
+anonymously, but on a public project the artifact does not:
+
+```sh
+curl -sL "https://gitlab.com/<owner>/<repo>/-/jobs/<id>/artifacts/download?file_type=trace"
+```
+
+Job and pipeline *metadata* is public too (`/api/v4/projects/:id/pipelines/:iid/jobs`,
+which also carries `failure_reason`). Artifact downloads are rate-limited per IP,
+so ask once and cache the file: a second request within a minute or two answers
+404 or `Rate limit exceeded`, which reads like the artifact having disappeared.
+
 ## Creating the two target repositories
 
 Both projects have to be **empty**. Not "empty apart from a README": these trees

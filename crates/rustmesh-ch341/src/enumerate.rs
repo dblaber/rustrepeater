@@ -293,10 +293,42 @@ pub fn list_any() -> Result<Vec<DeviceInfo>> {
     scan(None, None)
 }
 
+/// libusb's device list, as a `Result` — never as a panic.
+///
+/// `rusb::devices()` initialises libusb's global context on first use and
+/// **panics** when that fails: on a host this process has no USB access
+/// (a container that was not granted `/dev/bus/usb`, which is every CI runner)
+/// the first call dies with `Can't init Global usb context` and every later one
+/// with `Once instance has previously been poisoned`. Neither is a `Result`, so
+/// nothing downstream could handle it: `rmesh devices` in a container was a
+/// panic, not an error line. Both halves are answered here —
+///
+/// - the usbfs mount is asked first, which is the container case and stays a
+///   quiet, specific message rather than a panic on stderr;
+/// - the call runs inside [`std::panic::catch_unwind`], because a sandbox that
+///   has the path and still refuses libusb is possible, and libusb's own
+///   question is not allowed to end the process. The panic text may still be
+///   printed once by the default hook before this returns: silencing it would
+///   mean swapping the process-wide hook from a library, which is a worse race
+///   than one noisy line in a case this rare.
+fn usb_devices() -> Result<rusb::DeviceList<rusb::GlobalContext>> {
+    if !std::path::Path::new("/dev/bus/usb").is_dir() {
+        return Err(Error::Unavailable(
+            "/dev/bus/usb is not present, so this process cannot see any USB device".into(),
+        ));
+    }
+    match std::panic::catch_unwind(rusb::devices) {
+        Ok(inner) => Ok(inner?),
+        Err(_) => Err(Error::Unavailable(
+            "libusb could not initialise (it panics instead of failing)".into(),
+        )),
+    }
+}
+
 /// `None` on either id means "do not filter on it".
 fn scan(vid: Option<u16>, pid: Option<u16>) -> Result<Vec<DeviceInfo>> {
     let mut out = Vec::new();
-    for dev in rusb::devices()?.iter() {
+    for dev in usb_devices()?.iter() {
         let Ok(desc) = dev.device_descriptor() else {
             continue; // no permission to read the descriptor: not ours to list
         };
@@ -372,7 +404,7 @@ pub(crate) fn matches(sel: &Selector, info: &DeviceInfo) -> bool {
 /// in (a bare "ambiguous" is useless once there are two radios on the bench).
 pub(crate) fn find(sel: &Selector) -> Result<(DeviceInfo, Device<GlobalContext>)> {
     let all = list(Some(sel.vid()), Some(sel.pid()))?;
-    let devs = rusb::devices()?;
+    let devs = usb_devices()?;
     let mut hits: Vec<(DeviceInfo, Device<GlobalContext>)> = Vec::new();
     for dev in devs.iter() {
         let Some(info) = all
@@ -473,9 +505,20 @@ mod tests {
 
     #[test]
     fn any_usb_listing_scans_without_filtering_ids() {
-        // Hardware-free: whatever the host has, the scan must not fail and must
-        // report the descriptor's own ids (that is the point of --all-usb).
-        for d in list_any().unwrap() {
+        // Whatever the host has, the scan must not fail and must report the
+        // descriptor's own ids (that is the point of --all-usb). It does need a
+        // host that answers libusb at all: a container without /dev/bus/usb has
+        // no tree to scan, and `usb_devices` says so as an error now rather than
+        // panicking, so this is a skip and not a pass.
+        let devs = match list_any() {
+            Ok(d) => d,
+            Err(Error::Unavailable(why)) => {
+                eprintln!("SKIP any_usb_listing: {why}");
+                return;
+            }
+            Err(e) => panic!("the scan itself failed: {e}"),
+        };
+        for d in devs {
             assert!(!d.port.is_empty());
             assert_eq!(d.family, known_id(d.vid, d.pid));
         }
@@ -508,8 +551,18 @@ mod tests {
 
     #[test]
     fn listing_never_fails_on_a_host_without_ch341() {
-        // No hardware needed: an empty (or busy-enumerated) host is fine.
-        let v = list(Some(0xDEAD), Some(0xBEAF)).unwrap();
+        // The claim is about the *filter*: ids nothing owns must give an empty
+        // list, not an error. A host where libusb cannot start is a different
+        // answer (it is asked about the machine, not about the ids), so that one
+        // is printed and skipped; anything else libusb says is a failure.
+        let v = match list(Some(0xDEAD), Some(0xBEAF)) {
+            Ok(v) => v,
+            Err(Error::Unavailable(why)) => {
+                eprintln!("SKIP listing_never_fails: {why}");
+                return;
+            }
+            Err(e) => panic!("listing failed: {e}"),
+        };
         assert!(v.is_empty());
     }
 

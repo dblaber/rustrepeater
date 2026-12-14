@@ -25,6 +25,17 @@ pub enum Error {
     NoMatch { want: String, list: String },
     #[error("{msg}")]
     Detailed { msg: String },
+    /// This process cannot ask libusb anything, which is a different fact from
+    /// "no adapter is plugged in": the answer to the first is about the host
+    /// (a container without `/dev/bus/usb`, a sandbox), the answer to the second
+    /// is about the cable. It also has to exist as a variant, because libusb's
+    /// init failure arrives as a **panic** — see `enumerate::usb_devices`.
+    #[error(
+        "no USB access from this process: {0}. A container needs the device \
+             granted (--device /dev/bus/usb, or device_cgroup_rules for c 189:*); \
+             a host user may need the udev rule / `dialout` group."
+    )]
+    Unavailable(String),
     #[error("usb transfer timeout")]
     Timeout,
     #[error("short usb transfer (expected {expected}, got {got})")]

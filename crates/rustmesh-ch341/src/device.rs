@@ -195,21 +195,30 @@ mod tests {
     #[test]
     fn selector_open_and_default_agree_on_the_ids() {
         // No hardware required: both must fail the same way on a host with no
-        // matching adapter, which also proves the delegating path compiles.
-        let a = Ch341::open(0xDEAD, 0xBEAF, None, None)
-            .err()
-            .map(|e| e.to_string());
+        // matching adapter, which also proves the delegating path compiles. That
+        // half of the test runs everywhere, including a runner where libusb
+        // cannot start. The ids-in-the-message half needs the answer to be
+        // about the ids, which it cannot be on such a host.
+        let a = Ch341::open(0xDEAD, 0xBEAF, None, None).err();
         let b = Ch341::open_selector(&Selector {
             vid: Some(0xDEAD),
             pid: Some(0xBEAF),
             ..Default::default()
         })
-        .err()
-        .map(|e| e.to_string());
-        assert_eq!(a, b);
+        .err();
+        assert_eq!(
+            a.as_ref().map(|e| e.to_string()),
+            b.as_ref().map(|e| e.to_string()),
+            "open_selector must not answer differently from open"
+        );
+        let a = a.expect("invented ids cannot match a real adapter");
+        if matches!(a, Error::Unavailable(_)) {
+            eprintln!("SKIP selector_open ids half: {a}");
+            return;
+        }
         assert!(
-            a.unwrap_or_default().to_lowercase().contains("dead"),
-            "error should name the ids that were asked for"
+            a.to_string().to_lowercase().contains("dead"),
+            "error should name the ids that were asked for: {a}"
         );
     }
 }
