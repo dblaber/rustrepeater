@@ -24,6 +24,18 @@ deployed bench (the bench host), where a container from it has been up for hours
 a green healthcheck. What was true when this document was written is not true
 today, so both states are recorded rather than the second overwriting the first.
 
+**Both halves of the build path are now measured, and they are not one path.** A
+development workspace resolves the eight libraries by path, so `tools/build-bins.sh`
+takes its `cargo build` branch there; a *published* tree has no library crates in it
+at all, so the same script takes the `cargo install --git … --tag …` branch, which
+puts `rmesh` on disk where no `cargo build -p` can. On 2026-12-14 the published tree
+was cloned from its primary and built with `docker build .` on this host (amd64), and
+it finished: the install branch fetched `rustmesh` at tag `v0.1.0` anonymously, and
+the runtime image carries `/usr/local/bin/rustrepeater` and `/usr/local/bin/rmesh`,
+with `rmesh --help` answering inside the container. What that does **not** cover is
+the `arm64` cross-build for the bench, the `sim` profile, and a container with the
+CH341 granted to it — see the deploy and profile sections below.
+
 Measured on 2026-12-12 on the dev host:
 
 ```console

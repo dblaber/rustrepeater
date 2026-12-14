@@ -327,8 +327,12 @@ can subscribe to is not where a node's name or key path belongs. See `docs/mqtt.
 (4) `Dockerfile` + `docker-compose.yml` (`radio` and `sim` profiles) with the seeds as
 repo files (`container/*.toml`) so `every_example_config_loads` — which now walks
 `container/` as well as `examples/` — refuses to ship a seed that carries a secret.
-**Neither the image nor compose is verified: this session cannot reach the docker
-daemon**, and `docs/containerization.md` says so instead of implying otherwise.
+**At the time none of that could be verified — the session had no route to the
+docker daemon** — and `docs/containerization.md` said so instead of implying
+otherwise. Both build paths are measured now (2026-12-14): the development
+workspace's `cargo build` branch, and the published tree's `cargo install --git …
+--tag …` branch, built from a clone of the published repository into an image whose
+`/usr/local/bin` holds `rustrepeater` and `rmesh`.
 (5) The one thing a bus publisher cannot leave to chance is **the order of its own
 exit**: `mqtt::start` hands back a `Publisher`, and the scan loop's last act — after
 the final `flush_state` — is `publisher.finish(GOODBYE_GRACE)` (2800 ms), which waits
