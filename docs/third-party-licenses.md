@@ -66,7 +66,9 @@ daemon binary by `crates/rr-daemon/build.rs`:
 | `react`, `react-dom` | 19.x | MIT |
 | `vite`, `typescript`, `@vitejs/plugin-react` | — | MIT / Apache-2.0 — dev-only, nothing ships |
 
-There is no component kit, no chart library and no font in the bundle.
+There is no component kit, no chart library and no font in the bundle. The dashboard's
+own source (`ui/`) is ours and carries the same MIT OR Apache-2.0 as the rest, which
+`ui/package.json` states so a reader of that directory does not have to infer it.
 
 ## Third-party services and assets
 
