@@ -182,7 +182,7 @@ export function MapPage() {
     const group = marks.current;
     if (!group) return;
     const cs = getComputedStyle(document.documentElement);
-    const mt = cs.getPropertyValue("--map-mt").trim() || "#2dd4bf";
+    const mt = cs.getPropertyValue("--map-mt").trim() || "#3ecfb2";
     const mc = cs.getPropertyValue("--map-mc").trim() || "#8b5cf6";
     group.clearLayers();
     for (const p of plotted) {

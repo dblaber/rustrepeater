@@ -1096,6 +1096,28 @@ could take the same shape, and the symptom is invisible to `tsc`, to
 is why the closing check here is a DOM hit-test over all eleven routes
 (`paintedWhenClosed: []`), not a read of the stylesheet.
 
+**The palettes are rust now (2026-12-13, operator ask: "dark and light theme
+that is more rust like").** Both palettes were re-hued as *weathered iron*:
+warm charcoal-brown dark surfaces (`--bg #16110d`), a rust/iron-oxide accent
+(dark `#f08a52`, light `#9c4221`), warm paper light surfaces, warm-hued greys,
+and the logo tile/favicon/PWA icons regenerated from the same SVG (rust arcs on
+a warm-brown tile, amber sun kept). The accent token **keeps the name
+`--teal`** — it is the contract's accent slot and the value is the theme's;
+`badge.teal` / `tone="teal"` class names went with it, deliberately. Protocol
+identity colours did **not** move: Meshtastic keeps a patina green
+(`--map-mt #3ecfb2` — the colour rust leaves on copper, and unmistakably not
+the accent) and MeshCore keeps violet, because the two airframes must stay
+distinguishable on `/map` and in chips. Light amber moved to `#7a5400` (the
+warm `--surface-2` is darker than the old cool one, so the old `#8a5c00` fell
+to 4.3:1). Every pair was pre-verified numerically and then re-measured on the
+rendered page in both themes over CDP (`/`, `/config`, `/nodes`, `/events`:
+zero sub-AA entries; the two audit hits are a `disabled` button — WCAG-exempt —
+and the empty-state glyph's stylesheet `opacity: 0.35`). The fixed-colour
+sites that travel with a palette change, all updated together: `index.html`'s
+two `theme-color` metas, `theme.ts`'s runtime meta, the manifest splash,
+`sw.js`'s offline shell, `build.rs`'s placeholder page, `MapPage`'s Leaflet
+fallbacks and the six PNG icons (maskable recipe re-measured from the old PNG:
+512 `#16110d` canvas + logo rendered at 358 px centred).
 **Light, dark and auto landed 2026-12-06 (operator ask).** The dashboard had one
 palette ("dark surfaces only"); it now has a light one beside it, and three
 preferences — **Auto** (default: follow the OS), **Dark**, **Light** — stored per

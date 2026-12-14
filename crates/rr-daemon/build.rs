@@ -43,11 +43,11 @@ const PLACEHOLDER: &str = r#"<!doctype html>
      here to read one, and no operator to have chosen. The app's own two
      palettes, hand-copied — the page must render when the app that would have
      read the sheet is exactly what is missing. */
-  :root { color-scheme: dark; --bg: #0B0F16; --card: #131A26; --ink: #DCE3EE;
-          --muted: #8A94A8; --accent: #46D6C0; --line: rgba(255,255,255,.09); }
+  :root { color-scheme: dark; --bg: #16110D; --card: #1E1712; --ink: #F2E9DF;
+          --muted: #B6A795; --accent: #F08A52; --line: rgba(255,255,255,.09); }
   @media (prefers-color-scheme: light) {
-    :root { color-scheme: light; --bg: #F4F6FA; --card: #FFFFFF; --ink: #131A26;
-            --muted: #4D5A70; --accent: #0F7F70; --line: rgba(11,15,22,.12); }
+    :root { color-scheme: light; --bg: #F5EFE6; --card: #FFFDF9; --ink: #241A12;
+            --muted: #5C5142; --accent: #9C4221; --line: rgba(36,26,18,.12); }
   }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center;
          background: var(--bg); color: var(--ink);
@@ -56,7 +56,7 @@ const PLACEHOLDER: &str = r#"<!doctype html>
           border: 1px solid var(--line); border-radius: 16px; background: var(--card); }
   h1 { font-size: 1.4rem; margin: 0 0 .6rem; letter-spacing: .02em; }
   h1 .dot { color: var(--accent); }
-  code { font-family: ui-monospace, Menlo, Consolas, monospace; background: rgba(70,214,192,.14);
+  code { font-family: ui-monospace, Menlo, Consolas, monospace; background: rgba(240,138,82,.14);
          color: var(--accent); padding: .1em .45em; border-radius: 5px; font-size: .92em; }
   p { color: var(--muted); margin: .4rem 0 1.4rem; }
   .hint { color: var(--ink); font-size: .9rem; }

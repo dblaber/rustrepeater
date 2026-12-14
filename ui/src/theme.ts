@@ -78,7 +78,7 @@ function paint(): void {
   }
   const meta = document.createElement("meta");
   meta.name = "theme-color";
-  meta.content = current === "light" ? "#f4f6fa" : "#0b0f16";
+  meta.content = current === "light" ? "#f5efe6" : "#16110d";
   document.head.appendChild(meta);
 }
 

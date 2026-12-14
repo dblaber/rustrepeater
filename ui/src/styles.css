@@ -1,4 +1,9 @@
-/* rustrepeater dashboard — dark navy / teal / amber, matching the logo tile.
+/* rustrepeater dashboard — weathered iron: warm charcoal surfaces, a rust
+ * (iron-oxide) accent and amber warning, matching the logo tile. The accent
+ * token keeps the name `--teal` — it is the token contract's accent slot, and
+ * the value is the theme's, not the name's. Meshtastic keeps a patina green on
+ * the map (the colour rust leaves on copper, and unmistakably not the accent);
+ * MeshCore keeps violet, because the two airframe identities must stay distinct.
  *
  * Two palettes, one token contract. The dark set below is the original and the
  * light set is `[data-theme="light"]` further down; every page stylesheet reads
@@ -14,55 +19,56 @@
 
 :root {
   color-scheme: dark;
-  --bg: #0b0f16;
-  --surface: #131a26;
-  --surface-2: #182130;
-  --surface-3: #1d2634;
-  --sidebar-bg: #0e141f;
-  --well: #0d131d;
+  --bg: #16110d;
+  --surface: #1e1712;
+  --surface-2: #251d16;
+  --surface-3: #2d231a;
+  --sidebar-bg: #1a1410;
+  --well: #17120e;
   --border: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.14);
   --hover: rgba(255, 255, 255, 0.045);
-  --chrome-bg: rgba(11, 15, 22, 0.9);
-  --chrome-bg-2: rgba(13, 19, 29, 0.94);
-  --scrim: rgba(5, 8, 13, 0.78);
-  --scrim-soft: rgba(5, 8, 13, 0.62);
-  --text: #e6ebf5;
-  /* Both greys were measured, not chosen: the old pair (`#8a94a8` / `#5d6a80`)
-     put `--dim` at 3.2 : 1 and the sidebar's 10 px labels at 3.4 : 1 — below
-     AA, on text that is read like any other. Raised to clear 4.5 : 1 on every
-     surface including a `--surface-2` row hover (`--dim` 4.8 : 1 there, 6.6 :
-     1 on a card), while `--muted` stays the brighter of the two so the
-     hierarchy this design leans on still reads. */
-  --muted: #9aa6bc;
-  --dim: #8a96ac;
-  --log-ink: #cdd6e6;
-  --teal: #46d6c0;
-  --teal-soft: rgba(70, 214, 192, 0.14);
-  --accent-line: rgba(70, 214, 192, 0.4);
-  --accent-line-soft: rgba(70, 214, 192, 0.28);
-  --accent-rule: rgba(70, 214, 192, 0.55);
-  --accent-glow: rgba(70, 214, 192, 0.9);
-  --accent-spark: rgba(70, 214, 192, 0.4);
-  --accent-tint-row: rgba(70, 214, 192, 0.045);
-  --selection: rgba(70, 214, 192, 0.28);
-  --on-accent: #04231c;
+  --chrome-bg: rgba(22, 17, 13, 0.9);
+  --chrome-bg-2: rgba(23, 18, 14, 0.94);
+  --scrim: rgba(10, 7, 5, 0.78);
+  --scrim-soft: rgba(10, 7, 5, 0.62);
+  --text: #f2e9df;
+  /* Both greys were measured, not chosen: every pair this design uses as
+   * *text* clears 4.5 : 1 on every surface it lands on, warm-hued so they sit
+   * on the iron without reading as grey-on-grey. `--muted` is the brighter of
+   * the two so the hierarchy this design leans on still reads. */
+  --muted: #b6a795;
+  --dim: #9a8b79;
+  --log-ink: #ddd0c2;
+  /* Rust (iron oxide), measured: 7.1:1 on `--surface`, 6.2:1 on `--surface-3`
+   * and 7.2:1 as `--on-accent`'s pair — this token is used for words (the
+   * active nav row, a receipt's caption), not only for fills. */
+  --teal: #f08a52;
+  --teal-soft: rgba(240, 138, 82, 0.14);
+  --accent-line: rgba(240, 138, 82, 0.4);
+  --accent-line-soft: rgba(240, 138, 82, 0.28);
+  --accent-rule: rgba(240, 138, 82, 0.55);
+  --accent-glow: rgba(240, 138, 82, 0.9);
+  --accent-spark: rgba(240, 138, 82, 0.4);
+  --accent-tint-row: rgba(240, 138, 82, 0.045);
+  --selection: rgba(240, 138, 82, 0.28);
+  --on-accent: #2b1004;
   --amber: #f0b429;
   --amber-soft: rgba(240, 180, 41, 0.14);
   --warn-line: rgba(240, 180, 41, 0.4);
   --warn-ink: #f3dca8;
-  --red: #ff6b6b;
-  --red-soft: rgba(255, 107, 107, 0.13);
-  --danger-line: rgba(255, 107, 107, 0.45);
-  --danger-rule: rgba(255, 107, 107, 0.55);
-  --danger-glow: rgba(255, 107, 107, 0.6);
+  --red: #ff7b6b;
+  --red-soft: rgba(255, 123, 107, 0.13);
+  --danger-line: rgba(255, 123, 107, 0.45);
+  --danger-rule: rgba(255, 123, 107, 0.55);
+  --danger-glow: rgba(255, 123, 107, 0.6);
   --on-danger: #2b0707;
-  --ok-ink: #b8f0e3;
-  --ok-ink-dim: rgba(184, 240, 227, 0.7);
-  --err-ink: #f6c3c3;
-  --err-ink-dim: rgba(246, 195, 195, 0.7);
-  --diff-add-ink: #7cf0d8;
-  --diff-del-ink: #ff9b9b;
+  --ok-ink: #f8cdb0;
+  --ok-ink-dim: rgba(248, 205, 176, 0.7);
+  --err-ink: #fbc9c0;
+  --err-ink-dim: rgba(251, 201, 192, 0.7);
+  --diff-add-ink: #ffa870;
+  --diff-del-ink: #ffa99b;
   --blue: #6cb4ff;
   --blue-soft: rgba(108, 180, 255, 0.12);
   --blue-line: rgba(108, 180, 255, 0.35);
@@ -70,7 +76,9 @@
   --violet: #c79bff;
   --violet-soft: rgba(199, 155, 255, 0.12);
   --violet-line: rgba(199, 155, 255, 0.35);
-  --map-mt: #2dd4bf;
+  /* Patina green for Meshtastic — distinct from the rust accent and from
+   * MeshCore's violet, which is the whole point of these two tokens. */
+  --map-mt: #3ecfb2;
   --map-mc: #8b5cf6;
   --shadow-up: 0 -18px 50px rgba(0, 0, 0, 0.5);
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
@@ -90,44 +98,46 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --bg: #f4f6fa;
-  --surface: #ffffff;
-  --surface-2: #eef1f6;
-  --surface-3: #e4e9f1;
-  --sidebar-bg: #ffffff;
-  --well: #ffffff;
-  --border: rgba(11, 15, 22, 0.12);
-  --border-strong: rgba(11, 15, 22, 0.22);
-  --hover: rgba(11, 15, 22, 0.05);
-  --chrome-bg: rgba(255, 255, 255, 0.92);
-  --chrome-bg-2: rgba(255, 255, 255, 0.94);
-  --scrim: rgba(15, 23, 42, 0.35);
-  --scrim-soft: rgba(15, 23, 42, 0.3);
-  --text: #131a26;
-  --muted: #4d5a70;
-  /* AA for the 9.5-11 px chrome labels this token is used for: 6.4:1 on `--bg`
-     and 5.4:1 on `--surface-2`, while still reading dimmer than `--muted`. */
-  --dim: #57627c;
-  --log-ink: #33405a;
-  /* Darkened until it clears AA as *text* on `--surface-2` (5.2:1) and on
-     `--surface-3` (4.8:1): this token is used for words — the active nav row,
-     the picker's chosen option, a receipt's caption — not only for fills, and
-     the 4.5:1 pair `#0f7f70` was 4.3:1 on the tinted cards. */
-  --teal: #0c7164;
-  --teal-soft: rgba(12, 113, 100, 0.12);
-  --accent-line: rgba(12, 113, 100, 0.4);
-  --accent-line-soft: rgba(12, 113, 100, 0.3);
-  --accent-rule: rgba(12, 113, 100, 0.55);
-  --accent-glow: rgba(12, 113, 100, 0.45);
-  --accent-spark: rgba(12, 113, 100, 0.55);
-  --accent-tint-row: rgba(12, 113, 100, 0.07);
-  --selection: rgba(12, 113, 100, 0.22);
-  --on-accent: #f2fffb;
+  --bg: #f5efe6;
+  --surface: #fffdf9;
+  --surface-2: #f1e9dd;
+  --surface-3: #e7dccb;
+  --sidebar-bg: #fffdf9;
+  --well: #fffdf9;
+  --border: rgba(36, 26, 18, 0.12);
+  --border-strong: rgba(36, 26, 18, 0.22);
+  --hover: rgba(36, 26, 18, 0.05);
+  --chrome-bg: rgba(255, 253, 249, 0.92);
+  --chrome-bg-2: rgba(255, 253, 249, 0.94);
+  --scrim: rgba(36, 26, 18, 0.35);
+  --scrim-soft: rgba(36, 26, 18, 0.3);
+  --text: #241a12;
+  --muted: #5c5142;
+  /* AA for the 9.5-11 px chrome labels this token is used for: 5.8:1 on
+     `--bg` and 4.9:1 on `--surface-2`, while still reading dimmer than
+     `--muted`. */
+  --dim: #6e6355;
+  --log-ink: #3d332a;
+  /* Deep rust, measured until it clears AA as *text* on `--surface-2` (5.4:1)
+     and on `--surface-3` (4.8:1): this token is used for words — the active
+     nav row, the picker's chosen option, a receipt's caption — not only for
+     fills. */
+  --teal: #9c4221;
+  --teal-soft: rgba(156, 66, 33, 0.12);
+  --accent-line: rgba(156, 66, 33, 0.4);
+  --accent-line-soft: rgba(156, 66, 33, 0.3);
+  --accent-rule: rgba(156, 66, 33, 0.55);
+  --accent-glow: rgba(156, 66, 33, 0.45);
+  --accent-spark: rgba(156, 66, 33, 0.55);
+  --accent-tint-row: rgba(156, 66, 33, 0.07);
+  --selection: rgba(156, 66, 33, 0.22);
+  --on-accent: #fff6ee;
   /* Same rule: the warning accent is read as a word ("MONITORING", "amber"
-     values), so it clears 4.8:1 on `--surface-3` and 6.8:1 on `--surface`. */
-  --amber: #8a5c00;
-  --amber-soft: rgba(138, 92, 0, 0.14);
-  --warn-line: rgba(138, 92, 0, 0.4);
+     values), so it clears 5.0:1 on `--surface-3` and 6.7:1 on `--surface`.
+     Kept hue-distinct from the rust accent (golden vs oxide). */
+  --amber: #7a5400;
+  --amber-soft: rgba(122, 84, 0, 0.14);
+  --warn-line: rgba(122, 84, 0, 0.4);
   --warn-ink: #6c4a04;
   --red: #b3261e;
   --red-soft: rgba(179, 38, 30, 0.1);
@@ -135,11 +145,11 @@
   --danger-rule: rgba(179, 38, 30, 0.55);
   --danger-glow: rgba(179, 38, 30, 0.35);
   --on-danger: #fff5f5;
-  --ok-ink: #0d5c50;
-  --ok-ink-dim: rgba(13, 92, 80, 0.75);
+  --ok-ink: #7c3416;
+  --ok-ink-dim: rgba(124, 52, 22, 0.75);
   --err-ink: #8f1d1d;
   --err-ink-dim: rgba(143, 29, 29, 0.75);
-  --diff-add-ink: #0a6b5c;
+  --diff-add-ink: #8a3a14;
   --diff-del-ink: #a02525;
   --blue: #1d5fbf;
   --blue-soft: rgba(29, 95, 191, 0.12);
@@ -148,9 +158,9 @@
   --violet: #6d3fbe;
   --violet-soft: rgba(109, 63, 190, 0.12);
   --violet-line: rgba(109, 63, 190, 0.4);
-  --map-mt: #0c7164;
+  --map-mt: #0e6e5c;
   --map-mc: #6d3fbe;
-  --shadow-up: 0 -18px 50px rgba(15, 23, 42, 0.14);
+  --shadow-up: 0 -18px 50px rgba(36, 26, 18, 0.14);
 }
 
 * { box-sizing: border-box; }

@@ -72,9 +72,9 @@ function offlineShell() {
   return new Response(
     "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
       "<title>rustrepeater</title><style>" +
-      ":root{color-scheme:dark;--bg:#0b0f16;--text:#e6ebf5;--muted:#8a94a8}" +
+      ":root{color-scheme:dark;--bg:#16110d;--text:#f2e9df;--muted:#b6a795}" +
       "@media (prefers-color-scheme: light){" +
-      ":root{color-scheme:light;--bg:#f4f6fa;--text:#131a26;--muted:#4d5a70}}" +
+      ":root{color-scheme:light;--bg:#f5efe6;--text:#241a12;--muted:#5c5142}}" +
       "body{background:var(--bg);color:var(--text);font:16px/1.6 -apple-system,Segoe UI,Roboto,sans-serif;" +
       "display:grid;place-items:center;height:100vh;margin:0}" +
       "p{max-width:36ch;text-align:center;color:var(--muted)}b{color:var(--text)}" +

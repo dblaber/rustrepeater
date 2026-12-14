@@ -17,14 +17,14 @@
          Safari's install path reads.
 
          Two `theme-color` metas, media-tagged: the browser picks one before the
-         bundle runs, so a light machine does not paint a navy bar over a white
+         bundle runs, so a light machine does not paint a dark bar over a light
          page for one frame. `theme.ts` moves the untagged one when the operator
          overrides the OS choice (`setTheme`), because a media-tagged meta can
          never be changed by script. The dark value is also the manifest's; a
          PWA has exactly one splash colour and the light preference cannot move
          it without a second manifest. -->
-    <meta name="theme-color" content="#0B0F16" media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content="#F4F6FA" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#16110D" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#F5EFE6" media="(prefers-color-scheme: light)" />
     <meta name="application-name" content="rustrepeater" />
     <meta name="color-scheme" content="dark light" />
     <meta name="mobile-web-app-capable" content="yes" />

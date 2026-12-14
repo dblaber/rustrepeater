@@ -420,7 +420,7 @@ export function ChannelsPage() {
                 const isPending = pending?.row === key;
                 // Named on every row, not just the marked one: after a remove the
                 // egress moves, and "which row does a send use" should be readable
-                // without hunting for the one teal badge.
+                // without hunting for the one accent badge.
                 const egress = ofProtocol(rows, row.protocol).find((r) => r.is_tx_default) ?? null;
                 return (
                   <tr key={key} className={isPending ? "pending" : undefined}>
