@@ -177,6 +177,16 @@ generators were run with different arguments (the URL they were given is baked
 into `Cargo.toml`, `Cargo.lock`, the `Dockerfile` and the README). Run
 `tools/scan-clean.sh` after it, as always.
 
+**Expect `Cargo.lock` to move, and read it when it does.** The application
+generator deletes the workspace lock and runs `cargo generate-lockfile`, because a
+lock carried over from the development tree would pin the library crates by path.
+A fresh resolve therefore also re-resolves crates.io, so a regenerated tree can
+arrive with a normal dependency bump beside the intended change — one round moved
+`tracing` from 0.1.44 to 0.1.45 with no source change at all. That is not a defect
+and not a reason to hand-edit the lock back: `--locked` in the container build means
+*this lock*, whatever it says, and a version nobody read is worse than a version
+nobody bumped.
+
 Before any push, scan the tree for everything that identifies **a machine rather
 than the program**: a private key, an absolute home path, a hostname or a LAN
 address this project is deployed at, a broker URL, a credential in
@@ -464,3 +474,26 @@ still shows a green pipeline, because the pipeline runs with the owner's token.
 `--locked` is what makes the second command grade the commit the lock names rather
 than whatever the tag points at today — which is also what makes step 4's source
 statement checkable.
+
+## What the first publication measured (2026-12-14)
+
+Both repositories exist, are public, and are green on `main`. The checks that
+decided it, and what each one answered:
+
+| Check | Answer |
+| --- | --- |
+| `cargo install --git …/rustmesh --tag v0.1.0 --bin rmesh rustmesh-cli` from a clean host | **exit 0, no credential.** The tag is anonymously readable, which is the only proof that the release exists for anyone else |
+| `tools/ci.sh` in each published tree | green in both: the dashboard build, `fmt`, `clippy --all-targets -D warnings`, the workspace tests, `doc` twice |
+| the first pipeline pair | **red**, and only a runner could say so — the dev tree's `tools/ci.sh` had been green throughout. Two CI-config defects and one `rusb` panic on a host with no USB; see *rusb enumeration* in `docs/containerization.md` and the CI section above |
+| `docker build .` in a clone of the published application tree | completed, and the image's `/usr/local/bin` holds `rustrepeater` **and** `rmesh`. That is the `cargo install --git … --tag …` branch of `tools/build-bins.sh`, which a development workspace never takes |
+| `tools/scan-clean.sh` in each published tree | clean, after its self-test had been verified to fail on planted leaks |
+
+Three of the published files described a container's behaviour wrongly, and the
+build above is what caught it: a `[web] admin_password_env` naming a variable that
+is absent from the environment disables the **web listener**, it does not stop the
+run, and the healthcheck cannot see the difference. `docs/containerization.md`
+carries the measurement.
+
+**What is still not proven by any of this**: the GitHub mirror (both repositories
+are public and empty, and nothing published claims otherwise), the `arm64` image
+build in CI, and `[mqtt]` publishing from a container.
