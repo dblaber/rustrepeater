@@ -17,14 +17,18 @@
 #   * `[web] listen` must be 0.0.0.0 *inside* the container for a published port
 #     to work. A non-loopback bind with no credential is allowed and warned about —
 #     a credential over cleartext authenticates without encrypting — but the seed
-#     names `[web] admin_password_env`, and a variable that is absent from the
-#     environment is a startup error. So a container started from the seed always has
-#     a password, and it comes from the environment, never from a file in the
-#     image. That is the API's only credential: the bearer token it used to share
-#     this door with is removed, so the alternative spellings are the same password
-#     in the file — `[web] admin_password_hash` (Argon2id, what `rustrepeater passwd`
-#     and the dashboard's first-run step write) or `[web] admin_password` (cleartext,
-#     warned about). A hash in the file outranks the variable.
+#     names `[web] admin_password_env`. If that variable is absent the daemon does
+#     NOT exit: it prints `web API disabled: …is not in the environment`, keeps
+#     scanning, and stays `healthy`, because the healthcheck below reads the
+#     companion socket and no HTTP route a probe can use is outside the credential
+#     gate. Measured 2026-12-14: `healthy` for minutes while the published port
+#     reset every connection. So a missing variable costs you the dashboard, loudly
+#     in the log and nowhere else. That is the API's only credential: the bearer
+#     token it used to share this door with is removed, so the alternative spellings
+#     are the same password in the file — `[web] admin_password_hash` (Argon2id, what
+#     `rustrepeater passwd` and the dashboard's first-run step write) or
+#     `[web] admin_password` (cleartext, warned about). A hash in the file outranks
+#     the variable.
 #   * Both profiles publish the dashboard on the host's loopback at 127.0.0.1:8081
 #     by default. 8080 is what the daemon listens on *inside* the container, and
 #     it is a common port on a host that already runs other things — this repo's
@@ -136,7 +140,8 @@ services:
       #
       # Required in substance, passed through in spelling. `[web] admin_password_env =
       # "RR_ADMIN_PASSWORD"` in the seed means the daemon is the thing that refuses to
-      # run without a password, and it says so in both directions
+      # open the API without a password (the run itself continues — see the note at the
+      # top of this file), and it says so in both directions
       # (`crates/rr-daemon/src/config.rs`, `Web::resolve_admin_secret`):
       #
       #   [web] admin_password_env = "RR_ADMIN_PASSWORD" is set but RR_ADMIN_PASSWORD is not in the environment: export the admin password, or drop the key and use admin_password_hash
@@ -239,18 +244,25 @@ services:
       # at once therefore wants the same host port twice: compose does not notice
       # at model time (`docker compose --profile radio --profile sim config`
       # resolves both to 127.0.0.1:8081 — checked), so the refusal comes from
-      # dockerd when the second container is created, and the message is the usual
-      # "port is already allocated" (that half needs a daemon, so it is not
-      # verified here). Move one of them: RR_SIM_PORT=8082.
+      # dockerd when the second container is created. Measured 2026-12-14 with a
+      # sim container up and the radio profile started after it:
+      #
+      #   Error response from daemon: failed to set up container networking: driver
+      #   failed programming external connectivity on endpoint <project>-rustrepeater-1
+      #   (...): Bind for 127.0.0.1:8081 failed: port is already allocated
+      #
+      # The first container is unaffected and keeps serving. Move one of them:
+      # RR_SIM_PORT=8082.
       - "${RR_SIM_BIND:-127.0.0.1}:${RR_SIM_PORT:-8081}:8081"
     command: ["run", "/usr/share/rustrepeater/config.sim.toml"]
     environment:
       # The sim profile has a fallback password so `--profile sim up` works out of
       # the box, and it is published on the host loopback only. The sim seed names
       # `[web] admin_password_env = "RR_ADMIN_PASSWORD"`, so without a value here the
-      # lab run refuses to start. Override it if you point RR_SIM_BIND anywhere else:
-      # this value is public in this file, and it is a credential — it guards the
-      # dashboard, it does not encrypt it.
+      # lab run comes up with no dashboard at all (the log says `web API disabled: …`,
+      # the container still reads healthy). Override it if you point RR_SIM_BIND
+      # anywhere else: this value is public in this file, and it is a credential — it
+      # guards the dashboard, it does not encrypt it.
       RR_ADMIN_PASSWORD: ${RR_ADMIN_PASSWORD:-sim-dev-password-not-a-secret}
       # Deliberately NO RR_MQTT_PASSWORD here, and the sim seed ships `[mqtt]
       # enabled = false`: a lab run on a laptop must not put frames on the shared

@@ -332,7 +332,16 @@ docker daemon** — and `docs/containerization.md` said so instead of implying
 otherwise. Both build paths are measured now (2026-12-14): the development
 workspace's `cargo build` branch, and the published tree's `cargo install --git …
 --tag …` branch, built from a clone of the published repository into an image whose
-`/usr/local/bin` holds `rustrepeater` and `rmesh`.
+`/usr/local/bin` holds `rustrepeater` and `rmesh`. That run also corrected a claim
+six shipped files were making: an `[web] admin_password_env` naming a variable that is
+**not in the environment** is a refusal whose scope is the *listener*, not the daemon —
+`web::start` fails, the log prints `web API disabled: …`, the radio keeps scanning, and
+the container reads `healthy` for minutes because the healthcheck deliberately probes
+the companion socket, with the published port answering `Connection reset by peer`. A
+`[web]` table that names **no** credential is the opposite case: the API opens to
+anyone who can route to it. The healthcheck cannot tell those apart, so the log line is
+the only tell, and `--profile radio` with no variable is a dashboard-less container,
+not a refused one.
 (5) The one thing a bus publisher cannot leave to chance is **the order of its own
 exit**: `mqtt::start` hands back a `Publisher`, and the scan loop's last act — after
 the final `flush_state` — is `publisher.finish(GOODBYE_GRACE)` (2800 ms), which waits
@@ -742,7 +751,7 @@ curl -s localhost:8080/api/status | jq '.data | {now, identity}'   # who this ra
 curl -s -X POST localhost:8080/api/config/adverts -H 'content-type: application/json' -d '{"action":"disable"}'   # writes enabled=false, answers restart_required (refused if path_hash = "auto")
 curl -s -X POST localhost:8080/api/config/nodeinfo -H 'content-type: application/json' -d '{"action":"set","long_name":"bench","short_name":"BCH","interval_s":43200}'   # 43200 = the default for all three broadcast tables (12 h)
 docker compose --profile sim up --build      # lab profile: no device access, web on 127.0.0.1:8081
-docker compose --profile radio up --build    # the real radio: needs ./config/config.toml + RR_ADMIN_PASSWORD (the seed names it as [web] admin_password_env; unset = the daemon refuses to start)
+docker compose --profile radio up --build    # the real radio: needs ./config/config.toml + RR_ADMIN_PASSWORD (the seed names it as [web] admin_password_env; unset = the run continues with the web API switched off and `web API disabled:` in the log, while the healthcheck still reads healthy because it probes the companion socket)
 mosquitto_sub -h 127.0.0.1 -p 1883 -v -t '#'   # both trees: msh/… and rustrepeater/meshcore/…
                        # (1883 is the MQTT default; this bench has no broker there —
                        #  the captures were taken against `mosquitto -p 18841 -v`)
