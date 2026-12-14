@@ -29,6 +29,10 @@ import tomllib
 
 from puburl import LIBS_MIRROR, LIBS_TAG, LIBS_URL
 
+# How far into a file the token scan reads: far above every source file here, and
+# a file past it is named on the way out rather than passed over silently.
+VOCAB_SCAN_CAP = 2_000_000
+
 # The published URL comes from `tools/puburl.py`, shared with the application
 # generator: the same value ends up in this tree's Cargo.toml `repository`, in its
 # README's install lines, and in the *other* tree's `[workspace.dependencies]`.
@@ -175,11 +179,23 @@ def main() -> int:
     (dest / "Cargo.lock").unlink(missing_ok=True)
 
     # Only this generator's own vocabulary, not any `{{`: the tree ships Rust and
-    # TSX where doubled braces are ordinary characters.
-    stray = [str(p.relative_to(dest)) for p in dest.rglob("*")
-             if p.is_file()
-             and any(v in p.read_text(errors="ignore")[:200_000] for v in vocab)]
+    # TSX where doubled braces are ordinary characters. `target/` is excluded
+    # because the test run below has just filled it with a dependency tree, and a
+    # file over the cap is named rather than skipped without saying so.
+    stray, skipped = [], []
+    for p in sorted(dest.rglob("*")):
+        rel = str(p.relative_to(dest))
+        if not p.is_file() or rel.startswith(("target/", ".")):
+            continue
+        text = p.read_text(errors="ignore")
+        if len(text) > VOCAB_SCAN_CAP:
+            skipped.append(rel)
+            text = text[:VOCAB_SCAN_CAP]
+        if any(v in text for v in vocab):
+            stray.append(rel)
     assert not stray, f"unsubstituted {list(vocab)} in {stray}"
+    if skipped:
+        print(f"NOTE: token scan read only the first {VOCAB_SCAN_CAP} bytes of {skipped}")
 
     if not args.repository:
         print(f"NOTE: --repository is empty, so Cargo.toml declares no URL and the\n"

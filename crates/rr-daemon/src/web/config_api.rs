@@ -1368,7 +1368,7 @@ secret_b64 = "AAAAAAAAAAAAAAAAAAAAAA=="
 [mc_advertise]
 enabled = true
 name = "bench"
-key = "/home/op/.config/rustrepeater/mc-identity.key"
+key = "/var/lib/rustrepeater/mc-identity.key"
 
 [mqtt]
 url = "mqtt://broker:1883"
@@ -1412,7 +1412,7 @@ password_env = "RR_MQTT_PW"
         // A key *path* is not a secret: hiding it makes the config unusable.
         assert_eq!(
             json["mc_advertise"]["key"],
-            "/home/op/.config/rustrepeater/mc-identity.key"
+            "/var/lib/rustrepeater/mc-identity.key"
         );
         assert_eq!(json["channel"]["name"], "dmb", "names stay");
         assert!(
@@ -1617,7 +1617,7 @@ password_env = "RR_MQTT_PW"
             .any(|c| c["protocol"] == "meshcore"));
         assert_eq!(
             v["mc_advertise"]["key"],
-            "/home/op/.config/rustrepeater/mc-identity.key"
+            "/var/lib/rustrepeater/mc-identity.key"
         );
         assert_eq!(v["web_listen"], Value::Null);
         assert_eq!(v["authenticated"], false);

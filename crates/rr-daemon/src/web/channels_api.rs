@@ -2439,7 +2439,7 @@ psk_files = ["/etc/psk_a", "/etc/psk_b"]
 inner = { apikey = "abc123", label = "harmless" }
 
 [mc_advertise]
-key = "/home/op/.config/rustrepeater/mc-identity.key"
+key = "/var/lib/rustrepeater/mc-identity.key"
 "#;
         let secrets = secrets_in(text, text);
         let out = scrub(text, &secrets);
@@ -2456,7 +2456,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
         // What is not a secret stays, so the text is still readable as a config:
         // `key` is a path, `label` never matched a hint, and a value under a
         // non-secret key is a filename, not a key.
-        assert!(out.contains("/home/op/.config/rustrepeater/mc-identity.key"));
+        assert!(out.contains("/var/lib/rustrepeater/mc-identity.key"));
         assert!(out.contains("label = \"harmless\""));
         assert!(out.contains("name = \"dmb\""));
         assert!(out.contains(&format!("psk_b64 = \"{REDACTED}\"")));

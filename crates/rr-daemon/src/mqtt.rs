@@ -2703,7 +2703,7 @@ cr = 5
             channel: Some("dmb".into()),
             channel_hash: Some(0x78),
             role: Some(3),
-            key: Some("/home/op/.config/rustrepeater/mt-identity.key".into()),
+            key: Some("/var/lib/rustrepeater/mt-identity.key".into()),
             public_key: Some("aa55…".into()),
             id: None,
             kind: None,

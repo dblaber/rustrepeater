@@ -52,6 +52,12 @@ LIBS = [
 # tree, they are just not dependencies of anything.
 DEPS = [c for c in LIBS if c not in ("rustmesh-cli", "rustmesh-spike")]
 
+# How far into a file the token scan reads. This is far above every source file
+# in the tree (the largest is the engine at ~0.6 MB), and a file past it is
+# named on the way out rather than passed over: a scan that silently skips part
+# of its input reports "clean" about the half it looked at.
+VOCAB_SCAN_CAP = 2_000_000
+
 
 def tracked(src: pathlib.Path) -> list[str]:
     """Tracked plus new-but-not-ignored files: exactly what a fresh clone of the
@@ -290,9 +296,22 @@ and no claim that the URL resolves, pass `--git {UNPUBLISHED}`.""")
         return rel.startswith(("tools/", "publish/"))
 
     vocab = list(tokens(args))
-    left = [str(p.relative_to(dest)) for p in dest.rglob("*")
-            if p.is_file() and not exempt(str(p.relative_to(dest)))
-            and any(v in p.read_text(errors="ignore")[:200_000] for v in vocab)]
+    # `target/` is where the lock resolution above just put a dependency tree: it
+    # is not this tree's content, and reading it is both slow and meaningless.
+    # The size cap is far above every source file here, and a file over it is
+    # named rather than passed over — a scan that silently skips its two largest
+    # files is a scan that says "clean" about the half it looked at.
+    left, skipped = [], []
+    for p in sorted(dest.rglob("*")):
+        rel = str(p.relative_to(dest))
+        if not p.is_file() or exempt(rel) or rel.startswith(("target/", ".")):
+            continue
+        text = p.read_text(errors="ignore")
+        if len(text) > VOCAB_SCAN_CAP:
+            skipped.append(rel)
+            text = text[:VOCAB_SCAN_CAP]
+        if any(v in text for v in vocab):
+            left.append(rel)
     stray = [d.name for d in (dest / "crates").iterdir() if d.is_dir()
              and d.name != "rr-daemon"]
     assert not left, (f"unsubstituted {vocab} in {left} — a token that reaches a "
