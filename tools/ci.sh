@@ -50,6 +50,25 @@ fi
 say "cargo fmt --all --check"
 cargo fmt --all --check
 
+# The leak scan's self-test, and only that. The scans themselves are a gate on
+# publication, run on a tree whose dependency URLs are the real ones: a tree
+# generated for grading carries a local `file://` URL in its manifest, Dockerfile,
+# README and lock file, so it fails those scans by construction, and this script runs
+# in that tree to prove it builds. See the header of scan-clean.sh.
+#
+# What does belong here is the proof that the scan can fail. It depends on no tree
+# content, and it is the half that would otherwise rot in silence: a scan whose file
+# list comes out empty prints `ok:` forever.
+if ! command -v sh >/dev/null 2>&1 || [ ! -f tools/scan-clean.sh ]; then
+    echo "FAIL: tools/scan-clean.sh is missing, so this tree's CI would skip the" >&2
+    echo "      check that its own published documentation tells a reader to run." >&2
+    echo "      `tools/make-libs-tree.py` copies it; a hand-assembled tree that" >&2
+    echo "      dropped it is a tree that stopped being checked." >&2
+    exit 1
+fi
+say "sh tools/scan-clean.sh --self-test"
+sh tools/scan-clean.sh --self-test
+
 say "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 

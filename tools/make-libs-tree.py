@@ -165,10 +165,14 @@ def main() -> int:
 
     # The CI step list. Both published trees run `sh tools/ci.sh`, so the script
     # has to be in them; without it, the shipped pipelines would call a file that
-    # is not in the repository they describe.
+    # is not in the repository they describe. `scan-clean.sh` travels with it for the
+    # same reason — `ci.sh` calls its self-test — and the self-test is the half that
+    # needs no tree content, so it runs here too, where there is no publishing.md to
+    # check and it says so rather than pretending to have checked it.
     (dest / "tools").mkdir(exist_ok=True)
-    shutil.copy2(src / "tools" / "ci.sh", dest / "tools" / "ci.sh")
-    os.chmod(dest / "tools" / "ci.sh", 0o755)
+    for script in ("ci.sh", "scan-clean.sh"):
+        shutil.copy2(src / "tools" / script, dest / "tools" / script)
+        os.chmod(dest / "tools" / script, 0o755)
 
     (dest / "Cargo.toml").write_text(cargo_toml(src, args.repository or None))
     # The source checkout's lock describes the whole workspace, libraries and daemon

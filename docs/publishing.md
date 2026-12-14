@@ -112,9 +112,7 @@ the library crates into the application repository. That happened once.
 Before any push, scan the tree for everything that identifies **a machine rather
 than the program**: a private key, an absolute home path, a hostname or a LAN
 address this project is deployed at, a broker URL, a credential in
-`NAME=value` form, a username that is a person's. Write the pattern list for your
-own host rather than copying one from a document — a committed pattern list
-announces exactly the things worth grepping for:
+`NAME=value` form, a username that is a person's.
 
 ```sh
 git grep -nI -e '[B]EGIN .*PRIVATE KEY' -e '[/]home/' -- .
@@ -126,6 +124,26 @@ contain it, so a scan of a published tree needs no exception list for its own
 documentation — and no literal copy of either pattern survives here either, so the
 plainer spelling comes back clean too. Anything the scan does report is a machine
 leaking into the program.
+
+Those are the **classes**, and they are worth shipping: `tools/scan-clean.sh`
+collects them (a key block or home path; a rendered local dependency URL; a
+private-range address) into three checks that print one line each and exit nonzero
+on a hit, so whatever publishes a tree runs them as one step rather than three.
+What it does *not* contain is any specific host, because a committed list of one
+person's hostnames announces exactly what should not be in the tree. Two things
+about how it runs:
+
+* It is a gate on **publication**, not a CI step. A tree generated for grading
+  carries a local `file://` dependency URL in its manifest, `Dockerfile`, README
+  and lock file, so it fails the second check by construction — and `tools/ci.sh`
+  has to pass in exactly that tree to prove it builds. A check that is red on every
+  tree the generator produces is a check that gets commented out.
+* What CI does run is `tools/scan-clean.sh --self-test`, which needs no tree
+  content: it plants each leak on its own and requires the matching check to be the
+  only one that fires, then requires the two shipped files that *describe* these
+  patterns (this page and the script's own fixtures) to pass them. That is the half
+  that has actually broken, and the half that rots silently otherwise: a scan whose
+  file list comes out empty prints `ok:` forever.
 
 Credential-shaped lines are the exception, because they are also *documentation*:
 
@@ -156,7 +174,9 @@ rather than left to taste.
 ## Checking a generated tree before you push it
 
 The generators substitute URLs into prose, and prose is where a wrong URL survives
-a compile. Three commands, then three things to look at:
+a compile. Three commands, then three things to look at — the third of which is
+the second check of `tools/scan-clean.sh`, spelled out here because reading its
+output is a human act even though running it is not:
 
 ```sh
 grep -rn "cargo install --git" README.md docs/            # both trees
