@@ -3290,7 +3290,13 @@ built around, in one line each:
   `docs/containerization.md`. **The image is built and running** (2026-12-11 on):
   `docker build --platform linux/arm64` on this host (qemu-aarch64 in `binfmt_misc`;
   note `docker buildx build` fails here — it tries to pull a builder image and Docker
-  Hub answers `toomanyrequests`), loaded on `fadeface`, where the container is
+  Hub answers `toomanyrequests`). **The binfmt handlers do not survive a host reboot**
+  (2026-12-14: `ls /proc/sys/fs/binfmt_misc/` was empty and every arm64 `RUN` died with
+  `exec /bin/sh: exec format error` — while earlier layers stayed CACHED, which looks
+  like a Dockerfile problem and is not); re-register first with
+  `docker run --privileged --rm tonistiigi/binfmt --install arm64` (the image is local)
+  and smoke-test with `docker run --rm --platform linux/arm64 debian:bookworm-slim uname -m`
+  before building. Loaded on `fadeface`, where the container is
   `healthy` on `0.0.0.0:8081→8080` with the config mounted from
   `/root/Projects/rustrepeater/config` and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
