@@ -220,6 +220,34 @@ it has been deleted on the other is a claim about a check nobody runs.
 `tools/ci.sh` is what the development workspace runs too, so CI is not a third
 definition of "green".
 
+## Creating the two target repositories
+
+Both projects have to be **empty**. Not "empty apart from a README": these trees
+ship exactly one commit and no merge, so any existing commit on the default branch
+makes the push a non-fast-forward, and the default branch protection refuses the
+force-push that would answer it.
+
+That is easy to trip over because a hosting provider will create the commit for
+you. GitLab does it twice over: ticking *Initialize repository with a README*
+creates one, and accepting the *Set up CI/CD* or Secure suggestions afterwards
+adds another one or two on top. Create the project with nothing ticked and decline
+the post-creation suggestions; a generated tree already ships its own
+`.github/workflows/ci.yml`, and a `.gitlab-ci.yml` nobody wrote would be a second
+definition of green in a tree whose contents are supposed to be exactly what its
+generator wrote.
+
+If a project already has commits, delete it and create it again. Deleting the
+branch is not available while it is the default branch, and rebasing a one-commit
+tree onto somebody's initializer commit would publish a history that is not the
+one described here.
+
+Push over whichever protocol the host has a credential for. The tree's own content
+always says **HTTPS** — that is the URL a reader clones and the one `cargo` fetches
+the dependency with, without a credential — while the push can go over SSH, which
+authenticates the person instead of putting a token in a URL or a process's
+arguments. The two are not interchangeable and are not meant to be: only the push
+changes.
+
 ## The two credentials, because they are not the same one
 
 Pushing to the primary and mirroring out of it are two authorizations, and
@@ -228,7 +256,7 @@ is a red row with nothing to read:
 
 | What it authorizes | Where it is used | Scopes |
 |---|---|---|
-| `git push` of these two repositories | GitLab, over HTTPS | a project or personal access token with `write_repository` |
+| `git push` of these two repositories | GitLab, over SSH or HTTPS | an SSH key, or a project or personal access token with `write_repository` |
 | GitLab's mirror push | GitHub, as the mirror's stored credential | a classic PAT with `repo` **and** `workflow` |
 
 The second row's `workflow` scope is the one people get wrong, and it is the

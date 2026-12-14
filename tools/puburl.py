@@ -33,3 +33,30 @@ APP_MIRROR = f"https://github.com/{GITHUB_USER}/rustrepeater"
 #: Nothing resolves it, so a generator run that still holds it cannot produce a
 #: lock or claim a `repository` field — which is the point.
 UNPUBLISHED = "https://gitlab.com/OWNER/rustmesh"
+
+
+def ssh_for(url: str) -> str:
+    """The same repository as an SSH remote, for pushing.
+
+    A published tree always names its repository in **HTTPS**, because that is the
+    link a reader clicks and the URL `cargo` fetches with no credential. A push is
+    a different act, by a person who has a key, and SSH says who they are without
+    a token in a process's arguments or a URL. So this is not a choice between two
+    equivalent spellings: the trees keep HTTPS and only the pusher uses this.
+
+    Returns the input unchanged when it is not an `http(s)` URL, so a harness
+    pointing at a local `file://` or an odd host cannot be silently rewritten.
+    """
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme not in ("http", "https"):
+        return url
+    host, slash, path = rest.partition("/")
+    if not slash or not path:
+        return url
+    return f"git@{host}:{path}"
+
+
+#: Where the pusher sends each tree. Same repositories as above, by a protocol
+#: that authenticates the person rather than carrying a secret in argv.
+LIBS_PUSH = ssh_for(LIBS_URL) + ".git"
+APP_PUSH = ssh_for(APP_URL) + ".git"
