@@ -1,5 +1,5 @@
 > **This tree is the application half.** The `rustmesh-*` crates this
-> file names are a separate repository (https://gitlab.com/dblaber/rustmesh.git at `v0.1.0`),
+> file names are a separate repository (https://gitlab.com/dblaber/rustmesh at `v0.1.0`),
 > so paths like `crates/rustmesh-meshcore/src/` are not here: read them
 > as that repository's files. Everything under `crates/rr-daemon/`,
 > `ui/`, `docs/`, `container/` and `tools/` is this tree.
@@ -3124,6 +3124,26 @@ built around, in one line each:
   never a dot; `pos_via` says which airframe carried it and `pos_packet` is the
   cursor of that frame. A position belongs to the node, not to a relay row: the
   candidate table says so in words instead of leaving a blank that reads as a gap.
+
+**`rusb::devices()` panics on a host with no USB access, and `rmesh devices` in a
+container died of it (2026-12-14).** libusb's global context is initialised on the
+first call and rusb **panics** when that fails — `Can't init Global usb context`,
+then `Once instance has previously been poisoned` for every later call in the same
+process. A container that was not granted `/dev/bus/usb` is that host, so this was
+not only three `rustmesh-ch341` tests failing on a CI runner (they claimed to be
+"hardware-free" and were machine-free instead): it was the tool and any
+device-detecting code path in a container taking the process down instead of
+printing a line. `enumerate::usb_devices()` is now the only thing that asks
+libusb for the list — it checks `/dev/bus/usb` first (the container case, so the
+common answer is a quiet `Error::Unavailable` naming the remedy rather than a
+panic on stderr) and runs the call inside `catch_unwind` for the sandbox that has
+the path and still refuses libusb. The rule for tests: matching on
+`Error::Unavailable` is the honest skip predicate, because a libusb failure that
+is *not* "no USB here" must still fail them, and a permanently red runner is how
+a check gets commented out. Graded both ways: 11 `rustmesh-ch341` tests pass on
+this host, and inside `rust:1.99.1-bookworm` the same 11 pass with three printed
+`SKIP … no USB access …` lines (verified with `--nocapture`, and that `/dev/bus/usb`
+is genuinely absent there).
 
 ## Code map
 

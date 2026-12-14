@@ -109,6 +109,29 @@ Do **not** build it by checking a tree out and amending: a checkout cannot
 un-delete a file that the branch removed, so the amended commit silently carries
 the library crates into the application repository. That happened once.
 
+### When the first commit turns out to be wrong
+
+The first published pair was wrong in three ways that only a real CI runner
+finds — a job-level `name:` outside a `parallel:matrix`, `rustfmt` and `clippy`
+absent from the `rust` image, and a library that panics where there is no USB
+access — and `main` on gitlab.com is protected against force-pushing, which a
+maintainer cannot lift for its own branch over SSH. So the corrections landed as
+a **second commit** on `main` rather than a rewritten initial commit.
+
+Two things follow from that choice, and both are worth knowing before you repeat
+it:
+
+- **A tag is not a branch.** `v0.1.0` moved to the corrected tree because tags
+  are unprotected, so the release is the green tree while `main` carries the
+  history of how it got there. The application repository pins the tag, so what
+  it builds is the corrected tree either way — but a lock file pins the tag's
+  *commit*, so moving a tag means **regenerating** the application tree against
+  the moved tag before publishing it.
+- **If a single-commit history is the requirement, say so before the first
+  push.** The alternatives after the fact are Settings → Repository → Branch
+  protection → *Allowed to force push*, or delete the project and recreate it
+  empty. Both need the web UI; neither is available to a push.
+
 Before any push, scan the tree for everything that identifies **a machine rather
 than the program**: a private key, an absolute home path, a hostname or a LAN
 address this project is deployed at, a broker URL, a credential in
@@ -220,12 +243,41 @@ it has been deleted on the other is a claim about a check nobody runs.
 `tools/ci.sh` is what the development workspace runs too, so CI is not a third
 definition of "green".
 
+**The toolchain is pinned, and the components are installed by the job.** Both
+definitions name one patch release (currently 1.99.1 — the version the checkout
+is graded with) rather than "latest stable", because `cargo fmt --all --check`
+and clippy with `-D warnings` grade the tree with whatever rustfmt and clippy
+happen to be present: an unpinned tag can redden a tree that has not changed, on
+the day upstream ships. And the official `rust` image did **not** carry them —
+the first push failed with `'rustfmt' is not installed for the toolchain
+'1.100.1'`, at 1.99.1 too — so `rustup component add clippy rustfmt` is part of
+the library job, and the daemon job's `rustup-init` line passes
+`--default-toolchain` (`--toolchain` is `rustup toolchain install`'s flag, and
+rustup-init answers "unexpected argument"). `tools/ci.sh` prints rustc, cargo,
+rustfmt and clippy as its first step for the same reason: a failure that is not
+about this tree reads exactly like one that is.
+
+**Reading a failed run without a token.** The API's `/jobs/:id/trace` answers 401
+anonymously, but on a public project the artifact does not:
+
+```sh
+curl -sL "https://gitlab.com/<owner>/<repo>/-/jobs/<id>/artifacts/download?file_type=trace"
+```
+
+Job and pipeline *metadata* is public too (`/api/v4/projects/:id/pipelines/:iid/jobs`,
+which also carries `failure_reason`). Artifact downloads are rate-limited per IP,
+so ask once and cache the file: a second request within a minute or two answers
+404 or `Rate limit exceeded`, which reads like the artifact having disappeared.
+
 ## Creating the two target repositories
 
 Both projects have to be **empty**. Not "empty apart from a README": these trees
 ship exactly one commit and no merge, so any existing commit on the default branch
 makes the push a non-fast-forward, and the default branch protection refuses the
-force-push that would answer it.
+force-push that would answer it. (A project may of course gain commits later — see
+*When the first commit turns out to be wrong*. The point here is narrower: a target
+created *with* an initializer commit cannot be replaced by the generated tree at
+all without lifting that protection.)
 
 That is easy to trip over because a hosting provider will create the commit for
 you. GitLab does it twice over: ticking *Initialize repository with a README*

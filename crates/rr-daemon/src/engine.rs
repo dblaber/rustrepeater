@@ -10330,6 +10330,12 @@ rx_timeout_s = 10
         // count steps over between polls.
         let graded = until_ms(
             || {
+                // Re-assert the carrier on every poll (fact 25's re-offer rule).
+                // `open` registers the node before the daemon's bring-up reset
+                // runs, so a hook set once could land in front of that reset;
+                // the air is what the hook models, so the sim no longer drops it
+                // on a reset, and this loop keeps the test independent of that.
+                air.set_channel_busy(0, true);
                 view.condition_view(COND_WINDOW_S)
                     .slots
                     .iter()
@@ -11313,6 +11319,8 @@ decode_ms = 200
         assert!(
             until_ms(
                 || {
+                    // Re-offered every poll — see the CAD false-alarm test for why.
+                    air.set_channel_busy(0, true);
                     let k = kinds(906_875_000);
                     k.contains(&"meshtastic".to_string())
                         && k.contains(&"meshcore".to_string())

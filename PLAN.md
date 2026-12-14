@@ -1,5 +1,5 @@
 > **This tree is the application half.** The `rustmesh-*` crates this
-> file names are a separate repository (https://gitlab.com/dblaber/rustmesh.git at `v0.1.0`),
+> file names are a separate repository (https://gitlab.com/dblaber/rustmesh at `v0.1.0`),
 > so paths like `crates/rustmesh-meshcore/src/` are not here: read them
 > as that repository's files. Everything under `crates/rr-daemon/`,
 > `ui/`, `docs/`, `container/` and `tools/` is this tree.

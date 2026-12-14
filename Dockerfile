@@ -62,7 +62,7 @@ WORKDIR /src
 # the root Cargo.toml resolves the `rustmesh-*` crates from, and `rmesh` is
 # installed from there — see tools/build-bins.sh for why `cargo build -p` cannot
 # reach a dependency's binary. Passing them on the command line overrides.
-ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh.git
+ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
 ARG LIBS_TAG=v0.1.0
 ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG}
 

@@ -2,11 +2,11 @@
 # GitHub, where `.github/workflows/ci.yml` runs the same source checks plus the
 # container build — both call `tools/ci.sh`, so the step list exists in one file.
 #
-# Grading note, said plainly: no GitLab runner was available where this was
-# written, so what is *known* to pass is `sh tools/ci.sh` on a developer
-# checkout, which is the one command the job below runs. The image, the rustup
-# bootstrap and the cache configuration are the parts that have not been
-# exercised.
+# Grading note, said plainly: `sh tools/ci.sh` on a developer checkout is what
+# is *known* to pass, and it is the one command the job below runs. The first
+# push of this file produced a pipeline with no jobs at all: GitLab rejected the
+# config because a job-level `name:` key is valid only inside `parallel:matrix`.
+# The image choice and the rustup bootstrap below are still unexercised.
 
 default:
   interruptible: true
@@ -17,7 +17,6 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 daemon:
-  name: dashboard · fmt · clippy · test · doc
   # The node image rather than the rust one, because the dashboard has to be
   # built *before* `cargo test`: crates/rr-daemon/build.rs embeds `ui/dist` into
   # the binary and the tests that grade that bundle — the install document and
@@ -41,8 +40,18 @@ daemon:
       - ui/node_modules/
   before_script:
     # node:22-bookworm carries git, curl and npm but no Rust toolchain.
+    # The same patch release the library job and the development checkout use:
+    # `fmt --check` and `-D warnings` are properties of a toolchain version, so
+    # tracking "latest stable" here would let an upstream release redden a tree
+    # that had not changed. rustup-init's flag is `--default-toolchain`;
+    # `--toolchain` belongs to `rustup toolchain install` and rustup-init answers
+    # "unexpected argument", which is what this job's first run died on. It also
+    # makes that version the default, so no `rustup default` follows: rustup is
+    # not even on PATH until the line below sources the env this same install
+    # wrote.
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
-        | sh -s -- -y --profile minimal --component clippy --component rustfmt
+        | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+          --component clippy --component rustfmt
     - . "$CARGO_HOME/env"
     - rustc --version && cargo --version && npm --version
   script:
