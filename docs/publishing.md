@@ -231,10 +231,11 @@ That is easy to trip over because a hosting provider will create the commit for
 you. GitLab does it twice over: ticking *Initialize repository with a README*
 creates one, and accepting the *Set up CI/CD* or Secure suggestions afterwards
 adds another one or two on top. Create the project with nothing ticked and decline
-the post-creation suggestions; a generated tree already ships its own
-`.github/workflows/ci.yml`, and a `.gitlab-ci.yml` nobody wrote would be a second
-definition of green in a tree whose contents are supposed to be exactly what its
-generator wrote.
+the post-creation suggestions. Both trees already ship their own CI — a
+`.gitlab-ci.yml` for the primary and `.github/workflows/ci.yml` for the mirror,
+each a thin caller of `tools/ci.sh` — so a template's version would be a second,
+different definition of green in a tree whose contents are meant to be exactly
+what its generator wrote.
 
 If a project already has commits, delete it and create it again. Deleting the
 branch is not available while it is the default branch, and rebasing a one-commit
