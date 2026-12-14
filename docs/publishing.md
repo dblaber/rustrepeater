@@ -242,6 +242,14 @@ branch is not available while it is the default branch, and rebasing a one-commi
 tree onto somebody's initializer commit would publish a history that is not the
 one described here.
 
+The deletion is two clicks, and one click is not enough: **Actions → Delete** puts
+the project in a *pending deletion* state (30 days on the public host) and a
+pending project still holds its path, so the name cannot be reused yet.
+**Actions → Delete permanently** finishes it, and then the name is free. If that
+second action is not offered, rename the repository instead — Settings → General →
+Advanced → **Change path** — which releases the path immediately and leaves the
+unwanted project under a name you can delete later.
+
 Push over whichever protocol the host has a credential for. The tree's own content
 always says **HTTPS** — that is the URL a reader clones and the one `cargo` fetches
 the dependency with, without a credential — while the push can go over SSH, which
