@@ -8,9 +8,10 @@ GPL-3.0-or-later.
 
 ## Where this repository lives
 
-{{SELF_URL}} is the **primary** — the URL `Cargo.toml`'s `repository` names and
-the one to file issues against. {{SELF_MIRROR}} is a read-only mirror kept for CI
-and for people who live on GitHub; a push to it is the primary's mirror job, never
+[{{SELF_URL}}]({{SELF_URL}}) is the **primary** — the URL `Cargo.toml`'s
+`repository` names and the one to file issues against.
+[{{SELF_MIRROR}}]({{SELF_MIRROR}}) is a read-only mirror kept for CI and for
+people who live on GitHub; a push to it is the primary's mirror job, never
 a place to commit. The library half it builds on is [{{LIBS_URL}}]({{LIBS_URL}}),
 pinned to `{{LIBS_TAG}}`.
 

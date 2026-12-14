@@ -38,9 +38,10 @@ rustmesh-spike    the `rspike` binary: a bring-up probe that prints [PASS]/[FAIL
 
 ## Where this repository lives
 
-{{LIBS_URL}} is the **primary**: it is what `Cargo.toml`'s `repository` names and
-what the lines above resolve from. {{SELF_MIRROR}} is a read-only mirror, kept
-for CI and for people who live on GitHub. Pin a tag, not a branch: `main` moves,
+[{{LIBS_URL}}]({{LIBS_URL}}) is the **primary**: it is what `Cargo.toml`'s
+`repository` names and what the lines above resolve from.
+[{{SELF_MIRROR}}]({{SELF_MIRROR}}) is a read-only mirror, kept for CI and for
+people who live on GitHub. Pin a tag, not a branch: `main` moves,
 and a build that tracks it will one day break on someone else's push.
 
 Issues and merge requests belong on the primary, which is where they get answered.
