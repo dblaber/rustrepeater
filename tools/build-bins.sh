@@ -46,8 +46,20 @@ LIBS_URL=https://… , the same URL the root Cargo.toml names}"
     # repository for manifests and finds two packages with binaries
     # (`rustmesh-cli`, `rustmesh-spike`), so it refuses without one. `--bin rmesh`
     # then says which of that package's binaries to install.
-    cargo install --git "$LIBS_URL" --tag "$LIBS_TAG" --locked --root "$BIN" \
+    #
+    # It installs to a staging root and the binary is moved, because `cargo
+    # install --root X` puts its output in `X/bin/` — pointing --root straight at
+    # BIN_DIR produced `$BIN_DIR/bin/rmesh` while the check below, the Dockerfile's
+    # `COPY --from=builder /artifacts/bin/rmesh`, and the build branch above all
+    # promised `$BIN_DIR/rmesh`. This script's contract is one layout for both
+    # trees; that is why the last two lines run --help on the path they name
+    # instead of trusting `test -x` (which passed on the rustrepeater copy and
+    # died on rmesh, silently, in the published tree only).
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+    cargo install --git "$LIBS_URL" --tag "$LIBS_TAG" --locked --root "$stage" \
         --bin rmesh rustmesh-cli
+    cp "$stage/bin/rmesh" "$BIN/rmesh"
 fi
 
 # Both binaries, or the build fails here rather than in someone's healthcheck:
@@ -55,6 +67,6 @@ fi
 # daemon look unhealthy forever.
 test -x "$BIN/rustrepeater"
 test -x "$BIN/rmesh"
-"$BIN/rustrepeater" --help >/dev/null
-"$BIN/rmesh" --help >/dev/null
+"$BIN/rustrepeater" --help >/dev/null || { echo "FAIL: $BIN/rustrepeater does not run" >&2; exit 1; }
+"$BIN/rmesh" --help >/dev/null || { echo "FAIL: $BIN/rmesh does not run" >&2; exit 1; }
 ls -l "$BIN"
