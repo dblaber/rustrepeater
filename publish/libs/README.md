@@ -145,6 +145,24 @@ lives.
 Nothing here claims to have been verified on hardware it has not held:
 `rustmesh-spidev` compiles and has never run on a hat.
 
+## Legal and regulatory responsibility
+
+`rmesh` transmits — `mt-send`, `mc-send` and `mc-advert` put real frames on the
+air — and what you may transmit is decided by the regulator of the country you
+operate in: which frequencies, how much power, what duty cycle, and whether you
+need a licence at all. **Following those rules is your responsibility, not this
+project's.** The presets and examples here describe the **US** band plan;
+nothing in these crates checks, caps or validates your settings against
+anyone's rules, and a frame configured on a frequency your regulator does not
+allow transmits exactly as configured.
+
+The software is provided **"as is", without any warranty** (see the licences
+below), and the authors and contributors accept **no liability** for any claim,
+damage or other liability arising from its use or the hardware it drives. A
+licence covers the code, never the air; nothing here is legal advice. To
+exercise the stack with no RF at all, `rustmesh-sim` is a simulated chip
+backend, and `rmesh mt-listen`/`mc-listen` only receive.
+
 ## Licence and provenance
 
 Dual-licensed as MIT OR Apache-2.0 — see `LICENSE-MIT` and `LICENSE-APACHE`.
