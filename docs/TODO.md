@@ -840,7 +840,7 @@ daemon did not measure stays absent (`null` + `skip_serializing_if`), never 0.
   |---|---|
   | TCP `:1883`, no bytes sent | stays open, says nothing for 6 s |
   | MQTT CONNECT on `:1883`, anonymous | **closed after our first byte, 0 bytes back** |
-  | MQTT CONNECT on `:1883`, with the operator's username and password | same — no CONNACK at all |
+  | MQTT CONNECT on `:1883`, `meshdev`/`large4cats` (firmware's own `default_mqtt_password`, `Default.h:79`) | same — no CONNACK at all |
   | HTTP `GET /` on `:1883` | same close, so it is not an HTTP port answering oddly |
   | TLS `:8883` | **TLS 1.3 handshake succeeds** — cert on the operator's own private CA — then the same close with no CONNACK |
   | TLS on `:1883` | `UNEXPECTED_EOF_WHILE_READING`: no TLS there |

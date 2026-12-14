@@ -1369,7 +1369,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
 
 [mqtt]
 url = "mqtt://broker:1883"
-username = "meshpub"
+username = "meshdev"
 password = "hunter2"
 password_env = "RR_MQTT_PW"
 "#;
@@ -1397,7 +1397,7 @@ password_env = "RR_MQTT_PW"
         // connects as, which is what `/api/status` prints as `client_id`, and it
         // is not the credential. The env-var NAME is visible for the same reason
         // fact 42 prints it — it is a name, not a value.
-        assert_eq!(json["mqtt"]["username"], "meshpub");
+        assert_eq!(json["mqtt"]["username"], "meshdev");
         assert_eq!(json["mqtt"]["password_env"], "RR_MQTT_PW");
         assert_eq!(json["mqtt"]["url"], "mqtt://broker:1883");
         assert_eq!(json["mqtt"]["password"]["redacted"], true);
@@ -1430,7 +1430,7 @@ password_env = "RR_MQTT_PW"
 [mqtt]
 enabled = true
 url = "mqtt://127.0.0.1:1883"
-username = "meshpub"
+username = "meshdev"
 password = "hunter2"
 password_env = "RR_MQTT_PW"
 "#;
@@ -1449,7 +1449,7 @@ password_env = "RR_MQTT_PW"
             json["mqtt"]["password_env"], "RR_MQTT_PW",
             "the variable's name is not the secret"
         );
-        assert_eq!(json["mqtt"]["username"], "meshpub");
+        assert_eq!(json["mqtt"]["username"], "meshdev");
         assert!(
             redacted.contains(&"mqtt.password".to_string()),
             "{redacted:?}"
@@ -2506,7 +2506,7 @@ use_aead = true
             Arc::new(crate::server::Shared::new("web", vec![])),
             &cfg,
         ));
-        let candidate = WITH_SECRETS.replace(r#"username = "meshpub""#, r#"username = "meshop""#);
+        let candidate = WITH_SECRETS.replace(r#"username = "meshdev""#, r#"username = "meshop""#);
         assert_ne!(candidate, WITH_SECRETS, "the candidate must move a key");
 
         let res = crate::web::router(api.clone())
@@ -2566,7 +2566,7 @@ use_aead = true
             Arc::new(crate::server::Shared::new("web", vec![])),
             &cfg,
         ));
-        let candidate = WITH_SECRETS.replace(r#"username = "meshpub""#, r#"username = "meshop""#);
+        let candidate = WITH_SECRETS.replace(r#"username = "meshdev""#, r#"username = "meshop""#);
 
         let res = crate::web::router(api.clone())
             .oneshot(

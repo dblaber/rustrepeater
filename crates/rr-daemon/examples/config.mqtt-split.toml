@@ -67,7 +67,7 @@ url = "mqtt://127.0.0.1:1883"
 # keepalive_s = 60
 # status_interval_s = 30
 # metrics_interval_s = 60
-# username = "meshpub"
+# username = "meshdev"
 # password = "…"            # a secret: the file tightens to 0600, never served
 # password_env = "RR_MQTT_PASSWORD"
 

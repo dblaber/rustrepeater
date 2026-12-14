@@ -120,9 +120,10 @@ enabled = false
 # key because there is nothing behind it.
 url = "tcp://mqtt.example.net:1883"
 
-# Broker user; the seed carries no password — set it on the config screen, or
-# name a variable with `password_env`.
-username = "meshpub"
+# Broker user: firmware's default MQTT user (`Default.h:78`; its default
+# password is `large4cats`). The seed carries no password — set it on the
+# config screen, or name a variable with `password_env`.
+username = "meshdev"
 
 # 0 = fire and forget, 1 = PUBACK; 2 is refused (no four-way handshake here).
 qos = 1

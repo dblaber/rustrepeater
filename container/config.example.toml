@@ -240,9 +240,11 @@ url = "tcp://mqtt.example.net:1883"
 #
 # The per-airframe slices (`[mqtt.meshtastic]`, `[mqtt.meshcore]`, each with its
 # own `[mqtt.<airframe>.air]` table carrying `topic_root` and `client_id`) are below.
-# Broker user. The seed carries no password: export the variable below, or set
-# the password on the config screen (which removes a name this host never exported).
-username = "meshpub"
+# Broker user: firmware's own default (`Default.h:78-79` — `meshdev` and the
+# password it ships by default, `large4cats`), so a stock gateway accepts
+# the pair. The seed carries no password: export the variable below, or set the
+# password on the config screen (which removes a name this host never exported).
+username = "meshdev"
 
 # Name of the environment variable that holds the password. Compose passes it
 # through from the host environment / ./.env; it is not in this file, not in the
