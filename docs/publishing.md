@@ -132,6 +132,36 @@ it:
   protection → *Allowed to force push*, or delete the project and recreate it
   empty. Both need the web UI; neither is available to a push.
 
+### The recipe for a correction after the first push
+
+A generated tree is a fresh `git init`, so it is never a descendant of what is
+already published — pushing it to a branch that exists is a non-fast-forward, and
+that is the refusal above. Build the correction on top of the published branch
+instead:
+
+```sh
+git clone "$LIBS_URL" work && cd work       # the published history is the base
+git rm -rq --cached . && find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+cp -a "$generated"/. . && git add -A
+git diff --stat HEAD | tail -1              # read this: it is the correction's size
+git commit && git push origin main          # a fast-forward: no force, no admin
+```
+
+Then, if the library half moved, move its tag and **regenerate** the application
+tree before publishing that one, because its lock names the tag's commit:
+
+```sh
+git tag -f v0.1.0 && git push -f origin v0.1.0       # tags are not protected
+python3 tools/make-app-tree.py . "$generated_app"    # lock now pins the moved tag
+```
+
+`git diff --stat HEAD` before the commit is the check that makes this safe: it is
+the whole difference between two generated trees, so it should read like the change
+that was made and nothing else — a file that moved for no reason means the
+generators were run with different arguments (the URL they were given is baked
+into `Cargo.toml`, `Cargo.lock`, the `Dockerfile` and the README). Run
+`tools/scan-clean.sh` after it, as always.
+
 Before any push, scan the tree for everything that identifies **a machine rather
 than the program**: a private key, an absolute home path, a hostname or a LAN
 address this project is deployed at, a broker URL, a credential in
