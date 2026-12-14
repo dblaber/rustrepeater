@@ -30,11 +30,13 @@ GitLab is the primary because that is where the pipeline that gates a change
 runs and where issues are answered. The GitHub copies are to receive pushes from
 the primary's mirror job and are not a place to commit; nothing resolves a
 dependency from them, because a mirror's freshness is a property of a job, not of
-a person's intent. **As of this writing the two GitHub repositories exist and are
-empty and the mirror is not configured**, so the Actions workflows in these trees
-have never run. They are written so the mirror is tested the day it is wired up;
-until then, treat a green check on `github.com` as something this project does not
-have rather than as something it promises.
+a person's intent. **As of 2026-12-14 the two GitHub repositories exist, are
+public and empty, and the mirror is not yet configured**, so the Actions workflows
+in these trees have never run. They are written so the mirror is tested the day it
+is wired up; until then, treat a green check on `github.com` as something this
+project does not have rather than as something it promises. The credential decided
+on for the mirror is GitLab's own generated SSH key, held by GitHub as a
+write deploy key — see [Mirroring GitLab → GitHub](#mirroring-gitlab--github).
 
 ## Generating a tree
 
@@ -147,11 +149,18 @@ instead:
 
 ```sh
 git clone "$LIBS_URL" work && cd work       # the published history is the base
-git rm -rq --cached . && find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-cp -a "$generated"/. . && git add -A
-git diff --stat HEAD | tail -1              # read this: it is the correction's size
-git commit && git push origin main          # a fast-forward: no force, no admin
+rsync -a --delete --exclude .git --exclude target/ \
+     "$generated"/ .                        # replace content, keep history
+git add -A
+git diff --cached --stat | tail -1          # read this: it is the correction's size
+git commit && git push "$LIBS_SSH_URL" main # a fast-forward: no force, no admin
 ```
+
+**Push by an explicit SSH URL.** An anonymous read of a public repository is over
+HTTPS, so a clone made that way has an HTTPS `origin`, and pushing to it asks for
+a username this host does not have: `could not read Username for
+'https://gitlab.com': No such device or address`. SSH authenticates without any
+stored credential, and it is the same identity the initial push used.
 
 Then, if the library half moved, move its tag and **regenerate** the application
 tree before publishing that one, because its lock names the tag's commit:
@@ -161,7 +170,7 @@ git tag -f v0.1.0 && git push -f origin v0.1.0       # tags are not protected
 python3 tools/make-app-tree.py . "$generated_app"    # lock now pins the moved tag
 ```
 
-`git diff --stat HEAD` before the commit is the check that makes this safe: it is
+`git diff --cached --stat` before the commit is the check that makes this safe: it is
 the whole difference between two generated trees, so it should read like the change
 that was made and nothing else — a file that moved for no reason means the
 generators were run with different arguments (the URL they were given is baked
