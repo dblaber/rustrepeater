@@ -45,11 +45,16 @@ python3 tools/make-app-tree.py   . /path/to/rustrepeater    [--git URL] [--tag T
 ```
 
 Both default to the URLs in `tools/puburl.py`. Each refuses to write an output
-that still contains one of the tokens it substitutes — `{{LIBS_URL}}`,
-`{{LIBS_TAG}}`, `{{SELF_URL}}`, `{{SELF_MIRROR}}`, `{{APP_URL}}` — which is the
-generator's own vocabulary, not any doubled brace: the trees ship Rust and TSX,
-and `docs/` carries Docker's `{{.Architecture}}`. The application generator also
-refuses to leave a library crate in its tree. The application generator also **resolves** the
+that still contains one of the tokens it substitutes — `LIBS_URL`, `LIBS_TAG`,
+`SELF_URL`, `SELF_MIRROR`, `APP_URL`, each written in a source file inside a pair
+of braces — which is the generator's own vocabulary, not any doubled brace: the
+trees ship Rust and TSX where doubled braces are ordinary characters. The
+application generator also refuses to leave a library crate in its tree.
+
+Say plainly why this page does not spell those tokens out: most of a published
+tree is copied **verbatim** rather than substituted, so a file that named a token
+would be published holding the placeholder, and the scan that refuses that tree is
+the reason a document about the scan names them indirectly. The application generator also **resolves** the
 dependency it just declared: it deletes the development `Cargo.lock` (which pins
 the libraries by path and has no git source at all) and runs cargo far enough to
 write a lock against the URL in its own manifest, then asserts that lock names
