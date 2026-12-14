@@ -194,6 +194,17 @@ def main() -> int:
     dest = pathlib.Path(args.dest).resolve()
     if dest == src or str(dest).startswith(str(src) + os.sep):
         sys.exit(f"{dest} is inside {src}: stage the split outside the source tree")
+    # A published tree has to contain exactly what this generator writes and nothing
+    # else, so a non-empty destination is refused rather than merged into. A leftover
+    # from an earlier run — a graded tree's stale copy of a script, a file a newer
+    # generator no longer emits — would otherwise ride into the initial commit, which
+    # is made with `git add -A`. Refused rather than deleted on purpose: the blast
+    # radius of the wrong `rm -rf` here is a home directory, and the person running
+    # this already has to decide what the destination is.
+    if dest.exists() and any(dest.iterdir()):
+        sys.exit(f"{dest} is not empty. A published tree must hold exactly what this "
+                 f"generator\nwrites, so a leftover from an earlier run cannot be "
+                 f"committed into it.\nRemove it first:  rm -rf {dest}")
     dest.mkdir(parents=True, exist_ok=True)
 
     # `publish/` is the generator's input, not the published tree's content: it
