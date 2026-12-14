@@ -35,7 +35,11 @@ pub fn discover(q: &DeviceQuery) -> Result<Vec<DeviceInfo>> {
     } else {
         rustmesh_ch341::list_devices(q.vid, q.pid)
     }
-    .map_err(|e| anyhow::anyhow!("enumerating USB: {e}"))?;
+    // The cause stays typed: `anyhow!("enumerating USB: {e}")` flattens the
+    // transport's error into a string and its class is gone (fact 48 learned
+    // that in the other direction — "no USB here" and "no adapter matched" are
+    // different answers, and a caller cannot tell them apart from prose).
+    .map_err(|e| anyhow::Error::new(e).context("enumerating USB"))?;
     Ok(list)
 }
 
@@ -180,21 +184,39 @@ pub fn probe_adapter(dev: &DeviceInfo) -> Result<ProbeReport> {
 mod tests {
     use super::*;
 
+    /// Did the host refuse USB entirely, rather than answer "nothing matched"?
+    /// A container that was not granted `/dev/bus/usb` is the first, and it is
+    /// not a fact about adapters, so a test that asks about adapters has
+    /// nothing to assert there. `discover` keeps the transport's error as a
+    /// typed cause, so this is a downcast and not a string match.
+    fn no_usb_access(e: &anyhow::Error) -> bool {
+        matches!(
+            e.downcast_ref::<rustmesh_ch341::Error>(),
+            Some(rustmesh_ch341::Error::Unavailable(_))
+        )
+    }
+
     #[test]
     fn query_defaults_to_the_bridge_this_project_drives() {
         let q = DeviceQuery::default();
         assert!(!q.all_usb);
         assert_eq!((q.vid, q.pid), (None, None));
-        // Hardware-free: whatever is plugged in, discovery must not fail.
-        let _ = discover(&q).expect("listing must work on a host with no radio");
+        // Whatever is plugged in, discovery must not fail, and an id nobody owns
+        // must match nothing. Both halves need a host that answers libusb; on
+        // one that does not, the print says which kind of skip this was.
         let with_vid = DeviceQuery {
             vid: Some(0xDEAD),
             ..Default::default()
         };
-        assert!(
-            discover(&with_vid).unwrap().is_empty(),
-            "an unknown vid matches nothing"
-        );
+        match discover(&with_vid) {
+            Ok(v) => assert!(v.is_empty(), "an unknown vid matches nothing"),
+            Err(e) if no_usb_access(&e) => {
+                eprintln!("SKIP query_defaults: {e}");
+                return;
+            }
+            Err(e) => panic!("discovery with an unknown vid failed: {e}"),
+        }
+        let _ = discover(&q).expect("listing must work on a host with no radio");
     }
 
     #[test]
