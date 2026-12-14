@@ -47,6 +47,16 @@ if [ -d ui ]; then
     fi
 fi
 
+# Which compiler this is, and whether it can do the two things the next steps
+# need. Printed first because a CI failure that is not about this tree reads
+# exactly like one that is: this script's first runner run stopped at
+# `cargo fmt --all --check` with a one-line answer, and these four lines are what
+# separate "the tree is unformatted" from "this image has no rustfmt".
+say "toolchain"
+for tool in rustc cargo rustfmt cargo-clippy; do
+    command -v "$tool" >/dev/null 2>&1 && "$tool" --version || echo "$tool: absent"
+done
+
 say "cargo fmt --all --check"
 cargo fmt --all --check
 

@@ -40,8 +40,18 @@ daemon:
       - ui/node_modules/
   before_script:
     # node:22-bookworm carries git, curl and npm but no Rust toolchain.
+    # The same patch release the library job and the development checkout use:
+    # `fmt --check` and `-D warnings` are properties of a toolchain version, so
+    # tracking "latest stable" here would let an upstream release redden a tree
+    # that had not changed. rustup-init's flag is `--default-toolchain`;
+    # `--toolchain` belongs to `rustup toolchain install` and rustup-init answers
+    # "unexpected argument", which is what this job's first run died on. It also
+    # makes that version the default, so no `rustup default` follows: rustup is
+    # not even on PATH until the line below sources the env this same install
+    # wrote.
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
-        | sh -s -- -y --profile minimal --component clippy --component rustfmt
+        | sh -s -- -y --profile minimal --default-toolchain 1.99.1
+          --component clippy --component rustfmt
     - . "$CARGO_HOME/env"
     - rustc --version && cargo --version && npm --version
   script:
