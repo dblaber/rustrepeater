@@ -538,7 +538,7 @@ fn main() {
         let p = args
             .get(i + 1)
             .cloned()
-            .unwrap_or_else(|| "/home/dmb/shim/md_tx_trace.txt".into());
+            .unwrap_or_else(|| "md_tx_trace.txt".into());
         probe_replay(&p);
         return;
     }
@@ -546,7 +546,7 @@ fn main() {
         let p = args
             .get(i + 1)
             .cloned()
-            .unwrap_or_else(|| "/home/dmb/shim/md_tx_trace.txt".into());
+            .unwrap_or_else(|| "md_rx_trace.txt".into());
         probe_rxdiff(&p);
         return;
     }
@@ -1094,11 +1094,11 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// --replay: byte-exact replay of a captured meshtasticd USB trace
-// (/home/dmb/shim/usbtrace.so format: "O ep02 len: <hex>"), with only our
-// own WriteBuf payload swapped in. Probes whether the chip works when driven
-// exactly like RadioLib (CS toggling via 0xAB UIO writes, clone-only
-// commands, RXEN-off during TX, etc). RR_PSK_HEX required.
+// --replay: byte-exact replay of a captured meshtasticd USB trace (an
+// LD_PRELOAD'd usbtrace.so log, one line per transfer: "O ep02 len: <hex>"),
+// with only our own WriteBuf payload swapped in. Probes whether the chip works
+// when driven exactly like RadioLib (CS toggling via 0xAB UIO writes,
+// clone-only commands, RXEN-off during TX, etc). RR_PSK_HEX required.
 // ---------------------------------------------------------------------------
 fn probe_replay(path: &str) {
     use rr_meshtastic::{crypto, RadioHeader, BROADCAST};

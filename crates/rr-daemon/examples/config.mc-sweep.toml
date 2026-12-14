@@ -93,15 +93,15 @@ adverts = false
 enabled = true
 name = "rustrepeater bench"
 type = "repeater"
-interval_s = 43200                  # 12 h, the default for every scheduled broadcast
+interval_s = 169200                 # 47 h, MeshCore's repeater default
 key = "~/.config/rustrepeater/mc-identity.key"
 slot = "mc-910-sf7"
 
 [state]
-path = "/home/dmb/.local/state/rustrepeater/mc-advertise.json"
+path = "~/.local/state/rustrepeater/mc-advertise.json"
 
 [capture]
-path = "/home/dmb/.local/state/rustrepeater/mc-sweep-capture.hexl"
+path = "~/.local/state/rustrepeater/mc-sweep-capture.hexl"
 
 [server]
 port = 7790

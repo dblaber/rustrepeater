@@ -94,10 +94,11 @@ enabled = true
 # Name peers show. MeshCore requires one and forbids `[] \ : , ? *`.
 name = "rustrepeater"
 
-# Seconds between adverts. 43200 = 12 h is the daemon-wide default for every
-# scheduled broadcast, and a shorter value is not better coverage — every
-# repeater on the net re-forwards each one. Minimum 60.
-interval_s = 43200
+# Seconds between flood adverts. 169200 = 47 h, the cadence MeshCore's own
+# repeater ships with and what this table arms if the key is left out. A shorter
+# value is not better coverage — every repeater on the net re-forwards each one.
+# Minimum 60.
+interval_s = 169200
 
 # The seed file, under /var/lib/rustrepeater because that is the one writable
 # volume in the container (the rootfs is read-only) and it is the volume the
@@ -143,9 +144,10 @@ enabled = false
 long_name = "rustrepeater"
 short_name = "RR"
 
-# Seconds between broadcasts. 12 h, like every other scheduled broadcast; the
-# floor is 3600 because this is the payload that makes us visible, not filler.
-interval_s = 43200
+# Seconds between signed nodeinfos. 10800 = 3 h, firmware's own default for this
+# frame (`Default.h:34`); the floor is 3600 because this is the payload that makes
+# us visible, not filler.
+interval_s = 10800
 
 # The slot to send on. Defaults to the first Meshtastic slot; named for the same
 # reason as above.
@@ -225,7 +227,7 @@ enabled = true
 # downgraded, because this build has no TLS and a quiet fallback to cleartext on
 # a remote host is worse than a refusal. There is deliberately no `tls` key to
 # turn on: there is nothing behind it.
-url = "tcp://mqtt.patinhas.da4.org:1883"
+url = "tcp://mqtt.example.net:1883"
 
 # The bus is **per airframe**: one `[mqtt]` table, two sessions, two trees.
 # Meshtastic publishes firmware's shape — the binary `ServiceEnvelope` a stock
@@ -240,7 +242,7 @@ url = "tcp://mqtt.patinhas.da4.org:1883"
 # own `[mqtt.<airframe>.air]` table carrying `topic_root` and `client_id`) are below.
 # Broker user. The seed carries no password: export the variable below, or set
 # the password on the config screen (which removes a name this host never exported).
-username = "meshdev"
+username = "meshpub"
 
 # Name of the environment variable that holds the password. Compose passes it
 # through from the host environment / ./.env; it is not in this file, not in the

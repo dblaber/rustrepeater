@@ -304,7 +304,7 @@ pub(crate) fn offer_trace(
     // `Router::handleReceived` re-derives `want_response` from the bitfield
     // (`fw:src/mesh/Router.cpp:1088`), so a node reading our answer reads a
     // request it is obliged to answer, and the exchange never terminates. The
-    // reply a working node sends — malla 4472553, captured 2026-12-09 between
+    // reply a working node sends — meshmonitor 4472553, captured 2026-12-09 between
     // two other nodes — reads `request_id: 4219615896, bitfield: 1` with neither
     // `want_response` nor `dest` set, the shape `data_reply` writes. `ok_to_mqtt`
     // false is this daemon's standing choice for what it originates, for the

@@ -138,7 +138,7 @@ pub mod meshtastic {
         // (`fw:src/modules/TraceRouteModule.cpp:735`, `fw:src/mesh/MeshModule.cpp:268`).
         // Requiring `is_broadcast()` here — which this function did until
         // 2026-12-09 — declines every private message and every traceroute on
-        // the net. The capture that found it (malla 4472551-4472553, 2026-12-09
+        // the net. The capture that found it (meshmonitor 4472551-4472553, 2026-12-09
         // 00:53:39Z) is a RR→🦊 trace whose request was re-sent by two other
         // repeaters (route `[dmbs]` then `[dmbs, csbot]`, one packet id) before
         // the target answered, so a relay that skips unicasts cannot carry a
@@ -646,7 +646,7 @@ pub mod meshtastic {
         /// request's `want_response` and `dest` and omits `request_id` is
         /// wire-indistinguishable from a *new* request, so the node that was
         /// asked answers the answer. The reference reply in that capture
-        /// (malla 4472553, from a real node) reads
+        /// (meshmonitor 4472553, from a real node) reads
         /// `request_id: 4219615896, bitfield: 1` and sets neither
         /// `want_response` nor `dest`.
         ///

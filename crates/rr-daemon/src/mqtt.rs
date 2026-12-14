@@ -898,7 +898,7 @@ impl Session {
                     // a relayed or duplicate copy of a packet we have already
                     // offered is the same MeshPacket and must not become another
                     // reception on the bus. Publishing every hearing is what made
-                    // malla show one gateway repeating one telemetry frame five
+                    // meshmonitor show one gateway repeating one telemetry frame five
                     // times. `id == 0` is not a floodable id and firmware exempts
                     // it from the history, so it is exempt here too.
                     let key = uplink_key(&row);
@@ -986,7 +986,7 @@ impl Session {
         // Firmware's RX uplink runs only for a hearing it decoded; a broadcast
         // it could not open is not uploaded, with or without `encryption` on.
         // Publishing it anyway put the on-air hash where the channel name
-        // belongs — the `0x9E` "invalid channel" malla showed.
+        // belongs — the `0x9E` "invalid channel" meshmonitor showed.
         if !row.decoded {
             return Err("not_decrypted");
         }
@@ -1195,7 +1195,7 @@ impl Session {
 /// key, our own built-in `default #1` label — it returns `None` and the hearing is
 /// skipped as `no_channel_name`, not published under `0x<hh>`. A hash identifies
 /// a channel; it is not a channel a Meshtastic client subscribes to, and putting
-/// it in the topic made malla list an "invalid channel" beside every stock gateway.
+/// it in the topic made meshmonitor list an "invalid channel" beside every stock gateway.
 fn channel_level(row: &crate::server::SnoopEntry) -> Option<String> {
     row.channel
         .as_deref()
@@ -1995,7 +1995,7 @@ cr = 5
         // encrypted variant chooses *which* payload a decoded hearing carries,
         // not whether a still-encrypted broadcast is published. Publishing it
         // anyway put the on-air hash in the channel level — the `0x9E` "invalid
-        // channel" malla listed beside every stock `LongFast`.
+        // channel" meshmonitor listed beside every stock `LongFast`.
         let deaf = snoop_row(None);
         assert_eq!(sealed.envelope_for(&deaf).err(), Some("not_decrypted"));
 
@@ -2177,7 +2177,7 @@ cr = 5
     /// One MeshPacket identity is one envelope per gateway, however many copies
     /// of it the radio heard. Firmware dedups on `(from, id)` before it decodes
     /// (`PacketHistory::wasSeenRecently`), so a relayed or duplicate copy is
-    /// never uploaded again — without this, malla showed one gateway repeating
+    /// never uploaded again — without this, meshmonitor showed one gateway repeating
     /// one telemetry frame five times under the same mesh packet id.
     #[test]
     fn a_reheard_meshtastic_packet_is_uplinked_once_per_gateway() {
@@ -2262,7 +2262,7 @@ cr = 5
 
     /// A still-encrypted broadcast is counted, never published under its header
     /// hash. Firmware uploads only a hearing it decoded (`Router.cpp:1667-1692`);
-    /// the `0x9E` channel malla showed was our publisher uploading an unopened
+    /// the `0x9E` channel meshmonitor showed was our publisher uploading an unopened
     /// frame with the hash where the channel name belongs.
     #[test]
     fn a_still_encrypted_broadcast_is_counted_not_published() {
@@ -2703,7 +2703,7 @@ cr = 5
             channel: Some("dmb".into()),
             channel_hash: Some(0x78),
             role: Some(3),
-            key: Some("/home/dmb/.config/rustrepeater/mt-identity.key".into()),
+            key: Some("/home/op/.config/rustrepeater/mt-identity.key".into()),
             public_key: Some("aa55…".into()),
             id: None,
             kind: None,

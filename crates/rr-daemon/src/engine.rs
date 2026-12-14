@@ -3920,7 +3920,7 @@ fn push_identity_with(
                 node_id: Some(ni.node_id()),
                 name: Some(long.to_string()),
                 short_name: Some(short.to_string()),
-                interval_s: entity.interval_s,
+                interval_s: entity.interval(),
                 sent: ni.sent(),
                 last_epoch: ni.last_epoch(),
                 next_epoch: Some(ni.next_epoch()),
@@ -3984,7 +3984,7 @@ fn push_identity_with(
             // MeshCore adverts have no short name: the field stays absent
             // rather than holding a truncation the protocol never sends.
             short_name: None,
-            interval_s: entity.interval_s,
+            interval_s: entity.interval(),
             sent: adv.sent(),
             last_epoch: adv.last_epoch(),
             next_epoch: Some(adv.next_epoch()),
@@ -4090,7 +4090,7 @@ fn push_identity_with(
             node_id: Some(ni.node_id()),
             name: Some(long.to_string()),
             short_name: Some(short.to_string()),
-            interval_s: entity.interval_s,
+            interval_s: entity.interval(),
             sent: ni.sent(),
             last_epoch: ni.last_epoch(),
             next_epoch: Some(ni.next_epoch()),
@@ -4112,7 +4112,7 @@ fn push_identity_with(
             node_id: Some(adv.node_id()),
             name: entity.name.clone(),
             short_name: None,
-            interval_s: entity.interval_s,
+            interval_s: entity.interval(),
             sent: adv.sent(),
             last_epoch: adv.last_epoch(),
             next_epoch: Some(adv.next_epoch()),
@@ -11866,7 +11866,7 @@ path = "{state_s}"
     /// `p->to = getFrom(&to)` — while `rebroadcast_verdict` required
     /// `is_broadcast()`. Every trace on the net was counted `skip`ped by us in
     /// both directions, however correct the rewrite was. The capture that proves
-    /// other repeaters do relay it (malla 4472551 and 4472552: one packet id,
+    /// other repeaters do relay it (meshmonitor 4472551 and 4472552: one packet id,
     /// `route` grown `[dmbs]` → `[dmbs, csbot]`, `to = 🦊` on both) is the
     /// behaviour this test grades us against.
     #[test]
@@ -12846,7 +12846,7 @@ path = "{state_s}"
         // node we answered would answer our answer. `setReplyTo` touches
         // `request_id` and nothing else in the message
         // (`fw:src/mesh/MeshModule.cpp:264-278`), and 🦊's reply in the 2026-12-09
-        // capture (malla 4472553, a trace between two other nodes) is the
+        // capture (meshmonitor 4472553, a trace between two other nodes) is the
         // reference shape: `request_id` set, `bitfield: 1`, neither
         // `want_response` nor `dest`.
         assert_eq!(

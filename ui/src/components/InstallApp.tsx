@@ -57,7 +57,7 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
   }
   // `isSecureContext` is the fact the browser's install gate is built on, and it
   // is false for every plain-`http` address except localhost — so a dashboard at
-  // `http://10.0.1.9:8099/` gets the LAN sentence, never a manual instruction
+  // `http://192.0.2.10:8099/` gets the LAN sentence, never a manual instruction
   // that would fail.
   if (manual || !window.isSecureContext) {
     return window.isSecureContext ? (

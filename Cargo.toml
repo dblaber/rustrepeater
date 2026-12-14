@@ -18,7 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://git.app.da4.org/dmb/rustrepeater.git"
+# `repository` is deliberately unset: set it when this lands somewhere public.
 
 [workspace.dependencies]
 thiserror = "2"

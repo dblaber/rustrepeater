@@ -36,7 +36,7 @@
 //!
 //! The header gives numbers, not wire types, so the *types* are cited to the
 //! `.proto` the header was generated from — the vendored copy at
-//! `/home/dmb/Projects/corruptedmesh/protobufs/meshtastic/mesh.proto`
+//! the sibling `corruptedmesh` checkout's `protobufs/meshtastic/mesh.proto`
 //! (`latitude_i` is `sfixed32` at `:27`, `longitude_i` `:32`, `altitude`
 //! `int32` `:37`, `time` `fixed32` `:45`, `Data.payload` `bytes` `:1220`,
 //! `RouteDiscovery.route` `repeated fixed32` `:1065`). The reader below does not

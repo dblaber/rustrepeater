@@ -136,7 +136,7 @@ cr = 5
 dwell_ms = 1200
 
 [capture]
-path = "/home/dmb/.local/state/rustrepeater/mc-scan-capture.hexl"
+path = "~/.local/state/rustrepeater/mc-scan-capture.hexl"
 
 [server]
 port = 7790

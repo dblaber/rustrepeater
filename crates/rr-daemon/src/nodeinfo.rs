@@ -209,7 +209,7 @@ impl NodeInfo {
         warn_about_node_id(cfg, &ident);
 
         let rest = restored.unwrap_or_default();
-        let interval = Duration::from_secs(entity.interval_s);
+        let interval = Duration::from_secs(entity.interval());
         let now_epoch = crate::state::unix_now();
         let remaining = rest.next_epoch.saturating_sub(now_epoch);
         let next_at = if rest.next_epoch > now_epoch {

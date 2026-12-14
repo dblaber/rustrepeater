@@ -256,11 +256,15 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         put_str(&mut row, "id", &id);
         put_str(&mut row, "kind", kind);
         put_bool(&mut row, "enabled", req.enabled.unwrap_or(true));
-        put_int(
-            &mut row,
-            "interval_s",
-            req.interval_s.unwrap_or(43200) as i64,
-        );
+        // A row the caller did not give a cadence gets **its kind's** default, the
+        // same number the built-in table arms (`[mc_advertise]` an hour, `[nodeinfo]`
+        // 15 minutes, `[position]` firmware's stationary raise). A number chosen here
+        // would be a second schedule for the same identity, and it would disagree
+        // with the table the row sits beside.
+        let interval = req
+            .interval_s
+            .unwrap_or_else(|| crate::config::default_interval_for_kind(kind));
+        put_int(&mut row, "interval_s", interval as i64);
         if let Some(k) = &req.key {
             put_str(&mut row, "key", k);
         }

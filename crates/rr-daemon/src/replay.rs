@@ -825,7 +825,7 @@ seen_ttl_s = 600
         // channel even though the name never travelled. Labelling it with the
         // key row's `default #1` label would make the MQTT uplink answer a
         // channel no Meshtastic client subscribes to (`0x08`), which is how the
-        // malla view ended up showing our gateway's hear as a different channel.
+        // meshmonitor view ended up showing our gateway's hear as a different channel.
         assert_eq!(row.channel.as_deref(), Some("LongFast"));
         assert_eq!(
             row.channel_hash,

@@ -1362,30 +1362,113 @@ impl Mqtt {
     }
 }
 
-/// The default cadence for **every** scheduled broadcast this daemon originates:
-/// one advert, nodeinfo or position every twelve hours. Chosen because these are
-/// identity payloads, not traffic — a repeater that names itself twice a day is
-/// findable, and the airtime a fast cadence costs is paid by every node on the
-/// channel. Each table's own floor still applies — `ADVERT_MIN_INTERVAL_S` and
-/// `NODEINFO_MIN_INTERVAL_S` refuse anything faster, a position below
-/// `POSITION_STATIONARY_FLOOR_S` is raised on air — and
-/// `POST /api/config/{adverts,nodeinfo,position}` will write any value at or
-/// above its floor. The fastest value the dashboard offers is
-/// [`BROADCAST_MIN_PICKER_S`].
-pub const BROADCAST_DEFAULT_INTERVAL_S: u64 = 12 * 3600;
+/// The cadence `[mc_advertise]` arms when the file says nothing: one MeshCore
+/// **flood** advert every 47 hours.
+///
+/// This is the number MeshCore's own repeater ships with — `_prefs.flood_advert_interval
+/// = 47; // 47 hours` (`references/meshcore` @ `75b04ef`,
+/// `examples/simple_repeater/MyMesh.cpp:905`, and the same in
+/// `simple_room_server/MyMesh.cpp:662`) — not a number chosen here. The frame
+/// class is the same one this daemon emits: an advert on the flood route (`11 …`,
+/// which is what a peer stamps when it copies us — fact 20), so a repeater that
+/// named itself an order of magnitude more often than every shipped MeshCore
+/// repeater would be spending other people's channel time to be slightly more
+/// findable.
+///
+/// What that default does **not** carry over is MeshCore's second timer: a shipped
+/// repeater also sends a **zero-hop local** advert every 2 minutes
+/// (`MyMesh.cpp:904`), which is what refreshes a directly-heard neighbour's view
+/// of it. This daemon schedules only the flood advert, so one frame carries both
+/// jobs — that is the honest reason to pick a faster value than 47 h, and the
+/// bench's own `[mc_advertise] interval_s = 900` is exactly that: an operator
+/// watching for a witness copy cannot wait two days for one. A file's own value
+/// always outranks this default.
+///
+/// [`ADVERT_MIN_INTERVAL_S`] is the floor and `POST /api/config/adverts` writes any
+/// value at or above it; MeshCore's own CLI will not set a flood advert faster
+/// than 3 h (`CommonCLI.cpp:493-500`), which is what
+/// [`BROADCAST_MIN_PICKER_S`] offers as its fastest option.
+pub const MC_ADVERTISE_DEFAULT_INTERVAL_S: u64 = 47 * 3600;
+
+/// The cadence `[nodeinfo]` arms when the file says nothing: one signed nodeinfo
+/// every three hours, which is firmware's own default for every role.
+///
+/// `default_node_info_broadcast_secs 3 * 60 * 60` (`references/firmware` @
+/// `f584291`, `src/mesh/Default.h:34`), applied when the device has no configured
+/// value (`NodeDB.cpp:1330`) and read back as the module's timer
+/// (`NodeInfoModule.cpp:131`). It is not a router-specific number: firmware's
+/// role table moves `node_info_broadcast_secs` for `TAK`, `TAK_TRACKER` and
+/// `CLIENT_HIDDEN` (`NodeDB.cpp:1881`, `:1896`, `:1908`) and leaves a router on
+/// the default.
+///
+/// The cost is stated rather than hidden: a signed nodeinfo is ~130 bytes, about a
+/// second of SF11/250 air, so eight seconds of airtime a day.
+/// [`NODEINFO_MIN_INTERVAL_S`] refuses anything faster.
+pub const NODEINFO_DEFAULT_INTERVAL_S: u64 = 3 * 3600;
+
+/// The cadence `[position]` arms when the file says nothing: twelve hours, which
+/// is firmware's default for a **router**.
+///
+/// `default_broadcast_interval_secs` is `IF_ROUTER(ONE_DAY / 2, 60 * 60)`
+/// (`src/mesh/Default.h:20`) — 43 200 s for a router, 3600 s for a client — and it
+/// is what `NodeDB.cpp:1481` writes into `position_broadcast_secs`. This daemon is
+/// infrastructure, so the router arm is the one that describes it.
+///
+/// The number on air may be larger or smaller than this and still be right: a
+/// value below [`POSITION_STATIONARY_FLOOR_S`] is *raised* by firmware rather than
+/// refused (`PositionModule.cpp:589-598`), which is what
+/// [`FixedPosition::effective_interval_s`] implements and what `effective_interval_s`
+/// on the API serves. The MeshCore half is unaffected — MeshCore has no position
+/// packet; the pair rides inside the advert and so follows
+/// [`MC_ADVERTISE_DEFAULT_INTERVAL_S`].
+pub const POSITION_DEFAULT_INTERVAL_S: u64 = 12 * 3600;
+
+/// The cadence a broadcast of this `kind` arms when the row itself is silent.
+///
+/// One function because three places need the same answer and two of them are
+/// writing the number down where an operator will read it back:
+/// [`IdentityEntity::interval`] (a declared `[[identities]]` row that omitted
+/// `interval_s`), `POST /api/config/identities` `add` (which writes a cadence into
+/// the file for a row it is creating), and the served `interval_default_s` on every
+/// identity view. A struct that stands for three kinds cannot answer this in
+/// `Default::default()`, so it is answered here, by kind.
+pub fn default_interval_for_kind(kind: &str) -> u64 {
+    match kind {
+        "mc_advertise" => MC_ADVERTISE_DEFAULT_INTERVAL_S,
+        "position" => POSITION_DEFAULT_INTERVAL_S,
+        // `"nodeinfo"`, and any kind a future table adds before this match learns
+        // it: the identity cadence is the least surprising of the three.
+        _ => NODEINFO_DEFAULT_INTERVAL_S,
+    }
+}
+
+/// The floor for `[position] interval_s`: one second. The route accepts anything
+/// at or above it because firmware does not refuse a fast position — it *raises* a
+/// stationary one to [`POSITION_STATIONARY_FLOOR_S`] on air — so refusing 60 s in
+/// the editor would be wrong twice over: the write is legal and the frame goes out
+/// on the raised timer. One named constant rather than a bare `1`, because the
+/// route, the draft check and `interval_route_min_s` on the API all answer it.
+pub const POSITION_MIN_INTERVAL_S: u64 = 1;
 
 /// The fastest cadence the **dashboard** offers for any of the three identity
-/// tables: three hours — the operator's rule, "default 12 hours, but allowing as
-/// soon as 3 hours for both". This is a picker floor, **not** a config floor: a
-/// file may still hold a shorter value and the daemon honours it, because
-/// proving an advert on air needs minutes, not hours — the bench's own
-/// `[mc_advertise] interval_s = 900` is exactly that, and a picker rule must
-/// never make a working file fail to start. The routes keep their own, lower
+/// tables: three hours — the operator's rule, "3 Hours should be minimum", and
+/// coincidentally MeshCore's own floor for a flood advert
+/// (`CommonCLI.cpp:493-500`: "interval range is 3-168 hours").
+///
+/// This is a picker floor, **not** a config floor, and the two must not be
+/// conflated: a picker rule promoted into a validation rule would refuse the
+/// bench's working `interval_s = 900` file at startup, which is the dead-button
+/// failure this project has been asked to stop shipping twice. A file may still
+/// hold a shorter value and the run honours it. The routes keep their own, lower
 /// floors beside this one: [`ADVERT_MIN_INTERVAL_S`] (60 s),
-/// [`NODEINFO_MIN_INTERVAL_S`] (1 h), and `[position]`'s 1 s (a value below
-/// [`POSITION_STATIONARY_FLOOR_S`] is legal to write and lifted to it on air).
-/// `config_api::summary` serves `BROADCAST_MIN_PICKER_S.max(<table's floor>)`
-/// as `interval_min_s`, so the picker never offers a value a route refuses.
+/// [`NODEINFO_MIN_INTERVAL_S`] (1 h, firmware's own `min_node_info_broadcast_secs`)
+/// and [`POSITION_MIN_INTERVAL_S`] (1 s). `config_api::summary` serves
+/// `BROADCAST_MIN_PICKER_S.max(<table's floor>)` as `interval_min_s` and each
+/// table's floor as `interval_route_min_s`, so a menu of presets and a typed field
+/// that validates against the route can both be honest at once — and every default
+/// above sits inside the offered range, so a fresh install's cadence is always
+/// something the menu can light up rather than an off-menu value it can only warn
+/// about.
 pub const BROADCAST_MIN_PICKER_S: u64 = 3 * 3600;
 
 /// The slowest cadence `POST /api/config/{adverts,nodeinfo,position}` will write.
@@ -1426,8 +1509,9 @@ pub struct NodeInfo {
     /// the long name; firmware rejects a nodeinfo with no name, so neither may
     /// be empty.
     pub short_name: Option<String>,
-    /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`]
-    /// (12 h); floor [`NODEINFO_MIN_INTERVAL_S`] (1 h), enforced by
+    /// Seconds between broadcasts. Default [`NODEINFO_DEFAULT_INTERVAL_S`]
+    /// (900 s — Meshtastic's own cadence for a router on LongFast); floor
+    /// [`NODEINFO_MIN_INTERVAL_S`] (the same 900 s), enforced by
     /// [`Config::validate`] and by `POST /api/config/nodeinfo` — the dashboard
     /// offers nothing faster than [`BROADCAST_MIN_PICKER_S`], but a file may
     /// still carry less. This is the payload that makes us visible, so a chatty
@@ -1445,19 +1529,24 @@ impl Default for NodeInfo {
             enabled: false,
             long_name: None,
             short_name: None,
-            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
+            interval_s: NODEINFO_DEFAULT_INTERVAL_S,
             slot: None,
             key: None,
         }
     }
 }
 
-/// The floor for `[nodeinfo] interval_s`. Below an hour the frame is not an
-/// identity announcement, it is channel filler: a signed nodeinfo is ~130 bytes,
-/// about a second of SF11/250 air each time, and a node that re-announces its
-/// name every minute is a denial of service on the net it claims to serve. The
+/// The floor for `[nodeinfo] interval_s`: one hour, which is firmware's own
+/// floor for the same field — `min_node_info_broadcast_secs 60 * 60`
+/// (`src/mesh/Default.h:37`, clamped back up in `AdminModule.cpp:943-945`). The
+/// reason to keep it below [`NODEINFO_DEFAULT_INTERVAL_S`] is that a floor is
+/// where an operator who has *measured* the air can go, and refusing them a value
+/// the reference firmware accepts is us inventing a stricter protocol. Below an
+/// hour a signed nodeinfo stops being an identity announcement and becomes channel
+/// filler: the frame is ~130 bytes, about a second of SF11/250 air each time. The
 /// dashboard offers nothing faster than [`BROADCAST_MIN_PICKER_S`]; this is the
-/// floor a hand-written file and `POST /api/config/nodeinfo` still honour.
+/// floor a hand-written file and `POST /api/config/nodeinfo` still honour, served
+/// as `interval_route_min_s` so the editor's typed field accepts it.
 pub const NODEINFO_MIN_INTERVAL_S: u64 = 3600;
 
 impl NodeInfo {
@@ -1571,13 +1660,12 @@ pub struct FixedPosition {
     /// Metres above mean sea level. Meshtastic only: a MeshCore advert has no
     /// field for it (`BaseChatMesh.cpp:32-41`).
     pub alt_m: Option<i32>,
-    /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`]
-    /// (12 h), above firmware's stationary raise of 21 960 s (`Default.h:26-28`),
-    /// so the file's number is what goes on air. A value below
+    /// Seconds between broadcasts. Default [`POSITION_DEFAULT_INTERVAL_S`] (12 h —
+    /// firmware's router default, `Default.h:20`). A value below
     /// [`POSITION_STATIONARY_FLOOR_S`] is **not** refused — firmware lifts it on
     /// air (`PositionModule.cpp:589-598`, and [`Self::effective_interval_s`]),
-    /// so [`Config::validate`] and `POST /api/config/position` accept from 1 s
-    /// and the dashboard offers nothing faster than
+    /// so [`Config::validate`] and `POST /api/config/position` accept from
+    /// [`POSITION_MIN_INTERVAL_S`] and the dashboard offers nothing faster than
     /// [`BROADCAST_MIN_PICKER_S`].
     pub interval_s: u64,
     /// Bits of coordinate precision to keep; 32 is exact, 15 the public-channel
@@ -1596,7 +1684,7 @@ impl Default for FixedPosition {
             lat: None,
             lon: None,
             alt_m: None,
-            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
+            interval_s: POSITION_DEFAULT_INTERVAL_S,
             // Full precision. The channel clamp is applied where the channel is
             // known, not here.
             precision_bits: 32,
@@ -1848,9 +1936,13 @@ impl McRelay {
 ///
 /// It is still an act of publishing: the name lands in strangers' contact
 /// lists and their repeaters carry it. Hence default off, and hence the
-/// interval: MeshCore nodes re-advertise every `advert_interval` (2 h) and a
-/// peer drops a re-advert whose timestamp is not strictly newer, so the engine
-/// keeps a strictly increasing timestamp across restarts (see [`crate::state`]).
+/// interval: [`MC_ADVERTISE_DEFAULT_INTERVAL_S`] is what MeshCore's own repeater
+/// ships with for the flood advert. Note that a shipped node runs **two** timers
+/// — a zero-hop local advert every 2 minutes (`MyMesh.cpp:904`) and this flood
+/// advert every 47 hours (`MyMesh.cpp:905`) — and this daemon schedules only the
+/// flood one. A peer also drops a re-advert whose timestamp is not strictly newer,
+/// so the engine keeps a strictly increasing timestamp across restarts (see
+/// [`crate::state`]).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McAdvertise {
@@ -1862,11 +1954,11 @@ pub struct McAdvertise {
     /// `"repeater"` (the default) or `"chat"`.
     #[serde(rename = "type")]
     pub adv_type: String,
-    /// Seconds between adverts. Default [`BROADCAST_DEFAULT_INTERVAL_S`] (12 h);
-    /// floor [`ADVERT_MIN_INTERVAL_S`], while the dashboard offers nothing
-    /// faster than [`BROADCAST_MIN_PICKER_S`]. MeshCore's own client default is
-    /// 7200, but this is a repeater, which has no reason to name itself that
-    /// often.
+    /// Seconds between adverts. Default [`MC_ADVERTISE_DEFAULT_INTERVAL_S`] — the
+    /// 47 h flood cadence MeshCore's own repeater ships with. Floor
+    /// [`ADVERT_MIN_INTERVAL_S`], while the dashboard offers nothing faster than
+    /// [`BROADCAST_MIN_PICKER_S`] (which is also MeshCore's own CLI floor for a flood
+    /// advert).
     pub interval_s: u64,
     /// Seed file holding the 32-byte identity seed; created with mode 0600 when
     /// missing. Default: `mc-identity.key` beside the state file, or in the
@@ -1883,7 +1975,7 @@ impl Default for McAdvertise {
             enabled: false,
             name: None,
             adv_type: "repeater".into(),
-            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
+            interval_s: MC_ADVERTISE_DEFAULT_INTERVAL_S,
             key: None,
             slot: None,
         }
@@ -1938,8 +2030,13 @@ impl McAdvertise {
     }
 }
 
-/// Expand a leading `~` (a key path is the one place an operator wants it).
-fn expand_home(p: &str) -> std::path::PathBuf {
+/// Expand a leading `~`.
+///
+/// Every path an operator writes in the file goes through this — an identity
+/// key, `[state] path`, `[capture] path` — because those are the only places a
+/// config has to name a file on disk, and a config that a second user can copy
+/// has to be able to say "my home directory" without naming anyone's.
+pub(crate) fn expand_home(p: &str) -> std::path::PathBuf {
     if let Some(rest) = p.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
             return std::path::PathBuf::from(home).join(rest);
@@ -2487,9 +2584,12 @@ pub struct IdentityEntity {
     pub kind: String,
     /// Off means the entity is declared but not broadcast. Default true.
     pub enabled: bool,
-    /// Seconds between broadcasts. Default [`BROADCAST_DEFAULT_INTERVAL_S`];
-    /// the per-kind floor is enforced by [`Config::validate`].
-    pub interval_s: u64,
+    /// Seconds between broadcasts. Absent means this **kind's** default —
+    /// [`default_interval_for_kind`] — because one struct stands for three kinds and
+    /// `Default::default()` cannot see which one it is building. Read it through
+    /// [`IdentityEntity::interval`]; the per-kind floor is enforced by
+    /// [`Config::validate`].
+    pub interval_s: Option<u64>,
     /// Identity seed file (a path, never a key). `None` means the per-entity
     /// default — `mc-identity-<id>.key` / `mt-identity-<id>.key` beside
     /// `[state] path`, else in the per-user config dir. The implicit legacy
@@ -2523,7 +2623,7 @@ impl Default for IdentityEntity {
             id: String::new(),
             kind: String::new(),
             enabled: true,
-            interval_s: BROADCAST_DEFAULT_INTERVAL_S,
+            interval_s: None,
             key: None,
             name: None,
             adv_type: "repeater".into(),
@@ -2538,6 +2638,19 @@ impl Default for IdentityEntity {
 }
 
 impl IdentityEntity {
+    /// The cadence this entity broadcasts at: its own `interval_s`, or its
+    /// **kind's** default when the row stayed silent about it.
+    ///
+    /// Every consumer reads this rather than the field. A declared row is described
+    /// by the same struct whatever it broadcasts, so the number a row left out can
+    /// only be resolved where the kind is known — and resolving it wrong would put a
+    /// MeshCore advert on Meshtastic's nodeinfo cadence, or a nodeinfo on the
+    /// two-day advert cadence, silently, from a file that named no cadence at all.
+    pub fn interval(&self) -> u64 {
+        self.interval_s
+            .unwrap_or_else(|| default_interval_for_kind(&self.kind))
+    }
+
     /// The seed file this entity's identity lives in, or `None` for a
     /// `position` entity (which has no key).
     ///
@@ -2640,9 +2753,9 @@ impl IdentityEntity {
     /// it is the configured value.
     pub fn effective_interval_s(&self) -> u64 {
         if self.kind == "position" {
-            self.interval_s.max(POSITION_STATIONARY_FLOOR_S)
+            self.interval().max(POSITION_STATIONARY_FLOOR_S)
         } else {
-            self.interval_s
+            self.interval()
         }
     }
 
@@ -3273,7 +3386,7 @@ impl Config {
                 id: "mc_advertise".into(),
                 kind: "mc_advertise".into(),
                 enabled: self.mc_advertise.enabled,
-                interval_s: self.mc_advertise.interval_s,
+                interval_s: Some(self.mc_advertise.interval_s),
                 key: self.mc_advertise.key.clone(),
                 name: self.mc_advertise.name.clone(),
                 adv_type: self.mc_advertise.adv_type.clone(),
@@ -3283,7 +3396,7 @@ impl Config {
                 id: "nodeinfo".into(),
                 kind: "nodeinfo".into(),
                 enabled: self.nodeinfo.enabled,
-                interval_s: self.nodeinfo.interval_s,
+                interval_s: Some(self.nodeinfo.interval_s),
                 key: self.nodeinfo.key.clone(),
                 long_name: self.nodeinfo.long_name.clone(),
                 short_name: self.nodeinfo.short_name.clone(),
@@ -3293,7 +3406,7 @@ impl Config {
                 id: "position".into(),
                 kind: "position".into(),
                 enabled: self.position.enabled,
-                interval_s: self.position.interval_s,
+                interval_s: Some(self.position.interval_s),
                 lat: self.position.lat,
                 lon: self.position.lon,
                 alt_m: self.position.alt_m,
@@ -3627,11 +3740,30 @@ pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
         None => anyhow::anyhow!(e),
     })?;
     cfg.source = Some(path.display().to_string());
+    expand_written_paths(&mut cfg);
     cfg.validate()?;
     if cfg.web.admin_password_in_file() {
         tighten_secret_file_mode(path);
     }
     Ok(cfg)
+}
+
+/// Expand a leading `~` in the two paths an operator writes that name a file on
+/// disk — `[state] path` and `[capture] path` — once, at load, so every consumer
+/// (the state flush, the survey restore, the capture file, and the identity keys
+/// that default to living beside the state file) resolves the same way.
+///
+/// A config file that is meant to be copied between machines has to be able to
+/// say "my home directory" without naming anybody's, and the identity `key`
+/// paths already honour `~`: a state path that did not would drop a literal `~`
+/// directory in whatever directory the daemon was started from. Idempotent, so
+/// a derived per-radio config expanding an already-absolute path is a no-op.
+fn expand_written_paths(cfg: &mut Config) {
+    for p in [&mut cfg.state.path, &mut cfg.capture.path] {
+        if let Some(v) = p.as_deref() {
+            *p = Some(expand_home(v).to_string_lossy().into_owned());
+        }
+    }
 }
 
 /// One removed key deserves better than serde's field list, because a deployment
@@ -4394,10 +4526,10 @@ impl Config {
                     _ => 0,
                 };
                 anyhow::ensure!(
-                    e.interval_s >= floor,
+                    e.interval() >= floor,
                     "[[identities]] {id:?} (kind {}) interval_s must be >= {floor} (got {})",
                     e.kind,
-                    e.interval_s
+                    e.interval()
                 );
                 match e.kind.as_str() {
                     "mc_advertise" => {
@@ -4486,12 +4618,14 @@ impl Config {
         if self.nodeinfo.enabled {
             // A signed nodeinfo is ~130 B (about a second of SF11/250 air), and
             // the reason it is expensive is that it is the payload that makes us
-            // visible. Below an hour that is filler, not identity.
+            // visible. The floor is firmware's own router cadence, so this only
+            // fires on a file that deliberately out-talks the reference client.
             if self.nodeinfo.interval_s < NODEINFO_MIN_INTERVAL_S {
                 anyhow::bail!(
                     "[nodeinfo] interval_s must be >= {NODEINFO_MIN_INTERVAL_S} (got {}): a \
-                     signed nodeinfo is a 130-byte frame, and re-announcing this radio's name \
-                     more often than once an hour is congestion, not coverage",
+                     signed nodeinfo is a 130-byte frame, and Meshtastic itself re-announces \
+                     a router's name no faster than this — below it this is congestion, not \
+                     coverage",
                     self.nodeinfo.interval_s
                 );
             }
@@ -4834,75 +4968,133 @@ sf = 11
 cr = 5
 "#;
 
-    /// The cadence the operator asked for: **one advert, one nodeinfo and one
-    /// position every twelve hours**, by default, on both airframes. Pinned as a
-    /// number rather than as "whatever the constant says", because the constant is
-    /// the thing under test — and as one test over the three tables rather than
-    /// three tests, because the fact worth keeping is that they **agree**. A
-    /// repeater whose advert, identity and position each drifted to their own
-    /// cadence is three dials where the operator asked for one policy.
+    /// The default cadence of each scheduled broadcast is **the number the
+    /// protocols themselves use**, not a number chosen here, so each is pinned to
+    /// its own source: MeshCore's repeater ships a 47 h flood advert
+    /// (`examples/simple_repeater/MyMesh.cpp:905`), Meshtastic ships
+    /// `default_node_info_broadcast_secs = 3 * 60 * 60` (`src/mesh/Default.h:34`),
+    /// and a router's position default is `IF_ROUTER(ONE_DAY / 2, 60 * 60)`
+    /// (`Default.h:20`). One test over the three tables, because what matters is
+    /// that all three are *traceable*, that each sits inside its own floor (or a
+    /// fresh config would be a startup error rather than a working repeater), and
+    /// that the served and written defaults — `default_interval_for_kind`, which
+    /// `POST /api/config/identities` and `interval_default_s` both read — are the
+    /// same numbers `Config` arms.
     #[test]
-    fn every_scheduled_broadcast_defaults_to_twelve_hours() {
-        assert_eq!(
-            BROADCAST_DEFAULT_INTERVAL_S,
-            12 * 3600,
-            "the default cadence is one frame every twelve hours"
-        );
+    fn every_scheduled_broadcast_defaults_to_the_protocols_own_cadence() {
         assert_eq!(
             McAdvertise::default().interval_s,
-            BROADCAST_DEFAULT_INTERVAL_S
+            MC_ADVERTISE_DEFAULT_INTERVAL_S,
+            "`simple_repeater/MyMesh.cpp:905`: `_prefs.flood_advert_interval = 47`"
         );
-        assert_eq!(NodeInfo::default().interval_s, BROADCAST_DEFAULT_INTERVAL_S);
+        assert_eq!(
+            NodeInfo::default().interval_s,
+            NODEINFO_DEFAULT_INTERVAL_S,
+            "`Default.h:34`: `default_node_info_broadcast_secs 3 * 60 * 60`"
+        );
         assert_eq!(
             FixedPosition::default().interval_s,
-            BROADCAST_DEFAULT_INTERVAL_S,
-            "a fixed position moves on the same twelve-hour cadence"
+            POSITION_DEFAULT_INTERVAL_S,
+            "`Default.h:20`: `default_broadcast_interval_secs IF_ROUTER(ONE_DAY / 2, 60 * 60)`"
         );
-        // Every default sits inside its own table's floor, or a fresh config would
-        // be a startup error rather than a working repeater.
+        assert_eq!(MC_ADVERTISE_DEFAULT_INTERVAL_S, 47 * 3600);
+        assert_eq!(NODEINFO_DEFAULT_INTERVAL_S, 3 * 3600);
+        assert_eq!(POSITION_DEFAULT_INTERVAL_S, 12 * 3600);
+
+        // The kind-keyed resolver is what a declared row and the API both read, so
+        // it has to agree with the three table defaults rather than be a fourth
+        // opinion about what the cadence is.
+        assert_eq!(
+            default_interval_for_kind("mc_advertise"),
+            MC_ADVERTISE_DEFAULT_INTERVAL_S
+        );
+        assert_eq!(
+            default_interval_for_kind("nodeinfo"),
+            NODEINFO_DEFAULT_INTERVAL_S
+        );
+        assert_eq!(
+            default_interval_for_kind("position"),
+            POSITION_DEFAULT_INTERVAL_S
+        );
+
+        // Each default inside its own floor, or a file that merely enables a table
+        // would fail `validate`.
         assert!(McAdvertise::default().interval_s >= ADVERT_MIN_INTERVAL_S);
         assert!(NodeInfo::default().interval_s >= NODEINFO_MIN_INTERVAL_S);
-        assert!(FixedPosition::default().interval_s >= POSITION_STATIONARY_FLOOR_S);
-        // The default is a fallback, never an override: the bench has been
-        // advertising on 2 h for a week, and shipping 12 h must not silently
-        // slow that down. One table is enough to pin the precedence for all
-        // three, because all three read the same field the same way.
+        assert!(FixedPosition::default().interval_s >= POSITION_MIN_INTERVAL_S);
+
+        // A declared row that says nothing about cadence resolves **by kind**, which
+        // is the whole reason `interval_s` is an `Option` on that struct: one struct
+        // stands for three kinds.
+        let row = |kind: &str| IdentityEntity {
+            id: kind.into(),
+            kind: kind.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            row("mc_advertise").interval(),
+            MC_ADVERTISE_DEFAULT_INTERVAL_S
+        );
+        assert_eq!(row("nodeinfo").interval(), NODEINFO_DEFAULT_INTERVAL_S);
+        assert_eq!(row("position").interval(), POSITION_DEFAULT_INTERVAL_S);
+        let explicit = IdentityEntity {
+            id: "fast".into(),
+            kind: "mc_advertise".into(),
+            interval_s: Some(900),
+            ..Default::default()
+        };
+        assert_eq!(explicit.interval(), 900, "a row that says a number wins");
+
+        // And the default is a fallback, never an override: a file that has been
+        // advertising on 900 s keeps doing it. One table is enough to pin the
+        // precedence for all three, because all three read the field the same way.
         let file: Config = toml::from_str(&format!(
-            "{BASE}[mc_advertise]\nenabled = true\nname = \"x\"\ninterval_s = 7200\nkey = \"/tmp/rr-config-test.key\"\n"
+            "{BASE}[mc_advertise]\nenabled = true\nname = \"x\"\ninterval_s = 900\nkey = \"/tmp/rr-config-test.key\"\n"
         ))
         .expect("parses");
         assert_eq!(
-            file.mc_advertise.interval_s, 7200,
+            file.mc_advertise.interval_s, 900,
             "the file outranks the default"
         );
     }
 
-    /// The picker's floor is a third number, on purpose: the dashboard offers
-    /// nothing faster than three hours, while each route keeps its own lower
-    /// floor — the bench's 900 s advert cadence must still load, so a picker
-    /// rule can never become a validation rule. Pinned as the relations that
-    /// make the split work, not as the numbers alone: `summary` serves
-    /// `BROADCAST_MIN_PICKER_S.max(<floor>)`, and that is only honest while the
-    /// picker sits between the floors and the default. The relations are
-    /// `const` blocks — clippy's own shape for an assertion on constants — so a
-    /// constant moving out from under the split fails the build, not just the
-    /// dashboard.
+    /// The picker's minimum is a **fourth** number, on purpose, and the relations
+    /// between the four are what keep the split honest — pinned as relations rather
+    /// than as numbers alone, because `summary` serves
+    /// `BROADCAST_MIN_PICKER_S.max(<table's floor>)` and that expression only means
+    /// something while the picker sits above every route floor. The picker also has
+    /// to reach every default: a cadence a fresh install arms that the menu could
+    /// not express would show as an off-menu file value rather than a lit preset.
+    /// A file *faster* than the menu stays legal — that is the bench's own 900 s
+    /// advert — which is the dead-button failure this project has been asked twice
+    /// to stop shipping. The relations are `const` blocks, clippy's own shape for an
+    /// assertion on constants, so a constant moving out from under the split fails
+    /// the build, not just the dashboard.
     #[test]
-    fn the_picker_minimum_sits_between_the_route_floors_and_the_default() {
+    fn the_picker_minimum_is_a_menu_rule_not_a_validation_rule() {
         assert_eq!(
             BROADCAST_MIN_PICKER_S,
             3 * 3600,
-            "the operator's fastest offer: as soon as 3 hours"
+            "the operator's fastest offer: 3 hours"
         );
         const {
-            // Above every route floor, or the picker would offer a value the
-            // routes refuse and `.max(<floor>)` would be doing the work this
-            // constant owns.
+            // Above every route floor, or the picker would offer a value its own
+            // write route refuses and `.max(<floor>)` would be doing this
+            // constant's work for it.
             assert!(BROADCAST_MIN_PICKER_S > ADVERT_MIN_INTERVAL_S);
             assert!(BROADCAST_MIN_PICKER_S > NODEINFO_MIN_INTERVAL_S);
-            // Below the default, or "fastest offered" would be slower than a
-            // fresh file arms and the offered range would be empty.
-            assert!(BROADCAST_MIN_PICKER_S < BROADCAST_DEFAULT_INTERVAL_S);
+            assert!(BROADCAST_MIN_PICKER_S > POSITION_MIN_INTERVAL_S);
+            // Up to every default, so what a fresh file arms is something the menu
+            // lights up rather than warns about. Nodeinfo lands exactly on it:
+            // firmware's nodeinfo default *is* three hours.
+            assert!(BROADCAST_MIN_PICKER_S <= MC_ADVERTISE_DEFAULT_INTERVAL_S);
+            assert!(BROADCAST_MIN_PICKER_S <= NODEINFO_DEFAULT_INTERVAL_S);
+            assert!(BROADCAST_MIN_PICKER_S <= POSITION_DEFAULT_INTERVAL_S);
+            assert!(BROADCAST_MIN_PICKER_S == NODEINFO_DEFAULT_INTERVAL_S);
+            // Every default inside the ceiling all three routes refuse past.
+            assert!(MC_ADVERTISE_DEFAULT_INTERVAL_S <= MAX_INTERVAL_S);
+            assert!(NODEINFO_DEFAULT_INTERVAL_S <= MAX_INTERVAL_S);
+            assert!(POSITION_DEFAULT_INTERVAL_S <= MAX_INTERVAL_S);
             // The bench's own cadence lives between the advert floor and the
             // picker's minimum: legal to write, never offered.
             assert!(ADVERT_MIN_INTERVAL_S < 900 && 900 < BROADCAST_MIN_PICKER_S);
@@ -7170,5 +7362,61 @@ name = "second"
             migrated.mc_advert_armed(),
             "the declared advert arms the stamp on its own"
         );
+    }
+
+    /// An operator's file names files. `[state] path` and `[capture] path` are
+    /// the two that live on disk, and a config meant to be copied between
+    /// machines has to be able to say "my home directory" without naming a
+    /// person's — so `~` expands, once, at load, for both of them and for
+    /// nothing else. Absolute and relative paths are left exactly as written.
+    #[test]
+    fn a_written_path_may_say_home_and_a_written_absolute_path_is_left_alone() {
+        let home = std::env::var("HOME").expect("HOME is set where the tests run");
+        let mut cfg = parse(
+            r#"
+[state]
+path = "~/.local/state/rustrepeater/run.json"
+[capture]
+path = "~/.local/state/rustrepeater/air.hexl"
+"#,
+        );
+        expand_written_paths(&mut cfg);
+        assert_eq!(
+            cfg.state.path.as_deref(),
+            Some(format!("{home}/.local/state/rustrepeater/run.json").as_str()),
+            "the state path resolves against this user's home, not a literal `~`"
+        );
+        assert_eq!(
+            cfg.capture.path.as_deref(),
+            Some(format!("{home}/.local/state/rustrepeater/air.hexl").as_str()),
+            "and so does the capture file: a `~` directory in the working \
+             directory would be a silent surprise"
+        );
+
+        // Idempotent, because `per_radio()` derives configs from an already
+        // loaded one and a second pass must not rewrite anything.
+        let once = (cfg.state.path.clone(), cfg.capture.path.clone());
+        expand_written_paths(&mut cfg);
+        assert_eq!(
+            (cfg.state.path.clone(), cfg.capture.path),
+            once,
+            "expanding an expanded path is a no-op"
+        );
+
+        let mut other = parse(
+            r#"
+[state]
+path = "/var/lib/rustrepeater/state.json"
+[capture]
+path = "air.hexl"
+"#,
+        );
+        expand_written_paths(&mut other);
+        assert_eq!(
+            other.state.path.as_deref(),
+            Some("/var/lib/rustrepeater/state.json"),
+            "an absolute path is the operator's, not ours to rewrite"
+        );
+        assert_eq!(other.capture.path.as_deref(), Some("air.hexl"));
     }
 }

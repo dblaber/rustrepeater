@@ -269,12 +269,15 @@ pub(crate) fn identity_entity_json(cfg: &Config, e: &crate::config::IdentityEnti
         "id": e.id,
         "kind": e.kind,
         "enabled": e.enabled,
-        "interval_s": e.interval_s,
+        "interval_s": e.interval(),
         "key": e.key,
         "slot": slot,
         "slot_resolved": slot,
         "interval_max_s": crate::config::MAX_INTERVAL_S,
-        "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
+        // The kind's own default, not one number for all three: this is the value
+        // the editor offers when the row is cleared, and a nodeinfo row that offered
+        // the advert's two-day cadence would be offering the wrong thing.
+        "interval_default_s": crate::config::default_interval_for_kind(&e.kind),
     });
     match e.kind.as_str() {
         "mc_advertise" => {
@@ -306,11 +309,13 @@ pub(crate) fn identity_entity_json(cfg: &Config, e: &crate::config::IdentityEnti
             v["lon"] = json!(e.lon);
             v["alt_m"] = json!(e.alt_m);
             v["precision_bits"] = json!(e.precision_bits);
-            v["interval_min_s"] = json!(crate::config::BROADCAST_MIN_PICKER_S.max(1));
-            v["interval_route_min_s"] = json!(1u64);
+            v["interval_min_s"] =
+                json!(crate::config::BROADCAST_MIN_PICKER_S
+                    .max(crate::config::POSITION_MIN_INTERVAL_S));
+            v["interval_route_min_s"] = json!(crate::config::POSITION_MIN_INTERVAL_S);
             v["interval_floor_s"] = json!(crate::config::POSITION_STATIONARY_FLOOR_S);
             v["effective_interval_s"] =
-                json!(e.interval_s.max(crate::config::POSITION_STATIONARY_FLOOR_S));
+                json!(e.interval().max(crate::config::POSITION_STATIONARY_FLOOR_S));
         }
         _ => {}
     }
@@ -643,7 +648,7 @@ pub fn summary(cfg: &Config) -> Value {
                 .max(crate::config::ADVERT_MIN_INTERVAL_S),
             "interval_route_min_s": crate::config::ADVERT_MIN_INTERVAL_S,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
-            "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
+            "interval_default_s": crate::config::MC_ADVERTISE_DEFAULT_INTERVAL_S,
             // The egress is the slot that carries this identity kind, not the
             // table's legacy `slot` key. `null` means no slot carries it — a
             // dormant identity, not an error.
@@ -669,7 +674,7 @@ pub fn summary(cfg: &Config) -> Value {
                 .max(crate::config::NODEINFO_MIN_INTERVAL_S),
             "interval_route_min_s": crate::config::NODEINFO_MIN_INTERVAL_S,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
-            "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
+            "interval_default_s": crate::config::NODEINFO_DEFAULT_INTERVAL_S,
             "slot": cfg.identity_slot_name("nodeinfo"),
             "slot_resolved": cfg.identity_slot_name("nodeinfo"),
             "key": cfg.nodeinfo.key,
@@ -706,10 +711,11 @@ pub fn summary(cfg: &Config) -> Value {
             // the route still accepts from 1 s — but the dashboard offers nothing
             // faster than `BROADCAST_MIN_PICKER_S`. Conflating the picker with
             // either number would refuse the value the daemon handles.
-            "interval_min_s": crate::config::BROADCAST_MIN_PICKER_S.max(1),
-            "interval_route_min_s": 1u64,
+            "interval_min_s": crate::config::BROADCAST_MIN_PICKER_S
+                .max(crate::config::POSITION_MIN_INTERVAL_S),
+            "interval_route_min_s": crate::config::POSITION_MIN_INTERVAL_S,
             "interval_max_s": crate::config::MAX_INTERVAL_S,
-            "interval_default_s": crate::config::BROADCAST_DEFAULT_INTERVAL_S,
+            "interval_default_s": crate::config::POSITION_DEFAULT_INTERVAL_S,
             "precision_bits": cfg.position.precision_bits,
             "precision_min_s": 1u32,
             "slot": cfg.identity_slot_name("position"),
@@ -935,7 +941,8 @@ pub(crate) fn effective_payload(api: &Api) -> Value {
     // The three identity tables get the same second half, for the same reason:
     // `POST /api/config/{adverts,nodeinfo,position}` writes the **file**, and an
     // editor that reads the armed table after writing it shows the operator
-    // nothing changed — the interval they just picked still reads 12 h until the
+    // nothing changed — the interval they just picked still reads the old cadence
+    // until the
     // run restarts. So `mc_advertise` / `nodeinfo` / `position` stay *what this
     // run armed* (and the node id and timers beside them are the engine's, on
     // `/api/status`), while `*_file` is what the file will arm at the next start.
@@ -1362,7 +1369,7 @@ key = "/home/op/.config/rustrepeater/mc-identity.key"
 
 [mqtt]
 url = "mqtt://broker:1883"
-username = "meshdev"
+username = "meshpub"
 password = "hunter2"
 password_env = "RR_MQTT_PW"
 "#;
@@ -1390,7 +1397,7 @@ password_env = "RR_MQTT_PW"
         // connects as, which is what `/api/status` prints as `client_id`, and it
         // is not the credential. The env-var NAME is visible for the same reason
         // fact 42 prints it — it is a name, not a value.
-        assert_eq!(json["mqtt"]["username"], "meshdev");
+        assert_eq!(json["mqtt"]["username"], "meshpub");
         assert_eq!(json["mqtt"]["password_env"], "RR_MQTT_PW");
         assert_eq!(json["mqtt"]["url"], "mqtt://broker:1883");
         assert_eq!(json["mqtt"]["password"]["redacted"], true);
@@ -1423,7 +1430,7 @@ password_env = "RR_MQTT_PW"
 [mqtt]
 enabled = true
 url = "mqtt://127.0.0.1:1883"
-username = "meshdev"
+username = "meshpub"
 password = "hunter2"
 password_env = "RR_MQTT_PW"
 "#;
@@ -1442,7 +1449,7 @@ password_env = "RR_MQTT_PW"
             json["mqtt"]["password_env"], "RR_MQTT_PW",
             "the variable's name is not the secret"
         );
-        assert_eq!(json["mqtt"]["username"], "meshdev");
+        assert_eq!(json["mqtt"]["username"], "meshpub");
         assert!(
             redacted.contains(&"mqtt.password".to_string()),
             "{redacted:?}"
@@ -2219,14 +2226,18 @@ cr = 5
         let cfg = crate::config::load(&path).expect("the fixture loads");
         let api = crate::web::Api::new(Arc::new(crate::server::Shared::new("web", vec![])), &cfg);
 
-        // Before any write the two halves agree, and both say the twelve-hour
-        // default the operator asked for.
+        // Before any write the two halves agree, and both say the cadence MeshCore's
+        // own repeater ships with, because this fixture names no interval.
         let before = effective_payload(&api);
         assert_eq!(
-            before["mc_advertise"]["interval_s"], 43200,
-            "one advert every twelve hours by default"
+            before["mc_advertise"]["interval_s"],
+            crate::config::MC_ADVERTISE_DEFAULT_INTERVAL_S,
+            "one flood advert every 47 h by default (`simple_repeater/MyMesh.cpp:905`)"
         );
-        assert_eq!(before["mc_advertise_file"]["interval_s"], 43200);
+        assert_eq!(
+            before["mc_advertise_file"]["interval_s"],
+            crate::config::MC_ADVERTISE_DEFAULT_INTERVAL_S
+        );
 
         // A hand edit to the file — the same one `POST /api/config/adverts` makes
         // for `interval_s` — moves only the file half.
@@ -2237,18 +2248,23 @@ cr = 5
         .unwrap();
         let after = effective_payload(&api);
         assert_eq!(
-            after["mc_advertise"]["interval_s"], 43200,
+            after["mc_advertise"]["interval_s"],
+            crate::config::MC_ADVERTISE_DEFAULT_INTERVAL_S,
             "the run did not move: a config write is not a reload"
         );
         // The disagreement the picker exists for: the file says 1 h, this run is
-        // still on 12 h, and the number that will actually go on air is neither —
-        // it is the stationary raise. Three different values on one card, and each
-        // one is true of a different thing.
+        // still on its own 47 h default, and the number that will actually go on
+        // air is neither of those — it is the stationary raise. Three different
+        // values on one card, and each one is true of a different thing.
         assert_eq!(
             after["position_file"]["interval_s"], 3600,
             "the editor's half shows what was just written"
         );
-        assert_eq!(after["position"]["interval_s"], 43200, "the armed run");
+        assert_eq!(
+            after["position"]["interval_s"],
+            crate::config::POSITION_DEFAULT_INTERVAL_S,
+            "the armed run"
+        );
         assert_eq!(
             after["position_file"]["effective_interval_s"],
             crate::config::POSITION_STATIONARY_FLOOR_S,
@@ -2268,8 +2284,9 @@ cr = 5
                 "an unparsable file is absent from the editor's half, not filled in"
             );
             assert_eq!(
-                broken[key]["interval_s"], 43200,
-                "and the armed half still describes the run"
+                broken[key]["interval_s"],
+                crate::config::default_interval_for_kind(key),
+                "and the armed half still describes the run, on that table's own cadence"
             );
         }
         let _ = std::fs::remove_file(&path);
@@ -2308,7 +2325,7 @@ cr = 5
                 match key {
                     "mc_advertise" => crate::config::ADVERT_MIN_INTERVAL_S,
                     "nodeinfo" => crate::config::NODEINFO_MIN_INTERVAL_S,
-                    _ => 1,
+                    _ => crate::config::POSITION_MIN_INTERVAL_S,
                 },
                 "{key} serves the floor its own route refuses under"
             );
@@ -2319,8 +2336,18 @@ cr = 5
             );
             assert_eq!(
                 v[key]["interval_default_s"],
-                crate::config::BROADCAST_DEFAULT_INTERVAL_S,
-                "{key} names the twelve-hour default the routes quote"
+                crate::config::default_interval_for_kind(key),
+                "{key} names the cadence its own table arms, not a shared number"
+            );
+            // And that cadence sits **inside** the range the menu offers. A default
+            // the picker could not express would show a fresh install with nothing
+            // lit and a warning about its own default state; the three defaults were
+            // chosen from the protocols, and this is what keeps them reachable from
+            // the same three buttons.
+            let dflt = v[key]["interval_default_s"].as_u64().unwrap();
+            assert!(
+                v[key]["interval_min_s"].as_u64().unwrap() <= dflt && dflt <= max,
+                "{key}: a fresh file's cadence is a preset the menu can light up"
             );
         }
         // `[position]` serves the stationary raise beside the picker minimum: a
@@ -2479,7 +2506,7 @@ use_aead = true
             Arc::new(crate::server::Shared::new("web", vec![])),
             &cfg,
         ));
-        let candidate = WITH_SECRETS.replace(r#"username = "meshdev""#, r#"username = "meshop""#);
+        let candidate = WITH_SECRETS.replace(r#"username = "meshpub""#, r#"username = "meshop""#);
         assert_ne!(candidate, WITH_SECRETS, "the candidate must move a key");
 
         let res = crate::web::router(api.clone())
@@ -2539,7 +2566,7 @@ use_aead = true
             Arc::new(crate::server::Shared::new("web", vec![])),
             &cfg,
         ));
-        let candidate = WITH_SECRETS.replace(r#"username = "meshdev""#, r#"username = "meshop""#);
+        let candidate = WITH_SECRETS.replace(r#"username = "meshpub""#, r#"username = "meshop""#);
 
         let res = crate::web::router(api.clone())
             .oneshot(

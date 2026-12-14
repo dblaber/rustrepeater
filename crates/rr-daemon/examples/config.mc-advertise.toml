@@ -40,8 +40,8 @@ dwell_ms = 2000
 enabled = true
 name = "rustrepeater bench"        # MeshCore forbids [ ] \ : , ? *
 type = "repeater"
-interval_s = 43200                  # 12 h — the daemon-wide default for every
-                                    # scheduled broadcast; a repeater advert is
+interval_s = 169200                 # 47 h — MeshCore's own repeater ships
+                                    # `flood_advert_interval = 47`; a repeater advert is
                                     # ~0.76 s of air, so cadence is a duty-cycle
                                     # choice, not a protocol requirement
 key = "~/.config/rustrepeater/mc-identity.key"

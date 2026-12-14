@@ -25,13 +25,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Clock } from "lucide-react";
 import "../styles/interval.css";
 
-/** An interval in short words: `10 m`, `3 h`, `1 d`, `30 d`. Seconds appear
+/** An interval in short words: `10 m`, `47 h`, `2 d`, `30 d`. Seconds appear
  * only below a minute — an operator never reads `43200 s`, and `12 hours` is
- * two words for one number. Exported because the identity card prints the same
- * periods in its fallback chips, and a page that formats one schedule two ways
- * is a page that disagrees with itself. */
+ * two words for one number. Days start at **two days**, not at 24 h, because the
+ * default cadence MeshCore's repeater ships with is 47 h and a chip that rounded
+ * it to `2 d` would print a number the file does not say. Exported because the
+ * identity card prints the same periods in its fallback chips, and a page that
+ * formats one schedule two ways is a page that disagrees with itself. */
 export function intervalLabel(seconds: number): string {
-  if (seconds >= 86_400) return `${oneDecimal(seconds / 86_400)} d`;
+  if (seconds >= 2 * 86_400) return `${oneDecimal(seconds / 86_400)} d`;
   if (seconds >= 3_600) return `${oneDecimal(seconds / 3_600)} h`;
   if (seconds >= 60) return `${Math.round(seconds / 60)} m`;
   return `${seconds} s`;
@@ -42,12 +44,16 @@ function oneDecimal(n: number): string {
   return String(Math.round(n * 10) / 10);
 }
 
-/** Cadences offered as words, from the fastest this feature is for (3 h) to
- * the route's ceiling (30 d), with the daemon's default (12 h) in the list.
- * Which of them show is the server's: the same `min_s`/`max_s` the route
- * refuses against filter this list, so a floor that moves takes the list with
- * it and nothing here is hard-coded. Anything else is typed — the exact-seconds
- * field is always there. */
+/** Cadences offered as words, from the fastest this feature is for (3 h) to the
+ * route's ceiling (30 d). Which of them show is the server's: the same
+ * `min_s`/`max_s` the route refuses against filter this list, so a floor that
+ * moves takes the list with it and nothing here is hard-coded. The **table's own
+ * default is added to the row** (`choices` below), because each of the three
+ * defaults comes from its own protocol — 3 h nodeinfo, 12 h position, 47 h flood
+ * advert — and a cadence a fresh install arms that the menu could not express
+ * would show as an off-menu file value with no lit preset, which is the dead
+ * button this component exists to avoid. Anything else is typed — the
+ * exact-seconds field is always there. */
 const OFFERED_S: number[] = [
   3 * 3600,
   6 * 3600,
@@ -124,10 +130,13 @@ export function IntervalPicker({
     if (open) setDraft(String(fileInterval ?? default_s));
   }, [open, fileInterval, default_s]);
 
-  const choices = useMemo(
-    () => OFFERED_S.filter((c) => c >= min_s && c <= max_s),
-    [min_s, max_s],
-  );
+  const choices = useMemo(() => {
+    // The table's own default joins the menu, deduped and sorted: see OFFERED_S.
+    const all = [...OFFERED_S, default_s].filter(
+      (c, i, arr) => arr.indexOf(c) === i && c >= min_s && c <= max_s,
+    );
+    return all.sort((a, b) => a - b);
+  }, [min_s, max_s, default_s]);
 
   const typed = Number(draft);
   // The typed field's floor is the **route's**, not the picker's: a bench whose

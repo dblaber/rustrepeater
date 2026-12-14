@@ -79,7 +79,9 @@ use super::Api;
 // this module publishes and the ceiling this route refuses cannot drift apart.
 // `BROADCAST_MIN_PICKER_S` is the dashboard's offered minimum; the floors below
 // are what the routes themselves accept, and `summary` serves the picker's.
-use crate::config::{Config, ADVERT_MIN_INTERVAL_S, MAX_INTERVAL_S, NODEINFO_MIN_INTERVAL_S};
+use crate::config::{
+    Config, ADVERT_MIN_INTERVAL_S, MAX_INTERVAL_S, NODEINFO_MIN_INTERVAL_S, POSITION_MIN_INTERVAL_S,
+};
 
 /// Which of the two tables a request is about. Chosen by the route, never by the
 /// body: one route per table is what lets each one's messages name its own keys.
@@ -132,24 +134,20 @@ impl Target {
             // Refusing anything under that would refuse the floor itself, so
             // the minimum this route accepts is 1 and the number the file
             // states is lifted to the floor by `effective_interval_s`.
-            Self::Position => 1,
+            Self::Position => POSITION_MIN_INTERVAL_S,
         }
     }
 
-    /// What the table's own `Default` says, so the refusal of an out-of-range
-    /// interval can point at the value the file would have used. **One cadence
-    /// for all three** — an advert, a nodeinfo and a position are all identity
-    /// payloads, and twelve hours is the default the operator asked for, not three
-    /// numbers an editor would have to remember. Read out of `Default` rather than
-    /// restated here, so a message cannot drift from what `Config` actually arms;
+    /// What this table arms when the file says nothing, so the refusal of an
+    /// out-of-range interval can point at the value the file would have used. Each
+    /// table has its own — MeshCore's repeater advert cadence, firmware's nodeinfo
+    /// default, firmware's router position default — and this reads it from
+    /// [`crate::config::default_interval_for_kind`] rather than restating it, which
+    /// is what keeps a refusal, `[[identities]]`'s `add`, the served
+    /// `interval_default_s` and `Config`'s own `Default` answering one number.
     /// `the_api_named_default_is_the_config_default` pins that they agree.
     fn default_interval(self) -> u64 {
-        use crate::config::{FixedPosition, McAdvertise, NodeInfo};
-        match self {
-            Self::McAdvertise => McAdvertise::default().interval_s,
-            Self::NodeInfo => NodeInfo::default().interval_s,
-            Self::Position => FixedPosition::default().interval_s,
-        }
+        crate::config::default_interval_for_kind(self.table())
     }
 
     /// The table's own spelling, for messages.
@@ -1392,8 +1390,9 @@ psk_b64 = "ZQdD5UUFw3CuuVWp0E4QpQ=="
         let cfg: Config = toml::from_str(&on_disk).unwrap();
         assert!(cfg.mc_advertise.enabled, "the block is enabled: {on_disk}");
         assert_eq!(
-            cfg.mc_advertise.interval_s, 43200,
-            "an enabled block with no interval keeps the default: one advert every 12 h"
+            cfg.mc_advertise.interval_s,
+            crate::config::MC_ADVERTISE_DEFAULT_INTERVAL_S,
+            "an enabled block with no interval keeps the default: one flood advert              every 47 h, which is MeshCore's own repeater number"
         );
         assert_eq!(
             cfg.mc_advertise.name.as_deref(),

@@ -1469,7 +1469,7 @@ role = "client"
 [mqtt]
 enabled = true
 url = "mqtt://127.0.0.1:1883"
-username = "meshdev"
+username = "meshpub"
 qos = 1
 
 [mqtt.meshtastic]
