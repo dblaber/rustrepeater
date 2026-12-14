@@ -117,13 +117,31 @@ own host rather than copying one from a document — a committed pattern list
 announces exactly the things worth grepping for:
 
 ```sh
-git grep -nI -e 'BEGIN .*PRIVATE KEY' -e '/home/' -e 'password *= *"' -- .
+git grep -nI -e '[B]EGIN .*PRIVATE KEY' -e '[/]home/' -- .
 ```
 
-Expect exactly one hit: this document's own command line, because a scan written
-into the tree is itself a place the patterns occur. Anything else is a machine
-leaking into the program. Then grep for each of your own hostnames and addresses
-by name, because the class patterns above will not catch a bare hostname. `meshdev` and `large4cats` are
+Expect no hits at all from that one. Each pattern's first character is in
+brackets, which makes the pattern match the string while this page does not
+contain it, so a scan of a published tree needs no exception list for its own
+documentation — and no literal copy of either pattern survives here either, so the
+plainer spelling comes back clean too. Anything the scan does report is a machine
+leaking into the program.
+
+Credential-shaped lines are the exception, because they are also *documentation*:
+
+```sh
+git grep -nI -e '[p]assword *= *"' -e '[t]oken *= *"' -- .
+```
+
+Read those rather than counting them. `password = "…"` in an example is a key the
+daemon redacts, and `admin_password = "fixture-password"` is a test that proves the
+redaction; a committed Argon2 hash or a real broker password is not. This is the
+one scan where "is this a secret?" needs a person, which is why the seeds in
+`container/` — the ones `COPY`'d into the image, where a secret would ship to every
+reader — are refused by `every_example_config_loads` rather than by eye.
+
+Then grep for each of your own hostnames and addresses by name, because the class
+patterns above will not catch a bare hostname. `meshdev` and `large4cats` are
 expected hits and not secrets: firmware ships them as its default MQTT username
 and password, so they are in the tree deliberately, like `DEFAULTPSK`.
 
@@ -138,12 +156,12 @@ rather than left to taste.
 ## Checking a generated tree before you push it
 
 The generators substitute URLs into prose, and prose is where a wrong URL survives
-a compile. Two commands, then three things to look at:
+a compile. Three commands, then three things to look at:
 
 ```sh
 grep -rn "cargo install --git" README.md docs/            # both trees
 grep -rn "raw/\|/blob/" README.md docs/                   # both trees
-grep -rnE -e "[g]it\+file://" -e "[f]ile://$HOME" -e "[f]ile:///home/" \
+grep -rnE -e "[g]it\+file://" -e "[f]ile://$HOME" -e "[f]ile:///[h]ome/" \
         -e "[f]ile://[^\" ']*\.git" . \
      --exclude-dir=target --exclude-dir=.git              # the application tree
 ```
@@ -156,17 +174,17 @@ grep -rnE -e "[g]it\+file://" -e "[f]ile://$HOME" -e "[f]ile:///home/" \
   are a 404.
 * **no rendered local path anywhere** — the four patterns above are cargo's own
   `git+` prefix on a `file://` source, a `file://` URL under your home directory
-  (`$HOME`, plus `/home/` so a check run by another account still sees it), and a
-  `file://` URL naming a bare repository. One of those means the tree was
-  generated with the local path used to grade it, which resolves on one machine and
-  on nobody else's, and it reaches `Cargo.toml`, the `Dockerfile` build args, the
-  README's install lines *and* `Cargo.lock`. This is deliberately not
-  `grep -rn "file://"`: the scheme alone also matches this page and
-  `tools/make-app-tree.py`, which name it as the thing to look out for, and
-  `file:///tmp/…` appears here as the example of what to look for. A check that
-  reports its own documentation as a defect gets switched off. Hence the bracketed
-  first character, which matches the string without containing it. The markers
-  above can only come from a substitution.
+  (`$HOME`, plus the same range with its first character bracketed, so a check run
+  by another account still sees it), and a `file://` URL naming a bare repository.
+  One of those means the tree was generated with the local path used to grade it,
+  which resolves on one machine and on nobody else's, and it reaches
+  `Cargo.toml`, the `Dockerfile` build args, the README's install lines *and*
+  `Cargo.lock`. This is deliberately not `grep -rn "file://"`: the scheme alone
+  also matches this page and `tools/make-app-tree.py`, which name it as the thing
+  to look out for, and `file:///tmp/…` appears here as the example of what to look
+  for. A check that reports its own documentation as a defect gets switched off.
+  Hence the bracketed first character, which matches the string without containing
+  it. The markers above can only come from a substitution.
 
 ## CI
 
