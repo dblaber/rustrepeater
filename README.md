@@ -15,6 +15,50 @@ included), a companion socket, an MQTT publisher, and a container image.
 - Who is responsible for what on the air:
   [Legal and regulatory responsibility](#legal-and-regulatory-responsibility)
 
+## Getting started
+
+Three ways to run rustrepeater, one of them recommended. **Docker Compose is the recommended way**: one command, no toolchain, no host configuration. Plain Docker is the same image without the compose conveniences, and the native build is for development or for radios you want to control directly.
+
+No radio handy? The lab profile runs the real daemon against a simulated SX1262 — `backend = "sim"`, no hardware, no RF, nothing on air — which is the honest way to see the dashboard and the API before a radio is involved. The same Docker Compose command starts it. The screenshots below are from that lab run.
+
+| Page | Light | Dark |
+|---|---|---|
+| Overview | ![The dashboard, light theme](assets/readme/overview.png) | ![The dashboard, dark theme](assets/readme/overview-dark.png) |
+| Live | ![The packet feed, light theme](assets/readme/live.png) | ![The packet feed, dark theme](assets/readme/live-dark.png) |
+| Slots | ![The scan plan editor, light theme](assets/readme/slots.png) | ![The scan plan editor, dark theme](assets/readme/slots-dark.png) |
+| Config | ![The effective plan, light theme](assets/readme/config.png) | ![The effective plan, dark theme](assets/readme/config-dark.png) |
+
+### 1. Docker Compose — recommended
+
+```sh
+docker compose --profile sim up -d --build
+```
+
+Open `http://127.0.0.1:8081/` and sign in as `admin` with the password the sim profile supplies (`.env`, or the public lab default `sim-dev-password-not-a-secret`). Browse the dashboard, then stop it with `docker compose --profile sim down`.
+
+For a real radio instead — a CH341/MeshToad granted to the container as exactly one USB device node, config bind-mounted, state in a named volume — see [`container/README.md`](container/README.md): the udev rule, `RR_RADIO_NODE`, `.env` and the `radio` profile.
+
+### 2. Docker — plain
+
+```sh
+docker build -t rustrepeater .
+docker run --rm -p 127.0.0.1:8081:8081 \
+  -e RR_ADMIN_PASSWORD='your-password' \
+  rustrepeater run /usr/share/rustrepeater/config.sim.toml
+```
+
+The image is baked with both seeds — `config.sim.toml` above, and `config.example.toml` for the radio — so there is no host config to assemble for the lab profile; the dashboard appears as soon as the run starts. Without `RR_ADMIN_PASSWORD` the run continues but the web API does not start (`web API disabled: …` in the log, the published port answers nothing) — the daemon never serves an open dashboard, so that is not a failure.
+
+### 3. Native — build from source
+
+```sh
+cd ui && npm ci && npm run build && cd ..   # the dashboard (compiled into the daemon)
+cargo build --release -p rr-daemon -p rustmesh-cli
+./target/release/rustrepeater run config/my-bench.toml
+```
+
+Requires Rust 1.99.1+ and the system libusb (`libusb-1.0-0-dev` and `pkg-config`). A config is required — start from `crates/rr-daemon/examples/config.web.toml` for a dashboard-first local run, or a config shaped like `container/config.sim.toml` for a no-radio lab run — and check it before trusting a radio to it.
+
 ## Status
 
 | Phase | State |
@@ -797,10 +841,10 @@ the security notes first: a password authenticates, it does not encrypt).
 The command-by-command runbook is [`container/README.md`](container/README.md);
 the design, the measurements and what is verified vs inferred is
 [`docs/containerization.md`](docs/containerization.md). The image builds for
-any architecture the base images publish (amd64 + arm64 verified against the
-registry); **no container has been built or run on this host yet** — its
-docker daemon was unreachable — so that document labels which claims are
-observed and which are derived from reading the tree.
+any architecture the base images publish — amd64 in CI on the mirror, and
+arm64 on this host for the bench — and the deployed container is the one the
+bench runs, so what that document labels as measured is what a running image
+answers.
 
 ## Development
 
@@ -901,3 +945,25 @@ licences of the crates and npm packages that end up in the binary, and **what
 redistributing this program obliges you to do** — which, for a GPL program, includes
 shipping its source.
 <!-- license:end -->
+
+## Published image
+
+The container job in `.github/workflows/ci.yml` builds the image and publishes it
+to the GitHub Container Registry — on a push, and nothing else:
+
+- `ghcr.io/dblaber/rustrepeater:latest` — the tip of `main`
+- `ghcr.io/dblaber/rustrepeater:v<version>` — the immutable release tag
+
+```sh
+docker pull ghcr.io/dblaber/rustrepeater:latest
+```
+
+The image is built from the published application tree on the GitHub mirror —
+the same `docker build` the CI smoke-checks. The commands in *Getting started*
+above build from source rather than pulling this, so the two are independent
+ways in.
+
+The publish steps have not been run yet — the first publish happens on the
+next push to `main` or a `v*` tag. A green container job says the push was
+attempted, not that the image is there; verify from the registry with the
+`docker pull` above, or the repository's packages page, after the run.

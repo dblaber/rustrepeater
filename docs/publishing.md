@@ -52,8 +52,9 @@ python3 tools/make-app-tree.py   . /path/to/rustrepeater    [--git URL] [--tag T
 
 Both default to the URLs in `tools/puburl.py`. Each refuses to write an output
 that still contains one of the tokens it substitutes — `LIBS_URL`, `LIBS_TAG`,
-`SELF_URL`, `SELF_MIRROR`, `APP_URL`, each written in a source file inside a pair
-of braces — which is the generator's own vocabulary, not any doubled brace: the
+`SELF_URL`, `SELF_MIRROR` and `APP_URL`, plus `APP_REGISTRY` and `REGISTRY_HOST`
+in the application tree, each written in a source file inside a pair of braces —
+which is the generator's own vocabulary, not any doubled brace: the
 trees ship Rust and TSX where doubled braces are ordinary characters. The
 application generator also refuses to leave a library crate in its tree.
 
@@ -304,6 +305,34 @@ nobody runs.
 `tools/ci.sh` is what the development workspace runs too, so CI is not a third
 definition of "green".
 
+**The mirror's container job also publishes the image — on a push, and only a push.**
+It builds the image and smoke-checks it (`rustrepeater --help` and `rmesh --help`)
+on every run, and then — only on a push to `main` or to a `v*` tag — pushes that
+image to GitHub Container Registry, `ghcr.io/dblaber/rustrepeater`. What each ref
+publishes is decided from the ref, not the commit: a push to `main` tags the image
+`latest` (mutable, tracks the default branch); a push of a `v*` tag tags it with
+**that tag and nothing else** — the immutable release tag (immutable because it
+is cut from the one place it should be: `main`); a pull request or a dispatch run
+builds and smoke-checks but pushes nothing, so a build never ships a tag nobody
+released. The image is the only artifact either tree publishes — the library
+repository ships no application binary and has no job that builds or pushes one.
+The publish is scoped to the one job: the workflow holds a read-only default
+(`permissions: contents: read`) and only the container job carries `packages: write`,
+with the built-in `GITHUB_TOKEN` — no stored credential is needed for it, and no
+secret that does not exist is named. The registry path is written once, in
+`tools/puburl.py`, and the workflow takes it from there; a hand-written image name
+in the YAML would be a second spelling of the same value.
+
+The publish is new with this change and **has not been run**: the workflow has not
+been re-pushed after it was written, so the first time the image actually lands in
+the registry is after this is pushed. What is proven today is the build half —
+`docker build` plus the two `--help` checks — which ran on the mirror on the first
+mirrored push. What is unproven is the login-and-push half: that the `GITHUB_TOKEN`
+authenticates, that the package is created in the registry on the first push, and
+that `docker pull` works from outside the repository. Until that has happened,
+the steps after the smoke checks are unverified, and a green job says the push was
+attempted, not that the image is there.
+
 **The toolchain is pinned, and the components are installed by the job.** Both
 definitions name one patch release (currently 1.99.1 — the version the checkout
 is graded with) rather than "latest stable", because `cargo fmt --all --check`
@@ -518,7 +547,13 @@ Two details about what arrives:
    new `Cargo.lock`**;
 4. push, and note in the release that the image published from it corresponds to
    this commit: GPL-3.0's §6 means a distributed container image carries an
-   obligation to keep its source reachable and named.
+   obligation to keep its source reachable and named. The publish happens
+   automatically: a push of a `v*` tag to the application repository makes the
+   mirror's container job push `ghcr.io/dblaber/rustrepeater:<tag>`, and a push of
+   `main` pushes the same image as `latest`. Verify it from the registry —
+   `docker pull ghcr.io/dblaber/rustrepeater:<tag>`, or the repository's packages
+   page — rather than from the workflow run: a green job says the push was
+   attempted, not that the image is there.
 
 Crates.io is a separate decision from a git tag: nothing here is published there
 yet, and the `rustmesh-*` names are reserved for that case. `Cargo.lock` is
@@ -560,4 +595,6 @@ run, and the healthcheck cannot see the difference. `docs/containerization.md`
 carries the measurement.
 
 **What is still not proven by any of this**: the `arm64` image build in CI (the
-GitHub job builds `linux/amd64`), and `[mqtt]` publishing from a container.
+GitHub job builds `linux/amd64`), `[mqtt]` publishing from a container, and —
+added in this change — the image push itself: the registry half of the container
+job has never run, and its first run is the proof.
