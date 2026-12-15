@@ -3533,7 +3533,13 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   record: GitLab primary, GitHub mirror, forced order (push and tag A, *then*
   generate B so its `Cargo.lock` resolves), one initial commit, and never
   `--mirror` / `--all` to a public remote, because the pre-split history is in
-  this clone's object store.
+  this clone's object store. A correction **after** the first push is a further
+  commit on `main`, never a force-push: `main` is protected against forced pushes
+  on gitlab.com and a maintainer cannot lift that for its own branch. The recipe
+  (clone the published branch over https, `rsync` a freshly generated tree over
+  it, read `git diff --cached --stat`, push over the **ssh** URL) is in
+  `docs/publishing.md`. Moving A's `v0.1.0` tag means **regenerating B**, because
+  its `Cargo.lock` pins the tag's commit — never hand-edit that lock.
 - Never gate a commit on `cargo test --workspace | tail` (or `| grep`): a pipeline
   reports the *last* command's status, so a compile error passes the `&&` and lands
   on origin — this happened with `f49d48e`. Use `cargo test --workspace 2>&1 | tail`

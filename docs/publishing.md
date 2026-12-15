@@ -30,11 +30,14 @@ GitLab is the primary because that is where the pipeline that gates a change
 runs and where issues are answered. The GitHub copies are to receive pushes from
 the primary's mirror job and are not a place to commit; nothing resolves a
 dependency from them, because a mirror's freshness is a property of a job, not of
-a person's intent. **As of this writing the two GitHub repositories exist and are
-empty and the mirror is not configured**, so the Actions workflows in these trees
-have never run. They are written so the mirror is tested the day it is wired up;
-until then, treat a green check on `github.com` as something this project does not
-have rather than as something it promises.
+a person's intent. **As of 2026-12-14 both mirrors are configured and green**:
+`main` is on GitHub in both repositories, `rustmesh`'s `v0.1.0` came with it, and
+`.github/workflows/ci.yml` has run on that push in both and passed. That is still
+not a reason to resolve a dependency from the mirror — a green check there is a
+recent *job's* answer, and the job is the mirror's, not the primary's pipeline.
+The credential is GitLab's own generated SSH key, held by GitHub as a write deploy
+key, and what it took to get from a red row to a green one is in
+[Mirroring GitLab → GitHub](#mirroring-gitlab--github).
 
 ## Generating a tree
 
@@ -147,11 +150,18 @@ instead:
 
 ```sh
 git clone "$LIBS_URL" work && cd work       # the published history is the base
-git rm -rq --cached . && find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-cp -a "$generated"/. . && git add -A
-git diff --stat HEAD | tail -1              # read this: it is the correction's size
-git commit && git push origin main          # a fast-forward: no force, no admin
+rsync -a --delete --exclude .git --exclude target/ \
+     "$generated"/ .                        # replace content, keep history
+git add -A
+git diff --cached --stat | tail -1          # read this: it is the correction's size
+git commit && git push "$LIBS_SSH_URL" main # a fast-forward: no force, no admin
 ```
+
+**Push by an explicit SSH URL.** An anonymous read of a public repository is over
+HTTPS, so a clone made that way has an HTTPS `origin`, and pushing to it asks for
+a username this host does not have: `could not read Username for
+'https://gitlab.com': No such device or address`. SSH authenticates without any
+stored credential, and it is the same identity the initial push used.
 
 Then, if the library half moved, move its tag and **regenerate** the application
 tree before publishing that one, because its lock names the tag's commit:
@@ -161,12 +171,22 @@ git tag -f v0.1.0 && git push -f origin v0.1.0       # tags are not protected
 python3 tools/make-app-tree.py . "$generated_app"    # lock now pins the moved tag
 ```
 
-`git diff --stat HEAD` before the commit is the check that makes this safe: it is
+`git diff --cached --stat` before the commit is the check that makes this safe: it is
 the whole difference between two generated trees, so it should read like the change
 that was made and nothing else — a file that moved for no reason means the
 generators were run with different arguments (the URL they were given is baked
 into `Cargo.toml`, `Cargo.lock`, the `Dockerfile` and the README). Run
 `tools/scan-clean.sh` after it, as always.
+
+**Expect `Cargo.lock` to move, and read it when it does.** The application
+generator deletes the workspace lock and runs `cargo generate-lockfile`, because a
+lock carried over from the development tree would pin the library crates by path.
+A fresh resolve therefore also re-resolves crates.io, so a regenerated tree can
+arrive with a normal dependency bump beside the intended change — one round moved
+`tracing` from 0.1.44 to 0.1.45 with no source change at all. That is not a defect
+and not a reason to hand-edit the lock back: `--locked` in the container build means
+*this lock*, whatever it says, and a version nobody read is worse than a version
+nobody bumped.
 
 Before any push, scan the tree for everything that identifies **a machine rather
 than the program**: a private key, an absolute home path, a hostname or a LAN
@@ -273,10 +293,13 @@ Both hosts run one script: `tools/ci.sh` (`cargo fmt --check` · the leak scan's
 `build.rs` embeds `ui/dist` and the bundle tests skip when it is absent).
 `.gitlab-ci.yml` runs it on the primary; `.github/workflows/ci.yml` runs the same
 script on the mirror, plus the container build, which is graded there because that
-is where a Docker runner exists — and that file has never run, for the reason
-above. Keeping the list in one file is the point: two pipelines written out twice
-drift, and a step that passes on one host while it has been deleted on the other
-is a claim about a check nobody runs.
+is where a Docker runner exists. **Both have now run**: the first push the mirror
+made triggered the workflow on each repository and both passed — `fmt · clippy ·
+test · doc` in both, and in this repository the `container build` job as well, on a
+clone of the published tree with no local checkout of anything. Keeping the list in
+one file is the point: two pipelines written out twice drift, and a step that
+passes on one host while it has been deleted on the other is a claim about a check
+nobody runs.
 
 `tools/ci.sh` is what the development workspace runs too, so CI is not a third
 definition of "green".
@@ -413,16 +436,77 @@ GitLab does this natively, and a **push** mirror is available on the free tier
 6. **Mirror only protected branches**. Naming branches by regular expression
    (**Mirror specific branches**) is a paid feature; on the free tier the
    protected-branch checkbox is the filter, and `main` is protected by default.
-7. **Mirror repository**, then **Update now** to test it — GitLab.com will not
-   honour another manual update for five minutes, so if the first one is red,
-   read the row before trying again.
+7. **Host keys** — press **Detect host keys** and keep all three. Over SSH, `ssh`
+   refuses a host it has no key for, whatever the deploy key says, and the field is
+   on the create form only: skipping it means deleting the row and starting again.
+8. **Mirror repository**, then read the row's **Copy SSH public key** and register
+   *that* key on GitHub — it is the row's own key, not one an earlier row showed.
+   Then **Update now** to test it; GitLab.com will not honour another manual update
+   for five minutes, so if the first one is red, read the row before trying again.
 
 The mirror row under the same settings page carries the last update's status and
 error. That row, not the GitHub repository, is where a stale mirror is explained.
 
+There is no free way to script any of this: GitLab's mirroring endpoints are a
+paid-tier API, so on the free tier the settings page is the only way in, and the
+values above are worth writing down for exactly that reason.
+
 Mirroring is one-directional. A pull request opened on the GitHub mirror is a
 conversation in a place that will be overwritten: close it and ask for a merge
 request on the primary.
+
+### What configuring the mirror measured (2026-12-14)
+
+Both repositories are mirrored now, with the form values above: URL
+`ssh://git@github.com/<owner>/<repo>.git`, direction push, authentication method
+`ssh_public_key`, username `git`, *keep divergent refs* and *mirror only protected
+branches* on, and the three `github.com` host keys from **Detect host keys**.
+Getting there cost two failures that were not the deploy key's fault, and both are
+worth knowing before the first red row.
+
+**1. Host keys are a creation-time input.** The first `rustmesh` row was created
+without them, and **Update now** answered, on hover over the row's badge:
+
+```text
+13:get remote references: create git ls-remote: exit status 128, stderr:
+"Host key verification failed.
+fatal: Could not read from remote repository.
+```
+
+Re-submitting the same form *with* the detected host keys did not clear it: the
+update path does not re-read that field, because it only exists on the create form.
+GitLab's own troubleshooting page for this error says the same — delete the mirror
+and create it again. That is the fix, and the field is not optional hardening: over
+SSH, `ssh` refuses a host it has no key for no matter what the deploy key says.
+
+**2. The SSH public key belongs to the mirror row, not the project.** Re-creating
+the row produced a **different** public key from the one the first row had shown
+and that had already been added to GitHub as a deploy key — confirmed by comparing
+`gh api repos/<owner>/<repo>/keys` against the row's *Copy SSH public key* button.
+And this failure does not announce itself: the row sat on a spinning **Updating**
+for over an hour, with *Last update attempt* set and *Last successful update* still
+**Never**, refusing another update the whole time. A stale deploy key here looks
+like a hung job, not like an authentication refusal, so read the key off the row
+rather than reusing one registered for an earlier row.
+
+**3. In the right order it takes seconds.** Create the row with the host keys, read
+its key from the row, register that key on GitHub (`gh api
+repos/<owner>/<repo>/keys -X POST -f title=gitlab-push-mirror -F read_only=false
+-f key="…"`, which answers `"read_only": false, "enabled": true`), delete the stale
+key — a repository carrying a key nobody uses is a diagnostic trap — then press
+**Update now**. The successful update finished in under a minute and filled in both
+*Last update attempt* and *Last successful update*.
+
+Two details about what arrives:
+
+* **Tags come over**, even with *mirror only protected branches* ticked: that
+  option filters branches, not tags. `rustmesh`'s `v0.1.0` is on the mirror.
+  `rustrepeater` has no tag there because it has no tag on the primary either — only
+  the library repository is consumed by tag, so only it carries one.
+* **GitHub's workflow fires on the mirrored push.** Both repositories ran `ci` on
+  the commit the mirror delivered and both passed. That is the point of shipping the
+  file, and it is a reason to keep the two pipelines one script: a failure now
+  appears on a host where nobody is watching the run.
 
 ## Releasing
 
@@ -455,3 +539,25 @@ still shows a green pipeline, because the pipeline runs with the owner's token.
 `--locked` is what makes the second command grade the commit the lock names rather
 than whatever the tag points at today — which is also what makes step 4's source
 statement checkable.
+
+## What the first publication measured (2026-12-14)
+
+Both repositories exist, are public, and are green on `main`. The checks that
+decided it, and what each one answered:
+
+| Check | Answer |
+| --- | --- |
+| `cargo install --git …/rustmesh --tag v0.1.0 --bin rmesh rustmesh-cli` from a clean host | **exit 0, no credential.** The tag is anonymously readable, which is the only proof that the release exists for anyone else |
+| `tools/ci.sh` in each published tree | green in both: the dashboard build, `fmt`, `clippy --all-targets -D warnings`, the workspace tests, `doc` twice |
+| the first pipeline pair | **red**, and only a runner could say so — the dev tree's `tools/ci.sh` had been green throughout. Two CI-config defects and one `rusb` panic on a host with no USB; see *rusb enumeration* in `docs/containerization.md` and the CI section above |
+| `docker build .` in a clone of the published application tree | completed, and the image's `/usr/local/bin` holds `rustrepeater` **and** `rmesh`. That is the `cargo install --git … --tag …` branch of `tools/build-bins.sh`, which a development workspace never takes |
+| `tools/scan-clean.sh` in each published tree | clean, after its self-test had been verified to fail on planted leaks |
+
+Three of the published files described a container's behaviour wrongly, and the
+build above is what caught it: a `[web] admin_password_env` naming a variable that
+is absent from the environment disables the **web listener**, it does not stop the
+run, and the healthcheck cannot see the difference. `docs/containerization.md`
+carries the measurement.
+
+**What is still not proven by any of this**: the `arm64` image build in CI (the
+GitHub job builds `linux/amd64`), and `[mqtt]` publishing from a container.
