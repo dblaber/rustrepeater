@@ -4,16 +4,24 @@ name: ci
 # `.gitlab-ci.yml` beside this file — and both are thin callers of one script,
 # `tools/ci.sh`, so the step list cannot be true on one host and stale on the
 # other. What is *not* shared is the image config and the container job, which
-# only runs here (see the note on that job).
+# only runs here (see the note on that job). The image job also *publishes*
+# the built image to a registry its readers pull from — see the note below it.
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+
+# The default for this workflow, and for its jobs that do not name their own:
+# a built-in GITHUB_TOKEN with read-only contents. `packages: write` is scoped
+# to the one job that pushes an image, so no other job can write to a package.
+permissions:
+  contents: read
 
 jobs:
   workspace:
@@ -41,6 +49,11 @@ jobs:
   image:
     name: container build
     runs-on: ubuntu-latest
+    # Scoped to this job, not the workflow: only the job that pushes can write
+    # a package, and only the action that logs in can use it.
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       # Proves the thing a README claim cannot: that the published tree builds a
@@ -54,6 +67,44 @@ jobs:
       # (2026-12-14): the image built on `ubuntu-latest` and both checks below
       # passed on a clone with no local checkout of the library repository.
       - run: docker build -t rustrepeater:ci .
-      - run: |
+      - name: Smoke checks
+        run: |
           docker run --rm --entrypoint /usr/local/bin/rustrepeater rustrepeater:ci --help > /dev/null
           docker run --rm --entrypoint /usr/local/bin/rmesh rustrepeater:ci --help > /dev/null
+      # Publish to the GitHub Container Registry — the only registry this job
+      # can reach without a stored credential, because the job already runs on
+      # the mirror and the built-in GITHUB_TOKEN has packages: write — with no
+      # registry of its own to push to. What is published is decided from the
+      # ref, not from which commit was pushed: a push to main publishes `latest`
+      # (the mutable tag that tracks the default branch); a push of a `v*` tag
+      # publishes the tag itself (`ghcr.io/dblaber/rustrepeater:v<version>`,
+      # immutable — that is the release); a pull request or a dispatch run
+      # publishes nothing, at all, so a build never ships a tag nobody released.
+      # The registry path is the one `tools/puburl.py` holds — a hand-written
+      # image name in this file would be a second spelling of it.
+      - name: Decide what this ref publishes
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "tags=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "${{ github.ref }}" in
+            refs/heads/main) echo "tags=latest" >> "$GITHUB_OUTPUT" ;;
+            refs/tags/v*)   echo "tags=${{ github.ref_name }}" >> "$GITHUB_OUTPUT" ;;
+            *)             echo "tags=" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - name: Log in to the registry
+        if: steps.target.outputs.tags != ''
+        uses: docker/login-action@v3
+        with:
+          registry: "ghcr.io"
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag and push
+        if: steps.target.outputs.tags != ''
+        run: |
+          for tag in ${{ steps.target.outputs.tags }}; do
+            docker tag rustrepeater:ci "ghcr.io/dblaber/rustrepeater:$tag"
+            docker push "ghcr.io/dblaber/rustrepeater:$tag"
+          done

@@ -38,7 +38,7 @@ import shutil
 import subprocess
 import sys
 
-from puburl import APP_MIRROR, APP_URL, LIBS_TAG, LIBS_URL, UNPUBLISHED
+from puburl import APP_MIRROR, APP_REGISTRY, APP_URL, LIBS_TAG, LIBS_URL, REGISTRY_HOST, UNPUBLISHED
 # Everything the library repository holds: these directories are what this tree
 # loses, and the two `*-cli`/`*-spike` packages among them are the reason the
 # published Dockerfile has an install path at all.
@@ -159,6 +159,8 @@ def tokens(args) -> dict:
         "{{LIBS_URL}}": args.git,
         "{{LIBS_TAG}}": args.tag,
         "{{APP_URL}}": APP_URL,
+        "{{APP_REGISTRY}}": APP_REGISTRY,
+        "{{REGISTRY_HOST}}": REGISTRY_HOST,
         "{{SELF_URL}}": args.self_url,
         "{{SELF_MIRROR}}": args.self_mirror,
     }

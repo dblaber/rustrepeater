@@ -3,8 +3,9 @@
 
 Both generators import this, because the same URL appears in a generated
 `Cargo.toml`, in a README's install lines, in the application's
-`[workspace.dependencies]`, and in the Dockerfile's build args — and four places
-that must agree are four places that drift.
+`[workspace.dependencies]`, in the Dockerfile's build args, and — in the
+application workflow — in the image reference — and four-plus places that must
+agree are four-plus places that drift.
 
 **GitLab is the primary.** It is what `Cargo.toml`'s `repository` names, what the
 READMEs tell a reader to clone, and what the application tree resolves its
@@ -28,6 +29,17 @@ LIBS_TAG = "v0.1.0"
 #: The application tree (repo B).
 APP_URL = f"https://gitlab.com/{GITLAB_GROUP}/rustrepeater"
 APP_MIRROR = f"https://github.com/{GITHUB_USER}/rustrepeater"
+
+#: Where the application image is published: GitHub Container Registry, under
+#: the mirror's own namespace. The one image either tree builds — the library
+#: tree ships no application binary, so it has no image job and no registry.
+#: GitHub, not GitLab: the container job only runs on the mirror (the GitLab
+#: primary has no Docker executor), so pushing to a registry it cannot reach
+#: would be a step that never runs. The registry's *host* is written beside this
+#: so the workflow's login step takes one source of truth for it, not two
+#: spellings that can drift.
+REGISTRY_HOST = "ghcr.io"
+APP_REGISTRY = f"{REGISTRY_HOST}/{GITHUB_USER}/rustrepeater"
 
 #: What `--git`/`--repository` hold when no publication URL has been decided.
 #: Nothing resolves it, so a generator run that still holds it cannot produce a
