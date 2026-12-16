@@ -2,8 +2,7 @@
 
 The Rust LoRa-mesh stack: drivers for an SX1262 radio on a USB or SPI bridge,
 the LoRa timing math it needs, and the Meshtastic and MeshCore air frames —
-each one usable on its own, none of them requiring the repeater that this
-project also ships.
+each one usable on its own.
 
 If you want the repeater, see the application repository: `rustrepeater` is the
 daemon, the web API and the dashboard, and it is GPL-3.0-or-later. Everything
