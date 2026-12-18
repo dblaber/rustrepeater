@@ -651,7 +651,7 @@ pub(crate) fn first_draft_error(slots: &[SlotDraft]) -> Option<String> {
             if let Some(proto) = identity_protocol(value) {
                 if proto != d.protocol {
                     return Some(format!(
-                        "slot {:?} is {} air, but the {} identity leaves on {} air",
+                        "slot {:?} is a {} slot, but the {} identity is {}",
                         d.name,
                         d.protocol,
                         identity_label(value).unwrap_or(value),

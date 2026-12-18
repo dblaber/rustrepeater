@@ -351,7 +351,7 @@ function Policy({
               v={
                 relay?.enabled
                   ? `on · up to ${relay.max_hops} hops · ${
-                      relay.same_slot ? "same air" : "other slots"
+                      relay.same_slot ? "same slot" : "other slots"
                     } · ${relay.contention ? "contention" : "fixed delay"}`
                   : "off"
               }
