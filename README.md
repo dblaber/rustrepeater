@@ -5,7 +5,7 @@ a CH341 USB bridge, scans a plan of slots, and repeats traffic under the same
 rules the stock firmware uses. One binary carries the daemon, a web dashboard,
 and a REST/websocket API.
 
-It repeats on the air it is configured for — and only that: `monitor` and
+It repeats the traffic it is configured for — and only that: `monitor` and
 `survey` never key the transmitter, MeshCore forwarding is opt-in, and the
 identity broadcasts are off until you arm them.
 
@@ -84,7 +84,7 @@ returns a key, and every field that is unknown is blank rather than guessed.
 
 **The first thing to set on a real run**, in this order:
 
-1. a channel key — `/channels` (`[channel]`, `[[mc_channels]]`). Both airframes'
+1. a channel key — `/channels` (`[channel]`, `[[mc_channels]]`). Both protocols'
    published default keys are armed for RX out of the box, so a run decodes the
    public channel before you add anything;
 2. the scan plan — `/slots`;
@@ -92,8 +92,8 @@ returns a key, and every field that is unknown is blank rather than guessed.
 
 ### The config file
 
-Everything lives in one TOML file; a slot is one air, and the loop visits slots
-in order. The same keys are editable in the dashboard.
+Everything lives in one TOML file; a slot is one protocol on one frequency,
+and the loop visits slots in order. The same keys are editable in the dashboard.
 
 ```toml
 [device]
@@ -246,7 +246,7 @@ a supervisor sees one continuous process. [`daemon.md`](docs/daemon.md) is the
 reference: modes, the companion socket, capture and replay, and a radio that is
 unplugged mid-run.
 
-## Two airframes, and the rules that keep a net alive
+## Two protocols, and the rules that keep a net alive
 
 * **Meshtastic** rebroadcast timing comes from firmware's `DeviceConfig` roles —
   a `client` transmits in the late window and cancels its queued relay when
@@ -260,7 +260,7 @@ unplugged mid-run.
   `path_hash = "auto"` and the daemon derives it, so your repeats show up
   attributed to your node rather than being dropped by every client's dedup
   table. `same_slot` is what makes a one-radio repeater possible at all: it
-  forwards back out of the air the frame arrived on, bounded by that stamp plus
+  forwards back out of the channel the frame arrived on, bounded by that stamp plus
   dedup recorded the instant a frame is heard.
 
 Adverts and node-info broadcasts make the radio a named node, and **all of them
@@ -297,7 +297,7 @@ absent. [`fabric.md`](docs/fabric.md) is the bridge policy.
 ## Telemetry out
 
 `[mqtt]` publishes `status` (retained, with a Last Will), `rx`, `tx` and
-`metrics`. Off unless enabled. The bus is **per airframe**: one table, two
+`metrics`. Off unless enabled. The bus is **per protocol**: one table, two
 sessions, two topic trees, and Meshtastic's is firmware's `ServiceEnvelope`
 contract byte for byte, so a stock meshmonitor or gateway UI ingests it
 unchanged. Each protocol may name its own broker and credential. A clean stop
@@ -342,8 +342,8 @@ the commit it was read at — is
 | Project | What |
 |---|---|
 | [Meshtastic firmware](https://github.com/meshtastic/firmware) | the protocol this repeats: every relay decision, rebroadcast window and packet field is cited to its source, gap by gap, in [`protocol-adherence.md`](docs/protocol-adherence.md) |
-| [MeshCore](https://github.com/meshcore-dev/meshcore) | the second airframe: frame layout, the group-channel rule and the advert timestamp rule |
-| [openhop_repeater](https://github.com/openhop-dev/openhop_repeater) | a Python repeater for the same hardware and an independent implementation of both airframes; its driver is this project's byte-level ground truth (`tools/openhop-lab/`), and its checked-in 868 MHz radio settings are stale for a US bench |
+| [MeshCore](https://github.com/meshcore-dev/meshcore) | the second protocol: frame layout, the group-channel rule and the advert timestamp rule |
+| [openhop_repeater](https://github.com/openhop-dev/openhop_repeater) | a Python repeater for the same hardware and an independent implementation of both protocols; its driver is this project's byte-level ground truth (`tools/openhop-lab/`), and its checked-in 868 MHz radio settings are stale for a US bench |
 | [RadioLib](https://github.com/stag57/RadioLib) | the SX1262 opcode and register constants, cross-checked against the datasheet and verified on hardware |
 | YayRF (`yaymesh-firmware`) | Arduino/ESP32 firmware for these radios. Four of its reliability behaviours are ported here behind opt-in flags: adaptive CAD detection peak, a wake-slot idle cadence, false-hit accounting, flood retries with overhear route learning |
 | yaymesh and `meshmonitor` | a MeshCore + Meshtastic client and its companion gateway: the gateway-side decrypt and decode path this daemon's MQTT uplink was cross-validated against, and the ingestion point for [`mqtt.md`](docs/mqtt.md) |

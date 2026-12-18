@@ -36,8 +36,8 @@ This checkout, the source of truth for both published repositories:
 | `crates/rustmesh-spidev` | `LoraBus` over `/dev/spidevX.Y` for SBC hats — never tested on hardware |
 | `crates/rustmesh-sim` | an in-process pair of simulated SX1262s on a named medium (lab only) |
 | `crates/rustmesh-airtime` | airtime, symbol timing, LDRO rule, duty budget |
-| `crates/rustmesh-meshtastic` | air frames: header codec, channel crypto, presets, signed adverts |
-| `crates/rustmesh-meshcore` | air frames: framing, group channels, signing and verifying adverts |
+| `crates/rustmesh-meshtastic` | radio frames: header codec, channel crypto, presets, signed adverts |
+| `crates/rustmesh-meshcore` | radio frames: framing, group channels, signing and verifying adverts |
 | `crates/rustmesh-radio` | board bring-up shared by daemon and CLI |
 | `crates/rr-daemon` | the daemon: scan loop, relay policy, web API, MQTT publisher |
 | `crates/rustmesh-cli` | `rmesh` |
@@ -67,14 +67,14 @@ each harness answers and what it needs to run.
 
 Phase 0–3 complete; Phase 4 (the web API and dashboard) landed. The receipts:
 
-* Both airframes **received by a third party**: a Meshtastic bot on the private
+* Both protocols **received by a third party**: a Meshtastic bot on the private
   channel answered our node id; a MeshCore client rendered our text, and its app
   counted the two repeaters' copies as one; our signed advert put a new node in
   that app.
 * **Our MeshCore relay witnessed by another node** — a third-party text, our
   stamped copy (`mode=0x20 irq=0x0001`), and a second node logging our stamp
   `path=7d`. Our forwarded copy is byte-identical in shape to the foreign
-  repeaters' copies on this air.
+  repeaters' copies on this net.
 * **On air**: `role = client`, MeshCore advert + relay + cross-slot repeat, the
   signed advert, a CAD-probe scanner decoding frames, and a live position
   broadcast, all verified with `[mc_relay] contention` on.
