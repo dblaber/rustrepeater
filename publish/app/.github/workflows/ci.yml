@@ -3,9 +3,10 @@ name: ci
 # Runs on the GitHub mirror. The primary is GitLab, whose pipeline is
 # `.gitlab-ci.yml` beside this file — and both are thin callers of one script,
 # `tools/ci.sh`, so the step list cannot be true on one host and stale on the
-# other. What is *not* shared is the image config and the container job, which
-# only runs here (see the note on that job). The image job also *publishes*
-# the built image to a registry its readers pull from — see the note below it.
+# other. What is *not* shared is the image config and the container jobs, which
+# only run here (see the note on the `image` job). The image jobs also
+# *publish* the built images to a registry their readers pull from — see the
+# note below them.
 
 on:
   push:
@@ -19,7 +20,7 @@ env:
 
 # The default for this workflow, and for its jobs that do not name their own:
 # a built-in GITHUB_TOKEN with read-only contents. `packages: write` is scoped
-# to the one job that pushes an image, so no other job can write to a package.
+# to the jobs that push an image, so no other job can write to a package.
 permissions:
   contents: read
 
@@ -46,44 +47,21 @@ jobs:
       # stage.
       - run: sh tools/ci.sh
 
-  image:
-    name: container build
+  # Decides, once, what this ref publishes. This is the single source of truth
+  # the three image jobs and the manifest job all read, so the rule cannot be
+  # true in one job and stale in another. A push to main publishes `latest` (the
+  # mutable tag that tracks the default branch); a push of a `v*` tag publishes
+  # the tag itself (`{{APP_REGISTRY}}:v<version>`, immutable — that is the
+  # release); a pull request or a dispatch run publishes nothing, at all, so a
+  # build never ships a tag nobody released. The empty output is what gates every
+  # push step and the whole manifest job.
+  plan:
+    name: decide what this ref publishes
     runs-on: ubuntu-latest
-    # Scoped to this job, not the workflow: only the job that pushes can write
-    # a package, and only the action that logs in can use it.
-    permissions:
-      contents: read
-      packages: write
+    outputs:
+      tags: ${{ steps.target.outputs.tags }}
     steps:
-      - uses: actions/checkout@v4
-      # Proves the thing a README claim cannot: that the published tree builds a
-      # working container from a published tag of the library repository, on a
-      # clone with no local checkouts of anything. `tools/build-bins.sh` takes the
-      # same URL and tag the manifest names, baked in by the generator.
-      #
-      # This job exists on GitHub only: on the GitLab primary it would need a
-      # Docker executor or a dind service, so the container is graded here and,
-      # offline, by `tools/build-bins.sh`. Measured on the first mirrored push
-      # (2026-12-14): the image built on `ubuntu-latest` and both checks below
-      # passed on a clone with no local checkout of the library repository.
-      - run: docker build -t rustrepeater:ci .
-      - name: Smoke checks
-        run: |
-          docker run --rm --entrypoint /usr/local/bin/rustrepeater rustrepeater:ci --help > /dev/null
-          docker run --rm --entrypoint /usr/local/bin/rmesh rustrepeater:ci --help > /dev/null
-      # Publish to the GitHub Container Registry — the only registry this job
-      # can reach without a stored credential, because the job already runs on
-      # the mirror and the built-in GITHUB_TOKEN has packages: write — with no
-      # registry of its own to push to. What is published is decided from the
-      # ref, not from which commit was pushed: a push to main publishes `latest`
-      # (the mutable tag that tracks the default branch); a push of a `v*` tag
-      # publishes the tag itself (`{{APP_REGISTRY}}:v<version>`,
-      # immutable — that is the release); a pull request or a dispatch run
-      # publishes nothing, at all, so a build never ships a tag nobody released.
-      # The registry path is the one `tools/puburl.py` holds — a hand-written
-      # image name in this file would be a second spelling of it.
-      - name: Decide what this ref publishes
-        id: target
+      - id: target
         run: |
           if [ "${{ github.event_name }}" != "push" ]; then
             echo "tags=" >> "$GITHUB_OUTPUT"
@@ -94,17 +72,133 @@ jobs:
             refs/tags/v*)   echo "tags=${{ github.ref_name }}" >> "$GITHUB_OUTPUT" ;;
             *)             echo "tags=" >> "$GITHUB_OUTPUT" ;;
           esac
+
+  # Builds the container for each architecture, smoke-tests it, and — when this
+  # ref publishes — pushes a per-architecture tag. Three architectures, three
+  # build shapes, one matrix:
+  #
+  #   amd64   native on ubuntu-latest, the plain Dockerfile.
+  #   arm64   native on ubuntu-24.04-arm — a free arm64 runner for public repos —
+  #           building the plain Dockerfile. No emulation: the runner *is* arm64,
+  #           and every base image in that Dockerfile is multi-arch.
+  #   riscv64 cross-compiled on ubuntu-latest through Dockerfile.riscv64, whose
+  #           builder stages run natively and whose C toolchain is zig, so the
+  #           *build* needs no emulation either; qemu is registered only for the
+  #           smoke run below, which actually executes a riscv64 binary.
+  #
+  # Each job pushes `<tag>-<arch>` (e.g. `latest-arm64`); the `image-manifest`
+  # job merges those three into the single `<tag>` a reader pulls. Building each
+  # architecture on a native or cross runner and merging afterwards is what keeps
+  # this fast and emulation-free — a single `buildx --platform` build would run
+  # every RUN step under qemu, minutes slower, and would need qemu for amd64 and
+  # arm64 as well.
+  #
+  # These jobs exist on GitHub only: on the GitLab primary they would need a
+  # Docker executor or a dind service, so the container is graded here and,
+  # offline, by `tools/build-bins.sh`. Measured on the first mirrored push
+  # (2026-12-14): the image built on `ubuntu-latest` and both smoke checks passed
+  # on a clone with no local checkout of the library repository. The registry
+  # path is the one `tools/puburl.py` holds — a hand-written image name in this
+  # file would be a second spelling of it.
+  image:
+    name: container build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs: plan
+    # Scoped to this job, not the workflow: only the jobs that push can write a
+    # package, and only the action that logs in can use it.
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            dockerfile: Dockerfile
+            qemu: false
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            dockerfile: Dockerfile
+            qemu: false
+          - arch: riscv64
+            runner: ubuntu-latest
+            dockerfile: Dockerfile.riscv64
+            qemu: true
+    steps:
+      - uses: actions/checkout@v4
+      # Proves the thing a README claim cannot: that the published tree builds a
+      # working container from a published tag of the library repository, on a
+      # clone with no local checkouts of anything. `tools/build-bins.sh` takes
+      # the same URL and tag the manifest names, baked into *both* Dockerfiles by
+      # the generator (tools/make-app-tree.py).
+      - name: Build
+        run: docker build -f ${{ matrix.dockerfile }} -t rustrepeater:ci-${{ matrix.arch }} .
+      # Only riscv64 needs it: amd64 and arm64 build on their own architecture,
+      # and riscv64's *build* is a native cross-compile. This registers the binfmt
+      # handler so the smoke run can execute a riscv64 binary on an amd64 runner.
+      - name: Install qemu (riscv64 smoke run only)
+        if: matrix.qemu
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ${{ matrix.arch }}
+      - name: Smoke checks
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/rustrepeater rustrepeater:ci-${{ matrix.arch }} --help > /dev/null
+          docker run --rm --entrypoint /usr/local/bin/rmesh rustrepeater:ci-${{ matrix.arch }} --help > /dev/null
       - name: Log in to the registry
-        if: steps.target.outputs.tags != ''
+        if: needs.plan.outputs.tags != ''
         uses: docker/login-action@v3
         with:
           registry: "{{REGISTRY_HOST}}"
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Tag and push
-        if: steps.target.outputs.tags != ''
+      - name: Tag and push this architecture
+        if: needs.plan.outputs.tags != ''
         run: |
-          for tag in ${{ steps.target.outputs.tags }}; do
-            docker tag rustrepeater:ci "{{APP_REGISTRY}}:$tag"
-            docker push "{{APP_REGISTRY}}:$tag"
+          for tag in ${{ needs.plan.outputs.tags }}; do
+            docker tag rustrepeater:ci-${{ matrix.arch }} "{{APP_REGISTRY}}:$tag-${{ matrix.arch }}"
+            docker push "{{APP_REGISTRY}}:$tag-${{ matrix.arch }}"
+          done
+
+  # Merges the three per-architecture tags into the one tag a reader pulls, so
+  # `docker pull {{APP_REGISTRY}}:latest` (or `:v<version>`) resolves to the image
+  # for the reader's architecture. `imagetools create` builds the manifest list in
+  # the registry from the per-arch images the `image` job pushed — a metadata
+  # operation, so it runs no image and needs no qemu. The verify step reads the
+  # manifest back and fails if any of the three platforms is missing, which
+  # catches a per-arch push that never landed. Gated on the plan's output, exactly
+  # like the push steps: a pull request builds and smoke-tests all three but
+  # publishes nothing.
+  image-manifest:
+    name: container manifest
+    runs-on: ubuntu-latest
+    needs: [plan, image]
+    if: needs.plan.outputs.tags != ''
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: "{{REGISTRY_HOST}}"
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create the multi-arch manifest
+        run: |
+          for tag in ${{ needs.plan.outputs.tags }}; do
+            docker buildx imagetools create \
+              -t "{{APP_REGISTRY}}:$tag" \
+              "{{APP_REGISTRY}}:$tag-amd64" \
+              "{{APP_REGISTRY}}:$tag-arm64" \
+              "{{APP_REGISTRY}}:$tag-riscv64"
+          done
+      - name: Verify all three platforms landed
+        run: |
+          for tag in ${{ needs.plan.outputs.tags }}; do
+            out=$(docker buildx imagetools inspect "{{APP_REGISTRY}}:$tag")
+            echo "$out"
+            for plat in linux/amd64 linux/arm64 linux/riscv64; do
+              echo "$out" | grep -q "$plat" || { echo "FAIL: $tag manifest lacks $plat" >&2; exit 1; }
+            done
           done

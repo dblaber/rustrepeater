@@ -176,7 +176,7 @@ python3 tools/make-app-tree.py . "$generated_app"    # lock now pins the moved t
 the whole difference between two generated trees, so it should read like the change
 that was made and nothing else — a file that moved for no reason means the
 generators were run with different arguments (the URL they were given is baked
-into `Cargo.toml`, `Cargo.lock`, the `Dockerfile` and the README). Run
+into `Cargo.toml`, `Cargo.lock`, **both** Dockerfiles and the README). Run
 `tools/scan-clean.sh` after it, as always.
 
 **Expect `Cargo.lock` to move, and read it when it does.** The application
@@ -278,7 +278,7 @@ grep -rnE -e "[g]it\+file://" -e "[f]ile://$HOME" -e "[f]ile:///[h]ome/" \
   by another account still sees it), and a `file://` URL naming a bare repository.
   One of those means the tree was generated with the local path used to grade it,
   which resolves on one machine and on nobody else's, and it reaches
-  `Cargo.toml`, the `Dockerfile` build args, the README's install lines *and*
+  `Cargo.toml`, **both** Dockerfiles' build args, the README's install lines *and*
   `Cargo.lock`. This is deliberately not `grep -rn "file://"`: the scheme alone
   also matches this page and `tools/make-app-tree.py`, which name it as the thing
   to look out for, and `file:///tmp/…` appears here as the example of what to look
@@ -308,30 +308,56 @@ definition of "green".
 **The mirror's container job also publishes the image — on a push, and only a push.**
 It builds the image and smoke-checks it (`rustrepeater --help` and `rmesh --help`)
 on every run, and then — only on a push to `main` or to a `v*` tag — pushes that
-image to GitHub Container Registry, `ghcr.io/dblaber/rustrepeater`. What each ref
-publishes is decided from the ref, not the commit: a push to `main` tags the image
-`latest` (mutable, tracks the default branch); a push of a `v*` tag tags it with
-**that tag and nothing else** — the immutable release tag (immutable because it
-is cut from the one place it should be: `main`); a pull request or a dispatch run
-builds and smoke-checks but pushes nothing, so a build never ships a tag nobody
-released. The image is the only artifact either tree publishes — the library
-repository ships no application binary and has no job that builds or pushes one.
-The publish is scoped to the one job: the workflow holds a read-only default
-(`permissions: contents: read`) and only the container job carries `packages: write`,
-with the built-in `GITHUB_TOKEN` — no stored credential is needed for it, and no
-secret that does not exist is named. The registry path is written once, in
-`tools/puburl.py`, and the workflow takes it from there; a hand-written image name
-in the YAML would be a second spelling of the same value.
+image to GitHub Container Registry, `ghcr.io/dblaber/rustrepeater`. The container
+work is now **three architectures and a manifest**, in four jobs: a `plan` job, an
+`image` matrix, and an `image-manifest` job.
 
-The publish is new with this change and **has not been run**: the workflow has not
-been re-pushed after it was written, so the first time the image actually lands in
-the registry is after this is pushed. What is proven today is the build half —
-`docker build` plus the two `--help` checks — which ran on the mirror on the first
-mirrored push. What is unproven is the login-and-push half: that the `GITHUB_TOKEN`
-authenticates, that the package is created in the registry on the first push, and
-that `docker pull` works from outside the repository. Until that has happened,
-the steps after the smoke checks are unverified, and a green job says the push was
-attempted, not that the image is there.
+The `plan` job decides **once** what the ref publishes, and that decision is the
+single source of truth the other jobs read — a rule cannot be true in one job and
+stale in another. A push to `main` publishes `latest` (the mutable tag that tracks
+the default branch); a push of a `v*` tag publishes **that tag and nothing else** —
+the immutable release tag (immutable because it is cut from the one place it should
+be: `main`); a pull request or a dispatch run publishes nothing, at all, so a build
+never ships a tag nobody released. The empty output is what gates every push step
+and the whole manifest job.
+
+The `image` matrix builds each architecture on its own runner and pushes a
+per-architecture tag (`<tag>-amd64`, `<tag>-arm64`, `<tag>-riscv64`) when the plan
+publishes: amd64 natively on `ubuntu-latest`, arm64 natively on `ubuntu-24.04-arm`
+(a free arm64 runner for public repos — no emulation, the runner *is* arm64), and
+riscv64 cross-compiled on `ubuntu-latest` through `Dockerfile.riscv64`, whose builder
+stages run natively and whose runtime stage is COPY-only, so the *build* needs no
+emulation either — qemu is registered only for the riscv64 smoke run, which actually
+executes a riscv64 binary. Building each architecture natively or cross and merging
+afterwards is what keeps this fast and emulation-free; a single `buildx --platform`
+build would run every `RUN` step under qemu, minutes slower, and would need qemu for
+amd64 and arm64 as well. The `image-manifest` job then runs
+`docker buildx imagetools create` to merge the three per-arch tags into the single
+`<tag>` a reader pulls, and reads the manifest back, failing if any of
+`linux/amd64`, `linux/arm64`, `linux/riscv64` is missing — which catches a per-arch
+push that never landed. `imagetools create` is a registry metadata operation, so it
+runs no image and needs no qemu. The image is the only artifact either tree
+publishes — the library repository ships no application binary and has no job that
+builds or pushes one. The publish is scoped to the jobs that push: the workflow holds
+a read-only default (`permissions: contents: read`), and only the `image` and
+`image-manifest` jobs carry `packages: write`, with the built-in `GITHUB_TOKEN` — no
+stored credential is needed for it, and no secret that does not exist is named. The
+registry path is written once, in `tools/puburl.py`, and the workflow takes it from
+there; a hand-written image name in the YAML would be a second spelling of the same
+value.
+
+The publish (login, push, and the manifest merge) is new and **has not been run**:
+the workflow has not been re-pushed since it was restructured, so the first time the
+multi-arch image actually lands in the registry is after this is pushed. What is
+proven today is the build half — the amd64 `docker build` plus the two `--help`
+checks ran on the mirror on the first mirrored push, and the riscv64 image build was
+verified on the dev host (a COPY-only stage needs no qemu to *build*). What is
+unproven is the login-and-push-and-manifest half: that the `GITHUB_TOKEN`
+authenticates, that the package is created in the registry on the first push, that
+the arm64 and riscv64 jobs land, that the manifest lists all three platforms, and
+that `docker pull` resolves per architecture from outside the repository. Until that
+has happened, the steps after the smoke checks are unverified, and a green job says
+the push was attempted, not that the image is there.
 
 **The toolchain is pinned, and the components are installed by the job.** Both
 definitions name one patch release (currently 1.99.1 — the version the checkout
@@ -542,15 +568,17 @@ Two details about what arrives:
 1. bump `version` in the development workspace's `[workspace.package]`;
 2. regenerate and push `rustmesh`, tag it `v<version>`;
 3. regenerate this tree with `--git <that URL> --tag v<version>`, which rewrites
-   `Cargo.toml`, the Dockerfile's `ARG LIBS_TAG`, the README's workspace and
-   licence regions, and the CI file — then commit the regenerated tree **with its
-   new `Cargo.lock`**;
+   `Cargo.toml`, **both** Dockerfiles' `ARG LIBS_TAG` (`Dockerfile` and
+   `Dockerfile.riscv64`), the README's workspace and licence regions, and the CI
+   file — then commit the regenerated tree **with its new `Cargo.lock`**;
 4. push, and note in the release that the image published from it corresponds to
    this commit: GPL-3.0's §6 means a distributed container image carries an
    obligation to keep its source reachable and named. The publish happens
    automatically: a push of a `v*` tag to the application repository makes the
-   mirror's container job push `ghcr.io/dblaber/rustrepeater:<tag>`, and a push of
-   `main` pushes the same image as `latest`. Verify it from the registry —
+   mirror's container jobs push `ghcr.io/dblaber/rustrepeater:<tag>-<arch>` for each
+   of the three architectures and merge them into the multi-arch
+   `ghcr.io/dblaber/rustrepeater:<tag>`, and a push of `main` does the same as
+   `latest`. Verify it from the registry —
    `docker pull ghcr.io/dblaber/rustrepeater:<tag>`, or the repository's packages
    page — rather than from the workflow run: a green job says the push was
    attempted, not that the image is there.
@@ -594,7 +622,12 @@ is absent from the environment disables the **web listener**, it does not stop t
 run, and the healthcheck cannot see the difference. `docs/containerization.md`
 carries the measurement.
 
-**What is still not proven by any of this**: the `arm64` image build in CI (the
-GitHub job builds `linux/amd64`), `[mqtt]` publishing from a container, and —
-added in this change — the image push itself: the registry half of the container
-job has never run, and its first run is the proof.
+**What is still not proven by any of this**: the `arm64` and `riscv64` image builds
+in CI (the workflow now configures all three architectures — amd64 natively, arm64
+on a native arm64 runner, riscv64 cross-compiled — but the workflow has not been
+re-pushed since it was restructured, so none of the three has run on the mirror yet;
+only the amd64 build ran on the first mirrored push, and the riscv64 build was
+verified on the dev host), `[mqtt]` publishing from a container, and — added in this
+change — the image push itself: the registry half of the container job (login,
+push, and the multi-arch manifest merge) has never run, and its first run is the
+proof.
