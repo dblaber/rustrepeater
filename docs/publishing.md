@@ -346,18 +346,18 @@ registry path is written once, in `tools/puburl.py`, and the workflow takes it f
 there; a hand-written image name in the YAML would be a second spelling of the same
 value.
 
-The publish (login, push, and the manifest merge) is new and **has not been run**:
-the workflow has not been re-pushed since it was restructured, so the first time the
-multi-arch image actually lands in the registry is after this is pushed. What is
-proven today is the build half — the amd64 `docker build` plus the two `--help`
-checks ran on the mirror on the first mirrored push, and the riscv64 image build was
-verified on the dev host (a COPY-only stage needs no qemu to *build*). What is
-unproven is the login-and-push-and-manifest half: that the `GITHUB_TOKEN`
-authenticates, that the package is created in the registry on the first push, that
-the arm64 and riscv64 jobs land, that the manifest lists all three platforms, and
-that `docker pull` resolves per architecture from outside the repository. Until that
-has happened, the steps after the smoke checks are unverified, and a green job says
-the push was attempted, not that the image is there.
+The publish has now **run once** (2026-12-18), and its one failure is instructive:
+all three `image` jobs built and pushed, the `GITHUB_TOKEN` authenticated, and the
+manifest merge ran — but the merged `latest` held two `linux/amd64` entries and no
+`linux/riscv64`, so the job's own verify step failed. The cause was the docker
+driver's attestation index attributing the cross-built riscv64 image to the build
+host's platform; the fix is `--provenance=false` on the build step (see *Multi-arch
+container image* in `docs/TODO.md` and *CI: three builds, one manifest* in
+`docs/containerization.md`). What that run proved: the arm64 and riscv64 jobs build
+and push on the mirror, and the registry accepts the package. What the next run must
+prove: the merged manifest lists all three platforms, and `docker pull` resolves per
+architecture from outside the repository. A green job says the push was attempted, not
+that the image is there — the verify step is the check that it is.
 
 **The toolchain is pinned, and the components are installed by the job.** Both
 definitions name one patch release (currently 1.99.1 — the version the checkout

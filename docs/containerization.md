@@ -635,6 +635,22 @@ to be RISC-V ELFs; the CI smoke run executes them under qemu. What is **not**
 claimed is a run on real riscv64 hardware — no such board is on this bench, and
 qemu is not the same as a board.
 
+**The first publish run, and the fix it forced (2026-12-18).** The first run of
+this job built and pushed all three architectures, created the merged manifest,
+and then failed its own verify step: `latest` held two `linux/amd64` entries and
+no `linux/riscv64`. The build and the binaries were not at fault — the pushed
+riscv64 image's own config carried `architecture: riscv64` and the right label —
+but the manifest *list* the default docker-driver builder publishes alongside the
+image. With attestation/provenance on, that builder wraps a foreign-arch build in
+an index whose entry is attributed to the **build host's** platform, so the
+riscv64 image built on an amd64 runner was pushed as `linux/amd64`, and
+`imagetools create` merged that wrong attribution. The fix is `--provenance=false`
+on the build step: the image is published as a plain single manifest, and
+`imagetools create` reads each platform from the image config, which was already
+correct. amd64 and arm64 build on their own architecture, where host == image, and
+were never affected; only the cross-built riscv64 was. The workflow's own verify
+step is the re-check, and it fails again if any of the three is still missing.
+
 **No dependency-cache layer, on purpose.** A `cargo fetch` layer would need one
 `COPY` line per crate manifest (a glob like `COPY crates/*/Cargo.toml crates/`
 flattens the directory structure and breaks path deps), and a workspace that

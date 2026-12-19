@@ -132,7 +132,17 @@ jobs:
       # the same URL and tag the manifest names, baked into *both* Dockerfiles by
       # the generator (tools/make-app-tree.py).
       - name: Build
-        run: docker build -f ${{ matrix.dockerfile }} -t rustrepeater:ci-${{ matrix.arch }} .
+        # `--provenance=false` turns off the attestation manifest list the default
+        # (docker-driver) builder publishes alongside the image. For a
+        # foreign-arch build that list records the *build host's* platform, not the
+        # target's: a riscv64 image built on an amd64 runner was pushed as an index
+        # whose single entry claimed `linux/amd64`, so the merged manifest below
+        # held two amd64 entries and no riscv64 (first multi-arch run, 2026-12-18).
+        # The image's own config already carries the correct architecture, so a
+        # plain single-manifest push is all `imagetools create` needs to attribute
+        # each platform correctly. amd64/arm64 build on their own architecture and
+        # are unaffected either way; this is what makes riscv64 land.
+        run: docker build --provenance=false -f ${{ matrix.dockerfile }} -t rustrepeater:ci-${{ matrix.arch }} .
       # Only riscv64 needs it: amd64 and arm64 build on their own architecture,
       # and riscv64's *build* is a native cross-compile. This registers the binfmt
       # handler so the smoke run can execute a riscv64 binary on an amd64 runner.
