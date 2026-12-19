@@ -87,6 +87,21 @@
   background: var(--surface-2);
 }
 
+/* The band is the OUTER list's row rhythm, and a nested list lives inside one
+   row of it (a `.pv-f-block`'s value, or one `.pv-item` of an array), so its
+   own rows never carry a band. Unscoped, `:nth-child(odd)` re-started the
+   alternation at every block's first row — and again at every array item —
+   so a block whose phase matched the outer stripe painted one solid band,
+   one whose phase opposed it floated indented bands inside a clear row, and
+   an array restarted the pattern per item: the address/port section of the
+   dialog read as misaligned stripes. Measured 2026-12-18: outer rows
+   striped/clear/striped/clear while the nested `address` list banded its six
+   rows independently of that. */
+.pv-v .pv-facts > .pv-f,
+.pv-item .pv-facts > .pv-f {
+  background: none;
+}
+
 .pv-f-block {
   align-items: start;
   padding: 7px 8px;
@@ -113,6 +128,21 @@
 
 .pv-item .pv-facts {
   margin-top: 4px;
+}
+
+/* The nested zebra used to group an array's items by accident, banding rows
+   that were not outer-list rows. With the bands gone, consecutive items in
+   one array would read as one flat list of repeating field names (`name`,
+   `number`, `value`, `wire` twice over), so the hairline at an item boundary
+   is the grouping cue: one line per item, never per row. */
+.pv-item + .pv-item {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.pv-item + .pv-item .pv-facts {
+  margin-top: 0;
 }
 
 .pv-summary {
