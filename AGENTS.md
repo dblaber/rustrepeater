@@ -3498,6 +3498,16 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   `experimental.todo: true` (or `OPENCODE_FLAGS=todo`) in the OpenCode config.
 - Commit small, push to `origin` after every verified milestone — the user
   asked for regular pushes.
+- **After every push to `origin`, run `sh tools/sync-public.sh`** — the
+  operator asked for the published gitlab.com pair to follow every push. The
+  script regenerates both trees from `main`, gates each clone (`scan-clean` +
+  `ci.sh`) and pushes them as fast-forward commits on the published history
+  (never `--mirror`/`--all`, never force to `main`; a moved library tree moves
+  `v0.1.0` and the app tree regenerates after it, because its lock pins the
+  tag's commit). A systemd user timer (`rr-public-sync.timer`, every 30 min) is
+  the backstop for pushes made outside a session; the script is idempotent, a
+  no-op when `main` has not moved, and its state lives outside the tree. See
+  `docs/publishing.md` § *The same recipe, automated*.
 - **After every verified featureset, restart the bench daemon so the operator
   sees the change**: kill every running `rustrepeater`/`rr-daemon` instance
   (`pkill -f rustrepeater`), rebuild release (`cargo build --release -p

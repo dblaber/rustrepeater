@@ -1004,6 +1004,35 @@ fn fmt_path_hash(h: &[u8; 3]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A Meshtastic relay needs a node number. The `relay_node` byte a peer reads to
+/// attribute a repeat is the low byte of `run.my_id` (`[device] node_id`, or the
+/// node number an armed `[nodeinfo]` key implies — `NodeDB::setIDs` derives it as
+/// `crc32(pubkey)`). With neither, this run still relays, but every repeat leaves
+/// as `relay_node: 0`, which no peer can name, and the operator has no signal as
+/// to why their radio is invisible on the net.
+///
+/// This is a **warning, not a refusal**: `Config::validate` is mode-agnostic and
+/// cannot see monitor vs relay, and refusing at startup would break an existing
+/// bench that relays correctly for its owner without ever wanting to be a named
+/// node. So the consequence and the remedy are printed once, loudly, at start.
+/// (The MeshCore side needs no twin: `Config::validate` already requires
+/// `path_hash`, and `auto` requires an armed advert.)
+fn relay_identity_notice(cfg: &Config, monitor: bool, my_id: Option<u32>) -> Option<String> {
+    if monitor || my_id.is_some() {
+        return None;
+    }
+    let relaying_meshtastic = cfg.scan_plan().iter().any(|s| s.protocol == "meshtastic");
+    if !relaying_meshtastic {
+        return None;
+    }
+    Some(
+        "[relay] no node number for Meshtastic — every repeat leaves as relay_node 0, so no \
+         peer can attribute it; set [device] node_id, or create a Meshtastic identity and arm \
+         it on a slot (/identities)"
+            .to_string(),
+    )
+}
+
 /// A cooperative stop for a running scan loop.
 ///
 /// The loop is not interrupt-driven — it owns the radio and must not be killed
@@ -1367,6 +1396,11 @@ pub fn relay_run_view(
         // rather than silently kept. Texts the operator sends through the socket
         // go out under this id too, which is the point: one node per radio.
         run.my_id = Some(ni.node_num());
+    }
+    // The node number is now final (`[device] node_id`, else an armed nodeinfo's
+    // key). A Meshtastic relay without one still runs, so say what it costs.
+    if let Some(notice) = relay_identity_notice(cfg, monitor, run.my_id) {
+        eprintln!("{notice}");
     }
     run.ni = nodeinfos
         .iter()
@@ -9166,6 +9200,44 @@ cr = 5
         assert!(err.contains("no [channel]"), "{err}");
         let err = mt_egress(&off, Some("LongFast")).unwrap_err().to_string();
         assert!(err.contains("no channel named"), "{err}");
+    }
+
+    /// A Meshtastic relay with no node number is warned about, loudly but not
+    /// fatally: the notice names the consequence (`relay_node 0`) and the remedy
+    /// (`/identities`), and stays silent for a monitor run, a run that has a
+    /// node number, and a MeshCore-only plan (whose stamp is already enforced by
+    /// `Config::validate`).
+    #[test]
+    fn a_meshtastic_relay_without_a_node_number_is_warned_about() {
+        let mt = mt_cfg("");
+        let mc: Config = toml::from_str(
+            r#"[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+"#,
+        )
+        .expect("parses");
+        mc.validate().expect("validates");
+
+        // Relaying Meshtastic with no node number: warned, with both halves.
+        let notice = relay_identity_notice(&mt, false, None).expect("warned");
+        assert!(notice.contains("relay_node 0"), "{notice}");
+        assert!(notice.contains("/identities"), "{notice}");
+
+        // A node number — `[device] node_id` or an armed nodeinfo — silences it.
+        assert!(relay_identity_notice(&mt, false, Some(0x1234)).is_none());
+
+        // Monitor never transmits, so it never warns.
+        assert!(relay_identity_notice(&mt, true, None).is_none());
+
+        // A MeshCore-only plan has no Meshtastic relay to warn about.
+        assert!(relay_identity_notice(&mc, false, None).is_none());
     }
 
     /// The MeshCore twin of [`mt_egress_resolves_longfast_and_refuses_an_unknown_name`],

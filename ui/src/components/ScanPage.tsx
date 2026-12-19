@@ -42,6 +42,7 @@ import {
 } from "../api";
 import { useAuth } from "../context/AuthContext";
 import { useRoute } from "../router";
+import { EXPERIMENTAL } from "../nav";
 import { clock, countdown, formatNumber, rssiDba } from "../format";
 import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
@@ -224,10 +225,17 @@ export function ScanPage() {
         title="Scan"
         summary="Which presets show activity near this radio — receiver-only, nothing transmits."
       >
-        <span className={`badge ${scanning ? "teal" : "dim"}`}>
-          <Radar size={13} />
-          {scanning ? "scanning" : view ? "not scanning" : "no answer"}
-        </span>
+        {/* One group, the shape Channels and Slots use for a head cluster:
+            the marker is the nav table's own constant, so the page says the
+            same words the sidebar and the More sheet say, and `.badge.mono`
+            keeps the operator's exact casing — `.badge` would uppercase it. */}
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <span className="badge dim mono">{EXPERIMENTAL}</span>
+          <span className={`badge ${scanning ? "teal" : "dim"}`}>
+            <Radar size={13} />
+            {scanning ? "scanning" : view ? "not scanning" : "no answer"}
+          </span>
+        </div>
       </PageTitle>
 
       {/* The control line: one primary button and one plain sentence. */}

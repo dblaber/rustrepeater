@@ -301,7 +301,7 @@ pub async fn post_channel(
             None => {
                 return error(
                     StatusCode::CONFLICT,
-                    "this run has no config file to write",
+                    "this run has no config file to write to",
                     None,
                 )
             }
@@ -984,7 +984,7 @@ fn rewrite_mt(
                     return Err(Refusal::Conflict(
                         "no_such_channel",
                         format!(
-                            "this file has no `[channel]` table, so there is no Meshtastic \
+                            "no `[channel]` table exists, so there is no Meshtastic \
                              channel {:?} to {doing}. {}",
                             plan.name,
                             match plan.action {
@@ -1068,8 +1068,8 @@ fn rewrite_mc(
             .map(|n| format!("{n:?}"))
             .collect::<Vec<_>>();
         let where_ = match names.len() {
-            0 => " (this file has none)".to_string(),
-            _ => format!(" — the file has {}", names.join(", ")),
+            0 => " (none exist)".to_string(),
+            _ => format!(" — existing: {}", names.join(", ")),
         };
         // A remove of a name that is not there is not fixed by posting a `set`
         // with a different spelling, so the two actions get different advice.
@@ -3066,10 +3066,7 @@ key = "/var/lib/rustrepeater/mc-identity.key"
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{v}");
         assert_eq!(v["code"], "no_such_channel");
-        assert!(
-            v["error"].as_str().unwrap().contains("this file has none"),
-            "{v}"
-        );
+        assert!(v["error"].as_str().unwrap().contains("none exist"), "{v}");
     }
 
     /// Removing something the file does not have is a 409 for both airframes, and

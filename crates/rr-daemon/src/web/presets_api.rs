@@ -54,16 +54,16 @@ fn starters() -> serde_json::Value {
         {
             "id": "mt-longfast",
             "label": "Meshtastic LongFast",
-            "note": "The US factory default. A file that arms a MeshCore advert or relay keeps \
-                 one MeshCore slot.",
+            "note": "The US factory default. Keeps a MeshCore slot when MeshCore advertising \
+                 or relaying is on.",
             "protocol": "meshtastic",
             "presets": ["longfast-us"]
         },
         {
             "id": "mc-us-standard",
             "label": "MeshCore US standard",
-            "note": "The region standard (SF7/62.5k, sync 0x1424) — this bench's net. A file \
-                 that arms [nodeinfo] or a Meshtastic relay keeps one Meshtastic slot.",
+            "note": "The region standard (SF7/62.5k, sync 0x1424) — this bench's net. Keeps a \
+                 Meshtastic slot when Meshtastic nodeinfo or relaying is on.",
             "protocol": "meshcore",
             "presets": ["us-ca"]
         },
@@ -146,13 +146,12 @@ pub(crate) fn starters_for(cfg: &crate::config::Config) -> (Vec<serde_json::Valu
             if let Some((a, proto)) = lookup("us-ca") {
                 slots.push(slot_json(&a, proto, slots.len()));
                 added.push(
-                    "a MeshCore slot is kept because this file arms [mc_advertise] or \
-                     [mc_relay]"
+                    "a MeshCore slot is kept because MeshCore advertising or relaying is on"
                         .to_string(),
                 );
             } else {
                 notes.push(format!(
-                    "{}: this file needs MeshCore air and no MeshCore preset exists",
+                    "{}: MeshCore air is needed, but no MeshCore preset exists",
                     st["id"]
                 ));
                 continue;

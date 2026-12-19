@@ -6,7 +6,6 @@ import {
   postAdvert,
   postIdentityWrite,
   type Effective,
-  type GeneratedIdentity,
   type IdentityEntity,
   type IdentityEntityWrite,
   type IdentityEntityWriteResult,
@@ -15,6 +14,15 @@ import { useAuth } from "../context/AuthContext";
 import { latLon } from "../format";
 import { usePoll } from "../hooks/usePoll";
 import { useRoute } from "../router";
+import {
+  ADVERT_NAME_MAX,
+  LONG_NAME_MAX,
+  SHORT_NAME_MAX,
+  advertNameProblem,
+  longNameProblem,
+  shortNameProblem,
+} from "../identityNames";
+import { CreateIdentityDialog } from "./CreateIdentityDialog";
 import { IntervalPicker, intervalLabel } from "./IntervalPicker";
 import { PageTitle } from "./PageTitle";
 import { WriteOutcome, type WriteOutcomeProps, writeOutcome } from "./WriteOutcome";
@@ -45,46 +53,6 @@ import "../styles/identities.css";
  * Nothing here is secret: `key` is a filesystem path, and no value on this page
  * is ever put in a password field or in `localStorage`.
  */
-
-/** MeshCore's name rules and Meshtastic's maxima, checked here too so a name is
- * fixed before a round-trip — the same pair the Overview's identity card
- * enforces for the same two routes. */
-const ADVERT_NAME_MAX = 31;
-const BANNED_CHARS = "[]\\:,?*";
-const LONG_NAME_MAX = 24;
-const SHORT_NAME_MAX = 4;
-
-const utf8 = (s: string) => new TextEncoder().encode(s).length;
-
-function advertNameProblem(name: string): string | null {
-  const trimmed = name.trim();
-  if (!trimmed) return "MeshCore drops a nameless advert";
-  const banned = [...trimmed].filter((c) => BANNED_CHARS.includes(c));
-  if (banned.length) return `MeshCore forbids ${banned.join(" ")} — it strips them on air`;
-  const bytes = utf8(trimmed);
-  if (bytes > ADVERT_NAME_MAX) return `at most ${ADVERT_NAME_MAX} bytes (this is ${bytes})`;
-  return null;
-}
-
-/** Each Meshtastic name on its own: a write moves one or the other, and the
- * other's state is the file's, not this form's to refuse. */
-function longNameProblem(long: string): string | null {
-  const trimmed = long.trim();
-  if (!trimmed) return "a long name is required";
-  const bytes = utf8(trimmed);
-  return bytes > LONG_NAME_MAX
-    ? `long name: at most ${LONG_NAME_MAX} bytes (this is ${bytes})`
-    : null;
-}
-
-function shortNameProblem(short: string): string | null {
-  const trimmed = short.trim();
-  if (!trimmed) return "a short name is required";
-  const bytes = utf8(trimmed);
-  return bytes > SHORT_NAME_MAX
-    ? `short name: at most ${SHORT_NAME_MAX} bytes (this is ${bytes})`
-    : null;
-}
 
 /** The slot whose assignment carries this identity, as `/api/config/effective`
  * resolves it. `slot` is the resolved value on a daemon new enough to fold the
@@ -558,7 +526,7 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
       ) : null}
       {nameProblem ? <p className="muted-note">{nameProblem}.</p> : null}
       {dirty && nothingToSend && !nameProblem ? (
-        <p className="muted-note">Nothing to write — the file keeps its value.</p>
+        <p className="muted-note">No changes — the saved value stays.</p>
       ) : null}
       <div className="idp-actions">
         <ToggleButton enabled={entity.enabled} busy={busy} onClick={toggle} />
@@ -626,137 +594,6 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
   );
 }
 
-/** The generator: pick the mesh protocol, give it a name, one click makes or
- * adopts the identity key and writes the row on. The node id and key path the
- * daemon answered ride in the shared box as two facts, and `Assign on Slots`
- * is the new row's next step — a generated identity has no carrier yet. */
-function GenerateIdentity({ reload }: { reload: () => void }) {
-  const { navigate } = useRoute();
-  const [kind, setKind] = useState<"nodeinfo" | "mc_advertise">("nodeinfo");
-  const [name, setName] = useState("");
-  const [longName, setLongName] = useState("");
-  const [shortName, setShortName] = useState("");
-  const [made, setMade] = useState<GeneratedIdentity | null>(null);
-  const { busy, outcome, run } = useCardWrite(reload);
-
-  const isMc = kind === "mc_advertise";
-  // MeshCore drops a nameless advert, so an empty field is a blocker here; a
-  // Meshtastic name is optional — the daemon falls back to `[device] name`
-  // and its first four bytes, so an empty field is the default, not a problem.
-  const nameProblem = isMc ? advertNameProblem(name) : null;
-
-  const generate = () => {
-    setMade(null);
-    void run(async () => {
-      const body: IdentityEntityWrite = { action: "generate", kind };
-      if (isMc) {
-        body.name = name.trim();
-      } else {
-        if (longName.trim()) body.long_name = longName.trim();
-        if (shortName.trim()) body.short_name = shortName.trim();
-      }
-      const res = await postIdentityWrite(body);
-      setMade(res.identity ?? null);
-      // The row exists now; the generator's fields belong to the next one.
-      setName("");
-      setLongName("");
-      setShortName("");
-      return res;
-    }, (res) => ({
-      details: [
-        res.identity && `node ${res.identity.node_id}`,
-        res.identity && `key ${res.identity.key_path}`,
-      ],
-    }));
-  };
-
-  return (
-    <section className="card pad idp-card" aria-label="generate an identity">
-      <CardHead title="Generate identity" table="[[identities]]" badge={null} />
-      <div className="idp-fields">
-        <label className="field">
-          Mesh protocol
-          <select
-            className="input"
-            value={kind}
-            disabled={busy}
-            onChange={(e) => {
-              setKind(e.target.value as "nodeinfo" | "mc_advertise");
-              setMade(null);
-            }}
-          >
-            <option value="nodeinfo">Meshtastic nodeinfo</option>
-            <option value="mc_advertise">MeshCore advert</option>
-          </select>
-        </label>
-        {isMc ? (
-          <label className="field">
-            Name
-            <input
-              className="input mono"
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              maxLength={ADVERT_NAME_MAX * 4}
-              placeholder="the name peers will see"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </label>
-        ) : (
-          <>
-            <label className="field">
-              Long name
-              <input
-                className="input mono"
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                maxLength={LONG_NAME_MAX * 4}
-                placeholder="defaults to the device name"
-                value={longName}
-                onChange={(e) => setLongName(e.target.value)}
-              />
-            </label>
-            <label className="field">
-              Short name
-              <input
-                className="input mono"
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                maxLength={SHORT_NAME_MAX * 4}
-                placeholder="first four bytes of the long name"
-                value={shortName}
-                onChange={(e) => setShortName(e.target.value)}
-              />
-            </label>
-          </>
-        )}
-      </div>
-      {nameProblem ? <p className="muted-note">{nameProblem}.</p> : null}
-      <div className="idp-actions">
-        <button
-          type="button"
-          className="btn primary sm"
-          disabled={busy || !!nameProblem}
-          onClick={generate}
-        >
-          <KeyRound size={13} /> {busy ? "Generating…" : "Generate identity"}
-        </button>
-      </div>
-      {outcome ? <WriteOutcome {...outcome} /> : null}
-      {outcome && made ? (
-        <div className="idp-actions">
-          <button type="button" className="btn ghost sm" onClick={() => navigate("/slots")}>
-            Assign on Slots
-          </button>
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
 /** An older daemon that serves no `identities` array: synthesise the three
  * legacy entities from the singleton tables so the page still renders. */
 function legacyIdentities(eff: Effective): IdentityEntity[] {
@@ -815,6 +652,28 @@ export function IdentitiesPage() {
     5000,
     [credential],
   );
+  const [creating, setCreating] = useState(false);
+  const [genOutcome, setGenOutcome] = useState<WriteOutcomeProps | null>(null);
+
+  /** The generate write's answer, in the page's one shared box: the node id and
+   * the key path ride as the two facts the flags do not carry. The new row
+   * lands in the grid below — dormant until a slot carries it, which is what
+   * its card says in words. */
+  const onIdentityCreated = useCallback(
+    (res: IdentityEntityWriteResult) => {
+      setCreating(false);
+      void refresh();
+      setGenOutcome(
+        describe(res, refresh, {
+          details: [
+            res.identity && `node ${res.identity.node_id}`,
+            res.identity && `key ${res.identity.key_path}`,
+          ],
+        }),
+      );
+    },
+    [refresh],
+  );
 
   if (error && !eff) {
     return (
@@ -857,11 +716,32 @@ export function IdentitiesPage() {
         </button>
       </PageTitle>
       <div className="idp-grid">
-        <GenerateIdentity reload={refresh} />
+        <section className="card pad idp-card" aria-label="create an identity">
+          <CardHead title="New identity" table="[[identities]]" badge={null} />
+          <p className="muted-note">
+            Generate a key, write the row on, then assign it to a slot.
+          </p>
+          <div className="idp-actions">
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={() => setCreating(true)}
+            >
+              <KeyRound size={13} /> Create new identity
+            </button>
+          </div>
+          {genOutcome ? <WriteOutcome {...genOutcome} /> : null}
+        </section>
         {identities.map((e) => (
           <IdentityCard key={e.id} entity={e} reload={refresh} />
         ))}
       </div>
+      {creating ? (
+        <CreateIdentityDialog
+          onCreated={onIdentityCreated}
+          onClose={() => setCreating(false)}
+        />
+      ) : null}
     </>
   );
 }
