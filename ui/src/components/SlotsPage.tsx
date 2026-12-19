@@ -7,8 +7,11 @@ import {
   ApiError, getSlots, postSlots, getPresets,
   type SlotDraft, type SlotView, type SlotsData, type SlotsPreview, type SlotsErrorBody,
   type PresetsData, type RadioPreset, type RadioRegion, type Starter, type IdentityOption,
+  type IdentityEntityWriteResult,
 } from "../api";
 import { useAuth } from "../context/AuthContext";
+import { waitForDaemon } from "../hooks/useDaemonRestart";
+import { CreateIdentityDialog } from "./CreateIdentityDialog";
 import { PageTitle } from "./PageTitle";
 import { freqMHz } from "../format";
 import { writeOutcome, WriteOutcome } from "./WriteOutcome";
@@ -18,6 +21,11 @@ import "../styles/slots.css";
  * throw away an in-progress slot plan. Cleared after a successful apply, when
  * the file on disk is the draft. */
 const DRAFT_KEY = "rustrepeater.slots";
+
+/** The picker's sentinel for "Create new identity…": not an entity id, so it
+ * can never collide with one the daemon serves, and selecting it opens the
+ * shared dialog instead of changing the draft. */
+const CREATE_IDENTITY = "__create__";
 
 const DEFAULT_SLOT: SlotDraft = {
   name: "slot-1",
@@ -330,6 +338,37 @@ export function SlotsPage() {
     invalidate();
   }, [invalidate]);
 
+  /** The picker's "Create new identity…": the shared dialog, locked to this
+   * slot's airframe. The generate write is a config write, so it parks the
+   * daemon's own reload — the new row only exists in the picker once the run is
+   * back — so wait for it, re-read the plan, then assign the row to the draft.
+   * The assignment is a draft edit like any other: Apply is still the
+   * operator's. */
+  const [createFor, setCreateFor] = useState<number | null>(null);
+  const [idMsg, setIdMsg] = useState<IdentityEntityWriteResult | null>(null);
+
+  const onIdentityCreated = useCallback(
+    async (slotIndex: number, res: IdentityEntityWriteResult) => {
+      setCreateFor(null);
+      setIdMsg(res);
+      const id = res.entity?.id ?? null;
+      if (!id) return;
+      if (res.restarting) {
+        const up = await waitForDaemon();
+        if (!up) return;
+      }
+      await refresh();
+      pickIdentity(slotIndex, id);
+    },
+    [refresh, pickIdentity],
+  );
+
+  /** The generate box's reload proof: the daemon answered again on the file it
+   * just wrote, so the picker re-reads it. */
+  const onIdApplied = useCallback(() => {
+    void refresh();
+  }, [refresh]);
+
   /** One click on a starting plan replaces the drafts with that plan's slots.
    * It is a *draft* change, not a write: the operator still sees the diff and
    * presses Apply, which is the one place a file is touched. */
@@ -634,6 +673,7 @@ export function SlotsPage() {
             identityOptions={identityOptions}
             onChange={(patch) => updateSlot(i, patch)}
             onPickIdentity={(value) => pickIdentity(i, value)}
+            onCreateIdentity={() => setCreateFor(i)}
             onRemove={() => removeSlot(i)}
             onMove={(delta) => moveSlot(i, delta)}
           />
@@ -689,6 +729,15 @@ export function SlotsPage() {
           </div>
         </section>
       )}
+
+      {idMsg ? (
+        // The generate write's own box: the identity row is a config write like
+        // any other, so it ends in the shared confirmation — and while the
+        // daemon reloads for it, `Applying…` → `Live` is the wait.
+        <WriteOutcome
+          {...writeOutcome(idMsg, onIdApplied, { className: "slot-outcome" })}
+        />
+      ) : null}
 
       {applyErr ? (
         <WriteOutcome kind="err" title="Not applied" line={applyErr} className="slot-outcome" />
@@ -747,6 +796,16 @@ export function SlotsPage() {
         </button>
       </div>
 
+      {createFor !== null ? (
+        // The shared create-identity dialog, locked to the slot's airframe: the
+        // identity a slot carries must ride the slot's protocol.
+        <CreateIdentityDialog
+          lockedKind={drafts[createFor]?.protocol === "meshcore" ? "mc_advertise" : "nodeinfo"}
+          onCreated={(res) => void onIdentityCreated(createFor, res)}
+          onClose={() => setCreateFor(null)}
+        />
+      ) : null}
+
     </>
   );
 }
@@ -768,6 +827,7 @@ function SlotCard({
   identityOptions,
   onChange,
   onPickIdentity,
+  onCreateIdentity,
   onRemove,
   onMove,
 }: {
@@ -792,6 +852,9 @@ function SlotCard({
   /** Picks the ONE identity this slot carries (`""` = none); the page replaces
    * any previous value and removes the pick from any other slot. */
   onPickIdentity: (value: string) => void;
+  /** The picker's "Create new identity…" entry: opens the shared dialog
+   * locked to this slot's airframe. */
+  onCreateIdentity: () => void;
   onRemove: () => void;
   onMove: (delta: number) => void;
 }) {
@@ -889,33 +952,39 @@ function SlotCard({
 
       <div className="slot-identities">
         <span className="hist-label">identity</span>
-        {offered.length > 0 || assigned.length > 0 ? (
-          <select
-            className="input sm"
-            value={carried}
-            onChange={(e) => onPickIdentity(e.target.value)}
-            title={`The one identity this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot carries — picking another replaces it`}
-          >
-            <option value="">none — carries no identity</option>
-            {offered.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-            {carriedForeign ? (
-              <option
-                value={carried}
-                title={carriedKnown
-                  ? "This identity belongs to the other protocol than this slot"
-                  : "This identity was removed or renamed; pick another, or add it again on /identities"}
-              >
-                {carried} — {carriedKnown ? "for the other protocol" : "no longer offered"}
-              </option>
-            ) : null}
-          </select>
-        ) : (
-          <span className="chip">no identity options</span>
-        )}
+        {/* Always a select: the create entry is in it, so a slot with no
+            offered identity still has a way to make one rather than a chip
+            that dead-ends. */}
+        <select
+          className="input sm"
+          value={carried}
+          onChange={(e) => {
+            if (e.target.value === CREATE_IDENTITY) {
+              onCreateIdentity();
+              return;
+            }
+            onPickIdentity(e.target.value);
+          }}
+          title={`The one identity this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot carries — picking another replaces it`}
+        >
+          <option value="">none — carries no identity</option>
+          {offered.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+          {carriedForeign ? (
+            <option
+              value={carried}
+              title={carriedKnown
+                ? "This identity belongs to the other protocol than this slot"
+                : "This identity was removed or renamed; pick another, or add it again on /identities"}
+            >
+              {carried} — {carriedKnown ? "for the other protocol" : "no longer offered"}
+            </option>
+          ) : null}
+          <option value={CREATE_IDENTITY}>Create new identity…</option>
+        </select>
         {assigned.length > 1 ? (
           <span
             className="badge amber"

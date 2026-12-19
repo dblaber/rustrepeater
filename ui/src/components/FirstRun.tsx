@@ -13,9 +13,10 @@ import "../styles/checklist.css";
  * zero and two halves reading "off" — every one of them true, none of them an
  * answer to "why is nothing happening". The facts that make a radio start working
  * are a credential in front of the API when other machines can reach it, a
- * channel key, a slot the file agrees with, and a run mode that transmits; this
- * card names them in the order the file needs them, links to the page that owns
- * each, and disappears once all of them are true.
+ * channel key, a slot the file agrees with, an identity that lets peers attribute
+ * its relays, and a run mode that transmits; this card names them in the order the
+ * file needs them, links to the page that owns each, and disappears once all of
+ * them are true.
  *
  * Everything shown here is read from `/api/config/effective` (what the file on
  * disk says) — never from a counter, because a run that has heard nothing and a
@@ -27,7 +28,7 @@ interface Step {
   title: string;
   body: string;
   done: boolean;
-  to: "/channels" | "/slots" | "/config";
+  to: "/channels" | "/slots" | "/identities" | "/config";
   cta: string;
 }
 
@@ -48,6 +49,15 @@ function offLoopback(listen: string | null): boolean {
  * has to do, and a checklist that can never be finished is noise, not help. */
 function stepsOf(eff: Effective, monitor: boolean): Step[] {
   const armed = eff.channels.filter((c) => c.key.ok);
+  // An identity is what lets a peer *attribute* this radio's relays: Meshtastic
+  // stamps `relay_node` from the nodeinfo key, MeshCore from the advert key's
+  // prefix. The step is done when both protocols carry an enabled entity.
+  const identities = eff.identities ?? [];
+  const hasMtIdentity = identities.some((e) => e.kind === "nodeinfo" && e.enabled);
+  const hasMcIdentity = identities.some((e) => e.kind === "mc_advertise" && e.enabled);
+  const missingIdentity = [!hasMtIdentity ? "Meshtastic" : null, !hasMcIdentity ? "MeshCore" : null]
+    .filter((x): x is string => x !== null)
+    .join(" and ");
   const steps: Step[] = [];
   if (eff.authenticated || offLoopback(eff.web_listen)) {
     steps.push({
@@ -86,6 +96,17 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
     done: eff.slots.length > 0,
     to: "/slots",
     cta: eff.slots.length > 0 ? "Review plan" : "Build a plan",
+  });
+  steps.push({
+    key: "identity",
+    title: "Create an identity",
+    body:
+      hasMtIdentity && hasMcIdentity
+        ? "Both protocols carry an identity, so peers can attribute this radio's relays."
+        : `No ${missingIdentity} identity yet — peers cannot attribute this radio's relays without it.`,
+    done: hasMtIdentity && hasMcIdentity,
+    to: "/identities",
+    cta: hasMtIdentity && hasMcIdentity ? "Review identities" : "Create identities",
   });
   steps.push({
     key: "mode",

@@ -1,0 +1,62 @@
+/* The create-identity dialog (`components/CreateIdentityDialog.tsx`).
+   Every class here is `cid-`-prefixed: the shared stylesheet's single-word
+   classes are global, and a local element that borrows one inherits a layout it
+   was never meant to have. The gate/card chrome mirrors `packet.css`'s dialog
+   at a form's width — one narrow column, the card scrolling inside itself. */
+
+.cid-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background: var(--scrim);
+  backdrop-filter: blur(6px);
+  padding: 24px 16px;
+  overflow: hidden;
+}
+
+.cid-card {
+  width: min(440px, 100%);
+  max-height: calc(100vh - 48px);
+  /* A phone counts its URL bar in `vh`, so the card measured taller than the
+     screen and its own scroll could never reach the last field. */
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px 22px;
+}
+
+.cid-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cid-head h2 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: -0.01em;
+}
+
+.cid-head .n {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  max-width: 65ch;
+}
+
+.cid-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cid-actions {
+  display: flex;
+  gap: 8px;
+}
