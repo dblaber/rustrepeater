@@ -3978,7 +3978,17 @@ mod tests {
         let s = Shared::new("a", vec![row("longfast", "meshtastic")]);
         counted(&s, 0, 0, 0);
         counted(&s, 10, 4, 3);
-        let minute = s.metrics_series(1).pop().expect("the current minute");
+        // Two minutes, not one: the wall clock can move the minute between the
+        // second sample and this read, and the movement lands in the minute
+        // the sample *observed* (see
+        // a_hearing_lands_in_the_minute_the_sample_observed_it) — so the newest
+        // bucket can legitimately be zero. Exactly one bucket carries the
+        // movement either way, and the figures are exact once it is found.
+        let series = s.metrics_series(2);
+        let minute = series
+            .iter()
+            .find(|b| b.frames > 0)
+            .expect("the hearing is in the series");
         assert_eq!(
             (minute.frames, minute.mt, minute.mc, minute.crc),
             (13, 6, 4, 3),
@@ -3988,6 +3998,57 @@ mod tests {
             minute.mt + minute.mc + minute.crc,
             minute.frames,
             "three terms of one counter, not three totals"
+        );
+    }
+
+    #[test]
+    fn a_hearing_lands_in_the_minute_the_sample_observed_it() {
+        // The ring credits a minute with the movement the *sample* observed,
+        // not the minute the movement happened in — `sample`'s documented
+        // contract ("a gap of several quiet minutes lands all its movement in
+        // the minute it was finally seen"). This is the scenario that makes a
+        // live-loop assertion flaky when read as a wall clock: a hearing whose
+        // observing sample lands in the earlier minute leaves the newest bucket
+        // legitimately zero, and only a window finds the hearing. At synthetic
+        // times the race becomes deterministic — which is why the engine's
+        // live-scan test reads the series as a window instead of asserting on
+        // the last bucket.
+        let mt = |rx: u64| {
+            vec![SlotRow {
+                rx,
+                ..row("mt", "meshtastic")
+            }]
+        };
+        let stats = |rx: u64| StatsView {
+            rx,
+            ..StatsView::default()
+        };
+        let mut m = MetricsState::default();
+        // Baseline at minute 1000 (t = 60 000 s), then a hearing whose
+        // observing sample lands at t = 60 059 — still minute 1000 — credited
+        // there.
+        m.sample(60_000, &stats(0), &mt(0), 0);
+        m.sample(60_059, &stats(1), &mt(1), 0);
+        // The minute moves on; the next observation sees no change and opens an
+        // empty bucket for minute 1001.
+        m.sample(60_061, &stats(1), &mt(1), 0);
+        // The newest minute alone: the hearing is one bucket back.
+        let last = m.series(60_061, 1, &["mt".to_string()]);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].minute, 1001);
+        assert!(
+            last[0].slots.iter().all(|s| s.rx == 0),
+            "the newest minute is legitimately zero: {last:?}"
+        );
+        // A window one minute wider finds it — which is what a reader of
+        // `/api/metrics` gets.
+        let window = m.series(60_061, 2, &["mt".to_string()]);
+        assert_eq!(window.len(), 2);
+        assert_eq!(window[0].minute, 1000);
+        assert_eq!(window[0].frames, 1);
+        assert!(
+            window[0].slots.iter().any(|s| s.rx == 1),
+            "the hearing is credited to the minute the sample observed: {window:?}"
         );
     }
 
