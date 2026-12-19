@@ -40,7 +40,7 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "I generated an identity, then Preview on Slots said `identity \"nodeinfo-1\" is not a known identity entity`" + "slot identity should be ONE at a time" (2026-12-14) | **done, browser-graded 2026-12-14** — a slot carries **one** identity entity now: `Config::validate` and the draft check refuse a second by name, the `/slots` picker is a single select (pick replaces the assignment; a legacy >1 draft shows an amber `carries 2: …` badge and collapses on the next pick). The unknown-entity refusal names the fix (`… removed or renamed; pick another for this slot, or add it again on /identities`), and a carried value the daemon no longer offers stays a **select option** (`<id> — no longer offered` / `rides another airframe`) instead of an unremovable chip — the operator's trap was a draft in `localStorage` naming a row an identities `remove` had deleted. **Preview no longer writes**: `POST /api/config/slots {"dry_run":true}` validates and answers the same document with no file, no `.bak`, no parked reload — before it, Preview POSTed the write route and moved the file, which made the sticky bar's promise false. 947 workspace tests green; CDP-graded on a sim run (pick → Preview left the file's sha256 untouched, Apply wrote and answered `Restarted Live`, stale draft recovered in one pick). See *A slot carries one identity* below |
 | — | "Publish this as two repositories, with nothing about this machine or this operator in either" (2026-12-14) | **published 2026-12-14** — `gitlab.com/dblaber/rustmesh` (MIT OR Apache-2.0, eight libraries + `rmesh`/`rspike`) and `gitlab.com/dblaber/rustrepeater` (GPL-3.0-or-later, the daemon + dashboard), both Public, both CI-green on `main`, the second one resolving the first as a git dependency pinned to tag `v0.1.0` and proven to do it **anonymously**. The first published pair was red in its own CI and that took a runner to find; the corrections are a **second commit**, because `main` on gitlab.com cannot be force-pushed by its own maintainer over SSH. Two further rounds have landed the same way since: the legal/responsibility section, and the corrected `RR_ADMIN_PASSWORD` behaviour (running the published image showed a missing credential switches the web API off rather than stopping the run). **The GitHub mirrors are green too** (2026-12-14): both repositories carry `main` on the
 mirror, `rustmesh`'s `v0.1.0` came across with it, and `.github/workflows/ci.yml` has now run and passed there on the mirrored push — the container-build job included. It took two findings to get there (host keys are a create-time field; a mirror's SSH key belongs to its row, so a re-created row needs its key re-registered on GitHub), and both are written up in `docs/publishing.md` |
-| — | "Update the CI/CD so the container image is built for arm64 and riscv64 in addition to amd64, published as a multi-arch image" (2026-12-18) | **built, publish pending** — the GitHub workflow now builds three architectures and merges them into one manifest list. amd64 and arm64 build natively (arm64 on the free `ubuntu-24.04-arm` runner, no emulation); riscv64 is cross-compiled through a new `Dockerfile.riscv64` whose builder stages run natively and whose COPY-only runtime stage needs no qemu to *build* — qemu is registered only for its smoke run. The riscv64 build is **verified on the dev host** (`arch=riscv64`, both binaries `UCB RISC-V … static-pie linked, stripped`, no binfmt registered); the arm64 and riscv64 jobs are configured but have not run on the mirror, and the login/push/manifest half has never run (the workflow has not been re-pushed since it was restructured). See *Multi-arch container image* below |
+| — | "Update the CI/CD so the container image is built for arm64 and riscv64 in addition to amd64, published as a multi-arch image" (2026-12-18) | **built; first publish run hit a platform-attribution bug, fixed** — the GitHub workflow now builds three architectures and merges them into one manifest list. amd64 and arm64 build natively (arm64 on the free `ubuntu-24.04-arm` runner, no emulation); riscv64 is cross-compiled through a new `Dockerfile.riscv64` whose builder stages run natively and whose COPY-only runtime stage needs no qemu to *build* — qemu is registered only for its smoke run. The riscv64 build is **verified on the dev host** (`arch=riscv64`, both binaries `UCB RISC-V … static-pie linked, stripped`, no binfmt registered). The **first publish run has since run** (2026-12-18): all three architectures built and pushed, but the merged `latest` failed its own verify — the docker driver's attestation index attributed the cross-built riscv64 image to the *host's* platform, so it held two amd64 entries and no riscv64. Fixed with `--provenance=false` on the build step; the next run's verify step is the re-check. See *Multi-arch container image* below |
 
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
@@ -1668,8 +1668,9 @@ documentation page cannot ship an unresolvable link.
 ## Multi-arch container image — 2026-12-18 (operator ask: arm64 + riscv64)
 
 The container image was amd64-only. The ask was to build it for arm64 and riscv64
-too and publish one multi-arch image. Four pieces landed, and the honest boundary
-is that the **build** is verified but the **publish** has not run.
+too and publish one multi-arch image. Four pieces landed. The **build** is verified;
+the **publish** has now run once, and its one failure — a platform-attribution bug in
+the merged manifest — is fixed and recorded below.
 
 ### The three architectures, and why each is built its own way
 
@@ -1768,16 +1769,42 @@ merging afterwards is what keeps this fast and emulation-free — a single
 need qemu for amd64 and arm64 as well. `packages: write` is scoped to the two pushing
 jobs only. GitLab CI is untouched (no Docker executor).
 
+### The first publish run, and the platform fix (2026-12-18)
+
+The first run of the restructured workflow got further than any before it: `plan`
+resolved to `latest`, **all three `image` matrix jobs built and pushed** (amd64, arm64
+and the cross-built riscv64), and `image-manifest` created the merged manifest — then
+**failed its own verify step**. The registry said why: `latest` held two
+`linux/amd64` entries and no `linux/riscv64`.
+
+The build and the binaries were not at fault. The pushed riscv64 image's own config
+carried `architecture: riscv64` and the right label; what was wrong was the *manifest
+list* the default docker-driver builder publishes alongside the image. With
+attestation/provenance on, that builder wraps a foreign-arch build in an index whose
+entry is attributed to the **build host's** platform — so a riscv64 image built on an
+amd64 runner was pushed as `linux/amd64`, and `imagetools create` merged that wrong
+attribution into `latest`. amd64 and arm64 build on their own architecture, where
+host == image, so they were never affected; only the cross-built riscv64 was.
+
+The fix is `--provenance=false` on the `image` job's build step: the image is
+published as a plain single manifest, and `imagetools create` reads each platform from
+the image config, which was already correct. A local throwaway-registry test could not
+reproduce the index — the local docker driver pushes a single manifest either way — so
+the diagnosis rests on the registry ground truth from the real run, not on a local
+repro. The workflow's own verify step is the re-check: it fails again if any of the
+three platforms is still missing.
+
 ### Graded, and what is still not proven
 
 Verified: the riscv64 image builds on the dev host end to end (both `build-bins.sh`
 branches — workspace `cargo build` and published-tree `cargo install --git` — produce
 static-pie RISC-V ELFs); the generator dry-run lands every new file with baked args;
-the workflow YAML parses and the generated workflow parses. **Not proven**: the
-arm64 and riscv64 jobs have not run on the mirror (the workflow has not been
-re-pushed since it was restructured), and the login/push/manifest half has never run
-— the first time the multi-arch image actually lands in the registry is after this is
-pushed, and a green job then says the push was attempted, not that the image is
-there. A run on **real riscv64 hardware** is not claimed at all: no such board is on
-this bench, and CI's smoke run executes the binaries under qemu, which is not the
-same as a board.
+the workflow YAML parses and the generated workflow parses. The first publish run
+confirmed the arm64 and riscv64 jobs build and push on the mirror, that the
+`GITHUB_TOKEN` authenticates, and that the manifest merge runs — its verify step is
+what caught the platform-attribution bug above. **Not yet proven**: that the
+`--provenance=false` fix lands all three platforms in the merged manifest (the next
+run's verify step is the check), and that `docker pull` resolves per architecture from
+outside the repository. A run on **real riscv64 hardware** is not claimed at all: no
+such board is on this bench, and CI's smoke run executes the binaries under qemu,
+which is not the same as a board.
