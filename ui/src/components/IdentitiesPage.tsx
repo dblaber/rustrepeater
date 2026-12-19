@@ -70,13 +70,13 @@ function CarriedBy({ slot }: { slot: string | null }) {
   if (slot) {
     return (
       <p className="muted-note idp-carried">
-        carried by slot <b>{slot}</b>
+        assigned to slot <b>{slot}</b>
       </p>
     );
   }
   return (
     <p className="muted-note idp-carried">
-      No slot carries this identity yet — assign it on Slots.
+      No slot is assigned this identity — assign it on Slots.
     </p>
   );
 }
@@ -117,7 +117,7 @@ function useCardWrite(reload: () => void) {
         setOutcome(describe(res, reload, extra ? extra(res) : undefined));
       } catch (e) {
         const msg = e instanceof ApiError ? e.message : (e as Error).message;
-        setOutcome({ kind: "err", title: "Not written", line: msg });
+        setOutcome({ kind: "err", title: "Not saved", line: msg });
       } finally {
         setBusy(false);
       }
@@ -152,7 +152,7 @@ function SendNow({
     try {
       await postAdvert(protocol);
       const label = protocol === "meshcore" ? "MeshCore advert" : "Meshtastic nodeinfo";
-      setMsg({ kind: "ok", text: `${label} queued` });
+      setMsg({ kind: "ok", text: `${label} queued for transmission` });
       reload();
     } catch (e) {
       setMsg({ kind: "err", text: e instanceof ApiError ? e.message : (e as Error).message });
@@ -169,9 +169,9 @@ function SendNow({
         className="btn sm"
         onClick={send}
         disabled={disabled || busy}
-        title={disabled ? why : `Queue the ${label} for the next dwell`}
+        title={disabled ? why : `Queue the ${label} for the next scan cycle`}
       >
-        <Send size={13} /> {busy ? "Queuing…" : "Send now"}
+        <Send size={13} /> {busy ? "Queueing…" : "Queue broadcast"}
       </button>
       {msg ? (
         <span className={msg.kind === "ok" ? "idp-send-msg ok" : "idp-send-msg err"}>
@@ -290,7 +290,7 @@ function ToggleButton({
       title={why}
       onClick={onClick}
     >
-      <Power size={13} /> {busy ? "Writing…" : enabled ? "Turn off" : "Turn on"}
+      <Power size={13} /> {busy ? "Saving…" : enabled ? "Disable broadcast" : "Enable broadcast"}
     </button>
   );
 }
@@ -302,6 +302,7 @@ function IntervalRow({
   running,
   floorS,
   table,
+  noun,
   busy,
   onWrite,
 }: {
@@ -310,6 +311,7 @@ function IntervalRow({
   running: number | null;
   floorS?: number | null;
   table: string;
+  noun: string;
   busy: boolean;
   onWrite: (seconds: number) => void;
 }) {
@@ -331,6 +333,7 @@ function IntervalRow({
       route_min_s={bounds.route_min_s}
       floor_s={floorS}
       table={table}
+      noun={noun}
       busy={busy}
       onWrite={onWrite}
     />
@@ -422,7 +425,7 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
         table={entity.id === entity.kind ? `[${entity.kind}]` : `[[identities]] ${entity.id}`}
         badge={
           <span className={`badge ${entity.enabled ? "teal" : "dim"}`}>
-            {entity.enabled ? "on" : "off"}
+            {entity.enabled ? "enabled" : "disabled"}
           </span>
         }
       />
@@ -435,10 +438,10 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
           <span className="chip">
             {entity.node_id ? (
               <>
-                node <b>{entity.node_id}</b>
+                node ID <b>{entity.node_id}</b>
               </>
             ) : (
-              "no key yet"
+              "no node ID reported"
             )}
           </span>
         ) : null}
@@ -496,7 +499,7 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
                 {entity.alt_m != null ? <span className="chip">{entity.alt_m} m</span> : null}
               </>
             ) : (
-              <span className="chip">no coordinates</span>
+              <span className="chip">no position coordinates</span>
             )}
           </div>
         ) : null}
@@ -507,16 +510,16 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
           pickers already carry). */}
       {!isPos ? (
         <details className="adv idp-adv">
-          <summary>Advanced — key path</summary>
+          <summary>Advanced — key file</summary>
           <div className="idp-adv-body">
             <label className="field">
-              Key path
+              Identity key file
               <input
                 className="input mono"
                 type="text"
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="identity seed file (a path, never a key)"
+                placeholder="path to the identity key file"
                 value={draft.key}
                 onChange={(e) => set("key", e.target.value)}
               />
@@ -536,7 +539,7 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
           disabled={busy || nothingToSend || !!nameProblem}
           onClick={save}
         >
-          <Save size={13} /> {busy ? "Writing…" : "Save"}
+          <Save size={13} /> {busy ? "Saving…" : "Save identity"}
         </button>
         {dirty ? (
           <button type="button" className="btn ghost sm" disabled={busy} onClick={discard}>
@@ -547,14 +550,14 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
           <SendNow
             protocol={isMc ? "meshcore" : "meshtastic"}
             disabled={!entity.enabled}
-            why="turn this identity on first"
+            why="enable this broadcast first"
             reload={reload}
           />
         ) : null}
         {confirmRemove ? (
           <>
             <button type="button" className="btn danger sm" disabled={busy} onClick={remove}>
-              <Trash2 size={13} /> Remove
+              <Trash2 size={13} /> Remove identity
             </button>
             <button
               type="button"
@@ -572,7 +575,7 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
             disabled={busy}
             onClick={() => setConfirmRemove(true)}
           >
-            <Trash2 size={13} /> Remove…
+            <Trash2 size={13} /> Remove identity…
           </button>
         )}
       </div>
@@ -583,6 +586,7 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
           running={null}
           floorS={entity.interval_floor_s ?? null}
           table={entity.id === entity.kind ? `[${entity.kind}]` : entity.id}
+          noun={kindLabel(entity.kind)}
           busy={busy}
           onWrite={(s) =>
             void run(() => postIdentityWrite({ action: "set", id: entity.id, interval_s: s }))
@@ -666,8 +670,8 @@ export function IdentitiesPage() {
       setGenOutcome(
         describe(res, refresh, {
           details: [
-            res.identity && `node ${res.identity.node_id}`,
-            res.identity && `key ${res.identity.key_path}`,
+            res.identity && `node ID ${res.identity.node_id}`,
+            res.identity && `key file ${res.identity.key_path}`,
           ],
         }),
       );
@@ -680,7 +684,7 @@ export function IdentitiesPage() {
       <div className="card pad">
         <div className="empty">
           <div className="big">⚠</div>
-          <p>Could not read the running config.</p>
+          <p>Could not read the active configuration.</p>
           <p className="n">{error.message}</p>
         </div>
       </div>
@@ -705,21 +709,21 @@ export function IdentitiesPage() {
       <PageTitle
         title="Identities"
         summary="The broadcasts that say who this radio is."
-        help={<p>A slot carries each identity. Writes apply themselves.</p>}
+        help={<p>Assign each identity to a slot. Changes save and apply automatically.</p>}
       >
         <button
           type="button"
           className="btn ghost sm"
           onClick={() => navigate("/slots")}
         >
-          Go to Slots
+          Edit slot assignments
         </button>
       </PageTitle>
       <div className="idp-grid">
-        <section className="card pad idp-card" aria-label="create an identity">
+        <section className="card pad idp-card" aria-label="Create an identity">
           <CardHead title="New identity" table="[[identities]]" badge={null} />
           <p className="muted-note">
-            Generate a key, write the row on, then assign it to a slot.
+            Create an identity key, then assign it to a slot.
           </p>
           <div className="idp-actions">
             <button
@@ -727,7 +731,7 @@ export function IdentitiesPage() {
               className="btn primary sm"
               onClick={() => setCreating(true)}
             >
-              <KeyRound size={13} /> Create new identity
+              <KeyRound size={13} /> Create identity
             </button>
           </div>
           {genOutcome ? <WriteOutcome {...genOutcome} /> : null}

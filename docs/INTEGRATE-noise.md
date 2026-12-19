@@ -63,8 +63,8 @@ serializer's — nothing here is hand-written.
       {
         "cadence": {
           "caveats": [
-            "gaps are measured only while this slot was listening, so they are the interval between frames WE HEARD, not between frames that were on the air",
-            "this plan time-slices the radio: the slot watched 26% of the 120s window, so the distribution is partly our own scan cycle \u2014 a gap can hide up to that much silence, and the median is an upper bound on the real one"
+            "Frame gaps are measured only while this slot is receiving: time between packets this slot heard, not packets on the air",
+            "this plan switches between slots: the slot listened 26% of the 120s window, so the median is an upper bound"
           ],
           "frames": 6,
           "gap_hist": [

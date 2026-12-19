@@ -385,7 +385,7 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
                     "new_toml": scrub_base(&base),
                     "diff": "",
                     "warnings": [],
-                    "note": "no change",
+                    "note": "No changes",
                     "entity": entity_view(&cfg, req.id.as_deref().or(created.as_deref())),
                     "removed": Value::Null,
                     // `generate` always writes a new row, so this arm is unreachable
@@ -472,12 +472,18 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
     // it states what a removed identity IS (dormant, not invalid), not something
     // the operator still has to do, so there is nothing for a reload to replace.
     let note = match action {
-        "remove" => "identity removed — its carrier is dormant, not invalid".to_string(),
-        "add" => restart_note(restarting, "identity added — restart to arm it"),
-        "generate" => restart_note(restarting, "identity generated — restart to arm it"),
+        "remove" => "identity removed — it is no longer assigned to a slot".to_string(),
+        "add" => restart_note(
+            restarting,
+            "identity added — restart to start this identity",
+        ),
+        "generate" => restart_note(
+            restarting,
+            "identity generated — restart to start this identity",
+        ),
         "enable" => restart_note(restarting, "restart to start broadcasting"),
         "disable" => restart_note(restarting, "restart to stop broadcasting"),
-        _ => restart_note(restarting, "restart to apply what changed"),
+        _ => restart_note(restarting, "restart to apply the identity change"),
     };
 
     (
@@ -892,7 +898,7 @@ listen = "127.0.0.1:0"
         assert_eq!(v["data"]["restarting"], false, "{v}");
         assert_eq!(v["data"]["written"], Value::Null, "{v}");
         assert!(
-            v["data"]["note"].as_str().unwrap().contains("no change"),
+            v["data"]["note"].as_str().unwrap().contains("No changes"),
             "{v}"
         );
         assert_eq!(run.text(), before, "the file must not move");
@@ -918,7 +924,7 @@ listen = "127.0.0.1:0"
         assert_eq!(d["changed"], true, "{d}");
         assert_eq!(d["restarting"], true, "{d}");
         assert_eq!(
-            d["note"], "identity removed — its carrier is dormant, not invalid",
+            d["note"], "identity removed — it is no longer assigned to a slot",
             "{d}"
         );
         let written = run.text();

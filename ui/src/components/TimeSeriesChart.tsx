@@ -65,7 +65,7 @@ function axis(bins: ChartBin[]): string[] {
 
 export function ColumnChart({ series, bins, minutesPerColumn, yLabel }: ColumnChartProps) {
   const n = bins.length;
-  if (n === 0) return <div className="chart-empty">No minutes to draw</div>;
+  if (n === 0) return <div className="chart-empty">No data to chart</div>;
 
   // Stack offsets are computed up front: the top of the tallest bar is what has
   // to fit under the axis ceiling, and drawing order then has nothing to do with
@@ -164,7 +164,7 @@ export function StepChart({
   minutesPerColumn: number;
 }) {
   const n = values.length;
-  if (n === 0) return <div className="chart-empty">No minutes to draw</div>;
+  if (n === 0) return <div className="chart-empty">No data to chart</div>;
   const max = niceMax(Math.max(1, ...values));
   const colW = W / n;
   const y = (v: number) => H - (v / max) * H;
@@ -194,12 +194,12 @@ export function StepChart({
           <span className="chart-key">
             <span className="chart-swatch line" />
             {label}
-            <b>{values[n - 1].toLocaleString()}</b> · last retained minute
+            <b>{values[n - 1].toLocaleString()}</b> · latest minute
           </span>
         </span>
         <span className="chart-note">
           {minutesPerColumn > 1 ? `each column is ${minutesPerColumn} min` : "1-minute readings"} ·
-          high {Math.max(...values).toLocaleString()}
+          peak {Math.max(...values).toLocaleString()}
         </span>
       </div>
     </div>

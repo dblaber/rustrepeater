@@ -84,8 +84,7 @@ pub const US_STANDARD_SF7: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "US/CA",
-    note: "Upstream docs/faq.md's recommended US/Canada preset, confirmed both ways with a \
-         real client: their text decrypted and their phone rendered ours (facts 16, 17).",
+    note: "MeshCore's recommended USA/Canada preset. Verified with a real client in both directions: their packet was decrypted here and their phone displayed ours.",
     verified: true,
 };
 
@@ -104,8 +103,7 @@ pub const US_LEGACY_SF11: Preset = Preset {
     sf: 11,
     cr: 5,
     region: "US/CA",
-    note: "The same net before its owner moved it to SF7: seven group texts decoded here on \
-         2026-11-24, LDRO on at 32.8 ms symbols. The SF is a user setting and has changed once.",
+    note: "An older SF11 setting for the same USA/Canada frequency. Seven group packets were decoded here on 2026-11-24 with LDRO on (32.8 ms symbols). MeshCore networks can change SF; a wrong SF can look like a quiet channel.",
     verified: true,
 };
 
@@ -123,8 +121,7 @@ pub const US_915_SF7: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "US/CA",
-    note: "A peer of this bench sat here while everything else ran 910.525, which looks \
-         exactly like a dead link (fact 21). Scan it rather than assume it.",
+    note: "A peer once used 915 MHz while the rest of the network used 910.525 MHz, which can look exactly like a broken link. Include this preset when checking for that mismatch.",
     verified: false,
 };
 
@@ -141,8 +138,7 @@ pub const US_SF7_BW125: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "US/CA",
-    note: "MeshCore presets also ship at BW125; a bandwidth mismatch is as silent as a wrong \
-         SF. `examples/config.mc-scan.toml` probes this.",
+    note: "MeshCore also provides BW125 presets. A bandwidth mismatch, like an SF mismatch, can look like a quiet channel.",
     verified: false,
 };
 
@@ -162,9 +158,7 @@ pub const US_PHILLY_500: Preset = Preset {
     sf: 11,
     cr: 5,
     region: "US/PA",
-    note: "Chosen to sit clear of the ISM interference measured every 250 kHz. That net \
-         standardises on a 2-byte path hash; this repeater stamps 1 byte (fact 20), so its \
-         forwards are forwarded but unattributed.",
+    note: "This network uses 500 kHz to avoid measured ISM interference at 250 kHz intervals and uses a 2-byte path hash. This repeater uses a 1-byte hash, so its relay stamp cannot identify its node to clients expecting a 2-byte hash.",
     verified: false,
 };
 
@@ -198,8 +192,7 @@ pub const AU_NARROW: Preset = Preset {
     sf: 7,
     cr: 8,
     region: "AU",
-    note: "meshmonitor's `au-narrow` (CR8); MeshCore's own example config gives the same air \
-         as CR7 — a coding-rate mismatch is deaf, so try both.",
+    note: "The meshmonitor preset uses CR8; MeshCore's example configuration uses CR7 for the same frequency, SF and bandwidth. A coding-rate mismatch can look like a quiet channel, so try both.",
     verified: false,
 };
 
@@ -260,8 +253,7 @@ pub const EU_UK_NARROW: Preset = Preset {
     sf: 8,
     cr: 8,
     region: "EU/UK",
-    note: "The 869.618 the openhop reference config carries: a real MeshCore channel, not a \
-         stale Meshtastic one (fact 9).",
+    note: "This is a MeshCore channel at 869.618 MHz, not a Meshtastic preset.",
     verified: false,
 };
 
@@ -344,8 +336,7 @@ pub const NZ_NARROW: Preset = Preset {
     sf: 7,
     cr: 5,
     region: "NZ",
-    note: "meshmonitor's `nz-narrow`. MeshCore's example config marks this a 2-byte \
-         path-hash network, so a 1-byte stamp is forwarded but unattributed.",
+    note: "The meshmonitor preset. MeshCore's example configuration marks this network as using a 2-byte path hash; this repeater's 1-byte relay stamp is forwarded but cannot be attributed to a node by clients expecting 2-byte hashes.",
     verified: false,
 };
 
@@ -429,9 +420,7 @@ pub const ALL: &[Preset] = &[
 
 /// What this table does not cover, and what it cannot.
 pub const UNLISTED: &str =
-    "MeshCore's SF, BW and CR are owner settings, not region constants: one net here \
-         moved from SF11 to SF7 in a day. Rows outside US/CA are transcribed, not heard. A \
-         wrong frequency, bandwidth or sync word reads as silence, not as an error.";
+    "MeshCore's SF, bandwidth and coding rate are chosen by the network owner, not fixed by region. One network here changed from SF11 to SF7 in a day. Presets outside US/CA are listed from documentation, not received here. A wrong frequency, bandwidth or sync word can look like a quiet channel";
 
 /// A table entry as `GET /api/config/presets` serves it: the preset, the
 /// `protocol` it belongs to, and a note that spells out the bandwidth the air
@@ -539,7 +528,7 @@ fn region_label(code: &'static str) -> &'static str {
         "US/CA" => "USA/Canada",
         "US/PA" => "USA: Philadelphia",
         "AU" => "Australia",
-        "EU/UK" => "Europe / UK",
+        "EU/UK" => "Europe/UK",
         "CZ" => "Czech Republic",
         "EU/433" => "EU 433 MHz",
         "NZ" => "New Zealand",

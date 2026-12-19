@@ -64,9 +64,9 @@ const PLACEHOLDER: &str = r#"<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1>rustrepeater <span class="dot">&middot;</span> UI not built</h1>
-    <p>The dashboard is a React app under <code>ui/</code>.</p>
-    <p class="hint">Build it with<br><code>cd ui &amp;&amp; npm ci &amp;&amp; npm run build</code><br>then restart the daemon &mdash; <code>GET /api/status</code> answers either way.</p>
+    <h1>rustrepeater <span class="dot">&middot;</span> Dashboard not built</h1>
+    <p>Build the dashboard with <code>cd ui &amp;&amp; npm ci &amp;&amp; npm run build</code>.</p>
+    <p class="hint">Then restart rustrepeater &mdash; <code>GET /api/status</code> answers either way.</p>
   </div>
 </body>
 </html>

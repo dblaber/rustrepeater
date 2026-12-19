@@ -1,5 +1,12 @@
 /** Tiny formatting helpers — the dashboard's numbers must read the same way everywhere. */
 
+/** Display the two mesh protocols with their product names, never their API slugs. */
+export function protocolLabel(protocol: string | null | undefined): string {
+  if (protocol === "meshtastic") return "Meshtastic";
+  if (protocol === "meshcore") return "MeshCore";
+  return protocol ?? "unknown";
+}
+
 export function freqMHz(hz: number): string {
   return (hz / 1e6).toFixed(3);
 }

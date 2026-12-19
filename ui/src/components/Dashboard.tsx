@@ -35,7 +35,7 @@ function identityKindLabel(kind: string): string {
     case "position":
       return "Fixed position";
     default:
-      return kind.replace(/_/g, " ");
+      return "Identity";
   }
 }
 
@@ -129,8 +129,8 @@ function UnassignedIdentities({ identities }: { identities: SlotIdentity[] }) {
     <section className="card slot slot-unassigned">
       <div className="slot-head">
         <div className="name">
-          Not on a slot
-          <small>configured identity</small>
+          Not assigned to a slot
+          <small>configured identities</small>
         </div>
       </div>
       <div className="slot-ident">
@@ -141,7 +141,7 @@ function UnassignedIdentities({ identities }: { identities: SlotIdentity[] }) {
           ))}
         </div>
       </div>
-      <p className="hist-label">Assign it on Slots.</p>
+      <p className="hist-label">Assign on Slots</p>
     </section>
   );
 }
@@ -216,17 +216,26 @@ export function Dashboard() {
             cursor, so fall back to it — and say so rather than repeat the lie
             quietly. */}
         <StatCard
-          k="Events"
+          k="Log lines"
           v={formatNumber(data.events_this_run ?? data.events)}
           n={
             data.events_this_run === undefined
-              ? "log lines — may include earlier runs"
-              : "log lines this run has written"
+              ? "may include earlier runs"
+              : "written this run"
           }
           tone="teal"
           icon={<Radio size={13} />}
         />
-        <StatCard k="RX" v={formatNumber(stats.rx)} n={stats.mc_raw + Math.max(0, stats.rx - stats.mc_raw) > 0 ? `${stats.mc_raw} MeshCore · ${Math.max(0, stats.rx - stats.mc_raw)} Meshtastic` : "nothing heard yet"} icon={<Antenna size={13} />} />
+        <StatCard
+          k="RX"
+          v={formatNumber(stats.rx)}
+          n={
+            stats.rx > 0
+              ? `${Math.max(0, stats.rx - stats.mc_raw)} Meshtastic · ${stats.mc_raw} MeshCore`
+              : "no packets heard yet"
+          }
+          icon={<Antenna size={13} />}
+        />
         {/* The number is frames *on air*; the caption is the rest of the funnel,
             because hearing 977 frames and transmitting 244 is the question the
             card has to answer without a terminal. A relay withdrawn because
@@ -236,21 +245,37 @@ export function Dashboard() {
         <StatCard
           k="TX"
           v={formatNumber(stats.relayed)}
-          n={stats.tx_err + (stats.relay_cancelled ?? 0) + stats.dup + stats.skip > 0 ? `${stats.tx_err} failed · ${stats.relay_cancelled ?? 0} yielded to another node · ${stats.dup} duplicates · ${stats.skip} not ours to repeat` : "nothing on air yet"}
+          n={
+            stats.tx_err + (stats.relay_cancelled ?? 0) + stats.dup + stats.skip > 0
+              ? `${stats.tx_err} failed · ${stats.relay_cancelled ?? 0} cancelled (another node sent it first) · ${stats.dup} duplicates · ${stats.skip} not ours to relay`
+              : "no transmissions yet"
+          }
           tone="amber"
           icon={<ArrowDownUp size={13} />}
         />
-        <StatCard k="Neighbours" v={stats.neighbours} n={`${isFabric ? "fabric" : "single radio"}`} icon={<Network size={13} />} />
-        <StatCard k="Duty used" v={dutyPctRadio} n={ms(data.duty.used_ms)} tone={data.duty.budget_ms > 0 && data.duty.used_ms / data.duty.budget_ms > 0.8 ? "amber" : undefined} icon={<Timer size={13} />} />
-        <StatCard k="CRC errors" v={formatNumber(stats.crc_err)} n={`${stats.budget_drops} budget-blocked`} tone={stats.crc_err > 0 ? "red" : "blue"} icon={<HeartPulse size={13} />} />
+        <StatCard k="Nodes" v={stats.neighbours} n={isFabric ? "multiple radios" : "one radio"} icon={<Network size={13} />} />
+        <StatCard
+          k="Duty cycle"
+          v={dutyPctRadio}
+          n={`${ms(data.duty.used_ms)} · ${stats.budget_drops} blocked by duty budget`}
+          tone={data.duty.budget_ms > 0 && data.duty.used_ms / data.duty.budget_ms > 0.8 ? "amber" : undefined}
+          icon={<Timer size={13} />}
+        />
+        <StatCard
+          k="CRC/header failures"
+          v={formatNumber(stats.crc_err)}
+          n="bad LoRa CRC or header"
+          tone={stats.crc_err > 0 ? "red" : "blue"}
+          icon={<HeartPulse size={13} />}
+        />
       </div>
 
       {isFabric ? (
         <div className="notice">
           <GitBranch size={16} />
           <span>
-            Fabric bridge: <b>{stats.bridge_offer ?? 0}</b> offered ·{" "}
-            <b>{stats.bridge_tx ?? 0}</b> shifted · <b>{stats.bridge_drop ?? 0}</b> dropped.
+            Radio bridge: <b>{stats.bridge_offer ?? 0}</b> packets received ·{" "}
+            <b>{stats.bridge_tx ?? 0}</b> sent · <b>{stats.bridge_drop ?? 0}</b> not sent.
           </span>
         </div>
       ) : null}
@@ -260,7 +285,7 @@ export function Dashboard() {
 
       <Row
         label="Slots & identities"
-        hint={`${data.slots.length} armed · each slot shows what it carries`}
+        hint={`${data.slots.length} configured · each slot shows its identities`}
       />
       <div className="slot-grid">
         {data.slots.map((slot) => (
@@ -307,7 +332,7 @@ function Policy({
   const roles = roleSummary(effective);
   return (
     <>
-      <Row label="Runtime policy" hint="what this run armed" />
+      <Row label="Runtime info" hint="what this run is using" />
       <div className="card pad">
         <table className="data facts">
           <tbody>
@@ -322,29 +347,29 @@ function Policy({
                           )} ms · ${effective.cad.fits ? "fits" : "too slow"}`
                         : ""
                     }`
-                  : "time-sliced RX dwell"
+                  : "time-sliced receive windows"
               }
-              note={effective.scan === "cad" ? "hit arms RX; a miss costs one probe" : undefined}
+              note={effective.scan === "cad" ? "a CAD hit starts receiving; a miss costs one probe" : undefined}
             />
             <Fact
               k="Plan cycle"
               v={`${effective.coverage?.cycle_ms ?? "—"} ms over ${effective.slots.length} slot${effective.slots.length === 1 ? "" : "s"}`}
-              note={`modelled on a ${effective.coverage?.frame_bytes ?? 128} B frame`}
+              note={`based on a ${effective.coverage?.frame_bytes ?? 128}-byte frame`}
             />
             <Fact k="Role" v={roles.v} note={roles.note} />
             <Fact
-              k="LBT before TX"
+              k="Listen before transmit"
               v={effective.lbt ? "on" : "off"}
               note={
                 effective.lbt
-                  ? `busy defers the relay; forced after ${effective.lbt_force_ms} ms`
-                  : "relays transmit without probing"
+                  ? `a busy channel defers the relay; forced after ${effective.lbt_force_ms} ms`
+                  : "relays transmit without listening first"
               }
             />
             <Fact
               k="RX window"
-              v={effective.rx_timeout_s === 0 ? "continuous" : `${effective.rx_timeout_s} s per arm`}
-              note="re-arms after each window expires"
+              v={effective.rx_timeout_s === 0 ? "continuous" : `${effective.rx_timeout_s} s per receive window`}
+              note="receiving resumes after each window expires"
             />
             <Fact
               k="MeshCore relay"
@@ -358,9 +383,9 @@ function Policy({
               note={
                 relay?.enabled
                   ? relay.path_hash
-                    ? `stamp ${relay.path_hash}`
-                    : "no stamp — forwards are dropped"
-                  : "decoded and counted, never re-transmitted"
+                    ? `flood-path hash ${relay.path_hash}`
+                    : "no flood-path hash — forwards are dropped"
+                  : "packets are counted, never relayed"
               }
             />
             <Fact
@@ -375,11 +400,11 @@ function Policy({
                   ? advert.slot
                     ? `from slot ${advert.slot}`
                     : "first MeshCore slot in the plan"
-                  : "counted by peers but never named"
+                  : "no advert — peers cannot learn this node's name"
               }
             />
             <Fact
-              k="Channels armed"
+              k="Channels in use"
               v={
                 effective.channels.length
                   ? effective.channels
@@ -392,38 +417,38 @@ function Policy({
                       .join(", ")
                   : "none"
               }
-              note="other channel hashes are counted, not decrypted"
+              note="packets on other channel hashes are counted, not decrypted"
             />
             {effective.fabric && effective.bridge ? (
               <Fact
                 k="Cross-radio bridge"
                 v={
                   effective.bridge.enabled
-                    ? `on · Meshtastic ${effective.bridge.mt_shift ? "shifts" : "held"}${
+                    ? `on · Meshtastic ${effective.bridge.mt_shift ? "forwards" : "does not forward"}${
                         effective.bridge.mt_require_channel ? ", same channel" : ", any channel"
-                      } · MeshCore ${effective.bridge.mc_shift ? "shifts" : "held"}`
+                      } · MeshCore ${effective.bridge.mc_shift ? "forwards" : "does not forward"}`
                     : "off"
                 }
                 note={`radios ${effective.radios.join(", ")}`}
               />
             ) : null}
             {bus?.meshtastic ? (
-              <BusFact air="Bus — Meshtastic" bus={bus.meshtastic} now={now} />
+              <BusFact air="MQTT — Meshtastic" bus={bus.meshtastic} now={now} />
             ) : null}
             {bus?.meshcore ? (
-              <BusFact air="Bus — MeshCore" bus={bus.meshcore} now={now} />
+              <BusFact air="MQTT — MeshCore" bus={bus.meshcore} now={now} />
             ) : null}
             {link ? (
               <Fact
                 k="Radio link"
-                v={link.state === "lost" ? "LOST — adapter gone" : "up"}
+                v={link.state === "lost" ? "lost — radio disconnected" : "connected"}
                 note={
                   link.state === "lost"
                     ? [
                         link.last_error,
                         link.note,
                         link.reconnect_attempts > 0
-                          ? `${link.reconnect_attempts} reconnect attempt(s) so far`
+                          ? `${link.reconnect_attempts} reconnection attempt${link.reconnect_attempts === 1 ? "" : "s"} so far`
                           : null,
                       ]
                         .filter(Boolean)
@@ -439,10 +464,10 @@ function Policy({
               v={
                 effective.server_port === null
                   ? (effective.web_listen ?? "no web listener")
-                  : `${effective.web_listen ?? "no web listener"} · companion 127.0.0.1:${effective.server_port}`
+                  : `${effective.web_listen ?? "no web listener"} · control socket 127.0.0.1:${effective.server_port}`
               }
               note={`state ${effective.state_path}${
-                effective.monitor_only ? " · monitor run: every transmit is refused" : ""
+                effective.monitor_only ? " · receive-only mode: transmissions refused" : ""
               }`}
             />
           </tbody>
@@ -462,7 +487,7 @@ function Policy({
  * switch is on. Nothing else earns a clause.
  */
 function busNote(bus: BusView, now: number): string {
-  if (!bus.configured) return bus.note ?? "no bus state reported yet";
+  if (!bus.configured) return bus.note ?? "no MQTT status reported yet";
   const err = bus.last_error ? `last error: ${bus.last_error}` : null;
   // An open socket reports its age; a closed one reports why it closed. Those
   // are different questions and only one is ever askable at a time.
@@ -475,8 +500,8 @@ function busNote(bus: BusView, now: number): string {
     bus.broker ?? "no broker",
     state,
     bus.connected && err ? err : null,
-    bus.connected ? `${formatNumber(bus.publishes)} frames` : null,
-    bus.plaintext ? "text on the bus" : null,
+    bus.connected ? `${formatNumber(bus.publishes)} messages written to the broker (written, not acknowledged)` : null,
+    bus.plaintext ? "decoded text published" : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -506,13 +531,13 @@ function roleSummary(eff: Effective): { v: string; note: string } {
   const plan = eff.role.replace(/_/g, " ");
   const pinned =
     eff.backoff_ms != null
-      ? `delay pinned to ${eff.backoff_ms} ms`
-      : "delay from role window and SNR";
+      ? `fixed delay of ${eff.backoff_ms} ms`
+      : "delay from role and SNR";
   const mt = eff.slots.filter((s) => s.role);
   if (mt.length === 0)
     return {
       v: `${plan} — no Meshtastic slot`,
-      note: "MeshCore has no roles",
+      note: "MeshCore uses its own relay delay",
     };
   const differ = mt.filter((s) => s.role !== eff.role);
   if (differ.length === 0)

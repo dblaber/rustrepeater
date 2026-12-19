@@ -35,7 +35,7 @@ export function ThemePicker({ compact, onPicked }: { compact?: boolean; onPicked
       {!compact ? (
         <p className="theme-lead">
           <b>Theme</b>
-          <span>Auto takes this device's; Dark and Light pin one.</span>
+          <span>Auto follows this device’s theme; Dark and Light choose one.</span>
         </p>
       ) : null}
       <div className="theme-seg" role="group" aria-label="Theme">
@@ -51,8 +51,8 @@ export function ThemePicker({ compact, onPicked }: { compact?: boolean; onPicked
                 id === "auto"
                   ? `Auto — follow this device (${resolved} right now)`
                   : id === "dark"
-                    ? "Dark — pin the dark palette"
-                    : "Light — pin the light palette"
+                    ? "Dark — use the dark theme"
+                    : "Light — use the light theme"
               }
               onClick={() => pick(id)}
             >
@@ -67,7 +67,7 @@ export function ThemePicker({ compact, onPicked }: { compact?: boolean; onPicked
           {/* The resolved value is a sentence, never a swatch: a colour chip
               alone would be the state-carried-by-colour bug this UI forbids. */}
           Now <b>{resolved}</b>
-          {choice === "auto" ? " — from this device" : " — pinned here"}.
+          {choice === "auto" ? " — from this device" : " — selected here"}.
         </p>
       )}
     </div>

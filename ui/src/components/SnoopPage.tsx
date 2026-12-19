@@ -41,7 +41,7 @@ const ANY_KINDS: Option = [
   ["", "anything"],
   ["text", "text"],
   ["position", "position"],
-  ["nodeinfo", "node info"],
+  ["nodeinfo", "NodeInfo"],
   ["telemetry", "telemetry"],
   ["routing", "routing"],
   ["traceroute", "traceroute"],
@@ -49,7 +49,7 @@ const ANY_KINDS: Option = [
   ["admin", "admin"],
   ["packet", "other decoded packet"],
   ["advert", "advert"],
-  ["frame", "other frame"],
+  ["frame", "unparseable radio frame"],
 ];
 
 const MESHTASTIC_KINDS: Option = ANY_KINDS.filter(([v]) => v !== "advert");
@@ -58,7 +58,7 @@ const MESHCORE_KINDS: Option = [
   ["", "anything"],
   ["text", "text"],
   ["advert", "advert"],
-  ["frame", "other frame"],
+  ["frame", "unparseable radio frame"],
 ];
 
 /** What this protocol can be asked for. No protocol yet = both, so the union. */
@@ -119,7 +119,7 @@ function whyNotText(e: SnoopEntry): string {
   // decoded packet) is not a PHY hearing whose header never parsed: it is a
   // frame type this daemon files and names but does not decode further.
   if (e.protocol === "meshcore" && (e.packet !== undefined || e.kind === "packet")) {
-    return `${frame} — this daemon does not decode this frame type`;
+    return `${frame} — this packet type is not decoded further`;
   }
   // A parsed Meshtastic packet whose port is not a text port carries no text to
   // show; it is not an encrypted text the daemon failed to open.
@@ -127,7 +127,7 @@ function whyNotText(e: SnoopEntry): string {
     return `${frame} — this packet type carries no text payload`;
   }
   if (e.channel_hash === undefined) {
-    return "no header we could parse — a PHY frame, not a packet";
+    return "no readable header — an unparseable radio frame";
   }
   return `Encrypted on channel ${e.channel || hashHex(e.channel_hash)}`;
 }
@@ -155,7 +155,7 @@ function origin(e: SnoopEntry): string {
     const name = e.name ? ` “${e.name}”` : "";
     return `node ${e.id ?? "?"}${name} · identity claimed`;
   }
-  const path = e.path ? `path ${e.path}` : "no flood path";
+  const path = e.path ? `relay path ${e.path}` : "no relay path";
   // MeshCore's count really is relays-that-carried-it (a flood-path entry each),
   // so unlike Meshtastic's it needs no start to be read — but 0 means the origin
   // itself transmitted, which is the useful thing to say, and an absent count is
@@ -169,7 +169,7 @@ function origin(e: SnoopEntry): string {
   const addrs = unicast(e);
   if (addrs)
     return `unicast ${addrs} (hashes, not addresses) · ${e.route ?? "flood"} · ${path} · ${relays}`;
-  return `group traffic · ${e.route ?? "flood"} · ${path} · ${relays}`;
+  return `group packets · ${e.route ?? "flood"} · ${path} · ${relays}`;
 }
 
 /**
@@ -209,8 +209,8 @@ function Source({ e }: { e: SnoopEntry }) {
       <span className="stime mono" title={new Date(e.ts * 1000).toLocaleString()}>
         {clock(e.ts)}
       </span>
-      <span className={`badge ${mc ? "violet" : "blue"}`}>{mc ? "MC" : "MT"}</span>
-      <span className="sslot" title={`the slot armed to receive this`}>
+      <span className={`badge ${mc ? "violet" : "blue"}`}>{mc ? "MeshCore" : "Meshtastic"}</span>
+      <span className="sslot" title="the slot configured to receive this">
         slot <b>{e.slot}</b>
       </span>
       {e.channel ? (
@@ -223,7 +223,7 @@ function Source({ e }: { e: SnoopEntry }) {
         </span>
       )}
       {e.packet === undefined ? null : (
-        <span className="chip mono srow-packet" title="the protocol's own name for this frame type">
+        <span className="chip mono srow-packet" title="the protocol's own name for this packet type">
           type <b>{e.packet}</b>
         </span>
       )}
@@ -263,7 +263,7 @@ function SnoopRow({
       className={`srow snoop-open${e.dup ? " dup" : ""}${e.decoded ? " open" : ""}`}
       role="button"
       tabIndex={0}
-      title="Open this frame: what the daemon recorded and how it read it"
+      title="Open this packet: what the daemon recorded and how it read it"
       onClick={(ev) => {
         // A reader finishing a text selection with the mouse is not asking for a
         // dialog. The selection is what they came for; let it stand.
@@ -291,7 +291,7 @@ function SnoopRow({
               {e.rssi} dBm · SNR {e.snr === undefined ? "n/a" : `${e.snr.toFixed(1)} dB`}
             </span>
           )}
-          <b>{e.len} B</b>
+          <b>{e.len} bytes</b>
           <span className="sage">{relative(e.ts, age)}</span>
         </span>
       </div>
@@ -338,12 +338,12 @@ export function SnoopPage() {
         help={
           <>
             <p>
-              Updates live and holds still while you read — nothing to refresh. The ring fills as
-              packets arrive on armed slots.
+              Updates live and holds still while you read — nothing to refresh. Packet history fills as
+              packets arrive on configured slots.
             </p>
             <p>
-              A row opens what the daemon recorded, undecryptable rows included. A MeshCore text
-              carries no sender identity; an advert's name is the sender's claim.
+              Rows open what the daemon recorded, including packets that cannot be decrypted. MeshCore texts
+              have no sender identity; advert names are sender claims.
             </p>
           </>
         }
@@ -457,7 +457,7 @@ export function SnoopBody() {
           <select value={String(snoop.limit)} onChange={(ev) => snoop.setLimit(Number(ev.target.value))}>
             {RETENTION_CHOICES.map((n) => (
               <option key={n} value={n}>
-                {n === RETENTION_UNLIMITED ? "all the daemon holds" : `last ${n} rows`}
+                {n === RETENTION_UNLIMITED ? "all retained packets" : `last ${n} packets`}
               </option>
             ))}
           </select>
@@ -478,10 +478,10 @@ export function SnoopBody() {
             onClick={follow.toggle}
             title={
               follow.following
-                ? "Following — scroll away to read without the list moving, or click to park."
+                ? "Following — scroll away to pause following, or click to pause."
                 : missed > 0
-                  ? `${missed} new row${missed === 1 ? "" : "s"} above — jump to the newest and keep following`
-                  : "Keep the list at the newest row"
+                  ? `${missed} new packet${missed === 1 ? "" : "s"} above — jump to the newest and keep following`
+                  : "Keep the list at the newest packet"
             }
           >
             {follow.following ? <Radio size={14} /> : <ArrowDownToLine size={14} />}
@@ -492,11 +492,11 @@ export function SnoopBody() {
             type="button"
             className="btn sm ghost"
             onClick={() => void snoop.refresh()}
-            title="re-read from the last row in view"
+            title="Fetch missed packets"
           >
             <RefreshCw size={14} />
           </button>
-          <button type="button" className="btn sm ghost" onClick={snoop.clear} title="hide these rows">
+          <button type="button" className="btn sm ghost" onClick={snoop.clear} title="Hide these packets">
             <Eraser size={14} />
           </button>
         </div>
@@ -504,15 +504,14 @@ export function SnoopBody() {
 
       <div className="notice">
         <KeyRound size={16} />
-        <span>Text appears only where an armed key opened the frame; an unopened row says why.</span>
+        <span>Text appears only where a channel key decrypted the packet; an unopened row says why.</span>
       </div>
 
       {snoop.status === "offline" ? (
         <div className="notice warn">
           <AlertTriangle size={16} />
           <span>
-            Reconnecting — the list is what was last delivered and won't grow; <b>Re-read</b> pulls
-            whatever arrived meanwhile.
+            Reconnecting — new packets are queued; use <b>Fetch missed packets</b> to retrieve them.
           </span>
         </div>
       ) : null}
@@ -521,8 +520,8 @@ export function SnoopBody() {
         <div className="notice err">
           <AlertTriangle size={16} />
           <span>
-            Stream fell behind {snoop.lagged}× and the ring evicted {snoop.truncated}× — rows are
-            re-read by cursor, so a gap means the daemon forgot them.
+            Live updates fell behind {snoop.lagged}× and packet history evicted {snoop.truncated}× — Fetch
+            missed packets; a gap means those packets are gone.
           </span>
         </div>
       ) : null}
@@ -536,14 +535,14 @@ export function SnoopBody() {
       <div className="card pad">
         <div className="snoop-facts">
           <span>
-            daemon ring <b>{snoop.retained}</b> of <b>{snoop.capacity}</b>
+            packet history <b>{snoop.retained}</b> of <b>{snoop.capacity}</b>
           </span>
-          <span title="rows ever recorded by this run, including the ones the ring evicted">
+          <span title="packets recorded by this run, including the ones packet history evicted">
             heard <b>{snoop.heard.toLocaleString()}</b>
           </span>
           {snoop.trimmed > 0 ? (
             <span title="the keep limit is a display setting in this browser, not a daemon setting">
-              dropped by keep limit <b>{snoop.trimmed.toLocaleString()}</b>
+              dropped by retention limit <b>{snoop.trimmed.toLocaleString()}</b>
             </span>
           ) : null}
         </div>
@@ -553,7 +552,7 @@ export function SnoopBody() {
             <div className="big">◉</div>
             {rows.length === 0 && snoop.heard === 0
               ? "Nothing heard yet — silence on one side is not evidence."
-              : "No row matches these filters — clear them to hear again."}
+              : "No packet matches these filters — clear them to see more."}
           </div>
         ) : (
           <>
@@ -569,7 +568,7 @@ export function SnoopBody() {
                 onClick={() => setShown((n) => n + RENDER_STEP)}
               >
                 Show {Math.min(RENDER_STEP, rows.length - visible.length)} more of{" "}
-                {rows.length.toLocaleString()}
+                {rows.length.toLocaleString()} packets
               </button>
             ) : null}
           </>

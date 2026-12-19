@@ -933,8 +933,8 @@ fn parse_broker_url(raw: &str, key: &str) -> anyhow::Result<MqttAddr> {
     let host_port = host_port.trim_end_matches('/');
     if host_port.contains('/') {
         anyhow::bail!(
-            "{key} {shown:?} has a path; the topic prefix belongs in the airframe's \
-             `[mqtt.meshtastic.air] topic_root` / `[mqtt.meshcore.air] topic_root`"
+            "{key} {shown:?} has a path; put the topic prefix in the protocol's \
+             `[mqtt.meshtastic.air] topic_root` or `[mqtt.meshcore.air] topic_root`"
         );
     }
     // `::1:1883` is ambiguous, so the port is only taken from the last colon
@@ -1164,8 +1164,8 @@ impl Mqtt {
             .or_else(|| self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "[mqtt.{}] has no broker url to publish to: set [mqtt.{}] url, or [mqtt] url \
-                     for both airframes to share",
+                    "[mqtt.{}] has no broker URL to publish to: set [mqtt.{}] url, or set [mqtt] url \
+                     for both protocols to share",
                     air.as_str(),
                     air.as_str()
                 )
@@ -1183,7 +1183,7 @@ impl Mqtt {
     /// parser the run uses, so a preview cannot disagree with a refusal.
     pub fn own_broker(&self, air: Air) -> anyhow::Result<MqttAddr> {
         let raw = self.own_url(air).ok_or_else(|| {
-            anyhow::anyhow!("[mqtt.{}] names no broker url of its own", air.as_str())
+            anyhow::anyhow!("[mqtt.{}] names no broker URL of its own", air.as_str())
         })?;
         parse_broker_url(raw, &format!("[mqtt.{}] url", air.as_str()))
     }
@@ -2811,16 +2811,16 @@ pub const ROLE_CHOICES: &[&str] = &["client", "client_mute", "router", "router_l
 pub const ROLE_CHOICES_SHOWN: &[(&str, &str)] = &[
     (
         "client",
-        "late window; cancels a relay another node already sent",
+        "Late rebroadcast window; cancels a relay if another node has already sent the packet",
     ),
     (
         "client_mute",
-        "never rebroadcasts: hears and decodes, puts nothing back on air",
+        "Never rebroadcasts: receives and decodes packets but transmits nothing",
     ),
-    ("router", "early window; always keeps its own pending relay"),
+    ("router", "Early rebroadcast window; keeps its queued relay"),
     (
         "router_late",
-        "late window; keeps a relay but moves it to the end",
+        "Late rebroadcast window; keeps the relay but moves it to the end of that window",
     ),
 ];
 
@@ -4766,9 +4766,8 @@ impl Config {
         // environment. `mqtt::start` resolves it at startup.
         if self.mqtt.enabled && !self.mqtt.any_url() {
             anyhow::bail!(
-                "[mqtt] enabled but no broker url: name the shared one (`url = \
-                 \"mqtt://127.0.0.1:1883\"`), an airframe's own (`[mqtt.meshtastic] url` / \
-                 `[mqtt.meshcore] url`), or set enabled = false"
+                "[mqtt] is enabled but has no broker URL: set the shared url, a protocol's own \
+                 `[mqtt.meshtastic] url` / `[mqtt.meshcore] url`, or set enabled = false"
             );
         }
         if self.mqtt.on() {
@@ -4847,8 +4846,7 @@ impl Config {
                 let root = root.trim_matches('/');
                 if root.is_empty() {
                     anyhow::bail!(
-                        "{key} topic_root is empty: it is the first level of every topic that \
-                         airframe publishes"
+                        "{key} topic_root is empty: it is the first level of every topic this protocol publishes"
                     );
                 }
                 if root.contains('+') || root.contains('#') {

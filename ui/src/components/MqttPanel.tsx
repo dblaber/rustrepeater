@@ -225,12 +225,12 @@ export function MqttPanel({
       {file === undefined ? (
         <div className="notice">
           <Info size={16} />
-          <span>Reading the config file's [mqtt] table…</span>
+          <span>Reading the MQTT configuration…</span>
         </div>
       ) : file === null ? (
         <div className="notice">
           <Info size={16} />
-          <span>No readable config file — no <b>[mqtt]</b> table to edit.</span>
+          <span>No readable configuration file — there is no <b>[mqtt]</b> table to edit.</span>
         </div>
       ) : (
         <>
@@ -244,7 +244,7 @@ export function MqttPanel({
               />
               <span>
                 <b>Publish to a broker</b>
-                <i>{sw.enabled ? "restart to connect" : "nothing leaves this host"}</i>
+                <i>{sw.enabled ? "MQTT publishing on" : "MQTT publishing off"}</i>
               </span>
             </label>
             <label className="mqtt-toggle">
@@ -254,14 +254,14 @@ export function MqttPanel({
                 onChange={(e) => set({ plaintext: e.target.checked })}
               />
               <span>
-                <b>MeshCore plaintext</b>
-                <i>{sw.plaintext ? "decoded text in its rows" : "off"}</i>
+                <b>Include MeshCore decoded text</b>
+                <i>{sw.plaintext ? "decoded text in MQTT messages" : "decoded text omitted"}</i>
               </span>
             </label>
           </div>
 
           {matchesRunning === false ? (
-            <span className="badge amber mqtt-pending">restart pending</span>
+            <span className="badge amber mqtt-pending">restart to apply</span>
           ) : null}
 
           <DefaultsDetails file={file} />
@@ -295,19 +295,19 @@ export function MqttPanel({
  * only what both sessions inherit when their slice says nothing. */
 function DefaultsDetails({ file }: { file: MqttFile }) {
   const chips: string[] = [];
-  if (typeof file.url === "string") chips.push(`broker ${file.url.replace(/^mqtt:\/\//, "")}`);
-  else if (file.url !== undefined) chips.push("broker unparseable");
-  if (file.username) chips.push(`user ${file.username}`);
-  if (file.password?.set) chips.push("password stored");
-  if (file.password_env) chips.push(`password env ${file.password_env}`);
+  if (typeof file.url === "string") chips.push(`broker URL ${file.url.replace(/^mqtt:\/\//, "")}`);
+  else if (file.url !== undefined) chips.push("broker URL unreadable");
+  if (file.username) chips.push(`username ${file.username}`);
+  if (file.password?.set) chips.push("password in file");
+  if (file.password_env) chips.push(`password from environment variable ${file.password_env}`);
   if (file.qos !== undefined) chips.push(`qos ${file.qos}`);
   if (file.keepalive_s !== undefined) chips.push(`keepalive ${file.keepalive_s} s`);
-  if (file.status_interval_s !== undefined) chips.push(`status ${file.status_interval_s} s`);
-  if (file.metrics_interval_s !== undefined) chips.push(`metrics ${file.metrics_interval_s} s`);
-  if (chips.length === 0) chips.push("nothing stated — build defaults");
+  if (file.status_interval_s !== undefined) chips.push(`status interval ${file.status_interval_s} s`);
+  if (file.metrics_interval_s !== undefined) chips.push(`metrics interval ${file.metrics_interval_s} s`);
+  if (chips.length === 0) chips.push("no shared defaults set — using built-in defaults");
   return (
     <details className="inline-help mqtt-defaults">
-      <summary>Defaults both inherit</summary>
+      <summary>Shared defaults used by both protocols</summary>
       <div className="chips mqtt-defaults-body">
         {chips.map((c) => (
           <span key={c} className="chip mono">
@@ -428,7 +428,7 @@ function AirSection({
       <div className="mqtt-air-head">
         <b>{name}</b>
         <span className="mqtt-air-sub">
-          {air === "meshtastic" ? "firmware envelope" : "JSON rows"}
+          {air === "meshtastic" ? "Meshtastic ServiceEnvelope" : "MeshCore JSON messages"}
         </span>
       </div>
 
@@ -448,13 +448,13 @@ function AirSection({
             onChange={(e) => set("url", e.target.value)}
           />
           {urlUnparseable ? (
-            <span className="mqtt-key-note warn">not shown — unparseable</span>
+            <span className="mqtt-key-note warn">not shown — invalid URL</span>
           ) : noBroker ? (
-            <span className="mqtt-key-note warn">no broker url set</span>
+            <span className="mqtt-key-note warn">no broker URL set</span>
           ) : !ownUrl && sharedUrl ? (
-            <span className="mqtt-key-note">inherits shared default</span>
+            <span className="mqtt-key-note">uses the shared default</span>
           ) : !ownUrl && sharedUnparseable ? (
-            <span className="mqtt-key-note warn">shared broker unreadable</span>
+            <span className="mqtt-key-note warn">shared broker URL unreadable</span>
           ) : null}
         </label>
 
@@ -470,7 +470,7 @@ function AirSection({
             onChange={(e) => set("username", e.target.value)}
           />
           {!d.username.trim() && file.username ? (
-            <span className="mqtt-key-note">inherits shared default</span>
+            <span className="mqtt-key-note">uses the shared default</span>
           ) : null}
         </label>
 
@@ -488,7 +488,7 @@ function AirSection({
         </label>
 
         <label className="field">
-          <span>Client id</span>
+          <span>Client ID</span>
           <input
             className="input mono"
             type="text"
@@ -503,7 +503,7 @@ function AirSection({
         {air === "meshtastic" ? (
           <>
             <label className="field">
-              <span>Gateway id</span>
+              <span>Gateway ID</span>
               <input
                 className="input mono"
                 type="text"
@@ -522,8 +522,8 @@ function AirSection({
                 onChange={(e) => set("encryption", e.target.checked)}
               />
               <span>
-                <b>Send encrypted packets</b>
-                <i>{d.encryption ? "ciphertext as heard" : "decrypted only"}</i>
+                <b>Publish encrypted packet data</b>
+                <i>{d.encryption ? "encrypted packet data" : "decrypted packet data only"}</i>
               </span>
             </label>
           </>
@@ -545,7 +545,7 @@ function AirSection({
             />
           </label>
           <label className="field">
-            <span>Keepalive s</span>
+            <span>Keepalive (seconds)</span>
             <input
               className="input mono"
               type="text"
@@ -556,7 +556,7 @@ function AirSection({
             />
           </label>
           <label className="field">
-            <span>Status every s</span>
+            <span>Status interval (seconds)</span>
             <input
               className="input mono"
               type="text"
@@ -567,7 +567,7 @@ function AirSection({
             />
           </label>
           <label className="field">
-            <span>Metrics every s</span>
+            <span>Metrics interval (seconds)</span>
             <input
               className="input mono"
               type="text"
@@ -595,7 +595,7 @@ function AirSection({
           onClick={() => void save()}
         >
           <Save size={15} />
-          {busy ? "Writing…" : `Save ${name} broker info`}
+          {busy ? "Saving…" : `Save ${name} broker settings`}
         </button>
       </div>
 
@@ -612,22 +612,22 @@ function AirLive({ view }: { view: BusView | undefined }) {
   if (!view) {
     return (
       <div className="mqtt-air-live">
-        <span className="badge dim">no bus row</span>
+        <span className="badge dim">no MQTT status reported</span>
       </div>
     );
   }
   const state = !view.configured
-    ? "off"
+    ? "publishing off"
     : view.connected
       ? "connected and publishing"
-      : "configured, not connected";
+      : "broker configured, not connected";
   const tone = !view.configured ? "dim" : view.connected ? "teal" : "red";
   return (
     <div className="mqtt-air-live">
       <div className="mqtt-live-head">
         <span className={`badge ${tone}`}>{state}</span>
-        <span className="chip" title="not acknowledged unless qos = 1">
-          {view.publishes} frames written
+        <span className="chip" title="written to the broker socket; not a delivery acknowledgement">
+          {view.publishes} messages written to broker
         </span>
       </div>
       {view.last_error ? <p className="n">last error: {view.last_error}</p> : null}

@@ -41,7 +41,7 @@ pub fn view(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         // A protocol this daemon does not name gets its row, not an invention.
         other => json!({
             "protocol": other,
-            "summary": format!("a {other} frame, {} bytes", e.len),
+            "summary": format!("a {other} packet, {} bytes", e.len),
             "caveats": ["this daemon does not interpret this protocol"],
         }),
     }
@@ -62,11 +62,11 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         match ports::read_message(buf) {
             None => {
                 reason = Some(
-                    "the channel key opened this frame, but the bytes are not a `Data` message \
+                    "the channel key decrypted this packet, but the bytes are not a `Data` message \
                      (`mesh.proto:2325`) — shown as hex rather than forced into fields"
                         .to_string(),
                 );
-                caveats.push("opened, but not a parseable `Data`".to_string());
+                caveats.push("decrypted, but not a parseable `Data` message".to_string());
             }
             Some(fields) => {
                 portnum = ports::field(&fields, 1)
@@ -152,7 +152,7 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     let what = match kind {
         Some("text") => "text message".to_string(),
         Some("position") => "position update".to_string(),
-        Some("nodeinfo") => "node info (identity packet)".to_string(),
+        Some("nodeinfo") => "NodeInfo (identity packet)".to_string(),
         Some("routing") => "routing reply".to_string(),
         Some("route_discovery") => "traceroute".to_string(),
         Some("waypoint") => "waypoint".to_string(),
@@ -161,7 +161,7 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
                 format!("encrypted {} packet", p.name.to_lowercase())
             }
             Some(p) => format!("{} packet", p.name.to_lowercase()),
-            None => "frame".to_string(),
+            None => "radio frame".to_string(),
         },
     };
     let mut summary = format!("Meshtastic {what}");
@@ -184,9 +184,11 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         (None, None) => summary.push_str(" on an unnamed channel"),
     }
     if let Some(hs) = e.hop_start {
+        let relays = hs.saturating_sub(e.hops.unwrap_or(hs));
         summary.push_str(&format!(
-            ", {} relay(s) in",
-            hs.saturating_sub(e.hops.unwrap_or(hs))
+            ", {} relay{} in",
+            relays,
+            if relays == 1 { "" } else { "s" }
         ));
     }
     if req.is_some_and(|d| d.want_response) {
@@ -194,7 +196,7 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         summary.push_str(" — the sender asked for a reply");
     }
     if e.dup {
-        summary.push_str(" — a repeat hearing of a frame already seen");
+        summary.push_str(" — a repeat hearing of a packet already seen");
     }
 
     let mut out = json!({"protocol": "meshtastic", "summary": summary, "caveats": caveats});
@@ -242,8 +244,8 @@ fn meshtastic(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
                 "bitfield": d.bitfield,
                 "note": format!(
                     "a node's module answers these with `setReplyTo` (`to` = the \
-                         requester, `request_id` = the request's id). This daemon relays; \
-                         it has no TX path for a frame its loop did not schedule.{}",
+                         requester, `request_id` = the request's id). This daemon relays packets but \
+                         does not originate a new traceroute request.{}",
                     if d.bitfield.is_some_and(|b| b & 0x04 != 0) {
                         " The sender marked it automation (bit 2, self-reported)."
                     } else {
@@ -274,15 +276,13 @@ fn why_not_readable(e: &SnoopEntry) -> String {
             "decrypted on {name} (hash {h:#04x}) but the plaintext was not kept for this row"
         ),
         (Some(h), None) if e.tried_default => format!(
-            "encrypted with a PSK whose channel hash is {h:#04x}, which no armed \
-                 channel holds — the published default key did not open it either"
+            "encrypted with a PSK whose channel hash is {h:#04x}, which no active channel key holds — the published default key did not decrypt it either"
         ),
         (Some(h), None) => format!(
-            "encrypted with a PSK whose channel hash is {h:#04x}, which no armed \
-                 channel holds: arm that hash to read these"
+            "encrypted with a PSK whose channel hash is {h:#04x}, which no active channel key holds: configure a channel key for this hash to read the packet"
         ),
         (None, _) => "no radio header could be parsed, so the channel, the sender and the port \
-                     are all unknown; the frame is shown as hex"
+                     are all unknown; the radio frame is shown as hex"
             .to_string(),
     }
 }
@@ -464,16 +464,18 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     let path = path_entries(e.path.as_deref(), e.hops);
     if let Some(h) = e.hops {
         summary.push_str(&format!(
-            ", {h} relay(s) in ({})",
+            ", {} relay{} in ({})",
+            h,
+            if h == 1 { "" } else { "s" },
             if path.is_empty() {
-                "no flood path".to_string()
+                "no relay path".to_string()
             } else {
                 path.join(" → ")
             }
         ));
     }
     if e.dup {
-        summary.push_str(" — a repeat hearing of a frame already seen");
+        summary.push_str(" — a repeat hearing of a packet already seen");
     }
     // An advert's identity is a claim before it is anything else, and the caveat
     // belongs to the row whether or not the advert carried a name.
@@ -489,7 +491,7 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
     // edits a vec the document no longer holds.
     if e.mc_framing.is_some() {
         caveats.push(
-            "this is the frame's cleartext header, which Mesh::onRecvPacket reads before any \
+            "this is the packet's cleartext header, which Mesh::onRecvPacket reads before any \
              secret is used; the payload behind it still needs a key this daemon does not hold"
                 .to_string(),
         );
@@ -552,7 +554,7 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
             "the group text decrypted and its MAC checked, but this row kept no copy of the text"
         );
     } else if let Some(name) = e.channel.as_deref() {
-        // The hash matched an armed row and the MAC did not check: a different
+        // The hash matched an armed row and the MAC check failed: a different
         // fact from "we have no secret for this", and the one the engine records
         // by setting `channel` without `decoded`.
         let hash = e
@@ -560,28 +562,27 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
             .map(|h| format!(" (on-air hash {h:#04x})"))
             .unwrap_or_default();
         out["reason"] = json!(format!(
-            "this is traffic on {name} (hash {hash}) — the hash matched an armed \
-                 secret but the MAC did not check, so the text is not shown"
+            "this is traffic on {name} (hash {hash}) — the hash matched an active channel key but the MAC check failed, so the text is not shown"
         ));
     } else if let Some(h) = e.channel_hash {
         out["reason"] = json!(format!(
             "encrypted to a group channel this daemon has no secret for (on-air hash \
              {h:#04x}){}",
             if e.tried_default {
-                "; the published default secret was tried and did not open it either"
+                "; the published default key was tried and did not decrypt it either"
             } else {
                 ""
             }
         ));
     } else {
         out["reason"] =
-            json!("the frame could not be parsed far enough to read a channel or an identity");
+            json!("the packet could not be parsed far enough to read a channel or an identity");
     }
     // MeshCore payloads are not protobuf, so there is no field tree to print —
     // which is not the same as nothing to show. This is the frame's own layout,
     // stated as the row's fields rather than as a parse of retained bytes.
     let flood_path = if path.is_empty() {
-        "empty (this node put it on air)".to_string()
+        "empty (this node transmitted it)".to_string()
     } else {
         path.join(" ")
     };
@@ -591,7 +592,7 @@ fn meshcore(e: &SnoopEntry, plain: Option<&[u8]>) -> Value {
         json!({"number": null, "name": "route", "wire": "u8", "value": e.route}),
         json!({"number": null, "name": "flood_path", "wire": "bytes",
                "value": flood_path, "hops": e.hops}),
-        json!({"number": null, "name": "payload", "wire": "bytes", "value": format!("{} bytes on air", e.len)}),
+        json!({"number": null, "name": "payload", "wire": "bytes", "value": format!("{} bytes transmitted", e.len)}),
     ];
     if e.kind == "advert" {
         structure.push(
@@ -715,7 +716,7 @@ mod tests {
         assert!(v["request"]["note"]
             .as_str()
             .unwrap()
-            .contains("no TX path"));
+            .contains("does not originate a new traceroute request"));
     }
 
     #[test]
@@ -743,7 +744,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("to the broadcast address"));
-        assert!(v["summary"].as_str().unwrap().contains("2 relay(s) in"));
+        assert!(v["summary"].as_str().unwrap().contains("2 relays in"));
         assert_eq!(v["address"]["relays_in"], 2);
         assert_eq!(v["address"]["broadcast"], true);
         assert!(
@@ -1060,7 +1061,7 @@ mod tests {
     }
 
     /// The MeshCore case that is neither "we read it" nor "we have no key": the
-    /// on-air hash matched an armed secret and the MAC did not check. The engine
+    /// on-air hash matched an armed secret and the MAC check failed. The engine
     /// records that as `channel` set with `decoded: false`, and the viewer has to
     /// say the MAC failed rather than claim no secret matched.
     #[test]
@@ -1074,7 +1075,7 @@ mod tests {
         let v = view(&e, None);
         let r = v["reason"].as_str().unwrap();
         assert!(r.contains("dmb"), "{r}");
-        assert!(r.contains("MAC did not check"), "{r}");
+        assert!(r.contains("MAC check failed"), "{r}");
         assert!(v["content"].is_null(), "no text is shown");
     }
 
@@ -1090,7 +1091,7 @@ mod tests {
         let v = view(&e, None);
         let r = v["reason"].as_str().unwrap();
         assert!(r.contains("0x9c"), "{r}");
-        assert!(r.contains("default secret was tried"), "{r}");
+        assert!(r.contains("default key was tried"), "{r}");
     }
 
     /// The live row, shaped the way `engine::handle_rx` fills it: the opened

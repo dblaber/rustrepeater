@@ -30,7 +30,7 @@ export function LivePage({ view }: { view: "packets" | "raw" }) {
         }
         help={
           <p>
-            Scrolling up parks the view; <b>Follow live</b> jumps back. Clear hides the rows.
+            Scrolling up pauses following; <b>Follow live</b> jumps back. Clear hides the events.
           </p>
         }
       >

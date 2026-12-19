@@ -245,12 +245,12 @@ export function MapPage() {
           <>
             {d?.direct_rule ?? "The daemon has not answered the rule these nodes were taken under."}
             {" — "}
-            {formatNumber(plotted.length)} of {formatNumber(nodes.length)} rows have coordinates.
+            {formatNumber(plotted.length)} of {formatNumber(nodes.length)} nodes have coordinates.
           </>
         }
         help={
           <>
-            <p>Every position is the node&rsquo;s own claim, in a frame this daemon can name.</p>
+            <p>Every position is the node&rsquo;s own claim, in a packet this daemon can name.</p>
             <p>A node with no coordinates is listed under the map, never drawn at 0, 0.</p>
           </>
         }
@@ -275,7 +275,7 @@ export function MapPage() {
           <div>
             <strong>The tiles did not load.</strong>
             <p className="n">
-              The browser could not reach <code>tile.openstreetmap.org</code> — a route from this
+              The browser could not reach <code>tile.openstreetmap.org</code> — a network connection from this
               machine, not a radio problem. Markers still show; tiles can be switched off below.
             </p>
           </div>
@@ -354,7 +354,7 @@ export function MapPage() {
               <h2 className="mp-side-h">No node selected</h2>
               <p className="n">
                 Pick a marker to see what this daemon heard from that node: when, how, at what level,
-                and the frame its position arrived in.
+                and the packet its position arrived in.
               </p>
               {plotted.length === 0 ? (
                 <div className="empty">
@@ -488,8 +488,8 @@ function NodePlace({
           ) : null}
         </Fact>
 
-        <Fact k="Name source">{n.name ? nameSourceFact(n.name_source) : "never named"}</Fact>
-        <Fact k="Carried by">{n.pos_via ?? "never published a position"}</Fact>
+        <Fact k="Name source">{n.name ? nameSourceFact(n.name_source) : "no reported name"}</Fact>
+        <Fact k="Position source">{n.pos_via ?? "no position reported"}</Fact>
         <Fact k="Position heard">
           {n.pos_ts ? `${relative(n.pos_ts, now)} · ${clock(n.pos_ts)}` : "—"}
         </Fact>
@@ -499,12 +499,12 @@ function NodePlace({
 
         {n.pos_precision_bits ? <Fact k="Precision">{n.pos_precision_bits} bits</Fact> : null}
 
-        <Fact k="Last frame">
+        <Fact k="Last packet">
           {relative(n.last_seen, now)} · heard {formatNumber(n.heard)},{" "}
           {formatNumber(n.direct_heard)} direct
         </Fact>
 
-        <Fact k="Last level">
+        <Fact k="Last signal level">
           <span className="mono">
             {n.rssi === null ? "—" : rssiDba(n.rssi)}
             {n.snr_last4 !== null && n.snr_last4 !== undefined ? ` · SNR ${snrDba(n.snr_last4)}` : ""}
@@ -518,7 +518,7 @@ function NodePlace({
         </p>
         <p className="n">
           A relayed copy plots at its origin&rsquo;s position, with the repeater&rsquo;s RSSI. A
-          frame aged out of the ring cannot be opened; its position still stands.
+          packet aged out of packet history cannot be opened; its position still stands.
         </p>
       </details>
 
@@ -539,7 +539,7 @@ function NodePlace({
           <ScrollText size={15} /> Open packet
         </button>
       ) : hasPos ? (
-        <p className="n mp-sub">Frame aged out of the ring — position stands.</p>
+        <p className="n mp-sub">Packet aged out of packet history — position stands.</p>
       ) : null}
 
       {lastPacket && lastPacket.seq !== posPacket?.seq ? (
@@ -553,7 +553,7 @@ function NodePlace({
             })
           }
         >
-          <ScrollText size={15} /> Open last frame
+          <ScrollText size={15} /> Open last packet
         </button>
       ) : null}
 
@@ -574,11 +574,11 @@ function nameSourceFact(source: string | null | undefined): string {
       return "Meshtastic NodeInfo";
     case "mcadvert":
     case "meshcoreadvert":
-      return "MeshCore advert (unsigned)";
+      return "MeshCore advert (signature not verified)";
     case "mqtt":
-      return "MQTT bridge";
+      return "MQTT";
     case "":
-      return "never named";
+      return "no reported name";
     default:
       return String(source);
   }

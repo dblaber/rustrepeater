@@ -8,7 +8,7 @@ import { MqttPanel } from "./MqttPanel";
 import { McRelayToggle } from "./McRelayToggle";
 import { PageTitle } from "./PageTitle";
 import { WriteOutcome, writeOutcome, type WriteOutcomeProps } from "./WriteOutcome";
-import { freqMHz, msTrim } from "../format";
+import { freqMHz, msTrim, period } from "../format";
 import "../styles/config.css";
 import { RunControls } from "./RunControls";
 import { PasswordCard } from "./PasswordCard";
@@ -163,7 +163,7 @@ export function ConfigPage() {
     setResult(null);
     try {
       const res = await post<ValidateOk>("/api/config/validate", editor);
-      setResult({ kind: "ok", title: "Valid", line: "the candidate loads", warnings: res.warnings });
+      setResult({ kind: "ok", title: "Valid", line: "the configuration is valid", warnings: res.warnings });
       void refresh();
     } catch (e) {
       setResult({ kind: "err", title: "Invalid", line: e instanceof ApiError ? e.message : (e as Error).message });
@@ -208,26 +208,25 @@ export function ConfigPage() {
   // `restart_required`, so `eff.mc_relay.enabled` stays at the armed value until
   // the next start — which is what the "restart to arm" badge contrasts.
   const fileMcRelay = data?.source ? data.config?.mc_relay?.enabled === true : false;
-  const relayDetail = `${eff.mc_relay.same_slot ? "same slot" : "other slot"} · contention ${
+  const relayDetail = `${eff.mc_relay.same_slot ? "same-slot relay" : "other-slot relay"} · contention delay ${
     eff.mc_relay.contention ? "on" : "off"
-  } · path ${eff.mc_relay.path_hash ?? "unset"} · scopes ${
-    eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "none"
+  } · flood-path hash ${eff.mc_relay.path_hash ?? "unset"} · transport scopes: ${
+    eff.mc_relay.transport_codes.length ? eff.mc_relay.transport_codes.join(", ") : "wildcard (unscoped floods)"
   }`;
 
   return (
     <>
       <PageTitle
         title="Config"
-        summary="The derived plan, plus the file behind it."
+        summary="The running radio plan and its saved configuration."
         help={
           <>
             <p>
-              The plan is what the radio is actually told; the file below is what it was derived
-              from.
+              The running plan is what the radio is using; the saved file is what it was derived from.
             </p>
             <p>
-              Secrets are never served. A pasted config must carry the real keys itself; one that
-              drops a held secret is refused.
+              Secrets are never served. A pasted configuration must include its keys; one that drops a
+              held secret is refused.
             </p>
           </>
         }
@@ -237,17 +236,17 @@ export function ConfigPage() {
             className="badge dim"
             title={
               eff.authenticated
-                ? "This listener asks for the admin password, and this page presented one it accepted."
-                : "No credential — anyone who can reach the port can use the API; fine on a loopback bench."
+                ? "The API requires the admin password, and this page presented one it accepted."
+                : "No credential — anyone who can reach the API can use it; fine on a loopback bench."
             }
           >
             {eff.authenticated ? <Lock size={12} /> : <ShieldAlert size={12} />}
             {/* The listener, not this browser: an armed daemon answering this
                 page means the credential it wanted was accepted. The tooltip
                 names which, so a reader cannot mistake the chip for a refusal. */}
-            {eff.authenticated ? "listener keyed" : "open listener"}
+            {eff.authenticated ? "password accepted" : "API open"}
           </span>
-          {eff.fabric ? <span className="badge violet">fabric</span> : null}
+          {eff.fabric ? <span className="badge violet">multi-radio</span> : null}
         </div>
         {/* Ending the run lives on this page, not in the sidebar: the page that
             owns the config owns the process behind it. The mode switch stays in
@@ -258,21 +257,27 @@ export function ConfigPage() {
       </PageTitle>
 
 
-      <Section title="Effective plan" open={open.plan} onToggle={() => toggle("plan")}>
+      <Section title="Running plan" open={open.plan} onToggle={() => toggle("plan")}>
         <Row k="Device" v={`${eff.device.name ?? "—"}${eff.device.node_id ? ` · ${eff.device.node_id}` : ""}`} />
-        <Row k="Scan" v={`${eff.scan} · role ${eff.role}${eff.backoff_ms ? ` · backoff ${eff.backoff_ms} ms` : ""}`} mono />
+        <Row
+          k="Scan"
+          v={`${eff.scan === "cad" ? "CAD scan" : "time-sliced RX"} · role ${eff.role.replace(/_/g, " ")}${
+            eff.backoff_ms ? ` · relay delay ${eff.backoff_ms} ms` : ""
+          }`}
+          mono
+        />
         <Row
           k="Channels"
           v={
             <>
-              {eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash ?? "unreadable"}`).join(" · ") : "none"}{" "}
+              {eff.channels.length ? eff.channels.map((c) => `${c.name} ${c.hash ?? "cannot decode"}`).join(" · ") : "none"}{" "}
               <button
                 type="button"
                 className="btn sm ghost"
                 onClick={() => navigate("/channels")}
-                title="the Channels page writes the keys behind this row"
+                title="The Channels page writes these channel keys"
               >
-                edit on Channels
+                Edit channels
               </button>
             </>
           }
@@ -302,23 +307,23 @@ export function ConfigPage() {
           v={
             <>
               {eff.mc_advertise.enabled
-                ? `advert ${eff.mc_advertise.name ?? "?"} every ${eff.mc_advertise.interval_s} s`
-                : "advert off"}{" "}
+                ? `MeshCore advert ${eff.mc_advertise.name ?? "?"} every ${period(eff.mc_advertise.interval_s)}`
+                : "MeshCore advert disabled"}{" "}
               ·{" "}
               {eff.nodeinfo?.enabled
-                ? `nodeinfo every ${eff.nodeinfo.interval_s} s`
-                : "nodeinfo off"}{" "}
+                ? `Meshtastic nodeinfo every ${period(eff.nodeinfo.interval_s)}`
+                : "Meshtastic nodeinfo disabled"}{" "}
               ·{" "}
               {eff.position?.enabled
-                ? `position every ${eff.position.interval_s} s`
-                : "position off"}{" "}
+                ? `Fixed position every ${period(eff.position.interval_s)}`
+                : "Fixed position disabled"}{" "}
               <button
                 type="button"
                 className="btn sm ghost"
                 onClick={() => navigate("/")}
-                title="the identity and fixed-position cards on Overview write these three tables"
+                title="The identity and fixed-position cards on Overview write these broadcasts"
               >
-                edit on Overview
+                Edit broadcasts
               </button>
             </>
           }
@@ -334,22 +339,22 @@ export function ConfigPage() {
             type="button"
             className="btn sm ghost"
             onClick={() => navigate("/slots")}
-            title="the Slots page writes the scan plan this table reads"
+            title="The Slots page writes this receive plan"
           >
-            edit on Slots
+            Edit slots
           </button>
         </div>
         <div className="table-wrap">
           <table className="data">
             <thead>
-              <tr><th>Slot</th><th>Armed as</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Duty</th></tr>
+              <tr><th>Slot</th><th>Running as</th><th>RX dwell</th><th>RX window</th><th>Coverage</th><th>Duty cycle</th></tr>
             </thead>
             <tbody>
               {eff.slots.map((s) => (
                 <tr key={s.name}>
                   <td className="mono">{s.name}</td>
                   <td className="mono">
-                    {freqMHz(s.freq_hz)} MHz · SF{s.sf}/{s.bw_khz}k · CR{s.cr} · sw{" "}
+                    {freqMHz(s.freq_hz)} MHz · SF{s.sf} / {s.bw_khz}kHz · CR{s.cr} · sync word{" "}
                     {typeof s.sync_word === "string"
                       ? s.sync_word
                       : `0x${s.sync_word.toString(16).toUpperCase().padStart(4, "0")}`}
@@ -365,7 +370,7 @@ export function ConfigPage() {
         </div>
       </Section>
 
-      <Section title="Message bus" open={open.bus} onToggle={() => toggle("bus")}>
+      <Section title="MQTT" open={open.bus} onToggle={() => toggle("bus")}>
         <MqttPanel matchesRunning={data.matches_running} onWritten={refresh} />
       </Section>
 
@@ -374,7 +379,7 @@ export function ConfigPage() {
           the running listener's verifier from its own response. The card writes its
           own disclosure, so it sits in the section body rather than in a nested
           `<details>`. */}
-      <Section title="Admin credential" open={open.web} onToggle={() => toggle("web")}>
+      <Section title="Admin password" open={open.web} onToggle={() => toggle("web")}>
         <PasswordCard
           configured={eff.authenticated}
           source={passwordSource(data?.config)}
@@ -386,11 +391,11 @@ export function ConfigPage() {
           readouts, the state path and the socket row. None of these is the only
           writer of a control — the relay switch, the credential and the bus all
           stay above, open — so folding them gates nothing. */}
-      <Section title="Advanced — editor, plan detail, sockets" open={open.advanced} onToggle={() => toggle("advanced")}>
-        <div className="cfg-sub">Candidate editor</div>
+      <Section title="Advanced — editor, plan detail, connections" open={open.advanced} onToggle={() => toggle("advanced")}>
+        <div className="cfg-sub">Configuration editor</div>
         <p className="n" style={{ marginTop: 0 }}>
-          Paste a candidate config to check or apply it. Apply rewrites the file; the running loop
-          keeps what it armed until restart (the Slots page offers it).
+          Paste a configuration to validate or apply it. Apply saves the file and reloads the daemon when
+          possible.
         </p>
         <div className="notice" style={{ marginBottom: 12 }}>
           <FileText size={16} />
@@ -398,18 +403,18 @@ export function ConfigPage() {
             <b>{data?.source ?? "(no config file)"}</b>
             {data?.source ? (
               data.matches_running ? (
-                <> — file matches the running config.</>
+                <> — saved file matches the running configuration.</>
               ) : (
-                <> — <b>file differs from the running config</b> (apply or another process changed it).</>
+                <> — <b>saved file differs from the running configuration</b> (apply or another process changed it).</>
               )
             ) : null}
-            {data && data.redacted.length > 0 ? ` · ${data.redacted.length} redacted field(s): ${data.redacted.join(", ")}` : null}
+            {data && data.redacted.length > 0 ? ` · ${data.redacted.length} redacted setting${data.redacted.length === 1 ? "" : "s"}: ${data.redacted.join(", ")}` : null}
           </span>
         </div>
 
         <textarea
           className="textarea"
-          placeholder={"# paste a candidate config here\n[device]\nname = \"bench\"\n\n[radio]\nbackend = \"ch341\"\n\n[slot]\nname = \"longfast\"\nprotocol = \"meshtastic\"\nfreq_hz = 906875000\nbw_khz = 250\nsf = 11\ncr = 5\n"}
+          placeholder={"# paste a configuration here\n[device]\nname = \"bench\"\n\n[radio]\nbackend = \"ch341\"\n\n[slot]\nname = \"longfast\"\nprotocol = \"meshtastic\"\nfreq_hz = 906875000\nbw_khz = 250\nsf = 11\ncr = 5\n"}
           value={editor}
           onChange={(e) => setEditor(e.target.value)}
           spellCheck={false}
@@ -443,33 +448,40 @@ export function ConfigPage() {
         ) : null}
 
         <details style={{ marginTop: 14 }}>
-          <summary style={{ color: "var(--dim)", cursor: "pointer", fontSize: 12 }}>Show the redacted file as served</summary>
+          <summary style={{ color: "var(--dim)", cursor: "pointer", fontSize: 12 }}>Show the redacted configuration</summary>
           <pre className="cfg-pre">
             {JSON.stringify(data?.config, null, 2)}
           </pre>
         </details>
 
         <div className="cfg-sub">Plan detail</div>
-        <Row k="LBT on TX" v={eff.lbt ? `on (force after ${eff.lbt_force_ms} ms)` : "off"} />
-        <Row k="RX window" v={eff.rx_timeout_s > 0 ? `${eff.rx_timeout_s} s` : "infinite"} mono />
-        <Row k="Duty budget" v={`${eff.duty.budget_pct}% over ${eff.duty.window_s} s`} mono />
-        <Row k="Coverage model" v={`cycle ${eff.coverage.cycle_ms} ms · ${eff.coverage.frame_bytes} B frame`} mono />
+        <Row k="Listen before talk (LBT)" v={eff.lbt ? `on (force after ${eff.lbt_force_ms} ms)` : "off"} />
+        <Row k="RX window" v={eff.rx_timeout_s > 0 ? `${eff.rx_timeout_s} s` : "no time limit"} mono />
+        <Row k="Duty cycle budget" v={`${eff.duty.budget_pct}% over ${eff.duty.window_s} s`} mono />
+        <Row k="Coverage model (128-byte frames)" v={`cycle ${eff.coverage.cycle_ms} ms · ${eff.coverage.frame_bytes}-byte frame`} mono />
         <Row
-          k="CAD plan"
+          k="CAD scan plan"
           v={
             eff.cad.fits
-              ? `symbols ${eff.cad.symbols.join("+")} · cycle ${Math.round(eff.cad.cycle_ms)} ms · fits (${msTrim(eff.cad.shortest_preamble_ms)} ms preamble)`
+              ? `scan symbols ${eff.cad.symbols.join("+")} · scan cycle ${Math.round(eff.cad.cycle_ms)} ms · fits within preamble (${msTrim(eff.cad.shortest_preamble_ms)} ms)`
               : `does not fit: ${eff.cad.report}`
           }
           mono
         />
         {eff.fabric ? (
-          <Row k="Bridge" v={`${eff.bridge.mt_shift ? "MT shift" : "no MT shift"} · MC ${eff.bridge.mc_shift ? "on" : "off"}${eff.bridge.mt_require_channel ? " · same channel" : ""}`} mono />
+          <Row
+            k="Cross-radio forwarding"
+            v={`${eff.bridge.mt_shift ? "Meshtastic forwarding on" : "no Meshtastic forwarding"} · MeshCore forwarding ${eff.bridge.mc_shift ? "on" : "off"}${
+              eff.bridge.mt_require_channel ? " · same channel required" : ""
+            }`}
+            mono
+          />
         ) : null}
 
-        <div className="cfg-sub">Paths and sockets</div>
+        <div className="cfg-sub">Paths and connections</div>
         <Row k="State file" v={eff.state_path} mono />
-        <Row k="Server" v={eff.server_port === null ? `web ${eff.web_listen ?? "disabled"}` : `127.0.0.1:${eff.server_port} · web ${eff.web_listen ?? "disabled"}`} mono />
+        <Row k="Web API" v={eff.web_listen ?? "disabled"} mono />
+        <Row k="Control socket" v={eff.server_port === null ? "not configured" : `127.0.0.1:${eff.server_port}`} mono />
       </Section>
     </>
   );

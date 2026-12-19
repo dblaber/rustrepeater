@@ -201,7 +201,7 @@ function regionOfMatch(presets: PresetsData | null, d: SlotDraft): string {
  * For MeshCore it is the absence of one, said rather than left as a blank. */
 function regionLine(proto: string, r: RadioRegion): string {
   if (proto !== "meshtastic") {
-    return `${r.label} · MeshCore publishes no band/duty limits`;
+    return `${r.label} · MeshCore does not publish band or duty-cycle limits`;
   }
   const duty =
     r.duty_percent === undefined
@@ -209,7 +209,7 @@ function regionLine(proto: string, r: RadioRegion): string {
       : r.duty_percent >= 100
         ? " · no duty-cycle limit"
         : ` · ${r.duty_percent}% duty cycle`;
-  const power = r.power_dbm === undefined ? "" : ` · ${r.power_dbm} dBm max`;
+  const power = r.power_dbm === undefined ? "" : ` · ${r.power_dbm} dBm maximum`;
   return `${r.label} · ${r.count} presets${duty}${power}`;
 }
 
@@ -571,13 +571,13 @@ export function SlotsPage() {
     <>
       <PageTitle
         title="Slots"
-        summary="The scan plan, edited as drafts."
-        help="Nothing is written until Apply — only slots are rewritten."
+        summary="Edit the radio scan plan."
+        help="Preview checks without saving; Apply saves and applies the slot plan, rewriting only the slot section."
       >
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          {fabric ? <span className="badge violet">fabric</span> : null}
-          {isPendingRestart ? <span className="badge amber">restart pending</span> : null}
-          {matchesRunning === true && !isPendingRestart ? <span className="badge dim">file in sync</span> : null}
+          {fabric ? <span className="badge violet">multi-radio</span> : null}
+          {isPendingRestart ? <span className="badge amber">restart to apply</span> : null}
+          {matchesRunning === true && !isPendingRestart ? <span className="badge dim">file matches running configuration</span> : null}
         </div>
       </PageTitle>
 
@@ -592,9 +592,9 @@ export function SlotsPage() {
         <div className="notice">
           <CheckCircle2 size={16} />
           <span>
-            Draft from this browser — not applied yet.{" "}
+            Unsaved changes in this browser — not applied.{" "}
             <button type="button" className="btn ghost sm" style={{ padding: "2px 8px", verticalAlign: "middle" }} onClick={discardDraft}>
-              <Eraser size={12} /> Discard draft
+              <Eraser size={12} /> Discard unsaved changes
             </button>
           </span>
         </div>
@@ -621,7 +621,7 @@ export function SlotsPage() {
                 <b>{st.label}</b>
                 <span className="n">
                   {st.slots.length} {st.slots.length === 1 ? "slot" : "slots"}
-                  {st.added?.length ? ` · keeps ${st.added.length} extra` : ""}
+                  {st.added?.length ? ` · keeps ${st.added.length} additional slot${st.added.length === 1 ? "" : "s"}` : ""}
                 </span>
               </button>
             ))}
@@ -644,14 +644,14 @@ export function SlotsPage() {
             .map((r) => (
               <span key={r.name} className="chip"><b>{r.name}</b>{r.primary ? " · primary" : ""}</span>
             ))}
-          <span className="chip"><b>{drafts.length}</b> slot(s)</span>
+          <span className="chip"><b>{drafts.length}</b> slot{drafts.length === 1 ? "" : "s"}</span>
           {presets ? (
             // The legend for the picker's only marker: state is never carried by
             // colour alone, and a preset list mixing measured and cited numbers
             // without saying which is which is how a wrong frequency gets trusted.
-            <span className="chip">presets · <b>{presetsFor(presets).length}</b> in <b>{regionMenu(presets).length}</b> regions · “heard here” = received by this bench</span>
+            <span className="chip">presets · <b>{presetsFor(presets).length}</b> in <b>{regionMenu(presets).length}</b> regions · “heard here” means received by this radio</span>
           ) : null}
-          {data ? <span className="chip">cycle <b>{data.cycle_ms}</b> ms · <b>{data.frame_bytes}</b> B frame</span> : null}
+          {data ? <span className="chip">scan cycle <b>{data.cycle_ms}</b> ms · <b>{data.frame_bytes}</b>-byte frame</span> : null}
         </div>
       ) : null}
 
@@ -692,7 +692,7 @@ export function SlotsPage() {
             <div className="notice warn" style={{ marginTop: 10 }}>
               <AlertTriangle size={16} />
               <span>
-                <b>{preview.warnings.length} warning(s)</b>
+                <b>{preview.warnings.length} warning{preview.warnings.length === 1 ? "" : "s"}</b>
                 <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
                   {preview.warnings.map((w, k) => <li key={k}>{w}</li>)}
                 </ul>
@@ -707,7 +707,7 @@ export function SlotsPage() {
         </section>
       ) : preview && !preview.changed ? (
         <section className="card pad" aria-label="preview result">
-          <div className="section-title"><h2>Nothing to apply</h2><span className="rule" /></div>
+          <div className="section-title"><h2>No changes to apply</h2><span className="rule" /></div>
           <p className="n" style={{ marginTop: 8 }}>{preview.note}</p>
           <PerSlotDerived slots={preview.slots} />
         </section>
@@ -740,7 +740,7 @@ export function SlotsPage() {
       ) : null}
 
       {applyErr ? (
-        <WriteOutcome kind="err" title="Not applied" line={applyErr} className="slot-outcome" />
+        <WriteOutcome kind="err" title="Apply refused" line={applyErr} className="slot-outcome" />
       ) : applyMsg ? (
         // The box is the shared one, so /slots cannot word this write differently
         // from the other six: `Config updated` / `No changes`, the daemon's note,
@@ -754,7 +754,7 @@ export function SlotsPage() {
             applyMsg,
             onApplied,
             landed
-              ? { title: "Restarted", line: "running the file on disk", className: "slot-outcome" }
+              ? { title: "Plan applied", line: "running the saved configuration", className: "slot-outcome" }
               : { className: "slot-outcome" },
           )}
         />
@@ -763,35 +763,35 @@ export function SlotsPage() {
       <div className="sticky-bar">
         <div className="sticky-status">
           {applyErr ? (
-            "apply refused"
+            "Apply refused"
           ) : applyMsg ? (
-            landed ? "restarted — running the file on disk"
+            landed ? "applied — running the saved configuration"
             : applyMsg.restarting ? "applying the plan…"
             : applyMsg.changed === false
-              ? "the file already held this plan"
+              ? "the saved configuration already holds this plan"
               : applyMsg.restart_required
-                ? "written — restart to apply"
-                : "written — the run already holds it"
+                ? "saved — restart to apply"
+                : "saved — the run already holds it"
           ) : preview ? (
-            preview.changed ? "plan differs — review the diff" : "plan unchanged — nothing to apply"
+            preview.changed ? "changes differ — review the diff" : "no changes to apply"
           ) : refused ? (
-            "fix the plan — preview refused it"
+            "fix the plan — validation failed"
           ) : fileSnapshotCurrent ? (
-            "no edits since the file"
+            "matches the saved configuration"
           ) : (
-            "draft differs — preview to see the diff"
+            "unsaved changes — preview the changes"
           )}
         </div>
         <span style={{ fontSize: 11, color: "var(--dim)", alignSelf: "center", whiteSpace: "nowrap" }}>
-          Nothing is written until Apply.
+          Preview checks; Apply saves and applies the slot plan.
         </span>
-        <button type="button" className="btn ghost sm" onClick={reloadFromFile} title="drop the draft and reload the file">
+        <button type="button" className="btn ghost sm" onClick={reloadFromFile} title="discard unsaved changes and reload the saved configuration">
           <RefreshCw size={13} /> Reload
         </button>
         <button type="button" className="btn" onClick={() => void runPreview()} disabled={!rewritable || busy !== null}>
           <ShieldCheck size={14} /> {busy === "preview" ? "Previewing…" : "Preview changes"}
         </button>
-        <button type="button" className="btn primary" onClick={() => void runApply()} disabled={!applyEnabled} title={rewritable ? "write the plan to the config file" : "this run was not started from a config file, so there is nothing to save"}>
+        <button type="button" className="btn primary" onClick={() => void runApply()} disabled={!applyEnabled} title={rewritable ? "save and apply the scan plan" : "this run has no configuration file, so there is nothing to save"}>
           <Save size={14} /> {busy === "apply" ? "Applying…" : "Apply"}
         </button>
       </div>
@@ -907,8 +907,8 @@ function SlotCard({
   return (
     <div className="card pad slot-editor">
       <div className="slot-editor-head">
-        <span className={`badge mono ${primary ? "teal" : "dim"}`} title={primary ? "slot 1 of the plan — this is the file's [slot] table" : `position ${index + 1} of the plan — written as a [[slots]] entry`}>
-          {primary ? "primary · [slot]" : `[[slots]] · ${index + 1}`}
+        <span className={`badge mono ${primary ? "teal" : "dim"}`} title={primary ? "primary slot — this is the file's [slot] table" : `slot ${index + 1} of the plan — written as a [[slots]] entry`}>
+          {primary ? "primary slot" : `slot ${index + 1}`}
         </span>
         <span className="slot-order">
           <button
@@ -965,9 +965,9 @@ function SlotCard({
             }
             onPickIdentity(e.target.value);
           }}
-          title={`The one identity this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot carries — picking another replaces it`}
+          title={`The identity assigned to this ${draft.protocol === "meshcore" ? "MeshCore" : "Meshtastic"} slot — choosing another replaces it`}
         >
-          <option value="">none — carries no identity</option>
+          <option value="">none — no identity assigned</option>
           {offered.map((o) => (
             <option key={o.value} value={o.value}>
               {o.label}
@@ -977,20 +977,20 @@ function SlotCard({
             <option
               value={carried}
               title={carriedKnown
-                ? "This identity belongs to the other protocol than this slot"
+                ? "This identity belongs to the other protocol"
                 : "This identity was removed or renamed; pick another, or add it again on /identities"}
             >
-              {carried} — {carriedKnown ? "for the other protocol" : "no longer offered"}
+              {carried} — {carriedKnown ? "other protocol" : "no longer available"}
             </option>
           ) : null}
-          <option value={CREATE_IDENTITY}>Create new identity…</option>
+          <option value={CREATE_IDENTITY}>Create identity…</option>
         </select>
         {assigned.length > 1 ? (
           <span
             className="badge amber"
-            title="A slot carries one identity — picking one above replaces them all"
+            title="A slot has one assigned identity — choosing another replaces it"
           >
-            carries {assigned.length}: {assigned.join(", ")}
+            {assigned.length} identities assigned: {assigned.join(", ")}
           </span>
         ) : null}
       </div>
@@ -1037,7 +1037,7 @@ function SlotCard({
               className="input"
               value={regionKey}
               onChange={(e) => setPickedRegion(e.target.value)}
-              title="Filters presets to one region — Meshtastic's are firmware's, MeshCore's the community picker's."
+              title="Filter presets by region — Meshtastic regions come from firmware; MeshCore regions come from the community picker."
             >
               <option value="all">All regions — {presetsFor(presets).length} presets</option>
               {(["meshtastic", "meshcore"] as const).map((proto) => {
@@ -1065,7 +1065,7 @@ function SlotCard({
                 const hit = visible.find((p) => p.id === e.target.value);
                 if (hit) onChange(presetPatch(hit));
               }}
-              title="Fills freq, BW, SF and CR only — preamble, sync word, LDRO and dwell re-derive."
+              title="Sets frequency, bandwidth, spreading factor (SF), and coding rate (CR) only — preamble, sync word, LDRO, and RX dwell are derived."
             >
               <option value="custom">
                 {matched
@@ -1097,8 +1097,8 @@ function SlotCard({
               {matched
                 ? matched.verified
                   ? matched.note
-                  : `${matched.note} This bench has not received this preset — those numbers are cited.`
-                : "Custom values. A preset fills frequency, bandwidth, SF and CR only — the rest is derived."}
+                  : `${matched.note} This radio has not received this preset — these values are cited, not measured here.`
+                : "Custom values. A preset sets frequency, bandwidth, spreading factor (SF), and coding rate (CR); the other radio settings are derived."}
             </p>
             {caveat ? (
               <details className="adv preset-caveat">
@@ -1112,7 +1112,7 @@ function SlotCard({
 
       <div className="fgrid fgrid-4">
         <label className="field">
-          Freq (Hz)
+          Frequency (Hz)
           <input
             className="input mono"
             type="number"
@@ -1124,21 +1124,21 @@ function SlotCard({
           />
         </label>
         <label className="field">
-          BW (kHz)
+          Bandwidth (kHz)
           <input className="input mono" type="number" min={10} max={900} step={1} value={draft.bw_khz || ""} onChange={(e) => setNum("bw_khz", e.target.value)} />
         </label>
         <label className="field">
-          SF
+          Spreading factor (SF)
           <input className="input mono" type="number" min={5} max={12} step={1} value={draft.sf || ""} onChange={(e) => setNum("sf", e.target.value)} />
         </label>
         <label className="field">
-          CR
+          Coding rate (CR)
           <input className="input mono" type="number" min={5} max={8} step={1} value={draft.cr || ""} onChange={(e) => setNum("cr", e.target.value)} />
         </label>
       </div>
 
       <details className="adv">
-        <summary>Advanced — leave empty to keep the derived default</summary>
+        <summary>Advanced — leave empty to derive automatically</summary>
         <div className="fgrid fgrid-4" style={{ marginTop: 12 }}>
           <label className="field">
             Preamble
@@ -1155,20 +1155,20 @@ function SlotCard({
               value={draft.ldro ?? ""}
               onChange={(e) => onChange({ ldro: e.target.value ? e.target.value : undefined })}
             >
-              <option value="">derived (auto)</option>
-              <option value="auto">auto</option>
+              <option value="">automatic (derived)</option>
+              <option value="auto">automatic</option>
               <option value="on">on</option>
               <option value="off">off</option>
             </select>
           </label>
           <label className="field">
-            Dwell (ms)
+            RX dwell (ms)
             <input className="input mono" type="number" min={50} step={50} value={draft.dwell_ms ?? ""} onChange={(e) => setNum("dwell_ms", e.target.value)} title="derived when empty" />
           </label>
         </div>
         <div className="fgrid fgrid-2" style={{ marginTop: 12 }}>
           <label className="field">
-            Duty budget %
+            Duty cycle budget (%)
             <input className="input mono" type="number" min={1} max={100} step={1} value={draft.duty_pct ?? ""} onChange={(e) => setNum("duty_pct", e.target.value)} title="derived from the global budget when empty" />
           </label>
           {draft.protocol === "meshcore" ? (
@@ -1179,8 +1179,8 @@ function SlotCard({
             // and it stays in the file untouched.
             <label className="field">Rebroadcast role
               <span className="muted-note">
-                MeshCore has no device roles — its forward delay is `[mc_relay]`.
-                {draft.role ? ` This slot still carries role = ${draft.role}; the daemon ignores it and the file keeps it.` : ""}
+                MeshCore has no device roles — its forwarding delay is controlled by `[mc_relay]`.
+                {draft.role ? ` This slot still has role = ${draft.role}; the daemon ignores it and leaves it in the file.` : ""}
               </span>
             </label>
           ) : (
@@ -1206,11 +1206,11 @@ function SlotCard({
                     onChange={(e) => onChange({ role: e.target.value ? e.target.value : undefined })}
                     title={
                       roleChoices.find((c) => c.name === current)?.note ??
-                      "empty takes the plan-wide [relay] role"
+                      "blank uses the plan's default [relay] role"
                     }
                   >
                     <option value="">
-                      {planRole ? `plan default — ${planRole.replace(/_/g, " ")}` : "plan default ([relay] role)"}
+                      {planRole ? `default role — ${planRole.replace(/_/g, " ")}` : "default role ([relay] role)"}
                     </option>
                     {roleChoices.map((c) => (
                       <option key={c.name} value={c.name}>
@@ -1222,7 +1222,7 @@ function SlotCard({
                       // names it) or a GET that never returned the choice list. Either
                       // way the file's own text stays visible: a control that dropped it
                       // would edit the operator's config behind their back.
-                      <option value={current}>{current} — as written in the file</option>
+                      <option value={current}>{current} — as saved in the configuration file</option>
                     ) : null}
                   </select>
                 </label>
@@ -1237,13 +1237,13 @@ function SlotCard({
                 value={draft.radio ?? ""}
                 onChange={(e) => onChange({ radio: e.target.value ? e.target.value : undefined })}
               >
-                <option value="">primary (derived)</option>
+                <option value="">primary radio (automatic)</option>
                 {radios.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
               </select>
             </label>
           ) : (
             <label className="field">Note
-              <span className="muted-note">Single-radio config — slots belong to the primary radio.</span>
+              <span className="muted-note">Single-radio configuration — all slots use the primary radio.</span>
             </label>
           )}
         </div>
@@ -1251,22 +1251,22 @@ function SlotCard({
 
       {fileSlot ? (
         <div className="slot-derived">
-          <span className="hist-label">as written</span>
-          <span className="mono">preamble {fileSlot.effective.preamble ?? `derived (${fileSlot.effective.derived_preamble})`}</span>
-          <span className="mono">sync {fileSlot.effective.sync_word ?? `auto (${fileSlot.effective.derived_sync_word})`}</span>
-          <span className="mono">ldro {fileSlot.effective.ldro ?? `auto (${fileSlot.effective.derived_ldro})`}</span>
-          <span className="mono">dwell {fileSlot.effective.dwell_ms} ms</span>
+          <span className="hist-label">saved configuration</span>
+          <span className="mono">preamble {fileSlot.effective.preamble ?? `automatic (derived: ${fileSlot.effective.derived_preamble})`}</span>
+          <span className="mono">sync word {fileSlot.effective.sync_word ?? `automatic (derived: ${fileSlot.effective.derived_sync_word})`}</span>
+          <span className="mono">LDRO {fileSlot.effective.ldro ?? `automatic (derived: ${fileSlot.effective.derived_ldro})`}</span>
+          <span className="mono">RX dwell {fileSlot.effective.dwell_ms} ms</span>
           {fileSlot.protocol !== "meshcore" ? (
             // `· plan` is this row taking `[relay] role` because the slot names
             // none; naming one here is what makes it differ from its siblings.
             // A MeshCore row answers no role at all, so nothing is printed.
             <span className="mono">
               role {(fileSlot.role ?? "unknown").replace(/_/g, " ")}
-              {fileSlot.role_source === "relay" ? " · plan" : ""}
+              {fileSlot.role_source === "relay" ? " · default" : ""}
             </span>
           ) : null}
           <span className="mono">{fileSlot.effective.coverage_pct}% coverage</span>
-          {fileSlot.effective.blind ? <span className="badge amber">blind — window 0</span> : null}
+          {fileSlot.effective.blind ? <span className="badge amber">no usable RX window</span> : null}
         </div>
       ) : null}
     </div>
@@ -1291,7 +1291,7 @@ function PerSlotDerived({ slots }: { slots: SlotView[] }) {
     <div className="table-wrap" style={{ marginTop: 12 }}>
       <table className="data">
         <thead>
-          <tr><th>Slot</th><th>Protocol</th><th>Preamble</th><th>Sync</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Role</th></tr>
+          <tr><th>Slot</th><th>Protocol</th><th>Preamble</th><th>Sync word</th><th>RX dwell</th><th>RX window</th><th>Coverage</th><th>Role</th></tr>
         </thead>
         <tbody>
           {slots.map((s) => (
@@ -1303,18 +1303,18 @@ function PerSlotDerived({ slots }: { slots: SlotView[] }) {
               <td className="mono">{s.effective.dwell_ms} ms</td>
               <td className="mono">{s.effective.rx_window_ms} ms</td>
               <td className="mono">
-                {s.effective.blind ? <span className="badge amber" style={{ fontSize: 9.5 }}>blind</span> : `${s.effective.coverage_pct}%`}
+                {s.effective.blind ? <span className="badge amber" style={{ fontSize: 9.5 }}>no usable RX window</span> : `${s.effective.coverage_pct}%`}
               </td>
               <td className="mono">
                 {s.role ? (
                   <>
                     {s.role.replace(/_/g, " ")}
-                    {s.role_source === "relay" ? " · plan" : ""}
+                    {s.role_source === "relay" ? " · default" : ""}
                   </>
                 ) : (
                   // MeshCore answers no role, so the row says which protocol that is
                   // rather than leaving a blank to be read as a missing value.
-                  <span className="hist-label">none · MeshCore</span>
+                  <span className="hist-label">no device role · MeshCore</span>
                 )}
               </td>
             </tr>

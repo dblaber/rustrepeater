@@ -211,8 +211,11 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
             shared.set_bus(
                 air.as_bus_air(),
                 BusView::off(&format!(
-                    "the plan has no {} slot, so this protocol publishes nothing",
-                    air.as_str()
+                    "No {} slot is configured, so this protocol publishes nothing",
+                    match air {
+                        Air::Meshtastic => "Meshtastic",
+                        Air::Meshcore => "MeshCore",
+                    }
                 )),
             );
             continue;
@@ -282,10 +285,7 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
         // that broker would then list a node that does not exist and cannot be
         // reached.
         if ses.format == BusFormat::Firmware && ses.gateway.is_none() {
-            let note = "the Meshtastic session uplinks on <root>/2/e/<channel>/!<gateway> and \
-                          this run has no gateway node id: no heard frames go up until \
-                          [mqtt.meshtastic] gateway_id, [device] node_id or an existing \
-                          [nodeinfo] key names one (status, tx and metrics still do)";
+            let note = "The Meshtastic MQTT session uses <root>/2/e/<channel>/!<gateway>, but this run has no gateway node id. Set [mqtt.meshtastic] gateway_id, [device] node_id, or an existing [nodeinfo] key. Status, transmit and metrics messages still publish";
             ses.note = Some(note.to_string());
             eprintln!(
                 "mqtt[{}] mqtt: firmware shape and no gateway node id — this run \
@@ -408,12 +408,15 @@ pub fn start(cfg: &Config, shared: Arc<Shared>, stop: Stop) -> Result<Option<Pub
 /// publisher thread was ever here to observe a CONNACK.
 pub(crate) fn bus_view_off(mqtt: &Mqtt, cfg: &Config, fabric: bool, air: Air) -> BusView {
     if !mqtt.enabled {
-        return BusView::off("[mqtt] absent or enabled = false");
+        return BusView::off("No [mqtt] table, or [mqtt] is disabled");
     }
     if mqtt.url_for(air).is_none() {
         return BusView::off(&format!(
-            "[mqtt] enabled, but this airframe has no broker url: set [mqtt] url or \
-             [mqtt.{}] url",
+            "[mqtt] is enabled, but {} has no broker URL: set [mqtt] url or [mqtt.{}] url",
+            match air {
+                Air::Meshtastic => "Meshtastic",
+                Air::Meshcore => "MeshCore",
+            },
             air.as_str()
         ));
     }
@@ -438,7 +441,7 @@ pub(crate) fn bus_view_off(mqtt: &Mqtt, cfg: &Config, fabric: bool, air: Air) ->
             Air::Meshtastic => Some(mqtt.meshtastic.encryption),
             Air::Meshcore => None,
         },
-        ..BusView::off("this run is not publishing")
+        ..BusView::off("MQTT publishing is not active")
     }
 }
 
@@ -940,8 +943,7 @@ impl Session {
                     "tried_default": false,
                     "len": 0,
                     "text": Option::<String>::None,
-                    "note": "the daemon's snoop ring wrapped before this publisher read it: \
-                             frames before this point were not published",
+                    "note": "The packet history buffer wrapped before these frames were published; earlier frames were not published",
                 })
                 .to_string();
                 self.publish(w, r, &topic, body.as_bytes(), false)?;
@@ -1619,7 +1621,7 @@ mod tests {
             "a bus the file switched off does not advertise the one it named: {row:?}"
         );
         assert!(
-            row.note.as_deref().unwrap().contains("enabled = false"),
+            row.note.as_deref().unwrap().contains("disabled"),
             "the sentence names the key to change: {:?}",
             row.note
         );
@@ -1631,7 +1633,7 @@ mod tests {
         };
         let row = bus_view_off(&no_url, &test_cfg("primary"), false, Air::Meshtastic);
         assert!(
-            row.note.as_deref().unwrap().contains("url"),
+            row.note.as_deref().unwrap().contains("URL"),
             "enabled with no broker is its own answer: {:?}",
             row.note
         );
@@ -1723,7 +1725,7 @@ url = "mqtt://mc-broker:1884"
         assert!(
             mt.note
                 .as_deref()
-                .is_some_and(|n| n.contains("no broker url")
+                .is_some_and(|n| n.contains("no broker URL")
                     && n.contains("[mqtt.meshtastic] url")
                     && n.contains("[mqtt] url")),
             "the row names both keys that could answer for it: {:?}",

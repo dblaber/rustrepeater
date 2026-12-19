@@ -356,8 +356,7 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "US",
         firmware_name: "LongFast",
-        note: "US factory default (slot 20 of 104) and the air this bench repeats on: a peer \
-             bot decoded our frame and quoted the SNR (facts 9, 22).",
+        note: "US factory default (slot 20 of 104). A peer decoded our packet and reported its SNR.",
         verified: true,
     },
     Preset {
@@ -506,8 +505,7 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "US",
         firmware_name: "LongSlow",
-        note: "The slowest preset US allows: a 128 B frame is seconds of airtime, so the \
-             dwell it derives is long — see the coverage table.",
+        note: "The slowest preset US allows: a 128-byte packet takes seconds to receive, so this slot needs a long receive window.",
         verified: false,
     },
     // --------------------------------------------------------------- EU_868 ---
@@ -584,8 +582,7 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "EU_868",
         firmware_name: "MediumSlow",
-        note: "The EU_868 net that is not LongFast is usually one of these: same frequency, \
-             different SF — fact 30's silence.",
+        note: "Usually one of the EU_868 presets other than LongFast: same frequency, different SF; a mismatch can look like a quiet channel.",
         verified: false,
     },
     Preset {
@@ -615,8 +612,7 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "EU_868",
         firmware_name: "LongSlow",
-        note: "The band's other 125 kHz slot, at SF12 — a 128 B frame costs seconds, so read \
-             the coverage table before adding it.",
+        note: "The band's other 125 kHz slot, at SF12 — a 128-byte packet takes seconds to receive, so read the coverage table before adding it.",
         verified: false,
     },
     // --------------------------------------------------------------- EU_433 ---
@@ -662,7 +658,7 @@ pub const ALL: &[Preset] = &[
         cr: 5,
         region: "EU_433",
         firmware_name: "ShortSlow",
-        note: "Slot 3 of four. 433 gets its range from the band, not the preset, so expect a long dwell at the slower SFs.",
+        note: "Slot 3 of four. 433 gets its range from the band, not the preset, so expect a long receive window at the slower SFs.",
         verified: false,
     },
     Preset {
@@ -728,7 +724,7 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "EU_433",
         firmware_name: "LongTurbo",
-        note: "Same channel as ShortTurbo EU_433 and a different world on air: SF11/CR8 versus SF7/CR5, so neither hears the other.",
+        note: "Same frequency as ShortTurbo EU_433, but different radio settings: SF11/CR8 versus SF7/CR5, so they cannot hear each other.",
         verified: false,
     },
     Preset {
@@ -754,7 +750,7 @@ pub const ALL: &[Preset] = &[
         cr: 8,
         region: "EU_433",
         firmware_name: "LongSlow",
-        note: "The slowest preset this band allows; its dwell is seconds, so it belongs alone or first in a scan plan.",
+        note: "The slowest preset this band allows; its receive window is seconds, so it belongs alone or first in the frequency plan.",
         verified: false,
     },
     // --------------------------------------------------------------- EU_866 ---
@@ -863,10 +859,7 @@ pub fn channel_name_for_hash(hash: u8) -> Option<&'static str> {
 /// The endpoint's `note` explains the missing *keys*; this explains the missing
 /// *rows*, which is the other thing a slot editor gets asked.
 pub const UNLISTED: &str =
-    "Factory slots are derived only for US, EU_868, EU_433, EU_866 and EU_N_868; any \
-         other region is firmware's `regions[]` arithmetic on its own band edges. Firmware \
-         hashes the slot from the primary channel's name, so a renamed channel sits \
-         elsewhere. A wrong frequency reads as silence, not as an error.";
+    "Factory frequency slots are derived for US, EU_868, EU_433, EU_866 and EU_N_868. Other regions use firmware's region rules. The factory slot depends on the primary channel name, so renaming that channel changes the frequency. A wrong frequency or spreading factor can look like a quiet channel";
 
 /// A table entry as `GET /api/config/presets` serves it: the preset, the
 /// `protocol` it belongs to (this crate knows it; an endpoint should not have to
@@ -1392,12 +1385,12 @@ mod tests {
     /// know a wrong frequency is indistinguishable from a quiet net (fact 30).
     #[test]
     fn the_caveat_names_the_consequence() {
-        assert!(UNLISTED.contains("silence"), "{UNLISTED}");
-        assert!(UNLISTED.contains("hash"), "{UNLISTED}");
+        assert!(UNLISTED.contains("quiet channel"), "{UNLISTED}");
+        assert!(UNLISTED.contains("frequency"), "{UNLISTED}");
         // And it says what the *rule* is, so a region this table does not print
         // is still derivable rather than a dead end.
-        assert!(UNLISTED.contains("regions[]"), "{UNLISTED}");
-        assert!(UNLISTED.contains("renamed"), "{UNLISTED}");
+        assert!(UNLISTED.contains("region rules"), "{UNLISTED}");
+        assert!(UNLISTED.contains("renaming"), "{UNLISTED}");
     }
 
     /// The menu and the rows are two views of one table, so they have to agree

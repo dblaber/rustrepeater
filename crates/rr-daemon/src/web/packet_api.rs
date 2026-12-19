@@ -54,7 +54,7 @@ pub async fn packet(
                         "ok": false,
                         "code": "bad_seq",
                         "error": format!(
-                            "packet: {which:?} is neither a snoop cursor nor `latest`"
+                            "Packet reference {which:?} is neither a packet cursor nor `latest`"
                         ),
                     })),
                 )
@@ -81,15 +81,15 @@ pub async fn packet(
             decoded_only: false,
         });
         let note = if heard == 0 {
-            "this run has not heard a frame yet".to_string()
+            "this run has not heard a packet yet".to_string()
         } else {
             format!(
-                "the ring holds {retained} of the {heard} row(s) this run has recorded (newest \
+                "the retained packet history holds {retained} of the {heard} packets recorded this run (newest \
                  cursor {cursor}){}",
                 if heard > retained {
-                    ", so older rows have aged out"
+                    ", so older packets have been evicted"
                 } else {
-                    ", and nothing has aged out — this run never held that cursor"
+                    ", and nothing has been evicted — this run never held that packet"
                 }
             )
         };
@@ -319,7 +319,7 @@ mod tests {
             v["note"]
                 .as_str()
                 .unwrap()
-                .contains("never held that cursor"),
+                .contains("never held that packet"),
             "nothing has aged out in this fixture, and the note must not claim it did: {}",
             v["note"]
         );
@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(v["error"], "aged_out");
         assert!(
-            v["note"].as_str().unwrap().contains("not heard a frame"),
+            v["note"].as_str().unwrap().contains("not heard a packet"),
             "{}",
             v["note"]
         );

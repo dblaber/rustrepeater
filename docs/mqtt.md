@@ -138,7 +138,7 @@ connects. A run with `[mqtt] enabled = false` prints nothing at all.
 
 | config | refusal, and why |
 | --- | --- |
-| `enabled = true`, no `url` anywhere | `[mqtt] enabled but no broker url: name the shared one (url = "mqtt://127.0.0.1:1883"), an airframe's own ([mqtt.meshtastic] url / [mqtt.meshcore] url), or set enabled = false`. No host is ever defaulted in: a publisher that quietly connected somewhere else would put this run's traffic on a stranger's broker |
+| `enabled = true`, no `url` anywhere | `[mqtt] is enabled but has no broker URL: set the shared url, a protocol's own [mqtt.meshtastic] url / [mqtt.meshcore] url, or set enabled = false`. No host is ever defaulted in: a publisher that quietly connected somewhere else would put this run's traffic on a stranger's broker |
 | `url = "mqtts://…"` (or `ssl`/`tls`/`mqtt+tls`) | this build has no TLS, and it will not **downgrade** one. Point it at a local plaintext listener — mosquitto on loopback, or stunnel in front of the broker |
 | `url` with `user:pass@` in it | credentials belong in `username` / `password` / `password_env`. A URL gets quoted in error lines, in the run log and in bug reports, so every refusal quotes it with the userinfo replaced by `***` (`config::url_for_log`) |
 | `url` with a path | the topic prefix is `topic_root`, not a URL path |
@@ -339,7 +339,7 @@ incrementing a counter that is published in the `bus` block of that session's
 | `no_channel_name` | the hearing is decoded but this daemon cannot name its channel (renamed channel opened by the published key, unparsed header, our own `default #1` label) — a hash is not a channel level |
 | `no_ciphertext` | `encryption = true` and no raw payload was kept for the row |
 | `not_decrypted` | the hearing never opened, under **either** `encryption` setting — firmware uploads only a decoded hearing |
-| `ring_wrap` | the snoop ring wrapped over unread rows. The MeshCore session publishes its `gap` row on `<root>/rx`; the Meshtastic session counts it instead, because `<root>/2/e/…` is not a topic firmware publishes a gap on and putting a JSON row there would be our own shape leaking into the contract that exists to be interchangeable |
+| `ring_wrap` | the packet history buffer wrapped before these frames were published; earlier frames were not published. The MeshCore session publishes its `gap` row on `<root>/rx`; the Meshtastic session counts it instead, because `<root>/2/e/…` is not a topic firmware publishes a gap on and putting a JSON row there would be our own shape leaking into the contract that exists to be interchangeable |
 
 Without this the only symptom of a mis-armed channel is a broker that receives nothing,
 which is indistinguishable from a quiet band (fact 21).

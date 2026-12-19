@@ -99,8 +99,7 @@ pub(crate) async fn post_password(
         if current.is_empty() {
             return refuse(
                 StatusCode::UNAUTHORIZED,
-                "`current` must hold the password this daemon uses now: this route \
-                     changes the credential it just authenticated you with."
+                "`current` must hold the current admin password: this route changes the password used for the current sign-in."
                     .into(),
                 Some("need_current"),
             );
@@ -108,15 +107,14 @@ pub(crate) async fn post_password(
         if !api.admin().verify(current) {
             return refuse(
                 StatusCode::UNAUTHORIZED,
-                "`current` is not the password this daemon has".to_string(),
+                "current does not match the configured admin password".to_string(),
                 Some("bad_current"),
             );
         }
     } else if !current.is_empty() {
         return refuse(
             StatusCode::BAD_REQUEST,
-            "this daemon has no password yet, so there is nothing to confirm: send `password` \
-             alone"
+            "No admin password is configured, so there is nothing to confirm: send password alone"
                 .into(),
             Some("no_current_needed"),
         );
@@ -126,8 +124,7 @@ pub(crate) async fn post_password(
         return refuse(
             StatusCode::BAD_REQUEST,
             format!(
-                "a password shorter than {MIN_PASSWORD_LEN} characters is not a \
-                     credential on a listener that can bind every interface"
+                "The new password must be at least {MIN_PASSWORD_LEN} characters, especially because the web listener can be reachable from the network"
             ),
             Some("too_short"),
         );
@@ -213,7 +210,7 @@ pub(crate) async fn post_password(
                         "new_toml": super::advert_api::scrub_base(&base),
                         "diff": "",
                         "warnings": [],
-                        "note": format!("{} already held this password", path.display()),
+                        "note": format!("{} already has this password", path.display()),
                     }
                 })),
             )
@@ -242,7 +239,7 @@ pub(crate) async fn post_password(
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "error": format!("the password was not written: the resulting config is refused — {e}"),
+                "error": format!("The password was not written: the resulting configuration was refused — {e}"),
                 "code": "invalid",
                 "data": {
                     "written": null,
@@ -286,7 +283,7 @@ pub(crate) async fn post_password(
                     "new_toml": new_toml,
                     "diff": "",
                     "warnings": [],
-                    "note": format!("{} already held this password", path.display()),
+                    "note": format!("{} already has this password", path.display()),
                 }
             })),
         )
@@ -312,7 +309,7 @@ pub(crate) async fn post_password(
         warnings.push(w);
     }
     if cleared_cleartext {
-        warnings.push("removed [web] admin_password from the file".to_string());
+        warnings.push("Removed [web] admin_password from the configuration file".to_string());
     }
     (
         StatusCode::OK,
@@ -335,7 +332,7 @@ pub(crate) async fn post_password(
                 "new_toml": new_toml,
                 "diff": diff,
                 "warnings": warnings,
-                "note": "the running listener checks the new password now — sign in again with it",
+                "note": "The running web listener now uses the new password; sign in again with it",
             }
         })),
     )

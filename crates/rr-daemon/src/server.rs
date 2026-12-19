@@ -332,10 +332,10 @@ fn direct_rule(d: &crate::neighbours::Direct) -> &'static str {
     match d {
         crate::neighbours::Direct::All => "every node this run has heard",
         crate::neighbours::Direct::LastFrameZeroRelays => {
-            "the last frame from each node reached this antenna with no relay in front of it"
+            "the last packet from each node was heard directly, with no relay"
         }
         crate::neighbours::Direct::EverHeard => {
-            "each node has been heard at zero relays at some point this run"
+            "each node has been heard with no relay at least once this run"
         }
     }
 }
@@ -348,8 +348,8 @@ fn airframe_rule(a: Option<crate::neighbours::Airframe>) -> &'static str {
         // written in the reader's words, so the unfiltered row says "both
         // protocols".
         crate::neighbours::Airframe::All => "both protocols",
-        crate::neighbours::Airframe::Meshtastic => "Meshtastic rows only",
-        crate::neighbours::Airframe::MeshCore => "MeshCore rows only",
+        crate::neighbours::Airframe::Meshtastic => "Meshtastic nodes only",
+        crate::neighbours::Airframe::MeshCore => "MeshCore nodes only",
     }
 }
 
@@ -1256,20 +1256,18 @@ impl ChannelCondition {
             .sum();
         let watched = self.watched_ms(from);
         let mut caveats = vec![
-            "gaps are measured only while this slot was listening: the interval \
-                 between frames WE HEARD, not between frames on the air"
+            "Frame gaps are measured only while this slot is receiving: time between packets this slot heard, not packets on the air"
                 .to_string(),
         ];
         if cad {
             caveats.push(format!(
-                "this plan CAD-probes the slot continuously: it watched {}% of the \
-                     {window_s}s window, so a gap here is close to the true inter-arrival \
-                     time",
+                "this plan uses CAD probes on the slot continuously: it listened {}% of the \
+                     {window_s}s window, so a gap here is close to the true inter-packet time",
                 watched_pct(watched, window_s)
             ));
         } else {
             caveats.push(format!(
-                "this plan time-slices the radio: the slot watched {}% of the \
+                "this plan switches between slots: the slot listened {}% of the \
                      {window_s}s window, so the median is an upper bound",
                 watched_pct(watched, window_s)
             ));
@@ -1312,8 +1310,8 @@ impl ChannelCondition {
             return None;
         }
         Some(format!(
-            "only the last {} gaps are kept and they reach back {} s, less than the \
-                 {window_s}s window — every number above is over that shorter span",
+            "only the last {} frame gaps are kept and they reach back {} s, less than the \
+                 {window_s}s window — every number above covers that shorter span",
             self.gaps.len(),
             now.saturating_sub(oldest)
         ))
@@ -1347,16 +1345,16 @@ impl ChannelCondition {
                 caveats: vec![
                     format!(
                         "busy_pct is the CAD busy fraction: {busy_probes} of {probes} \
-                             probes found a preamble — how often something was transmitting \
-                             when we looked. A preamble is not a completed frame"
+                             probes detected a preamble — how often something was transmitting \
+                             when we looked. A preamble is not a completed packet"
                     ),
                     format!(
-                        "occupied_ms ({occupied_ms} ms) is the transmit time of frames that \
+                        "occupied_ms ({occupied_ms} ms) is the transmit time of packets that \
                              completed in RX during the {window_s}s window — its own \
                              measurement, not the probe fraction's numerator"
                     ),
                     format!(
-                        "false_pct is the false-alarm fraction: {false_hits} of \
+                        "false_pct is the false-detection fraction: {false_hits} of \
                              {probes} probes ({false_pre} with the preamble bit latched) \
                              found nothing by the header deadline. The denominator is \
                              completed probes; the {late} that produced no CAD_DONE are \
@@ -1366,11 +1364,11 @@ impl ChannelCondition {
             };
         }
         let mut caveats = vec![
-            "a dwell scan hears only a fraction of the traffic: busy_pct is a LOWER BOUND — a \
-                 frame that starts while another slot is dwelt on is never counted"
+            "a time-sliced scan hears only a fraction of the traffic: busy_pct is a LOWER BOUND — a \
+                 packet that starts while another slot is being listened to is never counted"
                 .to_string(),
             format!(
-                "basis is Sum heard-frame transmit time / {} ms the slot was armed in RX during the \
+                "basis is frame airtime / {} ms the slot was receiving during the \
                  {window_s}s window, not / the window itself",
                 watched
             ),
@@ -1378,7 +1376,7 @@ impl ChannelCondition {
         if cad {
             caveats.push(
                 "no CAD probe has been counted for this slot in the window, so the CAD busy \
-                 fraction is not available and this falls back to heard frames"
+                 fraction is not available and this falls back to received packets"
                     .to_string(),
             );
         }
@@ -2093,7 +2091,7 @@ impl BusView {
     pub fn with_error(mut self, why: &str) -> Self {
         self.configured = true;
         self.last_error = Some(why.to_string());
-        self.note = Some("the publisher did not start".into());
+        self.note = Some("MQTT publishing did not start".into());
         self
     }
 }
@@ -2118,7 +2116,7 @@ impl Default for BusView {
             // Not "there is no [mqtt] table": the engine pushes the real answer a
             // moment after startup, so this default is only ever the window
             // before that, and it must not be readable as a configuration.
-            note: Some("this run has not reported its bus state yet".into()),
+            note: Some("MQTT status has not been reported yet".into()),
             last_error: None,
             skipped: None,
         }
@@ -2245,8 +2243,7 @@ pub enum SurveyHitOutcome {
 
 /// The honesty caveat, repeated verbatim in every [`SurveyView`].
 const SURVEY_NOTE: &str =
-    "one visit per cycle: zero hits means this run did not detect it — never that the band \
-     is empty";
+    "each combination is visited once per cycle; zero CAD detections means only that this run found none, never that the band is empty";
 
 /// The survey run's private state: when it started, what it walks, and the
 /// rows it has accumulated. Written by the survey loop, read by
@@ -3581,12 +3578,10 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 // at, or a narrowed read looks like a quiet air.
                 data["relays_note"] = json!(match want {
                     crate::neighbours::Airframe::All =>
-                        "no frame this run has carried a relay byte: nothing has been \
-                         repeated in front of this antenna yet"
+                        "no packet this run has carried a relay byte: no relay has repeated it in front of this antenna yet"
                             .to_string(),
                     f => format!(
-                        "no {} frame this run has carried a relay byte: nothing has been \
-                         repeated in front of this antenna yet",
+                        "no {} packet this run has carried a relay byte: no relay has repeated it in front of this antenna yet",
                         airframe_word(f)
                     ),
                 });
@@ -3599,14 +3594,14 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                 // parking a request the scan loop throws away. `code` is what
                 // the HTTP layer maps to a status code (409, not 400).
                 return json!({"ok": false, "code": "monitor",
-                              "error": "this is a monitor run (RX only): TX refused"});
+                              "error": "Monitor mode is receive-only: transmitting is refused"});
             }
             // Same rule for a survey run: the mode is RX-only by definition,
             // and the refusal carries its own code so a page can say which
             // mode said no.
             if shared.is_survey() {
                 return json!({"ok": false, "code": "survey",
-                              "error": "this is a survey run (RX only): TX refused"});
+                              "error": "Survey mode is receive-only: transmitting is refused"});
             }
             let text = req.get("text").and_then(Value::as_str).unwrap_or("");
             if text.is_empty() {
@@ -3646,8 +3641,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                         Some(row) if row.key_ok => chosen = Some(row.clone()),
                         Some(row) => {
                             return json!({"ok": false, "code": "no_key", "error": format!(
-                                "send: channel {:?} is configured for {protocol} but its key is \
-                                 unusable, so nothing can be signed for it",
+                                "send: channel {:?} is configured for {protocol} but its key cannot be decoded, so the message cannot be sent with that channel",
                                 row.name
                             )});
                         }
@@ -3655,8 +3649,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                             let have: Vec<&str> =
                                 for_proto.iter().map(|c| c.name.as_str()).collect();
                             return json!({"ok": false, "code": "no_channel", "error": format!(
-                                "send: no {protocol} channel named {name:?} is armed; \
-                                 this run can send on {}",
+                                "send: no {protocol} channel named {name:?} is configured; this run can send on {}",
                                 if have.is_empty() {
                                     "none".to_string()
                                 } else {
@@ -3728,32 +3721,28 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             let want_mc = matches!(which.as_str(), "meshcore" | "both" | "any");
             if (want_mt && !mt) && (want_mc && !mc) {
                 return json!({"ok": false, "code": "not_armed", "error":
-                    "advert: neither identity is armed in this run — a monitor run \
-                         never transmits. Enable [nodeinfo] or [mc_advertise] and restart"});
+                    "No identity broadcast is active in this run — monitor mode never transmits. Enable [nodeinfo] or [mc_advertise] and restart"});
             }
             if want_mt && !mt {
                 return json!({"ok": false, "code": "not_armed", "error":
-                    "advert: no Meshtastic nodeinfo is armed in this run (enable [nodeinfo] \
-                     and restart, or ask for protocol = \"meshcore\")"});
+                    "No Meshtastic nodeinfo broadcast is active in this run. Enable [nodeinfo] and restart, or choose MeshCore."});
             }
             if want_mc && !mc {
                 return json!({"ok": false, "code": "not_armed", "error":
-                    "advert: no MeshCore advert is armed in this run (enable [mc_advertise] \
-                     and restart, or ask for protocol = \"meshtastic\")"});
+                    "No MeshCore advert broadcast is active in this run. Enable [mc_advertise] and restart, or choose Meshtastic."});
             }
             shared.park_advert(&which);
             json!({"ok": true, "data": {
                 "queued": true,
                 "protocol": which,
-                "note": "queued — the loop sends it between dwells",
+                "note": "queued — the daemon sends it between receive windows",
             }})
         }
 
         "restart" => {
             if shared.is_fabric() {
                 return json!({"ok": false, "code": "fabric", "error":
-                    "this run is a [[radios]] fabric: re-execing one process drops \
-                         every board at once. Stop the fabric and start it again"});
+                    "this run has multiple radios: restarting the repeater process drops every radio at once. Stop the multi-radio run and start it again"});
             }
             // Parked like `send` and `shutdown`: the request itself never
             // kills the process. The engine's loop-top hook owns what happens
@@ -3764,7 +3753,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
             json!({"ok": true, "data": {
                 "queued": true,
                 "radio": shared.radio,
-                "note": "restarting — the loop flushes state, then re-execs",
+                "note": "restarting — the loop flushes state, then restarts the repeater process",
             }})
         }
         // A scan is a mode switch, and a mode switch here is a restart with a
@@ -4185,7 +4174,7 @@ mod tests {
             assert_eq!(v["data"]["mqtt"][air]["connected"], false);
             assert_eq!(
                 v["data"]["mqtt"][air]["note"],
-                "this run has not reported its bus state yet"
+                "MQTT status has not been reported yet"
             );
             assert!(
                 v["data"]["mqtt"][air].get("broker").is_none(),
@@ -4678,7 +4667,7 @@ mod tests {
         assert!(v["data"]["direct_rule"]
             .as_str()
             .unwrap()
-            .contains("no relay in front of it"));
+            .contains("with no relay"));
     }
 
     /// The protocol axis beside `direct_only`: one airframe's rows, the whole
@@ -4782,8 +4771,7 @@ mod tests {
         assert!(bytes(&v).is_empty());
         assert_eq!(
             v["data"]["relays_note"].as_str().unwrap(),
-            "no MeshCore frame this run has carried a relay byte: nothing has been \
-             repeated in front of this antenna yet"
+            "no MeshCore packet this run has carried a relay byte: no relay has repeated it in front of this antenna yet"
         );
 
         // Both axes at once: direct ∩ Meshtastic.
@@ -4794,7 +4782,7 @@ mod tests {
         assert_eq!(v["data"]["total"], 2);
         assert_eq!(
             v["data"]["airframe_rule"].as_str().unwrap(),
-            "Meshtastic rows only"
+            "Meshtastic nodes only"
         );
 
         // An unknown spelling dispatch treats as all (the REST layer 400s it
@@ -5002,7 +4990,7 @@ mod tests {
         assert_eq!(v.phase, "idle");
         assert_eq!(v.started, None);
         assert!(v.rows.is_empty());
-        assert!(v.note.contains("zero hits"), "{}", v.note);
+        assert!(v.note.contains("zero CAD detections"), "{}", v.note);
 
         s.survey_start(6, 920_000_000);
         let started = s.survey_view().started.expect("the loop stamped it");
@@ -5114,14 +5102,20 @@ mod tests {
         let v = dispatch(&s, json!({"cmd": "send", "text": "hi"}));
         assert_eq!(v["ok"], false);
         assert_eq!(v["code"], "survey");
-        assert_eq!(v["error"], "this is a survey run (RX only): TX refused");
+        assert_eq!(
+            v["error"],
+            "Survey mode is receive-only: transmitting is refused"
+        );
         assert!(s.take_tx().is_none(), "refused at the door, not parked");
         // The monitor refusal keeps its own code and message.
         s.set_survey(false);
         s.set_monitor(true);
         let v = dispatch(&s, json!({"cmd": "send", "text": "hi"}));
         assert_eq!(v["code"], "monitor");
-        assert_eq!(v["error"], "this is a monitor run (RX only): TX refused");
+        assert_eq!(
+            v["error"],
+            "Monitor mode is receive-only: transmitting is refused"
+        );
     }
 
     #[test]
@@ -5136,7 +5130,7 @@ mod tests {
             v["data"]["note"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("re-execs"),
+                .contains("restarting"),
             "{}",
             v["data"]["note"]
         );

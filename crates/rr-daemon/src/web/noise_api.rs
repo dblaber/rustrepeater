@@ -314,11 +314,11 @@ mod tests {
         assert!(hist.iter().any(|b| b["bucket"] == "10-30 s" && b["n"] == 1));
         let caveats = text(&c["caveats"]);
         assert!(
-            caveats.contains("only while this slot was listening"),
+            caveats.contains("only while this slot is receiving"),
             "the contract's own caveat: {caveats}"
         );
         assert!(
-            caveats.contains("time-slices") && caveats.contains("upper bound"),
+            caveats.contains("switches between slots") && caveats.contains("upper bound"),
             "a dwell plan has to admit the distribution is partly our cycle: {caveats}"
         );
 
@@ -358,11 +358,11 @@ mod tests {
         );
         assert_eq!(u["occupied_ms"], 760, "still reported, as its own number");
         let caveats = text(&u["caveats"]);
-        assert!(caveats.contains("not a completed frame"), "{caveats}");
+        assert!(caveats.contains("not a completed packet"), "{caveats}");
         let c = &v["data"]["slots"][1]["cadence"];
         let cc = text(&c["caveats"]);
         assert!(
-            cc.contains("CAD-probes"),
+            cc.contains("CAD probes"),
             "the cadence caveat follows the mode: {cc}"
         );
     }

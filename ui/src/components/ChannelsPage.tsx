@@ -17,6 +17,7 @@ import {
   type DefaultChannel,
 } from "../api";
 import { useAuth } from "../context/AuthContext";
+import { protocolLabel } from "../format";
 import { PageTitle } from "./PageTitle";
 import { writeOutcome, writeTitle, WriteOutcome, type WriteOutcomeProps } from "./WriteOutcome";
 
@@ -43,12 +44,6 @@ import { writeOutcome, writeTitle, WriteOutcome, type WriteOutcomeProps } from "
  * `[[mc_channels]]` is file order, so the pair identifies one table entry. */
 function rowKey(c: ChannelRow): string {
   return `${c.protocol}/${c.index}`;
-}
-
-function protocolLabel(p: string): string {
-  if (p === "meshcore") return "MeshCore";
-  if (p === "meshtastic") return "Meshtastic";
-  return p;
 }
 
 /** The `[channel]` key is a PSK, a `[[mc_channels]]` key a group secret. Same
@@ -79,7 +74,7 @@ function nameProblem(name: string): string | null {
  * guessing at the fix.
  */
 const LOOPBACK_HINT =
-  'Forward the port — ssh -L 8080:127.0.0.1:8080 <host> — and open this page through the forward.\nOr set [web] key_edits = "any" in the config (needs a credential) and restart.';
+  'Forward the port — ssh -L 8080:127.0.0.1:8080 <host> — and open this page through the forward.\nOr set [web] key_edits = "any" in the configuration (needs a credential) and restart.';
 
 /** Which write produced an outcome. `generate` is a `set` with `generate: true`;
  * `add` is a `set` whose name the file did not have yet. */
@@ -99,10 +94,10 @@ function ofProtocol(rows: ChannelRow[], p: ChannelProtocol): ChannelRow[] {
 function egressClause(protocol: ChannelProtocol, after: ChannelRow[] | null): string {
   const def = ofProtocol(after ?? [], protocol).find((r) => r.is_tx_default) ?? null;
   if (!def) {
-    return `no ${protocolLabel(protocol)} row left — sends are refused until one exists`;
+    return `no ${protocolLabel(protocol)} channel in the saved file — use the published fallback if enabled, otherwise sending is refused`;
   }
-  return `${protocolLabel(protocol)} sends now sign with ${def.name}${
-    def.hash ? ` (0x${def.hash})` : " (key unreadable)"
+  return `${protocolLabel(protocol)} now sends with ${def.name}${
+    def.hash ? ` (0x${def.hash})` : " (key cannot be decoded)"
   }`;
 }
 
@@ -134,29 +129,29 @@ function describeOutcome(
     details.push(
       row.protocol === "meshtastic"
         ? ch.hash
-          ? `hash ${row.hash ? `0x${row.hash} → ` : ""}0x${ch.hash} — peers must adopt it`
-          : `hash moved with the name — the row above carries the new one`
-        : `hash 0x${ch.hash ?? row.hash ?? "?"} unchanged (from the key alone)`,
+          ? `hash ${row.hash ? `0x${row.hash} → ` : ""}0x${ch.hash} — nodes using the old hash cannot decode until they adopt the new hash`
+          : `hash moved with the name — the saved channel has the new hash`
+        : `hash 0x${ch.hash ?? row.hash ?? "?"} unchanged (derived from the secret alone)`,
     );
   } else if (kind === "remove") {
     const gone = res.removed ?? { protocol: row.protocol, name: row.name, index: row.index };
     title = "Removed";
     details.push(
-      `${gone.name} (${protocolLabel(gone.protocol)}${row.hash ? `, 0x${row.hash}` : ""}) left ${tableName(gone.protocol)}`,
+      `${gone.name} (${protocolLabel(gone.protocol)}${row.hash ? `, 0x${row.hash}` : ""}) was removed from ${tableName(gone.protocol)}`,
     );
   } else {
     title =
-      kind === "add" ? "Added" : kind === "generate" ? "New key" : "Key written";
+      kind === "add" ? "Channel added" : kind === "generate" ? "New channel key" : "Channel key saved";
     const bytes = res.bytes ?? ch.key?.bytes ?? null;
     details.push(
       ch.hash
-        ? `hash 0x${ch.hash}${bytes ? ` · ${bytes} B key` : ""}`
-        : `the key does not decode${ch.key?.error ? `: ${ch.key.error}` : ""} — fix it before restarting`,
+        ? `hash 0x${ch.hash}${bytes ? ` · ${bytes} bytes` : ""}`
+        : `the key cannot be decoded${ch.key?.error ? `: ${ch.key.error}` : ""} — fix it before the next restart`,
     );
     // Only true when there was a working key to lose: an add had none, and a row
     // whose key did not decode had no peers decoding it.
     if (kind !== "add" && row.hash) {
-      details.push("peers on the old key stop decoding until they adopt this one");
+      details.push("nodes using the old key cannot decode new frames until they adopt this key");
     }
   }
 
@@ -348,16 +343,16 @@ export function ChannelsPage() {
     <>
       <PageTitle
         title="Channels"
-        summary="The tables this run decrypts with and signs with."
+        summary="Meshtastic and MeshCore channel keys."
         help={
           <>
-            <p>Add, rekey, rename, remove — every action rewrites the file.</p>
-            <p>A key is write-only: generated keys never reach this browser; pasted ones are sent once.</p>
+            <p>Add, set, rename, or remove a channel key — changes save and apply automatically.</p>
+            <p>Keys are write-only: generated keys are not returned to this browser; pasted keys are sent once.</p>
           </>
         }
       >
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          {file?.matches_running === true ? <span className="badge dim">file in sync</span> : null}
+          {file?.matches_running === true ? <span className="badge dim">file matches running configuration</span> : null}
           <button type="button" className="btn ghost sm" onClick={() => void refresh()} title="Re-read the channels and the file">
             <RefreshCw size={13} /> Reload
           </button>
@@ -377,25 +372,25 @@ export function ChannelsPage() {
         <div className="notice warn">
           <AlertTriangle size={16} />
           <span>
-            <b>Restart pending</b> — the file on disk is not what this run armed.
+            <b>Restart to apply</b> — the saved channel settings are not active in this run.
           </span>
         </div>
       ) : null}
 
       <div className="chips" aria-label="channels in this config">
         <span className="chip">file <b>{file?.source ?? "unknown"}</b></span>
-        <span className="chip"><b>{rows.length}</b> channel(s)</span>
+        <span className="chip"><b>{rows.length}</b> channel{rows.length === 1 ? "" : "s"}</span>
         <span className="chip"><b>{ofProtocol(rows, "meshtastic").length}</b> Meshtastic · <b>{ofProtocol(rows, "meshcore").length}</b> MeshCore</span>
-        {file && file.redacted.length > 0 ? <span className="chip"><b>{file.redacted.length}</b> redacted field(s) in /api/config</span> : null}
+        {file && file.redacted.length > 0 ? <span className="chip"><b>{file.redacted.length}</b> redacted setting{file.redacted.length === 1 ? "" : "s"}</span> : null}
       </div>
 
       {rows.length === 0 ? (
         <section className="card pad" aria-label="no channels">
           <div className="empty">
             <div className="big">◍</div>
-            <p>This config has no <code>[channel]</code> and no <code>[[mc_channels]]</code> table.</p>
+            <p>This configuration has no Meshtastic <code>[channel]</code> or MeshCore <code>[[mc_channels]]</code> table.</p>
             <p className="n">
-              Add one — until then, sends are refused.
+              Add a channel to customize sending; published default channels may still be available below.
             </p>
             <button type="button" className="btn primary" style={{ marginTop: 12 }} onClick={() => openPanel({ kind: "add" })}>
               <Plus size={14} /> Add channel…
@@ -410,7 +405,7 @@ export function ChannelsPage() {
                 <th>Channel</th>
                 <th>Hash</th>
                 <th>Key</th>
-                <th>Egress</th>
+                <th>Used for sending</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -428,7 +423,7 @@ export function ChannelsPage() {
                       <span className="badge dim">{protocolLabel(row.protocol)}</span>
                       <div className="mono" style={{ marginTop: 6 }}>{row.name}</div>
                       <div className="hist-label" style={{ marginTop: 2 }}>
-                        {tableName(row.protocol)} · index {row.index}
+                        {tableName(row.protocol)} · position {row.index}
                       </div>
                     </td>
                     <td>
@@ -449,12 +444,12 @@ export function ChannelsPage() {
                               </span>
                             </div>
                           ) : null}
-                          <div className="hist-label" style={{ marginTop: 2 }}>frame header</div>
+                          <div className="hist-label" style={{ marginTop: 2 }}>channel hash in the frame header</div>
                         </>
                       ) : (
                         <>
-                          <span className="badge red"><CircleSlash size={11} /> unreadable</span>
-                          <div className="hist-label" style={{ marginTop: 2 }}>no hash without a key that decodes</div>
+                          <span className="badge red"><CircleSlash size={11} /> cannot decode</span>
+                          <div className="hist-label" style={{ marginTop: 2 }}>no hash without a valid key</div>
                         </>
                       )}
                     </td>
@@ -464,8 +459,8 @@ export function ChannelsPage() {
                           nothing at all, and this one is read-only about the key. */}
                       {row.key?.ok ? (
                         <>
-                          <span className="mono">{row.key?.bytes ?? "?"} B</span>
-                          <div className="hist-label" style={{ marginTop: 2 }}>decodes</div>
+                          <span className="mono">{row.key?.bytes ?? "?"} bytes</span>
+                          <div className="hist-label" style={{ marginTop: 2 }}>valid key</div>
                           {/* Two kinds of "this key was not typed by you". A one-byte
                               Meshtastic PSK is firmware's published key #n — public bytes,
                               chosen by an index. A MeshCore `#hashtag` row holds no key at
@@ -475,7 +470,7 @@ export function ChannelsPage() {
                           {row.key?.psk_index != null ? (
                             <div style={{ marginTop: 6 }}>
                               <span className="badge dim" title="A one-byte psk_b64 is firmware’s published short PSK — the byte is the index.">
-                                published key #{row.key.psk_index}
+                                published PSK #{row.key.psk_index}
                               </span>
                             </div>
                           ) : null}
@@ -491,21 +486,21 @@ export function ChannelsPage() {
                           ) : null}
                         </>
                       ) : (
-                        <span className="muted-note">{row.key?.error ?? "the key does not decode"}</span>
+                        <span className="muted-note">{row.key?.error ?? "the key cannot be decoded"}</span>
                       )}
                     </td>
                     <td>
                       {row.is_tx_default ? (
-                        <span className="badge teal" title="A transmit signs with this row">
-                          <Send size={11} /> default egress
+                        <span className="badge teal" title="A transmission uses this channel">
+                          <Send size={11} /> default send channel
                         </span>
                       ) : (
-                        <span className="hist-label">{egress ? `egress: ${egress.name}` : "no egress"}</span>
+                        <span className="hist-label">{egress ? `sends use: ${egress.name}` : "no send channel"}</span>
                       )}
                     </td>
                     <td>
                       {busyRow === key ? (
-                        <span className="muted-note">writing…</span>
+                        <span className="muted-note">saving…</span>
                       ) : (
                         <div className="channel-actions">
                           {isPending ? (
@@ -528,7 +523,7 @@ export function ChannelsPage() {
                                 onClick={() => openPanel({ kind: "set", row: key })}
                                 title={`Set the ${keyNoun(row.protocol)} on ${row.name}`}
                               >
-                                <KeyRound size={13} /> Set key…
+                                <KeyRound size={13} /> Set channel key…
                               </button>
                               <button
                                 type="button"
@@ -539,16 +534,16 @@ export function ChannelsPage() {
                                   setOutcome(null);
                                   setPending({ row: key, action: "generate" });
                                 }}
-                                title="Mint a fresh key"
+                                title="Generate a new key"
                               >
-                                <WandSparkles size={13} /> Generate key
+                                <WandSparkles size={13} /> Generate new key
                               </button>
                               <button
                                 type="button"
                                 className="btn sm ghost"
                                 disabled={busy}
                                 onClick={() => openPanel({ kind: "rename", row: key })}
-                                title={`Rename ${row.name} — key untouched`}
+                                title={`Rename ${row.name} — key unchanged`}
                               >
                                 <Pencil size={13} /> Rename…
                               </button>
@@ -561,7 +556,7 @@ export function ChannelsPage() {
                                   setOutcome(null);
                                   setPending({ row: key, action: "remove" });
                                 }}
-                                title={`Remove the ${tableName(row.protocol)} entry named ${row.name}`}
+                                title={`Remove the ${protocolLabel(row.protocol)} channel “${row.name}”`}
                               >
                                 <Trash2 size={13} /> Remove
                               </button>
@@ -649,7 +644,7 @@ export function ChannelsPage() {
  * MeshCore transmit default whenever the file names no `[[mc_channels]]` row.
  *
  * Nothing here is secret material: the bytes ship in every firmware binary, and
- * the hash is what every frame header already carries in the clear. The page
+ * the hash is what every channel header already carries in the clear. The page
  * still never receives them — `bytes` is a length and `source` is a citation —
  * so the one rule this page lives by has no exception.
  */
@@ -661,23 +656,23 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
   return (
     <section className="card pad" aria-label="published default keys">
       <div className="section-title">
-        <h2>Published default keys</h2>
+        <h2>Built-in public keys</h2>
         <span className="hist-label">
-          {value.meshcore?.is_tx_default ? "RX · MeshCore TX default" : "RX only"}
+          {value.meshcore?.is_tx_default ? "receive + default send" : "receive only"}
         </span>
         <span className="rule" />
         <span className={armed ? "badge teal" : "badge dim"}>
           {armed ? <ShieldCheck size={11} /> : <CircleSlash size={11} />}
-          {armed ? "armed" : "not armed"}
+          {armed ? "receiving" : "not receiving"}
         </span>
       </div>
       <p className="n" style={{ marginTop: 10 }}>
-        Firmware's keys, not file rows — <code>[relay] default_channel</code> switches them.
+        Built-in public keys — <code>[relay] default_channel</code> enables or disables them for receiving.
       </p>
 
       {!armed ? (
         <p className="n" style={{ marginTop: 10 }}>
-          <code>[relay] default_channel = false</code> — only the file's own channels are read.
+          <code>[relay] default_channel = false</code> — only channels defined in the configuration file are used for receiving.
         </p>
       ) : (
         <>
@@ -688,7 +683,7 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
                   <th>Key</th>
                   <th>Hash</th>
                   <th>Length</th>
-                  <th>What it can open</th>
+                  <th>What it can receive</th>
                 </tr>
               </thead>
               <tbody>
@@ -700,18 +695,18 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
                         {row.builtin ? (
                           <>built in · {row.source}</>
                         ) : (
-                          <>this is a row of the file’s own table</>
+                          <>defined in this configuration file</>
                         )}
                       </div>
                     </td>
                     <td>
                       <span className="mono">0x{row.hash}</span>
-                      <div className="hist-label" style={{ marginTop: 2 }}>frame header</div>
+                      <div className="hist-label" style={{ marginTop: 2 }}>channel hash in the frame header</div>
                     </td>
                     <td>
-                      <span className="mono">{row.bytes} B</span>
+                      <span className="mono">{row.bytes} bytes</span>
                       {row.psk_index != null ? (
-                        <div className="hist-label" style={{ marginTop: 2 }}>short PSK #{row.psk_index}</div>
+                        <div className="hist-label" style={{ marginTop: 2 }}>PSK #{row.psk_index}</div>
                       ) : null}
                     </td>
                     <td>
@@ -728,11 +723,11 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
                           className={row.is_tx_default ? "badge teal" : "badge dim"}
                           title={
                             row.is_tx_default
-                              ? "signs MeshCore sends while the file has no [[mc_channels]] row"
-                              : "the file's own rows sign every send"
+                              ? "used for MeshCore sending while the file has no [[mc_channels]] row"
+                              : "the file's own channels are used for sending"
                           }
                         >
-                          {row.is_tx_default ? "public TX row" : "RX only"}
+                          {row.is_tx_default ? "default send channel" : "receive only"}
                         </span>
                       </div>
                     </td>
@@ -744,12 +739,12 @@ function BuiltInChannels({ value }: { value: DefaultChannel | null }) {
           <details className="inline-help">
             <summary>How the two default keys differ</summary>
             <p className="n">
-              Meshtastic hash: name ⊕ key — tried on any hash no configured row covers.
+              Meshtastic channel hash: name ⊕ key — tried against any hash not covered by a configured channel.
             </p>
             <p className="n">
-              MeshCore hash: <code>sha256(secret)[0]</code> — one addressable channel.
+              MeshCore channel hash: <code>sha256(secret)[0]</code> — identifies one channel.
             </p>
-            <p className="n">A frame neither opens uses a key this daemon does not hold.</p>
+            <p className="n">If neither default opens a packet, it remains encrypted.</p>
           </details>
         </>
       )}
@@ -804,7 +799,7 @@ function AddPanel({
         <span className="rule" />
       </div>
 
-      <p className="n">Add writes the block into the file; generate is the default.</p>
+      <p className="n">Add a channel and choose whether to generate or paste its key.</p>
 
       <form
         className="key-form"
@@ -825,7 +820,7 @@ function AddPanel({
             Protocol
             <select className="input" value={protocol} onChange={(e) => setProtocol(e.target.value as ChannelProtocol)}>
               <option value="meshtastic">
-                {mtRow ? `Meshtastic — ${mtRow.name} already holds [channel]` : "Meshtastic — [channel]"}
+                {mtRow ? `Meshtastic — ${mtRow.name} already has one [channel]` : "Meshtastic — [channel]"}
               </option>
               <option value="meshcore">MeshCore — [[mc_channels]]</option>
             </select>
@@ -849,26 +844,26 @@ function AddPanel({
           <label className="field">
             Key
             <select className="input" value={mode} onChange={(e) => setMode(e.target.value === "paste" ? "paste" : "generate")}>
-              <option value="generate">Generate on the daemon (32 B)</option>
-              <option value="paste">Paste a key someone gave me</option>
+              <option value="generate">Generate a new key (32 bytes)</option>
+              <option value="paste">Paste an existing key</option>
             </select>
           </label>
           {mode === "generate" ? (
             <label className="field">
               Note
               <span className="muted-note">
-                The daemon mints 32 B from the OS CSPRNG — you get the length and the hash.
+                Generates a 32-byte key with the operating system’s secure random generator.
               </span>
             </label>
           ) : (
             <label className="field">
-              {keyNoun(protocol)} — base64
+              {keyNoun(protocol)} — Base64
               <input
                 className="input mono"
                 type="password"
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="standard base64, decoding to 16 or 32 bytes"
+                placeholder="standard Base64, decoding to 16 or 32 bytes"
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
               />
@@ -881,9 +876,8 @@ function AddPanel({
             <div className="notice warn">
               <AlertTriangle size={16} />
               <span>
-                <b>Meshtastic holds one <span className="mono">[channel]</span></b> — the config names{" "}
-                <span className="mono">{mtRow.name}</span>; a new name would be a rename in disguise,
-                so use that row's actions below.
+                <b>Meshtastic has one <span className="mono">[channel]</span></b>, named{" "}
+                <span className="mono">{mtRow.name}</span>. Rename or edit that channel instead of adding another.
               </span>
             </div>
             <div className="key-form-row">
@@ -905,7 +899,7 @@ function AddPanel({
             <AlertTriangle size={16} />
             <span>
               <span className="mono">{dupe.name}</span> is already a {protocolLabel(protocol)} channel —
-              adding can't overwrite it; use <b>Set key…</b> on that row.
+              adding cannot overwrite it; use <b>Set channel key…</b> on that channel.
             </span>
           </div>
         ) : null}
@@ -924,13 +918,13 @@ function AddPanel({
 
         <div className="key-form-row">
           <button type="submit" className="btn primary" disabled={blocked}>
-            <Plus size={14} /> {busy ? "Writing…" : "Add channel"}
+            <Plus size={14} /> {busy ? "Saving…" : "Add channel"}
           </button>
           <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           <span className="hist-label">
-            {singleTable ? "pick MeshCore, or edit the existing Meshtastic row" : "the file is written"}
+            {singleTable ? "choose MeshCore or edit the existing Meshtastic channel" : "saves to the configuration file"}
           </span>
         </div>
       </form>
@@ -981,16 +975,16 @@ function RenameDialog({
         <div className="notice warn">
           <AlertTriangle size={16} />
           <span>
-            <b>Meshtastic: the hash is name ⊕ key, so renaming moves it</b> — peers on the old hash
-            stop decoding; both must adopt the new one.
+            <b>Meshtastic: the hash is name ⊕ key, so renaming moves it</b> — nodes using the old hash cannot decode
+            until they adopt the new hash.
           </span>
         </div>
       ) : (
         <div className="notice">
           <Info size={16} />
           <span>
-            <b>MeshCore: the hash derives from the secret alone, so it does not move</b> — renaming
-            changes what you see, not what the net sees.
+            <b>MeshCore: the hash derives from the secret alone, so it does not move</b> — renaming changes only
+            the label in this configuration, not the channel hash other nodes see.
           </span>
         </div>
       )}
@@ -1038,12 +1032,12 @@ function RenameDialog({
 
         <div className="key-form-row">
           <button type="submit" className="btn primary" disabled={blocked}>
-            <Pencil size={14} /> {busy ? "Writing…" : "Rename"}
+            <Pencil size={14} /> {busy ? "Saving…" : "Rename channel"}
           </button>
           <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <span className="hist-label">key untouched</span>
+          <span className="hist-label">key unchanged</span>
         </div>
       </form>
     </section>
@@ -1075,20 +1069,20 @@ function ConfirmPanel({
 
   const lines: string[] = [];
   if (action === "generate") {
-    lines.push("The daemon mints a fresh key and writes it.");
+    lines.push("Generates a new key and saves it.");
     lines.push(
       row.hash
-        ? "The hash moves with it — peers on the old key stop decoding."
-        : "This row has no key that decodes today.",
+        ? "The hash moves with it — nodes using the old key cannot decode new frames."
+        : "This channel has no valid key today.",
     );
   } else {
-    lines.push(`The ${tableName(row.protocol)} entry named ${row.name} is deleted, key and all.`);
+    lines.push(`The “${row.name}” ${protocolLabel(row.protocol)} channel and its key are removed.`);
     if (row.is_tx_default && next) {
-      lines.push(`This is the default egress — it moves to ${next.name}${next.hash ? ` (hash 0x${next.hash})` : ""}.`);
+      lines.push(`This is the default send channel — sending moves to ${next.name}${next.hash ? ` (hash 0x${next.hash})` : ""}.`);
     }
     if (others.length === 0) {
       lines.push(
-        `It is the last ${protocolLabel(row.protocol)} channel: sends are refused until a row exists again.`,
+        `This is the last ${protocolLabel(row.protocol)} channel in the file — sending uses the published fallback when enabled, otherwise is refused.`,
       );
     }
   }
@@ -1099,13 +1093,13 @@ function ConfirmPanel({
         <span className="rule" />
       </div>
 
-      <div className="chips" aria-label="the row this affects">
+      <div className="chips" aria-label="the channel this affects">
         <span className="chip">protocol <b>{protocolLabel(row.protocol)}</b></span>
         <span className="chip">name <b>{row.name}</b></span>
-        <span className="chip">hash <b>{row.hash ? `0x${row.hash}` : "unreadable"}</b></span>
-        <span className="chip">key <b>{row.key?.ok ? `${row.key?.bytes ?? "?"} B` : "unreadable"}</b></span>
-        <span className="chip">{tableName(row.protocol)} · index <b>{row.index}</b></span>
-        {row.is_tx_default ? <span className="chip"><b>default egress</b></span> : null}
+        <span className="chip">hash <b>{row.hash ? `0x${row.hash}` : "cannot decode"}</b></span>
+        <span className="chip">key <b>{row.key?.ok ? `${row.key?.bytes ?? "?"} bytes` : "cannot decode"}</b></span>
+        <span className="chip">{tableName(row.protocol)} · position <b>{row.index}</b></span>
+        {row.is_tx_default ? <span className="chip"><b>default send channel</b></span> : null}
       </div>
 
       <ul className="n confirm-list">
@@ -1115,7 +1109,7 @@ function ConfirmPanel({
       <div className="key-form-row">
         <button type="button" className="btn danger" onClick={onConfirm} disabled={busy}>
           {action === "generate" ? <WandSparkles size={14} /> : <Trash2 size={14} />}
-          {busy ? "Writing…" : action === "generate" ? `Replace the key on ${row.name}` : `Remove ${row.name}`}
+          {busy ? "Saving…" : action === "generate" ? `Replace the channel key on ${row.name}` : `Remove the ${row.name} channel`}
         </button>
         <button type="button" className="btn ghost" onClick={onCancel} disabled={busy}>
           Cancel
@@ -1158,7 +1152,7 @@ function KeyDialog({
   return (
     <section className="card pad" aria-label={`Set the key on ${name}`}>
       <div className="section-title" style={{ marginTop: 0 }}>
-        <h2>Set the key — {protocolLabel(protocol)} · {name}</h2>
+        <h2>Set channel key — {protocolLabel(protocol)} · {name}</h2>
         <span className="rule" />
       </div>
 
@@ -1176,22 +1170,22 @@ function KeyDialog({
         }}
       >
         <label className="field">
-          {keyNoun(protocol)} — base64
+          {keyNoun(protocol)} — Base64
           <input
             className="input mono"
             type="password"
             autoComplete="off"
             spellCheck={false}
             autoFocus
-            placeholder="standard base64, decoding to 16 or 32 bytes"
+            placeholder="standard Base64, decoding to 16 or 32 bytes"
             value={value}
             onChange={(e) => setValue(e.target.value)}
           />
         </label>
 
         <p className="muted-note">
-          16 B is AES-128, 32 B is AES-256; this replaces the key, so the hash changes and peers on
-          the old key stop decoding.
+          16 bytes = AES-128; 32 bytes = AES-256. Replacing the key changes the channel hash; nodes using the old key
+          cannot decode new frames.
         </p>
 
         {hasAead ? (
@@ -1200,8 +1194,8 @@ function KeyDialog({
             <span>
               AEAD channel (AES-CCM)
               <span className="field-note">
-                Set only if the peer's client shows <code>use_aead</code> — it changes the hash and
-                the body (AES-CCM).
+                Enable only if the peer client uses AEAD — this changes the channel hash and payload encryption
+                (AES-CCM).
               </span>
             </span>
           </label>
@@ -1219,7 +1213,7 @@ function KeyDialog({
 
         <div className="key-form-row">
           <button type="submit" className="btn primary" disabled={!trimmed || busy}>
-            <KeyRound size={14} /> {busy ? "Writing…" : "Write key"}
+            <KeyRound size={14} /> {busy ? "Saving…" : "Save channel key"}
           </button>
           <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
             Cancel

@@ -836,7 +836,7 @@ fn default_channel_view(cfg: &Config) -> Value {
             "is_tx_default": false,
             // One short line: the table's badges already carry RX-only versus a
             // transmit row, so the note only has to say what the key can open.
-            "note": "Tried on any hash no row covers. Receive only.".to_string(),
+            "note": "Tried against any hash not covered by a configured channel. Receive only.".to_string(),
         },
         "meshcore": {
             "armed": true,
@@ -855,14 +855,14 @@ fn default_channel_view(cfg: &Config) -> Value {
             // operator's name.
             "is_tx_default": mc_egress_hash == mc_hash,
             "note": if cfg.mc_channels.is_empty() {
-                "One hash. Signs a MeshCore send while the file has no row.".to_string()
+                "One hash. Used to sign a MeshCore message while the file has no MeshCore channel row.".to_string()
             } else if mc_configured {
                 format!(
-                    "A file row. {} what a MeshCore send signs with.",
+                    "A file row. {} used to sign MeshCore messages.",
                     if mc_is_egress { "Is" } else { "Is not" }
                 )
             } else {
-                "One hash. The file's own rows are what a send signs with.".to_string()
+                "One hash. The file's own rows determine which key signs MeshCore messages.".to_string()
             },
         },
     })
@@ -1020,8 +1020,8 @@ pub(crate) fn check(text: &str) -> Result<(Config, Vec<String>), String> {
     for line in &cov.slots {
         if line.window_ms == 0 {
             warnings.push(format!(
-                "slot {:?} dwell {} ms is shorter than the {} ms transmit time of a \
-                     {DWELL_FRAME_BYTES} B frame: it is blind whatever the switch order",
+                "Slot {:?} receive window ({} ms) is shorter than the {} ms needed for a \
+                     {DWELL_FRAME_BYTES}-byte frame: frames cannot complete in this slot regardless of switch order",
                 line.name, line.dwell_ms, line.airtime_ms
             ));
         }
@@ -1172,7 +1172,7 @@ pub async fn apply(
                     "matches_running": advert_api::matches_running(&api, &text).unwrap_or(false),
                     "restarting": false,
                     "warnings": warnings,
-                    "note": "the file already said this",
+                    "note": "The saved configuration already matches.",
                 }
             })),
         )
@@ -1549,7 +1549,9 @@ password_env = "RR_MQTT_PW"
         let blind = WITH_SECRETS.replace("sf = 11", "sf = 12\ndwell_ms = 100");
         let (_, warnings) = check(&blind).expect("still valid");
         assert!(
-            warnings.iter().any(|w| w.contains("blind")),
+            warnings
+                .iter()
+                .any(|w| w.contains("frames cannot complete")),
             "expected a coverage warning, got {warnings:?}"
         );
         // Anything `Config::validate` refuses is a 400 with its message.
@@ -1747,7 +1749,7 @@ password_env = "RR_MQTT_PW"
         let v = summary(&cfg);
         assert_eq!(
             v["default_channel"]["meshtastic"]["note"],
-            "Tried on any hash no row covers. Receive only.",
+            "Tried against any hash not covered by a configured channel. Receive only.",
             "the note is one short line — the RX-only fact is `is_tx_default`, and \
              the TX row is its own `channels` entry"
         );

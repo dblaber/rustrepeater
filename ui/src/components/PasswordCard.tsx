@@ -87,7 +87,7 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
       // field and the remedy, and paraphrasing loses which one to fix.
       setOutcome({
         kind: "err",
-        title: "Not written",
+        title: "Not saved",
         line: e instanceof ApiError ? e.message : (e as Error).message,
       });
     } finally {
@@ -117,14 +117,14 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
         <p className="n">
           {configured ? (
             <>
-              One credential opens this API — HTTP Basic, user <code>admin</code>; scripts use{" "}
+              One password protects this API — HTTP Basic, user <code>admin</code>; scripts use{" "}
               <code>curl -u admin:…</code>.
               {source === "env" ? <> {" "}An environment variable currently provides it.</> : null}
             </>
           ) : (
             <>
-              This listener answers anyone who can reach the port. Setting a password arms it from
-              this response on — <b>no restart</b> — and this tab will sign in with it.
+              The API is open to anyone who can reach it — setting a password takes effect immediately (
+              <b>no restart</b>), and this tab will use the new password.
             </>
           )}
         </p>
@@ -167,7 +167,7 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
           </label>
 
           <label className="pw-field">
-            <span>Repeat it</span>
+            <span>Repeat new password</span>
             <input
               className="input"
               type={show ? "text" : "password"}
@@ -186,7 +186,7 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
             </button>
             <button type="submit" className="btn sm primary" disabled={!ready || busy}>
               <KeyRound size={13} />
-              {busy ? "Writing…" : configured ? "Change password" : "Set password"}
+              {busy ? "Saving…" : configured ? "Change password" : "Set password"}
             </button>
           </div>
         </form>
@@ -194,8 +194,8 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
         {tooShort || mismatch ? (
           <p className="n pw-hint">
             {tooShort
-              ? `The route refuses anything under ${MIN_LEN} characters.`
-              : "The two do not match yet."}
+              ? `Passwords must be at least ${MIN_LEN} characters.`
+              : "The passwords do not match."}
           </p>
         ) : null}
 
@@ -203,7 +203,7 @@ export function PasswordCard({ configured, source, onWritten }: PasswordCardProp
 
         {open ? (
           <p className="n pw-where">
-            Writes the Argon2id hash to <code>[web] admin_password_hash</code>.
+            Saves an Argon2id password hash in <code>[web] admin_password_hash</code>.
           </p>
         ) : null}
       </div>
@@ -223,18 +223,18 @@ function describe(res: PasswordResult): WriteOutcomeProps {
     return {
       kind: "ok",
       title: writeTitle(false),
-      line: res.note ?? "the file already held this password",
+      line: res.note ?? "the saved configuration already holds this password",
       warnings: res.warnings ?? [],
     };
   }
   return {
     kind: "ok",
-    title: "Password set",
+    title: "Password updated",
     line:
       res.note ??
       (res.now_enforced
-        ? "checks now — no restart; this tab signs in with it"
-        : "written — this listener keeps checking the old one until restart"),
+        ? "active now — no restart; this tab uses the new password"
+        : "saved — the running API keeps using the old password until restart"),
     warnings: res.warnings ?? [],
     wrote: res.written,
     backup: res.backup,

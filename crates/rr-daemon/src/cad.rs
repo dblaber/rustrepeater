@@ -93,17 +93,16 @@ impl Plan {
     pub fn report(&self) -> String {
         let syms: Vec<String> = self.symbols.iter().map(|n| format!("{n}")).collect();
         let verdict = if self.fits {
-            "fits".to_string()
+            "fits within preamble".to_string()
         } else {
             format!(
-                "does NOT fit ({:.0} ms > {:.0} ms budget; every CAD is 1 symbol and the \
-                 scanner will still miss preambles that start after a visit)",
+                "does not fit ({:.0} ms > {:.0} ms budget; one-symbol CAD visits can still miss preambles that start after a visit)",
                 self.cycle_ms,
                 self.budget_ms()
             )
         };
         format!(
-            "scan cad: symbols [{}] cycle {:.0} ms vs shortest preamble {:.0} ms — {}",
+            "CAD scan: symbols [{}] · cycle {:.0} ms · shortest preamble {:.0} ms — {}",
             syms.join(", "),
             self.cycle_ms,
             self.preamble_ms,
@@ -259,7 +258,7 @@ mod tests {
         let p = plan(&[&mt]);
         assert!(p.fits);
         assert_eq!(p.symbols, vec![symbols_for(mt.sf)]);
-        assert!(p.report().contains("scan cad"));
+        assert!(p.report().contains("CAD scan"));
     }
 
     #[test]

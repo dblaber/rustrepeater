@@ -397,13 +397,13 @@ pub async fn post_channel(
         format!(
             "restart to {}",
             match plan.action {
-                Action::Set => "bind the new key",
-                Action::Rename => "bind the new name",
-                Action::Remove => "drop the channel",
+                Action::Set => "use the new key",
+                Action::Rename => "rename the channel",
+                Action::Remove => "remove the channel",
             }
         )
     } else {
-        "the file already said this".to_string()
+        "The saved configuration already matches.".to_string()
     };
 
     (
@@ -481,13 +481,12 @@ pub(crate) fn peer_gate(
         StatusCode::FORBIDDEN,
         format!(
             concat!(
-                "this run only accepts {} writes from a loopback peer ",
-                "([web] key_edits = \"loopback\", the default). Forward the port instead of ",
-                "widening the bind: `ssh -L 8090:127.0.0.1:8090 <host>` and post again — or, if a ",
-                "{} crossing this network in cleartext is a trade you have accepted, set ",
-                "[web] key_edits = \"any\" (it requires a credential and says so at startup)."
+                "This route accepts {} writes only from a loopback peer ",
+                "([web] key_edits = \"loopback\", the default). Use ",
+                "`ssh -L 8090:127.0.0.1:8090 <host>` and try again, or set ",
+                "[web] key_edits = \"any\" (requires a credential and warns at startup)."
             ),
-            what, what
+            what
         ),
         Some("not_loopback"),
     ))
@@ -533,8 +532,7 @@ fn plan(req: &ChannelBody) -> Result<Plan, (String, Option<&'static str>)> {
     if use_aead.is_some() {
         if protocol != "meshtastic" {
             return Err((
-                "`use_aead` is Meshtastic only: MeshCore has no AEAD channel, so no \
-                     peer would read it"
+                "`use_aead` is Meshtastic only: MeshCore has no AEAD channel, so this setting does not apply"
                     .into(),
                 Some("bad_request"),
             ));
@@ -597,7 +595,7 @@ fn checked_name(raw: &str, what: &str) -> Result<String, (String, Option<&'stati
     let name = raw.trim().to_string();
     if name.is_empty() {
         return Err((
-            format!("{what} needs a name: it selects the row, and for Meshtastic keys the hash"),
+            format!("{what} needs a name: the name selects the channel, and for Meshtastic it also determines the channel hash"),
             None,
         ));
     }
@@ -664,15 +662,13 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
             };
             match channel.psk() {
                 Ok(psk) => out.push(format!(
-                    "the hash moves {} -> {} (name ⊕ key): peers holding {:?} stop \
-                         hearing it, and senders must be renamed too",
+                    "The channel hash moves {} -> {} (name ⊕ key): peers on the old hash stop hearing the channel {:?}, and senders must use the new name",
                     hex_hash(plan.name.as_bytes(), &psk),
                     hex_hash(channel.name.as_bytes(), &psk),
                     plan.name
                 )),
                 Err(e) => out.push(format!(
-                    "the hash moves (name ⊕ key) — the current key is unreadable, so \
-                         not from what ({e})"
+                    "The channel hash moves (name ⊕ key), but the current key is unreadable, so the new hash cannot be calculated ({e})"
                 )),
             }
         }
@@ -683,15 +679,12 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
             if plan.protocol == "meshtastic" {
                 if cfg.relay.default_channel {
                     out.push(
-                        "the Meshtastic egress is now the built-in `LongFast` row (PSK \
-                             #1, hash 0x08): no `[channel]` is left to edit"
+                        "Meshtastic messages now use the built-in LongFast channel (PSK #1, hash 0x08): no `[channel]` is left to edit"
                             .to_string(),
                     );
                 } else {
                     out.push(
-                        "Meshtastic sends are refused until a `[channel]` exists: \
-                         `[relay] default_channel` is off, so there is no built-in `LongFast` \
-                         fallback"
+                        "Meshtastic messages cannot be sent until a [channel] row exists: `[relay] default_channel` is off, so there is no built-in LongFast fallback"
                             .to_string(),
                     );
                 }
@@ -703,19 +696,15 @@ fn action_warnings(plan: &Plan, cfg: &Config, removed: Option<&Value>) -> Vec<St
                 // removed. Saying "refused until one exists" would be a lie
                 // about what the next run does.
                 out.push(if cfg.relay.default_channel {
-                    "the MeshCore egress is now the built-in `Public` row (hash 0x11): \
-                         sends still leave, and no `[[mc_channels]]` row is left"
+                    "MeshCore messages now use the built-in Public channel (hash 0x11): sends still leave, and no `[[mc_channels]]` row is left"
                         .to_string()
                 } else {
-                    "MeshCore sends are refused until a `[[mc_channels]]` row exists: \
-                     `[relay] default_channel` is off, so there is no built-in `Public` \
-                     fallback"
+                    "MeshCore messages cannot be sent until a [[mc_channels]] row exists: `[relay] default_channel` is off, so there is no built-in Public fallback"
                         .to_string()
                 });
             } else if index == 0 {
                 out.push(format!(
-                    "the MeshCore send default moves {name:?} -> {:?}: \
-                         `mc_channels[0]` is file order, not a setting",
+                    "The default MeshCore send channel moves {name:?} -> {:?}: `mc_channels[0]` is file order, not a setting",
                     cfg.mc_channels[0].name
                 ));
             }
@@ -742,8 +731,7 @@ fn key_material(req: &ChannelBody) -> Result<Key, (String, Option<&'static str>)
     if has_secret == req.generate {
         return Err((
             format!(
-                "send exactly one of `secret_b64` (a key you hold) or `\"generate\": true` — \
-                 this request sent {}",
+                "Send exactly one of `secret_b64` (a base64-encoded key) or `\"generate\": true`; this request sent {}",
                 if has_secret { "both" } else { "neither" }
             ),
             Some("bad_request"),
@@ -779,8 +767,7 @@ fn key_material(req: &ChannelBody) -> Result<Key, (String, Option<&'static str>)
                     "a {protocol} channel key must decode to 16 or 32 bytes, not {}{}",
                     bytes.len(),
                     if is_mt {
-                        " — a 1-byte key is also accepted, and means firmware's short PSK \
-                         index: \"AQ==\" is #1, the published default"
+                        " — a 1-byte key is also accepted: it means Meshtastic firmware's short PSK index, where \"AQ==\" is #1, the published default"
                     } else {
                         ""
                     }
@@ -924,9 +911,7 @@ fn rewrite_mt(
                         return Err(Refusal::Conflict(
                             "name_mismatch",
                             format!(
-                                "[channel] is named {existing:?}, not {:?}: a key \
-                                     write never moves the name. Post \"action\": \
-                                     \"rename\" with `new_name`.",
+                                "[channel] is named {existing:?}, not {:?}: a key write never moves the name. Use \"action\": \"rename\" with new_name.",
                                 plan.name
                             ),
                         ));
@@ -988,7 +973,7 @@ fn rewrite_mt(
                              channel {:?} to {doing}. {}",
                             plan.name,
                             match plan.action {
-                                Action::Rename => "post `\"action\": \"set\"` to create one",
+                                Action::Rename => "Use `\"action\": \"set\"` to create one",
                                 _ => "there is nothing to remove",
                             }
                         ),
@@ -1054,8 +1039,7 @@ fn rewrite_mc(
         return Err(Refusal::Conflict(
             "ambiguous_channel",
             format!(
-                "{} `[[mc_channels]]` blocks share the name {:?} — one name cannot \
-                     address two secrets. Merge them in the file.",
+                "{} [[mc_channels]] blocks share the name {:?} — one name cannot identify two keys. Merge the blocks in the file.",
                 hits.len(),
                 plan.name
             ),
@@ -1075,7 +1059,7 @@ fn rewrite_mc(
         // with a different spelling, so the two actions get different advice.
         let way_out = match plan.action {
             Action::Remove => "there is nothing to remove".to_string(),
-            _ => "post `\"action\": \"set\"` to create one".to_string(),
+            _ => "Use `\"action\": \"set\"` to create one".to_string(),
         };
         move || {
             Refusal::Conflict(
@@ -1116,9 +1100,7 @@ fn rewrite_mc(
                 return Err(Refusal::Conflict(
                     "name_taken",
                     format!(
-                        "the file already has a `[[mc_channels]]` named {target:?}: \
-                             renaming {:?} to it would double one name. Remove or rename \
-                             that row first.",
+                        "The file already has a [[mc_channels]] row named {target}: renaming {:?} to it would create two rows with one name. Remove or rename that row first.",
                         plan.name
                     ),
                 ));
@@ -1709,7 +1691,7 @@ admin_password = "fixture-password"
         assert!(v["data"]["note"]
             .as_str()
             .unwrap()
-            .contains("restart to bind"));
+            .contains("restart to use the new key"));
 
         // The read-side object, derived from the key that was just written.
         let ch = &v["data"]["channel"];
@@ -2011,7 +1993,7 @@ admin_password = "fixture-password"
         assert!(v["data"]["note"]
             .as_str()
             .unwrap()
-            .contains("already said this"));
+            .contains("saved configuration already matches"));
         assert_eq!(run.text(), before, "the file must not move");
         assert_no_key(&raw, MC_OLD, &decode(MC_OLD));
     }
@@ -2793,7 +2775,10 @@ key = "/var/lib/rustrepeater/mc-identity.key"
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{v}");
         assert_eq!(v["code"], "name_taken");
-        assert!(v["error"].as_str().unwrap().contains("\"public\""), "{v}");
+        assert!(
+            v["error"].as_str().unwrap().contains("row named public"),
+            "{v}"
+        );
         assert_eq!(run.bytes(), before, "a refused rename writes nothing");
         assert!(!run.backup().exists());
     }
@@ -3534,7 +3519,7 @@ key = "/var/lib/rustrepeater/mc-identity.key"
             v["data"]["note"]
                 .as_str()
                 .unwrap()
-                .contains("restart to bind the new key"),
+                .contains("restart to use the new key"),
             "a staged write keeps the note that tells the operator to restart: {v}"
         );
         assert!(run.text().contains(&format!("secret_b64 = \"{KEY32}\"")));
@@ -3557,7 +3542,10 @@ key = "/var/lib/rustrepeater/mc-identity.key"
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["data"]["changed"], false, "{v}");
         assert_eq!(v["data"]["restarting"], false, "{v}");
-        assert_eq!(v["data"]["note"], "the file already said this", "{v}");
+        assert_eq!(
+            v["data"]["note"], "The saved configuration already matches.",
+            "{v}"
+        );
         assert_eq!(api.shared.take_restart(), None, "a no-op parks nothing");
         assert_eq!(run.bytes(), before, "and the file does not move");
     }

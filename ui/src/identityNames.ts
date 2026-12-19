@@ -18,9 +18,9 @@ export const utf8 = (s: string) => new TextEncoder().encode(s).length;
 
 export function advertNameProblem(name: string): string | null {
   const trimmed = name.trim();
-  if (!trimmed) return "MeshCore drops a nameless advert";
+  if (!trimmed) return "MeshCore adverts require a name";
   const banned = [...trimmed].filter((c) => BANNED_CHARS.includes(c));
-  if (banned.length) return `MeshCore forbids ${banned.join(" ")} — it strips them on air`;
+  if (banned.length) return `MeshCore forbids ${banned.join(" ")} — peers strip these characters`;
   const bytes = utf8(trimmed);
   if (bytes > ADVERT_NAME_MAX) return `at most ${ADVERT_NAME_MAX} bytes (this is ${bytes})`;
   return null;

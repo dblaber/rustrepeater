@@ -84,7 +84,7 @@ export function useDaemonRestart(onDone?: () => void) {
         return true;
       }
       setPhase("failed");
-      setMsg("no answer from the daemon after restart — check it is running");
+      setMsg("The daemon did not respond after restarting — check that it is still running.");
       return false;
     } finally {
       inFlight.current = false;

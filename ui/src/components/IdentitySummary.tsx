@@ -15,9 +15,9 @@ import { intervalLabel } from "./IntervalPicker";
 import "../styles/identity.css";
 
 function notArmedReason(monitor: boolean, fabric: boolean): string {
-  if (monitor) return "a monitor run never transmits";
-  if (fabric) return "another board in the fabric owns this slot";
-  return "not armed on this run";
+  if (monitor) return "receive-only mode never transmits";
+  if (fabric) return "another radio owns this slot";
+  return "enabled in the file, but not broadcasting in this run";
 }
 
 /** One labelled row of the identity block. A null value is always given a
@@ -74,7 +74,7 @@ export function IdentitySummary({
   return (
     <div className="card pad">
       <div className="ident-intro">
-        <span>The names, schedules and position this radio broadcasts.</span>
+        <span>The names, broadcast intervals and position this radio uses.</span>
       </div>
 
       <div className="ident-grid">
@@ -169,7 +169,7 @@ function AirHalf({
       </div>
 
       {!side ? (
-        <p className="muted-note">saved only — no node id or timer yet.</p>
+        <p className="muted-note">saved in the file — running status not reported.</p>
       ) : enabled && !armed ? (
         <p className="muted-note">{notArmedReason(monitor, fabric)}</p>
       ) : null}
@@ -194,19 +194,19 @@ function AirHalf({
         {side ? (
           <>
             <span className="chip">
-              sent <b>{side.sent.toLocaleString()}</b>{" "}
-              <span className="ident-qual">{side.armed ? "this run" : "nothing armed"}</span>
+              broadcasts <b>{side.sent.toLocaleString()}</b>{" "}
+              <span className="ident-qual">{side.armed ? "this run" : "not broadcasting this run"}</span>
             </span>
             <span className="chip">
-              last sent{" "}
+              last broadcast{" "}
               {side.last_epoch ? (
                 <b>{relative(side.last_epoch, now)}</b>
               ) : (
-                <span className="ident-absent">{side.armed ? "no stamp recorded" : "—"}</span>
+                <span className="ident-absent">{side.armed ? "no send time recorded" : "—"}</span>
               )}
             </span>
             <span className="chip">
-              next{" "}
+              next broadcast{" "}
               {next ? (
                 <b>{next}</b>
               ) : (
@@ -218,7 +218,7 @@ function AirHalf({
       </div>
 
       <div className="ident-lines">
-        <Line k="node id">
+        <Line k="node ID">
           {side?.node_id ? (
             <span className="mono">{side.node_id}</span>
           ) : (
@@ -271,7 +271,7 @@ function PositionHalf({
             {latLon(lat)}, {latLon(lon)}
           </span>
         ) : (
-          <span className="ident-absent">{enabled ? "no position" : "off"}</span>
+          <span className="ident-absent">{enabled ? "no position" : "disabled"}</span>
         )}
       </div>
 
@@ -284,11 +284,11 @@ function PositionHalf({
           className="chip"
           title={raised ? "raised to firmware's stationary dedup interval" : undefined}
         >
-          on air{" "}
+          broadcast interval{" "}
           {!enabled ? (
-            <span className="ident-absent">off</span>
+            <span className="ident-absent">disabled</span>
           ) : !armed ? (
-            <span className="ident-absent">not armed</span>
+            <span className="ident-absent">not broadcasting</span>
           ) : onAir != null ? (
             <b>{period(onAir)}</b>
           ) : (
@@ -311,15 +311,15 @@ function PositionHalf({
               </span>
             ) : null}
             <span className="chip">
-              last sent{" "}
+              last broadcast{" "}
               {position.last_epoch ? (
                 <b>{relative(position.last_epoch, now)}</b>
               ) : (
-                <span className="ident-absent">{armed ? "no stamp recorded" : "—"}</span>
+                <span className="ident-absent">{armed ? "no send time recorded" : "—"}</span>
               )}
             </span>
             <span className="chip">
-              next{" "}
+              next broadcast{" "}
               {next ? <b>{next}</b> : <span className="ident-absent">{nextTag(enabled, armed)}</span>}
             </span>
           </>
@@ -343,24 +343,24 @@ function SummaryBadge({
   if (!hasView)
     return (
       <span className="badge dim">
-        <Info size={11} /> no identity block
+        <Info size={11} /> running status not reported
       </span>
     );
   if (!enabled)
     return (
       <span className="badge dim">
-        <CircleSlash size={11} /> off
+        <CircleSlash size={11} /> disabled
       </span>
     );
   if (!armed)
     return (
       <span className="badge amber">
-        <AlertTriangle size={11} /> on · not armed
+        <AlertTriangle size={11} /> enabled · not broadcasting
       </span>
     );
   return (
     <span className="badge teal">
-      <Send size={11} /> on
+      <Send size={11} /> broadcasting
     </span>
   );
 }
@@ -371,21 +371,21 @@ function SummaryBadge({
  * until this run arms it") explained a blocked operator; a summary chip only
  * names the fact, and the Identities page carries the why. */
 function nameTag(enabled: boolean): string {
-  return enabled ? "no name" : "off";
+  return enabled ? "no name" : "disabled";
 }
 
 function slotTag(hasView: boolean, enabled: boolean): string {
-  if (!enabled) return "off";
+  if (!enabled) return "disabled";
   if (!hasView) return "unknown";
-  return "none";
+  return "not assigned";
 }
 
 function nextTag(enabled: boolean, armed: boolean): string {
-  if (!enabled) return "off";
-  if (!armed) return "not armed";
-  return "none";
+  if (!enabled) return "disabled";
+  if (!armed) return "not broadcasting";
+  return "not scheduled";
 }
 
 function nodeIdTag(enabled: boolean): string {
-  return enabled ? "unknown" : "off";
+  return enabled ? "unknown" : "disabled";
 }

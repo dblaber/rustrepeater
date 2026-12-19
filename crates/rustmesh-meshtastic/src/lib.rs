@@ -428,15 +428,14 @@ pub mod meshtastic {
         /// plaintext; we do not decode those) and anything longer than 32 bytes.
         pub fn expand_psk(raw: &[u8]) -> Result<(Vec<u8>, Option<&'static str>), String> {
             match raw.len() {
-                0 => Err("psk is empty: index #0 disables encryption, and a plaintext channel \
-                         is not something this daemon decodes"
+                0 => Err("PSK is empty: index #0 disables encryption, and this repeater does not decode plaintext channels"
                     .to_string()),
                 1 => match default_psk(raw[0]) {
                     Some(k) => Ok((
                         k.to_vec(),
-                        Some("short psk: expanded from firmware's published default key"),
+                        Some("Short PSK index expanded from Meshtastic firmware's published default key"),
                     )),
-                    None => Err("psk #0 disables encryption; a plaintext channel is not supported"
+                    None => Err("PSK #0 disables encryption; plaintext channels are not supported"
                         .to_string()),
                 },
                 16 | 32 => Ok((raw.to_vec(), None)),
@@ -446,7 +445,7 @@ pub mod meshtastic {
                         k[..n].copy_from_slice(raw);
                         k
                     },
-                    Some("psk is shorter than 16 bytes: padded with zeros to AES-128, as firmware does"),
+                    Some("PSK is shorter than 16 bytes: zero-padded to AES-128, as Meshtastic firmware does"),
                 )),
                 n if n < 32 => Ok((
                     {
@@ -454,9 +453,9 @@ pub mod meshtastic {
                         k[..n].copy_from_slice(raw);
                         k
                     },
-                    Some("psk is shorter than 32 bytes: padded with zeros to AES-256, as firmware does"),
+                    Some("PSK is shorter than 32 bytes: zero-padded to AES-256, as Meshtastic firmware does"),
                 )),
-                n => Err(format!("psk must be 1, 16 or 32 bytes, not {n}")),
+                n => Err(format!("PSK must be 1, 16 or 32 bytes, not {n}")),
             }
         }
         use ctr::Ctr32BE;
