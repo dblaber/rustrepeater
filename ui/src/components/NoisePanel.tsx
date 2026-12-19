@@ -37,7 +37,7 @@ const HIST_SPAN = 64; // 16 buckets × 4 dB
  * guessing here would put words in the daemon's mouth. */
 const SOURCES: Record<string, { label: string; tone: string; qualifier: string }> = {
   rssi_inst: {
-    label: "idle-air read",
+    label: "idle RX read",
     tone: "teal",
     qualifier: "median GetRssiInst reads while the slot sat in RX, no frame pending",
   },
@@ -45,7 +45,7 @@ const SOURCES: Record<string, { label: string; tone: string; qualifier: string }
     label: "bound from heard frames",
     tone: "amber",
     qualifier:
-      "10th percentile of the RSSI of frames this slot heard — quietest arrival, an upper bound on the floor, not the idle-air level",
+      "10th percentile of the RSSI of frames this slot heard — quietest arrival, an upper bound on the floor, not an idle measurement",
   },
   unavailable: {
     label: "no measurement",
@@ -301,12 +301,12 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
 
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
   const cad = row.basis === "cad";
-  const basisLabel = cad ? "CAD probes" : row.basis === "heard_frames" ? "aired ÷ watched" : row.basis;
+  const basisLabel = cad ? "CAD probes" : row.basis === "heard_frames" ? "occupied ÷ watched" : row.basis;
   const basisTone = cad ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
   const basisWhy = cad
     ? "CAD probes on this slot that found a preamble, over the probes made"
     : row.basis === "heard_frames"
-      ? "airtime of completed frames over the time this slot listened — a lower bound"
+      ? "transmit time of completed frames over the time this slot listened — a lower bound"
       : "this page does not know this basis";
   return (
     <div className="noise-block">
@@ -327,7 +327,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
         <Term
           k="occupied"
           v={ms(row.occupied_ms)}
-          title="airtime of frames that completed in this slot's RX"
+          title="transmit time of frames that completed in this slot's RX"
         />
         <Term
           k="watched"
@@ -381,7 +381,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
             </span>
             <span
               className="noise-false-c"
-              title="CAD commands that produced no CAD_DONE within the visit's budget — not probes, and no verdict about the air"
+              title="CAD commands that produced no CAD_DONE within the visit's budget — not probes, and no verdict about the slot"
             >
               <b className={isNum(row.cad_late) ? undefined : "na"}>
                 {isNum(row.cad_late) ? formatNumber(row.cad_late) : "—"}
@@ -480,7 +480,7 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
         </p>
         <p className="n">
           Cadence = gaps between frames <em>this slot heard</em>, CRC failures included. Use = CAD probes
-          that found a preamble, or aired ÷ watched on a dwell scan.
+          that found a preamble, or occupied ÷ watched on a dwell scan.
         </p>
       </details>
 
@@ -506,7 +506,7 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
             <Gauge size={22} />
           </div>
           <b>No slots to measure</b>
-          <p className="n">A scan plan with no slot has no air to answer about, so there is nothing here.</p>
+          <p className="n">A scan plan with no slot has nothing to measure, so there is nothing here.</p>
         </div>
       ) : (
         data.slots.map((row) => <SlotBlock key={`${row.protocol}-${row.slot}`} row={row} view={data} />)
@@ -551,7 +551,7 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
       ) : !data ? (
         <p className="n">{loading ? "Reading the condition rings…" : "No channel-condition answer yet."}</p>
       ) : data.slots.length === 0 ? (
-        <p className="n">The run reports no slots, so there is no air being measured.</p>
+        <p className="n">The run reports no slots, so there is nothing being measured.</p>
       ) : (
         <table className="nb-table">
           <thead>
@@ -571,7 +571,7 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
               const busyKnown = isNum(row.usage.busy_pct);
               const busyWhy = cad
                 ? "CAD probes on this slot that found a preamble, over the probes made"
-                : "airtime of completed frames over the time this slot listened — a lower bound";
+                : "transmit time of completed frames over the time this slot listened — a lower bound";
               const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
               const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
               return (
@@ -589,7 +589,7 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
                   <td>{formatNumber(row.cadence.frames)}</td>
                   <td className={busyKnown ? "" : "na"} title={busyWhy}>
                     {busyKnown ? `${row.usage.busy_pct!.toFixed(1)}%` : "—"}
-                    <span className="nb-use-k"> {cad ? "probes" : "aired"}</span>
+                    <span className="nb-use-k"> {cad ? "probes" : "occupied"}</span>
                   </td>
                   <td>
                     {histTotal > 0 ? (

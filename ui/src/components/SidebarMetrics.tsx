@@ -42,7 +42,7 @@ export function SidebarMetrics() {
     counters.push({
       k: "Duty",
       v: `${ms(s?.duty.used_ms ?? 0)}/${ms(s?.duty.budget_ms ?? 0)}`,
-      title: "TX airtime charged in the current duty window / its budget",
+      title: "TX time charged in the current duty window / its budget",
     });
     counters.push({ k: "Nodes", v: formatNumber(stats.neighbours), title: "neighbours known" });
   }

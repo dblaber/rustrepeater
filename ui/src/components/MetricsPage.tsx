@@ -295,7 +295,6 @@ export function MetricsPage() {
         <span className="rule" />
       </div>
 
-      <p className="n">A quiet chart is the counters&rsquo; story, not an empty air.</p>
       <div className="two-col">
         <ChartCard
           title="Frames per minute"
@@ -330,20 +329,22 @@ export function MetricsPage() {
         </ChartCard>
       </div>
 
-      <div className="two-col">
-        <ChartCard title="RX per slot" hint={`${order.length} slot(s)`}>
-          {order.length === 0 ? (
-            <div className="chart-empty">No slots armed.</div>
-          ) : (
-            <ColumnChart
-              series={rxBySlot.series}
-              bins={rxBySlot.bins}
-              minutesPerColumn={rxBySlot.minutesPerColumn}
-              yLabel="rx"
-            />
-          )}
-        </ChartCard>
-      </div>
+      {/* Full width on purpose. It used to sit alone in a two-column grid —
+          the card that shared its row was dropped in an earlier round — and
+          the empty half read as a card that had gone missing. The plan's own
+          slots are its series, so the width is the chart's, not the grid's. */}
+      <ChartCard title="RX per slot" hint={`${order.length} slot(s)`}>
+        {order.length === 0 ? (
+          <div className="chart-empty">No slots armed.</div>
+        ) : (
+          <ColumnChart
+            series={rxBySlot.series}
+            bins={rxBySlot.bins}
+            minutesPerColumn={rxBySlot.minutesPerColumn}
+            yLabel="rx"
+          />
+        )}
+      </ChartCard>
 
       <div className="two-col">
         <ChartCard title="Heard, not repeated" hint="why a frame stopped">
@@ -411,9 +412,9 @@ export function MetricsPage() {
           </div>
         </ChartCard>
 
-        <ChartCard title="TX airtime charged" hint="what duty spent">
+        <ChartCard title="TX time charged" hint="what duty spent">
           <ColumnChart
-            series={[{ name: "airtime", color: AMBER, values: duty.columns.map((c) => c[0]) }]}
+            series={[{ name: "tx time", color: AMBER, values: duty.columns.map((c) => c[0]) }]}
             bins={duty.bins}
             minutesPerColumn={duty.minutesPerColumn}
             yLabel="ms"
@@ -513,7 +514,7 @@ export function MetricsPage() {
 
       <div className="section-title">
         <h2>Channel condition</h2>
-        <span className="hist-label">how loud the air is</span>
+        <span className="hist-label">floor, gaps and use per slot</span>
         <span className="rule" />
         <div className="window-pick" role="group" aria-label="condition window">
           {NOISE_WINDOWS.map(([s, label]) => (

@@ -28,7 +28,10 @@
   min-width: 0;
 }
 
-.air-leds { display: flex; align-items: center; gap: 8px; }
+/* The lamps wrap as pills, never inside one: each pill now carries its own
+   "last" stamp, so at phone width the second pill drops to a line of its own
+   instead of squeezing both. */
+.air-leds { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 /* Non-interactive: a readout, not a target. The pill is the label's plate, so
    the lamp cannot be read without its word. */
@@ -133,8 +136,9 @@
    the card. The same rule the signal histogram learned. */
 .air-mark.none { height: 2px; background: var(--surface-3); }
 
-/* Beside the lamps rather than under them: three numbers and two stamps are a
-   caption, not a band, and they carry the same weight as the lamp counts. */
+/* Beside the lamps rather than under them: what is left here — the decoded
+   count and the stream's stale note — is a caption, not a band. The two
+   "last" stamps moved into the lamps' own pills, where the context lives. */
 .air-counts {
   display: flex;
   align-items: baseline;
@@ -153,7 +157,20 @@
   font-variant-numeric: tabular-nums;
 }
 
-.air-counts .air-when { color: var(--dim); font-size: 11.5px; }
+/* The "last heard" / "last sent" stamp lives inside its lamp's pill, behind a
+   hairline: the pill reads as one readout — word, count, when — and the stamp
+   can never float free of the lamp it describes again. One line, never
+   wrapped: a stamp broken across two lines inside a 999 px pill is the shape
+   this card stopped shipping. */
+.air-led .air-when {
+  color: var(--dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+  border-left: 1px solid var(--border);
+  padding-left: 9px;
+  margin-left: 1px;
+}
+
 .air-counts .air-stale { color: var(--amber); font-weight: 600; }
 
 /* styles.css already zeroes animation/transition durations globally; this is

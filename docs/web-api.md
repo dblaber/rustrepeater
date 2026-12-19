@@ -2248,8 +2248,8 @@ derived from a gauge, and both of the endpoint's honest limits printed on the
 page — because a chart with no caveat on it is a claim. Below the charts is the
 **channel-condition panel** (`NoisePanel`), which reads `GET /api/noise` and prints
 the floor, the cadence and the usage per slot; the overview carries the same payload
-as the compact `NoiseBrief` line beside the air-activity row. Each block renders its
-own `source`/`basis` in words (`idle-air read`, `bound from heard frames`, `no
+as the compact `NoiseBrief` line beside the activity row. Each block renders its
+own `source`/`basis` in words (`idle RX read`, `bound from heard frames`, `no
 measurement`) and a value the daemon did not measure renders as *not measured* with
 the daemon's own sentence — never as 0 dBm, never as a zero-length bar.
 
