@@ -251,6 +251,28 @@ detail — a judgement no scan should ask for. Three peer-gate and bus-writer te
 carried such addresses until 2026-12-14, which is why the rule is written down
 rather than left to taste.
 
+### The same recipe, automated: `tools/sync-public.sh`
+
+`tools/sync-public.sh` is the recipe above as one idempotent call, and it is how
+the published pair is kept current with development `main`: generate each tree,
+clone the published branch over it, `git add -A`, run `tools/scan-clean.sh` and
+`tools/ci.sh` in the clone, commit, and push `main` over the SSH URL
+`tools/puburl.py` spells. A tree whose generated content already matches what is
+published is skipped, and a library tree that moved takes `v0.1.0` with it and
+regenerates the application tree afterwards — the forced order above is the
+script's order, not a preference. Nothing is pushed with `--mirror` or `--all`,
+and `main` is never force-pushed.
+
+A systemd user timer on the development host runs it every 30 minutes. The
+script is a no-op when `main` has not moved since the last successful sync,
+skips a dirty tree or a non-`main` branch rather than failing, refuses a `main`
+behind `origin/main`, and keeps its run log and its lock in
+`${XDG_STATE_HOME:-~/.local/state}/rr-public-sync/` — machine-local, never in
+the tree. `--dry-run` shows what would be published without pushing; `--force`
+re-syncs a `main` the last run already published. A version *bump* remains a
+separate, deliberate act (see *Releasing*): the timer moves `v0.1.0` only to
+follow the library tree, it never picks a new number.
+
 ## Checking a generated tree before you push it
 
 The generators substitute URLs into prose, and prose is where a wrong URL survives
