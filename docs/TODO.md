@@ -1749,7 +1749,7 @@ on purpose). The build exits 0.
 library from the published tag. `cross/` is git-tracked (mode 755) so the generator
 copies it — it copies tracked files only. Dry-run verified: both Dockerfiles land
 with baked `ARG LIBS_URL=`/`ARG LIBS_TAG=`, `cross/` and the workflow land, and the
-workflow's `{{APP_REGISTRY}}`/`{{REGISTRY_HOST}}` tokens resolve to
+workflow's `APP_REGISTRY`/`REGISTRY_HOST` tokens resolve to
 `ghcr.io/dblaber/rustrepeater`/`ghcr.io`.
 
 ### The workflow: plan → image matrix → manifest
