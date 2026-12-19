@@ -36,10 +36,18 @@ export interface NavItem {
   icon: NavIcon;
 }
 
+/** Scan is an experimental feature (operator ask). The marker is spelled once
+ *  here: the nav label below and the Scan page's own head both read this
+ *  constant, so the words cannot drift between the sidebar, the More sheet
+ *  and the page. The word is the marker — no tint or glyph carries it alone. */
+export const EXPERIMENTAL = "(Experimental)";
+
 export const NAV: readonly NavItem[] = [
   { to: "/", label: "Overview", short: "Overview", icon: LayoutDashboard },
   { to: "/events", label: "Live", short: "Live", icon: MessagesSquare },
-  { to: "/scan", label: "Scan", short: "Scan", icon: Radar },
+  // The marker rides the `label` only: `short` never renders for Scan,
+  // because the tab bar maps `TAB_ROUTES` and Scan is not one of the tabs.
+  { to: "/scan", label: `Scan ${EXPERIMENTAL}`, short: "Scan", icon: Radar },
   { to: "/metrics", label: "Metrics", short: "Metrics", icon: ChartNoAxesGantt },
   { to: "/nodes", label: "Neighbours", short: "Nodes", icon: Users },
   { to: "/map", label: "Map", short: "Map", icon: MapPin },
