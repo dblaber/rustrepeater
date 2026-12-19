@@ -3372,15 +3372,20 @@ is genuinely absent there).
   `config/` directory and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
-  `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-13,
-   the rust-palettes round: `rustrepeater:local` =
-   `arm64-20261213f` = image `5e1728dffc1e` on the dev host; the served bundle is
-   `index-DRg4-aWD.js` + `index-CMVPBbP6.css`, sha256-identical to the local
-   `ui/dist`, and the served CSS carries the rust tokens
-   (`16110d`/`f08a52`/`9c4221`). Note `docker save | docker load`
+  `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-19,
+   the metrics-layout / short-window-sidebar / copy-sweep round:
+   `rustrepeater:local` =
+   `arm64-20261219b` = image `a2598a2eb45a` on the dev host; the served bundle is
+   `index-BJc8ImuV.js` + `index-CtWp_NzS.css`, sha256-identical to the local
+   `ui/dist`, and the served CSS carries the short-window sidebar rule — minified
+   to `@media (width>=761px) and (height<=800px)`, so grep for the range syntax,
+   not `max-height:800px`). Note `docker save | docker load`
    gives a different id on each host, so an id never proves a deploy landed. The
-   previous run is `rustrepeater:prev` = `arm64-20261213e` (the one-identity-per-slot +
-   dry-run-Preview round, `67d807513e29` dev / `24153024d3da` <bench-host>), with
+   previous run is `rustrepeater:prev` = `arm64-20261219a` (built the same day,
+   from the tree before this round's commit), with
+   `arm64-20261213f` (the rust-palettes round, `5e1728dffc1e` dev /
+   `24153024d3da` <bench-host>), with `arm64-20261213e` (the one-identity-per-slot +
+   dry-run-Preview round, `67d807513e29` dev), with
    `arm64-20261213d` (the slot-identity +
    Packets/Raw-log round), with `arm64-20261213c` (the generator / one-Live-screen
    round), `arm64-20261213b` (the identity-add fix: adding an entity is additive,
@@ -3389,10 +3394,13 @@ is genuinely absent there).
    it, so a rollback is one retag), and a merged change is a *running* change
   until something older replaces it — check `docker ps` before blaming a restart
   step that was skipped. The deploy was proved by the served bundle: local
-  `ui/dist/assets/index-DRg4-aWD.js` / `index-CMVPBbP6.css` are byte-identical
-  to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal), and the
-  served CSS carries the rust palette hexes; the container is `healthy` after
-  `--force-recreate`. **A deploy of an identity change is verified by the startup
+  `ui/dist/assets/index-BJc8ImuV.js` / `index-CtWp_NzS.css` are byte-identical
+  to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal); the
+  container is `healthy` after `--force-recreate`, and the startup banner read
+  the identity trio unchanged (`[mc_advertise] node 0225c4 …`, `[nodeinfo]
+  !9d211c4e …`, `mc relay ENABLED … path_hash=0225c4 (our identity)` — the keys
+  live in the named volume, so a recreate cannot move them).
+  **A deploy of an identity change is verified by the startup
   banner, not just the bundle**: `[mc_advertise] node <id> …` / `[nodeinfo]
   !<id> …` / `mc relay ENABLED … path_hash=<id> (our identity)` must read
   exactly as they did before, because that trio is what the entity ordering
