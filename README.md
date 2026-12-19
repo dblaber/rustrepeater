@@ -16,26 +16,36 @@ identity broadcasts are off until you arm them.
   <img src="assets/readme/slots.png#gh-light-mode-only" alt="The slot plan editor, light theme" width="420" />
 </p>
 
-## The radio
+## The radio and supported hosts
 
-This project is developed and tested on one board: the **MeshToad V3**, a CH341
-USB bridge with an SX1262 module on it, USB id `1a86:5512`. In the US it is sold
-as the NULLHOP MeshToad V3 by muzi works:
-<https://muzi.works/products/nullhop-meshtoad-v3>.
+This project is developed and tested on the **MeshToad V3**, a CH341 USB bridge
+with an SX1262 module on it, USB id `1a86:5512`. The
+[MtnMesh MeshToad product page](https://mtnme.sh/devices/MeshToad/) is the
+official maker’s page; in the US the board is sold by
+[Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3).
 
-Every "tested" claim in this README means that board. The driver talks to the
-bridge and the chip, so another board that puts a CH341 and an SX1262 on USB
-should work — but MeshToad V3 is the only board this project owns. An SBC SPI
-hat has a backend (`spidev`) that compiles and is selectable; it has never
-clocked a byte on real hardware.
+Every "tested" claim in this README means that board. Other **CH341 USB +
+SX1262** boards and compatible **SX1262 SPI hats** should work with the same
+drivers, but they have not all been tested here. If your board does not work,
+please open an issue in the project repository with the board and chip, USB
+VID:PID or SPI pin/control-line map, and the `rmesh` or `rspike` output. The
+`spidev` backend is implemented and selectable, but has not had a hardware
+bring-up on this bench.
+
+A **Raspberry Pi or other SBC** can use a CH341 USB adapter or a compatible SPI
+hat; a **Linux desktop or laptop** can use a CH341 USB adapter. The USB and SPI
+radio backends target Linux.
 
 [`hardware.md`](docs/hardware.md) has permissions, the pin map, and what a
 failing probe means.
 
 ## Getting started
 
-You need a Linux machine, Docker, and a MeshToad V3 (or an equivalent
-CH341 + SX1262 board) with its antenna attached. Plug the radio in, then:
+You need a Linux machine and a supported radio: a MeshToad V3, another CH341 +
+SX1262 board, or a compatible SPI SX1262 hat, with its antenna attached. Docker
+is needed for the container workflow below; SPI configuration is documented in
+[`hardware.md`](docs/hardware.md#spi-boards). For the USB container path, plug
+the adapter in, then:
 
 ```sh
 # give the adapter a stable name, then replug it
@@ -349,12 +359,13 @@ the commit it was read at — is
 | YayRF (`yaymesh-firmware`) | Arduino/ESP32 firmware for these radios. Four of its reliability behaviours are ported here behind opt-in flags: adaptive CAD detection peak, a wake-slot idle cadence, false-hit accounting, flood retries with overhear route learning |
 | yaymesh and `meshmonitor` | a MeshCore + Meshtastic client and its companion gateway: the gateway-side decrypt and decode path this daemon's MQTT uplink was cross-validated against, and the ingestion point for [`mqtt.md`](docs/mqtt.md) |
 | Ramble | yaymesh's companion chat client; the source of the relay-byte ranking rule `GET /api/nodes` uses |
-| [MeshToad V3](https://muzi.works/products/nullhop-meshtoad-v3) | the board this project is developed and tested on: the schematic in `docs/meshtoad/`, and the pin map in [`hardware.md`](docs/hardware.md) |
+| [MeshToad V3 — MtnMesh’s official product page](https://mtnme.sh/devices/MeshToad/) | the board this project is developed and tested on; in the US it is sold by [Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3). The schematic is in `docs/meshtoad/`, and the pin map in [`hardware.md`](docs/hardware.md) |
 
 YayRF, yaymesh/meshmonitor and Ramble are read from checkouts whose upstreams are
 private or unpublished, so they are named, not linked — the same rule
 [`third-party-licenses.md`](docs/third-party-licenses.md) states for them. The
-MeshToad V3 link is the board's product page, not its upstream.
+MeshToad links above are the maker’s product page and the US retailer, not the
+software project’s upstream.
 
 ## Workspace
 
@@ -385,7 +396,7 @@ otherwise put on disk (see *One spelling changes between the two repositories*).
 | `rustmesh-sx1262` | SX126x driver on a bus trait: bring-up ops, sync word, RX/TX entry, IRQ/buffer/status reads | MIT OR Apache-2.0 |
 | `rustmesh-airtime` | LoRa time-on-air and symbol-time math, the bandwidth table, per-slot duty budgets | MIT OR Apache-2.0 |
 | `rustmesh-radio` | board layer: `open_radio` (verified bring-up), `enter_rx`, `tx_frame`, backend choice + adapter selectors | MIT OR Apache-2.0 |
-| `rustmesh-spidev` | `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — **never run on hardware** | MIT OR Apache-2.0 |
+| `rustmesh-spidev` | `LoraBus` backend on `/dev/spidevX.Y` + `/dev/gpiochipN` (SBC SPI hats) — hardware bring-up not yet verified here | MIT OR Apache-2.0 |
 | `rustmesh-sim` | lab-only `LoraBus` backend: simulated chips on a shared in-process medium, so multi-radio behaviour is testable with zero hardware | MIT OR Apache-2.0 |
 | `rustmesh-meshtastic` | Meshtastic 2.x air frames: header codec, channel crypto (AES-CTR), rebroadcast verdicts | MIT OR Apache-2.0 |
 | `rustmesh-meshcore` | MeshCore air frames: framing, dedup hash, AES-128-ECB group channels + MAC, advert parse, flood loop-guard | MIT OR Apache-2.0 |
