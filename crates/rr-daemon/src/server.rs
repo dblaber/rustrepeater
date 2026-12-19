@@ -1213,7 +1213,7 @@ impl ChannelCondition {
             return format!(
                 "no floor: {}/{} GetRssiInst (opcode 0x15) reads this run were rejected as \
                      implausible (outside -125..=-20 dBm) while the chip reported RX — the \
-                     read failed, not the air; `rspike --noise` answers it on this chip",
+                     a failed read, not a level; `rspike --noise` answers it on this chip",
                 self.rejected, self.reads
             );
         }
@@ -1347,11 +1347,11 @@ impl ChannelCondition {
                 caveats: vec![
                     format!(
                         "busy_pct is the CAD busy fraction: {busy_probes} of {probes} \
-                             probes found a preamble — how often the air carried something \
+                             probes found a preamble — how often something was transmitting \
                              when we looked. A preamble is not a completed frame"
                     ),
                     format!(
-                        "occupied_ms ({occupied_ms} ms) is the airtime of frames that \
+                        "occupied_ms ({occupied_ms} ms) is the transmit time of frames that \
                              completed in RX during the {window_s}s window — its own \
                              measurement, not the probe fraction's numerator"
                     ),
@@ -1366,11 +1366,11 @@ impl ChannelCondition {
             };
         }
         let mut caveats = vec![
-            "a dwell scan hears a fraction of the air: busy_pct is a LOWER BOUND — a \
+            "a dwell scan hears only a fraction of the traffic: busy_pct is a LOWER BOUND — a \
                  frame that starts while another slot is dwelt on is never counted"
                 .to_string(),
             format!(
-                "basis is Sum heard-frame airtime / {} ms the slot was armed in RX during the \
+                "basis is Sum heard-frame transmit time / {} ms the slot was armed in RX during the \
                  {window_s}s window, not / the window itself",
                 watched
             ),

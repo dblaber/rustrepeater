@@ -342,7 +342,7 @@ export function ConfigPage() {
         <div className="table-wrap">
           <table className="data">
             <thead>
-              <tr><th>Slot</th><th>Air</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Duty</th></tr>
+              <tr><th>Slot</th><th>Armed as</th><th>Dwell</th><th>Window</th><th>Coverage</th><th>Duty</th></tr>
             </thead>
             <tbody>
               {eff.slots.map((s) => (

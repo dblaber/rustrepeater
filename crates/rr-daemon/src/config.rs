@@ -4213,7 +4213,7 @@ impl Config {
                 anyhow::ensure!(
                     !mc_slots.is_empty(),
                     "[retry] overhear stands in for MeshCore directed packets, but no slot \
-                     has protocol = \"meshcore\": there would be no air to stand in on"
+                     has protocol = \"meshcore\": there would be nothing to stand in for"
                 );
                 let hash = self.mc_relay.parsed_path_hash().is_some()
                     || (self.mc_relay.path_hash_is_auto() && self.mc_advert_armed());

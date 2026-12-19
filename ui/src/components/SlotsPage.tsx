@@ -627,7 +627,7 @@ export function SlotsPage() {
             ))}
           </div>
           {data!.starters!.some((st) => st.added?.length) ? (
-            <p className="n" style={{ marginTop: 6 }}>These plans keep the airframes your setup needs.</p>
+            <p className="n" style={{ marginTop: 6 }}>These plans keep the protocols your setup needs.</p>
           ) : null}
           {data!.starter_notes?.length ? (
             <p className="n" style={{ marginTop: 4 }}>{data!.starter_notes.join(" ")}</p>

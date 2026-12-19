@@ -218,7 +218,7 @@ function Source({ e }: { e: SnoopEntry }) {
           channel <b>{e.channel}</b>
         </span>
       ) : e.channel_hash === undefined ? null : (
-        <span className="sslot" title="the channel hash is public air — it can be named without being read">
+        <span className="sslot" title="the channel hash is public — it can be named without being read">
           channel <b>{hashHex(e.channel_hash)}</b>
         </span>
       )}

@@ -99,14 +99,20 @@ export function AirActivity() {
           trail at the right edge with the stream's own state beside it. The
           numbers are one line because they are a summary of the same frames
           the lamps are lit by — splitting them into a second full-width band
-          left the card with more rule than content. */}
+          left the card with more rule than content.
+
+          Each lamp carries its own "last" stamp inside its pill: two bare
+          `last heard` / `last sent` tokens floating in the counts row gave a
+          reader no way to tell which stamp described receiving and which
+          describing transmitting, and the lamp's word and count right beside
+          each one are the context those tokens lacked. */}
       <div className="air-row">
         <div className="air-leds">
           <span
             className={`air-led rx${lit(totals.lastRx) ? " hot" : ""}`}
             title={
               streaming
-                ? "rx-mt, rx-mc, dec-mt, dec-mc — frames heard, again on decrypt"
+                ? "rx-mt, rx-mc, dec-mt, dec-mc — frames heard; the stamp is the newest"
                 : `${link}: no frames reaching the page`
             }
           >
@@ -115,13 +121,14 @@ export function AirActivity() {
             </span>
             <span className="tag">RX</span>
             <span className="cnt">{formatNumber(totals.heard)}</span>
+            <span className="air-when">last heard {relative(totals.lastRx, now)}</span>
           </span>
 
           <span
             className={`air-led tx${lit(totals.lastTx) ? " hot" : ""}`}
             title={
               streaming
-                ? "tx, mc-adv, nodeinfo, position — the frame left this radio"
+                ? "tx, mc-adv, nodeinfo, position — frames this radio sent; the stamp is the newest"
                 : `${link}: no transmits reaching the page`
             }
           >
@@ -130,18 +137,13 @@ export function AirActivity() {
             </span>
             <span className="tag">TX</span>
             <span className="cnt">{formatNumber(totals.sent)}</span>
+            <span className="air-when">last sent {relative(totals.lastTx, now)}</span>
           </span>
         </div>
 
         <div className="air-counts" role="status" aria-live="polite" aria-atomic="false">
           <span>
             decoded <b>{formatNumber(totals.decoded)}</b>
-          </span>
-          <span className="air-when" title="the last frame this page heard">
-            last heard {relative(totals.lastRx, now)}
-          </span>
-          <span className="air-when" title="the last frame this radio put on the air">
-            last sent {relative(totals.lastTx, now)}
           </span>
           {streaming ? null : <span className="air-stale">{staleNote}</span>}
         </div>
@@ -150,7 +152,7 @@ export function AirActivity() {
           className="air-trail"
           role="img"
           title={`last ${TRAIL} frames since this page opened — solid = heard, outlined = ours`}
-          aria-label={`Air trace, newest at the right: ${
+          aria-label={`Frame trace, newest at the right: ${
             trail.filter((m) => m === "rx").length
           } heard, ${trail.filter((m) => m === "tx").length} sent, of the last ${TRAIL} frames.`}
         >
@@ -175,11 +177,11 @@ export function AirActivity() {
             TX flashes only on the <code>on air</code> receipt and an advert — a decision to repeat
             does not light it.
           </p>
-          <p>A lamp goes dark {LIT_S} s after its frame, so a quiet air reads quiet.</p>
+          <p>A lamp goes dark {LIT_S} s after its frame, so silence reads as silence.</p>
           <p>Counts are this page&rsquo;s own; the cards above are the run&rsquo;s totals.</p>
           <p>
             An unmeasured value reads &ldquo;—&rdquo;, never 0 dBm. Silence is this run&rsquo;s
-            sampling, not an empty air.
+            sampling, not a verdict.
           </p>
         </div>
       </details>

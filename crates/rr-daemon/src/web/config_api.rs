@@ -1020,7 +1020,7 @@ pub(crate) fn check(text: &str) -> Result<(Config, Vec<String>), String> {
     for line in &cov.slots {
         if line.window_ms == 0 {
             warnings.push(format!(
-                "slot {:?} dwell {} ms is shorter than the {} ms airtime of a \
+                "slot {:?} dwell {} ms is shorter than the {} ms transmit time of a \
                      {DWELL_FRAME_BYTES} B frame: it is blind whatever the switch order",
                 line.name, line.dwell_ms, line.airtime_ms
             ));

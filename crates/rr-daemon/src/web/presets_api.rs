@@ -151,7 +151,7 @@ pub(crate) fn starters_for(cfg: &crate::config::Config) -> (Vec<serde_json::Valu
                 );
             } else {
                 notes.push(format!(
-                    "{}: MeshCore air is needed, but no MeshCore preset exists",
+                    "{}: MeshCore slots are needed, but no MeshCore preset exists",
                     st["id"]
                 ));
                 continue;
@@ -161,7 +161,7 @@ pub(crate) fn starters_for(cfg: &crate::config::Config) -> (Vec<serde_json::Valu
             if let Some((a, proto)) = lookup("longfast-us") {
                 slots.push(slot_json(&a, proto, slots.len()));
                 added.push(
-                    "a Meshtastic slot is kept because [nodeinfo] is signed Meshtastic air"
+                    "a Meshtastic slot is kept because [nodeinfo] is a signed Meshtastic broadcast"
                         .to_string(),
                 );
             }
