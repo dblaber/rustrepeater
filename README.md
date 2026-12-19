@@ -307,11 +307,12 @@ publishes its own goodbye before it disconnects, so a stopped run reads as
 ## The container image
 
 The commands above build the image locally, for your architecture. CI also
-publishes `ghcr.io/dblaber/rustrepeater` — `latest` from a push to `main`,
-`v<version>` from a release tag. The image the registry carries today is amd64;
-if you would rather pull than build, `docker pull ghcr.io/dblaber/rustrepeater`.
-The container reference — the device grant, the seeds, the `arm64` build the
-bench runs, and the GPL §6 duty a published image carries — is
+publishes `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64,
+arm64 and riscv64 — `latest` from a push to `main`, `v<version>` from a release
+tag. If you would rather pull than build, `docker pull
+ghcr.io/dblaber/rustrepeater` resolves to the image for your architecture. The
+container reference — the device grant, the seeds, how each architecture is
+built, and the GPL §6 duty a published image carries — is
 [`containerization.md`](docs/containerization.md).
 
 ## Documentation
