@@ -1,14 +1,24 @@
 # rustmesh
 
-The Rust LoRa-mesh stack: drivers for an SX1262 radio on a USB or SPI bridge,
-the LoRa timing math it needs, and the Meshtastic and MeshCore air frames —
-each one usable on its own.
+A modular Rust stack for LoRa mesh applications: SX1262 radio drivers for CH341
+USB and Linux SPI, Meshtastic and MeshCore codecs, LoRa timing math, and the
+`rmesh` / `rspike` tools. Use the codecs without a radio, or drive a radio from
+your own Linux application. Each crate can be used independently.
 
-If you want the repeater, see the application repository: `rustrepeater` is the
-daemon, the web API and the dashboard, and it is GPL-3.0-or-later. Everything
-here is **MIT OR Apache-2.0** and is designed to be taken without it: a
-permissive crate cannot depend on a GPL one, and the dependency direction is
-protocols → radio → chip.
+**Supported host patterns**
+
+- **Raspberry Pi / SBC:** use a CH341 USB adapter or a compatible SX1262 SPI hat
+  through Linux `spidev` and GPIO.
+- **Desktop / laptop:** use a CH341 USB adapter on a Linux desktop or laptop,
+  either directly or in a container.
+- **No radio needed:** the protocol and airtime crates are pure Rust, and
+  `rustmesh-sim` provides a simulated radio for testing.
+
+The USB and SPI radio backends target Linux. If you want the complete repeater,
+see the application repository: `rustrepeater` is the daemon, the web API and the
+dashboard, and it is GPL-3.0-or-later. Everything here is **MIT OR Apache-2.0**
+and is designed to be taken without it: a permissive crate cannot depend on a GPL
+one, and the dependency direction is protocols → radio → chip.
 
 ```
 rustmesh-ch341    CH341 USB→SPI bridge: libusb transport, CS-bracketed stream
@@ -16,7 +26,7 @@ rustmesh-ch341    CH341 USB→SPI bridge: libusb transport, CS-bracketed stream
 rustmesh-sx1262   SX126x driver over a bus trait: bring-up ops, sync word,
                   RX/TX entry, IRQ, buffer and packet-status reads
 rustmesh-spidev   the same bus trait on /dev/spidevX.Y + /dev/gpiochipN, for
-                  SPI hats on an SBC  (never yet run on hardware)
+                  SPI hats on an SBC
 rustmesh-radio    board layer over both buses: the verified bring-up sequence,
                   RX entry, TX, backend selection, USB selectors
 rustmesh-airtime  LoRa time-on-air and symbol-time math, the bandwidth table,
@@ -53,8 +63,8 @@ rustmesh-radio = { git = "{{LIBS_URL}}", tag = "{{LIBS_TAG}}" }
 rustmesh-meshtastic = { git = "{{LIBS_URL}}", tag = "{{LIBS_TAG}}" }
 ```
 
-The crates are also published independently: `cargo add rustmesh-meshtastic`
-works once they are on crates.io.
+The crates are also published independently on crates.io:
+`cargo add rustmesh-meshtastic` works.
 
 ## Installing the two tools
 
@@ -128,21 +138,27 @@ why each step is there. `rustmesh-sim` gives you the same trait with a fake
 chip, which is how this project tests a two-radio fabric on a host with one
 adapter.
 
-## Hardware this was written against
+## Hardware and compatibility
 
-One board: a **MeshToad V3** — an SX1262 on a CH341 USB bridge — in the **US**,
-so LongFast is 906.875 MHz and the MeshCore US preset 910.525 MHz. The driver
-targets that clone specifically, including the quirks that are not in the
-datasheet: CS must toggle around every command, unaddressed register reads work
-only with exact-length clocking, the sync word lives at register `0x0740` and
-its writes are honoured, the RX gain register resets to a power-saving value on
-every standby, and a transmit issued from the RX mode is silently ignored
-because the chip accepts `SetTx` only from standby. Those behaviours are
-measured, not read, and each one is written where the code that depends on it
-lives.
+The verified reference is a **MeshToad V3** — an SX1262 radio on a CH341 USB
+bridge — in the **US**, so LongFast is 906.875 MHz and the MeshCore US preset
+910.525 MHz. The driver includes the board-specific behaviour measured here:
+CS must toggle around every command, unaddressed register reads work only with
+exact-length clocking, the sync word lives at register `0x0740` and its writes
+are honoured, the RX gain register resets to a power-saving value on every
+standby, and a transmit issued from RX mode is silently ignored because the chip
+accepts `SetTx` only from standby.
 
-Nothing here claims to have been verified on hardware it has not held:
-`rustmesh-spidev` compiles and has never run on a hat.
+The [MtnMesh MeshToad product page](https://mtnme.sh/devices/MeshToad/) is the
+official maker’s page. In the **US**, the board is sold by
+[Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3).
+
+Other **CH341 USB + SX1262** boards and compatible **SX1262 SPI hats** should
+work with the same drivers, but they have not all been tested here. The CH341
+path is the tested reference; `rustmesh-spidev` is implemented and selectable,
+but has not had a hardware bring-up on this bench. If your board does not work,
+please [open an issue]({{LIBS_URL}}/-/issues/new) with the board and chip, USB
+VID:PID or SPI pin/control-line map, and the `rspike` or `rmesh` output.
 
 ## Legal and regulatory responsibility
 
@@ -183,5 +199,5 @@ hardware facts.
 
 ## Contributing
 
-See `CONTRIBUTING.md`. The one rule that matters: a hardware claim has to be
-measured on this bench, or it does not go in.
+See `CONTRIBUTING.md`. A claim that hardware was tested must be measured on this
+bench; compatibility with other boards is described separately as untested.
