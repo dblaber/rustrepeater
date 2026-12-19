@@ -10995,11 +10995,19 @@ cr = 5
             row.usage.caveats
         );
         // And the same view the API reads is the one `/api/metrics` graphs.
+        // Read as a *window*, not as the last bucket: the sample credits a
+        // minute with the movement it **observed**, not the movement the
+        // minute saw (MetricsState::sample's own comment), so a hearing near
+        // a minute boundary lands in the earlier minute and the newest bucket
+        // is legitimately zero — the CRC-error arm of the RX path credits the
+        // condition ring but not the stats, so the observing sample can trail
+        // the hearing by a dwell. `a_hearing_lands_in_the_minute_the_sample_
+        // observed_it` in server.rs pins that semantics; this run is bounded
+        // by its poll timeouts (~13 s), so five minutes always contain it.
+        let series = view.metrics_series(5);
         assert!(
-            view.metrics_series(1)
-                .last()
-                .is_some_and(|b| b.slots.iter().any(|s| s.rx > 0)),
-            "the per-minute series did not see the hearing either"
+            series.iter().any(|b| b.slots.iter().any(|s| s.rx > 0)),
+            "the per-minute series did not see the hearing either: {series:?}"
         );
 
         stop.request();
