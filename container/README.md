@@ -17,8 +17,9 @@ sequence of commands.
 ## Install — the short version
 
 ```sh
-# 0. docker + compose plugin on the host (any arch: the image is multi-arch,
-#    amd64 + arm64 manifests verified against the registry)
+# 0. docker + compose plugin on the host. `up --build` builds the image for the
+#    host's own architecture; the image CI publishes to ghcr is a multi-arch
+#    manifest list (amd64, arm64, riscv64).
 
 # 1. name the adapter once (udev rule, §1 below)
 sudo cp container/99-rustrepeater-radio.rules /etc/udev/rules.d/

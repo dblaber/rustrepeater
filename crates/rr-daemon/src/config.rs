@@ -4445,7 +4445,7 @@ impl Config {
                 };
                 if proto != s.protocol {
                     anyhow::bail!(
-                        "slot {:?} is {} air, but the {} identity leaves on {} air — \
+                        "slot {:?} is a {} slot, but the {} identity is {} — \
                          move it to a {} slot",
                         s.name,
                         s.protocol,

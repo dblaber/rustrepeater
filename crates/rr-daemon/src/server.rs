@@ -344,8 +344,9 @@ fn direct_rule(d: &crate::neighbours::Direct) -> &'static str {
 /// companion of [`direct_rule`] on the protocol axis.
 fn airframe_rule(a: Option<crate::neighbours::Airframe>) -> &'static str {
     match a.unwrap_or_default() {
-        // The operator reads this. "Airframe" is our word for the axis, not
-        // theirs, so the unfiltered answer says "both protocols".
+        // The operator reads this. The wire value is "airframe"; the answer is
+        // written in the reader's words, so the unfiltered row says "both
+        // protocols".
         crate::neighbours::Airframe::All => "both protocols",
         crate::neighbours::Airframe::Meshtastic => "Meshtastic rows only",
         crate::neighbours::Airframe::MeshCore => "MeshCore rows only",

@@ -494,12 +494,30 @@ No BuildKit-only syntax is used (no `# syntax=` line, no heredocs, no
 on 2026-12-12 only the plain `docker build` did, because `buildx` wanted to pull a
 builder image from Docker Hub and the anonymous pull limit refused it.
 
-## Architecture: x86-64 and ARM
+## Architecture: amd64, arm64, riscv64
 
-The Dockerfile pins no platform, so a build resolves the base images for the
-host's architecture. All three bases publish **linux/arm64** manifests —
-queried from the registry's own tag API on 2026-12-06, the same check that
-verified the tags exist above:
+The image is built for three architectures and published as one multi-arch
+manifest list, so `docker pull <registry>:latest` resolves to the image for the
+reader's architecture. Each architecture is built its own way, and the shape of
+each build is the interesting part:
+
+| arch | how it is built | emulation | Dockerfile |
+| --- | --- | --- | --- |
+| amd64 | native on `ubuntu-latest` | none | `Dockerfile` |
+| arm64 | native on `ubuntu-24.04-arm` (free arm64 runner for public repos) | none | `Dockerfile` |
+| riscv64 | cross-compiled on `ubuntu-latest`; runtime stage is COPY-only | **none to build**; qemu only to *run* the smoke test | `Dockerfile.riscv64` |
+
+The first two share the plain `Dockerfile`, which pins no platform: every `FROM`
+resolves the base image for the host the build runs on, so an arm64 runner
+produces an arm64 image with no `--platform` flag and no qemu. The riscv64 build
+is the one that needs care, and it is a separate file for that reason — see
+below.
+
+### Why the plain Dockerfile is arm64-capable
+
+All three of its bases publish a **linux/arm64** manifest — queried from the
+registry's own tag API on 2026-12-06, the same check that verified the tags
+exist above:
 
 ```console
 $ curl -s https://hub.docker.com/v2/repositories/library/rust/tags/1.99.1-slim-bookworm \
@@ -524,11 +542,98 @@ $ curl -s https://hub.docker.com/v2/repositories/library/debian/tags/bookworm-sl
 ```
 
 What that establishes: the build is *schedulable* on an aarch64 host — no
-x86-only step, no `--platform` pin, and nothing in the dependency graph needs
-an x86 assembler. What it does not establish: that a container has ever run on
-either architecture. The first `docker compose up` on the ARM machine is the
-verification, and the ldd assertion in the runtime stage is the first thing it
-grades.
+x86-only step, no `--platform` pin, and nothing in the dependency graph needs an
+x86 assembler; the `ldd` assertion in the runtime stage runs per-architecture and
+grades whatever the host resolved. CI now exercises this on a real arm64 runner
+rather than leaving it as schedulability.
+
+### riscv64: a cross-compiled image, built without emulation
+
+`Dockerfile.riscv64` exists because the build host (amd64 on CI) is not the
+architecture the image runs on. It re-shapes the same three stages:
+
+- **Stages 1 and 2 are pinned `--platform=$BUILDPLATFORM`**, so npm and cargo run
+  *natively* on the build host. Stage 2 cross-compiles both binaries for
+  `riscv64gc-unknown-linux-musl`.
+- **Stage 3 is `debian:trixie-slim` pinned to `linux/riscv64` and holds no `RUN`
+  step at all** — only `COPY`. A COPY-only stage needs no emulation, so this image
+  builds on any Docker host with BuildKit and **no binfmt/qemu registered**. The
+  build was verified on the dev host (docker 29.9.3, no qemu handlers) with a bare
+  `docker build -f Dockerfile.riscv64`: it produced `arch=riscv64` with both
+  binaries confirmed `UCB RISC-V … static-pie linked, stripped`. qemu is needed
+  only to *run* the result, which is what CI's smoke step registers it for.
+
+Three facts make this work, each earned the hard way:
+
+**Why trixie and not bookworm.** Debian made riscv64 an official release
+architecture in trixie (13), and `debian:trixie-slim` publishes a riscv64
+manifest; bookworm — what the sibling Dockerfile's runtime uses — has none. The
+version skew across the three images is forced, not chosen. The base is *not*
+`scratch`, because the compose healthcheck is `CMD-SHELL rmesh ctl … status`,
+which needs `/bin/sh`; trixie-slim carries one, so the riscv64 image keeps the
+same healthcheck as the other two. (A shell also means `docker exec … sh` still
+works for debugging.)
+
+**Why the binaries are static.** The cross target has no system libusb to link
+against, so libusb1-sys (via rusb) compiles its vendored copy — the sibling
+Dockerfile documents both link paths, and this is the other one. The payoff is
+that the runtime stage installs **no packages at all**: no libusb-1.0-0, no
+libgcc-s1, no `ldd` assertion (a static binary has no dynamic loader to resolve),
+and no ca-certificates — nothing in the dependency graph makes an outbound TLS
+connection. One caveat worth knowing: hostname resolution is musl's own resolver
+(it reads `/etc/resolv.conf` and queries it directly, fine inside a container,
+but no nsswitch.conf and no TCP fallback for truncated answers).
+
+**Why zig, and why the wrapper is a rewriter.** zig is the C compiler and linker
+for the cross target: `zig cc -target riscv64-linux-musl` is a complete clang +
+bundled musl toolchain, so no distro cross-gcc package (which would be glibc-only
+anyway) is needed. Version and checksum are pinned in the Dockerfile
+(`ZIG_VERSION=0.17.1`, `ZIG_SHA256=3581863e…`) — a linker is part of the build,
+and "this image is this source" has to cover it. The wrapper
+(`cross/riscv64-linux-musl-gcc.sh`, copied to `/usr/local/bin/riscv64-linux-musl-gcc`)
+is a **rewriter, not a prepend**: cc-rs and rustc pass the Rust-style triple
+(`--target=riscv64-unknown-linux-musl`), zig's target parser rejects it
+(`UnknownOperatingSystem` — no `unknown` vendor position), and zig honours the
+**last** `--target`, so a prepended `-target riscv64-linux-musl` would be silently
+overridden by cc-rs's flag. The wrapper rewrites every `riscv64*` `--target` (in
+both `--target=X` and `--target X` forms) to zig's `riscv64-linux-musl`, and adds
+one when the invocation carries none (rustc's link step need not pass a target).
+`tools/build-bins.sh` wires it in through cargo's `CARGO_TARGET_<TRIPLE>_LINKER`
+via `RR_CROSS_LINKER`, and its cross-architecture check asserts each artifact is
+an ELF **of the machine the target implies** (`file`'s `RISC-V`), not merely an
+ELF — a cross build that silently produced a host binary would be ELF too.
+
+One BuildKit advisory is expected and **documented, not silenced**: the constant
+`FROM --platform=linux/riscv64` trips `FromPlatformFlagConstDisallowed` (a lint
+*preference* that the platform be a variable). The constant is the point — this
+Dockerfile exists to produce a riscv64 image on any host, so the platform must not
+be overridable by accident — and silencing it would need a `# syntax=` directive
+(this repo ships none, on purpose). The build exits 0.
+
+### CI: three builds, one manifest
+
+`.github/workflows/ci.yml` (GitHub mirror only — the GitLab primary has no Docker
+executor) builds the three architectures as one matrix, smoke-tests each, and then
+merges the per-architecture tags into the single tag a reader pulls:
+
+1. a `plan` job decides **once** what the ref publishes — `latest` for `main`, the
+   `v*` tag itself for a tag push, nothing for a PR or a dispatch — and that
+   decision gates every push step and the manifest job;
+2. the `image` matrix builds each architecture (amd64 and arm64 with the plain
+   `Dockerfile`, riscv64 with `Dockerfile.riscv64` + qemu for the smoke run only)
+   and pushes `<tag>-<arch>` when the plan publishes;
+3. the `image-manifest` job runs `docker buildx imagetools create` to merge the
+   three per-arch tags into `<tag>`, then reads the manifest back and fails if any
+   of `linux/amd64`, `linux/arm64`, `linux/riscv64` is missing.
+
+Building each architecture on a native or cross runner and merging afterwards is
+what keeps this fast and emulation-free — a single `buildx --platform` build would
+run every `RUN` step under qemu, minutes slower, and would need qemu for amd64 and
+arm64 as well. **What is verified and what is not:** the riscv64 image *builds*
+(verified on the dev host, and in CI on every push) and its binaries are asserted
+to be RISC-V ELFs; the CI smoke run executes them under qemu. What is **not**
+claimed is a run on real riscv64 hardware — no such board is on this bench, and
+qemu is not the same as a board.
 
 **No dependency-cache layer, on purpose.** A `cargo fetch` layer would need one
 `COPY` line per crate manifest (a glob like `COPY crates/*/Cargo.toml crates/`
@@ -1339,9 +1444,14 @@ are the same namespace to Compose, so keep profile names out of your env file.
   (`CAP_SYS_NICE` and `--sysctl kernel.sched_rt_runtime_us=-1` both want more
   privilege). On a quiet host this is invisible; on a loaded one, a missed busy
   edge is a plausible failure and this stack cannot rule it out.
-* **Single architecture.** No buildx on this host, so no manifest list is
-  built. The image is whatever arch built it; an SBC target needs an explicit
-  `--platform` and a builder that can do it.
+* **Single architecture on this host, three in CI.** The dev host builds whatever
+  arch it is (amd64 here); there is no buildx manifest built locally. The
+  multi-arch image (amd64 + arm64 + riscv64 merged into one manifest list) is
+  built and published by the GitHub workflow — see
+  [Architecture](#architecture-amd64-arm64-riscv64). The riscv64 image is built
+  without emulation and its binaries are asserted to be RISC-V ELFs, but a run on
+  real riscv64 hardware is not claimed: no such board is on this bench, and CI's
+  smoke run executes the binaries under qemu, which is not the same as a board.
 * **A `[[radios]]` fabric offsets both listeners** — `[server] port + i` and
   `[web] listen + i` — so a two-radio config in one container needs two
   published ports and two companion sockets. The compose file publishes one of

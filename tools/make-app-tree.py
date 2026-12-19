@@ -243,14 +243,20 @@ def main() -> int:
         region = subst(region, args)
         readme.write_text(replace_region(readme.read_text(), name, region))
 
-    # The Dockerfile has to know the same URL the manifest does, and the way to
-    # guarantee that is to write it there from the same flag, not to ask a human
-    # to pass a matching --build-arg on every build.
-    dk = dest / "Dockerfile"
-    for key, val in (("LIBS_URL", args.git), ("LIBS_TAG", args.tag)):
-        old, new = f"ARG {key}=\n", f"ARG {key}={val}\n"
-        assert old in dk.read_text(), f"Dockerfile lost its `ARG {key}=` line"
-        dk.write_text(dk.read_text().replace(old, new, 1))
+    # Both Dockerfiles have to know the same URL the manifest does, and the way
+    # to guarantee that is to write it there from the same flag, not to ask a
+    # human to pass a matching --build-arg on every build. `Dockerfile` builds
+    # natively for the build host; `Dockerfile.riscv64` cross-compiles for
+    # riscv64 with the same `tools/build-bins.sh`, whose `cargo install --git`
+    # branch needs these two values in the published tree exactly as the native
+    # one does. Each holds empty `ARG LIBS_URL=` / `ARG LIBS_TAG=` lines the dev
+    # tree builds without (its `cargo build -p` branch needs neither).
+    for name in ("Dockerfile", "Dockerfile.riscv64"):
+        dk = dest / name
+        for key, val in (("LIBS_URL", args.git), ("LIBS_TAG", args.tag)):
+            old, new = f"ARG {key}=\n", f"ARG {key}={val}\n"
+            assert old in dk.read_text(), f"{name} lost its `ARG {key}=` line"
+            dk.write_text(dk.read_text().replace(old, new, 1))
 
     # Both agent notes describe a tree that also contains the library crates.
     # Rather than rewrite them for the second shape, say what changed: they name

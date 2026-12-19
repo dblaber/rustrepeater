@@ -906,10 +906,10 @@ function SlotCard({
               <option
                 value={carried}
                 title={carriedKnown
-                  ? "This identity rides another airframe than this slot's protocol"
+                  ? "This identity belongs to the other protocol than this slot"
                   : "This identity was removed or renamed; pick another, or add it again on /identities"}
               >
-                {carried} — {carriedKnown ? "rides another airframe" : "no longer offered"}
+                {carried} — {carriedKnown ? "for the other protocol" : "no longer offered"}
               </option>
             ) : null}
           </select>

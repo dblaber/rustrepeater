@@ -1,0 +1,186 @@
+# rustrepeater — riscv64 container build.
+#
+#   docker build -f Dockerfile.riscv64 -t rustrepeater:riscv64 .
+#
+# The same three stages as the `Dockerfile` beside it, re-shaped for an
+# architecture the build host is not:
+#
+#   - stages 1 and 2 are pinned `--platform=$BUILDPLATFORM`, so npm and cargo
+#     run natively on the build host (amd64 on CI); stage 2 cross-compiles both
+#     binaries for `riscv64gc-unknown-linux-musl` with zig standing in for the
+#     cross toolchain.
+#   - stage 3 is `debian:trixie-slim` **pinned to linux/riscv64** and holds no
+#     RUN step at all — only COPY. A COPY-only stage needs no emulation, so
+#     this image builds on any Docker host with BuildKit (the default since
+#     Docker 23) and **no binfmt/qemu registered**. qemu is needed only to
+#     *run* the result, which is what CI's smoke step registers it for.
+#   - no `--platform` flag is required on the command line: every FROM pins its
+#     own platform, which is also why a bare `docker build -f Dockerfile.riscv64`
+#     on an amd64 host produces a correct riscv64 image instead of failing.
+#
+# Why trixie and not bookworm: Debian made riscv64 an official release
+# architecture in trixie (13), and `debian:trixie-slim` publishes a riscv64
+# manifest; bookworm — what the sibling Dockerfile's runtime uses — has none.
+# The version skew across the three images is forced, not chosen.
+#
+# Why the binaries are static (musl) rather than linked against the base's
+# libraries: the cross target has no system libusb to link against, so
+# libusb1-sys (via rusb) compiles its vendored copy — the sibling Dockerfile
+# documents both link paths, and this is the other one. The payoff is that the
+# runtime stage installs no packages at all: no libusb-1.0-0, no libgcc-s1, no
+# ldd assertion (a static binary has no dynamic loader to resolve), and no
+# ca-certificates — nothing in the dependency graph makes an outbound TLS
+# connection (the sibling Dockerfile says the same of its own copy).
+#
+# What the base still buys over `scratch`: /bin/sh. The compose healthcheck is
+# `CMD-SHELL rmesh ctl … status`, which needs a shell; trixie-slim carries one,
+# so the riscv64 image keeps the same healthcheck as the other two. (A shell
+# also means `docker exec … sh` still works for debugging.) One caveat of the
+# static-musl link worth knowing: hostname resolution is musl's own resolver —
+# it reads /etc/resolv.conf and queries it directly, which is fine inside a
+# container (Docker's embedded DNS is a plain UDP server), but it has no
+# nsswitch.conf and no TCP fallback for truncated answers.
+#
+# The two config seeds, the directories, the labels, the entrypoint: identical
+# to the sibling Dockerfile, with the differences each difference forces
+# noted at the step.
+
+# ---------------------------------------------------------------------------
+# stage 1 — the dashboard (native: the bundle is architecture-independent)
+# ---------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS ui
+
+WORKDIR /ui
+
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY ui/ ./
+RUN npm run build && test -f dist/index.html && test -d dist/assets
+
+# ---------------------------------------------------------------------------
+# stage 2 — the builder (native, cross-compiling)
+# ---------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM rust:1.99.1-slim-bookworm AS builder
+
+# Note the deliberate absence of libusb-1.0-0-dev + pkg-config: those make the
+# *sibling* Dockerfile link the system libusb dynamically. Here there is no
+# riscv64 system libusb to link, so libusb1-sys falls back to its vendored
+# static copy — which is what makes the final image package-free. curl +
+# xz-utils fetch and unpack zig; ca-certificates is what makes the https fetch
+# work on a slim base; `file` is what tools/build-bins.sh's cross check asserts
+# the artifacts with (the closing --help run cannot happen on a foreign arch).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        xz-utils \
+        ca-certificates \
+        file \
+    && rm -rf /var/lib/apt/lists/*
+
+# zig is the C compiler and linker for the cross target: `zig cc -target
+# riscv64-linux-musl` is a complete clang + bundled musl toolchain, so no
+# distro cross-gcc package (which would be glibc-only anyway) is needed. Both
+# the cc crate (libusb1-sys) and rustc reach it through the wrapper below —
+# the cc crate by the conventional tool name on PATH, rustc through
+# RR_CROSS_LINKER, which tools/build-bins.sh exports as cargo's
+# CARGO_TARGET_<TRIPLE>_LINKER. Version and checksum pinned: a linker is part
+# of the build, and "this image is this source" has to cover it.
+#
+# The wrapper is a REWRITER, not a prepend: cc-rs and rustc pass the Rust-style
+# triple (--target=riscv64-unknown-linux-musl), zig's target parser rejects it
+# ("UnknownOperatingSystem" — no "unknown" vendor position), and zig honours
+# the LAST --target, so a prepended `-target riscv64-linux-musl` is silently
+# overridden by cc-rs's flag. The wrapper rewrites every riscv64 --target (in
+# both --target=X and --target X forms) to zig's riscv64-linux-musl, and adds
+# one when the invocation carries none (rustc's link step need not pass a
+# target). Verified: compile, link, and link-without-target all produce a
+# statically linked RISC-V ELF — zig links musl statically by default, which is
+# what lets the runtime stage below install no packages at all.
+ARG ZIG_VERSION=0.17.1
+ARG ZIG_SHA256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+COPY cross/riscv64-linux-musl-gcc.sh /usr/local/bin/riscv64-linux-musl-gcc
+RUN curl -fsSL -o /tmp/zig.tar.xz \
+        "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+    && echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c - \
+    && mkdir -p /opt/zig \
+    && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 \
+    && rm /tmp/zig.tar.xz \
+    && chmod +x /usr/local/bin/riscv64-linux-musl-gcc \
+    && rustup target add riscv64gc-unknown-linux-musl
+
+WORKDIR /src
+
+# Same two build args as the sibling Dockerfile, same reason: the published
+# application tree fills them from the same values the root Cargo.toml
+# resolves the `rustmesh-*` crates from (tools/make-app-tree.py writes them),
+# and tools/build-bins.sh reads them for its `cargo install --git` branch.
+# They stay empty in the development workspace.
+ARG LIBS_URL=https://gitlab.com/dblaber/rustmesh
+ARG LIBS_TAG=v0.1.0
+ENV LIBS_URL=${LIBS_URL} LIBS_TAG=${LIBS_TAG}
+
+COPY . .
+
+# Same embedding rule as the sibling Dockerfile: build.rs copies ui/dist into
+# OUT_DIR, and a missing dist is a silent placeholder — hence the test.
+COPY --from=ui /ui/dist ./ui/dist
+
+# The cross build. RR_TARGET makes build-bins.sh pass --target to cargo, take
+# its outputs from target/<triple>/release, and swap the closing --help run
+# for an ELF assertion (this host cannot execute the artifacts). RR_CROSS_LINKER
+# is the wrapper installed above.
+RUN test -f ui/dist/index.html \
+    && BIN_DIR=/artifacts/bin \
+       RR_TARGET=riscv64gc-unknown-linux-musl \
+       RR_CROSS_LINKER=/usr/local/bin/riscv64-linux-musl-gcc \
+       ./tools/build-bins.sh
+
+# The two directories the runtime stage creates with a RUN in the sibling
+# Dockerfile. Here the runtime stage holds no RUN at all (COPY-only is what
+# keeps the build emulation-free), so they are made natively and copied over —
+# an empty-directory COPY carries the directory itself, verified.
+RUN mkdir -p /artifacts/dirs/etc/rustrepeater /artifacts/dirs/var/lib/rustrepeater
+
+# ---------------------------------------------------------------------------
+# stage 3 — runtime (riscv64, COPY-only: no RUN, so no emulation to build it)
+# ---------------------------------------------------------------------------
+# BuildKit prints one advisory here — `FromPlatformFlagConstDisallowed: FROM
+# --platform flag should not use constant value "linux/riscv64"`. It is a lint
+# *preference* (it would rather the platform be a variable), not an error, and
+# the constant is the point: this Dockerfile exists to produce a riscv64 image
+# on any host, so the platform must not be overridable by accident. Silencing
+# it would need a `# syntax=` directive (this repo ships none, on purpose — see
+# the sibling Dockerfile's header), which is not worth trading a portable,
+# emulation-free build for one line of advisory output. The build exits 0.
+FROM --platform=linux/riscv64 debian:trixie-slim AS runtime
+
+COPY --from=builder /artifacts/bin/rustrepeater /usr/local/bin/rustrepeater
+COPY --from=builder /artifacts/bin/rmesh /usr/local/bin/rmesh
+
+# The sibling Dockerfile's `RUN mkdir -p /etc/rustrepeater /var/lib/rustrepeater`
+# becomes two COPYs of the directories the builder stage made.
+COPY --from=builder /artifacts/dirs/etc/rustrepeater /etc/rustrepeater
+COPY --from=builder /artifacts/dirs/var/lib/rustrepeater /var/lib/rustrepeater
+
+# The same two config seeds as the sibling Dockerfile, for the same reason
+# (they are repo files a test loads, not heredocs). No chmod RUN follows: the
+# files arrive with the mode they have in the build context (0644), and a RUN
+# here would be the first thing in this stage that needs an interpreter.
+COPY container/config.example.toml container/config.sim.toml /usr/share/rustrepeater/
+
+# No apt-get, no ldd — see the header: the binaries are static (zig-linked
+# musl + vendored libusb), so there is nothing to install and no dynamic
+# loader to assert about. /bin/sh is present (trixie-slim), so the compose
+# healthcheck's CMD-SHELL works unchanged.
+
+EXPOSE 8080
+EXPOSE 8081
+
+LABEL org.opencontainers.image.title="rustrepeater" \
+      org.opencontainers.image.description="Linux LoRa repeater daemon (Meshtastic + MeshCore) for CH341/SX1262 radios" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.architecture="riscv64"
+
+ENTRYPOINT ["/usr/local/bin/rustrepeater"]
+CMD ["run", "/etc/rustrepeater/config.toml"]

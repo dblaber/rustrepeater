@@ -40,6 +40,7 @@ ap, not three (26, ~4 h), MeshCore `PATH`/`REQ` (29). Nothing started there; the
 | — | "I generated an identity, then Preview on Slots said `identity \"nodeinfo-1\" is not a known identity entity`" + "slot identity should be ONE at a time" (2026-12-14) | **done, browser-graded 2026-12-14** — a slot carries **one** identity entity now: `Config::validate` and the draft check refuse a second by name, the `/slots` picker is a single select (pick replaces the assignment; a legacy >1 draft shows an amber `carries 2: …` badge and collapses on the next pick). The unknown-entity refusal names the fix (`… removed or renamed; pick another for this slot, or add it again on /identities`), and a carried value the daemon no longer offers stays a **select option** (`<id> — no longer offered` / `rides another airframe`) instead of an unremovable chip — the operator's trap was a draft in `localStorage` naming a row an identities `remove` had deleted. **Preview no longer writes**: `POST /api/config/slots {"dry_run":true}` validates and answers the same document with no file, no `.bak`, no parked reload — before it, Preview POSTed the write route and moved the file, which made the sticky bar's promise false. 947 workspace tests green; CDP-graded on a sim run (pick → Preview left the file's sha256 untouched, Apply wrote and answered `Restarted Live`, stale draft recovered in one pick). See *A slot carries one identity* below |
 | — | "Publish this as two repositories, with nothing about this machine or this operator in either" (2026-12-14) | **published 2026-12-14** — `gitlab.com/dblaber/rustmesh` (MIT OR Apache-2.0, eight libraries + `rmesh`/`rspike`) and `gitlab.com/dblaber/rustrepeater` (GPL-3.0-or-later, the daemon + dashboard), both Public, both CI-green on `main`, the second one resolving the first as a git dependency pinned to tag `v0.1.0` and proven to do it **anonymously**. The first published pair was red in its own CI and that took a runner to find; the corrections are a **second commit**, because `main` on gitlab.com cannot be force-pushed by its own maintainer over SSH. Two further rounds have landed the same way since: the legal/responsibility section, and the corrected `RR_ADMIN_PASSWORD` behaviour (running the published image showed a missing credential switches the web API off rather than stopping the run). **The GitHub mirrors are green too** (2026-12-14): both repositories carry `main` on the
 mirror, `rustmesh`'s `v0.1.0` came across with it, and `.github/workflows/ci.yml` has now run and passed there on the mirrored push — the container-build job included. It took two findings to get there (host keys are a create-time field; a mirror's SSH key belongs to its row, so a re-created row needs its key re-registered on GitHub), and both are written up in `docs/publishing.md` |
+| — | "Update the CI/CD so the container image is built for arm64 and riscv64 in addition to amd64, published as a multi-arch image" (2026-12-18) | **built, publish pending** — the GitHub workflow now builds three architectures and merges them into one manifest list. amd64 and arm64 build natively (arm64 on the free `ubuntu-24.04-arm` runner, no emulation); riscv64 is cross-compiled through a new `Dockerfile.riscv64` whose builder stages run natively and whose COPY-only runtime stage needs no qemu to *build* — qemu is registered only for its smoke run. The riscv64 build is **verified on the dev host** (`arch=riscv64`, both binaries `UCB RISC-V … static-pie linked, stripped`, no binfmt registered); the arm64 and riscv64 jobs are configured but have not run on the mirror, and the login/push/manifest half has never run (the workflow has not been re-pushed since it was restructured). See *Multi-arch container image* below |
 
 Two sessions earlier in this round reported "done" without writing any files, so
 treat a subagent report as a claim until `git status` shows the file. `neighbours`
@@ -1663,3 +1664,120 @@ documentation page cannot ship an unresolvable link.
 - `rustmesh` and the whole `rustmesh-*` family are unclaimed on crates.io as of
   2026-12-14 (`meshstack` is taken). Nothing here publishes to the index: B
   consumes A as a git dependency, which is what keeps the tag the pin.
+
+## Multi-arch container image — 2026-12-18 (operator ask: arm64 + riscv64)
+
+The container image was amd64-only. The ask was to build it for arm64 and riscv64
+too and publish one multi-arch image. Four pieces landed, and the honest boundary
+is that the **build** is verified but the **publish** has not run.
+
+### The three architectures, and why each is built its own way
+
+| arch | runner | Dockerfile | emulation |
+| --- | --- | --- | --- |
+| amd64 | `ubuntu-latest` | `Dockerfile` | none |
+| arm64 | `ubuntu-24.04-arm` (free for public repos) | `Dockerfile` | none |
+| riscv64 | `ubuntu-latest` (cross) | `Dockerfile.riscv64` | none to build; qemu only to run the smoke test |
+
+The plain `Dockerfile` already needed no change for arm64: it pins no platform, all
+three bases (`node:26-bookworm-slim`, `rust:1.99.1-slim-bookworm`,
+`debian:bookworm-slim`) publish multi-arch manifests, and the `ldd` assertion in the
+runtime stage resolves per architecture. An arm64 runner therefore builds an arm64
+image with no `--platform` flag. This was confirmed by reading the Dockerfile, not
+assumed.
+
+### riscv64: cross-compiled, built without emulation
+
+`Dockerfile.riscv64` is a new file, and its shape is the whole design:
+
+- **Stages 1–2 pinned `--platform=$BUILDPLATFORM`** — npm and cargo run natively on
+  the amd64 build host; stage 2 cross-compiles both binaries for
+  `riscv64gc-unknown-linux-musl`.
+- **Stage 3 is `debian:trixie-slim` pinned to `linux/riscv64` and holds no `RUN`**
+  — only `COPY`. A COPY-only stage needs no emulation, so the image builds on any
+  Docker host with BuildKit and **no binfmt/qemu registered**. Verified on the dev
+  host (docker 29.9.3, zero qemu handlers) with a bare `docker build -f
+  Dockerfile.riscv64`: `arch=riscv64`, both binaries `UCB RISC-V … static-pie linked,
+  stripped`, seeds and directories present. qemu is needed only to *run* the result,
+  which is what CI's smoke step registers it for.
+
+Three forced choices, each documented in the file:
+
+- **trixie, not bookworm** — Debian made riscv64 official in trixie (13);
+  `debian:trixie-slim` has a riscv64 manifest, bookworm has none. The version skew
+  across the three images is forced, not chosen.
+- **not `scratch`** — the compose healthcheck is `CMD-SHELL rmesh ctl … status`,
+  which needs `/bin/sh`; trixie-slim carries one, so the riscv64 image keeps the
+  same healthcheck as the other two.
+- **static musl binaries** — the cross target has no system libusb, so libusb1-sys
+  compiles its vendored copy; the runtime stage installs no packages, runs no ldd
+  assertion, and needs no ca-certificates (nothing in the graph makes an outbound
+  TLS connection). The one caveat recorded: musl's own resolver reads
+  `/etc/resolv.conf` directly, fine in a container, but no nsswitch.conf and no TCP
+  fallback for truncated answers.
+
+### zig is the cross toolchain, and the wrapper is a rewriter
+
+`zig cc -target riscv64-linux-musl` is a complete clang + bundled musl toolchain, so
+no distro cross-gcc (glibc-only anyway) is needed. Version and checksum are pinned
+(`ZIG_VERSION=0.17.1`, `ZIG_SHA256=3581863e…`) — a linker is part of the build. The
+wrapper `cross/riscv64-linux-musl-gcc.sh` is a **rewriter, not a prepend**: cc-rs
+and rustc pass the Rust-style triple (`riscv64-unknown-linux-musl`), zig's parser
+rejects it (`UnknownOperatingSystem` — no `unknown` vendor position), and zig honours
+the **last** `--target`, so a prepended `-target riscv64-linux-musl` would be
+silently overridden. The wrapper rewrites every `riscv64*` `--target` (both
+`--target=X` and `--target X` forms) to zig's `riscv64-linux-musl`, and adds one when
+none is present (rustc's link step need not pass a target). `tools/build-bins.sh`
+wires it in via cargo's `CARGO_TARGET_<TRIPLE>_LINKER` (`RR_CROSS_LINKER`), and its
+cross check asserts each artifact is an ELF **of the machine the target implies**
+(`file`'s `RISC-V`), not merely an ELF — a cross build that silently produced a host
+binary would be ELF too. A piped test once masked zig's exit code and produced a
+false pass; the real exit codes are what the rebuild log carries.
+
+One BuildKit advisory is expected and **documented, not silenced**: the constant
+`FROM --platform=linux/riscv64` trips `FromPlatformFlagConstDisallowed` (a lint
+*preference*, not an error). The constant is the point — this Dockerfile exists to
+produce a riscv64 image on any host, so the platform must not be overridable by
+accident — and silencing it would need a `# syntax=` directive (this repo ships none,
+on purpose). The build exits 0.
+
+### The generator bakes both Dockerfiles
+
+`tools/make-app-tree.py`'s ARG-baking loop now covers **both** `Dockerfile` and
+`Dockerfile.riscv64` (it asserts per file), because the published tree takes
+`build-bins.sh`'s `cargo install --git` branch and both images must resolve the
+library from the published tag. `cross/` is git-tracked (mode 755) so the generator
+copies it — it copies tracked files only. Dry-run verified: both Dockerfiles land
+with baked `ARG LIBS_URL=`/`ARG LIBS_TAG=`, `cross/` and the workflow land, and the
+workflow's `APP_REGISTRY`/`REGISTRY_HOST` tokens resolve to
+`ghcr.io/dblaber/rustrepeater`/`ghcr.io`.
+
+### The workflow: plan → image matrix → manifest
+
+`.github/workflows/ci.yml` (GitHub mirror only) was restructured from a single
+`image` job into four: a `plan` job decides **once** what the ref publishes (the
+single source of truth — `latest` for `main`, the `v*` tag for a tag push, nothing
+for a PR/dispatch, and the empty output gates every push and the manifest job); the
+`image` matrix builds each architecture and pushes `<tag>-<arch>` when the plan
+publishes; the `image-manifest` job runs `docker buildx imagetools create` to merge
+the three per-arch tags into `<tag>`, then reads the manifest back and fails if any
+of `linux/amd64`, `linux/arm64`, `linux/riscv64` is missing. `imagetools create` is
+registry metadata, so it runs no image and needs no qemu. Building natively/cross and
+merging afterwards is what keeps this fast and emulation-free — a single
+`buildx --platform` build would run every `RUN` under qemu, minutes slower, and would
+need qemu for amd64 and arm64 as well. `packages: write` is scoped to the two pushing
+jobs only. GitLab CI is untouched (no Docker executor).
+
+### Graded, and what is still not proven
+
+Verified: the riscv64 image builds on the dev host end to end (both `build-bins.sh`
+branches — workspace `cargo build` and published-tree `cargo install --git` — produce
+static-pie RISC-V ELFs); the generator dry-run lands every new file with baked args;
+the workflow YAML parses and the generated workflow parses. **Not proven**: the
+arm64 and riscv64 jobs have not run on the mirror (the workflow has not been
+re-pushed since it was restructured), and the login/push/manifest half has never run
+— the first time the multi-arch image actually lands in the registry is after this is
+pushed, and a green job then says the push was attempted, not that the image is
+there. A run on **real riscv64 hardware** is not claimed at all: no such board is on
+this bench, and CI's smoke run executes the binaries under qemu, which is not the
+same as a board.

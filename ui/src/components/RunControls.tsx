@@ -251,7 +251,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
           className="btn sm run-btn"
           disabled={busy !== null || pending !== null}
           onClick={() => void stopScan()}
-          title="Close the scan window now: the loop stops cooperatively and relaying comes back"
+          title="Close the scan window now: the scan stops and relaying comes back"
         >
           {pending || busy === "scan" ? <Loader2 size={13} className="spin" /> : <CircleOff size={13} />}
           {pending || busy === "scan" ? "Stopping scan…" : "Stop scan now"}
@@ -264,7 +264,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
           onClick={() => void switchMode(toRelay ? "run" : "monitor")}
           title={
             toRelay
-              ? "Restart into a relay run: the loop stops cooperatively and re-execs as `run`"
+              ? "Restart into a relay run: the daemon reloads and starts relaying"
               : "Restart into a monitor run: monitor only, every transmit refused"
           }
         >
@@ -331,7 +331,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
               className="btn sm ghost run-btn"
               onClick={() => setRestartArmed(true)}
               disabled={busy !== null || pending !== null}
-              title="Re-read the config: cooperative exit, then re-exec"
+              title="Re-read the config file and restart the daemon"
             >
               <RefreshCw size={13} />
               Restart daemon…
