@@ -169,7 +169,7 @@ function AirHalf({
       </div>
 
       {!side ? (
-        <p className="muted-note">file only — no node id or timer yet.</p>
+        <p className="muted-note">saved only — no node id or timer yet.</p>
       ) : enabled && !armed ? (
         <p className="muted-note">{notArmedReason(monitor, fabric)}</p>
       ) : null}

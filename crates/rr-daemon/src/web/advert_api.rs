@@ -1055,7 +1055,7 @@ fn rewrite(base: &str, target: Target, edits: &[Edit]) -> Result<String, Refusal
             }
             _ => {
                 return Err(Refusal::File(format!(
-                    "[{table}] is not a table in this file: edit the file or use POST \
+                    "[{table}] is not a table in the config: edit the config or use POST \
                          /api/config/apply"
                 )))
             }

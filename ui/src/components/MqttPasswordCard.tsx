@@ -135,7 +135,7 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
 
       <div className="pw-body">
         <p className="n">
-          {pwEnv ? `from env ${pwEnv}` : pwStated ? "stored in the file" : "none stored"}
+          {pwEnv ? `from env ${pwEnv}` : pwStated ? "stored in the config" : "none stored"}
         </p>
 
         <form

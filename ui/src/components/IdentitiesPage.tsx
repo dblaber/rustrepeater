@@ -558,7 +558,7 @@ function IdentityCard({ entity, reload }: { entity: IdentityEntity; reload: () =
       ) : null}
       {nameProblem ? <p className="muted-note">{nameProblem}.</p> : null}
       {dirty && nothingToSend && !nameProblem ? (
-        <p className="muted-note">Nothing to write — the file keeps its value.</p>
+        <p className="muted-note">No changes — the saved value stays.</p>
       ) : null}
       <div className="idp-actions">
         <ToggleButton enabled={entity.enabled} busy={busy} onClick={toggle} />

@@ -164,9 +164,9 @@ pub fn set_admin_hash(text: &str, hash: &str) -> Result<String> {
         table.remove("admin_password");
     } else if doc.as_table().contains_key("web") {
         anyhow::bail!(
-            "[web] is not a table in this file (a `[[web]]` array of tables, or an inline \
-             `web = {{ … }}`, is not one): put admin_password_hash in the single [web] table \
-             by hand"
+            "[web] is not a table in the config you passed (a `[[web]]` array of tables, \
+             or an inline `web = {{ … }}`, is not one): put admin_password_hash in the \
+             single [web] table by hand"
         );
     } else {
         let mut table = new_table();

@@ -588,7 +588,7 @@ export function SlotsPage() {
             ))}
           </div>
           {data!.starters!.some((st) => st.added?.length) ? (
-            <p className="n" style={{ marginTop: 6 }}>These plans keep what this file needs.</p>
+            <p className="n" style={{ marginTop: 6 }}>These plans keep the airframes your setup needs.</p>
           ) : null}
           {data!.starter_notes?.length ? (
             <p className="n" style={{ marginTop: 4 }}>{data!.starter_notes.join(" ")}</p>
@@ -742,7 +742,7 @@ export function SlotsPage() {
         <button type="button" className="btn" onClick={() => void runPreview()} disabled={!rewritable || busy !== null}>
           <ShieldCheck size={14} /> {busy === "preview" ? "Previewing…" : "Preview changes"}
         </button>
-        <button type="button" className="btn primary" onClick={() => void runApply()} disabled={!applyEnabled} title={rewritable ? "write the plan to the config file" : "this run has no config file to write"}>
+        <button type="button" className="btn primary" onClick={() => void runApply()} disabled={!applyEnabled} title={rewritable ? "write the plan to the config file" : "this run was not started from a config file, so there is nothing to save"}>
           <Save size={14} /> {busy === "apply" ? "Applying…" : "Apply"}
         </button>
       </div>

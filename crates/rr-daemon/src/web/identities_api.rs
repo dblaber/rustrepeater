@@ -338,7 +338,7 @@ pub async fn post_identities(State(api): State<Arc<Api>>, body: axum::body::Byte
         if !found {
             return error(
                 StatusCode::CONFLICT,
-                format!("no identity with id {id:?} in this file"),
+                format!("no identity with id {id:?} exists"),
             );
         }
         if action == "remove" {

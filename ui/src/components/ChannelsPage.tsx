@@ -881,7 +881,7 @@ function AddPanel({
             <div className="notice warn">
               <AlertTriangle size={16} />
               <span>
-                <b>Meshtastic holds one <span className="mono">[channel]</span></b> — this file names{" "}
+                <b>Meshtastic holds one <span className="mono">[channel]</span></b> — the config names{" "}
                 <span className="mono">{mtRow.name}</span>; a new name would be a rename in disguise,
                 so use that row's actions below.
               </span>

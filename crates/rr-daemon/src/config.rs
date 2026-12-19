@@ -3789,7 +3789,7 @@ fn upgrade_hint(e: &toml::de::Error) -> Option<String> {
             "note: `[web] token` and `[web] token_env` are gone — the daemon has one \
              credential now, the admin password. Delete that line and set \
              `[web] admin_password_hash` \
-             (`rustrepeater passwd <this file>`), or start with `[web] admin_password_env = \
+             (`rustrepeater passwd <config.toml>`), or start with `[web] admin_password_env = \
              \"RR_ADMIN_PASSWORD\"` and export it."
                 .to_string(),
         );
@@ -3814,7 +3814,7 @@ fn tighten_secret_file_mode(path: &std::path::Path) {
     if mode & !0o600 == 0 {
         return;
     }
-    let hint = "run `rustrepeater passwd <this file>` to store an Argon2id hash instead";
+    let hint = "run `rustrepeater passwd <config.toml>` to store an Argon2id hash instead";
     let mut perms = md.permissions();
     perms.set_mode(0o600);
     match std::fs::set_permissions(path, perms) {
