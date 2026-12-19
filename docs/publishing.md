@@ -273,6 +273,22 @@ re-syncs a `main` the last run already published. A version *bump* remains a
 separate, deliberate act (see *Releasing*): the timer moves `v0.1.0` only to
 follow the library tree, it never picks a new number.
 
+**A moved tag is the one ref the GitHub mirror cannot carry on its own**, and
+2026-12-19 is the email that proved it: the mirror is a push mirror with
+*keep divergent refs* on (by design — it must never answer a non-fast-forward
+with a force-push), so once `v0.1.0` existed on GitHub at an older commit, the
+mirror's push of the moved tag was rejected there on every update, while the
+branch itself mirrored fine. Two things keep this from recurring. The script
+moves the tag **lightweight**, so primary and mirror can hold the exact same
+ref — annotated tag objects created at different times never match, because
+each carries its own timestamp. And after a move the script aligns the mirror's
+tag ref through the GitHub API (`gh api -X PATCH …/git/refs/tags/<tag>`, after
+waiting for the mirror to carry `main`, which takes seconds): best effort, so a
+failed alignment is a loud note rather than a failed sync. The structural
+alternative is one checkbox — the mirror row's *keep divergent refs*, off —
+which lets the mirror force-update the tag itself; with it on, the API
+alignment above is what stands in for it.
+
 ## Checking a generated tree before you push it
 
 The generators substitute URLs into prose, and prose is where a wrong URL survives
