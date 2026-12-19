@@ -66,13 +66,13 @@ export function MoreSheet({
 
   return (
     <div className="sheet-gate" role="presentation">
-      <button type="button" className="sheet-scrim" aria-label="Close the menu" onClick={onClose} tabIndex={-1} />
+      <button type="button" className="sheet-scrim" aria-label="Close the More sheet" onClick={onClose} tabIndex={-1} />
       <div className="sheet" role="dialog" aria-modal="true" aria-label="All sections">
         <div className="sheet-grab" aria-hidden="true" />
         <div className="sheet-head">
           <div>
-            <b>Menu</b>
-            <span className="sheet-sub">Every section, and the run</span>
+            <b>More</b>
+            <span className="sheet-sub">Every section and run control</span>
           </div>
           <button ref={closeRef} type="button" className="btn icon-only ghost sheet-x" aria-label="Close" onClick={onClose}>
             <X size={17} />

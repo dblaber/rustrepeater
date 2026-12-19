@@ -79,7 +79,12 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
   const slice = file?.[air];
   const pwStated = slice?.password?.set === true;
   const pwEnvRaw = slice?.password_env;
-  const pwEnv = typeof pwEnvRaw === "string" ? pwEnvRaw : null;
+  const pwEnv = typeof pwEnvRaw === "string" && pwEnvRaw.length > 0 ? pwEnvRaw : null;
+  const inheritsShared =
+    !pwStated &&
+    !pwEnv &&
+    (file?.password?.set === true ||
+      (typeof file?.password_env === "string" && file.password_env.length > 0));
   const mismatch = confirm.length > 0 && confirm !== next;
   const ready = next.length > 0 && next === confirm;
 
@@ -104,7 +109,7 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
     } catch (e) {
       setOutcome({
         kind: "err",
-        title: "Not written",
+        title: "Not saved",
         line: e instanceof ApiError ? e.message : (e as Error).message,
       });
     } finally {
@@ -115,7 +120,15 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
   // The title follows the slice's own `password` line — a file that names a
   // variable this daemon never saw holds nothing, so its verb is *set*. The badge
   // is the other half: where a credential would come from.
-  const badge = pwEnv ? (pwStated ? "env + file" : "env var") : pwStated ? "password set" : "no password";
+  const badge = pwEnv
+    ? pwStated
+      ? "environment variable + file"
+      : "environment variable"
+    : pwStated
+      ? "password in file"
+      : inheritsShared
+        ? "inherits shared credential"
+        : "no password";
   /** The key this card writes, for the two lines that name it. */
   const keyPath = `[mqtt.${air}] password`;
 
@@ -135,7 +148,13 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
 
       <div className="pw-body">
         <p className="n">
-          {pwEnv ? `from env ${pwEnv}` : pwStated ? "stored in the config" : "none stored"}
+          {pwEnv
+            ? `from environment variable ${pwEnv}`
+            : pwStated
+              ? "stored in the configuration file"
+              : inheritsShared
+                ? "inherits the shared broker credential"
+                : "no password stored"}
         </p>
 
         <form
@@ -155,13 +174,13 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
               autoComplete="new-password"
               value={next}
               onChange={(e) => setNext(e.target.value)}
-              placeholder={pwStated ? "type to replace" : "store one here"}
+              placeholder={pwStated ? "enter a new password" : "enter a broker password"}
               required
             />
           </label>
 
           <label className="pw-field">
-            <span>Repeat it</span>
+            <span>Repeat password</span>
             <input
               className="input"
               type={show ? "text" : "password"}
@@ -185,7 +204,7 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
           </div>
         </form>
 
-        {mismatch ? <p className="n pw-hint">The two do not match yet.</p> : null}
+        {mismatch ? <p className="n pw-hint">The passwords do not match.</p> : null}
 
         {pwStated && !askClear ? (
           <button
@@ -195,13 +214,13 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
             onClick={() => setAskClear(true)}
           >
             <RotateCcw size={13} />
-            Remove the stored password
+            Remove the password from this configuration
           </button>
         ) : null}
         {askClear ? (
           <div className="notice warn" role="status">
             <span>
-              Removes <code>{keyPath}</code>.{" "}
+              Remove <code>{keyPath}</code> from the saved configuration.{" "}
               <button
                 type="button"
                 className="btn sm ghost"
@@ -221,7 +240,7 @@ export function MqttPasswordCard({ air, file, onWritten }: MqttPasswordCardProps
 
         {open ? (
           <p className="n pw-where">
-            Writes <code>{keyPath}</code> — the bus reads it at startup.
+            Saves <code>{keyPath}</code> — MQTT publishing reads it at startup.
           </p>
         ) : null}
       </div>

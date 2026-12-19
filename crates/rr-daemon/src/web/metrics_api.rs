@@ -113,18 +113,10 @@ pub async fn metrics(State(api): State<Arc<Api>>, Query(q): Query<MetricsQ>) -> 
         "condition": {
             "oldest_epoch": api.shared.condition_oldest_epoch(),
             "caveats": [
-                "noise_dbm, median_gap_ms and busy_pct come from the rings GET \
-                     /api/noise reads, ~15 minutes back: a null is the daemon not knowing, \
-                     not a 0 dBm floor",
-                "busy_pct is a LOWER BOUND under \"dwell\" — a frame that starts \
-                     during another slot's dwell is never counted. Under \"cad\" it is the \
-                     probe hit rate",
-                "noise_dbm is a median of GetRssiInst reads taken in RX with no frame \
-                     pending; a clone that never answers opcode 0x15 has no such reads, so \
-                     no column",
-                "cad_false_hits, cad_false_pre and cad_late are minute sums, never \
-                     gauges, and null when the minute holds none; cad_late is a CAD command \
-                     that never confirmed, so it joins no denominator"
+                "noise_dbm, median_gap_ms and busy_pct come from the shorter history GET /api/noise reads (about 15 minutes): null means the daemon has not measured that minute, not a 0 dBm floor",
+                "busy_pct is a LOWER BOUND with dwell because a frame that starts during another slot's receive window is not counted. With cad, it is the probe hit rate",
+                "noise_dbm is a median of GetRssiInst reads taken in RX with no frame pending. If those reads fail or are rejected, no noise-floor column is shown",
+                "cad_false_hits, cad_false_pre and cad_late are per-minute sums, not gauges, and are null when the minute has no CAD observations; cad_late counts CAD commands that did not confirm, so they are excluded from both percentage denominators"
             ],
         },
         "totals": stats,

@@ -632,7 +632,7 @@ fn finish(api: &Api, target: Target, action: Action, got: Answer<'_>) -> Respons
         if changed {
             note_after_write(api, target, action)
         } else {
-            "the file already said this".to_string()
+            "The saved configuration already matches.".to_string()
         },
     );
     let (written, backup) = match report {
@@ -2049,7 +2049,11 @@ cr = 5
         assert_eq!(d["changed"], json!(false), "{d}");
         assert_eq!(d["written"], Value::Null, "{d}");
         assert_eq!(d["restarting"], json!(false), "{d}");
-        assert_eq!(d["note"], json!("the file already said this"), "{d}");
+        assert_eq!(
+            d["note"],
+            json!("The saved configuration already matches."),
+            "{d}"
+        );
         assert_eq!(run.text(), before, "untouched");
         assert_eq!(api.shared.take_restart(), None, "a no-op never reloads");
     }

@@ -702,8 +702,7 @@ fn enter_lost(link: &mut LinkState, shared: Option<&server::Shared>, why: &str) 
             last_error: Some(why.to_string()),
             reconnect_attempts: 0,
             note: Some(format!(
-                "the scan loop has stopped touching the chip; the adapter is reopened \
-                 every {} s",
+                "The radio connection was lost; rustrepeater will reopen the adapter every {} s",
                 RECONNECT_RETRY.as_secs()
             )),
         });

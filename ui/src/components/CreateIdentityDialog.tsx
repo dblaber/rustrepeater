@@ -147,7 +147,7 @@ export function CreateIdentityDialog({
             <p className="n">
               {isMc
                 ? "The name peers see on this radio's adverts."
-                : "The node number this key gives the radio — relays are attributed to it."}
+                : "The names peers see in Meshtastic nodeinfo broadcasts; the key determines the node number used for relay attribution."}
             </p>
           </div>
           <button
@@ -188,7 +188,7 @@ export function CreateIdentityDialog({
                 autoComplete="off"
                 spellCheck={false}
                 maxLength={ADVERT_NAME_MAX * 4}
-                placeholder="the name peers will see"
+                placeholder="the name peers see in adverts"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
@@ -203,7 +203,7 @@ export function CreateIdentityDialog({
                   autoComplete="off"
                   spellCheck={false}
                   maxLength={LONG_NAME_MAX * 4}
-                  placeholder="defaults to the device name"
+                  placeholder="defaults to [device] name"
                   value={longName}
                   onChange={(e) => setLongName(e.target.value)}
                 />
@@ -216,7 +216,7 @@ export function CreateIdentityDialog({
                   autoComplete="off"
                   spellCheck={false}
                   maxLength={SHORT_NAME_MAX * 4}
-                  placeholder="first four bytes of the long name"
+                  placeholder="first four bytes of the long name (up to 4 bytes)"
                   value={shortName}
                   onChange={(e) => setShortName(e.target.value)}
                 />

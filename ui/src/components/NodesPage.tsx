@@ -11,7 +11,7 @@ import {
   type RelayView,
 } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { clock, formatNumber, latLon, relative, rssiDba, snrDba } from "../format";
+import { clock, formatNumber, latLon, protocolLabel, relative, rssiDba, snrDba } from "../format";
 import { useNow } from "../hooks/useNow";
 import { PacketViewerDialog, type ViewerTarget } from "./PacketViewerDialog";
 import { PageTitle } from "./PageTitle";
@@ -55,7 +55,7 @@ const NODE_LIMIT = 500;
  *  applies it (`?protocol=`) and answers `airframe_rule` with the sentence it
  *  used, so the page never filters rows itself. */
 const AIRFRAMES: Array<{ key: AirframeRule; label: string }> = [
-  { key: "all", label: "Both" },
+  { key: "all", label: "Both protocols" },
   { key: "meshtastic", label: "Meshtastic" },
   { key: "meshcore", label: "MeshCore" },
 ];
@@ -71,8 +71,7 @@ const PROTO_MT = "meshtastic";
 /** The protocol's own word for the addressing an unnamed id came from. */
 const addrWord = (proto: string): string => (proto === PROTO_MC ? "node id" : "node number");
 
-const protoWord = (proto: string): string =>
-  proto === PROTO_MC ? "MeshCore" : proto === PROTO_MT ? "Meshtastic" : proto;
+const protoWord = protocolLabel;
 
 /**
  * How the daemon says it knows this name, in words that name the frame the claim
@@ -91,7 +90,7 @@ function nameSourceText(source: string | null | undefined, node: string | undefi
     case "meshcoreadvert":
       return `Named by a MeshCore advert${who} — a signature we did not check.`;
     case "":
-      return "No packet we have decoded has named this id.";
+      return "No decoded packet has reported a name for this node ID.";
     default:
       return `The daemon named the source of this name “${source}”.`;
   }
@@ -165,14 +164,14 @@ const hwModelText = (model: number | null | undefined): string => {
  * node was last heard with no relay in front of it.
  */
 const DIRECT_VS_EVER =
-  "“Direct” is the daemon’s call on the last frame only — “last heard directly” is the separate fact of the last zero-relay hear.";
+  "Direct describes the last packet; last heard directly describes the most recent packet with no relay.";
 
 /**
  * What the relay table is, and what it is not. A byte matching the end of a node
  * id is a claim about a header field, not a proof of who forwarded what.
  */
 const RELAY_NOTE =
-  "Who repeats in front of this antenna — not a route: a byte match says a flood path carried the frame, not who forwarded it.";
+  "Who repeats in front of this antenna — not a route: a relay byte says a packet passed through that relay, not who forwarded it.";
 
 /* ------------------------------------------------------------------ formatting --- */
 
@@ -250,12 +249,12 @@ export const RULES: Array<{ key: DirectRule; label: string; blurb: string }> = [
     // what the picker offers and what the subtitle reports are the same words.
     key: "direct",
     label: "Direct now",
-    blurb: "the last frame from each node reached this antenna with no relay in front of it",
+    blurb: "the last packet from each node was heard directly, with no relay",
   },
   {
     key: "ever",
     label: "Ever direct",
-    blurb: "each node has been heard at zero relays at some point this run",
+    blurb: "each node has been heard with no relay at least once this run",
   },
 ];
 
@@ -289,10 +288,10 @@ function directVerdict(n: NodeInfo): {
 } {
   if (typeof n.direct !== "boolean") {
     return {
-      word: "not answered",
+      word: "unknown",
       tone: "unknown",
       mark: "—",
-      title: "This daemon did not answer `direct` — nothing is known.",
+      title: "The daemon did not report a direct verdict.",
     };
   }
   if (n.hops === null || n.hops === undefined) {
@@ -300,7 +299,7 @@ function directVerdict(n: NodeInfo): {
       word: "unknown",
       tone: "unknown",
       mark: "?",
-      title: "No frame from this node carried a readable hop count — no verdict.",
+      title: "No packet from this node carried a readable hop count — no verdict.",
     };
   }
   return n.direct
@@ -308,13 +307,13 @@ function directVerdict(n: NodeInfo): {
         word: "direct",
         tone: "direct",
         mark: "●",
-        title: "The last frame arrived with no relay in front of it.",
+        title: "The last packet was heard directly, with no relay.",
       }
     : {
         word: "relayed",
         tone: "relayed",
         mark: "◇",
-        title: "The last frame arrived as somebody else’s copy.",
+        title: "The last packet arrived as somebody else’s copy.",
       };
 }
 
@@ -394,10 +393,10 @@ function viewerFor(n: NodeInfo, which: "name" | "last"): ViewerTarget | null {
     seq: ref.seq,
     label:
       `event #${ref.seq} · ${clock(ref.ts)} · ${protoWord(ref.protocol)} ${ref.kind} on slot ${ref.slot} · ` +
-      `node ${n.node}${n.name ? ` (named “${n.name}”)` : " (unnamed)"} · ` +
+      `node ${n.node}${n.name ? ` (named “${n.name}”)` : " (no reported name)"} · ` +
       (which === "name"
-        ? "the frame this node’s name arrived in"
-        : "the last frame heard from this node") +
+        ? "the packet this node’s name arrived in"
+        : "the last packet heard from this node") +
       (ref.decoded ? "" : " · not decrypted"),
   };
 }
@@ -632,28 +631,28 @@ export function NodesPage() {
                   className="badge teal mono"
                   title="Rows this answer carries · total is what the rule matched"
                 >
-                  {count(d.count)} of {count(d.total)} nodes, rule {shownRule.key}
+                  {count(d.count)} of {count(d.total)} nodes, filter {shownRule.label}
                 </span>
                 {d.by_airframe ? (
                   <span
                     className="badge dim mono"
                     title="Whole table by protocol — not filtered by the dropdowns"
                   >
-                    table {formatNumber(d.by_airframe.meshtastic)} MT · {formatNumber(d.by_airframe.meshcore)} MC
+                    table {formatNumber(d.by_airframe.meshtastic)} Meshtastic · {formatNumber(d.by_airframe.meshcore)} MeshCore
                   </span>
                 ) : null}
                 <span
                   className="badge dim mono"
                   title="Whole neighbour table this run has built"
                 >
-                  {count(d.known)} known
+                  {count(d.known)} nodes known
                 </span>
-                <span className="badge dim mono">{formatNumber(directCount)} rows direct</span>
-                <span className="badge dim mono">{formatNumber(relayedCount)} rows relayed</span>
+                <span className="badge dim mono">{formatNumber(directCount)} nodes direct</span>
+                <span className="badge dim mono">{formatNumber(relayedCount)} nodes relayed</span>
                 {unknownCount > 0 ? (
-                  <span className="badge dim mono">{formatNumber(unknownCount)} rows no hop count</span>
+                  <span className="badge dim mono">{formatNumber(unknownCount)} nodes with unknown hop count</span>
                 ) : null}
-                <span className="badge dim mono">{formatNumber(namedCount)} rows named</span>
+                <span className="badge dim mono">{formatNumber(namedCount)} nodes with a reported name</span>
                 <span className="badge dim mono">
                   {formatNumber(relays.length)} relay {relays.length === 1 ? "byte" : "bytes"}
                 </span>
@@ -669,7 +668,7 @@ export function NodesPage() {
           {airframe !== "all" ? (
             <>
               {" · "}
-              <b>{d?.airframe_rule ?? (airframe === "meshtastic" ? "Meshtastic rows only" : "MeshCore rows only")}</b>
+              <b>{d?.airframe_rule ?? (airframe === "meshtastic" ? "Meshtastic nodes only" : "MeshCore nodes only")}</b>
             </>
           ) : null}
           — both filters are the daemon&rsquo;s; these rows are its answer.
@@ -700,10 +699,9 @@ export function NodesPage() {
           <summary>How to read these rows</summary>
           <div className="page-help-body">
             <p>
-              <b>Direct</b> is the daemon&rsquo;s verdict on a node&rsquo;s <em>last</em> frame — a
-              Meshtastic header whose <em>hop_limit</em> never moved from <em>hop_start</em>, or a
-              MeshCore advert with an empty flood path. Every other row is a repeater&rsquo;s copy,
-              so its RSSI describes the repeater.
+              <b>Direct</b> describes a node&rsquo;s <em>last</em> packet — a Meshtastic header whose
+              <em>hop_limit</em> never moved from <em>hop_start</em>, or a MeshCore advert with an empty relay
+              path. Every other row is a repeater&rsquo;s copy, so its RSSI describes the repeater.
             </p>
             <p>{DIRECT_VS_EVER}</p>
             <p>
@@ -735,7 +733,7 @@ export function NodesPage() {
               <tr>
                 <th>Node</th>
                 <th>Protocol</th>
-                <th>Last frame heard as</th>
+                <th>Last packet heard as</th>
                 <th>Relays</th>
                 <th>Heard</th>
                 <th>RSSI / SNR</th>
@@ -941,7 +939,7 @@ function RelayRow({ r, now }: { r: RelayView; now: number }) {
         <span className="nd-sub">last {relative(r.last_seen, now)}</span>
       </td>
       <td className="mono">
-        {positions.length ? positions.join(" ") : "no position answered"}
+        {positions.length ? positions.join(" ") : "no relay position reported"}
         <span className="nd-sub">{positionsNote(r.protocol)}</span>
       </td>
       <td className="mono">
@@ -956,12 +954,12 @@ function RelayRow({ r, now }: { r: RelayView; now: number }) {
             {named.map((c) => (
               <div className="nd-cand" key={c.id}>
                 <span className="nd-cand-name">
-                  {c.name ?? "a node this daemon has never named"}
+                  {c.name ?? "a node with no reported name"}
                   {c.short_name ? <span className="nd-short mono"> {c.short_name}</span> : null}
                 </span>
                 <span className="nd-sub">
                   <span className="mono">{c.id}</span> · {protoWord(c.protocol)} · matched the{" "}
-                  {matchedText(c.matched)} · {hopsText(c.hops)} on its last frame · last{" "}
+                  {matchedText(c.matched)} · {hopsText(c.hops)} on its last packet · last{" "}
                   {relative(c.last_seen, now)} · rssi {level(c.rssi, rssiDba)} · best SNR{" "}
                   {level(c.snr4, snrDba)}
                   {c.infrastructure ? " · said it is infrastructure" : ""}
@@ -1034,7 +1032,7 @@ function NodeDetailDialog({
       <div className="card nd-card">
         <header className="nd-card-head">
           <div>
-            <h2>{n.name ?? "A node with no name"}</h2>
+            <h2>{n.name ?? "A node with no reported name"}</h2>
             <p className="n">
               <span className="mono">{n.id}</span> · {protoWord(n.proto)}
               {n.kind ? ` · ${n.kind}` : ""} · the daemon’s {addrWord(n.proto)}{" "}
@@ -1058,7 +1056,7 @@ function NodeDetailDialog({
             lines={[
               n.name
                 ? `named “${n.name}”${n.short_name ? ` (${n.short_name})` : ""}`
-                : `no name has reached us — the ${addrWord(n.proto)} is all this id has`,
+                : `no reported name — the ${addrWord(n.proto)} is all this node ID has`,
               nameSourceText(n.name_source, n.node),
               hwModelText(n.hw_model),
               mtRoleText(n.mt_role),
@@ -1079,18 +1077,18 @@ function NodeDetailDialog({
           <Fact
             label="Hearings"
             lines={[
-              `heard ${count(n.heard)} frames in total`,
+              `heard ${count(n.heard)} packets in total`,
               `${count(n.direct_heard)} of them at zero relays`,
               `${count(n.relayed_heard)} carried by at least one relay`,
               `${count(n.hops_unknown_heard)} with no hop count we could read`,
-              `last frame read ${verdict.word}${
+              `last packet read ${verdict.word}${
                 n.hops === null || n.hops === undefined
                   ? ""
                   : ` · ${n.hops} relay${n.hops === 1 ? "" : "s"} in front of it`
               }`,
               via.length
-                ? `relay bytes its frames have carried, in the order first seen: ${via.map(byteHex).join(" ")}`
-                : "no relay byte has ever been seen in front of this node’s frames",
+                ? `relay bytes its packets have carried, in the order first seen: ${via.map(byteHex).join(" ")}`
+                : "no relay byte has ever been seen in front of this node’s packets",
             ]}
           />
 
@@ -1099,8 +1097,8 @@ function NodeDetailDialog({
             lines={[
               n.rssi === null || n.rssi === undefined
                 ? "No RSSI — an absent read stays absent, never 0 dBm"
-                : `RSSI ${rssiDba(n.rssi)} on the last frame only`,
-              `last-frame SNR ${level(n.snr_last4, snrDba)}`,
+                : `RSSI ${rssiDba(n.rssi)} on the last packet only`,
+              `last-packet SNR ${level(n.snr_last4, snrDba)}`,
               `best SNR ever heard from it ${level(n.snr4, snrDba)}`,
               `last heard ${relative(n.last_seen, now)}`,
               `first heard ${relative(n.first_seen, now)}${
@@ -1111,12 +1109,12 @@ function NodeDetailDialog({
           />
 
           <section className="nd-fact nd-fact-wide">
-            <h3 className="nd-title">Frames</h3>
+            <h3 className="nd-title">Packets</h3>
             <PacketLink which="name" n={n} now={now} onOpen={onOpenPacket} />
             <PacketLink which="last" n={n} now={now} onOpen={onOpenPacket} />
             <p className="n">
-              A frame marked <b>not decrypted</b> opened no armed key — its bytes are on air and in
-              the viewer, but its payload was not read.
+              A packet marked <b>not decrypted</b> was not opened by a channel key — its bytes are in the
+              viewer, but its payload was not read.
             </p>
           </section>
         </div>
@@ -1159,7 +1157,7 @@ function PacketLink({
   const ref: PacketRef | null | undefined = which === "name" ? n.name_packet : n.last_packet;
   const target = viewerFor(n, which);
   const heading =
-    which === "name" ? "The frame this name arrived in" : "The last frame heard from this node";
+    which === "name" ? "The packet this name arrived in" : "The last packet heard from this node";
 
   return (
     <div className="nd-packet">
@@ -1172,7 +1170,7 @@ function PacketLink({
           </span>
         ) : (
           <span className="nd-packet-meta">
-            no reference — that frame is no longer in the daemon&rsquo;s ring
+            no reference — that packet is no longer in the daemon&rsquo;s packet history
           </span>
         )}
       </div>
@@ -1198,7 +1196,7 @@ function PacketLink({
               onClick={(e) => onOpen(target, e.currentTarget)}
             >
               <ScrollText size={13} />
-              Open this frame in the packet viewer
+              Open this packet in the packet viewer
             </button>
           ) : null}
         </div>

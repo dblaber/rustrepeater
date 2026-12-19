@@ -39,7 +39,7 @@ import {
   type ChartBin,
   type Series,
 } from "./TimeSeriesChart";
-import { dutyPct, freqMHz, ms } from "../format";
+import { dutyPct, freqMHz, ms, protocolLabel } from "../format";
 import "../styles/metrics.css";
 
 /** The windows the page offers. 720 is the ring's own capacity (`METRIC_CAP`),
@@ -69,9 +69,8 @@ const PAGE_HELP = (
       spike lands in its own minute.
     </p>
     <p>
-      <code>decoded</code> is counted where the decrypt happens; <code>neighbours</code> is a
-      gauge. Counters poll every 5 s, the condition panel every 10 s — nothing persists, so a
-      restart starts a new series.
+      Decoded events are counted when the daemon parses a packet or identity broadcast; Nodes is a gauge.
+      Counters poll every 5 s; a restart starts a new series.
     </p>
   </>
 );
@@ -164,11 +163,11 @@ export function MetricsPage() {
   if (error && !data) {
     return (
       <>
-        <PageTitle title="Metrics" summary="Minute buckets from the engine's counters" help={PAGE_HELP} />
+        <PageTitle title="Metrics" summary="Per-minute radio counters" help={PAGE_HELP} />
         <div className="card pad">
           <div className="empty">
             <div className="big">⚠</div>
-            <b>Could not read the metrics ring</b>
+            <b>Could not read metrics history</b>
             <p className="n">{error.message}</p>
           </div>
         </div>
@@ -211,8 +210,7 @@ export function MetricsPage() {
         title="Metrics"
         summary={
           <>
-            Minute buckets of the counters <code>ctl status</code> reports — window{" "}
-            <span className="mono">{span}</span>
+            Per-minute radio counters — window <span className="mono">{span}</span>
           </>
         }
         help={PAGE_HELP}
@@ -246,29 +244,29 @@ export function MetricsPage() {
             icon={<Activity size={13} />}
           />
           <StatCard
-            k="Protocols"
+            k="By protocol"
             v={`${summary.mt.toLocaleString()} / ${summary.mc.toLocaleString()}`}
             n={
               summary.mt === 0 && summary.mc === 0 && summary.crc === 0
-                ? "nothing heard yet"
-                : `Meshtastic / MeshCore · ${summary.crc.toLocaleString()} never parsed`
+                ? "no packets heard yet"
+                : `Meshtastic / MeshCore · ${summary.crc.toLocaleString()} CRC/header failures`
             }
             icon={<Radio size={13} />}
           />
           <StatCard
-            k="Decrypted"
+            k="Decode events"
             v={summary.decoded.toLocaleString()}
-            n={summary.decoded > 0 ? "frames an armed channel opened" : "nothing decoded yet"}
+            n={summary.decoded > 0 ? "events parsed by the daemon" : "no events decoded yet"}
             tone="blue"
             icon={<ShieldCheck size={13} />}
           />
           <StatCard
-            k="Transmits"
+            k="Transmissions"
             v={summary.tx.toLocaleString()}
             n={
               summary.relayed === 0 && otherTx === 0
-                ? "nothing sent yet"
-                : `${summary.relayed.toLocaleString()} relayed, ${otherTx.toLocaleString()} advert or send`
+                ? "no transmissions yet"
+                : `${summary.relayed.toLocaleString()} relays, ${otherTx.toLocaleString()} identity broadcasts or manual sends`
             }
             tone="amber"
             icon={<ArrowDownUp size={13} />}
@@ -281,9 +279,9 @@ export function MetricsPage() {
         <div className="notice">
           <AlertTriangle size={16} />
           <span>
-            The ring holds <b>{data?.window.retained_minutes}</b> of <b>{data?.window.minutes}</b>{" "}
-            minutes (capacity {data?.window.capacity_minutes}) — the rest shows as zeros; that's
-            a young run, not quiet.
+            Metrics history holds <b>{data?.window.retained_minutes}</b> of <b>{data?.window.minutes}</b>{" "}
+            minutes (history limit {data?.window.capacity_minutes}) — earlier minutes show as zeros because
+            this run is new.
           </span>
         </div>
       ) : null}
@@ -291,20 +289,20 @@ export function MetricsPage() {
 
       <div className="section-title">
         <h2>Heard</h2>
-        <span className="hist-label">what the PHY delivered</span>
+        <span className="hist-label">frames received by the radio</span>
         <span className="rule" />
       </div>
 
       <div className="two-col">
         <ChartCard
           title="Frames per minute"
-          hint="mt + mc + crc"
+          hint="Meshtastic + MeshCore + CRC/header failures"
         >
           <ColumnChart
             series={[
               { name: "Meshtastic", color: BLUE, values: heard.columns.map((c) => c[0]), stack: true },
               { name: "MeshCore", color: VIOLET, values: heard.columns.map((c) => c[1]), stack: true },
-              { name: "CRC failed", color: RED, values: heard.columns.map((c) => c[2]), stack: true },
+              { name: "CRC/header failures", color: RED, values: heard.columns.map((c) => c[2]), stack: true },
             ]}
             bins={heard.bins}
             minutesPerColumn={heard.minutesPerColumn}
@@ -315,16 +313,16 @@ export function MetricsPage() {
           </div>
         </ChartCard>
 
-        <ChartCard title="Opened by an armed channel" hint="decrypted">
+        <ChartCard title="Decode events" hint="decoded">
           <ColumnChart
-            series={[{ name: "decrypted", color: TEAL, values: decoded.columns.map((c) => c[0]) }]}
+            series={[{ name: "decoded", color: TEAL, values: decoded.columns.map((c) => c[0]) }]}
             bins={decoded.bins}
             minutesPerColumn={decoded.minutesPerColumn}
             yLabel="frames"
           />
           <div className="chart-note">
-            {summary?.decoded.toLocaleString() ?? 0} of {summary?.frames.toLocaleString() ?? 0} frames
-            · repeats decrypt again
+            {summary?.decoded.toLocaleString() ?? 0} decoded events · {summary?.frames.toLocaleString() ?? 0} frames
+            · repeated packets are decoded again
           </div>
         </ChartCard>
       </div>
@@ -333,9 +331,9 @@ export function MetricsPage() {
           the card that shared its row was dropped in an earlier round — and
           the empty half read as a card that had gone missing. The plan's own
           slots are its series, so the width is the chart's, not the grid's. */}
-      <ChartCard title="RX per slot" hint={`${order.length} slot(s)`}>
+      <ChartCard title="RX per slot" hint={`${order.length} slot${order.length === 1 ? "" : "s"}`}>
         {order.length === 0 ? (
-          <div className="chart-empty">No slots armed.</div>
+          <div className="chart-empty">No receive slots configured.</div>
         ) : (
           <ColumnChart
             series={rxBySlot.series}
@@ -347,56 +345,56 @@ export function MetricsPage() {
       </ChartCard>
 
       <div className="two-col">
-        <ChartCard title="Heard, not repeated" hint="why a frame stopped">
+        <ChartCard title="Relay and transmit outcomes" hint="why a packet was not sent">
           <ColumnChart
             series={[
               {
-                name: "duplicate hearing",
+                name: "duplicate packet",
                 color: AMBER,
                 values: unused.columns.map((c) => c[0]),
                 stack: true,
               },
               {
-                name: "dropped (bridge / budget)",
+                name: "not sent (bridge / duty budget)",
                 color: DIM,
                 values: unused.columns.map((c) => c[1]),
                 stack: true,
               },
-              { name: "TX failure", color: RED, values: unused.columns.map((c) => c[2]), stack: true },
+              { name: "transmission failure", color: RED, values: unused.columns.map((c) => c[2]), stack: true },
             ]}
             bins={unused.bins}
             minutesPerColumn={unused.minutesPerColumn}
             yLabel="frames"
           />
           <div className="chart-note">
-            {summary?.dup.toLocaleString() ?? 0} duplicates, {summary?.drop.toLocaleString() ?? 0}{" "}
-            dropped, {summary?.errors.toLocaleString() ?? 0} TX failures.
+            {summary?.dup.toLocaleString() ?? 0} duplicates, {summary?.drop.toLocaleString() ?? 0} not sent,{" "}
+            {summary?.errors.toLocaleString() ?? 0} transmission failures.
           </div>
         </ChartCard>
 
-        <ChartCard title="Neighbours known" hint="end of each minute">
+        <ChartCard title="Nodes heard" hint="end of each minute">
           <StepChart
             values={neighbours.columns.map((c) => c[0])}
             bins={neighbours.bins}
-            label="neighbours"
+            label="nodes"
             minutesPerColumn={neighbours.minutesPerColumn}
           />
         </ChartCard>
       </div>
 
       <div className="section-title">
-        <h2>Sent</h2>
-        <span className="hist-label">what this radio put on air</span>
+        <h2>Transmissions</h2>
+        <span className="hist-label">what this radio sent</span>
         <span className="rule" />
       </div>
 
       <div className="two-col">
-        <ChartCard title="Transmits per minute" hint="relayed + adverts">
+        <ChartCard title="Transmissions per minute" hint="relays + identity broadcasts/manual sends">
           <ColumnChart
             series={[
-              { name: "relayed", color: TEAL, values: txRelay.columns.map((c) => c[0]), stack: true },
+              { name: "relays", color: TEAL, values: txRelay.columns.map((c) => c[0]), stack: true },
               {
-                name: "advert or operator send",
+                name: "identity broadcast or manual send",
                 color: AMBER,
                 values: txRelay.columns.map((c) => c[1]),
                 stack: true,
@@ -404,23 +402,24 @@ export function MetricsPage() {
             ]}
             bins={txRelay.bins}
             minutesPerColumn={txRelay.minutesPerColumn}
-            yLabel="transmits"
+            yLabel="transmissions"
           />
           <div className="chart-note">
-            {summary?.tx.toLocaleString() ?? 0} transmits · {summary?.relayed.toLocaleString() ?? 0} relayed,{" "}
-            {otherTx.toLocaleString()} advert or send. <code>irq=0</code> in a log line means no transmit happened.
+            {summary?.tx.toLocaleString() ?? 0} transmissions · {summary?.relayed.toLocaleString() ?? 0} relays,{" "}
+            {otherTx.toLocaleString()} identity broadcasts or manual sends. <code>irq=0</code> in a log line means no
+            transmission happened.
           </div>
         </ChartCard>
 
-        <ChartCard title="TX time charged" hint="what duty spent">
+        <ChartCard title="TX airtime" hint="current duty cycle">
           <ColumnChart
-            series={[{ name: "tx time", color: AMBER, values: duty.columns.map((c) => c[0]) }]}
+            series={[{ name: "TX airtime", color: AMBER, values: duty.columns.map((c) => c[0]) }]}
             bins={duty.bins}
             minutesPerColumn={duty.minutesPerColumn}
             yLabel="ms"
           />
           <div className="chart-note">
-            daemon duty window now {ms(data?.duty.used_ms ?? 0)} of {ms(data?.duty.budget_ms ?? 0)} (
+            current duty cycle {ms(data?.duty.used_ms ?? 0)} of {ms(data?.duty.budget_ms ?? 0)} (
             {dutyPct(data?.duty.used_ms ?? 0, data?.duty.budget_ms ?? 0)})
           </div>
         </ChartCard>
@@ -429,7 +428,7 @@ export function MetricsPage() {
       <div className="section-title">
         <h2>Slots</h2>
         <span className="hist-label">
-          armed plan and rebroadcast role
+          running receive plan and Meshtastic rebroadcast role
         </span>
         <span className="rule" />
       </div>
@@ -440,12 +439,12 @@ export function MetricsPage() {
             <thead>
               <tr>
                 <th>Slot</th>
-                <th>Armed as</th>
+                <th>Running as</th>
                 <th className="num">RX in window</th>
                 <th className="num">TX in window</th>
                 <th className="num">RX total</th>
                 <th className="num">TX total</th>
-                <th>Signal of arriving frames</th>
+                <th>Received-packet RSSI</th>
               </tr>
             </thead>
             <tbody>
@@ -453,22 +452,22 @@ export function MetricsPage() {
                 <tr key={s.name}>
                   <td>
                     <b>{s.name}</b>
-                    <div className="hist-label">{s.protocol}</div>
+                    <div className="hist-label">{protocolLabel(s.protocol)}</div>
                   </td>
                   <td className="mono">
                     {freqMHz(s.freq_hz)} MHz · SF{s.sf}/{s.bw_khz === 62 ? "62.5" : s.bw_khz}k · CR{s.cr} · sw 0x
                     {s.sync_word.toString(16).toUpperCase().padStart(4, "0")}
                     <div className="hist-label">
-                      dwell {ms(s.dwell_ms)} · duty {ms(s.duty_used_ms)} / {ms(s.duty_budget_ms)}
+                      RX dwell {ms(s.dwell_ms)} · duty cycle {ms(s.duty_used_ms)} / {ms(s.duty_budget_ms)}
                     </div>
-                    <div className="hist-label" title={s.role ? `role source: ${s.role_source ?? "not reported"}` : undefined}>
+                    <div className="hist-label" title={s.role ? `role from ${s.role_source === "slot" ? "this slot" : "the plan default"}` : undefined}>
                       {s.role ? (
                         <>
                           role <b>{s.role.replace(/_/g, " ")}</b>
                           {s.role_source === "slot" ? " (slot)" : ""}
                         </>
                       ) : (
-                        "no role — MeshCore delay is [mc_relay]"
+                        "no Meshtastic role — MeshCore uses its relay delay"
                       )}
                     </div>
                   </td>
@@ -478,13 +477,13 @@ export function MetricsPage() {
                     {s.rx.toLocaleString()}
                     {s.active ? (
                       <div>
-                        <span className="badge teal">armed now</span>
+                        <span className="badge teal">receiving now</span>
                       </div>
                     ) : null}
                   </td>
                   <td className="num">
                     {s.tx.toLocaleString()}
-                    <div className="hist-label">{ms(s.tx_ms)} on air</div>
+                    <div className="hist-label">{ms(s.tx_ms)} TX airtime</div>
                   </td>
                   <td>
                     <div className="slot-signal">
@@ -506,15 +505,15 @@ export function MetricsPage() {
             <div className="big">
               <Users size={22} />
             </div>
-            <b>No slots armed</b>
-            <p className="n">Nothing to bucket until the scan loop has a plan.</p>
+            <b>No receive slots configured</b>
+            <p className="n">No frame counts to show until a receive plan is configured.</p>
           </div>
         )}
       </div>
 
       <div className="section-title">
-        <h2>Channel condition</h2>
-        <span className="hist-label">floor, gaps and use per slot</span>
+        <h2>Channel conditions</h2>
+        <span className="hist-label">noise floor, frame gaps and channel use per slot</span>
         <span className="rule" />
         <div className="window-pick" role="group" aria-label="condition window">
           {NOISE_WINDOWS.map(([s, label]) => (

@@ -45,7 +45,7 @@ export function EventsConsole() {
     <>
       <PageTitle
         title="Raw log"
-        summary="The daemon's raw event log, oldest first."
+        summary="The raw event log, oldest first."
         help={
           <>
             <p>
@@ -53,8 +53,8 @@ export function EventsConsole() {
               restored tail is listed but never counted.
             </p>
             <p>
-              Scrolling up parks the view; <em>Follow live</em> jumps back. Clear hides the rows and
-              restarts the strip — chip counts are the current view, not the run's totals.
+              Scrolling up pauses following; <em>Follow live</em> jumps back. Clear hides the events and
+              resets the counters — chip counts are the current view, not the run's totals.
             </p>
           </>
         }
@@ -149,7 +149,7 @@ export function EventsConsoleBody() {
             onClick={follow.toggle}
             title={
               follow.following
-                ? "View pinned to the newest event — scroll up to park it, or click to park."
+                ? "Following the newest event — scroll up to pause following, or click to pause."
                 : missed > 0
                   ? `${missed} new event${missed === 1 ? "" : "s"} below — jump to the newest and follow`
                   : "Follow the newest event"
@@ -163,7 +163,7 @@ export function EventsConsoleBody() {
             type="button"
             className="btn sm ghost"
             onClick={() => void resync()}
-            title="re-read from the cursor"
+            title="Fetch missed events"
           >
             <RefreshCw size={14} />
           </button>
@@ -174,7 +174,7 @@ export function EventsConsoleBody() {
               clear();
               setSessionKey((n) => n + 1);
             }}
-            title="hide the buffer and restart the live strip"
+            title="Hide these events and reset the counters"
           >
             <Trash2 size={14} />
           </button>
@@ -184,7 +184,7 @@ export function EventsConsoleBody() {
       {status === "offline" ? (
         <div className="notice warn">
           <AlertTriangle size={16} />
-          <span>Live stream is reconnecting — events are buffered, nothing is lost silently.</span>
+          <span>Live updates are reconnecting — new events are queued; none are silently lost.</span>
         </div>
       ) : null}
 
@@ -192,9 +192,9 @@ export function EventsConsoleBody() {
         <div className="notice err">
           <AlertTriangle size={16} />
           <span>
-            The stream fell behind ({lagged} lag, {truncated} truncation).{" "}
+            Live updates fell behind ({lagged} lag, {truncated} truncated).{" "}
             <button type="button" className="btn sm ghost" onClick={() => void resync()}>
-              Re-sync now
+              Fetch missed events
             </button>
           </span>
         </div>
@@ -229,10 +229,10 @@ export function EventsConsoleBody() {
         <span>
           {shown.length} event{shown.length === 1 ? "" : "s"}
           {follow.following
-            ? " · pinned to the newest"
+            ? " · following the newest"
             : missed
-              ? ` · view parked, ${missed} below`
-              : " · view parked"}
+              ? ` · following paused, ${missed} below`
+              : " · following paused"}
         </span>
         <span>{latest ? `last ${clock(latest.ts)} · cursor ${cursor}` : "no events yet"}</span>
       </div>
@@ -265,8 +265,8 @@ function ConsoleLive() {
   const decodedNote = t.decoded
     ? `${formatNumber(t.decoded)} of ${formatNumber(t.heard)} heard`
     : t.heard
-      ? "nothing read yet"
-      : "no frames yet";
+      ? "no packets decoded yet"
+      : "no packets heard yet";
 
   return (
     <section className="console-live card" aria-label="Live totals since this page opened">
@@ -298,25 +298,25 @@ function ConsoleLive() {
           />
           <Cell k="decoded" v={formatNumber(t.decoded)} n={decodedNote} />
           <Cell
-            k="on air"
+            k="sent"
             v={formatNumber(t.onAir)}
             tone="teal"
-            n={t.onAir ? `last ${relative(t.lastOnAir, now)}` : "nothing sent yet"}
+            n={t.onAir ? `last ${relative(t.lastOnAir, now)}` : "no transmissions yet"}
           />
           <Cell
-            k="failed"
+            k="failed sends"
             v={formatNumber(t.failed)}
             tone={t.failed ? "red" : undefined}
-            n={t.failed ? `last ${relative(t.lastFailed, now)}` : "no refused attempt"}
+            n={t.failed ? `last ${relative(t.lastFailed, now)}` : "no failed sends"}
           />
         </div>
 
         <div className="live-cadence">
           <div className="live-cap">
-            <span>arrivals since the page opened</span>
+            <span>events since the page opened</span>
             <span className="live-cap-note">
               {cad
-                ? `${formatNumber(t.rows)} row${t.rows === 1 ? "" : "s"} · each column ${columnWidth(cad.seconds)}`
+                ? `${formatNumber(t.rows)} event${t.rows === 1 ? "" : "s"} · each column ${columnWidth(cad.seconds)}`
                 : "nothing to draw"}
             </span>
           </div>
@@ -330,7 +330,7 @@ function ConsoleLive() {
             </>
           ) : (
             <div className="live-quiet">
-              No live rows yet — the list below is history.
+              No live events yet — the list below is history.
             </div>
           )}
         </div>
@@ -371,7 +371,7 @@ function Spark({ data }: { data: Cadence }) {
       viewBox={`0 0 ${SPARK_W} ${SPARK_H}`}
       preserveAspectRatio="none"
       role="img"
-      aria-label={`${formatNumber(total)} live rows in ${n} columns, peak ${data.peak} per column`}
+      aria-label={`${formatNumber(total)} live events in ${n} columns, peak ${data.peak} per column`}
     >
       <line className="rule" x1="0" y1={SPARK_H - 1} x2={SPARK_W} y2={SPARK_H - 1} />
       {data.counts.map((count, i) => {

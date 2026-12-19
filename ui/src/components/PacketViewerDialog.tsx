@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, X } from "lucide-react";
 import { ApiError, getPacket, type PacketDetail } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { clock, relative, snrDba } from "../format";
+import { clock, protocolLabel, relative, snrDba } from "../format";
 import { useNow } from "../hooks/useNow";
 import "../styles/packet.css";
 
@@ -66,7 +66,7 @@ export function PacketViewerDialog({ target, onClose }: Props) {
         if (e instanceof ApiError && e.code === "aged_out") {
           const note = (e.detail as { note?: string } | null)?.note;
           setProblem({
-            title: "That frame is no longer in the daemon's ring",
+            title: "That packet is no longer in the daemon's packet history",
             note: note ?? e.message,
           });
         } else if (e instanceof ApiError) {
@@ -155,7 +155,7 @@ export function PacketViewerDialog({ target, onClose }: Props) {
           </div>
         )}
 
-        {!problem && !row && <div className="pv-reading">Reading that frame…</div>}
+        {!problem && !row && <div className="pv-reading">Reading that packet…</div>}
 
         {row && (
           <>
@@ -210,7 +210,7 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
         : row.protocol === "meshcore" && unicast
           ? `unicast ${unicast} (hashes, not addresses)`
           : row.protocol === "meshcore"
-            ? "MeshCore group frame — no sender identity"
+            ? "MeshCore group packet — no sender identity"
             : (row.from ?? row.id ?? "no sender address");
   // Position as the wire counts it. A Meshtastic header counts `hop_limit`
   // down from `hop_start`, so the row's `hops` is the *remaining* ttl budget
@@ -218,7 +218,7 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
   // the log prints. A MeshCore flood path carries no start or limit at all:
   // its `hops` is the path's entry count (relays that carried the frame), and
   // the label says so rather than inventing a budget.
-  const hopLabel = row.protocol === "meshtastic" ? "Hop position" : "Relays";
+  const hopLabel = row.protocol === "meshtastic" ? "Hop limit / start" : "Relays";
   const hopValue =
     row.hops === undefined
       ? undefined
@@ -236,32 +236,32 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
     <section className="pv-block">
       <h3 className="section-title">Heard</h3>
       <dl className="pv-facts">
-        <Fact k="Protocol" v={row.protocol} />
+        <Fact k="Protocol" v={protocolLabel(row.protocol)} />
         <Fact k="Packet type" v={packet} mono />
         <Fact k="Slot" v={row.slot} />
-        <Fact k="Channel" v={row.channel ?? (hash ? `hash ${hash}` : "not named by this frame")} />
+        <Fact k="Channel" v={row.channel ?? (hash ? `hash ${hash}` : "not named by this packet")} />
         <Fact k="From" v={who} />
         {row.id !== undefined && <Fact k="Message id" v={row.id} mono />}
         {hopValue !== undefined && <Fact k={hopLabel} v={hopValue} />}
-        {row.path && <Fact k="Flood path" v={row.path} mono />}
+        {row.path && <Fact k="Relay path" v={row.path} mono />}
         <Fact
-          k="Level"
+          k="Signal level"
           v={
             row.rssi === undefined
               ? "not measured"
               : `${row.rssi} dBm${row.snr === undefined ? "" : ` · SNR ${row.snr.toFixed(2)} dB`}`
           }
         />
-        <Fact k="Length" v={`${row.len} bytes`} />
-        <Fact k="Read at" v={`${clock(row.ts)} (${relative(row.ts, now)})`} />
+        <Fact k="Packet length" v={`${row.len} bytes`} />
+        <Fact k="Received at" v={`${clock(row.ts)} (${relative(row.ts, now)})`} />
         <Fact
-          k="Opened by a key"
+          k="Decrypted by a channel key"
           v={
             row.decoded
-              ? "yes — an armed channel decrypted it"
+              ? "yes — a channel key decrypted it"
               : hash
                 ? "no — the payload is ciphertext here"
-                : "no — the frame could not be read far enough to say"
+                : "no — the packet could not be parsed far enough to say"
           }
         />
         {!row.decoded && (
@@ -269,12 +269,12 @@ function Where({ row, now }: { row: PacketDetail; now: number }) {
             k="Tried"
             v={
               row.tried_default
-                ? "the published default key was tried and did not open it either"
-                : "no armed channel opened this frame"
+                ? "the published default key was tried and did not decrypt it either"
+                : "no channel key opened this packet"
             }
           />
         )}
-        {row.dup && <Fact k="Duplicate" v="already seen this frame this run" />}
+        {row.dup && <Fact k="Duplicate" v="already seen this packet this run" />}
       </dl>
     </section>
   );
@@ -301,8 +301,8 @@ function Interpretation({ row }: { row: PacketDetail }) {
   return (
     <section className="pv-block">
       <h3 className="section-title">Interpretation</h3>
-      <p className="n">The daemon&rsquo;s reading — never re-decoded here.</p>
-      <p className="pv-summary">{view.summary ?? "The daemon answered no summary for this frame."}</p>
+      <p className="n">The daemon&rsquo;s interpretation — no browser decoding.</p>
+      <p className="pv-summary">{view.summary ?? "The daemon answered no summary for this packet."}</p>
       {caveats.length > 0 && (
         <ul className="pv-caveats">
           {caveats.map((c) => (
@@ -437,8 +437,8 @@ function Bytes({
       <summary className="pv-bytes-summary">
         Bytes
         <span className="n">
-          {row.raw_hex ? `${row.raw_hex.length / 2} heard` : "nothing heard"}
-          {row.plain_hex ? ` · ${row.plain_hex.length / 2} opened` : ""}
+          {row.raw_hex ? `${row.raw_hex.length / 2} received` : "nothing received"}
+          {row.plain_hex ? ` · ${row.plain_hex.length / 2} decrypted` : ""}
         </span>
       </summary>
       {!row.raw_hex && !row.plain_hex && (
@@ -461,14 +461,14 @@ function Bytes({
       {row.plain_hex ? (
         <>
           <p className="pv-bytes-label">
-            Opened by an armed channel ({row.plain_hex.length / 2} bytes)
+            Decrypted by a channel key ({row.plain_hex.length / 2} bytes)
           </p>
           <pre className="pv-bytes">{hexLines(row.plain_hex)}</pre>
         </>
       ) : (
         row.raw_hex && (
           <p className="n">
-            No plaintext — the frame was not decrypted.
+            No plaintext — the packet was not decrypted.
           </p>
         )
       )}

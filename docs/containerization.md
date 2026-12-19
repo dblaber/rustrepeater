@@ -468,7 +468,7 @@ A *private* library repository would additionally need a deploy key and
 **The UI is built before cargo, and that ordering is load-bearing.**
 `crates/rr-daemon/build.rs` copies `<workspace>/ui/dist` into `OUT_DIR/dist`
 and `web/assets.rs` embeds it with `rust-embed` (`#[folder = "$OUT_DIR/dist"]`).
-If `ui/dist` is missing it writes a *"UI not built"* placeholder page and the
+If `ui/dist` is missing it writes a *"Dashboard not built"* placeholder page and the
 build **succeeds** — so a silently missing dashboard is a real failure mode,
 not a hypothetical one. Two defences: `.dockerignore` excludes the host's
 `ui/dist` (a stale bundle would otherwise be baked into a binary that claims to

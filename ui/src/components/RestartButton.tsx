@@ -31,8 +31,8 @@ export function RestartButton({
         disabled={disabled || busy || done}
         title={
           done
-            ? "the daemon restarted on the file it now holds"
-            : "the daemon exits cleanly and starts again on the same port"
+            ? "the daemon restarted using the saved configuration"
+            : "the daemon stops and starts again on the same port"
         }
       >
         <Power size={14} /> {label}

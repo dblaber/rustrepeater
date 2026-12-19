@@ -160,7 +160,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
         .count();
     if cfg.mc_relay.enabled && !cfg.mc_relay.same_slot && mc_slots <= 1 {
         warnings.push(
-            "relay is on, but a one-slot MeshCore plan with same_slot = false has no egress slot"
+            "MeshCore relay is enabled, but a one-slot plan with same_slot = false has no other slot to forward to"
                 .to_string(),
         );
     }
@@ -192,7 +192,7 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
     // needs no parking of its own: `changed` already counted both keys.
     let restarting = config_api::park_reload(&api, true, changed, req.restart);
     let note = if cfg.mc_relay.enabled {
-        "restart to arm the MeshCore relay"
+        "restart to enable the MeshCore relay"
     } else {
         "restart to stop the MeshCore relay"
     };
@@ -556,7 +556,7 @@ contention = true
             v["data"]["note"]
                 .as_str()
                 .unwrap()
-                .contains("restart to arm the MeshCore relay"),
+                .contains("restart to enable the MeshCore relay"),
             "{v}"
         );
     }

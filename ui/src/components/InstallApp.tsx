@@ -28,11 +28,11 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
       <button
         type="button"
         className="btn sm ghost install-btn"
-        title="Opens as its own window — no browser chrome"
+        title="Opens in a standalone window"
         onClick={() => void installPrompt()}
       >
         <Download size={13} />
-        Install app
+        Install rustrepeater
       </button>
     );
   }
@@ -40,7 +40,7 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
   if (installed) {
     return (
       <p className="install-say">
-        <b>Installed.</b> This window is the app.
+        <b>Installed.</b> This window is rustrepeater.
       </p>
     );
   }
@@ -49,9 +49,9 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
       <div className="install-row">
         <button type="button" className="btn primary install-btn" onClick={() => void installPrompt()}>
           <Download size={15} />
-          Install app
+          Install rustrepeater
         </button>
-        <p className="install-say">Its own window and icon, one tap.</p>
+        <p className="install-say">Standalone window and icon, one tap.</p>
       </div>
     );
   }
@@ -66,9 +66,8 @@ export function InstallApp({ variant }: { variant: "foot" | "sheet" }) {
       </p>
     ) : (
       <p className="install-say">
-        <b>Install:</b> a plain <code>http</code> address cannot register the
-        service worker an install needs. Behind <code>https</code>, the control
-        appears.
+        <b>Install:</b> installation requires <code>https</code> or <code>localhost</code>; the browser then
+        offers the install control.
       </p>
     );
   }
@@ -99,7 +98,7 @@ export function Logout({ auth }: { auth: AuthApi }) {
       type="button"
       className="btn sm ghost"
       style={{ justifyContent: "flex-start" }}
-      title="Drop the password this browser holds"
+      title="Forget the password saved in this browser"
       onClick={() => auth.forget()}
     >
       <LogOut size={13} />

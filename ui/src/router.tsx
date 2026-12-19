@@ -37,7 +37,7 @@ const ROUTE_LABELS: Record<Route, string> = {
   "/log": "Raw log",
   "/scan": "Scan",
   "/metrics": "Metrics",
-  "/nodes": "Neighbours",
+  "/nodes": "Nodes",
   "/map": "Map",
   "/tx": "Transmit",
   "/slots": "Slots",

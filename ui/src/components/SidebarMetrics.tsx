@@ -17,7 +17,7 @@
 import { usePoll } from "../hooks/usePoll";
 import { get, getNoise, type ConditionView, type Status } from "../api";
 import { useAuth } from "../context/AuthContext";
-import { formatNumber, ms } from "../format";
+import { formatNumber, ms, protocolLabel } from "../format";
 import { useRoute } from "../router";
 import "../styles/sidebar-metrics.css";
 
@@ -31,20 +31,20 @@ export function SidebarMetrics() {
 
   const counters: Array<{ k: string; v: string; title?: string }> = [];
   if (stats) {
-    counters.push({ k: "RX", v: formatNumber(stats.rx), title: "frames heard since the run started" });
+    counters.push({ k: "RX", v: formatNumber(stats.rx), title: "packets received since this run started; CRC/header failures separate" });
     counters.push({
       k: "MT/MC",
       v: `${Math.max(0, stats.rx - stats.mc_raw)}/${stats.mc_raw}`,
-      title: "Meshtastic / MeshCore frames of the RX count (frames == mt + mc + crc)",
+      title: "Meshtastic / MeshCore packets; CRC/header failures are separate",
     });
-    counters.push({ k: "TX", v: formatNumber(stats.relayed), title: "relayed frames transmitted since the run started" });
-    counters.push({ k: "CRC", v: formatNumber(stats.crc_err), title: "hearings the PHY could not read — counted, not attributed to a protocol" });
+    counters.push({ k: "TX", v: formatNumber(stats.relayed), title: "relay packets transmitted since this run started" });
+    counters.push({ k: "CRC", v: formatNumber(stats.crc_err), title: "LoRa CRC or header failures; counted separately from protocol packets" });
     counters.push({
       k: "Duty",
       v: `${ms(s?.duty.used_ms ?? 0)}/${ms(s?.duty.budget_ms ?? 0)}`,
-      title: "TX time charged in the current duty window / its budget",
+      title: "TX airtime in the current duty cycle / its budget",
     });
-    counters.push({ k: "Nodes", v: formatNumber(stats.neighbours), title: "neighbours known" });
+    counters.push({ k: "Nodes", v: formatNumber(stats.neighbours), title: "nodes heard" });
   }
 
   return (
@@ -75,7 +75,7 @@ export function SidebarMetrics() {
       {noise.data && noise.data.slots.length > 0 ? (
         <table
           className="side-metrics-table"
-          title="per slot, last 5 min: floor dBm / median gap / channel use"
+          title="per slot, last 5 min: noise floor (dBm) / median frame gap / channel use"
         >
           <tbody>
             {noise.data.slots.map((row) => {
@@ -83,7 +83,7 @@ export function SidebarMetrics() {
               const gap = typeof row.cadence.median_gap_ms === "number" ? ms(row.cadence.median_gap_ms) : "—";
               const floor = typeof row.noise.floor_dbm === "number" ? `${row.noise.floor_dbm}` : "—";
               return (
-                <tr key={`${row.protocol}-${row.slot}`} title={`${row.slot} · ${row.protocol}`}>
+                <tr key={`${row.protocol}-${row.slot}`} title={`${row.slot} · ${protocolLabel(row.protocol)}`}>
                   <th scope="row">{row.slot}</th>
                   <td className={typeof row.noise.floor_dbm === "number" ? "" : "na"}>{floor}</td>
                   <td className={typeof row.cadence.median_gap_ms === "number" ? "" : "na"}>{gap}</td>

@@ -184,7 +184,7 @@ async fn pipe(
         // socket that looks healthy and stays silent.
         send(
             &mut sink,
-            json!({"kind": "error", "error": "snoop stream unavailable"}),
+            json!({"kind": "error", "error": "Packet stream unavailable"}),
         )
         .await;
         return;

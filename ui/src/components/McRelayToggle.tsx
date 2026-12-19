@@ -31,9 +31,9 @@ export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props
   if (!hasFile) {
     return (
       <div className="mc-relay">
-        <span className="badge dim">no file</span>
+        <span className="badge dim">no configuration file</span>
         <span className="mc-relay-detail">
-          no config file to write — relay follows the startup config
+          No configuration file is attached — MeshCore relay uses the startup settings.
         </span>
       </div>
     );
@@ -63,21 +63,21 @@ export function McRelayToggle({ armed, file, hasFile, detail, onWritten }: Props
   return (
     <div className="mc-relay">
       <span className="mc-relay-line">
-        <span className={`badge ${file ? "ok" : "dim"}`}>{file ? "on" : "off"}</span>
+        <span className={`badge ${file ? "ok" : "dim"}`}>{file ? "enabled" : "disabled"}</span>
         <button
           type="button"
           className="btn sm"
           aria-pressed={file}
-          aria-label={file ? "Turn MeshCore relay off" : "Turn MeshCore relay on"}
+          aria-label={file ? "Disable MeshCore relay" : "Enable MeshCore relay"}
           disabled={busy}
           onClick={() => void write()}
         >
           {busy ? <RefreshCw size={13} className="spin" /> : <Power size={13} />}
-          {file ? "Turn off" : "Turn on"}
+          {file ? "Disable MeshCore relay" : "Enable MeshCore relay"}
         </button>
         {file !== armed ? (
-          <span className="badge warn" title="the file and the running loop disagree until restart">
-            restart to arm
+          <span className="badge warn" title="the saved setting differs from the running setting until the daemon reloads">
+            restart to apply
           </span>
         ) : null}
       </span>

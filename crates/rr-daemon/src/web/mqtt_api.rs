@@ -360,7 +360,7 @@ pub async fn post_mqtt(
                 new,
                 secrets: &secrets,
                 warnings,
-                note: "the file already said this".to_string(),
+                note: "The saved configuration already matches.".to_string(),
             },
         );
     }
@@ -553,8 +553,7 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
     if let Some(fmt) = req.format.as_deref() {
         let _ = fmt;
         return Err(
-            "\"format\" is no longer a key: each airframe has one fixed shape. Delete \
-                 the `format` line and restart."
+            "`format` is no longer a configuration key: each protocol has one fixed MQTT payload shape. Delete the `format` line and restart."
                 .into(),
         );
     }
@@ -673,8 +672,7 @@ fn plan(api: &Api, base: &str, req: &Body) -> Result<Planned, String> {
     let mc_url = slice_url_after("meshcore", &req.meshcore)?;
     if enabled_after && !url_after && !mt_url && !mc_url {
         return Err(
-            "the file would be enabled with no broker url: send one inside a protocol \
-             (\"meshtastic\": {\"url\": \"mqtt://127.0.0.1:1883\"}) or set \"enabled\": false"
+            "The file would enable MQTT with no broker URL: set a URL inside a protocol (`meshtastic` or `meshcore`) or set `enabled` to false"
                 .into(),
         );
     }
@@ -875,17 +873,14 @@ fn plan_air(
             removals_air(removals, name, "client_id");
         } else if id.contains('\0') || id.chars().any(char::is_whitespace) {
             return Err(
-                "[mqtt.<airframe>] client_id may not contain whitespace: a broker rejects a \
-                 CONNECT whose identifier it cannot parse"
+                "[mqtt.<protocol>] client_id may not contain whitespace: the broker may reject a CONNECT whose identifier it cannot parse"
                     .into(),
             );
         } else {
             set("client_id", Tv::from(id.to_string()));
             if api.running.fabric && !id.ends_with(&format!("-{}", api.running.radio.name)) {
                 warnings.push(format!(
-                    "this config has {} radios and `[mqtt.{name}] client_id` is shared \
-                         by all: the publisher appends `-{radio}`, because MQTT-3.1.4-2 \
-                         makes a broker drop a duplicate identifier",
+                    "This configuration has {} radios. [mqtt.{name}] client_id is shared by all of them, so the client appends -{radio}; MQTT-3.1.4-2 makes a broker drop duplicate client identifiers",
                     api.running.radios.len(),
                     radio = api.running.radio.name
                 ));
@@ -901,17 +896,14 @@ fn plan_air(
         if let Some(id) = body.gateway_id.as_deref() {
             let Some(node) = node_id_form(id) else {
                 return Err(format!(
-                    "[mqtt.meshtastic] gateway_id is the node that received these \
-                         frames — the last level of every `2/e/` topic. {id:?} is not a \
-                         node number (`!f00d1a2b`, `f00d1a2b` or `0xf00d1a2b`)."
+                    "[mqtt.meshtastic] gateway_id is the publishing node's id and the last level of every `2/e/` topic. {id:?} is not a node number (`!f00d1a2b`, `f00d1a2b` or `0xf00d1a2b`)."
                 ));
             };
             set("gateway_id", Tv::from(node));
         }
     } else if body.encryption.is_some() || body.gateway_id.is_some() {
         return Err(
-            "[mqtt.meshcore] has no `encryption` or `gateway_id`: MeshCore rows are \
-                 this project's JSON, and a MeshCore frame has no firmware `2/e/` topic."
+            "[mqtt.meshcore] has no `encryption` or `gateway_id`: MeshCore rows use JSON, and MeshCore has no firmware `2/e/` MQTT topic."
                 .into(),
         );
     }
@@ -1021,7 +1013,7 @@ fn normalize_url(input: &str) -> Result<Option<String>, String> {
     }
     if rest.contains('@') {
         return Err(
-            "a broker url may not carry credentials in the authority: `password` and \
+            "a broker URL may not carry credentials in the authority: `password` and \
                  `password_env` are the keys that hold one, and a url with `user:pw@` ends \
                  up in logs"
                 .into(),
@@ -1404,14 +1396,12 @@ pub(crate) fn bus_effective(cfg: &Config) -> Value {
         // sentence about what it will do.
         obj.insert(
             "publishes_note".into(),
-            json!("after this run restarts, on the topic above"),
+            json!("After restart, publishing will use the topic above"),
         );
         obj.insert(
             "note".into(),
             json!(
-                "this is the file's answer, not this run's: `connected` is false \
-                     because a file has no socket; `bus_now` is the row the running \
-                     publisher pushed"
+                "This preview describes the file, not the running MQTT session: `connected` is false because a file has no socket. `bus_now` is the running session's row"
             ),
         );
         out.insert(air.as_str().into(), row);
@@ -1962,7 +1952,10 @@ listen = "127.0.0.1:0"
         assert_eq!(v["data"]["changed"], false);
         assert_eq!(v["data"]["restart_required"], false, "a no-op arms nothing");
         assert!(v["data"]["written"].is_null());
-        assert_eq!(v["data"]["note"], "the file already said this");
+        assert_eq!(
+            v["data"]["note"],
+            "The saved configuration already matches."
+        );
 
         let (status, v, _) = post(
             run.api(),

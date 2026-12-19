@@ -49,11 +49,11 @@ export const NAV: readonly NavItem[] = [
   // because the tab bar maps `TAB_ROUTES` and Scan is not one of the tabs.
   { to: "/scan", label: `Scan ${EXPERIMENTAL}`, short: "Scan", icon: Radar },
   { to: "/metrics", label: "Metrics", short: "Metrics", icon: ChartNoAxesGantt },
-  { to: "/nodes", label: "Neighbours", short: "Nodes", icon: Users },
+  { to: "/nodes", label: "Nodes", short: "Nodes", icon: Users },
   { to: "/map", label: "Map", short: "Map", icon: MapPin },
   { to: "/tx", label: "Transmit", short: "Transmit", icon: Send },
   { to: "/slots", label: "Slots", short: "Slots", icon: Layers },
-  { to: "/identities", label: "Identities", short: "Identity", icon: Fingerprint },
+  { to: "/identities", label: "Identities", short: "Identities", icon: Fingerprint },
   { to: "/channels", label: "Channels", short: "Channels", icon: KeyRound },
   { to: "/config", label: "Config", short: "Config", icon: Settings },
 ];

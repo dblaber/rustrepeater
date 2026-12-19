@@ -91,7 +91,7 @@ export function AirActivity() {
   const pad = TRAIL - trail.length;
   const staleNote = streaming
     ? ""
-    : `stream ${link} — no new events, lamps stay dark`;
+    : `live updates ${link} — no new packets; indicators stay dark`;
 
   return (
     <section className="air-activity card" aria-label="Live activity">
@@ -112,8 +112,8 @@ export function AirActivity() {
             className={`air-led rx${lit(totals.lastRx) ? " hot" : ""}`}
             title={
               streaming
-                ? "rx-mt, rx-mc, dec-mt, dec-mc — frames heard; the stamp is the newest"
-                : `${link}: no frames reaching the page`
+                ? "packets heard; the time shown is the newest packet"
+                : `${link}: no packets reaching the page`
             }
           >
             <span className={`air-dot${totals.heard > 0 ? " flash" : ""}`} key={`rx-${totals.heard}`} aria-hidden="true">
@@ -128,8 +128,8 @@ export function AirActivity() {
             className={`air-led tx${lit(totals.lastTx) ? " hot" : ""}`}
             title={
               streaming
-                ? "tx, mc-adv, nodeinfo, position — frames this radio sent; the stamp is the newest"
-                : `${link}: no transmits reaching the page`
+                ? "transmissions this radio sent; the time shown is the newest transmission"
+                : `${link}: no transmissions reaching the page`
             }
           >
             <span className={`air-dot${totals.sent > 0 ? " flash" : ""}`} key={`tx-${totals.sent}`} aria-hidden="true">
@@ -143,7 +143,7 @@ export function AirActivity() {
 
         <div className="air-counts" role="status" aria-live="polite" aria-atomic="false">
           <span>
-            decoded <b>{formatNumber(totals.decoded)}</b>
+            decoded events <b>{formatNumber(totals.decoded)}</b>
           </span>
           {streaming ? null : <span className="air-stale">{staleNote}</span>}
         </div>
@@ -151,10 +151,10 @@ export function AirActivity() {
         <span
           className="air-trail"
           role="img"
-          title={`last ${TRAIL} frames since this page opened — solid = heard, outlined = ours`}
-          aria-label={`Frame trace, newest at the right: ${
+          title={`last ${TRAIL} packet events since this page opened — solid = heard, outlined = sent by this radio`}
+          aria-label={`Packet trace, newest at the right: ${
             trail.filter((m) => m === "rx").length
-          } heard, ${trail.filter((m) => m === "tx").length} sent, of the last ${TRAIL} frames.`}
+          } heard, ${trail.filter((m) => m === "tx").length} sent, of the last ${TRAIL} packet events.`}
         >
           {Array.from({ length: TRAIL }, (_, i) => {
             const mark = i < pad ? null : trail[i - pad];
@@ -162,7 +162,7 @@ export function AirActivity() {
           })}
         </span>
 
-        <span className={`badge air-link ${linkTone}`} title={streaming ? "event stream open" : staleNote}>
+        <span className={`badge air-link ${linkTone}`} title={streaming ? "live updates connected" : staleNote}>
           {link}
         </span>
       </div>
@@ -172,10 +172,10 @@ export function AirActivity() {
       <details className="inline-help air-help">
         <summary>About this card</summary>
         <div className="page-help-body">
-          <p>RX flashes when a frame is heard, again when it decrypts.</p>
+          <p>RX lights when this page hears a packet.</p>
           <p>
-            TX flashes only on the <code>on air</code> receipt and an advert — a decision to repeat
-            does not light it.
+            TX lights only on confirmed transmissions, including relays and identity broadcasts; a decision
+            to relay does not light it.
           </p>
           <p>A lamp goes dark {LIT_S} s after its frame, so silence reads as silence.</p>
           <p>Counts are this page&rsquo;s own; the cards above are the run&rsquo;s totals.</p>

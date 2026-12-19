@@ -40,7 +40,7 @@ import {
 } from "../api";
 import { usePoll } from "../hooks/usePoll";
 import { useAuth } from "../context/AuthContext";
-import { formatNumber, uptime } from "../format";
+import { formatNumber, protocolLabel, uptime } from "../format";
 import { WriteOutcome } from "./WriteOutcome";
 import "../styles/tx.css";
 
@@ -49,9 +49,9 @@ type Protocol = "meshtastic" | "meshcore";
 /** `POST /api/send`'s refusal codes, so each one gets an answer instead of a
  * bare conflict. Anything else keeps the daemon's own sentence. */
 const REFUSALS: Record<string, string> = {
-  monitor: "This is a monitor run: the scan loop refuses every transmit, so nothing left this radio.",
-  no_key: "No armed row for this protocol can sign, so there is nothing to send under.",
-  no_channel: "Nothing is armed for this protocol.",
+  monitor: "This run is receive-only: transmissions are refused.",
+  no_key: "No configured channel for this protocol can be used to send.",
+  no_channel: "No channel is configured for this protocol.",
 };
 
 /** Per-protocol memory as `{ meshtastic, meshcore }`, each a **name** — never a
@@ -132,15 +132,15 @@ export function TxPage() {
     const fallback = usable.find((r) => r.is_tx_default) ?? (usable.length === 1 ? usable[0] : null);
     if (!wanted) return { row: fallback ?? null, note: null };
     const named = rows.find((r) => sameName(r.name, wanted));
-    const why = named ? (named.key.error ?? "its key does not decode") : "it is not armed";
+    const why = named ? (named.key.error ?? "its key cannot be decoded") : "it is not configured";
     // Which rule produced the fallback matters: "the default row" and "the only
     // selectable row" are different facts, and the second is not stable across a
     // restart that arms another row.
     const whence = !fallback
-      ? "names no row at all — nothing selectable is armed for this protocol"
+      ? "names no channel — nothing selectable is configured for this protocol"
       : fallback.is_tx_default
-        ? `names "${fallback.name}", the row the daemon marks default`
-        : `names "${fallback.name}", the only selectable row this run arms`;
+        ? `names "${fallback.name}", the default send channel`
+        : `names "${fallback.name}", the only selectable channel this run uses`;
     return { row: fallback ?? null, note: `The remembered row "${wanted}" was not used (${why}), so the send ${whence}.` };
   }, [wanted, usable, rows]);
 
@@ -219,8 +219,8 @@ export function TxPage() {
    * Public is one addressable channel. */
   const pubNote = (
     <>
-      Meshtastic&rsquo;s built-in <b>LongFast</b> (<code>0x08</code>) is TX-capable; the unnamed
-      default (<code>0x02</code>) stays <b>RX only</b>. MeshCore&rsquo;s built-in <b>Public</b>{" "}
+      Meshtastic&rsquo;s built-in <b>LongFast</b> (<code>0x08</code>) can transmit; the unnamed
+      default (<code>0x02</code>) stays <b>receive only</b>. MeshCore&rsquo;s built-in <b>Public</b>{" "}
       (<code>0x11</code>) is one addressable channel — with no <code>[[mc_channels]]</code> row it
       is the transmit default.
     </>
@@ -233,7 +233,7 @@ export function TxPage() {
       <div className="page-head">
         <div>
           <h1>Transmit</h1>
-          <div className="sub">Queue one message; the scan loop sends it between dwells.</div>
+          <div className="sub">Queue one message; the daemon sends it between receive windows.</div>
         </div>
       </div>
 
@@ -262,7 +262,7 @@ export function TxPage() {
           <span className="field">Text</span>
           <textarea
             className="textarea"
-            placeholder="Message to put on the air…"
+            placeholder="Message to transmit…"
             value={text}
             onChange={(e) => {
               setText(e.target.value);
@@ -287,7 +287,7 @@ export function TxPage() {
         <div className="txp-block">
           <div className="txp-caption">
             <span className="hist-label" id="tx-channel-label">
-              Signs with
+              Send channel
             </span>
             {row ? (
               <span className="hist-label mono txp-cap-note">
@@ -299,13 +299,13 @@ export function TxPage() {
           {effective.error && !effective.data ? (
             <p className="txp-why">
               <ShieldX size={14} aria-hidden="true" />
-              <span>Read the armed channel table failed ({effective.error.message}); the loop names the row in its reply.</span>
+              <span>Could not read the running channel list ({effective.error.message}); the daemon names the channel in its reply.</span>
             </p>
           ) : rows.length === 0 ? (
             <p className="txp-why">
               <ShieldX size={14} aria-hidden="true" />
               <span>
-                <b>Nothing armed for {protocol}.</b> Add a key on the Channels page first.
+                <b>No channels configured for {protocolLabel(protocol)}.</b> Add a key on the Channels page first.
               </span>
             </p>
           ) : (
@@ -350,7 +350,7 @@ export function TxPage() {
                                   : "Firmware's public LongFast channel (PSK #1, hash 0x08)."
                               }
                             >
-                              firmware key
+                              published firmware key
                             </span>
                           ) : null}
                         </span>
@@ -365,9 +365,9 @@ export function TxPage() {
                   <ShieldX size={14} aria-hidden="true" />
                   <span>
                     <b>
-                      {broken.map((r) => r.name).join(", ")} {broken.length === 1 ? "is" : "are"} armed but cannot sign:
+                      {broken.map((r) => r.name).join(", ")} {broken.length === 1 ? "is" : "are"} configured but cannot be used:
                     </b>{" "}
-                    {broken.map((r) => `${r.name} — ${r.key.error ?? "key does not decode"}`).join("; ")}
+                    {broken.map((r) => `${r.name} — ${r.key.error ?? "key cannot be decoded"}`).join("; ")}
                   </span>
                 </p>
               ) : null}
@@ -377,7 +377,7 @@ export function TxPage() {
                   <b>{row.name}</b> · header hash <code>{row.hash ? `0x${row.hash}` : "none"}</code>
                   {row.key.bytes ? ` · ${row.key.bytes}-byte key` : ""}
                   {row.key.psk_index !== undefined && row.key.psk_index !== null
-                    ? ` · short PSK #${row.key.psk_index}`
+                    ? ` · PSK #${row.key.psk_index}`
                     : ""}
                   {row.key.derived ? ` · derived ${row.key.derived}` : ""}
                   {row.key.note ? ` · ${row.key.note}` : ""}
@@ -408,7 +408,7 @@ export function TxPage() {
           {!row && rows.length > 0 ? (
             <p className="txp-cantsend n">
               <ShieldAlert size={14} aria-hidden="true" />
-              <span>No selectable row — the daemon answers whether it has anything to sign with.</span>
+              <span>No selectable channel — the daemon answers whether it has a usable channel.</span>
             </p>
           ) : null}
         </div>
@@ -416,7 +416,7 @@ export function TxPage() {
         {monitor ? (
           <div className="notice warn" style={{ marginTop: 12 }}>
             <Radio size={16} />
-            <span><b>RX only</b> — sends are refused (<code>409</code>); switch to relaying in the Run card.</span>
+            <span><b>Receive only</b> — transmissions are refused (<code>409</code>); switch to relay mode in the Run card.</span>
           </div>
         ) : null}
 
@@ -429,27 +429,27 @@ export function TxPage() {
             kind={receipt.agreed ? "ok" : "warn"}
             title={
               receipt.got === null
-                ? `Queued for ${protocol}`
+                ? `Queued for ${protocolLabel(protocol)}`
                 : receipt.agreed
                   ? `Queued as “${receipt.got}”`
                   : "Queued on another channel"
             }
-            line="the loop sends it between dwells"
+            line="the daemon sends it between receive windows"
             details={
               receipt.got === null
-                ? ["the running loop holds no armed row for this protocol"]
+                ? ["the running configuration has no channel for this protocol"]
                 : !receipt.agreed
-                  ? ["this page named another row — the loop's armed set is its startup's"]
+                  ? ["this page named another channel — the running channel list comes from startup"]
                   : []
             }
             className="txp-outcome"
           >
             <dl className="txp-receipt">
-              <dt>asked</dt>
+              <dt>requested</dt>
               <dd>
                 {receipt.asked
                   ? `${receipt.asked} · ${receipt.askedHash ? `0x${receipt.askedHash}` : "no hash"}`
-                  : "nothing — the loop picks"}
+                  : "none — the daemon chooses"}
               </dd>
               <dt>reply</dt>
               <dd>
@@ -462,7 +462,7 @@ export function TxPage() {
         <div className="txp-run">
           <div className="cell">
             <div className="k">Mode</div>
-            <div className="v">{monitor ? "RX only" : "relay"}</div>
+            <div className="v">{monitor ? "receive-only" : "relay mode"}</div>
           </div>
           <div className="cell">
             <div className="k">Uptime</div>
@@ -471,15 +471,15 @@ export function TxPage() {
             </div>
           </div>
           <div className="cell">
-            <div className="k">Tx total</div>
+            <div className="k">Transmissions</div>
             <div className="v">{formatNumber(txTotal)}</div>
           </div>
           <div className="cell">
-            <div className="k">Tx errors</div>
+            <div className="k">Transmission errors</div>
             <div className="v">
               {formatNumber(status?.stats.tx_err ?? 0)}
               <br />
-              <small>snapshot; a just-queued send may be uncounted</small>
+              <small>snapshot; a newly queued send may not be counted yet</small>
             </div>
           </div>
         </div>

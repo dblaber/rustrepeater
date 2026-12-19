@@ -49,7 +49,7 @@ function Applying({ onApplied }: { onApplied?: () => void }) {
         onApplied?.();
       } else {
         setPhase("failed");
-        setMsg("no answer from the daemon after restart — check it is running");
+        setMsg("The daemon did not respond after restarting — check that it is still running.");
       }
     });
     return () => {
@@ -64,14 +64,14 @@ function Applying({ onApplied }: { onApplied?: () => void }) {
   if (phase === "waiting") {
     return (
       <div className="wo-apply">
-        <Loader2 size={13} className="spin" /> Applying…
+        <Loader2 size={13} className="spin" /> Applying changes…
       </div>
     );
   }
   if (phase === "done") {
     return (
       <div className="wo-apply done">
-        <CheckCircle2 size={13} /> Live
+        <CheckCircle2 size={13} /> Applied
       </div>
     );
   }
@@ -170,7 +170,7 @@ export function WriteOutcome({
           <div className="wo-chips">
             {wrote ? (
               <span className="chip">
-                wrote <b>{wrote}</b>
+                file <b>{wrote}</b>
               </span>
             ) : null}
             {backup ? (

@@ -1,5 +1,5 @@
 import { SignalHistogram } from "./SignalHistogram";
-import { dutyPct, freqMHz, ms } from "../format";
+import { dutyPct, freqMHz, ms, protocolLabel } from "../format";
 import type { SlotRow } from "../api";
 
 /** One identity entity assigned to a slot, flattened for the card. */
@@ -23,7 +23,7 @@ export function SlotIdentityRow({ identity }: { identity: SlotIdentity }) {
           !identity.enabled ? "dim" : identity.armed ? "teal" : "amber"
         }`}
       >
-        {!identity.enabled ? "off" : identity.armed ? "on" : "not armed"}
+        {!identity.enabled ? "disabled" : identity.armed ? "broadcasting" : "enabled · not broadcasting"}
       </span>
       <span className="slot-ident-text">
         <b>{identity.label}</b>
@@ -59,7 +59,7 @@ export function SlotCard({
       <div className="slot-head">
         <div className="name">
           {slot.name}
-          <small>{slot.protocol}</small>
+          <small>{protocolLabel(slot.protocol)}</small>
         </div>
         <span className={`rx-dot${slot.active ? " on" : ""}`}>
           <span className="pulse" />
@@ -70,7 +70,7 @@ export function SlotCard({
       <div className="freq">{freqMHz(slot.freq_hz)} MHz</div>
 
       <div className="slot-ident">
-        <span className="slot-ident-label">identity</span>
+        <span className="slot-ident-label">Identity</span>
         {identities.length ? (
           <div className="slot-ident-list">
             {identities.map((identity) => (
@@ -78,7 +78,7 @@ export function SlotCard({
             ))}
           </div>
         ) : (
-          <span className="ident-absent">none</span>
+          <span className="ident-absent">no identity assigned</span>
         )}
       </div>
 
@@ -87,7 +87,7 @@ export function SlotCard({
         <span className="chip"><b>{slot.bw_khz}</b> kHz</span>
         <span className="chip">CR <b>{slot.cr}</b></span>
         <span className="chip">LDRO <b>{slot.ldro}</b></span>
-        <span className="chip">sync <b>0x{slot.sync_word.toString(16).toUpperCase().padStart(4, "0")}</b></span>
+        <span className="chip">sync word <b>0x{slot.sync_word.toString(16).toUpperCase().padStart(4, "0")}</b></span>
         <span className="chip">preamble <b>{slot.preamble}</b></span>
         {slot.role ? (
           // Which role this air plays, and whether it was told to. MeshCore slots
@@ -98,12 +98,12 @@ export function SlotCard({
             className="chip"
             title={
               slot.role_source === "slot"
-                ? "this slot's own `role` key — the rebroadcast window is drawn from it"
-                : "no `role` on this slot, so it takes [relay] role"
+                ? "this slot's role setting chooses the rebroadcast window"
+                : "no slot role set, so it uses the default [relay] role"
             }
           >
             role <b>{slot.role.replace(/_/g, " ")}</b>
-            {slot.role_source === "relay" ? " · plan" : ""}
+            {slot.role_source === "relay" ? " · default" : ""}
           </span>
         ) : null}
       </div>
@@ -111,12 +111,12 @@ export function SlotCard({
       <div className="slot-counters">
         <div className="cell"><div className="k">RX</div><div className="v">{slot.rx}</div></div>
         <div className="cell"><div className="k">TX</div><div className="v">{slot.tx}</div></div>
-        <div className="cell"><div className="k">TX time</div><div className="v">{ms(slot.tx_ms)}</div></div>
+        <div className="cell"><div className="k">TX airtime</div><div className="v">{ms(slot.tx_ms)}</div></div>
       </div>
 
       <div>
         <div className={`duty-bar${over ? " over" : ""}`}><div style={{ width: `${duty}%` }} /></div>
-        <div className="duty-label"><span>duty</span><span>{dutyPct(slot.duty_used_ms, slot.duty_budget_ms)}</span></div>
+        <div className="duty-label"><span>duty cycle</span><span>{dutyPct(slot.duty_used_ms, slot.duty_budget_ms)}</span></div>
       </div>
 
       <div className="signal-block">
@@ -131,7 +131,7 @@ export function SlotCard({
         {hasSignal ? (
           <SignalHistogram hist={signal.rssi_hist} />
         ) : (
-          <div className="hist-label">no readings yet — passive: no sweep runs</div>
+          <div className="hist-label">no signal readings yet — passive monitoring only</div>
         )}
       </div>
     </div>

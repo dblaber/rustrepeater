@@ -67,10 +67,7 @@ pub async fn scan(State(api): State<Arc<Api>>) -> Response {
 /// The join rule, in the answer itself, because a `quiet` row is a fact about
 /// this run's sampling and nothing else.
 const PRESETS_NOTE: &str =
-    "a row belongs to a preset when it was probed under that protocol's sync word, at its \
-         SF and bandwidth, within ±bw/2 of centre — the skirt CAD detects through. only a \
-         decode is evidence: `detected` is CAD alone, and `quiet` and `unsampled` say only \
-         how this run sampled.";
+    "A row belongs to a preset when it was probed with that protocol's sync word, SF and bandwidth, within ±bw/2 of centre — the range CAD can detect through. Only a decoded packet is evidence: `detected` means CAD activity alone; `quiet` and `unsampled` describe only what this run sampled";
 
 /// The one preset table as the API serves it: protocol, id, label and the four
 /// physical fields.
@@ -384,7 +381,7 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
             // "the scan was refused" would hide a change the operator finds in
             // the file later with no memory of making it.
             v["note"] = json!(format!(
-                "[survey] was written to {} (backup {}), but the scan did not start",
+                "The [survey] settings were written to {} (backup {}), but the scan did not start",
                 w["written"], w["backup"]
             ));
         }
@@ -418,8 +415,7 @@ pub async fn post_start(State(api): State<Arc<Api>>, body: axum::body::Bytes) ->
     // so the dashboard drops and only reconnects when the run resumes.
     if !base.contains("[web]") {
         data["note"] = json!(format!(
-            "{} This file has no [web] listen, so the scan run serves no dashboard: \
-                 the page drops and returns when `{}` resumes.",
+            "{} This file has no [web] listen, so no dashboard is served during the scan. The page returns when {} resumes.",
             data["note"].as_str().unwrap_or_default(),
             data["resumes"].as_str().unwrap_or("run"),
         ));
@@ -463,33 +459,34 @@ fn check_grid(req: &Start) -> Result<(), String> {
     if let Some(sfs) = &req.sfs {
         if sfs.is_empty() {
             return Err(
-                "sfs cannot be empty — a grid with no spreading factor walks nothing".into(),
+                "sfs cannot be empty: a frequency plan needs at least one spreading factor".into(),
             );
         }
         if let Some(&bad) = sfs.iter().find(|sf| **sf < 5 || **sf > 12) {
-            return Err(format!("sf {bad} is outside LoRa's 5–12"));
+            return Err(format!("SF {bad} is outside the LoRa range 5–12"));
         }
     }
     if let Some(bws) = &req.bws {
         if bws.is_empty() {
-            return Err("bws cannot be empty — a grid with no bandwidth walks nothing".into());
+            return Err(
+                "bws cannot be empty: a frequency plan needs at least one bandwidth".into(),
+            );
         }
         if let Some(&bad) = bws.iter().find(|bw| **bw < 7 || **bw > 500) {
             return Err(format!(
-                "bw_khz {bad} is outside 7–500 (MeshCore's 62.5 kHz is written 62)"
+                "bw_khz {bad} is outside 7–500; MeshCore's 62.5 kHz is written as 62"
             ));
         }
     }
     if req.symbols.is_some_and(|s| s == 0 || s > 8) {
-        return Err("symbols takes 1–8 (the CAD detection length)".into());
+        return Err("symbols must be 1–8 (the CAD detection length)".into());
     }
     if req.step_khz.is_some_and(|s| s == 0) {
         return Err("step_khz must be at least 1".into());
     }
     if req.decode_ms.is_some_and(|d| d < 100) {
         return Err(
-            "decode_ms below 100 cannot finish a frame — it would score every detection as a \
-             timeout"
+            "decode_ms below 100 cannot allow a frame to finish; every detection would be counted as a timeout"
                 .into(),
         );
     }
@@ -502,7 +499,7 @@ fn check_grid(req: &Start) -> Result<(), String> {
 fn check_hz(hz: u32, field: &str) -> Result<(), String> {
     if !(TUNE_LO_HZ..=TUNE_HI_HZ).contains(&hz) {
         return Err(format!(
-            "{field}: {hz} Hz is outside the synthesizer's range \
+            "{field}: {hz} Hz is outside the radio's tuning range \
              ({TUNE_LO_HZ}–{TUNE_HI_HZ})"
         ));
     }
@@ -607,9 +604,7 @@ fn ensure_grid(path: &str, base: &str, req: &Start) -> Result<Wrote, (StatusCode
         None => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "the grid this request describes walks nothing: it needs at least one \
-                     frequency, one spreading factor and one bandwidth. Nothing was \
-                     written"
+                "The requested frequency plan is empty: it needs at least one frequency, one spreading factor and one bandwidth. Nothing was written"
                     .into(),
             ))
         }
@@ -644,10 +639,7 @@ fn write_grid(
             // attached: a `[survey]` written silently and walked by nothing is
             // the kind of edit nobody can account for later.
             t.decor_mut().set_prefix(
-                "\n# Written by the dashboard's \"Start a scan\": the US band walked at the \
-                 spreading factors and bandwidths the Meshtastic and MeshCore presets use (the \
-                 grid of examples/config.survey.toml). A survey run transmits nothing; relaying \
-                 resumes when the scan's window closes.\n",
+                "\n# Written by the dashboard's \"Start a scan\": the US band at the spreading factors and bandwidths used by the Meshtastic and MeshCore presets (see examples/config.survey.toml). A survey run transmits nothing; relay mode resumes when the scan window closes.\n",
             );
             t
         }
@@ -919,7 +911,7 @@ listen = \"127.0.0.1:0\"
             v["data"]["note"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("zero hits"),
+                .contains("zero CAD detections"),
             "{}",
             v["data"]["note"]
         );
@@ -1035,7 +1027,7 @@ listen = \"127.0.0.1:0\"
         assert!(v["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("synthesizer"));
+            .contains("tuning range"));
         assert!(!run.text().contains("[survey]"), "nothing was written");
         assert!(api.shared.take_restart().is_none(), "and nothing parked");
         // An empty sf list is refused for the same reason: it walks nothing.
@@ -1273,7 +1265,7 @@ mod preset_tests {
         let (view, note) = preset_view(&rows);
         let p = find(&view, "longfast-us");
         assert_eq!(p["verdict"], "detected");
-        assert!(note.contains("skirt") && note.contains("sampled"));
+        assert!(note.contains("range") && note.contains("sampled"));
         // The detected row leads the whole table: everything after it is quiet
         // or unsampled (`detected` beats both), and the list is ordered
         // heard -> detected -> quiet -> unsampled.

@@ -417,7 +417,9 @@ fn a_plan_is_validated_by_the_same_check_the_config_endpoints_use() {
     let new = rewrite_slots(BASE, &drafts).expect("rewrite");
     let (_, warnings) = check(&new).expect("a short dwell is legal, just blind");
     assert!(
-        warnings.iter().any(|w| w.contains("dwell")),
+        warnings
+            .iter()
+            .any(|w| w.contains("frames cannot complete")),
         "no warning about the blind dwell: {warnings:?}"
     );
 }
@@ -900,7 +902,7 @@ async fn sending_the_plans_own_drafts_back_changes_nothing_at_all() {
         "a no-op never parks a reload"
     );
     assert!(
-        v["data"]["note"].as_str().unwrap().contains("no change"),
+        v["data"]["note"].as_str().unwrap().contains("No changes"),
         "the answer must say there is nothing to do: {}",
         v["data"]["note"]
     );
@@ -1437,7 +1439,7 @@ async fn a_dry_run_preview_answers_the_diff_and_writes_nothing() {
         v["data"]["note"]
             .as_str()
             .unwrap()
-            .contains("nothing was written"),
+            .contains("nothing was saved or applied"),
         "{v:?}"
     );
     let diff = v["data"]["diff"].as_str().unwrap();

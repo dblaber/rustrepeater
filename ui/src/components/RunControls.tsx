@@ -192,7 +192,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
   }, [refresh, onQueued]);
 
   const label = pending
-    ? `→ ${pending.to}…`
+    ? `→ ${pending.to === "run" ? "relaying" : "monitoring"}…`
     : mode === null
       ? error
         ? "no answer"
@@ -204,11 +204,11 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
           : "scanning";
   const modeTitle =
     mode === "monitor"
-      ? "Monitor only — decodes, never transmits."
+      ? "Receive-only mode — packets are decoded, never relayed."
       : mode === "survey"
-        ? "Scanning; relaying is off until the window closes."
+        ? "Frequency scan — relaying is off until the window closes."
         : mode === "run"
-          ? "Relaying — a heard frame can leave by another slot."
+          ? "Relay mode — heard packets can be relayed."
           : "Waiting for the daemon's first answer…";
 
   const canSwitch = pending === null && busy === null;
@@ -233,10 +233,10 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
        * whose radio left is still a relay run that cannot currently do it. */}
       {live?.radio_link?.state === "lost" ? (
         <p className="run-note err" role="status">
-          radio link lost{live.radio_link.last_error ? ` — ${live.radio_link.last_error}` : ""}.{" "}
-          {live.radio_link.note ?? "the run keeps answering while the adapter is reopened."}
+          Radio connection lost{live.radio_link.last_error ? ` — ${live.radio_link.last_error}` : ""}.{" "}
+          {live.radio_link.note ?? "the dashboard and MQTT stay available while the radio is reconnected."}
           {live.radio_link.reconnect_attempts > 0
-            ? ` ${live.radio_link.reconnect_attempts} reconnect attempt(s) so far.`
+            ? ` ${live.radio_link.reconnect_attempts} reconnection attempt${live.radio_link.reconnect_attempts === 1 ? "" : "s"} so far.`
             : ""}
         </p>
       ) : null}
@@ -251,7 +251,7 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
           className="btn sm run-btn"
           disabled={busy !== null || pending !== null}
           onClick={() => void stopScan()}
-          title="Close the scan window now: the scan stops and relaying comes back"
+          title="Stop the frequency scan; relay mode resumes when it ends"
         >
           {pending || busy === "scan" ? <Loader2 size={13} className="spin" /> : <CircleOff size={13} />}
           {pending || busy === "scan" ? "Stopping scan…" : "Stop scan now"}
@@ -264,8 +264,8 @@ export function RunControls({ onQueued, destructive = false }: { onQueued?: () =
           onClick={() => void switchMode(toRelay ? "run" : "monitor")}
           title={
             toRelay
-              ? "Restart into a relay run: the daemon reloads and starts relaying"
-              : "Restart into a monitor run: monitor only, every transmit refused"
+              ? "Restart in relay mode: the daemon reloads and starts relaying"
+              : "Restart in receive-only mode: transmissions are refused"
           }
         >
           {switching ? (

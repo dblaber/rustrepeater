@@ -23,7 +23,7 @@ import {
   type UsageRow,
 } from "../api";
 import { useRoute } from "../router";
-import { clock, formatNumber, freqMHz, ms, period, relative } from "../format";
+import { clock, formatNumber, freqMHz, ms, period, protocolLabel, relative } from "../format";
 import "../styles/noise.css";
 
 /** The grid `server::dbm_hist` builds: 16 buckets, 4 dB wide, from −124 dBm.
@@ -37,27 +37,27 @@ const HIST_SPAN = 64; // 16 buckets × 4 dB
  * guessing here would put words in the daemon's mouth. */
 const SOURCES: Record<string, { label: string; tone: string; qualifier: string }> = {
   rssi_inst: {
-    label: "idle RX read",
+    label: "instantaneous RSSI",
     tone: "teal",
-    qualifier: "median GetRssiInst reads while the slot sat in RX, no frame pending",
+    qualifier: "median instantaneous RSSI readings while receiving, with no frame pending",
   },
   heard_frames: {
-    label: "bound from heard frames",
+    label: "estimated from received packets",
     tone: "amber",
     qualifier:
-      "10th percentile of the RSSI of frames this slot heard — quietest arrival, an upper bound on the floor, not an idle measurement",
+      "10th percentile of received-packet RSSI — an upper bound on the noise floor, not an idle measurement",
   },
   unavailable: {
     label: "no measurement",
     tone: "red",
-    qualifier: "nothing was measured on this slot in the window — the daemon's own caveats say why",
+    qualifier: "nothing was measured for this slot in the window — the daemon's caveats say why",
   },
 };
 
 const UNKNOWN_SOURCE = {
-  label: "unknown source",
+  label: "unknown measurement source",
   tone: "dim",
-  qualifier: "an unknown floor source — value and caveats printed without characterising it",
+  qualifier: "an unknown measurement source — value and caveats printed without guessing",
 };
 
 const isNum = (v: number | undefined | null): v is number =>
@@ -77,7 +77,7 @@ function FloorHist({ row, thermal }: { row: NoiseRow; thermal: boolean }) {
       <div
         className="noise-hist"
         role="img"
-        aria-label={`Floor histogram, ${row.hist.length} buckets of ${HIST_DB} dB from ${HIST_FLOOR} dBm, ${formatNumber(
+        aria-label={`Noise floor histogram, ${row.hist.length} bins of ${HIST_DB} dB from ${HIST_FLOOR} dBm, ${formatNumber(
           total,
         )} samples.`}
       >
@@ -86,7 +86,7 @@ function FloorHist({ row, thermal }: { row: NoiseRow; thermal: boolean }) {
             key={b.dbm}
             className={`noise-b${b.n === 0 ? " no" : ""}`}
             style={{ height: `${b.n === 0 ? 6 : Math.max(8, (b.n / max) * 100)}%` }}
-            title={`${b.dbm} to ${b.dbm + HIST_DB} dBm: ${formatNumber(b.n)} sample(s)`}
+            title={`${b.dbm} to ${b.dbm + HIST_DB} dBm: ${formatNumber(b.n)} sample${b.n === 1 ? "" : "s"}`}
           />
         ))}
         {thermalIn ? (
@@ -100,7 +100,7 @@ function FloorHist({ row, thermal }: { row: NoiseRow; thermal: boolean }) {
           <span
             className="noise-tick floor"
             style={{ left: `${pct(row.floor_dbm as number)}%` }}
-            title={`floor ${row.floor_dbm} dBm`}
+            title={`noise floor ${row.floor_dbm} dBm`}
           />
         ) : null}
       </div>
@@ -111,7 +111,7 @@ function FloorHist({ row, thermal }: { row: NoiseRow; thermal: boolean }) {
       </div>
       <p className="noise-legend">
         4 dB bins (packet-RSSI grid) · ▏thermal {thermal ? `${row.thermal_floor_dbm.toFixed(1)} dBm` : "n/a"}
-        {floorIn ? ` · ▏floor ${row.floor_dbm} dBm` : ""}
+        {floorIn ? ` · ▏noise floor ${row.floor_dbm} dBm` : ""}
       </p>
     </div>
   );
@@ -175,7 +175,7 @@ function NoiseBlock({ row, now }: { row: NoiseRow; now: number }) {
     <div className="noise-block">
       <div className="noise-block-head">
         <Gauge size={13} aria-hidden="true" />
-        <h3>Floor</h3>
+        <h3>Noise floor</h3>
         <span className={`badge ${src.tone}`} title={src.qualifier}>
           {src.label}
         </span>
@@ -183,12 +183,12 @@ function NoiseBlock({ row, now }: { row: NoiseRow; now: number }) {
 
       <Readout
         value={hasFloor ? `${row.floor_dbm} dBm` : "—"}
-        term={src.label === "no measurement" ? "no measurement in window" : "median floor"}
+        term={src.label === "no measurement" ? "no measurement in window" : "median noise floor"}
       />
 
       <dl className="noise-lines">
         <Term
-          k="now"
+          k="latest"
           v={hasNow ? `${row.now_dbm} dBm${lastAt ? ` · ${lastAt}` : ""}` : "—"}
           na={!hasNow}
           title={
@@ -210,34 +210,34 @@ function NoiseBlock({ row, now }: { row: NoiseRow; now: number }) {
           v={`${samples}${lastAt ? ` · ${lastAt}` : ""}`}
           title={
             row.source === "heard_frames"
-              ? "frames this slot heard in the window"
+              ? "packets this slot heard in the window"
               : row.source === "rssi_inst"
-                ? "GetRssiInst reads inside the window"
+                ? "instantaneous RSSI readings inside the window"
                 : "samples of the kind this block would use"
           }
         />
         <Term
-          k="thermal"
+          k="thermal floor"
           v={thermal ? `${row.thermal_floor_dbm.toFixed(1)} dBm` : "—"}
           na={!thermal}
           title={thermal ? "arithmetic for this slot's bandwidth — not a measurement" : "the answer carries no bandwidth for this slot"}
         />
         <Term
-          k="margin"
+          k="above thermal"
           v={isNum(row.margin_db) && thermal ? `${row.margin_db.toFixed(1)} dB` : "—"}
           na={!(isNum(row.margin_db) && thermal)}
           title={
             isNum(row.margin_db) && thermal
-              ? "floor − thermal: upper bound on how much of the floor is this radio and its environment"
+              ? "noise floor − thermal floor: an upper bound on the radio and environment contribution"
               : thermal
-                ? "no measured floor to subtract the thermal floor from"
+                ? "no measured noise floor to subtract the thermal floor from"
                 : "no thermal floor to subtract"
           }
         />
       </dl>
 
       <FloorHist row={row} thermal={thermal} />
-      <Caveats whose="floor" items={row.caveats} />
+      <Caveats whose="noise floor" items={row.caveats} />
     </div>
   );
 }
@@ -246,20 +246,20 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
   const gaps = row.gap_hist.reduce((a, b) => a + b.n, 0);
   const max = Math.max(1, ...row.gap_hist.map((b) => b.n));
   const none = gaps === 0;
-  const noWhy = row.frames < 2 ? "<2 frames in window" : "frames yes, no gap ring";
+  const noWhy = row.frames < 2 ? "fewer than two packets in window" : "packets heard, but no gap history";
   return (
     <div className="noise-block">
       <div className="noise-block-head">
         <Timer size={13} aria-hidden="true" />
-        <h3>Cadence</h3>
-        <span className="badge dim" title="every hearing this slot's PHY reported in the window, CRC failures included">
+        <h3>Frame gaps</h3>
+        <span className="badge dim" title="every radio event this slot heard, including CRC/header failures">
           {formatNumber(row.frames)} heard
         </span>
       </div>
 
       <Readout
         value={isNum(row.median_gap_ms) ? ms(row.median_gap_ms) : "—"}
-        term="median gap · frames this slot heard"
+        term="median time between packets"
       />
 
       <dl className="noise-lines">
@@ -267,7 +267,7 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
           k="last"
           v={isNum(row.last_gap_ms) ? ms(row.last_gap_ms) : noWhy}
           na={!isNum(row.last_gap_ms)}
-          title={isNum(row.last_gap_ms) ? "gap before the most recent frame" : noWhy}
+          title={isNum(row.last_gap_ms) ? "time before the most recent packet" : noWhy}
         />
         <Term
           k="mean"
@@ -279,10 +279,10 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
           v={isNum(row.max_gap_ms) ? ms(row.max_gap_ms) : "—"}
           na={!isNum(row.max_gap_ms)}
         />
-        <Term k="gaps" v={formatNumber(gaps)} title="intervals inside the window, counted into the buckets below" />
+        <Term k="gaps" v={formatNumber(gaps)} title="time intervals inside the window, counted into the bins below" />
       </dl>
 
-      <div className="noise-gaps" role="img" aria-label={`Gap distribution, ${formatNumber(gaps)} intervals over ${row.gap_hist.length} buckets.`}>
+      <div className="noise-gaps" role="img" aria-label={`Frame gap distribution, ${formatNumber(gaps)} intervals over ${row.gap_hist.length} bins.`}>
         {row.gap_hist.map((b) => (
           <div className={`noise-gap${b.n === 0 ? " no" : ""}`} key={b.bucket} title={`${b.bucket}: ${formatNumber(b.n)}`}>
             <span className="noise-gap-label">{b.bucket}</span>
@@ -293,26 +293,26 @@ function CadenceBlock({ row }: { row: CadenceRow }) {
           </div>
         ))}
       </div>
-      {none ? <p className="noise-na">no gaps — nothing heard twice in this window</p> : null}
-      <Caveats whose="cadence" items={row.caveats} />
+      {none ? <p className="noise-na">no gaps measured — fewer than two packets or no gap history</p> : null}
+      <Caveats whose="frame gaps" items={row.caveats} />
     </div>
   );
 }
 
 function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
   const cad = row.basis === "cad";
-  const basisLabel = cad ? "CAD probes" : row.basis === "heard_frames" ? "occupied ÷ watched" : row.basis;
+  const basisLabel = cad ? "CAD probes" : row.basis === "heard_frames" ? "frame airtime ÷ listening time" : row.basis;
   const basisTone = cad ? "teal" : row.basis === "heard_frames" ? "amber" : "dim";
   const basisWhy = cad
-    ? "CAD probes on this slot that found a preamble, over the probes made"
+    ? "CAD detections on this slot over the probes made"
     : row.basis === "heard_frames"
-      ? "transmit time of completed frames over the time this slot listened — a lower bound"
-      : "this page does not know this basis";
+      ? "frame airtime over listening time — a lower bound"
+      : "this page does not know this measurement basis";
   return (
     <div className="noise-block">
       <div className="noise-block-head">
         <Activity size={13} aria-hidden="true" />
-        <h3>Use</h3>
+        <h3>Channel use</h3>
         <span className={`badge ${basisTone}`} title={basisWhy}>
           {basisLabel}
         </span>
@@ -320,22 +320,22 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
 
       <Readout
         value={isNum(row.busy_pct) ? `${row.busy_pct.toFixed(1)} %` : "—"}
-        term={cad ? "probes busy" : "channel busy"}
+        term={cad ? "CAD probes busy" : "channel busy"}
       />
 
       <dl className="noise-lines">
         <Term
-          k="occupied"
+          k="frame airtime"
           v={ms(row.occupied_ms)}
-          title="transmit time of frames that completed in this slot's RX"
+          title="transmit time of packets that completed in this slot's receive window"
         />
         <Term
-          k="watched"
+          k="listening time"
           v={ms(row.listened_ms)}
-          title="time this slot was armed in RX or being probed"
+          title="time this slot was receiving or being probed"
         />
         <Term
-          k="probes"
+          k="CAD probes"
           v={
             isNum(row.cad_probes)
               ? `${isNum(row.cad_busy) ? formatNumber(row.cad_busy) : "—"} busy / ${formatNumber(row.cad_probes)}`
@@ -363,12 +363,12 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
           <div className="noise-false-cols" role="group" aria-label="CAD false-alarm accounting">
             <span
               className="noise-false-c"
-              title="CAD detections whose probe window closed with no header — a false alarm is neither a frame nor the noise floor"
+              title="CAD detections whose probe window closed with no header — a false detection is neither a packet nor the noise floor"
             >
               <b className={isNum(row.cad_false_hits) ? undefined : "na"}>
                 {isNum(row.cad_false_hits) ? formatNumber(row.cad_false_hits) : "—"}
               </b>
-              false hits
+              false detections
             </span>
             <span
               className="noise-false-c"
@@ -377,7 +377,7 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
               <b className={isNum(row.cad_false_pre) ? undefined : "na"}>
                 {isNum(row.cad_false_pre) ? formatNumber(row.cad_false_pre) : "—"}
               </b>
-              false pre
+              preamble only
             </span>
             <span
               className="noise-false-c"
@@ -386,12 +386,12 @@ function UsageBlock({ row, scanMode }: { row: UsageRow; scanMode: string }) {
               <b className={isNum(row.cad_late) ? undefined : "na"}>
                 {isNum(row.cad_late) ? formatNumber(row.cad_late) : "—"}
               </b>
-              late
+              incomplete CAD
             </span>
           </div>
           <p className="noise-legend">
             Of the probes that completed
-            {isNum(row.false_pct) ? ` · ${row.false_pct.toFixed(1)} % false` : ""} · a late CAD is no
+            {isNum(row.false_pct) ? ` · ${row.false_pct.toFixed(1)} % false detections` : ""} · an incomplete CAD is no
             verdict
           </p>
         </div>
@@ -406,7 +406,7 @@ function SlotBlock({ row, view }: { row: ConditionSlot; view: ConditionView }) {
     <div className="noise-slot">
       <div className="noise-slot-head">
         <span className="noise-slot-name">{row.slot}</span>
-        <span className="badge dim">{row.protocol}</span>
+        <span className="badge dim">{protocolLabel(row.protocol)}</span>
         <span className="badge mono">{freqMHz(row.freq_hz)} MHz</span>
         <span className="hist-label">last {period(view.window_s)}</span>
       </div>
@@ -437,7 +437,7 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
         <div className="notice err" role="status">
           <AlertTriangle size={16} aria-hidden="true" />
           <div>
-            <b>Channel condition read failed.</b>
+            <b>Channel conditions read failed.</b>
             <p className="n">
               {error} — a daemon older than this page has no <code>/api/noise</code>.
             </p>
@@ -445,7 +445,7 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
         </div>
       );
     }
-    if (loading) return <div className="empty">Reading the condition rings…</div>;
+    if (loading) return <div className="empty">Reading channel conditions…</div>;
     return null;
   }
 
@@ -462,10 +462,10 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
           window <b>{period(data.window_s)}</b>
         </span>
         <span className="chip">
-          scan <b>{data.scan_mode}</b>
+          scan <b>{data.scan_mode === "cad" ? "CAD" : "time-sliced RX"}</b>
         </span>
         <span className="chip">
-          answered <b>{clock(data.now)}</b>
+          updated <b>{clock(data.now)}</b>
         </span>
         <span className="chip">
           slots <b>{formatNumber(data.slots.length)}</b>
@@ -475,12 +475,11 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
       <details className="inline-help noise-about">
         <summary>About these numbers</summary>
         <p className="n">
-          Floor = <code>GetRssiInst</code> while the slot sits in RX, no frame pending — not a packet&rsquo;s
-          RSSI (that is the <b>Signal of arriving frames</b> column above); both share one dBm grid.
+          Noise floor = instantaneous RSSI while receiving, with no frame pending — not packet RSSI; both use dBm.
         </p>
         <p className="n">
-          Cadence = gaps between frames <em>this slot heard</em>, CRC failures included. Use = CAD probes
-          that found a preamble, or occupied ÷ watched on a dwell scan.
+          Frame gaps = time between packets heard, including CRC/header failures. Channel use = CAD detections
+          over probes, or frame airtime over listening time.
         </p>
       </details>
 
@@ -488,8 +487,8 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
         <div className="notice warn">
           <AlertTriangle size={16} aria-hidden="true" />
           <span>
-            Asked {period(clamped)}, daemon answered <b>{period(data.window_s)}</b> (ring capacity)
-            — every number below is over {period(data.window_s)}.
+            Asked {period(clamped)}, daemon answered <b>{period(data.window_s)}</b> (history limit)
+            — every number below covers {period(data.window_s)}.
           </span>
         </div>
       ) : null}
@@ -505,8 +504,8 @@ export function NoisePanel({ data, loading, error, askedS }: NoisePanelProps) {
           <div className="big">
             <Gauge size={22} />
           </div>
-          <b>No slots to measure</b>
-          <p className="n">A scan plan with no slot has nothing to measure, so there is nothing here.</p>
+          <b>No receive slots to measure</b>
+          <p className="n">A receive plan with no slots has nothing to measure.</p>
         </div>
       ) : (
         data.slots.map((row) => <SlotBlock key={`${row.protocol}-${row.slot}`} row={row} view={data} />)
@@ -533,9 +532,9 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
   return (
     <div className="noise-brief">
       <div className="noise-brief-head">
-        <span className="hist-label">Noise · cadence · channel use</span>
+        <span className="hist-label">Noise floor · frame gaps · channel use</span>
         <span className="hist-label nbh-window">
-          {data ? `${period(data.window_s)} · ${data.scan_mode}` : loading ? "reading…" : "no answer"}
+          {data ? `${period(data.window_s)} · ${data.scan_mode === "cad" ? "CAD" : "time-sliced RX"}` : loading ? "reading…" : "no answer"}
         </span>
         <button type="button" className="btn sm ghost noise-see" onClick={() => navigate("/metrics")}>
           See more
@@ -545,23 +544,23 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
 
       {error && !data ? (
         <p className="n">
-          <AlertTriangle size={12} aria-hidden="true" /> The channel-condition read failed ({error}
+          <AlertTriangle size={12} aria-hidden="true" /> The channel-conditions read failed ({error}
           ): a daemon older than this page has no <code>/api/noise</code>.
         </p>
       ) : !data ? (
-        <p className="n">{loading ? "Reading the condition rings…" : "No channel-condition answer yet."}</p>
+        <p className="n">{loading ? "Reading channel conditions…" : "No channel-conditions answer yet."}</p>
       ) : data.slots.length === 0 ? (
-        <p className="n">The run reports no slots, so there is nothing being measured.</p>
+        <p className="n">The run reports no receive slots, so there is nothing being measured.</p>
       ) : (
         <table className="nb-table">
           <thead>
             <tr>
               <th scope="col">Slot</th>
-              <th scope="col">Floor</th>
-              <th scope="col">Gap</th>
-              <th scope="col">Frames</th>
-              <th scope="col">Use</th>
-              <th scope="col">Floor spread</th>
+              <th scope="col">Noise floor</th>
+              <th scope="col">Frame gap</th>
+              <th scope="col">Packets</th>
+              <th scope="col">Channel use</th>
+              <th scope="col">Noise distribution</th>
             </tr>
           </thead>
           <tbody>
@@ -570,8 +569,8 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
               const cad = row.usage.basis === "cad";
               const busyKnown = isNum(row.usage.busy_pct);
               const busyWhy = cad
-                ? "CAD probes on this slot that found a preamble, over the probes made"
-                : "transmit time of completed frames over the time this slot listened — a lower bound";
+                ? "CAD detections on this slot over the probes made"
+                : "frame airtime over listening time — a lower bound";
               const histMax = Math.max(1, ...row.noise.hist.map((b) => b.n));
               const histTotal = row.noise.hist.reduce((a, b) => a + b.n, 0);
               return (
@@ -589,15 +588,15 @@ export function NoiseBrief({ data, loading, error }: NoiseBriefProps) {
                   <td>{formatNumber(row.cadence.frames)}</td>
                   <td className={busyKnown ? "" : "na"} title={busyWhy}>
                     {busyKnown ? `${row.usage.busy_pct!.toFixed(1)}%` : "—"}
-                    <span className="nb-use-k"> {cad ? "probes" : "occupied"}</span>
+                    <span className="nb-use-k"> {cad ? "CAD probes" : "frame airtime"}</span>
                   </td>
                   <td>
                     {histTotal > 0 ? (
                       <span
                         className="noise-brief-spark"
                         role="img"
-                        aria-label={`Floor sparkline for ${row.slot}, ${formatNumber(histTotal)} samples across ${row.noise.hist.length} buckets of ${HIST_DB} dB`}
-                        title={`Compressed floor histogram — ${formatNumber(histTotal)} samples, ${row.noise.hist[0].dbm} to ${row.noise.hist[row.noise.hist.length - 1].dbm + HIST_DB} dBm`}
+                        aria-label={`Noise floor distribution for ${row.slot}, ${formatNumber(histTotal)} samples across ${row.noise.hist.length} bins of ${HIST_DB} dB`}
+                        title={`Noise floor histogram — ${formatNumber(histTotal)} samples, ${row.noise.hist[0].dbm} to ${row.noise.hist[row.noise.hist.length - 1].dbm + HIST_DB} dBm`}
                       >
                         {row.noise.hist.map((b) => (
                           <span

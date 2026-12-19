@@ -168,7 +168,7 @@ fn respond_index(_path: &str) -> Response {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::CONTENT_TYPE, "text/plain")],
-            "rustrepeater: dashboard bundle unavailable\n",
+            "rustrepeater: dashboard is not built\n",
         )
             .into_response();
     };
@@ -229,7 +229,9 @@ mod tests {
     /// that knows the placeholder's marker, so a test cannot mistake one for the
     /// other.
     fn bundle_is_built() -> bool {
-        index().is_some_and(|(_, body, _)| !String::from_utf8_lossy(&body).contains("UI not built"))
+        index().is_some_and(|(_, body, _)| {
+            !String::from_utf8_lossy(&body).contains("Dashboard not built")
+        })
     }
 
     #[test]

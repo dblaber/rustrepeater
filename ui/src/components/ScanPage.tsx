@@ -71,9 +71,9 @@ const AIRFLOW: Record<string, string> = {
 };
 
 const VERDICT_WORDS: Record<SurveyPreset["verdict"], string> = {
-  heard: "decoded",
-  detected: "detected, nothing decoded",
-  quiet: "sampled, nothing detected",
+  heard: "decoded packet",
+  detected: "CAD detected, not decoded",
+  quiet: "sampled, no CAD detections",
   unsampled: "not sampled yet",
 };
 
@@ -89,14 +89,14 @@ function floorBadge(p: SurveyPreset) {
   return p.above_floor ? (
     <span
       className="badge blue"
-      title={`More hits than this radio's ${p.floor_pct}% false-arm rate predicts`}
+      title={`More CAD detections than this radio's ${p.floor_pct}% false-detection rate predicts`}
     >
       above noise floor
     </span>
   ) : (
     <span
       className="badge amber"
-      title={`CAD false-arms at ${p.floor_pct}% with nothing transmitting; this row's hits fit that`}
+      title={`CAD false detections at ${p.floor_pct}% with nothing transmitting; this row's detections fit that`}
     >
       within noise floor
     </span>
@@ -117,7 +117,7 @@ function foundLabel(found: SurveyPreset[], allNoise: boolean): string {
   if (heard > 0) {
     return `${formatNumber(heard)} preset${heard === 1 ? "" : "s"} decoded of ${n} showing activity`;
   }
-  return `${n} preset${one ? "" : "s"} showed something`;
+  return `${n} preset${one ? "" : "s"} showed CAD activity`;
 }
 
 /** The four slot keys a preset contributes, plus a name a human can read. */
@@ -223,7 +223,7 @@ export function ScanPage() {
     <>
       <PageTitle
         title="Scan"
-        summary="Which presets show activity near this radio — receiver-only, nothing transmits."
+        summary="Which presets show activity near this radio — receive only, nothing transmits."
       >
         {/* One group, the shape Channels and Slots use for a head cluster:
             the marker is the nav table's own constant, so the page says the
@@ -246,7 +246,7 @@ export function ScanPage() {
               {view?.until ? (
                 <>
                   <b>Scanning</b> — window closes <b>{countdown(view.until, Date.now() / 1000) ?? "soon"}</b>
-                  {view?.resumes ? <> · relaying resumes to <code>{view.resumes}</code></> : null}.
+                  {view?.resumes ? <> · {view.resumes === "run" ? "relay mode" : "receive-only mode"} resumes</> : null}.
                 </>
               ) : (
                 <>
@@ -261,12 +261,12 @@ export function ScanPage() {
               onClick={() => void switchNow("stop")}
             >
               <Square size={14} />
-              {busy === "stop" ? "Resuming…" : pending ? "Switching…" : "Stop and resume relaying"}
+              {busy === "stop" ? "Resuming…" : pending ? "Switching…" : "Stop scan and resume relay mode"}
             </button>
           </div>
           <div className="scan-meters">
             <span>
-              <b>{view ? formatNumber(view.targets) : "—"}</b> combinations per cycle
+              <b>{view ? formatNumber(view.targets) : "—"}</b> frequency/SF/bandwidth combinations per cycle
             </span>
             {view?.started ? <span>started {clock(view.started)}</span> : null}
             {view ? (
@@ -307,7 +307,7 @@ export function ScanPage() {
           </div>
           {view && !view.can_start ? (
             <p className="n scan-aside">
-              This config has no <code>[survey]</code> range yet; starting a scan adds one to the
+              This configuration has no <code>[survey]</code> range yet; starting a scan adds one to the
               file first.
             </p>
           ) : null}
@@ -354,8 +354,8 @@ export function ScanPage() {
 
             {allNoise ? (
               <p className="n">
-                CAD false-arms on this radio&rsquo;s own noise — no row here beats that rate, and a
-                frame only counts when it decodes.
+                CAD false detections on this radio&rsquo;s own noise — no row here beats that rate; only a
+                decoded packet counts as traffic evidence.
               </p>
             ) : null}
 
@@ -370,7 +370,7 @@ export function ScanPage() {
                       <span className="badge dim">{AIRFLOW[p.protocol] ?? p.protocol}</span>
                       {p.decoded > 0 ? <span className="badge teal">decoded</span> : null}
                       {floorBadge(p)}
-                      {p.verified ? <span className="badge dim" title="Received by this bench at least once">seen here</span> : null}
+                      {p.verified ? <span className="badge dim" title="Received by this radio at least once">received here</span> : null}
                     </div>
                     <div className="scan-hit-facts">
                       <span className="chip mono">{mhz(p.freq_hz)} MHz</span>
@@ -378,14 +378,14 @@ export function ScanPage() {
                       <span className="chip">region <b>{p.region}</b></span>
                       <span className="chip">
                         <b>{formatNumber(p.decoded)}</b>
-                        {" "}decoded of {formatNumber(p.hits)} hits · {formatNumber(p.visits)} visits
+                        {" "}decoded packets · {formatNumber(p.hits)} CAD detections · {formatNumber(p.visits)} visits
                       </span>
                       {p.last_rssi_dbm !== null ? (
                         <span
                           className="chip"
-                          title="GetRssiInst level the arm landed on — the noise floor, not a frame level"
+                          title="GetRssiInst level at the CAD detection — the noise floor, not a packet level"
                         >
-                          armed at {rssiDba(p.last_rssi_dbm)}
+                          detected at {rssiDba(p.last_rssi_dbm)}
                         </span>
                       ) : null}
                       {p.floor_pct !== null && p.floor_pct !== undefined ? (
@@ -422,8 +422,8 @@ export function ScanPage() {
                   <span className="scan-open">{showQuiet ? "hide" : "show"}</span>
                 </summary>
                 <p className="n">
-                  Sampled-nothing is this run's sample, not proof a preset is unused. A preset in a
-                  region this radio cannot tune is listed but never walked.
+                  A quiet result is only this run&rsquo;s sampling, not proof a preset is unused. A preset in an
+                  untunable region is listed but never walked.
                 </p>
                 <ul>
                   {quiet.map((p) => (
@@ -449,8 +449,8 @@ export function ScanPage() {
               >
                 <summary>
                   <span>
-                    <b>{formatNumber(view.rows.length)} raw combination{view.rows.length === 1 ? "" : "s"}</b>{" "}
-                    — the survey's own rows
+                    <b>{formatNumber(view.rows.length)} frequency/SF/bandwidth combination{view.rows.length === 1 ? "" : "s"}</b>{" "}
+                    — the scan's own results
                   </span>
                   <span className="scan-open">{showTable ? "hide" : "show"}</span>
                 </summary>
@@ -463,15 +463,15 @@ export function ScanPage() {
                       <tr>
                         <th>MHz</th>
                         <th>SF</th>
-                        <th>BW</th>
+                        <th>Bandwidth</th>
                         <th>Protocol</th>
                         <th className="num">Visits</th>
                         <th className="num">Hits</th>
-                        <th className="num">Decoded</th>
-                        <th className="num">CRC / hdr</th>
+                        <th className="num">Decoded packets</th>
+                        <th className="num">CRC/header failures</th>
                         <th className="num">Timeouts</th>
-                        <th className="num" title="GetRssiInst level the arm landed on — the noise floor, not a frame level">
-                          Armed at
+                        <th className="num" title="GetRssiInst level at the CAD detection — the noise floor, not a packet level">
+                          Detected at
                         </th>
                       </tr>
                     </thead>
@@ -496,9 +496,9 @@ export function ScanPage() {
  * nothing to join, or nothing heard this run. */
 function emptyFound(presets: SurveyPreset[]): string {
   if (presets.length === 0) {
-    return "This daemon answered no preset table — the raw combinations are still below.";
+    return "No preset table was reported — the raw combinations are still below.";
   }
-  return "Nothing heard this run.";
+  return "No packets or CAD detections this run.";
 }
 
 function Row({ r }: { r: SurveyRow }) {

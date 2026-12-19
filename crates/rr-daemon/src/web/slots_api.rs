@@ -473,7 +473,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 "matches_running": matches,
                 "warnings": warnings,
                 "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-                "note": "preview — nothing was written",
+                "note": "Preview only — nothing was saved or applied",
             }})),
         )
             .into_response();
@@ -490,7 +490,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 "matches_running": matches,
                 "warnings": warnings,
                 "new_toml": new_toml, "diff": diff, "slots": slots, "effective": summary(&cfg),
-                "note": "no change",
+                "note": "No changes",
             }})),
         )
             .into_response();
@@ -520,8 +520,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                     "warnings": warnings,
                     "new_toml": new_toml, "diff": diff, "slots": slots,
                     "effective": summary(&cfg),
-                    "note": "this run has no config file: the plan is in `new_toml` — write that \
-                             and restart",
+                    "note": "No configuration file is attached; write the plan shown manually, then restart.",
                 }})),
             )
                 .into_response(),

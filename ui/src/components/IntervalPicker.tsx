@@ -91,6 +91,8 @@ export interface IntervalPickerProps {
   floor_s?: number | null;
   /** The table's own spelling, for the notice: `[mc_advertise]`. */
   table: string;
+  /** A protocol-specific noun for identity rows whose table id is not readable. */
+  noun?: string;
   disabled?: boolean;
   /** Why the control is disabled, as a tooltip. */
   why?: string | null;
@@ -108,6 +110,7 @@ export function IntervalPicker({
   route_min_s,
   floor_s,
   table,
+  noun: nounProp,
   disabled,
   why,
   busy,
@@ -158,7 +161,7 @@ export function IntervalPicker({
   // asking where the advert setting is: three identical-looking chips, none of
   // them saying *advert*. Derived from `table` rather than passed in, so a caller
   // cannot add a picker whose summary disagrees with its own `table`.
-  const noun = NOUNS[table] ?? table;
+  const noun = nounProp ?? NOUNS[table] ?? table;
   const runningDiffers =
     runningInterval != null && fileInterval != null && runningInterval !== fileInterval;
   // A file cadence below the picker's menu is not an error to fix: it is what a
@@ -187,14 +190,14 @@ export function IntervalPicker({
       </summary>
 
       <div className="intv-body">
-        <div className="intv-row" role="group" aria-label="preset cadences">
+        <div className="intv-row" role="group" aria-label="broadcast intervals">
           {choices.map((c) => (
             <button
               key={c}
               type="button"
               className={`btn sm${fileInterval === c ? " on" : ""}`}
               aria-pressed={fileInterval === c}
-              title={c === default_s ? "the daemon's default" : undefined}
+              title={c === default_s ? "the built-in default" : undefined}
               disabled={disabled || busy || fileInterval === c}
               onClick={() => {
                 onWrite(c);
@@ -216,7 +219,7 @@ export function IntervalPicker({
           }}
         >
           <label className="intv-typed">
-            <span>or exactly</span>
+            <span>or enter an exact interval</span>
             <input
               type="number"
               className="input intv-input"
@@ -236,7 +239,7 @@ export function IntervalPicker({
             className="btn sm"
             disabled={disabled || busy || !valid || unchanged}
           >
-            {busy ? "Writing…" : unchanged ? "Already set" : `Write ${noun}`}
+            {busy ? "Saving…" : unchanged ? "No changes" : `Save ${noun} interval`}
           </button>
         </form>
 
@@ -245,23 +248,24 @@ export function IntervalPicker({
             typed under firmware's stationary raise, and a run still on the old
             cadence because the write is pending a restart. */}
         <p className="n" id="intv-range">
-          Default <b>{intervalLabel(default_s)}</b> — writes the file, arms on restart.
+          Default <b>{intervalLabel(default_s)}</b> — saves the file and applies the interval.
           {belowPicker ? (
             <>
               {" "}
-              File says <b>{intervalLabel(fileInterval as number)}</b> — faster than this picker.
+              Saved value <b>{intervalLabel(fileInterval as number)}</b> — faster than this menu.
             </>
           ) : null}
           {willRise ? (
             <>
               {" "}
-              Goes on air as <b>{intervalLabel(floor_s as number)}</b> — firmware raises it.
+              Broadcasts every <b>{intervalLabel(floor_s as number)}</b> — firmware raises the interval for a stationary
+              position.
             </>
           ) : null}
           {runningDiffers ? (
             <>
               {" "}
-              This run is on <b>{intervalLabel(runningInterval as number)}</b>.
+              Currently broadcasting every <b>{intervalLabel(runningInterval as number)}</b>.
             </>
           ) : null}
         </p>

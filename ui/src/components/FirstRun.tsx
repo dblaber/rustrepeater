@@ -62,61 +62,61 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
   if (eff.authenticated || offLoopback(eff.web_listen)) {
     steps.push({
       key: "credential",
-      title: eff.authenticated ? "Admin password is armed" : "Set an admin password",
+      title: eff.authenticated ? "Admin password is set" : "Set an admin password",
       body: eff.authenticated
-        ? "One password opens this API — this page presented one the listener accepted."
-        : `Anyone who can reach ${eff.web_listen} can put a carrier on this radio — the password is the only credential.`,
+        ? "One password protects the dashboard; this browser is signed in."
+        : `Anyone who can reach ${eff.web_listen} can transmit through this radio unless a password is set.`,
       done: eff.authenticated,
       to: "/config",
-      cta: eff.authenticated ? "Review credential" : "Set a password",
+      cta: eff.authenticated ? "Review password" : "Set a password",
     });
   }
   steps.push({
     key: "channel",
-    title: "Arm a channel key",
+    title: "Add a channel key",
     body:
       armed.length > 0
-        ? `${armed.length} key${armed.length === 1 ? "" : "s"} decode${armed.length === 1 ? "s" : ""} (${armed
+        ? `${armed.length} channel key${armed.length === 1 ? "" : "s"} ready (${armed
             .map((c) => c.name)
             .join(", ")}).`
-        : "Without a key, heard frames cannot be opened — the snoop feed marks them unreadable.",
+        : "Without a key, packets cannot be decrypted — Live → Packets marks them unreadable.",
     done: armed.length > 0,
     to: "/channels",
     cta: armed.length > 0 ? "Review channels" : "Add a channel",
   });
   steps.push({
     key: "plan",
-    title: "Set the scan plan",
+    title: "Set the receive plan",
     body:
       eff.slots.length > 0
-        ? `${eff.slots.length} slot${eff.slots.length === 1 ? "" : "s"} armed: ${eff.slots
+        ? `${eff.slots.length} slot${eff.slots.length === 1 ? "" : "s"} configured: ${eff.slots
             .map((s) => `${s.name} ${(s.freq_hz / 1e6).toFixed(3)} MHz SF${s.sf}/${s.bw_khz}k`)
             .join(" · ")}.`
-        : "The plan sets which frequency, spreading factor and bandwidth this radio listens to.",
+        : "The receive plan sets frequency, spreading factor and bandwidth.",
     done: eff.slots.length > 0,
     to: "/slots",
     cta: eff.slots.length > 0 ? "Review plan" : "Build a plan",
   });
   steps.push({
     key: "identity",
-    title: "Create an identity",
+    title: "Add an identity",
     body:
       hasMtIdentity && hasMcIdentity
-        ? "Both protocols carry an identity, so peers can attribute this radio's relays."
-        : `No ${missingIdentity} identity yet — peers cannot attribute this radio's relays without it.`,
+        ? "Meshtastic and MeshCore identities are set, so peers can attribute this radio's relays."
+        : `Missing identity: ${missingIdentity} — peers cannot attribute this radio's relays without it.`,
     done: hasMtIdentity && hasMcIdentity,
     to: "/identities",
-    cta: hasMtIdentity && hasMcIdentity ? "Review identities" : "Create identities",
+    cta: hasMtIdentity && hasMcIdentity ? "Review identities" : "Add missing identities",
   });
   steps.push({
     key: "mode",
-    title: monitor ? "Switch out of RX only" : "Relaying is armed",
+    title: monitor ? "Switch from RX-only to relay mode" : "Relay mode is active",
     body: monitor
-      ? "This run is monitoring — it decodes but repeats nothing; switch to relaying in the Run card (More ▸ Run)."
-      : "A heard frame can leave by another slot — send one from the Transmit page to see the TX lamp answer.",
+      ? "This run is receive-only — use Switch to relay mode in the Run card (on a phone, in More)."
+      : "A heard packet can be relayed — send one from Transmit to see the TX indicator answer.",
     done: !monitor,
     to: "/config",
-    cta: monitor ? "Why RX only" : "Review config",
+    cta: monitor ? "About receive-only mode" : "Review config",
   });
   return steps;
 }
@@ -142,7 +142,7 @@ export function FirstRun() {
         <div>
           <h2>Set this radio up</h2>
           <p className="fr-sub">
-            {done} of {steps.length} steps done{next ? ` · next: ${next.title.toLowerCase()}` : ""}
+            {done} of {steps.length} steps done{next ? ` · next: ${next.title}` : ""}
           </p>
         </div>
         <div className="fr-dots" aria-hidden="true">

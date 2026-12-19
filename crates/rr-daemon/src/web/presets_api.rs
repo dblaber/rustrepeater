@@ -31,8 +31,7 @@ pub const APPLIES: [&str; 5] = ["protocol", "freq_hz", "bw_khz", "sf", "cr"];
 /// Why the derived keys are missing, in the answer itself: a UI that knows the
 /// reason will not "helpfully" re-add them.
 const NOTE: &str =
-    "preamble, sync word and LDRO are derived from the protocol and the SF — a MeshCore \
-     slot on Meshtastic's sync word is deaf.";
+    "Preamble, sync word and LDRO are derived from the protocol and SF. A MeshCore slot using Meshtastic's sync word cannot hear or be heard";
 
 /// One-click starting plans: the shapes an operator actually wants on a new
 /// bench. Each is a *list of preset ids*, so this table can never invent a
@@ -54,24 +53,21 @@ fn starters() -> serde_json::Value {
         {
             "id": "mt-longfast",
             "label": "Meshtastic LongFast",
-            "note": "The US factory default. Keeps a MeshCore slot when MeshCore advertising \
-                 or relaying is on.",
+            "note": "The US factory default. Keeps a MeshCore slot when MeshCore adverts or relaying are enabled.",
             "protocol": "meshtastic",
             "presets": ["longfast-us"]
         },
         {
             "id": "mc-us-standard",
             "label": "MeshCore US standard",
-            "note": "The region standard (SF7/62.5k, sync 0x1424) — this bench's net. Keeps a \
-                 Meshtastic slot when Meshtastic nodeinfo or relaying is on.",
+            "note": "The standard USA/Canada preset (SF7, 62.5 kHz, sync 0x1424). Keeps a Meshtastic slot when Meshtastic nodeinfo or relaying are enabled.",
             "protocol": "meshcore",
             "presets": ["us-ca"]
         },
         {
             "id": "both",
             "label": "Meshtastic + MeshCore",
-            "note": "One radio scanning one Meshtastic slot and one MeshCore slot. The derived \
-                 table says how coverage splits.",
+            "note": "One radio scanning one Meshtastic slot and one MeshCore slot. The slot plan shows how receive coverage is divided.",
             "protocol": "mixed",
             "presets": ["longfast-us", "us-ca"]
         }
@@ -146,12 +142,12 @@ pub(crate) fn starters_for(cfg: &crate::config::Config) -> (Vec<serde_json::Valu
             if let Some((a, proto)) = lookup("us-ca") {
                 slots.push(slot_json(&a, proto, slots.len()));
                 added.push(
-                    "a MeshCore slot is kept because MeshCore advertising or relaying is on"
+                    "a MeshCore slot is kept because MeshCore adverts or relaying are enabled"
                         .to_string(),
                 );
             } else {
                 notes.push(format!(
-                    "{}: MeshCore slots are needed, but no MeshCore preset exists",
+                    "{}: a MeshCore slot is required, but no MeshCore preset exists",
                     st["id"]
                 ));
                 continue;
@@ -293,7 +289,7 @@ mod tests {
         let caveats = data["caveats"].as_object().expect("caveats");
         for proto in ["meshtastic", "meshcore"] {
             let caveat = caveats[proto].as_str().expect("a caveat per table");
-            assert!(caveat.contains("silence"), "{proto}: {caveat}");
+            assert!(caveat.contains("quiet channel"), "{proto}: {caveat}");
         }
     }
 

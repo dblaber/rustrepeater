@@ -175,7 +175,7 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | `GET /api/snoop/packet/<seq>` (or `…/packet/latest`) | one heard frame unpacked as far as its bytes allow — the packet viewer's data; never decrypts, never touches the radio |
 | `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view and the `condition` block |
 | `GET /api/noise[?window_s=]` | the receiver's *own* background floor per slot (`GetRssiInst`), the gaps between frames it watched, and channel-occupancy estimates |
-| `GET /api/scan` | the RX-only survey run's table: one row per frequency/SF/bandwidth/airframe combination visited, with visit, hit and decode-outcome counts — zero hits means "this run sampled it and heard nothing", never proof the frequency is empty |
+| `GET /api/scan` | the receive-only survey run's table: one row per frequency/SF/bandwidth/protocol combination visited, with visit, hit and decode-outcome counts — zero CAD detections means only that this run found none, never proof the frequency is empty |
 | `POST /api/scan/start` | stop relaying and walk the `[survey]` grid for a bounded window (writes the default grid if the file has none; the run returns to the mode it stopped) |
 | `POST /api/scan/stop` | close the scan window now; relaying resumes |
 
@@ -302,7 +302,7 @@ curl -s "localhost:8080/api/nodes?n=1" | jq '.data.relays[0]'
 | `direct_rule` | the rule in words, so a page never has to describe a filter it did not compute |
 | `truncated` | `total > count` |
 | `nodes[]` | the rows, below |
-| `airframe`, `airframe_rule` | which protocol the rows were narrowed to, and that rule in words (`both protocols`, `MeshCore rows only`) so the page's subtitle cannot claim one the daemon did not apply |
+| `airframe`, `airframe_rule` | which protocol the rows were narrowed to, and that rule in words (`both protocols`, `MeshCore nodes only`) so the page's subtitle cannot claim one the daemon did not apply |
 | `by_airframe` | the **whole table's** split, deliberately never filtered, so a page can print "255 Meshtastic · 1 MeshCore" beside a MeshCore-only list without counting rows `n` cut |
 | `relays[]` | the relay/path bytes heard on the air, with what they resolve to, **narrowed by `protocol` exactly as `nodes[]` is** — a relay byte is one protocol's addressing (fact 29), so a MeshCore read that answered thirty Meshtastic relays under one MeshCore node read as a filter that did not work. `relays_note` replaces it when the table is empty, because "nothing has been repeated in front of this antenna" is an answer, not a gap; under a filter it names the protocol it checked |
 
@@ -875,7 +875,7 @@ not this endpoint's call.
 * **`"dry_run": true` is the review pass.** The same candidate, validated by the
   same `check`, answered with the same document — `changed`, the diff, the armed
   per-slot view, the warnings — and nothing written: no file, no `.bak`, no parked
-  reload (`restarting: false`, note `preview — nothing was written`). A refusal
+  reload (`restarting: false`, note `Preview only — nothing was saved or applied`). A refusal
   comes out of the validation arm above carrying the same payload, so what Preview
   shows is what Apply would answer. The dashboard's Preview button sends it; before
   this flag existed, Preview POSTed the write route and wrote the file, which made
@@ -932,7 +932,7 @@ candidate goes through `Config::validate`, and a no-op write moves no byte and
 answers `the file already says enabled = true` (or `false`). A write answers
 `restart_required` plus `restarting`, and by default parks the reload that arms
 the new bit with no second click (note `restarting`). `"restart": false` stages
-it and answers the clause naming what is staged — `restart to arm the MeshCore
+it and answers the clause naming what is staged — `restart to enable the MeshCore
 relay`, or `restart to stop the MeshCore relay` — and until the loop is off and
 back on it keeps relaying exactly as it did.
 
@@ -1063,10 +1063,10 @@ all, which is why this endpoint writes the file instead of handing text to
   re-rendered, and a new block is appended as text.
 * It writes, and by default reloads the run onto what it wrote, answering
   `restarting: true` with the note `restarting`. `"restart": false` stages the
-  edit and answers one clause naming what is staged — `restart to bind the new
-  key` (`set`), `restart to bind the new name` (`rename`), `restart to drop the
-  channel` (`remove`); a no-op answers `the file already said this`. The running loop keeps the config it armed with until
-  a restart — nothing is on air before one — and `restart_required: true` with
+  edit and answers one clause naming what is staged — `restart to use the new
+  key` (`set`), `restart to rename the channel` (`rename`), `restart to remove the
+  channel` (`remove`); a no-op answers `The saved configuration already matches.` The running loop keeps the configuration it started with until the daemon reloads —
+  and `restart_required: true` with
   `matches_running: false` afterwards are where that fact is answered.
 * The peer gate is `[web] key_edits` (see *Enabling it*) and covers all three
   actions: a `loopback` run refuses a network peer with `403 not_loopback` and
@@ -1129,10 +1129,10 @@ whenever the file names no `[[mc_channels]]` entry, and the matching
 {"armed":true,
  "meshtastic":{"armed":true,"builtin":true,"name":"default #1","hash":"02",
    "psk_index":1,"bytes":16,"source":"meshtastic-firmware",
-   "is_tx_default":false,"note":"Tried on any hash no row covers. Receive only."},
+   "is_tx_default":false,"note":"Tried against any hash not covered by a configured channel. Receive only."},
  "meshcore":{"armed":true,"builtin":true,"name":"Public","hash":"11",
    "bytes":16,"source":"meshcore-firmware",
-   "is_tx_default":true,"note":"One hash. Signs a MeshCore send while the file has no row."}}
+   "is_tx_default":true,"note":"One hash. Used to sign a MeshCore message while the file has no MeshCore channel row."}}
 ```
 
 `note` is **one short line**, because the dashboard prints it in a table column: the
@@ -1248,7 +1248,7 @@ which of the two files was wrong.
 entities — and holds the same contract: `restart` in the body, `restarting` in
 the answer, and a write that moved the file parks the reload. One of its notes
 is the deliberate exception to the collapse: `remove` keeps its own sentence
-mid-reload (`identity removed — its carrier is dormant, not invalid`), because
+mid-reload (`identity removed — it is no longer assigned to a slot`), because
 it states what a removed identity *is*, not something the operator still has to
 do.
 
@@ -1406,8 +1406,8 @@ no-op path so the two cannot disagree about what their flags mean):
 | `restarting` | whether **this write** parked the reload that arms it (see *Write, and it applies itself*). Every route takes `restart` and defaults it to `true`; the three cases that answer `false` are `changed: false`, `"restart": false`, and a `[[radios]]` fabric run, which refuses to re-exec the one process serving every board. `POST /api/config/password` has neither field: it swaps the live credential instead of reloading |
 | `matches_running` | that same comparison, `null` when the run has no file behind it |
 | `new_toml`, `diff` | the candidate and its unified diff — **scrubbed** of every secret either text contains |
-| `warnings` | one list, in the order it is built: what `check` found in the candidate (a dwell that blinds a slot), then what the action does to the air in the operator's terms (`action_warnings` — a moved key path, a slot the plan has no row for), then the write's own note (a tightened file mode) |
-| `note` | **one short clause**, because `restart_required`, `changed`, `restarting` and `matches_running` are the fields a machine reads and a note that restates them has to be read past to reach what is new. A write that parked a reload answers the single word `restarting` — a box that says the run is reloading and then promises `restart to apply what changed` is the daemon contradicting its own spinner, which is what the operator's 2026-12-11 complaint was about — and every clause below is what a **staged** write answers instead. It names what the restart does, in the card's own words: `restart to start broadcasting` / `stop broadcasting` / `apply what changed`, and for `[position]` `restart to start broadcasting the position` / `stop broadcasting the position` / `apply the new position`. A `disable` of an airframe this run **is** broadcasting appends that run's own countdown — `— until then, the next frame goes out in 52 s`, `— this run's next frame is already due`, `— nothing has gone out in this run yet` — because the write cannot stop the frame already timed; the clause is phrased as a consequence of not having restarted yet, because the old `next frame due in 52 s` beside `stop the schedule` read as the daemon promising two opposite things in one line (operator report, 2026-12-11). A run with no scheduler for that airframe (a monitor run, a fabric radio whose slots belong to another board) gets the same one clause — the unarmed fact belongs to the card's not-armed badge and the startup banner, and the operator's second report on 2026-12-11 called `; nothing is scheduled in this run` "does not help the user". When nothing moved: `the file already said this`, or, for a `disable` of a table the file never had, `already off — the file has no [mc_advertise] block`. On the dashboard these routes render as **`Config updated`** — `No changes` for a write that moved nothing — and a write that parked a reload adds a live `Applying…` → `Live` line instead of a clause or a button; the `Restart daemon` button stays only where the daemon did **not** park one (a staged write, a `[[radios]]` fabric) |
+| `warnings` | one list, in the order it is built: what `check` found in the candidate (a receive window that cannot complete a frame), then what the action does to the air in the operator's terms (`action_warnings` — a moved key path, a slot the plan has no row for), then the write's own note (a tightened file mode) |
+| `note` | **one short clause**, because `restart_required`, `changed`, `restarting` and `matches_running` are the fields a machine reads and a note that restates them has to be read past to reach what is new. A write that parked a reload answers the single word `restarting` — a box that says the run is reloading and then promises `restart to apply what changed` is the daemon contradicting its own spinner, which is what the operator's 2026-12-11 complaint was about — and every clause below is what a **staged** write answers instead. It names what the restart does, in the card's own words: `restart to start broadcasting` / `stop broadcasting` / `apply what changed`, and for `[position]` `restart to start broadcasting the position` / `stop broadcasting the position` / `apply the new position`. A `disable` of an airframe this run **is** broadcasting appends that run's own countdown — `— until then, the next frame goes out in 52 s`, `— this run's next frame is already due`, `— nothing has gone out in this run yet` — because the write cannot stop the frame already timed; the clause is phrased as a consequence of not having restarted yet, because the old `next frame due in 52 s` beside `stop the schedule` read as the daemon promising two opposite things in one line (operator report, 2026-12-11). A run with no scheduler for that airframe (a monitor run, a fabric radio whose slots belong to another board) gets the same one clause — the unarmed fact belongs to the card's not-armed badge and the startup banner, and the operator's second report on 2026-12-11 called `; nothing is scheduled in this run` "does not help the user". When nothing moved: `The saved configuration already matches.`, or, for a `disable` of a table the file never had, `already off — the file has no [mc_advertise] block`. On the dashboard these routes render as **`Config updated`** — `No changes` for a write that moved nothing — and a write that parked a reload adds a live `Applying changes…` → `Applied` line instead of a clause or a button; the `Restart daemon` button stays only where the daemon did **not** park one (a staged write, a `[[radios]]` fabric) |
 | `planned` | the table as this file will arm it after a restart — `config_api::summary`'s own view, not a second spelling of the same four facts |
 
 `new_toml` and `diff` are scrubbed because an appended block lands at the **end** of
@@ -1644,12 +1644,12 @@ curl -s -u admin:first-secret -X POST localhost:8080/api/config/password \
 | `written`, `backup` | the file and its `.bak` (both `0600`), or `null` when nothing was written |
 | `changed` | whether the credential actually moved. `false` means no write and no `.bak` |
 | `password_set` | the file now states a password — true on every `200`, including the no-op |
-| `now_enforced` | the running listener checks the new value **now**: the verifier was swapped in this same call, so nothing waits on a restart |
+| `now_enforced` | the running web listener uses the new password **now**: the verifier was swapped in this same call, so nothing waits on a restart |
 | `restart_required` | `false`, always: the credential belongs to the listener, and the listener was moved |
 | `matches_running` | file vs the text this run loaded — `false` after a real change, `null` with no file behind the run |
 | `new_toml`, `diff` | the candidate and its unified diff, with the hash line as `[redacted]` |
 | `warnings` | what `check` found in the candidate, then the write's own notes: a tightened file mode, or a cleartext `admin_password` line removed |
-| `note` | one clause: a write answers `the running listener checks the new password now — sign in again with it` — which is also why `matches_running` is `false` without anything being pending; a no-op answers `{the config file's path} already held this password` |
+| `note` | one clause: a write answers `The running web listener now uses the new password; sign in again with it` — which is also why `matches_running` is `false` without anything being pending; a no-op answers `{the config file's path} already has this password` |
 
 | status | when |
 | --- | --- |
@@ -1806,7 +1806,7 @@ plus one `view` object:
 | `port` | Meshtastic only: `{number, name, known, carries}` — `3` becomes `POSITION_APP` with a cited note about what that port carries, from `rustmesh_meshtastic::ports`; an unknown port stays `number: 67, known: false` with no invented name |
 | `content` | what it carries, as a tagged object: `kind: "text"` + the string, `"position"` + `{lat, lon, altitude_m, precision_bits, location_source, time}`, `"nodeinfo"` + the claimed `nodeinfo` (`long_name`, `short_name`, `hw_model` and `role` each as `{raw, name}`), `"routing"` (an `error_reason`, a route request/reply, or `{kind: "ack"}` — an empty `Routing` *is* firmware's success ack), `"route_discovery"` + `{route[], snr_towards[], route_back[], snr_back[]}` with node ids as `!aabbccdd`, `"waypoint"`, `"advert"` + the claimed `name`/`node_id`, or `"undecoded"` + a length when the port parsed but this build names no decoder for it. **Absent, not empty**, when nothing opened the frame |
 | `content`'s route SNRs | `snr_towards` / `snr_back` are **dB**, index-aligned with the node list beside them, and a `null` at a position is firmware's `INT8_MIN` sentinel — that hop's level was never measured (`insertUnknownHops` pads it, `fw:src/modules/TraceRouteModule.cpp:398-404`) — not a reading of 0 dB and not a gap in our decode. `snr_note` carries the same sentence in the reply. On the wire these are `repeated int32` at quarter-dB scale (`mesh.pb.h:2603-2607`), which is a different shape from the `route` arrays beside them; reading them as `fixed32` returned an empty list on every real frame, because a two-hop SNR run is 11 bytes |
-| `request` | **only when the opened `Data` asked for something** — `want_response` set, or a `request_id`/`reply_id` present. `want_response`, `request_id`, `reply_id`, `in_message_dest`, `in_message_source`, `bitfield` and a `note` saying what firmware does with them (`setReplyTo`: `to` = the requester, `request_id` = the request's id) and that **this daemon relays and has no TX path for a frame its scan loop did not schedule** (audit gaps 24/26). The in-message `dest`/`source` are the `Data`'s own fields and are *not* the header's `to`/`from`, which `address` carries; firmware builds a reply from the header's `from`, not from `source`. `bitfield` bit 2 (`is_automation`) is self-reported and the note says so. A plain text packet has no `request` key at all — proto3 never writes a false `want_response`, so absence is the normal case and an empty block would read as a second answer. Only ever present on a frame a key opened: these fields live in the encrypted payload, not the header |
+| `request` | **only when the opened `Data` asked for something** — `want_response` set, or a `request_id`/`reply_id` present. `want_response`, `request_id`, `reply_id`, `in_message_dest`, `in_message_source`, `bitfield` and a `note` saying what firmware does with them (`setReplyTo`: `to` = the requester, `request_id` = the request's id) and that **this daemon relays packets but does not originate a new traceroute request** (audit gaps 24/26). The in-message `dest`/`source` are the `Data`'s own fields and are *not* the header's `to`/`from`, which `address` carries; firmware builds a reply from the header's `from`, not from `source`. `bitfield` bit 2 (`is_automation`) is self-reported and the note says so. A plain text packet has no `request` key at all — proto3 never writes a false `want_response`, so absence is the normal case and an empty block would read as a second answer. Only ever present on a frame a key opened: these fields live in the encrypted payload, not the header |
 | `path[]`, `path_note` | MeshCore flood path, one hex byte per relay — `"0xb4"`. They are shown **as bytes**: a byte is a relaying node's public-key prefix (fact 29), so it resolves to a node only against an identity this daemon has seen, and that resolution is `/api/nodes`'s `relays[].candidates[]`, not this endpoint's guess. `path_note` says so in the reply |
 | `structure[]` | the field tree — Meshtastic's is the protobuf wire tree recursed and named where firmware names a field (`mesh.proto.Position`, `latitude_i`), MeshCore's is the frame's own layout (`structure_note` says it is not protobuf). Numbers stay numbers where nothing names them |
 | `caveats[]` | what this reply cannot claim: an advert's id and name are claims because the Ed25519 signature is not verified here (fact 19); plaintext is what *one* key produced |
@@ -1939,8 +1939,7 @@ A row counts what the loop did with one combination:
 
 **Zero hits is not an empty frequency.** Detection is probabilistic and the
 run visits each combination once per cycle, so `hits: 0` means exactly and
-only "one visit per cycle: zero hits means this run did not detect it — never that the band
-is empty". The same `note`
+only "each combination is visited once per cycle; zero CAD detections means only that this run found none, never that the band is empty". The same `note`
 travels in every answer, and a page is expected to carry it beside the table —
 an operator reading the survey as a spectrum map would be reading a sampling
 artefact as a fact about the air.
@@ -2416,7 +2415,7 @@ scan plan as drafts and writes them through one call.
   arbitrary pasted TOML; the slot plan no longer needs it. The UI shows the diff
   before the write and drops the draft afterwards, because the file on disk is now
   the draft. A write that moved the file parks the run's own reload, so the box
-  shows `Applying…` and then `Live`; a plan that did not move answers `No changes`
+  shows `Applying changes…` and then `Applied`; a plan that did not move answers `No changes`
   and costs no radio gap. The running loop never retunes mid-dwell — that is what
   `restart_required` and `matches_running` still answer while the new process is
   on its way.

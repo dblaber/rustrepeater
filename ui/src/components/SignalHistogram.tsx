@@ -10,10 +10,19 @@
 export function SignalHistogram({ hist }: { hist: number[] }) {
   const max = Math.max(1, ...hist);
   return (
-    <div className="hist" role="img" aria-label="RSSI histogram">
-      {hist.map((n, i) => (
-        <div key={i} className={`bar${n === 0 ? " none" : ""}`} style={{ height: `${Math.max(6, (n / max) * 100)}%` }} title={`${-124 + i * 4} dBm: ${n}`} />
-      ))}
+    <div className="hist" role="img" aria-label="RSSI distribution">
+      {hist.map((n, i) => {
+        const from = -124 + i * 4;
+        const range = i === hist.length - 1 ? `${from} dBm or louder` : `${from} to ${from + 4} dBm`;
+        return (
+          <div
+            key={i}
+            className={`bar${n === 0 ? " none" : ""}`}
+            style={{ height: `${Math.max(6, (n / max) * 100)}%` }}
+            title={`${range}: ${n} sample${n === 1 ? "" : "s"}`}
+          />
+        );
+      })}
     </div>
   );
 }
