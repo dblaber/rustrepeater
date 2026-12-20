@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo/logo.svg" alt="rustmesh" width="96" />
+</p>
+
 # rustmesh
 
 A modular Rust stack for LoRa mesh applications: SX1262 radio drivers for CH341

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo/logo.svg" alt="rustrepeater" width="96" />
+</p>
+
 # rustrepeater
 
 A Linux LoRa repeater for Meshtastic and MeshCore — including both protocols on
