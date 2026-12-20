@@ -23,6 +23,7 @@ mod dedup;
 mod engine;
 mod fabric;
 mod mc_links;
+mod mc_requests;
 mod mc_routes;
 mod mqtt;
 mod mqtt_proto;

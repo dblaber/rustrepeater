@@ -2387,6 +2387,47 @@ pub mod identity {
             self.0.sign(msg).to_bytes()
         }
 
+        /// The unicast shared secret with another node — MeshCore's
+        /// `Identity::calcSharedSecret` (`mc:src/Identity.cpp:155`), which is
+        /// `ed25519_key_exchange` (`mc:lib/ed25519/key_exchange.c`): an X25519
+        /// exchange in which
+        ///
+        /// - the scalar is the first 32 bytes of firmware's 64-byte expanded
+        ///   private key, which `ed25519_create_keypair` fills with
+        ///   `SHA-512(seed)` clamped (`keypair.c`) — so from a seed it is
+        ///   `clamp(SHA-512(seed)[..32])`, exactly what
+        ///   `curve25519_dalek`'s `clamp_integer` applies; and
+        /// - the peer's Ed25519 public key becomes a Montgomery u-coordinate
+        ///   `(1+y)/(1-y)` — firmware reads the bytes with `fe_frombytes`,
+        ///   which masks bit 255, so the sign bit does not enter the math.
+        ///
+        /// `None` only when the peer bytes are not a valid Ed25519 point; a
+        /// real node never sends one, and refusing keeps a garbage "secret"
+        /// from becoming a garbage reply.
+        ///
+        /// The result feeds [`crate::unicast::encrypt_then_mac`] /
+        /// [`crate::unicast::mac_then_decrypt`] the way firmware's
+        /// `Utils::encryptThenMAC` / `MACThenDecrypt` use it: the first 16
+        /// bytes key AES-128-ECB, all 32 key the HMAC-SHA256 whose first two
+        /// bytes are the on-air MAC. Graded against firmware's own C
+        /// arithmetic by `tools/mc-ecdh-oracle`.
+        pub fn shared_secret(&self, peer_pub: &[u8; 32]) -> Option<[u8; 32]> {
+            use curve25519_dalek::edwards::CompressedEdwardsY;
+            use sha2::{Digest as _, Sha512};
+            // The scalar is SHA-512(seed)'s first 32 bytes — firmware's
+            // `ed25519_create_keypair` stores exactly that (clamped) as the
+            // first half of its 64-byte expanded key, and the exchange
+            // ladder consumes it from there.
+            let mut scalar = [0u8; 32];
+            scalar.copy_from_slice(&Sha512::digest(self.seed())[..32]);
+            // `mul_clamped` applies the clamp itself, byte-identical to the
+            // ladder's `e[0] &= 248; e[31] &= 63; e[31] |= 64`.
+            let peer = CompressedEdwardsY::from_slice(peer_pub)
+                .ok()?
+                .decompress()?;
+            Some(peer.to_montgomery().mul_clamped(scalar).to_bytes())
+        }
+
         /// A signed `PAYLOAD_TYPE_ADVERT` payload: `pubkey | ts | sig | data`.
         ///
         /// `timestamp` must be **strictly newer** than the last advert this key
@@ -2972,5 +3013,919 @@ pub mod identity {
                 "a position changes the signed bytes"
             );
         }
+
+        fn hex32(b: &[u8; 32]) -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+
+        /// The vectors `tools/mc-ecdh-oracle/check.sh` pins — output of
+        /// firmware's own `ed25519_key_exchange` compiled from the pinned
+        /// reference checkout. If this test and the oracle ever disagree, one
+        /// of them is wrong, and the oracle is the arithmetic a real node runs.
+        #[test]
+        fn shared_secret_matches_the_firmware_vectors() {
+            let a = Keys::from_seed([0x2a; SEED_LEN]);
+            let b = Keys::from_seed([0x2b; SEED_LEN]);
+            let signbit = Keys::from_seed([0x02; SEED_LEN]);
+            // The pubkeys the oracle derived from the same seeds: the
+            // seed→point derivation has to agree too, or the peer bytes below
+            // are not the bytes a real node would send.
+            assert_eq!(
+                hex32(&a.pubkey()),
+                "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
+            );
+            assert_eq!(
+                hex32(&b.pubkey()),
+                "4508a07aa941707f3eb2db94c8897a80b2c1197476b6de213ac273df7d86c4ff"
+            );
+            // V1: two nodes.
+            assert_eq!(
+                hex32(&a.shared_secret(&b.pubkey()).expect("valid point")),
+                "cc9861e580e49ad607f4a7476f520df8bfed0d4d5c8ea63cfc4a87e825f9eb33"
+            );
+            // V2: a self-pair — a different secret from V1 under the same
+            // seed, which is the oracle's control against an exchange that
+            // ignores the peer key.
+            assert_eq!(
+                hex32(&a.shared_secret(&a.pubkey()).expect("valid point")),
+                "6ac6dfbb5d5b2f1845ab8c8a71887b86a7d832a9878ee83288bda1f2e1426759"
+            );
+            // V3: the firmware's own known-good test client key as the peer
+            // (`mc:src/Identity.cpp:85-90`).
+            let test_client: [u8; 32] =
+                unhex("1ec77175b0918ed206f9ae04ec136d6d5d4315bb26305427f645b492e9350c10")
+                    .try_into()
+                    .expect("32 bytes");
+            assert_eq!(
+                hex32(&a.shared_secret(&test_client).expect("valid point")),
+                "0a4da7f605be601e3dc7f7b99624b02de1ad7b4b48074545aebbd6e4ac1f5a26"
+            );
+            // V4: a peer public key with its sign bit set — firmware masks
+            // bit 255 in `fe_frombytes`, so the sign must not enter the
+            // Montgomery conversion.
+            assert_eq!(signbit.pubkey()[31] & 0x80, 0x80, "the vector's point");
+            assert_eq!(
+                hex32(&a.shared_secret(&signbit.pubkey()).expect("valid point")),
+                "b3a60de7df81218c26e17694960af396337e8e07996a877decf9d96d61256a1d"
+            );
+        }
+
+        #[test]
+        fn shared_secret_is_symmetric() {
+            // What firmware's own `validatePrivateKey` test asserts (ss1 ==
+            // ss2): each side computing with the other's public key lands on
+            // the same secret.
+            let a = Keys::from_seed([0x2a; SEED_LEN]);
+            let b = Keys::from_seed([0x2b; SEED_LEN]);
+            assert_eq!(a.shared_secret(&b.pubkey()), b.shared_secret(&a.pubkey()));
+        }
+
+        #[test]
+        fn shared_secret_refuses_a_point_that_is_not_on_the_curve() {
+            // y=2 has no x on the Edwards form; firmware's ladder would
+            // compute over the raw bytes regardless, but a real node never
+            // sends one, and refusing keeps a garbage "secret" from becoming
+            // a garbage reply.
+            let a = Keys::from_seed([0x2a; SEED_LEN]);
+            let mut bad = [0u8; 32];
+            bad[0] = 2;
+            assert!(a.shared_secret(&bad).is_none());
+        }
+    }
+}
+
+/// Unicast requests and the replies a repeater owes them.
+///
+/// Everything here is cited to `mc:src/Mesh.cpp` (`Mesh::onRecvPacket`,
+/// `createDatagram`, `createPathReturn`), `mc:src/Utils.cpp`
+/// (`encryptThenMAC`/`MACThenDecrypt`) and the reference repeater's answer
+/// handlers (`mc:examples/simple_repeater/MyMesh.cpp`). The crypto is the
+/// group channel's, widened to a 32-byte secret: the first 16 bytes key
+/// AES-128-ECB and all 32 key the HMAC-SHA256 whose first two bytes are the
+/// on-air MAC — [`crate::channel::calc_mac`]'s zero-pad-to-32 is the identity
+/// on a 32-byte secret, so one definition serves both families.
+///
+/// The secret itself is [`crate::identity::Keys::shared_secret`] (ECDH over
+/// Ed25519 keys, graded against firmware's C arithmetic by
+/// `tools/mc-ecdh-oracle`).
+pub mod unicast {
+    use crate::channel::{self, AES_KEY_LEN, MAC_LEN};
+    use crate::{MAX_PACKET_PAYLOAD, MAX_PATH_BYTES, ROUTE_DIRECT, ROUTE_FLOOD};
+
+    /// `CIPHER_MAC_SIZE` (`mc:src/MeshCore.h`): the truncated HMAC on the wire.
+    pub const CIPHER_MAC_SIZE: usize = MAC_LEN;
+    /// `CIPHER_BLOCK_SIZE` / `CIPHER_KEY_SIZE`: AES-128, so the block and key
+    /// sizes are the same 16 bytes.
+    pub const CIPHER_BLOCK_SIZE: usize = AES_KEY_LEN;
+    /// The plaintext ceiling a unicast datagram carries — `createDatagram`'s
+    /// guard (`mc:src/Mesh.cpp:489-491`): `data_len + MAC + BLOCK-1` must fit
+    /// the payload, or the packet is not built.
+    pub const MAX_UNICAST_PLAINTEXT: usize =
+        MAX_PACKET_PAYLOAD - CIPHER_MAC_SIZE - (CIPHER_BLOCK_SIZE - 1);
+    /// `MAX_COMBINED_PATH` (`mc:src/Mesh.cpp:440`): a PATH return's encrypted
+    /// interior — the return path plus any bundled extra — must fit this.
+    pub const MAX_COMBINED_PATH: usize = MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE;
+
+    /// `BaseChatMesh` request sub-types (`mc:src/helpers/BaseChatMesh.h:18-19`,
+    /// `docs/payloads.md` "Request"): what a REQ's plaintext asks for.
+    pub const REQ_GET_STATUS: u8 = 0x01;
+    /// Deprecated in firmware (`docs/payloads.md`), and the reference repeater
+    /// has no branch for it — a stock node answers it with silence.
+    pub const REQ_KEEP_ALIVE: u8 = 0x02;
+    pub const REQ_GET_TELEMETRY: u8 = 0x03;
+    /// Sensor nodes' time-series query — a repeater with no sensors has no
+    /// answer to give.
+    pub const REQ_GET_MIN_MAX_AVG: u8 = 0x04;
+    /// Admin family: the ACL query is gated on `sender->isAdmin()`
+    /// (`MyMesh.cpp:262`).
+    pub const REQ_GET_ACL: u8 = 0x05;
+    pub const REQ_GET_NEIGHBOURS: u8 = 0x06;
+    /// `FIRMWARE_VER_LEVEL >= 2` (`MyMesh.cpp:51`): firmware version, node
+    /// name and the owner's contact string.
+    pub const REQ_GET_OWNER_INFO: u8 = 0x07;
+
+    /// `ANON_REQ` sub-types (`MyMesh.cpp:55-57`): the anonymous family a
+    /// not-yet-known client uses, all of them direct-routed except login.
+    pub const ANON_REQ_REGIONS: u8 = 0x01;
+    pub const ANON_REQ_OWNER: u8 = 0x02;
+    /// "just remote clock" — the liveness/clock-sync request, the ANON family's
+    /// ping.
+    pub const ANON_REQ_BASIC: u8 = 0x03;
+
+    /// Firmware's login test (`MyMesh.cpp:582`): a sub-type of `0` or of a
+    /// printable character is a **password**, not a request sub-type — the
+    /// anonymous family's login leg, and admin by definition.
+    pub fn anon_is_login(req_type: u8) -> bool {
+        req_type == 0 || req_type >= b' '
+    }
+
+    /// What a REQ sub-type asks for, in `docs/payloads.md`'s words.
+    pub fn req_type_name(t: u8) -> &'static str {
+        match t {
+            REQ_GET_STATUS => "get stats",
+            REQ_KEEP_ALIVE => "keepalive (deprecated)",
+            REQ_GET_TELEMETRY => "get telemetry",
+            REQ_GET_MIN_MAX_AVG => "get min/max/avg",
+            REQ_GET_ACL => "get acl",
+            REQ_GET_NEIGHBOURS => "get neighbours",
+            REQ_GET_OWNER_INFO => "get owner info",
+            _ => "unknown",
+        }
+    }
+
+    /// What an ANON_REQ sub-type asks for.
+    pub fn anon_req_type_name(t: u8) -> &'static str {
+        match t {
+            ANON_REQ_REGIONS => "regions",
+            ANON_REQ_OWNER => "owner info",
+            ANON_REQ_BASIC => "clock + status",
+            _ => "unknown",
+        }
+    }
+
+    // ---------------------------------------------------------------- crypto
+
+    /// `Utils::encryptThenMAC` (`mc:src/Utils.cpp:127-145`): the two-byte
+    /// HMAC-SHA256 of the ciphertext first, then the zero-padded AES-128-ECB
+    /// ciphertext. One call produces the whole sealed tail of a unicast
+    /// payload.
+    pub fn encrypt_then_mac(secret: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
+        let ct = channel::encrypt_ecb(secret, plaintext)?;
+        let mac = channel::calc_mac(secret, &ct);
+        let mut out = Vec::with_capacity(CIPHER_MAC_SIZE + ct.len());
+        out.extend_from_slice(&mac);
+        out.extend_from_slice(&ct);
+        Some(out)
+    }
+
+    /// `Utils::MACThenDecrypt` (`mc:src/Utils.cpp:47-77`): verify the leading
+    /// two bytes against the HMAC of the ciphertext, then decrypt. The MAC is
+    /// the authentication — a wrong key simply fails here, which is what lets
+    /// a repeater try candidate senders' keys and keep the one that opens.
+    /// The decrypted tail keeps firmware's zero padding (callers parse by
+    /// offset, as `Mesh::onRecvPacket`'s handlers do).
+    pub fn mac_then_decrypt(secret: &[u8], macanddata: &[u8]) -> Option<Vec<u8>> {
+        if macanddata.len() <= CIPHER_MAC_SIZE {
+            return None; // "invalid src bytes"
+        }
+        let (heard, ct) = macanddata.split_at(CIPHER_MAC_SIZE);
+        if ct.is_empty() || !ct.len().is_multiple_of(CIPHER_BLOCK_SIZE) {
+            return None; // "reject non-block-aligned ciphertext"
+        }
+        if channel::calc_mac(secret, ct) != [heard[0], heard[1]] {
+            return None; // "invalid HMAC"
+        }
+        channel::decrypt_ecb(secret, ct)
+    }
+
+    // --------------------------------------------------------------- requests
+
+    /// A decoded request: `timestamp(4 LE) || req_type(1) || body` — the
+    /// plaintext both `PAYLOAD_TYPE_REQ` and `PAYLOAD_TYPE_ANON_REQ` carry
+    /// (`BaseChatMesh::onPeerDataRecv`'s REQ branch reads the timestamp, then
+    /// hands `&data[4]` down; `MyMesh::onAnonDataRecv` reads `data[4]` as its
+    /// sub-type the same way).
+    #[derive(Debug, Clone, Copy)]
+    pub struct ContactRequest<'a> {
+        /// The sender's clock — "which could be wrong" (`Mesh.cpp`'s own
+        /// comment), and firmware's replay key: a REQ is answered only when
+        /// its timestamp is strictly newer than the last one from this sender.
+        pub timestamp: u32,
+        /// The sub-type, in [`REQ_GET_STATUS`] / [`ANON_REQ_BASIC`] numbering
+        /// depending on the packet's payload type.
+        pub req_type: u8,
+        /// Everything after the sub-type byte; may be empty.
+        pub body: &'a [u8],
+    }
+
+    /// Decode a request plaintext. Five bytes is the floor: timestamp plus
+    /// sub-type, with the body allowed to be empty (`Mesh.cpp`'s REQ arm
+    /// requires `len > 4` before it reads `data[4]`).
+    pub fn parse_request(plaintext: &[u8]) -> Option<ContactRequest<'_>> {
+        if plaintext.len() < 5 {
+            return None;
+        }
+        Some(ContactRequest {
+            timestamp: u32::from_le_bytes(plaintext[..4].try_into().ok()?),
+            req_type: plaintext[4],
+            body: &plaintext[5..],
+        })
+    }
+
+    /// `REQ_TYPE_GET_NEIGHBOURS` version 0 (`MyMesh.cpp:276-297`):
+    /// `version(1) count(1) offset(2 LE) order_by(1) pubkey_prefix_length(1)`,
+    /// then four random bytes "to help packet uniqueness" that firmware never
+    /// reads. `order_by`: 0 newest→oldest, 1 oldest→newest, 2 strongest→
+    /// weakest, 3 weakest→strongest.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct NeighboursQuery {
+        pub version: u8,
+        /// How many entries to fetch (0-255).
+        pub count: u8,
+        /// Offset from the start of the neighbours list.
+        pub offset: u16,
+        pub order_by: u8,
+        /// How many bytes of each neighbour's public key to send; firmware
+        /// clamps it to [`crate::PUB_KEY_SIZE`].
+        pub prefix_len: u8,
+    }
+
+    /// Parse the neighbours query out of a request body. Only version 0 is
+    /// defined; a newer version parses (the field is served) and the caller
+    /// decides — firmware's `if (request_version == 0)` answers silence to
+    /// anything else.
+    pub fn parse_neighbours_query(body: &[u8]) -> Option<NeighboursQuery> {
+        if body.len() < 6 {
+            return None;
+        }
+        Some(NeighboursQuery {
+            version: body[0],
+            count: body[1],
+            offset: u16::from_le_bytes([body[2], body[3]]),
+            order_by: body[4],
+            prefix_len: body[5],
+        })
+    }
+
+    // --------------------------------------------------------------- replies
+
+    /// `RepeaterStats` (`mc:examples/simple_repeater/MyMesh.h:44-62`) — the
+    /// GET_STATUS reply body, 56 bytes, every field little-endian at its
+    /// natural offset. No padding falls out of this layout, and the app reads
+    /// it at fixed offsets, so [`status_reply`] writes it field by field
+    /// rather than through a `repr` struct.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct StatusStats {
+        pub batt_milli_volts: u16,
+        pub curr_tx_queue_len: u16,
+        pub noise_floor: i16,
+        pub last_rssi: i16,
+        pub n_packets_recv: u32,
+        pub n_packets_sent: u32,
+        pub total_air_time_secs: u32,
+        pub total_up_time_secs: u32,
+        pub n_sent_flood: u32,
+        pub n_sent_direct: u32,
+        pub n_recv_flood: u32,
+        pub n_recv_direct: u32,
+        pub err_events: u16,
+        /// Last heard SNR, dB×4 — firmware's `last_snr` is `getLastSNR() * 4`.
+        pub last_snr: i16,
+        pub n_direct_dups: u16,
+        pub n_flood_dups: u16,
+        pub total_rx_air_time_secs: u32,
+        pub n_recv_errors: u32,
+    }
+
+    /// `sizeof(RepeaterStats)`: 4 + 2 + 2 + 2 + 2 + 4·8 + 2 + 2 + 2 + 2 + 4 + 4.
+    pub const STATUS_STATS_LEN: usize = 56;
+
+    /// The GET_STATUS reply: the sender's timestamp echoed back as a tag
+    /// (`MyMesh.cpp:214` — "kind of like a 'tag'"), then the stats struct.
+    pub fn status_reply(timestamp: u32, stats: &StatusStats) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + STATUS_STATS_LEN);
+        out.extend_from_slice(&timestamp.to_le_bytes());
+        out.extend_from_slice(&stats.batt_milli_volts.to_le_bytes());
+        out.extend_from_slice(&stats.curr_tx_queue_len.to_le_bytes());
+        out.extend_from_slice(&stats.noise_floor.to_le_bytes());
+        out.extend_from_slice(&stats.last_rssi.to_le_bytes());
+        out.extend_from_slice(&stats.n_packets_recv.to_le_bytes());
+        out.extend_from_slice(&stats.n_packets_sent.to_le_bytes());
+        out.extend_from_slice(&stats.total_air_time_secs.to_le_bytes());
+        out.extend_from_slice(&stats.total_up_time_secs.to_le_bytes());
+        out.extend_from_slice(&stats.n_sent_flood.to_le_bytes());
+        out.extend_from_slice(&stats.n_sent_direct.to_le_bytes());
+        out.extend_from_slice(&stats.n_recv_flood.to_le_bytes());
+        out.extend_from_slice(&stats.n_recv_direct.to_le_bytes());
+        out.extend_from_slice(&stats.err_events.to_le_bytes());
+        out.extend_from_slice(&stats.last_snr.to_le_bytes());
+        out.extend_from_slice(&stats.n_direct_dups.to_le_bytes());
+        out.extend_from_slice(&stats.n_flood_dups.to_le_bytes());
+        out.extend_from_slice(&stats.total_rx_air_time_secs.to_le_bytes());
+        out.extend_from_slice(&stats.n_recv_errors.to_le_bytes());
+        debug_assert_eq!(out.len(), 4 + STATUS_STATS_LEN);
+        out
+    }
+
+    /// The GET_TELEMETRY reply: the sender's timestamp, then the LPP telemetry
+    /// buffer. This daemon measures no sensors, so the buffer is **empty** —
+    /// firmware's own repeater would at least add a battery-voltage entry, and
+    /// an entry this node cannot source is an entry it does not send.
+    pub fn telemetry_reply(timestamp: u32) -> Vec<u8> {
+        timestamp.to_le_bytes().to_vec()
+    }
+
+    /// One neighbour row of a GET_NEIGHBOURS reply.
+    #[derive(Debug, Clone, Copy)]
+    pub struct NeighbourEntry {
+        /// The neighbour's full public key; the reply sends the first
+        /// `prefix_len` bytes of it.
+        pub pubkey: [u8; crate::PUB_KEY_SIZE],
+        /// Seconds since this node last heard the neighbour (firmware's
+        /// `heard_seconds_ago`, wrapping like its RTC arithmetic).
+        pub heard_secs_ago: u32,
+        /// SNR of the last heard advert, dB×4.
+        pub snr4: i8,
+    }
+
+    /// Firmware's `results_buffer[130]` (`MyMesh.cpp:342`): entries that no
+    /// longer fit are dropped, and `results_count` says how many made it.
+    pub const NEIGHBOURS_RESULTS_CAP: usize = 130;
+
+    /// The GET_NEIGHBOURS version-0 reply (`MyMesh.cpp:339-370`):
+    /// `sender_timestamp(4) || neighbours_total(2 LE) || results_count(2 LE) ||
+    /// entries`, one entry per row that fits:
+    /// `pubkey_prefix(prefix_len) || heard_secs_ago(4 LE) || snr(1)`.
+    /// `prefix_len` is clamped to 32 exactly like firmware's, and the
+    /// entries are packed in the order the caller chose (the `order_by`
+    /// sort is the caller's — this node's table, its ordering).
+    pub fn neighbours_reply(
+        timestamp: u32,
+        total: u16,
+        prefix_len: u8,
+        entries: &[NeighbourEntry],
+    ) -> Vec<u8> {
+        let prefix = (prefix_len as usize).min(crate::PUB_KEY_SIZE);
+        let entry_size = prefix + 4 + 1;
+        let mut packed: Vec<u8> = Vec::new();
+        let mut results = 0u16;
+        for e in entries {
+            if packed.len() + entry_size > NEIGHBOURS_RESULTS_CAP {
+                break; // "no more entries can fit in results buffer"
+            }
+            packed.extend_from_slice(&e.pubkey[..prefix]);
+            packed.extend_from_slice(&e.heard_secs_ago.to_le_bytes());
+            packed.push(e.snr4 as u8);
+            results += 1;
+        }
+        let mut out = Vec::with_capacity(8 + packed.len());
+        out.extend_from_slice(&timestamp.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&results.to_le_bytes());
+        out.extend_from_slice(&packed);
+        out
+    }
+
+    /// The ANON clock+status reply (`MyMesh.cpp:184-209`): the sender's
+    /// timestamp echoed as a tag, this node's clock for sync, and one features
+    /// byte. Firmware's features bits are the bridge type and the
+    /// forwarding-disabled flag; a repeater with neither is 0.
+    pub fn clock_reply(sender_timestamp: u32, now: u32, features: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9);
+        out.extend_from_slice(&sender_timestamp.to_le_bytes());
+        out.extend_from_slice(&now.to_le_bytes());
+        out.push(features);
+        out
+    }
+
+    // ---------------------------------------------------------------- frames
+
+    /// How a reply frame leaves the radio — firmware's two senders,
+    /// `Mesh::sendFlood` (`mc:src/Mesh.cpp:637-691`) and `Mesh::sendDirect`
+    /// (`:693-717`). Both `markSeen` the packet on the way out ("in case it is
+    /// rebroadcast back to us"); the engine's own seen-ring does the
+    /// equivalent when a copy comes home.
+    #[derive(Debug, Clone, Copy)]
+    pub enum ReplyRoute<'a> {
+        /// Flooded back on the air the request arrived on: `ROUTE_TYPE_FLOOD`,
+        /// an empty path, and the request's hash size — `sendFlood` refuses a
+        /// size of 0 or above 3.
+        Flood { hash_size: u8 },
+        /// Direct along a path the requester supplied in its request:
+        /// `ROUTE_TYPE_DIRECT` with that path copied into the header and its
+        /// `path_len` byte verbatim (`Packet::copyPath` returns it unchanged).
+        Direct { path_len: u8, path: &'a [u8] },
+    }
+
+    /// `Mesh::createDatagram` (`mc:src/Mesh.cpp:487-511`): the payload of a
+    /// unicast frame is `dest_hash(1) || src_hash(1) || encryptThenMAC(...)`,
+    /// and only the three datagram types may ride it.
+    pub fn build_unicast_frame(
+        payload_type: u8,
+        dest_hash: u8,
+        src_hash: u8,
+        secret: &[u8],
+        plaintext: &[u8],
+        route: ReplyRoute<'_>,
+    ) -> Option<Vec<u8>> {
+        match payload_type {
+            crate::PT_TXT_MSG | crate::PT_REQ | crate::PT_RESPONSE => {}
+            _ => return None, // "invalid type"
+        }
+        if plaintext.len() + CIPHER_MAC_SIZE + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD {
+            return None; // too long!!
+        }
+        let sealed = encrypt_then_mac(secret, plaintext)?;
+        let mut payload = Vec::with_capacity(2 + sealed.len());
+        payload.push(dest_hash);
+        payload.push(src_hash);
+        payload.extend_from_slice(&sealed);
+        assemble_frame(payload_type, &payload, route)
+    }
+
+    /// `Mesh::createPathReturn` (`mc:src/Mesh.cpp:441-485`): the PATH payload
+    /// is `dest_hash(1) || src_hash(1) || encryptThenMAC(secret, inner)`, and
+    /// the inner plaintext is `path_len(1) || path bytes || extra_type(1) ||
+    /// extra` — the bundled extra is how a flood-routed answer reaches the
+    /// requester together with the return path (`BaseChatMesh::onContactPathRecv`
+    /// reads `extra_type == PAYLOAD_TYPE_RESPONSE` and answers it).
+    ///
+    /// This daemon never originates a **bare** path return (firmware's
+    /// `0xFF` dummy-type + 4-random-bytes tail is a client-side courtesy, and
+    /// a fixed tail would collide in the packet hash); an empty `extra` is
+    /// refused rather than padded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_path_return_frame(
+        dest_hash: u8,
+        src_hash: u8,
+        secret: &[u8],
+        path_len: u8,
+        path: &[u8],
+        extra_type: u8,
+        extra: &[u8],
+        route: ReplyRoute<'_>,
+    ) -> Option<Vec<u8>> {
+        if extra.is_empty() {
+            return None;
+        }
+        let hash_size = (path_len >> 6) + 1;
+        let count = (path_len & 63) as usize;
+        let size = hash_size as usize;
+        if hash_size == 4 || count * size > MAX_PATH_BYTES {
+            return None; // "bad path_len" / beyond the path buffer
+        }
+        let path_bytes = path.get(..count * size)?;
+        // `path_hash_count*path_hash_size + extra_len + 5 > MAX_COMBINED_PATH`
+        if 1 + path_bytes.len() + 1 + extra.len() > MAX_COMBINED_PATH {
+            return None; // "too long!!"
+        }
+        let mut inner = Vec::with_capacity(2 + path_bytes.len() + extra.len());
+        inner.push(path_len);
+        inner.extend_from_slice(path_bytes);
+        inner.push(extra_type);
+        inner.extend_from_slice(extra);
+        let sealed = encrypt_then_mac(secret, &inner)?;
+        let mut payload = Vec::with_capacity(2 + sealed.len());
+        payload.push(dest_hash);
+        payload.push(src_hash);
+        payload.extend_from_slice(&sealed);
+        assemble_frame(crate::PT_PATH, &payload, route)
+    }
+
+    /// The shared tail of both builders: the header byte, the `path_len` byte,
+    /// the path (flood: none, size declared in the byte; direct: the supplied
+    /// path), then the payload.
+    fn assemble_frame(payload_type: u8, payload: &[u8], route: ReplyRoute<'_>) -> Option<Vec<u8>> {
+        let (route_nib, path_len, path): (u8, u8, &[u8]) = match route {
+            ReplyRoute::Flood { hash_size } => {
+                if hash_size == 0 || hash_size > 3 {
+                    return None; // "invalid path_hash_size"
+                }
+                // `setPathHashSizeAndCount(size, 0)`: the size is declared,
+                // the count is zero, and no path bytes follow.
+                (ROUTE_FLOOD, (hash_size - 1) << 6, &[])
+            }
+            ReplyRoute::Direct { path_len, path } => {
+                // `Packet::isValidPathLen`: the reserved size-4 encoding is
+                // refused, and the path must fit the buffer.
+                let size = (path_len >> 6) + 1;
+                if size == 4 || (path_len & 63) as usize * size as usize > MAX_PATH_BYTES {
+                    return None;
+                }
+                let bytes = path.get(..(path_len & 63) as usize * size as usize)?;
+                (ROUTE_DIRECT, path_len, bytes)
+            }
+        };
+        let mut frame = Vec::with_capacity(2 + path.len() + payload.len());
+        frame.push((payload_type << 2) | route_nib);
+        frame.push(path_len);
+        frame.extend_from_slice(path);
+        frame.extend_from_slice(payload);
+        Some(frame)
+    }
+}
+
+#[cfg(test)]
+mod unicast_tests {
+    use super::unicast::*;
+    use super::*;
+
+    /// A 32-byte unicast secret (the shape `Keys::shared_secret` produces).
+    fn secret() -> [u8; 32] {
+        let mut s = [0u8; 32];
+        for (i, b) in s.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        s
+    }
+
+    #[test]
+    fn a_sealed_tail_round_trips_and_keeps_firmware_s_layout() {
+        let s = secret();
+        // An empty plaintext is **not** in this list on purpose: firmware's
+        // `MACThenDecrypt` refuses `src_len <= CIPHER_MAC_SIZE`, so a sealed
+        // empty tail does not round-trip there either — graded below.
+        for plain in [
+            vec![7u8; 1],
+            vec![7u8; 5],
+            vec![7u8; 16],
+            vec![7u8; 17],
+            vec![7u8; 60],
+        ] {
+            let sealed = encrypt_then_mac(&s, &plain).expect("seals");
+            assert_eq!(
+                sealed.len(),
+                CIPHER_MAC_SIZE + plain.len().div_ceil(CIPHER_BLOCK_SIZE) * CIPHER_BLOCK_SIZE,
+                "MAC first, then the zero-padded ciphertext"
+            );
+            // The MAC is the first two bytes of the HMAC over the ciphertext.
+            assert_eq!(
+                &sealed[..CIPHER_MAC_SIZE],
+                &channel::calc_mac(&s, &sealed[CIPHER_MAC_SIZE..])[..]
+            );
+            let open = mac_then_decrypt(&s, &sealed).expect("opens");
+            assert_eq!(&open[..plain.len()], plain.as_slice());
+            assert!(
+                open[plain.len().min(open.len())..].iter().all(|&z| z == 0),
+                "the tail past the plaintext is zero padding, as firmware decrypts it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tampered_or_wrong_key_tail_opens_nothing() {
+        let s = secret();
+        let sealed = encrypt_then_mac(&s, b"hello meshcore").expect("seals");
+        let mut other = secret();
+        other[0] ^= 0xFF;
+        assert!(mac_then_decrypt(&other, &sealed).is_none(), "wrong key");
+        let mut bad_mac = sealed.clone();
+        bad_mac[0] ^= 0x01;
+        assert!(mac_then_decrypt(&s, &bad_mac).is_none(), "tampered MAC");
+        let mut bad_ct = sealed.clone();
+        *bad_ct.last_mut().unwrap() ^= 0x01;
+        assert!(
+            mac_then_decrypt(&s, &bad_ct).is_none(),
+            "tampered ciphertext"
+        );
+        assert!(
+            mac_then_decrypt(&s, &sealed[..2]).is_none(),
+            "no ciphertext"
+        );
+        assert!(
+            mac_then_decrypt(&s, &[0u8; 3]).is_none(),
+            "non-block-aligned ciphertext"
+        );
+        // The empty-plaintext edge, pinned: it seals to a bare MAC, and the
+        // open refuses it exactly like `MACThenDecrypt`'s `src_len <= 2`.
+        let bare = encrypt_then_mac(&s, &[]).expect("seals");
+        assert_eq!(bare.len(), CIPHER_MAC_SIZE);
+        assert!(mac_then_decrypt(&s, &bare).is_none());
+    }
+
+    #[test]
+    fn a_request_parses_to_its_timestamp_type_and_body() {
+        let mut plain = vec![];
+        plain.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        plain.push(REQ_GET_NEIGHBOURS);
+        plain.extend_from_slice(&[0, 5, 0, 0, 0, 1, 9, 9, 9, 9]);
+        let r = parse_request(&plain).expect("parses");
+        assert_eq!(r.timestamp, 0x1234_5678);
+        assert_eq!(r.req_type, REQ_GET_NEIGHBOURS);
+        assert_eq!(r.body.len(), 10);
+        assert!(
+            parse_request(&[0u8; 4]).is_none(),
+            "four bytes is not a request"
+        );
+        let bare = parse_request(&[0, 0, 0, 0, REQ_GET_STATUS]).expect("empty body is legal");
+        assert!(bare.body.is_empty());
+    }
+
+    #[test]
+    fn a_neighbours_query_reads_its_fields_and_ignores_the_random_tail() {
+        let body = [0u8, 5, 0x02, 0x00, 2, 6, 0xDE, 0xAD, 0xBE, 0xEF];
+        let q = parse_neighbours_query(&body).expect("v0 query");
+        assert_eq!(
+            q,
+            NeighboursQuery {
+                version: 0,
+                count: 5,
+                offset: 2,
+                order_by: 2,
+                prefix_len: 6,
+            }
+        );
+        assert!(parse_neighbours_query(&[0; 5]).is_none(), "too short");
+        let newer =
+            parse_neighbours_query(&[1, 0, 0, 0, 0, 1]).expect("a newer version still parses");
+        assert_eq!(newer.version, 1, "the caller decides what to answer");
+    }
+
+    #[test]
+    fn the_status_reply_is_sixty_bytes_at_firmware_offsets() {
+        let stats = StatusStats {
+            batt_milli_volts: 0x0102,
+            curr_tx_queue_len: 0x0304,
+            noise_floor: -(0x0506u16 as i16),
+            last_rssi: -(0x0708u16 as i16),
+            n_packets_recv: 1234_5678,
+            n_packets_sent: 0x0B0C_0D0E,
+            total_air_time_secs: 0x0F01_0203,
+            total_up_time_secs: 0x1112_1314,
+            n_sent_flood: 0x1516_1718,
+            n_sent_direct: 0x191A_1B1C,
+            n_recv_flood: 0x1D1E_1F20,
+            n_recv_direct: 0x2122_2324,
+            err_events: 0x2526,
+            last_snr: -(0x2728u16 as i16),
+            n_direct_dups: 0x292A,
+            n_flood_dups: 0x2B2C,
+            total_rx_air_time_secs: 0x2D2E_2F30,
+            n_recv_errors: 0x3132_3334,
+        };
+        let reply = status_reply(0xAABB_CCDD, &stats);
+        assert_eq!(reply.len(), 4 + STATUS_STATS_LEN);
+        assert_eq!(
+            &reply[..4],
+            &0xAABB_CCDDu32.to_le_bytes(),
+            "the tag comes first"
+        );
+        let body = &reply[4..];
+        assert_eq!(&body[0..2], &0x0102u16.to_le_bytes());
+        assert_eq!(&body[2..4], &0x0304u16.to_le_bytes());
+        assert_eq!(i16::from_le_bytes(body[4..6].try_into().unwrap()), -0x0506);
+        assert_eq!(i16::from_le_bytes(body[6..8].try_into().unwrap()), -0x0708);
+        assert_eq!(
+            u32::from_le_bytes(body[8..12].try_into().unwrap()),
+            stats.n_packets_recv
+        );
+        assert_eq!(
+            u32::from_le_bytes(body[48..52].try_into().unwrap()),
+            stats.total_rx_air_time_secs
+        );
+        assert_eq!(
+            &body[52..56],
+            &0x3132_3334u32.to_le_bytes(),
+            "the last field lands at 52"
+        );
+    }
+
+    #[test]
+    fn the_clock_and_telemetry_replies_are_their_exact_lengths() {
+        let c = clock_reply(0x1111_2222, 0x3333_4444, 0);
+        assert_eq!(c, [0x22, 0x22, 0x11, 0x11, 0x44, 0x44, 0x33, 0x33, 0x00]);
+        let t = telemetry_reply(0x5566_7788);
+        assert_eq!(
+            t,
+            0x5566_7788u32.to_le_bytes(),
+            "no sensors: an empty LPP buffer"
+        );
+    }
+
+    #[test]
+    fn the_neighbours_reply_counts_total_and_results_and_caps_entries() {
+        let entries: Vec<NeighbourEntry> = (0..40)
+            .map(|i| NeighbourEntry {
+                pubkey: [i as u8; 32],
+                heard_secs_ago: 100 + i,
+                snr4: -(i as i8),
+            })
+            .collect();
+        let reply = neighbours_reply(0x99, 57, 1, &entries);
+        // prefix 1 + 4 + 1 = 6 bytes per entry; 130 // 6 = 21 fit.
+        let results = u16::from_le_bytes(reply[6..8].try_into().unwrap());
+        assert_eq!(results, 21, "the 130-byte results buffer is firmware's");
+        assert_eq!(u16::from_le_bytes(reply[4..6].try_into().unwrap()), 57);
+        assert_eq!(reply.len(), 8 + 21 * 6);
+        assert_eq!(&reply[8..9], &[0], "the first entry's prefix");
+        assert_eq!(u32::from_le_bytes(reply[9..13].try_into().unwrap()), 100);
+        assert_eq!(reply[13], -(0i8) as u8);
+        // A prefix longer than 32 clamps like firmware's.
+        let clamped = neighbours_reply(0, 0, 200, &entries[..1]);
+        assert_eq!(clamped.len(), 8 + 32 + 4 + 1);
+    }
+
+    #[test]
+    fn a_flood_unicast_frame_declares_the_hash_size_and_carries_no_path() {
+        let s = secret();
+        let frame = build_unicast_frame(
+            PT_RESPONSE,
+            0xCD,
+            0xAB,
+            &s,
+            b"reply body",
+            ReplyRoute::Flood { hash_size: 1 },
+        )
+        .expect("frames");
+        assert_eq!(frame[0], (PT_RESPONSE << 2) | ROUTE_FLOOD);
+        assert_eq!(frame[1], 0, "size 1, count 0");
+        assert_eq!(frame[2], 0xCD, "dest hash first");
+        assert_eq!(frame[3], 0xAB, "then src");
+        let open = mac_then_decrypt(&s, &frame[4..]).expect("the reply opens");
+        assert_eq!(&open[..10], b"reply body");
+        assert!(
+            build_unicast_frame(
+                PT_RESPONSE,
+                0,
+                0,
+                &s,
+                b"x",
+                ReplyRoute::Flood { hash_size: 0 }
+            )
+            .is_none(),
+            "sendFlood refuses size 0"
+        );
+        assert!(
+            build_unicast_frame(
+                PT_RESPONSE,
+                0,
+                0,
+                &s,
+                b"x",
+                ReplyRoute::Flood { hash_size: 4 }
+            )
+            .is_none(),
+            "and above 3"
+        );
+        assert!(
+            build_unicast_frame(
+                PT_ADVERT,
+                0,
+                0,
+                &s,
+                b"x",
+                ReplyRoute::Flood { hash_size: 1 }
+            )
+            .is_none(),
+            "only the three datagram types ride createDatagram"
+        );
+    }
+
+    #[test]
+    fn a_direct_frame_copies_the_supplied_path_verbatim() {
+        let s = secret();
+        // One 1-byte-hash entry: path_len byte 0x00, size 1, count 0... use a
+        // two-entry path instead: size 1 => ((1-1)<<6)|2 = 0x02.
+        let frame = build_unicast_frame(
+            PT_RESPONSE,
+            0x11,
+            0x22,
+            &s,
+            b"direct reply",
+            ReplyRoute::Direct {
+                path_len: 0x02,
+                path: &[0xB4, 0x35],
+            },
+        )
+        .expect("frames");
+        assert_eq!(frame[0], (PT_RESPONSE << 2) | ROUTE_DIRECT);
+        assert_eq!(
+            &frame[1..4],
+            &[0x02, 0xB4, 0x35],
+            "the path rides the header"
+        );
+        assert!(
+            build_unicast_frame(
+                PT_RESPONSE,
+                0,
+                0,
+                &s,
+                b"x",
+                ReplyRoute::Direct {
+                    path_len: 0xC0,
+                    path: &[],
+                }
+            )
+            .is_none(),
+            "the reserved size-4 encoding is refused"
+        );
+    }
+
+    #[test]
+    fn a_path_return_bundles_the_response_and_keeps_the_return_path() {
+        let s = secret();
+        let frame = build_path_return_frame(
+            0xCD,
+            0xAB,
+            &s,
+            0x01,        // one 1-byte-hash entry
+            &[0x7D],     // the path we heard the request on
+            PT_RESPONSE, // the bundled extra type
+            b"\x01\x00\x00\x00body",
+            ReplyRoute::Flood { hash_size: 1 },
+        )
+        .expect("frames");
+        assert_eq!(frame[0], (PT_PATH << 2) | ROUTE_FLOOD);
+        assert_eq!(
+            frame[1], 0x00,
+            "the frame's own path is empty; hash size 1 is declared in the byte, and the \
+             return path rides inside the sealed interior"
+        );
+        assert_eq!(&frame[2..4], &[0xCD, 0xAB]);
+        let inner = mac_then_decrypt(&s, &frame[4..]).expect("opens");
+        assert_eq!(inner[0], 0x01, "the inner path_len byte");
+        assert_eq!(inner[1], 0x7D, "the return path survives");
+        assert_eq!(inner[2], PT_RESPONSE, "the extra type");
+        assert_eq!(
+            &inner[3..11],
+            b"\x01\x00\x00\x00body",
+            "the bundled response"
+        );
+        assert!(
+            inner[11..].iter().all(|&z| z == 0),
+            "the tail is zero padding, as MACThenDecrypt returns it"
+        );
+        assert!(
+            build_path_return_frame(
+                0,
+                0,
+                &s,
+                0,
+                &[],
+                PT_RESPONSE,
+                b"",
+                ReplyRoute::Flood { hash_size: 1 }
+            )
+            .is_none(),
+            "a bare path return is not originated here"
+        );
+        // An interior past MAX_COMBINED_PATH is refused, like createPathReturn's.
+        let big = vec![0u8; MAX_COMBINED_PATH]; // path_len 0x00 => empty path, so the extra alone must overflow
+        assert!(build_path_return_frame(
+            0,
+            0,
+            &s,
+            0x00,
+            &[],
+            PT_RESPONSE,
+            &big,
+            ReplyRoute::Flood { hash_size: 1 }
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn an_overlong_plaintext_is_refused_before_the_radio_sees_it() {
+        let s = secret();
+        let ok = vec![0u8; MAX_UNICAST_PLAINTEXT];
+        assert!(build_unicast_frame(
+            PT_RESPONSE,
+            0,
+            0,
+            &s,
+            &ok,
+            ReplyRoute::Flood { hash_size: 1 }
+        )
+        .is_some());
+        let too_long = vec![0u8; MAX_UNICAST_PLAINTEXT + 1];
+        assert!(build_unicast_frame(
+            PT_RESPONSE,
+            0,
+            0,
+            &s,
+            &too_long,
+            ReplyRoute::Flood { hash_size: 1 }
+        )
+        .is_none());
     }
 }

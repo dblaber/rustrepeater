@@ -2030,3 +2030,73 @@ old advice kept / armed queued), and
 `a_dormant_identity_is_pushed_at_startup_and_named_by_the_refusal` (a sim run
 whose file enables a row no slot carries: the push happens, and the refusal
 consumes it end to end). 743 `rr-daemon` tests green; `npm run build` clean.
+
+## The repeater answers MeshCore unicast requests — 2026-12-20 (operator ask: behave like a stock MeshCore repeater for the non-admin request family; "no admin for now")
+
+A client that knows our key can address us directly, and until now the daemon
+just relayed whatever it could not open. It now answers the request family a
+stock repeater answers, and nothing else:
+
+| # | Request | Answer |
+|---|---|---|
+| 1 | ANON_REQ 0x03 clock+status | the 9-byte reply (sender's stamp echoed as a tag + our clock + one features byte), direct along a supplied reply path or flooded on `0xFF`, under `anon_limiter(4, 180)`; direct-routed only, as firmware gates it |
+| 2 | REQ 0x01 get status | the 56-byte `RepeaterStats` at firmware's offsets — real values for queue/heard/sent/airtime/uptime/flood-sends/recv-errors/last RSSI+SNR, documented zeros for what this node does not measure |
+| 3 | REQ 0x03 get telemetry | the stamp and an **empty** LPP buffer — no sensors here; an unsourced entry is no entry |
+| 4 | REQ 0x06 neighbours v0 | rows heard **directly** at least once, `order_by`/`count`/`offset` honoured, firmware's 130-byte cap; the deviation from firmware's repeater-only list is written down in `mc_requests` |
+
+Deliberately **not** answered (operator: "no admin for now", and firmware
+gates each of these behind its own auth anyway): login/password, ACL 0x05,
+owner 0x07, region config, CLI commands, DM ACKs.
+
+**Where the work lives** (each layer cited to `mc:src/Mesh.cpp` and
+`simple_repeater/MyMesh.cpp` in its module header):
+
+- `rustmesh_meshcore::unicast` — the `encryptThenMAC`/`MACThenDecrypt`
+  envelope (the group channel's AES-128-ECB + HMAC primitives widened to a
+  32-byte secret), the request/reply codecs at firmware's byte offsets, and
+  the flood/direct/path-return frame builders.
+- `Keys::shared_secret` — the ECDH over Ed25519 keys: scalar
+  `clamp(SHA-512(seed)[..32])`, peer Edwards→Montgomery with bit 255 masked
+  (firmware's `validatePrivateKey` shape). Graded against firmware's **own C**
+  by `tools/mc-ecdh-oracle` (compiles `lib/ed25519`'s `keypair.c` +
+  `key_exchange.c` at build time; four pinned vectors including a sign-bit
+  peer and firmware's test-client key, plus the symmetry check).
+- `rr-daemon::mc_requests` — the orchestration: `ReplayGuard` (firmware's
+  `timestamp > last_timestamp` per sender, capped at 1024, **run-local** —
+  the benign direction of forgetting is documented, not papered over with a
+  state file), the anon rate limiter, the answer builders, and the reply
+  queued at `Priority::Direct` with firmware's `SERVER_RESPONSE_DELAY`
+  300 ms through the duty-budgeted `TxQueue`, marked seen at push the way
+  `sendFlood` does.
+- `neighbours.rs` — `NodeExtra::mc_pubkey` (set from every advert, replayed
+  ones included, since the key is a fact about the sender) and
+  `mc_pubkey_candidates`/`mc_direct_rows`.
+- The engine hook: one call in `handle_mc` after the
+  `monitor || !cfg.mc_relay.enabled` gate, so monitor runs and a relay-disabled
+  file silence the responder along with the forwarder. `run.mc_keys` is the
+  primary advertiser's private key, set beside `adv_pubkey`.
+
+**The safety rules** (module header's five; the load-bearing one is that **the
+MAC is the authentication**): a REQ's 1-byte `src_hash` resolves to up to four
+candidate full keys (firmware's "max 4 matches supported ATM"), each one's
+ECDH secret tried until the truncated HMAC verifies; no candidate means no
+answer *and no suppression* — the frame still takes the relay path, firmware's
+own `found` shape — while an **opened** request is never reforwarded
+(`markDoNotRetransmit`). Self-echo is skipped (a request whose sender is us).
+
+**Graded:** four new sim tests (anon direct+flood+rate-limit with the fifth
+refused; flood status → PATH return bundling `PT_RESPONSE` + stats, replay
+refused, neighbours listing the injected peer; stranger → silence;
+`[mc_relay]` off → silence), the oracle green, `cargo test --workspace` 900+
+green, clippy/doc clean. **The on-air witness needs the operator's app to
+originate a request** — a node never repeats its own frames and we cannot
+originate one ourselves (AGENTS facts 21, 29); silence after a real request is
+not yet evidence of anything.
+
+Two sim lessons worth keeping, both found by the first failing run: the sim's
+RX buffer holds **one** frame, so two injections arriving inside one poll
+cycle overwrite each other there (the test helper `mc_inject_heard` waits for
+each frame to be heard before the next lands — real silicon loses back-to-back
+arrivals the same way), and `mac_then_decrypt` returns firmware's
+**zero-padded** tail, so a test asserting an exact decrypted length asserts
+the padding too.

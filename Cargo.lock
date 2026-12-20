@@ -953,6 +953,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "base64",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hmac",
  "rand_core 0.6.4",

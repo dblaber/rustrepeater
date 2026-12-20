@@ -14,6 +14,10 @@ sha2.workspace = true
 hmac.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
+# The unicast shared secret is an X25519 exchange over Ed25519 keys
+# (`ed25519_key_exchange`), and this is the same curve family
+# `ed25519-dalek` already sits on — one dependency, not two.
+curve25519-dalek.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 
