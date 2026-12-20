@@ -20,7 +20,9 @@ usage: rmesh devices [flags]                 (alias: rmesh probe = --probe)
   --spi <node>       also probe this SPI radio             (/dev/spidev0.0)
   --spi-chip <path>  gpiochip for --spi                    (default: /dev/gpiochip0)
   --spi-hz <n>       SPI clock for --spi                   (default: 1000000)
-  --pins <list>      --spi pin map: reset=22,busy=17,irq=27[,cs=..][,rxen=..]
+  --pins <list>      --spi pin map: reset=22,busy=17,irq=27[,cs=..][,rxen=..][,en=12;13]
+                     (en= is the FEM enable list, semicolon-separated — the
+                     RAK13302's SKY66122 needs en=12;13 on slot 1)
 
 `--usb`/`--freq`-style flags belong to the other verbs; this one only lists.
 Note --probe claims each adapter for a moment, so it fails on a radio a running

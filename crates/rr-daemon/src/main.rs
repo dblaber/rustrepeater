@@ -72,7 +72,9 @@ usage: rustrepeater [mode] [args]
   tx-test [config.toml]                    transmit one frame, listen for echo
   replay <config.toml> <script.hexl>       offline inject→expect harness
   gen-frames <config.toml> <script.hexl>   write that harness's fixtures
-  devices [config.toml]                    list radios and how to select them
+  devices [config.toml]                    list radios and how to select them;
+                                           with a config, its radios too —
+                                           --probe also resets and reads them
   passwd [config.toml]                     hash an admin password; with a config,
                                            store it as [web] admin_password_hash
                                            (without one, prints the hash only)
@@ -193,8 +195,9 @@ fn main() -> Result<()> {
     }
 
     if mode == "devices" {
-        // An optional config lets `devices my.toml --probe` answer "does the
-        // radio this config points at actually respond?".
+        // An optional config lets `devices my.toml` show what the file selects
+        // (parse + validate only, no device opened); `--probe` additionally
+        // resets each radio it names and reads its status.
         let cfg = match rest.first() {
             Some(path) => Some(apply_overrides(
                 config::load(std::path::Path::new(path))?,
@@ -540,18 +543,100 @@ fn list_devices(
     if let Some(cfg) = cfg {
         println!();
         for sub in cfg.per_radio() {
-            let spec = sub.radio_spec();
-            print_probe(
-                &format!(
-                    "probing radio {:?} ({})",
-                    sub.radio.name,
-                    sub.backend().name()
-                ),
-                rustmesh_radio::probe_with(&sub.backend(), &spec.pins),
-            );
+            let backend = sub.backend();
+            // The selection summary is the file-check half of `devices`: what
+            // the config names, and the flag that would override it. It never
+            // opens a device — the probe below is the half that does, and it
+            // is gated on --probe like the USB one above, because a probe
+            // resets the chip and fails EBUSY against a running daemon.
+            println!("radio {:?} ({})", sub.radio.name, backend.name());
+            println!("{}", selection_line(&backend));
+            if do_probe {
+                let spec = sub.radio_spec();
+                print_probe(
+                    &format!("probing radio {:?} ({})", sub.radio.name, backend.name()),
+                    rustmesh_radio::probe_with(&backend, &spec.pins),
+                );
+            }
+        }
+        if !do_probe {
+            println!("(add --probe to reset each radio above and read its status)");
         }
     }
     Ok(())
+}
+
+/// One line saying how the config selects this radio, per backend — the
+/// `devices` answer to "which one is this file pointing at?" without opening
+/// anything.
+fn selection_line(backend: &rustmesh_radio::Backend) -> String {
+    match backend {
+        rustmesh_radio::Backend::Ch341(m) => {
+            let mut bits = Vec::new();
+            if let Some(p) = &m.port {
+                bits.push(format!("port = \"{p}\""));
+            }
+            if let (Some(b), Some(a)) = (m.bus, m.address) {
+                bits.push(format!("bus = {b}, address = {a}"));
+            }
+            if let Some(s) = &m.serial {
+                bits.push(format!("serial = \"{s}\""));
+            }
+            if bits.is_empty() {
+                "auto-detect (fine while exactly one adapter is plugged in)".to_string()
+            } else {
+                format!("[radio.usb] {}", bits.join(", "))
+            }
+        }
+        rustmesh_radio::Backend::Spi(cfg) => {
+            let pins: Vec<String> = cfg
+                .pins
+                .iter()
+                .filter_map(|(pin, line)| {
+                    line.map(|l| {
+                        format!(
+                            "{}={l}",
+                            match pin {
+                                0 => "cs",
+                                1 => "rxen",
+                                2 => "reset",
+                                4 => "busy",
+                                6 => "irq",
+                                _ => "?",
+                            }
+                        )
+                    })
+                })
+                .collect();
+            let mut s = format!(
+                "[radio.spi] device = \"{}\" gpio_chip = \"{}\"{}",
+                cfg.spidev.display(),
+                cfg.gpio_chip.display(),
+                if pins.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", pins.join(" "))
+                }
+            );
+            if !cfg.en_pins.is_empty() {
+                s.push_str(&format!(
+                    " en_pins = [{}]",
+                    cfg.en_pins
+                        .iter()
+                        .map(|l| l.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            s
+        }
+        rustmesh_radio::Backend::Sim(cfg) => {
+            format!(
+                "[radio.sim] medium = \"{}\" node = {}",
+                cfg.medium, cfg.node
+            )
+        }
+    }
 }
 
 /// One presence-probe line: `label: radio alive — status … → …`. The failure

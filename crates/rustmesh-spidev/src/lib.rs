@@ -23,6 +23,16 @@
 //! RXEN). Reads of an absent pin are an error — silently returning `false`
 //! would turn a BUSY wait into a no-op and produce the exact "commands land
 //! on deaf silicon" failure this project already spent days chasing.
+//!
+//! [`SpiConfig::en_pins`] is a different kind of line and deliberately not a
+//! logical pin: the front-end-module **enable** pins (the RAK13302's SKY66122
+//! sits on GPIO 12/13) are static power enables that must be HIGH before
+//! bring-up, while RXEN is the MeshToad's dynamic FEM RX-enable (LOW during
+//! TX bursts). [`SpiBus::open`] drives every enable line high, holds it for
+//! the bus's lifetime, and waits [`EN_SETTLE_MS`] — openhop's exact pattern
+//! ("go high on init" + 100 ms settle). Without them the chip answers SPI
+//! fine but the FEM is unconfigured: it starts up clean and then hears almost
+//! nothing, and TX never reaches the antenna.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
@@ -38,6 +48,10 @@ use spidev::{SpiModeFlags, Spidev, SpidevOptions, SpidevTransfer};
 /// spec for jumper wires and still far faster than the airframe needs.
 pub const DEFAULT_SPEED_HZ: u32 = 1_000_000;
 
+/// How long [`SpiBus::open`] waits after driving the FEM enable lines high,
+/// before any reset — openhop's settle ("go high on init" + 100 ms).
+pub const EN_SETTLE_MS: u64 = 100;
+
 /// How to reach the radio over Linux device nodes.
 #[derive(Debug, Clone)]
 pub struct SpiConfig {
@@ -50,6 +64,14 @@ pub struct SpiConfig {
     /// Logical (MeshToad) pin → gpiochip line, or `None` when the board does
     /// not wire that signal. Pins missing from the map are treated as absent.
     pub pins: BTreeMap<Pin, Option<u32>>,
+    /// Front-end-module **enable** lines (gpiochip line numbers), driven HIGH
+    /// and held at [`SpiBus::open`], before any reset. The RAK13302's
+    /// SKY66122 needs GPIO 12 and 13 (slot 1) held out hi or the FEM is
+    /// unconfigured: the chip answers SPI, RX hears almost nothing, TX never
+    /// reaches the antenna. Boards without a switched FEM leave this empty.
+    /// NOT the same signal as `pins[1]` (RXEN), which is dynamic — low during
+    /// TX bursts, high in RX.
+    pub en_pins: Vec<u32>,
 }
 
 impl Default for SpiConfig {
@@ -68,6 +90,8 @@ impl Default for SpiConfig {
             gpio_chip: PathBuf::from("/dev/gpiochip0"),
             speed_hz: DEFAULT_SPEED_HZ,
             pins,
+            // No enables guessed: a board that has them says so (en_pins).
+            en_pins: Vec::new(),
         }
     }
 }
@@ -76,7 +100,11 @@ impl SpiConfig {
     /// The wiring of a RAK2287-class SPI hat on a Raspberry Pi: NRST GPIO22,
     /// BUSY GPIO17, DIO0 GPIO27, CS on the controller's own line. Copy it and
     /// correct what differs — `gpioinfo` and the hat's pinout diagram are the
-    /// authority here, not this function.
+    /// authority here, not this function. **This is RAK2287 wiring, not
+    /// RAK6421**: the RAK6421 + RAK13302 (the wiring the first field bring-up
+    /// ran) is reset 16 / busy 24 / irq 22 / `en_pins = [12, 13]` on slot 1 —
+    /// docs/hardware.md's pin table is the reference, and
+    /// `crates/rr-daemon/examples/config.spidev.toml` ships that board.
     pub fn rak_hat() -> Self {
         Self::default()
             .with_pin(2, Some(22))
@@ -116,6 +144,12 @@ impl SpiConfig {
         self
     }
 
+    /// Add one front-end-module enable line (driven high and held at open).
+    pub fn with_en_pin(mut self, line: u32) -> Self {
+        self.en_pins.push(line);
+        self
+    }
+
     /// gpiochip line for a logical board pin, if it is wired at all.
     pub fn line_of(&self, pin: Pin) -> Option<u32> {
         *self.pins.get(&pin)?
@@ -127,6 +161,10 @@ pub struct SpiBus {
     spi: Spidev,
     chip: Chip,
     lines: BTreeMap<Pin, (LineHandle, bool)>,
+    /// FEM enable lines, requested OUTPUT-high and **held** for the bus's
+    /// lifetime: releasing a gpio-cdev line lets the kernel take it back to
+    /// its default state, which would float the front end's enable mid-run.
+    en_handles: Vec<LineHandle>,
     cfg: SpiConfig,
 }
 
@@ -143,12 +181,52 @@ impl SpiBus {
             .context("configuring spidev (mode 0 / 8 bits / MSB first)")?;
         let chip = Chip::new(&cfg.gpio_chip)
             .with_context(|| format!("opening {}", cfg.gpio_chip.display()))?;
-        Ok(Self {
+        let mut bus = Self {
             spi,
             chip,
             lines: BTreeMap::new(),
+            en_handles: Vec::new(),
             cfg,
-        })
+        };
+        // Before anything else the board can ask of the chip: a switched
+        // front end (RAK13302's SKY66122) is unconfigured until its enable
+        // pins are high, and `open_radio` resets right after this returns.
+        bus.drive_enables_high()?;
+        Ok(bus)
+    }
+
+    /// Drive every `en_pins` line HIGH and hold it, then wait
+    /// [`EN_SETTLE_MS`] — openhop's exact pattern. Duplicates in the list are
+    /// driven once. A line another consumer already holds is an error whose
+    /// message names the likely culprit: the host-side pin-holder service
+    /// this key replaces would otherwise keep the run from opening at all
+    /// (EBUSY), while the pins it holds are exactly the ones the run now
+    /// drives itself.
+    fn drive_enables_high(&mut self) -> Result<()> {
+        let mut driven = std::collections::BTreeSet::new();
+        for &line_no in &self.cfg.en_pins {
+            if !driven.insert(line_no) {
+                continue;
+            }
+            let line = self
+                .chip
+                .get_line(line_no)
+                .map_err(|e| BusError::Io(format!("gpiochip line {line_no}: {e}")))?;
+            let handle = line
+                .request(LineRequestFlags::OUTPUT, 1, "rustrepeater")
+                .map_err(|e| {
+                    BusError::Io(format!(
+                        "drive FEM enable line {line_no} high: {e} — if a pin-holder \
+                         service is keeping this line high, stop and disable it: \
+                         rustrepeater drives [radio.spi] en_pins itself and holds them"
+                    ))
+                })?;
+            self.en_handles.push(handle);
+        }
+        if !self.en_handles.is_empty() {
+            std::thread::sleep(Duration::from_millis(EN_SETTLE_MS));
+        }
+        Ok(())
     }
 
     /// Human-readable identity for startup logs (mirrors `Ch341::info`).
@@ -158,6 +236,10 @@ impl SpiBus {
             if let Some(l) = line {
                 bits.push(format!("{pin}->{l}"));
             }
+        }
+        if !self.cfg.en_pins.is_empty() {
+            let lines: Vec<String> = self.cfg.en_pins.iter().map(|l| l.to_string()).collect();
+            bits.push(format!("en=[{}]", lines.join(" ")));
         }
         format!(
             "spidev {} chip {} {} Hz [{}]",
@@ -476,6 +558,23 @@ mod tests {
         );
         assert_eq!(c.pins.get(&0).copied().flatten(), None, "kernel CS");
         assert_eq!(c.pins.get(&1).copied().flatten(), None, "RXEN unwired");
+        assert!(
+            c.en_pins.is_empty(),
+            "no FEM enable guessed either: {:?}",
+            c.en_pins
+        );
+    }
+
+    /// The RAK13302's SKY66122 enables, as the field bring-up wired them:
+    /// driven high and held at open, before any reset.
+    #[test]
+    fn en_pins_are_a_list_the_builder_appends() {
+        let c = SpiConfig::default().with_en_pin(12).with_en_pin(13);
+        assert_eq!(c.en_pins, vec![12, 13]);
+        // They are not logical pins: the required-line check never looks at
+        // them, and RXEN stays absent unless wired.
+        assert!(c.missing_required().contains(&"busy"));
+        assert_eq!(c.pins.get(&1).copied().flatten(), None);
     }
 
     #[test]

@@ -40,8 +40,11 @@ region **standard** (what current firmware ships with); an older narrow net is
 16 above) unless `--preamble` says otherwise.
 
 Device selection is `--usb <bus:addr|port=<path>|serial=<s>>` or
-`--spi <node> [--spi-chip <n>] [--pins reset=..,busy=..,irq=..]` — see
-[`hardware.md`](hardware.md).
+`--spi <node> [--spi-chip <n>] [--pins reset=..,busy=..,irq=..,en=12;13]` — see
+[`hardware.md`](hardware.md). `en=` is the front-end enable list,
+semicolon-separated (the RAK13302's SKY66122 needs `en=12;13` on slot 1); the
+lines are driven high and held, so a host-side pin-holder service would now
+block the tool with EBUSY.
 
 ## Meshtastic
 

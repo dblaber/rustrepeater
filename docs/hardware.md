@@ -5,7 +5,7 @@
 | Board | Backend | Status |
 |---|---|---|
 | CH341 USB→SPI/GPIO bridge + SX1262-class module (MeshToad V3), VID:PID `1a86:5512` | `ch341` | **proven** — every hardware fact in [`low-level-radio.md`](low-level-radio.md) and [`../PLAN.md`](../PLAN.md) §1.3 was measured on one |
-| SBC SPI hat on `/dev/spidevX.Y` + `/dev/gpiochipN` | `spidev` | compiles and is selectable, **has never clocked a byte here** |
+| SBC SPI hat on `/dev/spidevX.Y` + `/dev/gpiochipN` | `spidev` | **first field bring-up reported**: RAK6421 + RAK13302, RX verified 2026-12-20 (TX uncalibrated — see [SPI boards](#spi-boards)); never clocked a byte on *this* bench |
 | Simulated SX1262, in-process | `sim` | lab only, no RF — [`fabric.md`](fabric.md) |
 
 With one adapter nothing has to be configured. Permission to claim the device
@@ -109,7 +109,11 @@ or wrong CS. A status that never leaves `STBY_RC` means the chip answers but its
 oscillator never started, so `SetRx`/`SetTx` would be ignored too: on this board
 DIO3 powers the TCXO and that is mandatory
 ([`low-level-radio.md`](low-level-radio.md) §11). `--probe` claims the adapter
-for a moment, so it fails on a radio a running daemon already holds.
+for a moment, so it fails on a radio a running daemon already holds. The same
+rule for the daemon's own listing: `rustrepeater devices my.toml` parses and
+validates the file and prints what it selects **without touching the radio**;
+add `--probe` to reset each radio it names and read its status — and that is
+where an EBUSY against a running daemon comes from.
 
 SPI nodes and gpiochips are always listed, including whether we may open them:
 on a fresh SBC `/dev/spidev0.0` exists but is root-only, which is a permissions
@@ -129,18 +133,72 @@ backend = "spidev"
 device = "/dev/spidev0.0"
 gpio_chip = "/dev/gpiochip0"
 speed_hz = 1000000           # the SX1262 takes 8 MHz; 1 MHz survives jumper wires
-reset = 22                   # gpiochip line numbers
-busy = 17
-irq = 27
+reset = 16                   # gpiochip line numbers
+busy = 24
+irq = 22
 # cs = 8                     # omit to use the spidev node's own hardware CS
 # rxen = 25                  # omit when the hat's FEM is not software-controlled
+en_pins = [12, 13]           # FEM enables — see below; omit when the board has none
 ```
 
 A worked config is
-[`config.spidev.toml`](../crates/rr-daemon/examples/config.spidev.toml); the
-transport is the `rustmesh-spidev` crate.
-The bring-up sequence those paths run is the one proven on the CH341 clone —
-that is the claim, and no more than that.
+[`config.spidev.toml`](../crates/rr-daemon/examples/config.spidev.toml) — the
+RAK6421 + RAK13302 wiring, the pair the first field bring-up ran; the
+transport is the `rustmesh-spidev` crate. The bring-up sequence those paths run
+is the one proven on the CH341 clone — that is the claim, and no more than that.
+
+### FEM enable pins (`en_pins`)
+
+The RAK13302 is an SX1262 behind a SKY66122 front end whose enable pins (GPIO
+12 and 13, slot 1) must be HIGH before bring-up. Without them the chip answers
+SPI fine but the FEM is unconfigured: it starts up clean and then hears almost
+nothing, and TX never reaches the antenna. `en_pins` drives each line high and
+**holds it for the run's lifetime**, with a 100 ms settle — openhop's exact
+pattern ("go high on init" + settle); meshtasticd does the same with its
+`Enable_Pins`. This is **not** `rxen`: rxen is the MeshToad's dynamic FEM
+RX-enable (LOW during TX bursts, HIGH in RX — one pin, switched per burst),
+while en_pins are static power enables. A host-side pin-holder service — the
+workaround this key replaces — now *blocks* the run instead of helping it: the
+lines would be requested EBUSY against it, and the open error names that
+remedy. If you were running one, stop and disable it.
+
+### RAK6421 + RAK13302 — the tested hat
+
+The spidev backend's first hardware bring-up was a **RAK6421** (HAT+ with the
+EEPROM overlay) carrying a **RAK13302**, 2026-12-20: SPI and bring-up worked
+and a monitor run heard frames — with the enable pins held high. TX was not
+calibrated (below), so the run stayed in monitor.
+
+| Slot | SPI node | reset | busy | irq | en_pins | Status |
+|---|---|---|---|---|---|---|
+| 1 | `/dev/spidev0.0` | 16 | 24 | 22 | 12, 13 | verified on hardware (RX) |
+| 2 | `/dev/spidev0.1` | 24 | 19 | 18 | 26, 23 | as reported, unverified — and as reported, line 24 lands in both slots, so confirm with `gpioinfo` before trusting slot 2 |
+
+On HAT+ boards the spidev nodes appear on their own — no `dtoverlay=dspi0` /
+`dtparam=spi=on` needed; hunt for overlays only when `ls /dev/spidev*` is
+empty on a board that is not HAT+.
+
+### TX power on a switched-FEM board is uncalibrated
+
+`open_radio` caps at 22 dBm (`set_pa_hp22` + fixed TX params) and this stack
+has no per-board PA gain table, so conducted power through a front end like
+the SKY66122 is unverified — meshtasticd ran the same module at TxPower 30
+with a per-SF `TX_GAIN_LORA` table (as reported by the field test). The
+RAK13302's FCC grant is ~290 mW peak; what *this* stack puts into the antenna
+is not measured. Watch a monitor run first (`monitor` never keys the
+transmitter), and check conducted power before leaning on a TX-uncalibrated
+board as a relay. [`legal.md`](legal.md) puts compliance on the operator
+either way.
+
+### In a container
+
+The radio profile's USB grant does not cover an SPI hat; the repo ships an
+override that does — `docker-compose.spi.yml`, granted at `up` time from
+`RR_SPI_DEVICE`/`RR_SPI_CHIP` (defaults: slot 1's two nodes). The container
+runs as root and the grant is a device-cgroup entry, so host node permissions
+do not matter inside it. That path is rendered and not yet run against an SPI
+radio on this bench — the field bring-up above was bare metal.
+[`containerization.md`](containerization.md) has the sequence.
 
 ## No radio at all
 

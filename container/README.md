@@ -193,6 +193,24 @@ The container keeps the node it was created with; the kernel hands out a new one
 eval "$(container/radio-node.sh)" && docker compose --profile radio up -d --force-recreate
 ```
 
+## SPI hat instead of USB
+
+No udev rule and no node resolution: an SPI hat's `/dev/spidevX.Y` and
+`/dev/gpiochipN` do not move. Set `backend = "spidev"` and the hat's pin map
+(`[radio.spi]` — the worked RAK6421 + RAK13302 example is
+`crates/rr-daemon/examples/config.spidev.toml`; front-end boards like the
+RAK13302 need `en_pins`, driven high by the daemon at open) in
+`config/config.toml`, then start with the override instead of `radio-node.sh`:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.spi.yml --profile radio up -d --build
+```
+
+`RR_SPI_DEVICE`/`RR_SPI_CHIP` in `.env` pick the nodes (defaults: slot 1's
+`/dev/spidev0.0` + `/dev/gpiochip0`). The pin table, the `en_pins` rule and the
+TX-power caveat for switched front ends are in
+[`docs/hardware.md`](../docs/hardware.md#spi-boards).
+
 ## The lab profile, when there is no radio
 
 ```sh

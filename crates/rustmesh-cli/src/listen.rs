@@ -51,7 +51,8 @@ usage: rmesh listen [flags]     (aliases: rmesh mt-listen, rmesh mc-listen)
   --spi <node>       use an SBC SPI radio instead (/dev/spidev0.0)
   --spi-chip <path>  gpiochip for a --spi radio   (default: /dev/gpiochip0)
   --spi-hz <n>       SPI clock for a --spi radio  (default: 1000000)
-  --pins <list>      --spi pin map, e.g. reset=22,busy=17,irq=27,cs=none,rxen=none";
+  --pins <list>      --spi pin map, e.g. reset=22,busy=17,irq=27,cs=none,rxen=none
+                     (FEM enables: en=12;13 — semicolon-separated, see `devices`)";
 
 struct McChan {
     name: String,

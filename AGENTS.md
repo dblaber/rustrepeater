@@ -3086,6 +3086,67 @@ write is parked and not performed mid-frame — and `/api/metrics`, the snoop ri
 and `events_this_run` start over because they are per-process by contract. Long
 form: *Write, and it applies itself* in `docs/TODO.md`.
 
+**The spidev backend's first field bring-up, `en_pins`, and the seed/device
+corrections that came with it (2026-12-20, operator tested on a RAK6421 +
+RAK13302, feedback via hermes).** The **RAK13302 is an SX1262 behind a SKY66122
+front end whose enable pins (GPIO 12/13, slot 1) must be HIGH before bring-up**
+— meshtasticd's `Enable_Pins [12, 13]` and openhop's `en_pins` ("go high on
+init" + 100 ms settle) both do this. Without them the chip answers SPI fine but
+the FEM is unconfigured: it starts up clean, hears almost nothing, and TX never
+reaches the antenna. The operator's stopgap was a host-side pin-holder service
+(`rr-enpins.service`); that is now a feature, and the service must be stopped:
+`[radio.spi] en_pins = [12, 13]`, driven high and **held** by `SpiBus::open`
+(the gpio-cdev handles live in the bus for the run's lifetime — releasing a
+line lets the kernel float the enable), `EN_SETTLE_MS` = 100 before
+`open_radio`'s reset. A line another consumer holds is an error naming that
+remedy (EBUSY). **Not** `rxen`: that is the MeshToad's dynamic FEM RX-enable
+(low during TX bursts) — different semantics, different pins; the two were
+confused because `[radio.spi]` had no enable key at all.
+
+The field report itself: RAK6421 (HAT+ with EEPROM overlay) + RAK13302 slot 1
+(`/dev/spidev0.0`, reset 16, busy 24, irq 22, en 12,13) — SPI and bring-up
+worked, a monitor run heard frames, **RX verified; TX uncalibrated**
+(`open_radio` caps at 22 dBm with `set_pa_hp22` + fixed TX params, there is no
+per-board PA gain table, meshtasticd ran the module at TxPower 30 with a
+per-SF `TX_GAIN_LORA`, and the RAK13302's FCC grant is ~290 mW peak — so
+conducted power through the SKY66122 is unmeasured; monitor first, and check
+conducted power before relaying). Slot 2 is as-reported and unverified
+(`/dev/spidev0.1`, reset 24, busy 19, irq 18, en 26,23) — and as reported line
+24 lands in **both** slots, so `gpioinfo` is the authority before trusting it.
+HAT+ boards show the spidev nodes with no `dtoverlay=dspi0` /
+`dtparam=spi=on`; the old "hunt for dspi0" advice (it lived in the example's
+comment) is corrected. Consequences landed:
+`config.spidev.toml` now ships the RAK6421+RAK13302 wiring (it carried RAK2287
+numbers — `SpiConfig::rak_hat()` is still RAK2287 and says so); `rmesh --pins`
+grew `en=12;13` (semicolons, because commas separate the k=v pairs);
+`hardware.md` carries the pin table, the `en_pins` rule and the TX-power
+caveat.
+
+The seed's two `enabled = true` defaults were the other half of the report:
+**`[mc_advertise]` mints its key on the first armed run and the key IS the
+node**, which is hostile to the `/identities` wizard flow, and **`[mqtt]`
+pointed at a placeholder broker with topic roots and client ids every
+deployment shares** (MQTT-3.1.4-2 disconnect loop on a shared broker). Both are
+`false` in `container/config.example.toml` now, each with the rationale and the
+path to enable it in its comment block; `containerization.md` §3 says the same.
+
+`rustrepeater devices my.toml` **no longer probes**: it parses, validates and
+prints what the file selects (`selection_line` in `main.rs`), and `--probe`
+gates the reset-and-read like the USB listing's probe always did — the README
+claimed "without touching the radio" while the code probed unconditionally
+(EBUSY against a running daemon was the symptom). And `docker-compose.spi.yml`
+is the in-repo SPI grant: an override appending `RR_SPI_DEVICE`/`RR_SPI_CHIP`
+(defaults: slot 1's two nodes) to the radio service's `devices:` — compose
+**appends** sequences, so the inert `${RR_RADIO_NODE:-/dev/null}` default shows
+in `config` beside them and costs nothing (verified with
+`docker compose -f … -f docker-compose.spi.yml config`). The container path is
+rendered but not run against an SPI radio here — the field bring-up was bare
+metal — and the ghcr multi-arch image is now the **recommended SBC path**
+(README + the containerization SBC section): native builds on a 2 GB-class Pi
+are painful, and CI publishes within minutes of a `main` push. Graded:
+`cargo fmt` + `clippy --all-targets -D warnings` clean; `rr-daemon` 737 tests,
+`rustmesh-spidev` 8, `rustmesh-cli` 8 green.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

@@ -232,6 +232,23 @@ pub fn spi_backend(args: &Args, node: &str) -> Result<Backend> {
     }
     if let Some(pins) = args.flag("--pins") {
         for (k, v) in pins.split(',').filter_map(|t| t.split_once('=')) {
+            let key = k.trim().to_ascii_lowercase();
+            if key == "en" || key == "enable" {
+                // FEM enable lines come as a list (the RAK13302's SKY66122
+                // needs 12 and 13), and commas separate the k=v pairs, so
+                // the list separates with semicolons: en=12;13
+                for part in v
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && !matches!(*p, "none" | "off" | "-"))
+                {
+                    cfg.en_pins.push(
+                        part.parse::<u32>()
+                            .with_context(|| format!("--pins en={part}"))?,
+                    );
+                }
+                continue;
+            }
             let line = match v.trim().to_ascii_lowercase().as_str() {
                 "none" | "off" | "-" => None,
                 n => Some(
@@ -239,14 +256,16 @@ pub fn spi_backend(args: &Args, node: &str) -> Result<Backend> {
                         .with_context(|| format!("--pins {k}={v}"))?,
                 ),
             };
-            let pin = match k.trim().to_ascii_lowercase().as_str() {
+            let pin = match key.as_str() {
                 "cs" => 0,
                 "rxen" => 1,
                 "reset" | "nrst" => 2,
                 "busy" => 4,
                 "irq" | "dio" | "dio1" => 6,
                 other => {
-                    anyhow::bail!("--pins: unknown signal {other:?} (cs|rxen|reset|busy|irq)")
+                    anyhow::bail!(
+                        "--pins: unknown signal {other:?} (cs|rxen|reset|busy|irq|en=12;13)"
+                    )
                 }
             };
             cfg.pins.insert(pin, line);
