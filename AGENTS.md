@@ -3461,20 +3461,31 @@ is genuinely absent there).
   `config/` directory and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
-  `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-20,
-   the build-identity round, `67c9d07`:
+  `ssh root@<bench-host>` work. **Today's build is what the bench runs** — 2026-12-20,
+   the spidev + dashboard-fixes round, `8486621`:
    `rustrepeater:local` =
-   `arm64-20261220e`, built with `--build-arg RR_BUILD_COMMIT/RR_BUILD_TAG` —
-   the deploy's proof is the running daemon's own answer over the companion
-   socket (`docker exec … rmesh ctl --port 7790 status` →
-   `commit: 67c9d07, tag: null`), not the bundle hash; `rustrepeater:prev` =
-   `arm64-20261220c` (`8746b0d`, the same round before the read-side fix that
-   turned an untagged build's `tag: ""` into `null`). **The served-vs-local
+   `arm64-20261220h`, built with `--build-arg RR_BUILD_COMMIT/RR_BUILD_TAG` —
+   the deploy's proof is the running daemon's own answer (`commit: 8486621`,
+   read from both the companion socket and the HTTP JSON index), the served
+   bundle carrying the round's new strings ("Assign identities to slots",
+   "Send Broadcast Now", "enter a broker password"), the container `healthy`
+   after `--force-recreate`, and the identity trio unchanged in the startup
+   banner; the bench checkout was fast-forwarded `a181fee` → `8486621` in the
+   same step. What it carried, in order: the create-identity focus fix
+   (`4066aed`), the "Send Broadcast Now" rename (`dbf8694`), the MQTT round
+   (`a30f1d8`: per-protocol fields seeded from the file's own values, the
+   shared-broker concept gone, the broker password an inline field whose typing
+   alone enables Save, the `not_loopback` refusal removed), the wizard's
+   identity→slot→association flow (`fb9c282`), and the spidev round (`8486621`).
+   `rustrepeater:prev` =
+   `arm64-20261220e` (`67c9d07`, the build-identity round: its own `prev` was
+   `arm64-20261220c`, `8746b0d`), so a rollback is one retag.
+   **The served-vs-local
    bundle hash check is only valid against the tree the image was built
    from**: the served `index-cNAdak2s.js` was byte-identical to the local
    `ui/dist` at image time, and parallel ui commits landed on main afterwards
    and moved the local hash — a mismatch after that is the tree moving, not a
-   bad deploy. The round before (the most-failed-sources round, `a181fee`) had
+   bad deploy. The round before that (the most-failed-sources round, `a181fee`) had
    `rustrepeater:local` =
    `arm64-20261220b` = image `edd9780857ff` on the dev host; the served bundle is
    `index-DyLrBxTd.js` + `index-Bs5dm2HD.css`, sha256-identical to the local
@@ -3493,24 +3504,20 @@ is genuinely absent there).
    round), `arm64-20261213b` (the identity-add fix: adding an entity is additive,
    so it cannot take the run's identity), `arm64-20261213a` (named identity
    entities and the slot picker) and `arm64-20261212g` (slot-owned kinds) behind
-   it, so a rollback is one retag), and a merged change is a *running* change
+   it. A merged change is a *running* change
    until something older replaces it — check `docker ps` before blaming a restart
-   step that was skipped. The deploy was proved by the served bundle: local
-   `ui/dist/assets/index-DyLrBxTd.js` / `index-Bs5dm2HD.css` are byte-identical
-   to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal); the
-   container is `healthy` after `--force-recreate` with the same USB grant
-   (`/dev/bus/usb/006/002`, re-resolved from `.env`, matching `lsusb`), the API
-   still answers `401` with the Basic scheme, the startup banner reads
-   the identity trio unchanged (`[mc_advertise] node 0225c4 …`, `[nodeinfo]
-   !9d211c4e …`, `mc relay ENABLED … path_hash=0225c4 (our identity)` — the keys
-   live in the named volume, so a recreate cannot move them), and
-   `/openapi.json` lists `/api/phy/failures` with `sources`/`unsourced`/
-   `sources_note` and the `PhySourceTally` schema (still 401 without a
-   credential). The ring tally itself is graded offline: 735 daemon tests, and
-   22 CDP checks on a sim run at 1440/390/320 px covering the card's top-source
-   line, the viewer's Most failed sources panel under all three kind filters,
-   the metrics strip and the empty-ring fallback. The bench checkout was
-   fast-forwarded to `a181fee` as part of the deploy.
+   step that was skipped. Standing facts re-verified by the `h` recreate: the
+   USB grant (`/dev/bus/usb/006/002`, `rwm` — the round added
+   `docker-compose.spi.yml` but left the radio service's grant alone), the API
+   still answering `401` with the Basic scheme unauthenticated, and the startup
+   banner reading the identity trio unchanged (`[mc_advertise] node 0225c4 …`,
+   `[nodeinfo] !9d211c4e …`, `mc relay ENABLED … path_hash=0225c4 (our identity)`
+   — the keys live in the named volume, so a recreate cannot move them). The
+   `a181fee` deploy had proved itself the same way — served bundle
+   byte-identical to the local `ui/dist` at image time, `/openapi.json` listing
+   `/api/phy/failures` with `sources`/`unsourced`/`sources_note` and the
+   `PhySourceTally` schema — its ring tally graded offline at 735 daemon tests
+   and 22 CDP checks on a sim run at 1440/390/320 px.
   **A deploy of an identity change is verified by the startup
   banner, not just the bundle**: `[mc_advertise] node <id> …` / `[nodeinfo]
   !<id> …` / `mc relay ENABLED … path_hash=<id> (our identity)` must read
