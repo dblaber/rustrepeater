@@ -3459,7 +3459,7 @@ const MAX_SCAN_MINUTES: u64 = 1440;
 
 /// One airframe's `not_armed` sentence: the state this run is actually in,
 /// and the remedy that matches it. An identity that is **enabled but dormant**
-/// (no slot carries it) must not be told "enable [table] and restart" — that
+/// (no slot carries it) must not be told "enable the table and restart" — that
 /// is the wrong thing to do for something the file already enables, and it is
 /// what the operator's 2026-12-20 report hit: the row was enabled, no slot
 /// carried it, and the refusal advised a restart that would change nothing.

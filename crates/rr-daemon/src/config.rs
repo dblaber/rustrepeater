@@ -3558,7 +3558,7 @@ impl Config {
     /// The `not_armed` refusal for an un-armed protocol (`POST /api/advert`,
     /// `rmesh ctl advert`) names this row: "enabled but dormant" and "nothing
     /// enabled" need different remedies. Assigning a slot arms the entity on
-    /// the next restart, while "enable [table] and restart" is wrong advice
+    /// the next restart, while "enable the table and restart" is wrong advice
     /// for something the file already enables — advice the operator was given
     /// on 2026-12-20 for a row that was enabled and unassigned.
     pub fn dormant_identity(&self, kind: &str) -> Option<String> {
