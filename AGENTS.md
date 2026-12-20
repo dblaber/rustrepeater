@@ -3386,18 +3386,16 @@ is genuinely absent there).
   `config/` directory and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
-  `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-19,
-   the one-vocabulary terminology sweep:
+  `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-20,
+   the LoRa PHY failure viewer round, `e887317`:
    `rustrepeater:local` =
-   `arm64-20261219c` = image `3df63328442a` on the dev host; the served bundle is
-   `index-BpLw2T6-.js` + `index-CtWp_NzS.css`, sha256-identical to the local
-   `ui/dist` — the CSS hash did not move, because the sweep changed copy, not
-   styles; the served CSS still carries the short-window sidebar rule — minified
-   to `@media (width>=761px) and (height<=800px)`, so grep for the range syntax,
-   not `max-height:800px`). Note `docker save | docker load`
+   `arm64-20261220a` = image `6b35dc4dd27c` on the dev host; the served bundle is
+   `index-Dd6Vk-P3.js` + `index-D-A6_21u.css`, sha256-identical to the local
+   `ui/dist` — both hashes moved because the round added the dialog and its
+   styles. Note `docker save | docker load`
    gives a different id on each host, so an id never proves a deploy landed. The
-   previous run is `rustrepeater:prev` = `arm64-20261219b` (the metrics-layout /
-   short-window-sidebar / copy-sweep round, `a2598a2eb45a` on the dev host), with
+   previous run is `rustrepeater:prev` = `arm64-20261219c` (the one-vocabulary
+   terminology sweep, `3df63328442a` on the dev host), with `arm64-20261219b`,
    `arm64-20261219a` behind it, and then
    `arm64-20261213f` (the rust-palettes round, `5e1728dffc1e` dev /
    `24153024d3da` <bench-host>), with `arm64-20261213e` (the one-identity-per-slot +
@@ -3408,17 +3406,21 @@ is genuinely absent there).
    so it cannot take the run's identity), `arm64-20261213a` (named identity
    entities and the slot picker) and `arm64-20261212g` (slot-owned kinds) behind
    it, so a rollback is one retag), and a merged change is a *running* change
-  until something older replaces it — check `docker ps` before blaming a restart
-  step that was skipped. The deploy was proved by the served bundle: local
-  `ui/dist/assets/index-BpLw2T6-.js` / `index-CtWp_NzS.css` are byte-identical
-  to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal); the
-  container is `healthy` after `--force-recreate`, the API still answers `401`
-  with the Basic scheme, the startup banner reads
-  the identity trio unchanged (`[mc_advertise] node 0225c4 …`, `[nodeinfo]
-  !9d211c4e …`, `mc relay ENABLED … path_hash=0225c4 (our identity)` — the keys
-  live in the named volume, so a recreate cannot move them), and the served JS
-  contains `Runtime info` and no `Runtime policy` — this round's copy moved
-  with the bundle.
+   until something older replaces it — check `docker ps` before blaming a restart
+   step that was skipped. The deploy was proved by the served bundle: local
+   `ui/dist/assets/index-Dd6Vk-P3.js` / `index-D-A6_21u.css` are byte-identical
+   to what `http://<bench-host>:8081/assets/…` answered (`sha256` equal); the
+   container is `healthy` after `--force-recreate` with the same USB grant
+   (`/dev/bus/usb/006/002`, re-resolved from `.env`, matching `lsusb`), the API
+   still answers `401` with the Basic scheme, the startup banner reads
+   the identity trio unchanged (`[mc_advertise] node 0225c4 …`, `[nodeinfo]
+   !9d211c4e …`, `mc relay ENABLED … path_hash=0225c4 (our identity)` — the keys
+   live in the named volume, so a recreate cannot move them), `/openapi.json`
+   lists `/api/phy/failures` (401 without a credential), the served JS contains
+   `LoRa PHY failure viewer`, and within 43 s of the restart the scan loop put a
+   real CRC failure through the new retained-FIFO path — `phy-err … irq=0x0056
+   … buf=98@0x00 <hex>` on air, the very bytes the viewer renders. The bench
+   checkout was fast-forwarded to `e887317` as part of the deploy.
   **A deploy of an identity change is verified by the startup
   banner, not just the bundle**: `[mc_advertise] node <id> …` / `[nodeinfo]
   !<id> …` / `mc relay ENABLED … path_hash=<id> (our identity)` must read
