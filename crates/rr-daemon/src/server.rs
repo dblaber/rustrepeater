@@ -3450,8 +3450,8 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     // when that commit is tagged. `null` is unknown, never
                     // "none" — a container build with no stamp recorded says
                     // so here instead of guessing (see `buildinfo`).
-                    "commit": crate::buildinfo::COMMIT,
-                    "tag": crate::buildinfo::TAG,
+                    "commit": crate::buildinfo::commit(),
+                    "tag": crate::buildinfo::tag(),
                     // The clock every countdown on a page is measured against. The
                     // daemon's `next_epoch` values are Unix seconds and a browser's
                     // clock is not guaranteed to agree with this host's, so a

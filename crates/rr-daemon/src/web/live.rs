@@ -85,8 +85,8 @@ async fn pipe(
             // connected across a daemon restart (a config write execs the same
             // binary) reads the new build from the new hello, and two dev
             // builds of one package version are told apart by the commit.
-            "commit": crate::buildinfo::COMMIT,
-            "tag": crate::buildinfo::TAG,
+            "commit": crate::buildinfo::commit(),
+            "tag": crate::buildinfo::tag(),
             "radio": api.shared.radio,
             "mode": if api.shared.is_survey() {
                 "survey"

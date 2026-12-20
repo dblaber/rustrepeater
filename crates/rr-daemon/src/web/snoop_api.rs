@@ -154,8 +154,8 @@ async fn pipe(
             "seq": 0,
             "version": crate::buildinfo::VERSION,
             // The same build facts the events hello and `/api/status` carry.
-            "commit": crate::buildinfo::COMMIT,
-            "tag": crate::buildinfo::TAG,
+            "commit": crate::buildinfo::commit(),
+            "tag": crate::buildinfo::tag(),
             "radio": api.shared.radio,
             "mode": if api.shared.is_survey() {
                 "survey"
