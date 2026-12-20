@@ -150,7 +150,10 @@ a running deployment's behaviour never moves silently.
 ```toml
 [mc_relay]
 enabled = false
-max_hops = 3              # stop forwarding at this many flood-path entries
+max_hops = 64             # optional tightening; 64 = firmware's own path-capacity
+                          # ceiling, so a deep mesh is relayed like every other
+                          # repeater. Lower it to stop repeating earlier — but a
+                          # value below your deepest path makes this node deaf.
 adverts = false           # adverts flood harder than chat; keep off first
 same_slot = false         # forward back out the air it was heard on
 path_hash = "auto"        # required once enabled

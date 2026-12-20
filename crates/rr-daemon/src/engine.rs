@@ -6815,10 +6815,12 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         }
         return;
     }
-    // Opt-in flood forwarding: never past max_hops, never a path that already
-    // carries our own hash, and only back out of the ingress slot when
-    // `[mc_relay] same_slot` says so (the stamp and the seen-ring are what make
-    // that safe, not the direction).
+    // Opt-in flood forwarding: never deeper than `max_hops` (an optional
+    // tightening — its default is firmware's own path-capacity ceiling, which
+    // `forward_for_relay` enforces as "path full", so by default this is the
+    // only hop limit), never a path that already carries our own hash, and only
+    // back out of the ingress slot when `[mc_relay] same_slot` says so (the
+    // stamp and the seen-ring are what make that safe, not the direction).
     let rl = &cfg.mc_relay;
     let skip = |why: &str, run: &mut Run| {
         run.stats.mc_fwd_drop += 1;
@@ -6881,6 +6883,12 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
         skip("advert (signature does not verify)", run);
         return;
     }
+    // An optional tightening, not a firmware rule: upstream relays any flood
+    // that still fits a stamp (`(n+1)*hash_size <= MAX_PATH_SIZE`), which
+    // `forward_for_relay` below enforces. The default `max_hops` (64) is past
+    // the deepest path `path_hops()` can hold (63), so this never fires unless
+    // an operator deliberately sets it lower — and a value below the deepest
+    // path on the air makes this node silent for that traffic.
     if f.path_hops() >= rl.max_hops {
         skip("max_hops", run);
         return;
@@ -9247,6 +9255,166 @@ path = "{state_s}"
         assert_eq!(
             got[0], want,
             "the opt-in run's copy is the frame a repeater builds, byte for byte"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+    }
+
+    /// A deep mesh's traffic must be relayed, because firmware has no hop
+    /// threshold to refuse it at.
+    ///
+    /// The 2026-12-20 outage: `[mc_relay] max_hops` defaulted to **3**, and the
+    /// `path_hops() >= max_hops` gate refused *every* frame on a net whose
+    /// traffic arrived already stamped by 9–19 relays — the relay was armed, the
+    /// stamp resolved, RX looked healthy, and nothing ever went out on air.
+    /// Upstream has no such limit: `Mesh::routeRecvPacket`
+    /// (`mc:src/Mesh.cpp:344-357`) relays any flood whose path still fits one
+    /// more stamp (`(n + 1) * hash_size <= MAX_PATH_SIZE`), and
+    /// `forward_for_relay` enforces exactly that ceiling. The default is now 64
+    /// — past the deepest path `path_hops()` can hold (63) — so the check never
+    /// fires and the only hop limit is firmware's own path capacity.
+    ///
+    /// This injects a group text that has already traveled through 16 relays.
+    /// With the old default it was refused (`max_hops` skip); with the faithful
+    /// default a byte-identical stamped copy leaves. Verified to FAIL with the
+    /// default restored to 3.
+    #[test]
+    fn a_deep_path_flood_is_relayed_because_firmware_has_no_hop_threshold() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-deep-path-relay";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        // A seed we know, so the expected stamp is known before the run starts.
+        std::fs::write(
+            &key,
+            rustmesh_meshcore::identity::format_seed_file(&[13u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        let key_s = key.to_string_lossy().into_owned();
+        let (keys, _created) = advertise::load_or_create_keys(&key).expect("load the identity");
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-deep-path"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+relay = true
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = false
+same_slot = true
+path_hash = "auto"
+adverts = false
+
+[mc_advertise]
+enabled = true
+name = "deep path bench"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        // The fix itself: the file names no `max_hops`, so the default must be
+        // firmware's ceiling (64), not the old deafening 3.
+        assert_eq!(
+            cfg.mc_relay.max_hops, 64,
+            "the default must relay as far as firmware does"
+        );
+
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        // The advert first: it proves the identity loaded, and waiting it out
+        // keeps the injected frame from landing while the board is deaf in TX.
+        let advert = until(&mut || {
+            air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })
+        });
+        assert!(advert, "the run put no advert on the air");
+        assert!(
+            until(&mut || air.is_rx(0)),
+            "the simulated board never settled into RX"
+        );
+
+        // A group text that has already traveled through 16 relays — deeper
+        // than the old `max_hops = 3` default allowed. The dummy stamps must not
+        // be ours (the loop guard truncates `own` to the frame's 1-byte hash and
+        // matches each entry), so pick one that differs from our prefix.
+        let secret: Vec<u8> = (0..16u8).collect();
+        let payload = rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "deep path", 0);
+        let mut frame =
+            rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
+        let dummy = if keys.path_hash()[0] != 0xAA {
+            0xAA
+        } else {
+            0xBB
+        };
+        for _ in 0..16 {
+            frame = rustmesh_meshcore::relay::append_path(&frame, 1, &[dummy])
+                .expect("the path has room for 16 stamps");
+        }
+        let parsed = rustmesh_meshcore::Frame::parse(&frame).expect("the fixture parses");
+        assert_eq!(parsed.path_hops(), 16, "the fixture is 16 stamps deep");
+        assert!(air.inject_as(0, &frame, MC_AIRFRAME), "node 0 is not open");
+
+        assert!(
+            until(|| !grp_copies(&air, 0).is_empty()),
+            "a 16-hop flood was refused (aired {}) — the deep-path regression",
+            air.aired(0).len()
+        );
+        let got = grp_copies(&air, 0);
+        assert_eq!(got.len(), 1, "exactly one copy, not a burst");
+        let want = rustmesh_meshcore::relay::forward_for_relay(&frame, &keys.path_hash())
+            .expect("the deep fixture is forwardable");
+        assert_eq!(
+            got[0], want,
+            "the deep-path copy is the frame a repeater builds, byte for byte"
+        );
+
+        // Bounded, not a storm: the copy comes back carrying our stamp, and the
+        // seen-ring / loop guard drop it instead of re-forwarding.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            grp_copies(&air, 0).len(),
+            1,
+            "our own deep copy came back and was re-forwarded"
         );
 
         stop.request();
