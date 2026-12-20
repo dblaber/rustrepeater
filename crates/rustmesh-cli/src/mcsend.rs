@@ -1,8 +1,12 @@
 //! rmesh mc-send: transmit one MeshCore group-channel frame and exit.
 //!
-//! Group texts carry no sender identity (unverified channel messages),
-//! so anyone holding the channel secret can originate one — same trust
-//! model as the firmware. Flood-routed, payload ver 1, empty path.
+//! Group texts carry no sender *address* in the frame (unverified channel
+//! messages), so anyone holding the channel secret can originate one — same
+//! trust model as the firmware. But the message *plaintext* embeds a sender
+//! name (`"<sender>: <text>"`, firmware's `sendGroupMessage`,
+//! `BaseChatMesh.cpp:523`) and every client holding the channel key displays
+//! it — so `--mc-name` is not a formality: whatever it holds is the name peers
+//! see attached to the message. Flood-routed, payload ver 1, empty path.
 //!
 //! MeshCore *relay* TX stays deliberately off in the daemon (flood-forward
 //! risk on live nets); this one-shot command is the audited way to put an
@@ -27,7 +31,9 @@ const WITH_VALUE: &[&str] = &[
 const USAGE: &str = "\
 usage: rmesh mc-send [flags] <text...>
   --mc-secret <s>    group secret b64 or hex, `name=` prefix optional (required)
-  --mc-name <name>   sender name shown in the message (default: rustrepeater)
+  --mc-name <name>   sender name every recipient sees, embedded in the message
+                     (default: rustrepeater — the software's own name, so pass
+                     the name you want peers to see attached to it)
   --count <n>        frames to send, unique timestamps (default: 2)
   --gap-ms <n>       gap between frames                  (default: 500)
   --freq <hz> --sf <n> --bw <khz> --cr <n>       (default: 910525000/7/62/5,

@@ -619,6 +619,20 @@ file that does have rows keeps the transmit default on `mc_channels[0]`, with
 so instead of answering "no channel is armed" about a run whose airframe ships a
 usable key.
 
+A MeshCore group text also embeds a **sender name** in its message: the
+plaintext is `"<sender>: <text>"` (firmware's `sendGroupMessage`), and every
+client holding the channel key — the official app, meshmonitor, every repeater —
+displays it as the message's sender, because the frame itself carries no sender
+address. The embedded name is therefore the run's **MeshCore identity name** —
+the primary `[mc_advertise]` / `[[identities]]` row, the same name peers show in
+their contact list — and the TX receipt (`tx mc GRP_TXT [Public] hash=11 as
+"<name>" …`) carries it beside the hash. A run with no armed MeshCore identity
+has no honest name to embed, so the send is refused on the `tx-refused` channel
+naming `[mc_advertise]` as the fix — the same rule a Meshtastic send without a
+node number follows (gap 20). The path used to embed a hardcoded
+`"rustrepeater"`, which put every text on the air as if a node by that name had
+sent it.
+
 `restart` parks the request exactly like `send` and `shutdown`: the answer is
 immediate — `queued: true`, the radio's name and the note `restarting — the loop
 flushes state, then re-execs` — and the request itself never kills the process.
