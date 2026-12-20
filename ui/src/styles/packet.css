@@ -102,9 +102,33 @@
   background: none;
 }
 
+/* A field whose value is a nested list (an object, or an array of objects)
+   stacks: the key becomes a full-width label and the nested definition list
+   runs full width beneath it. In the two-column grid the whole nested list sat
+   in the 66% value column, so a short key (`address`, `content`, `structure`)
+   left a wide empty gap and double-indented the contents — the nested rows
+   carry their own key column too. That double indent was the Interpretation
+   section reading as "pushed to the right". Stacked, it reads top-to-bottom at
+   full width; a hairline left rule keeps the parent→child order the indent
+   used to carry. */
 .pv-f-block {
-  align-items: start;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   padding: 7px 8px;
+}
+
+/* The block's own key reads as a small sub-heading, not a grid label. */
+.pv-f-block > .pv-k {
+  font-weight: 600;
+}
+
+/* The nested list keeps a left rule so it is still visibly a child of the key
+   above it, without being pushed into a narrow right-hand column. */
+.pv-f-block > .pv-v {
+  border-left: 2px solid var(--border);
+  padding-left: 12px;
 }
 
 .pv-k {

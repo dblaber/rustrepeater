@@ -125,10 +125,17 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  /* The cluster wraps as whole parts on a narrow row (a 320 px viewport
+     measured the one-line run at 289 px against ~296 of content width, and a
+     nowrap flex item's minimum is its whole content — the row overflowed the
+     document). Each part stays unbreakable; the gaps between them give. */
+  flex-wrap: wrap;
+  justify-content: flex-end;
   color: var(--dim);
   font-size: 11.5px;
-  white-space: nowrap;
 }
+
+.srow-signal > * { white-space: nowrap; }
 
 .srow-signal b { color: var(--muted); font-weight: 600; }
 
@@ -151,7 +158,16 @@
   border: 1px solid var(--border);
   border-radius: 7px;
   padding: 3px 8px;
-  white-space: nowrap;
+  /* NOT nowrap: the string is joined from up to five parts (content · slot ·
+     where · who · length) and a long one — `40893FB6 → FFFFFFFF · hop 5/7`, a
+     MeshCore unicast's "(hashes, not addresses)" — measured 370 px at a 390 px
+     viewport. A nowrap flex item's minimum is its whole content, so the row,
+     the document and (under mobile emulation) the layout viewport all grew to
+     it: the fixed-position dialog gate and tab bar sized to the widened
+     viewport, and focusing the close button scrolled the card half off screen.
+     It wraps like every other reading element on the row instead. */
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 .srow-body .chip { margin-left: 0; }
