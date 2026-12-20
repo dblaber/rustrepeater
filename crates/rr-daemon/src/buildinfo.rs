@@ -2,12 +2,12 @@
 //! conversation all ask with different words: "what version are you running?"
 //!
 //! - [`VERSION`] is the package version every `Cargo.toml` declares.
-//! - [`COMMIT`] is the short hash of the commit this tree was at when
+//! - [`commit()`] is the short hash of the commit this tree was at when
 //!   `build.rs` ran. It is `None` when the build recorded none — a container
 //!   build whose context has no `.git` and was given no `RR_BUILD_COMMIT`, or
 //!   an export that is not a repository. `None` is **unknown, never "none"**:
 //!   it says the binary cannot answer, not that there is no commit.
-//! - [`TAG`] is the release tag, and only when the built commit is *tagged*
+//! - [`tag()`] is the release tag, and only when the built commit is *tagged*
 //!   (`git describe --tags --exact-match`): a build of an untagged commit
 //!   answers `None` here whatever [`VERSION`] says, because a package version
 //!   is a declaration and a tag is a release someone cut.
