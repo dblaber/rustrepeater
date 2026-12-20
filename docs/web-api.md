@@ -1852,6 +1852,18 @@ parse or a blank dialog. `from_known`/`to_known` and `from_name`/`to_name` only
 say that an address matched a current neighbour row; an announced name remains
 a claim, not a verified identity.
 
+The envelope also carries **`sources`** — the tally behind "which node fails
+the most": one entry per header `from` across the whole retained ring (the
+`kind` filter applies), most-failed first with recency breaking ties, each with
+`count`, the `crc`/`header` split, `last_seq`, and the same neighbour-match
+`known`/`name` claim rules the rows use. `unsourced` counts the failures that
+carry no readable sender — MeshCore frames have no sender at all, and a short
+damaged header or a failed FIFO read leaves nothing to read — so the tally can
+never silently pass itself off for the whole picture, and `sources_note`
+repeats that rule. The overview card's top-source line, the viewer's **Most
+failed sources** panel and the Metrics page's source strip all read this one
+field; nothing re-derives it in a browser.
+
 The scan loop uses the same buffer-status gate as its existing diagnostic dump.
 It does **not** read a header-error FIFO unconditionally: the SX1262 can still
 hold the previous frame there (fact 18). When the chip reports no bytes, the

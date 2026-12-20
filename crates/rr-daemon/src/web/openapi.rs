@@ -332,6 +332,9 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "retained": {"type": "integer"},
                     "capacity": {"type": "integer"},
                     "heard": {"type": "integer"},
+                    "sources": {"type": "array", "items": {"$ref": "#/components/schemas/PhySourceTally"}},
+                    "unsourced": {"type": "integer", "description": "Retained failures with no readable sender — never attributed to a source"},
+                    "sources_note": {"type": "string"},
                     "note": {"type": "string"}
                 }
             }))}}),
@@ -1100,6 +1103,20 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "caveats": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["seq", "ts", "protocol", "slot", "kind", "irq", "len", "offset", "from_known", "to_known", "summary", "caveats"]
+            },
+            "PhySourceTally": {
+                "type": "object",
+                "description": "One header source's tally across the retained ring. `from` is an unverified read; `name` is a neighbour-table claim. Senderless failures are counted in `unsourced`, never attributed.",
+                "properties": {
+                    "from": {"type": "string", "description": "The header's `from`, uppercase hex"},
+                    "count": {"type": "integer"},
+                    "crc": {"type": "integer"},
+                    "header": {"type": "integer"},
+                    "last_seq": {"type": "integer", "description": "The newest ring seq carrying this source"},
+                    "known": {"type": "boolean"},
+                    "name": {"type": "string"}
+                },
+                "required": ["from", "count", "crc", "header", "last_seq", "known"]
             },
             "MetricBucket": {
                 "type": "object",

@@ -10,11 +10,13 @@ import { PageTitle } from "./PageTitle";
 import { usePoll } from "../hooks/usePoll";
 import {
   get,
+  getPhyFailures,
   type BusView,
   type Effective,
   type IdentityEntity,
   type IdentitySide,
   type IdentityView,
+  type PhyFailuresData,
   type RadioLink,
   type Status,
 } from "../api";
@@ -161,6 +163,9 @@ export function Dashboard() {
     5000,
     [credential],
   );
+  // The CRC card's top-source line reads the same tally the viewer's panel
+  // shows; `n=1` keeps the payload small and the tally is ring-wide anyway.
+  const { data: phy } = usePoll<PhyFailuresData>(() => getPhyFailures(1), 5000, [credential]);
   const now = useNow();
   const [phyOpen, setPhyOpen] = useState(false);
   const closePhy = useCallback(() => setPhyOpen(false), []);
@@ -191,6 +196,7 @@ export function Dashboard() {
   // countdown, because it is checkable and wrong. `/api/status` answers `now`
   // from the same stamp it computed the deadline with, so that is the clock.
   const clock = data.now ?? now;
+  const phyTop = phy?.sources?.[0];
 
   return (
     <>
@@ -268,7 +274,11 @@ export function Dashboard() {
         <StatCard
           k="CRC/header failures"
           v={formatNumber(stats.crc_err)}
-          n="bad LoRa CRC or header · view"
+          n={
+            phyTop
+              ? `top source: ${phyTop.name ?? phyTop.from} · ${phyTop.count} · view`
+              : "bad LoRa CRC or header · view"
+          }
           tone={stats.crc_err > 0 ? "red" : "blue"}
           icon={<HeartPulse size={13} />}
           onClick={() => setPhyOpen(true)}

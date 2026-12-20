@@ -22,6 +22,7 @@ import {
 import {
   getMetrics,
   getNoise,
+  getPhyFailures,
   type MetricBucket,
   type MetricsData,
   type SlotRow,
@@ -159,6 +160,13 @@ export function MetricsPage() {
   // one would be a lie. Changing it re-keys the poll.
   const [noiseWin, setNoiseWin] = useState(300);
   const noise = usePoll(() => getNoise(noiseWin), 10000, [credential, noiseWin]);
+
+  // The tally is ring-wide, not a window series, so the strip beside the CRC
+  // chart labels itself "retained ring" and cannot be read as part of the
+  // chart's window. `n=1` keeps the payload small; the tally is the point.
+  const { data: phySummary } = usePoll(() => getPhyFailures(1), 10000, [credential]);
+  const phyTop = (phySummary?.sources ?? []).slice(0, 3);
+  const phyUnsourced = phySummary?.unsourced ?? 0;
 
   if (error && !data) {
     return (
@@ -367,6 +375,22 @@ export function MetricsPage() {
             ? `${summary?.hdr?.toLocaleString() ?? 0} header-only`
             : "header split unavailable from this daemon"}
         </div>
+        {phyTop.length > 0 || phyUnsourced > 0 ? (
+          <div className="chart-note">
+            retained ring, not this window:{" "}
+            {phyTop.length > 0
+              ? phyTop.map((s, i) => (
+                  <span key={s.from}>
+                    {i > 0 ? " · " : ""}
+                    <b>{s.name ?? s.from}</b> {s.count}
+                  </span>
+                ))
+              : "no failure carries a readable sender"}
+            {phyTop.length > 0 && phyUnsourced > 0
+              ? ` · ${phyUnsourced} carry no readable sender`
+              : ""}
+          </div>
+        ) : null}
       </ChartCard>
 
       {/* Full width on purpose. It used to sit alone in a two-column grid —

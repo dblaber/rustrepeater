@@ -38,9 +38,13 @@ pub async fn failures(State(api): State<Arc<Api>>, Query(q): Query<PhyQ>) -> Res
         }
     }
     let n = q.n.unwrap_or(100).clamp(1, PHY_CAP as u64) as usize;
-    let (rows, cursor, retained, heard) = api.shared.phy_rows(n, kind);
+    // The tally is a whole-ring fact, so walk the whole kind-filtered ring
+    // and page out of it, rather than aggregating only the returned page.
+    let (all, cursor, retained, heard) = api.shared.phy_rows(PHY_CAP, kind);
     let neighbours = api.shared.neighbours();
-    let events: Vec<_> = rows
+    let (sources, unsourced) = crate::phy::top_sources(&all, &neighbours, 8);
+    let page = &all[all.len().saturating_sub(n)..];
+    let events: Vec<_> = page
         .iter()
         .rev()
         .map(|row| PhyFailureView::of(row, &neighbours))
@@ -54,6 +58,9 @@ pub async fn failures(State(api): State<Arc<Api>>, Query(q): Query<PhyQ>) -> Res
             "retained": retained,
             "capacity": PHY_CAP,
             "heard": heard,
+            "sources": sources,
+            "unsourced": unsourced,
+            "sources_note": "Across the retained ring; the kind filter applies. MeshCore frames carry no sender and damaged headers may have none — addresses are unverified reads.",
             "note": "LoRa PHY failures, not decoded packets; captured bytes and header fields are unverified"
         }
     }))
@@ -138,12 +145,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_tally_answers_which_sender_fails_most_and_what_it_cannot_read() {
+        let api = crate::web::tests::bare("");
+        let mut frame = rustmesh_meshtastic::RadioHeader {
+            to: rustmesh_meshtastic::BROADCAST,
+            from: 0xDEAD_BEEF,
+            id: 0x1234_5678,
+            hop_limit: 5,
+            hop_start: 7,
+            channel_hash: 0x78,
+            want_ack: false,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0,
+        }
+        .encode()
+        .to_vec();
+        frame.extend_from_slice(&[0xaa]);
+        for kind in ["crc", "crc", "crc", "header"] {
+            api.shared.push_phy_failure(failure(kind, frame.clone()));
+        }
+        // A MeshCore failure carries no sender at all, so it can never join
+        // the tally — it is counted in `unsourced` instead.
+        api.shared.push_phy_failure(crate::phy::PhyFailure::new(
+            "meshcore",
+            "meshcore-us",
+            "crc",
+            0x42,
+            4,
+            0,
+            vec![0x15, 0x00, 0x4d, 0x7d],
+            None,
+            None,
+            None,
+        ));
+
+        let (_, body) = read(api.clone(), "/api/phy/failures?n=10").await;
+        let data = &body["data"];
+        let sources = data["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["from"], "DEADBEEF");
+        assert_eq!(sources[0]["count"], 4);
+        assert_eq!(sources[0]["crc"], 3);
+        assert_eq!(sources[0]["header"], 1);
+        assert_eq!(sources[0]["last_seq"], 4);
+        assert_eq!(data["unsourced"], 1);
+        assert!(data["sources_note"].is_string());
+        // The page is unchanged by the tally: `n` still bounds `events`.
+        assert_eq!(data["count"], 5);
+
+        // The kind filter scopes the tally: header rows drop out of it.
+        let (_, body) = read(api, "/api/phy/failures?kind=crc").await;
+        let sources = body["data"]["sources"].as_array().unwrap();
+        assert_eq!(sources[0]["count"], 3);
+        assert_eq!(sources[0]["header"], 0);
+        assert_eq!(body["data"]["unsourced"], 1);
+    }
+
+    #[tokio::test]
     async fn an_empty_ring_and_a_bad_filter_are_both_answered() {
         let api = crate::web::tests::bare("");
         let (status, body) = read(api.clone(), "/api/phy/failures").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["data"]["events"].as_array().unwrap().len(), 0);
         assert_eq!(body["data"]["heard"], 0);
+        assert_eq!(body["data"]["sources"].as_array().unwrap().len(), 0);
+        assert_eq!(body["data"]["unsourced"], 0);
 
         let (status, body) = read(api, "/api/phy/failures?kind=other").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
