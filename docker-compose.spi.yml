@@ -1,0 +1,44 @@
+# rustrepeater — SPI-hat override for the radio profile.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.spi.yml \
+#       --profile radio up -d --build
+#
+# The radio service in docker-compose.yml grants exactly one *USB* device node
+# (RR_RADIO_NODE, resolved at create time by container/radio-node.sh). An SPI
+# hat needs no USB node at all: it needs its /dev/spidevX.Y and the
+# /dev/gpiochipN that carries the control lines. This override adds those two
+# grants; everything else (config mount, state volume, credential passthrough,
+# healthcheck) is the radio service's own.
+#
+# No udev rule and no node resolution step: unlike a USB bus path, these node
+# names do not move on replug or reboot — they follow the device tree / HAT+
+# EEPROM overlay, which is fixed per board. On HAT+ boards (RAK6421 included)
+# the nodes appear on their own; hunt for dtoverlay= only when `ls
+# /dev/spidev*` comes up empty on a board that is not HAT+. The nodes must
+# exist on the host at `up` time — docker reads their major:minor then.
+#
+# The container runs as root and the grant is a device-cgroup entry, so host
+# node permissions do not matter here (the cgroup decides); on the host itself
+# the usual /dev/spidev* root-only default does.
+#
+# Defaults are the RAK6421 slot 1 nodes. A second SPI device (RAK6421 slot 2
+# is /dev/spidev0.1) or a hat whose lines live on another gpiochip: add
+# entries here — the list below is the whole knob. Then point the mounted
+# config at them: backend = "spidev", [radio.spi] device/gpio_chip/pins (and
+# en_pins on a front-end board like the RAK13302 — see
+# docs/hardware.md#spi-boards).
+#
+# Compose APPENDS this list to the radio service's own, so `config` shows the
+# inert `${RR_RADIO_NODE:-/dev/null}` default too — a granted /dev/null is not
+# a radio and costs nothing; RR_RADIO_NODE staying unset is exactly right here.
+#
+# Not verified in a container on this bench's hardware: the field bring-up
+# (RAK6421 + RAK13302, 2026-12-20) was bare metal. The grant mechanism is the
+# same path-based `devices:` form the USB profile uses, and `docker compose
+# -f docker-compose.yml -f docker-compose.spi.yml config` renders it, but
+# nobody here has clocked a byte through a container to an SPI radio yet.
+services:
+  rustrepeater:
+    devices:
+      - "${RR_SPI_DEVICE:-/dev/spidev0.0}"
+      - "${RR_SPI_CHIP:-/dev/gpiochip0}"

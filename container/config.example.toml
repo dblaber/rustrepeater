@@ -76,20 +76,29 @@ seen_ttl_s = 600
 rx_timeout_s = 10           # 0 = stay in RX until a frame arrives
 default_channel = true      # try the published DEFAULTPSK, for RX only
 
-# The two scheduled identity broadcasts. `[mc_advertise]` is ON, because a
-# repeater nobody can name is a repeater nobody can see: a MeshCore peer resolves
-# a flood-path stamp against a public-key prefix, so unless this node advertises,
-# a copy it forwards is attributed to no node at all. `[nodeinfo]` is the
-# Meshtastic half of the same idea, and it is OFF — the block below explains
-# exactly why, and what to add locally to turn it on.
+# The two scheduled identity broadcasts, both OFF in the seed — and the advert
+# being off is a decision, not an oversight. An enabled identity table MINTS
+# its signing key on the first armed run, and the key IS the node: a seed that
+# armed one would make every peer know this radio as a node the operator never
+# chose, ahead of the dashboard's own identity flow (`/identities` → Generate
+# identity, which creates or adopts the same key paths deliberately). So the
+# first run is receive-only and every identity decision is yours to make:
+#
+#   * want MeshCore peers to be able to name your repeats? Create the identity
+#     on `/identities` (or flip `enabled` below once the key path is decided),
+#     then enable `[mc_relay]` with `path_hash = "auto"` — a forwarded copy is
+#     stamped with the identity's own key prefix, and a repeater that never
+#     advertises is attributed to no node at all.
+#   * want the Meshtastic half? `[nodeinfo]` below — it additionally needs a
+#     `[channel]`, which the seed cannot carry (its comment says why).
 #
 # Each one creates its signing key on first run, mode 0600, and the key IS the
-# node: delete it and this radio becomes a different node to every peer. Both are
-# also the tables that put a name on the air on a timer, so both are toggleable
-# from the dashboard or POST /api/config/{adverts,nodeinfo}, and the identity card
-# shows which are armed and when the next one is due.
+# node: delete it and this radio becomes a different node to every peer. Both
+# are also the tables that put a name on the air on a timer, so both are
+# toggleable from the dashboard or POST /api/config/{adverts,nodeinfo}, and the
+# identity card shows which are armed and when the next one is due.
 [mc_advertise]
-enabled = true
+enabled = false
 
 # Name peers show. MeshCore requires one and forbids `[] \ : , ? *`.
 name = "rustrepeater"
@@ -160,14 +169,15 @@ key = "/var/lib/rustrepeater/mt-identity.key"
 
 # Relaying someone else's MeshCore traffic off the air it arrived on. Off in a
 # seed: it needs a path hash, and the only value peers can attribute is this
-# node's own identity prefix — which is what `[mc_advertise]` above creates.
-# Turning the advert off again while this says "auto" is refused for that reason.
+# node's own identity prefix — which is what an identity ([mc_advertise] above,
+# or an `[[identities]]` row) provides. Turning the advert off again while this
+# says "auto" is refused for that reason.
 [mc_relay]
 enabled = false
 same_slot = false
 contention = true
-# path_hash = "auto"        # valid now that [mc_advertise] is enabled: it resolves
-                            # to the identity key's leading byte (the node id)
+# path_hash = "auto"        # once an identity exists: it resolves to that
+                            # identity's leading byte (the node id)
 
 # The companion socket binds 127.0.0.1 inside the container, so it is reachable
 # with `docker compose exec rustrepeater rmesh ctl --port 7790 status`, not
@@ -203,6 +213,14 @@ live_capacity = 512
 # is not sitting in front of a dashboard can consume it. `docs/mqtt.md` is the
 # topic reference; `tools/mqtt-smoke/run.sh` grades a live broker end to end.
 #
+# **OFF in the seed, and deliberately.** The url below is a placeholder, and the
+# topic roots and default client ids are shared by every deployment that ships
+# them: two deployments that connect under one identifier disconnect each other
+# in a loop (MQTT-3.1.4-2), which reads as a broker that keeps dropping the
+# connection. So the bus goes on when the broker, the credential and the
+# per-host names are yours to choose — set `url`, a per-host `client_id` (below)
+# and the credential, then flip `enabled`.
+#
 # **A broker is per protocol.** Each airframe is its own connection, so a protocol
 # that states `url`, `username`, a credential or `qos`/`keepalive_s`/
 # `status_interval_s`/`metrics_interval_s` in its own `[mqtt.meshtastic]` /
@@ -222,7 +240,7 @@ live_capacity = 512
 # both fall back to. `GET /api/status`' `mqtt` block answers each protocol's own
 # broker and state, which is the whole reason that block exists.
 [mqtt]
-enabled = true
+enabled = false
 
 # Cleartext TCP. `mqtt://`, `tcp://` and a bare `host:port` all work; a TLS
 # scheme (`mqtts://`, `ssl://`, `tls://`) is REFUSED at startup rather than

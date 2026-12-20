@@ -2263,7 +2263,9 @@ impl Default for Usb {
 }
 
 /// `backend = "spidev"` transport: `/dev/spidevX.Y` plus gpio-cdev lines.
-/// UNTESTED on hardware — see `crates/rustmesh-spidev`.
+/// First field bring-up reported 2026-12-20 (RAK6421 + RAK13302, RX verified,
+/// TX uncalibrated) — see `crates/rustmesh-spidev` and
+/// [`docs/hardware.md`](../../../docs/hardware.md).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Spi {
@@ -2277,6 +2279,14 @@ pub struct Spi {
     pub reset: Option<u32>,
     pub busy: Option<u32>,
     pub irq: Option<u32>,
+    /// Front-end-module **enable** lines (gpiochip line numbers), driven HIGH
+    /// and held at open, before any reset, with a 100 ms settle — the RAK13302's
+    /// SKY66122 needs GPIO 12 and 13 (slot 1) held out hi or the FEM is
+    /// unconfigured: the chip answers SPI, RX hears almost nothing, TX never
+    /// reaches the antenna. Boards without a switched FEM leave this empty.
+    /// **Not** the same signal as `rxen`, which is the MeshToad's dynamic FEM
+    /// RX-enable (low during TX bursts) — different semantics, different pins.
+    pub en_pins: Vec<u32>,
 }
 
 impl Default for Spi {
@@ -2291,6 +2301,7 @@ impl Default for Spi {
             reset: None,
             busy: None,
             irq: None,
+            en_pins: Vec::new(),
         }
     }
 }
@@ -3282,6 +3293,7 @@ impl Config {
             gpio_chip: sp.gpio_chip.clone().into(),
             speed_hz: sp.speed_hz,
             pins,
+            en_pins: sp.en_pins.clone(),
         }
     }
 
@@ -6410,6 +6422,7 @@ reset = 22
 busy = 17
 irq = 27
 rxen = 24
+en_pins = [12, 13]
 
 [slot]
 name = "s"
@@ -6435,6 +6448,9 @@ cr = 5
                     None,
                     "cs omitted = controller's own CS"
                 );
+                // The RAK13302's SKY66122 enables ride through to the
+                // transport, which drives them high and holds them at open.
+                assert_eq!(sp.en_pins, vec![12, 13]);
             }
             other => panic!("{other:?}"),
         }

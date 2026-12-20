@@ -750,7 +750,7 @@ is the file that is tested — see [Status](#status-what-is-verified-and-what-is
 
 Edit it: add your `[channel]`/`[[mc_channels]]` rows, set `[device] node_id`,
 and if a second adapter is attached, name the port path (below). The seed has
-no secrets in it, so `0600` is for the file you turn it into. Two things in it are
+no secrets in it, so `0600` is for the file you turn it into. Three things in it are
 deliberately not what you might expect:
 
 * **`[nodeinfo] enabled = false`.** Not a default left alone — a rule. A signed
@@ -761,12 +761,23 @@ deliberately not what you might expect:
   config in this repo does. To run with an identity, add the `[channel]` row to
   *your* `config/config.toml` (gitignored, not scanned) and flip the flag; the
   seed's comment block is the exact snippet.
-* **`[mqtt] enabled = true` with no credential in it.** That is not an anonymous
-  dial: `password_env` names a variable, and a run with neither that variable nor a
-  stored `[mqtt] password` refuses to publish and prints why. An unset variable
-  falls back to a password stored by the config screen (said once at startup), so a
-  plain `up` on a host that exported nothing publishes nothing and says so — see
-  [Secrets](#secrets-honestly) and `docs/mqtt.md`.
+* **`[mc_advertise] enabled = false`.** An enabled identity table mints its
+  signing key on the first armed run, and the key IS the node — a seed that
+  armed one would make every peer know this radio as a node the operator never
+  chose, ahead of the dashboard's own identity flow (`/identities` → Generate
+  identity). The first run is therefore receive-only, and the identity is
+  created where you choose to create it. The seed's comment block says what
+  turning it on costs and what it buys (MeshCore peers attributing your
+  repeats to a named node).
+* **`[mqtt] enabled = false`.** The seed's broker url is a placeholder, and its
+  topic roots and default client ids are shared by every deployment that ships
+  them — two deployments connecting under one identifier disconnect each other
+  in a loop (MQTT-3.1.4-2). The bus goes on when the broker, the credential and
+  the per-host names are yours to choose. The password interlock is still there
+  for when it does: `password_env` names a variable, and a run with neither that
+  variable nor a stored `[mqtt] password` refuses to publish and prints why
+  rather than connecting anonymously — see [Secrets](#secrets-honestly) and
+  `docs/mqtt.md`.
 
 ### 4. Resolve the node, and start
 
@@ -807,7 +818,43 @@ tab — and the gate stays up until the daemon
 accepts what it is given. `8081` is the host side; the container listens on `8080`, and
 both are variables — see [Ports](#ports-and-why-the-companion-socket-is-not-published).
 
+### An SPI hat instead of the USB adapter
+
+The USB path above grants one bus node resolved at `up` time. An SPI hat needs
+no USB node at all — its `/dev/spidevX.Y` and the `/dev/gpiochipN` carrying the
+control lines are fixed per board (device tree / HAT+ EEPROM), so there is no
+udev rule and no resolution step. The repo ships the override:
+
+```sh
+# config/config.toml: backend = "spidev" + [radio.spi] pins — the RAK6421 +
+# RAK13302 wiring is the worked example
+# (crates/rr-daemon/examples/config.spidev.toml); the pin table and the
+# en_pins rule for front-end boards are in docs/hardware.md#spi-boards.
+RR_SPI_DEVICE=/dev/spidev0.0 RR_SPI_CHIP=/dev/gpiochip0   # the defaults; set in .env to differ
+
+docker compose -f docker-compose.yml -f docker-compose.spi.yml --profile radio up -d --build
+```
+
+`docker-compose.spi.yml` appends those two grants to the radio service's
+device list (compose merges `devices:` by concatenation, so the inert
+`/dev/null` default of the USB grant shows up in `config` beside them and costs
+nothing). The container runs as root and the grant is a device-cgroup entry, so
+host node permissions do not matter inside it. Two things this path does not
+yet claim: nobody on this bench has clocked a byte through a container to an
+SPI radio (the RAK6421 + RAK13302 field bring-up was bare metal), and TX
+conducted power through a switched front end is uncalibrated — see
+[`hardware.md`](hardware.md#spi-boards). A monitor-first start is the honest
+one for either reason.
+
 ### Deploying to an SBC bench from this host (what the bench actually runs)
+
+> **On the SBC itself, pulling is usually the better path.** CI publishes
+> `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list within minutes of
+> a push to `main`, so on a 2 GB-class Pi — where a native build is slow enough
+> to be painful — `docker pull ghcr.io/dblaber/rustrepeater` is the recommended
+> install. The build-and-load recipe below is for the bench this repo is
+> developed on (an air-gapped arm64 host with no registry route), and it stamps
+> the build identity the pulled image also carries.
 
 The bench is an `aarch64` host with the radio on it, and the image is
 built here and *loaded* there — there is no registry. These are the commands as
@@ -1456,12 +1503,14 @@ are the same namespace to Compose, so keep profile names out of your env file.
 
 * **Nothing here has been executed.** No image built, no container run, no
   compose file rendered by compose. See [Status](#status-what-is-verified-and-what-is-not).
-* **`rustmesh-spidev` in a container is not claimed to work.** The crate itself is
-  labelled UNTESTED on hardware in this repo, so "container + spidev works"
-  would be two unverified things stacked. Mechanically you would add
-  `devices: ["/dev/spidev0.0", "/dev/gpiochip0"]` (and whichever `gpiochipN`
-  the hat's lines are on) and keep `c 189:* rmw` out of it, but nobody has
-  clocked a byte that way here.
+* **`rustmesh-spidev` in a container is rendered but not run here.** The crate
+  had no hardware bring-up on this bench until the RAK6421 + RAK13302 field
+  report (2026-12-20, bare metal — RX verified, TX uncalibrated), and no
+  container has been pointed at an SPI radio yet. The override exists
+  (`docker-compose.spi.yml`, above) and `docker compose … config` renders its
+  grants; mechanically it is the same path-based `devices:` form the USB
+  profile uses, with no USB node to resolve. What is still not claimed is the
+  byte clocked through the container.
 * **No realtime scheduling.** `docs/systemd/rustrepeater.service` sets
   `CPUSchedulingPolicy=fifo` + priority 10 to help the 1 ms DIO1 poll loop on a
   loaded host. Compose has no equivalent that survives `cap_drop: [ALL]`

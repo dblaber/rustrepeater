@@ -1,11 +1,16 @@
-# SPI hat config (Raspberry-Pi-class board wired to the SX1262 header).
-#
-# UNTESTED ON HARDWARE: `backend = "spidev"` compiles, is selectable, and has
-# never clocked a byte on this bench — the dev host has no SPI radio. Treat a
-# first run as bring-up: watch the frames under RR_SPI_TRACE=1 and record what
-# you find in docs/low-level-radio.md §2a. The bring-up sequence it runs is the
-# one proven on the CH341 clone, and several verified facts there (TCXO code,
-# RX-gain retention, never gating on calibration) are board-specific.
+# SPI hat config — the RAK6421 + RAK13302 wiring. That is the pair the first
+# hardware bring-up of the spidev backend ran on (field report 2026-12-20):
+# SPI and bring-up worked and a monitor run heard frames, once the front end's
+# enable pins (en_pins below) were driven high. TX was NOT calibrated through
+# the RAK13302's SKY66122 — read docs/hardware.md#spi-boards before leaning on
+# one as a relay. The dev bench itself has still never clocked a byte over
+# spidev, so on a board this file does not describe, treat a first run as
+# bring-up: watch the frames under RR_SPI_TRACE=1 and record what you find in
+# docs/low-level-radio.md. Correct every line for your own board — `gpioinfo`
+# and the hat's pinout diagram are the authority, not this file. The bring-up
+# sequence it runs is the one proven on the CH341 clone, and several verified
+# facts there (TCXO code, RX-gain retention, never gating on calibration) are
+# board-specific.
 
 [device]
 name = "rustrepeater-spi"
@@ -15,7 +20,11 @@ backend = "spidev"
 tx_power_dbm = 22
 
 [radio.spi]
-device = "/dev/spidev0.0"   # ls /dev/spidev*; `raspinfo`/dtoverlay=dspi0 if off
+# RAK6421 slot 1. On HAT+ boards (the RAK6421's EEPROM overlay included) the
+# spidev nodes appear on their own — no dtoverlay=dspi0 / dtparam=spi=on
+# needed; hunt for overlays only when `ls /dev/spidev*` comes up empty on a
+# board that is not HAT+.
+device = "/dev/spidev0.0"
 gpio_chip = "/dev/gpiochip0" # gpioinfo  → which chip owns your lines
 speed_hz = 1000000           # SX1262 takes 8 MHz; 1 MHz survives jumper wires
 
@@ -23,12 +32,26 @@ speed_hz = 1000000           # SX1262 takes 8 MHz; 1 MHz survives jumper wires
 # driver would clock commands blind, so nothing is guessed on your behalf.
 # cs is omitted here = use the spidev node's own hardware CS (recommended: the
 # kernel holds it low for the whole frame, which is what the SX1262 needs).
-# rxen is omitted = the hat's FEM is not software-controlled.
-reset = 22
-busy = 17
-irq = 27
+# rxen is omitted = the hat's FEM is not software-controlled through that
+# signal (the RAK13302's front end is enabled by en_pins, not by rxen).
+reset = 16
+busy = 24
+irq = 22
 # cs = 8
 # rxen = 24
+
+# The RAK13302 is an SX1262 behind a SKY66122 front end whose enable pins
+# (GPIO 12 and 13 on slot 1) must be HIGH before bring-up: without them the
+# chip answers SPI fine but the FEM is unconfigured — it starts up clean and
+# then hears almost nothing, and TX never reaches the antenna. rustrepeater
+# drives these high and holds them at open (openhop's "go high on init +
+# 100 ms settle" pattern), so a host-side pin-holder service is not just
+# unnecessary but harmful: it would hold the lines EBUSY against this run.
+# A board without a switched FEM leaves this out. NOTE this is not `rxen`:
+# rxen is the MeshToad FEM RX-enable, LOW during TX bursts — different
+# semantics, different pins. Slot 2 of a RAK6421 carries its own pair
+# (26, 23 on /dev/spidev0.1) — see the pin table in docs/hardware.md.
+en_pins = [12, 13]
 
 [slot]
 name = "longfast"

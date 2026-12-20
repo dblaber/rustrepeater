@@ -37,10 +37,13 @@ official maker’s page; in the US the board is sold by
 [Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3).
 
 Other **CH341 USB + SX1262** boards and compatible **SX1262 SPI hats** use the
-same drivers, but have not been tested here. The `spidev` backend is implemented
-and selectable, but has not had a hardware bring-up on this bench. If your board
-does not work, please open an issue in the project repository with the board and
-chip, USB VID:PID or SPI pin/control-line map, and the `rmesh` or `rspike` output.
+same drivers. The `spidev` backend has had its first field bring-up on a
+**RAK6421 + RAK13302** (2026-12-20): RX verified once the front end's enable
+pins were driven high (`en_pins` in `[radio.spi]`); its TX power through the
+SKY66122 is uncalibrated, and this bench has still never clocked a byte over
+SPI itself. If your board does not work, please open an issue in the project
+repository with the board and chip, USB VID:PID or SPI pin/control-line map,
+and the `rmesh` or `rspike` output.
 
 [`hardware.md`](docs/hardware.md) has permissions, the pin map, and what a
 failing probe means.
@@ -73,6 +76,30 @@ running; the container still reads `healthy`, because its healthcheck probes the
 companion socket. [`container/README.md`](container/README.md) has the failure
 modes: why the device node is resolved at `up` time, and what to do after a
 replug.
+
+For an **SPI hat** — the RAK6421 + RAK13302 the first field bring-up ran on,
+and the wiring
+[`config.spidev.toml`](crates/rr-daemon/examples/config.spidev.toml) ships —
+the same workflow with the device grants swapped: set `backend = "spidev"` and
+the hat's pin map in `config/config.toml`
+([`hardware.md`](docs/hardware.md#spi-boards) has the pin table and the
+`en_pins` rule for front-end boards), then start with the SPI override instead
+of the USB node resolution:
+
+```sh
+mkdir -p config && cp container/config.example.toml config/config.toml
+$EDITOR config/config.toml          # backend = "spidev" + [radio.spi] pins
+{ printf 'RR_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 24)"; } > .env
+
+docker compose -f docker-compose.yml -f docker-compose.spi.yml --profile radio up -d --build
+```
+
+The override grants the hat's `/dev/spidevX.Y` and `/dev/gpiochipN`
+(`RR_SPI_DEVICE`/`RR_SPI_CHIP` in `.env` when they are not the defaults). No
+udev rule and no node-resolution step: unlike a USB bus path, those names do
+not move on replug or reboot. TX on a switched-FEM board like the RAK13302 is
+uncalibrated — watch a monitor run first, and read
+[`hardware.md`](docs/hardware.md#spi-boards) before relaying on one.
 
 Check the board before you trust a relay to it:
 
@@ -166,8 +193,10 @@ The example listens on all interfaces so a Raspberry Pi dashboard is reachable
 from the LAN. For a local-only source install, use `127.0.0.1:8080` instead.
 Keep the admin credential and use a trusted network or HTTPS for a LAN bind.
 
-`rustrepeater devices config/my.toml` checks a file without touching the radio,
-and [`crates/rr-daemon/examples/`](crates/rr-daemon/examples/) has a working file
+`rustrepeater devices config/my.toml` parses and validates a file without
+touching the radio — add `--probe` to also reset each radio it names and read
+its status — and
+[`crates/rr-daemon/examples/`](crates/rr-daemon/examples/) has a working file
 per shape (relay, CAD scanner, survey, two brokers, fabric, SPI hat) — all of
 them parsed and validated by a test, so none of them is stale. The repository
 ships no config with secrets in it; a real one is gitignored.
@@ -357,11 +386,13 @@ publishes its own goodbye before it disconnects, so a stopped run reads as
 The commands above build the image locally, for your architecture. CI also
 publishes `ghcr.io/dblaber/rustrepeater` as a multi-arch manifest list — amd64,
 arm64 and riscv64 — `latest` from a push to `main`, `v<version>` from a release
-tag. If you would rather pull than build, `docker pull
-ghcr.io/dblaber/rustrepeater` resolves to the image for your architecture. The
-container reference — the device grant, the seeds, how each architecture is
-built, and the GPL §6 duty a published image carries — is
-[`containerization.md`](docs/containerization.md).
+tag. **On an SBC, pulling is the recommended path**: a native build on a
+2 GB-class Pi is slow enough to be painful, and CI publishes within minutes of
+a push to `main`, so `docker pull ghcr.io/dblaber/rustrepeater` (resolving to
+the image for your architecture) is usually the faster and equally current
+one. The container reference — the device grant, the SPI override, the seeds,
+how each architecture is built, and the GPL §6 duty a published image carries —
+is [`containerization.md`](docs/containerization.md).
 
 ## Documentation
 
@@ -483,6 +514,10 @@ does and does not do about duty cycle.
 
 If you want to see everything the daemon does before it keys the transmitter,
 run it in `monitor` or `survey` mode: both receive without ever transmitting.
+On a board whose radio sits behind a switched front end (the RAK13302's
+SKY66122, for one), conducted power is not calibrated per board — check it
+before leaning on one as a relay, per
+[`hardware.md`](docs/hardware.md#spi-boards).
 
 ## License
 
