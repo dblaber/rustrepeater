@@ -438,9 +438,24 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 .into_response()
         }
     };
+    // A plan that arms MeshCore relaying on a file with no stamp gets the one
+    // derivable value — `path_hash = "auto"` — in this same write, and the
+    // answer says so in `warnings`. This runs before the diff and the check, so
+    // Preview answers exactly what Apply would (the repair included), and a
+    // file with no armed MeshCore identity keeps the validation refusal below.
+    let (new_toml, mut warnings) = match repair_relay_stamp(&new_toml) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": e})),
+            )
+                .into_response()
+        }
+    };
     let (changed, diff) = unified_diff(against, &new_toml);
 
-    let (cfg, warnings) = match check(&new_toml) {
+    let (cfg, mut check_warnings) = match check(&new_toml) {
         Ok(ok) => ok,
         Err(e) => {
             // The plan is refused, but the drafts still say what each slot would
@@ -463,6 +478,7 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 .into_response();
         }
     };
+    warnings.append(&mut check_warnings);
 
     let plan = cfg.scan_plan();
     let slots = slot_view(&plan, Some(&cfg));
@@ -543,7 +559,6 @@ pub async fn post_slots(State(api): State<Arc<Api>>, body: Bytes) -> Response {
                 .into_response()
         }
     };
-    let mut warnings = warnings;
     if let Some(w) = report.warning {
         warnings.push(w);
     }
@@ -1047,6 +1062,70 @@ pub(crate) fn rewrite_slots(text: &str, drafts: &[SlotDraft]) -> Result<String, 
         );
     }
     Ok(joined)
+}
+
+/// The `path_hash = "auto"` repair for a plan that arms MeshCore relaying —
+/// the slots half of the repair `POST /api/config/mc_relay` has always
+/// performed when it turned the table's bit on.
+///
+/// It exists because there is no `path_hash` editor anywhere on the dashboard:
+/// without it, the one click that turns relaying on (the per-slot select on
+/// /slots) answers a wall of validation prose with no way to act on it from
+/// the UI — the dead-button failure this repo's rules forbid. The repair gives
+/// the plan the one stamp the engine can derive, **in this same write**, and
+/// the answer says so in `warnings`; Preview shows the same repair, because it
+/// shows what Apply would do.
+///
+/// The conditions are narrow on purpose, mirroring `mc_relay_api::rewrite`:
+/// the key must be **absent** (or blank) — a value someone typed is kept even
+/// when it is malformed, because overwriting an operator's bytes is worse than
+/// the refusal. There must be an armed MeshCore identity to derive from
+/// ([`Config::mc_advert_armed`] — `[mc_advertise]` or an enabled
+/// `[[identities]]` row); with none, the text goes back unchanged and
+/// `Config::validate`'s refusal — which names both fixes — stands. A key that
+/// already parses (or says `auto`) means nothing to do.
+pub(crate) fn repair_relay_stamp(text: &str) -> Result<(String, Vec<String>), String> {
+    let cfg: Config =
+        toml::from_str(text).map_err(|e| format!("the candidate config does not parse: {e}"))?;
+    if !cfg.any_mc_slot_relaying()
+        || cfg.mc_relay.path_hash_is_auto()
+        || cfg.mc_relay.parsed_path_hash().is_some()
+        || !cfg.mc_advert_armed()
+    {
+        return Ok((text.to_owned(), Vec::new()));
+    }
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("the candidate config does not parse: {e}"))?;
+    // A typed value keeps its bytes even when malformed: the repair is for the
+    // absent key, never for an overwrite.
+    if let Some(toml_edit::Item::Value(v)) = doc
+        .as_table()
+        .get("mc_relay")
+        .and_then(toml_edit::Item::as_table)
+        .and_then(|t| t.get("path_hash"))
+    {
+        if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Ok((text.to_owned(), Vec::new()));
+        }
+    }
+    if doc.as_table().get("mc_relay").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(false);
+        doc["mc_relay"] = toml_edit::Item::Table(t);
+    }
+    let table = doc["mc_relay"]
+        .as_table_mut()
+        .ok_or_else(|| "[mc_relay] in the candidate is not a table".to_string())?;
+    super::advert_api::put(table, "path_hash", &toml_edit::Value::from("auto"));
+    Ok((
+        doc.to_string(),
+        vec![
+            "also wrote path_hash = \"auto\" — the relay stamp comes from the MeshCore \
+             identity"
+                .to_string(),
+        ],
+    ))
 }
 
 /// The value text of every `key = value` line in the region, grouped per slot

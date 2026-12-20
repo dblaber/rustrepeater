@@ -212,9 +212,11 @@ pub async fn post_mc_relay(State(api): State<Arc<Api>>, body: axum::body::Bytes)
 /// Rewrite `[mc_relay] enabled`, creating the table when the file has none.
 ///
 /// The `path_hash` repair is deliberately narrow: only when the key is **absent**
-/// (not an empty string, not a value someone typed) and the file arms
-/// `[mc_advertise]`, because that is the one identity the engine can resolve it
-/// against. A file that names `path_hash` already keeps its own bytes.
+/// (not an empty string, not a value someone typed) and the file arms a MeshCore
+/// identity — `[mc_advertise]` **or an enabled `[[identities]]` row**, since the
+/// identity moved to rows and the repair used to read only the legacy table —
+/// because that is the one identity the engine can resolve it against. A file
+/// that names `path_hash` already keeps its own bytes.
 fn rewrite(base: &str, enabled: bool) -> Result<(String, Vec<String>), String> {
     let mut doc: DocumentMut = base
         .parse()
@@ -231,9 +233,11 @@ fn rewrite(base: &str, enabled: bool) -> Result<(String, Vec<String>), String> {
     })?;
     advert_api::put(table, "enabled", &Tv::from(enabled));
 
-    // `Config::validate` refuses `enabled = true` with no resolvable stamp, so a
-    // file that arms `[mc_advertise]` and leaves `path_hash` out is given the one
-    // value the engine can derive — and the answer says it wrote it.
+    // `Config::validate` refuses a relay with no resolvable stamp, so a file that
+    // arms a MeshCore identity and leaves `path_hash` out is given the one value
+    // the engine can derive — and the answer says it wrote it. The armed check
+    // is `Config::mc_advert_armed`, the same one the validator and the engine
+    // ask: a declared `[[identities]]` row counts exactly like the legacy table.
     if enabled {
         let table = doc["mc_relay"]
             .as_table()
@@ -243,14 +247,10 @@ fn rewrite(base: &str, enabled: bool) -> Result<(String, Vec<String>), String> {
             .and_then(|v| v.as_str())
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        let advert_on = doc
-            .as_table()
-            .get("mc_advertise")
-            .and_then(Item::as_table)
-            .and_then(|t| t.get("enabled"))
-            .and_then(Item::as_bool)
+        let armed = toml::from_str::<crate::config::Config>(base)
+            .map(|c: crate::config::Config| c.mc_advert_armed())
             .unwrap_or(false);
-        if advert_on && hash_missing {
+        if armed && hash_missing {
             let table = doc["mc_relay"].as_table_mut().expect("table");
             advert_api::put(table, "path_hash", &Tv::from("auto"));
             warnings.push("also wrote path_hash = \"auto\"".to_string());
@@ -456,6 +456,59 @@ contention = true
         assert_eq!(v["data"]["mc_relay_file"]["enabled"], false);
         assert_eq!(v["data"]["mc_relay_file"]["path_hash"], "auto");
         assert!(run.text().contains("[mc_relay]\nenabled = false"));
+    }
+
+    /// The same repair for the **row** shape: the armed MeshCore identity is an
+    /// `[[identities]]` row and the legacy table is absent. The repair used to
+    /// read only `[mc_advertise].enabled`, so a file whose identity moved to a
+    /// row was refused with no stamp instead of being helped — the same stale
+    /// read the identity-entity model fixed everywhere else (`mc_advert_armed`).
+    #[tokio::test]
+    async fn enabling_repairs_the_stamp_for_a_row_identity_too() {
+        let text = r#"
+[radio]
+backend = "ch341"
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910_525_000
+bw_khz = 62
+sf = 7
+cr = 5
+
+[[identities]]
+id = "mc-main"
+kind = "mc_advertise"
+enabled = true
+name = "row bench"
+key = "__DIR__/mc.key"
+
+[state]
+path = "__DIR__/state.json"
+
+[mc_relay]
+enabled = false
+same_slot = true
+"#;
+        let run = Run::new(text);
+        let api = run.api();
+        let (status, v) = post(&api, r#"{"enabled":true,"restart":false}"#).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["mc_relay_file"]["path_hash"], "auto", "{v}");
+        assert!(
+            run.text().contains("path_hash = \"auto\""),
+            "the repair landed: {}",
+            run.text()
+        );
+        assert!(
+            v["data"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("path_hash")),
+            "the answer says it wrote it: {v}"
+        );
     }
 
     #[tokio::test]
