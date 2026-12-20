@@ -1838,6 +1838,32 @@ short and empty captures, malformed MeshCore bytes, raw hex disclosure, metrics
 trend, and no horizontal overflow. The phone geometry check also caught and
 fixed flex shrinkage of the failure rows.
 
+## The create-identity dialog's field lost focus every poll — 2026-12-20 (operator report: "the text box keeps losing focus when trying to type identity info in")
+
+The dialog's modal effect was keyed on the `onClose` prop and ended in
+`closeRef.current?.focus()` (focus lands on the close button when the dialog
+opens). Both call sites pass an inline arrow (`/identities`:
+`() => setCreating(false)`, `/slots`: `() => setCreateFor(null)`), so every
+parent re-render handed the effect a new identity — and `/identities`
+re-renders on its 5 s `usePoll(getEffective)` tick. Each tick re-ran the
+effect, and the close button stole focus from whatever field the operator was
+typing in. The text survived; the caret did not, which reads exactly as "the
+box keeps losing focus".
+
+Fix: the latest `onClose` rides a ref (updated by an effect with no deps), and
+the mount effect runs once — `[]` — so the initial focus happens on open and
+never again. The dialog no longer depends on caller discipline; any parent
+re-render is now invisible to it. The same `[onClose]`-keyed effect-plus-focus
+shape exists in `MoreSheet`, `PacketViewerDialog` and `PhyFailureDialog`; none
+of them holds a text field, so nothing typed is lost there, but they carry the
+same latent focus-jump and were left alone in this round.
+
+Graded both directions over CDP on a `backend = "sim"` daemon: on the old
+build one `/api/config/effective` poll moved `document.activeElement` from
+`INPUT.input` to `BUTTON.btn` (`aria-label="Close"`) — reproduced; on the fixed
+build focus and the typed text survive the same poll, and Escape still closes
+the dialog. `npm run check:tokens` and `npm run build` clean.
+
 ## Initial preview release — README and screenshots — 2026-12-20
 
 The operator asked to prepare an initial preview release. The README now leads
