@@ -792,6 +792,15 @@ pub(crate) struct Run {
     /// what a `DISCOVER_RESP` hands back to a requester, and the same bytes an
     /// advert signs with. `None` = no identity, so no reply can be framed.
     pub(crate) adv_pubkey: Option<[u8; 32]>,
+    /// The **primary** MeshCore identity's advertised name — the name peers show
+    /// in their contact list for this node, and the name a group text this run
+    /// originates embeds as its sender: firmware's `sendGroupMessage` writes
+    /// `"<sender>: <text>"` into the message plaintext (`BaseChatMesh.cpp:523`),
+    /// and every client holding the channel key displays it. `None` = this run
+    /// advertises nothing, so it has no honest name to send as, and a MeshCore
+    /// send is refused the way a Meshtastic send without a node number is
+    /// (gap 20's rule, applied to the one frame that carries a name).
+    pub(crate) mc_name: Option<String>,
     /// The `[nodeinfo]` identity itself, kept because a reply to a
     /// `want_response` nodeinfo must be *signed* (gap 26) — `NiBook` is what
     /// survives a restart and deliberately holds no key material. `None` when
@@ -893,6 +902,7 @@ impl Run {
             ni: Vec::new(),
             pos_state: Vec::new(),
             adv_pubkey: None,
+            mc_name: None,
             ni_ident: None,
             ni_suppress: crate::responder::Suppression::new(),
             last_reply_id: 0,
@@ -1307,6 +1317,9 @@ pub fn relay_run_view(
     }
     if let Some((_, adv)) = advertisers.first() {
         run.adv_pubkey = Some(adv.pubkey());
+        // The name this run presents on MeshCore air, and the only honest name
+        // a group text it originates may embed as its sender (see `mc_name`).
+        run.mc_name = Some(adv.name().to_string());
     }
     // One book per armed advert entity, keyed by its `id`, so `flush_state`
     // persists each one's timestamp and `sent` counter across a restart.
@@ -2078,12 +2091,31 @@ pub fn relay_run_view(
             // honest `from`, and the path used to invent `0xF00D1A2B` rather
             // than say so. Refuse it the way monitor mode does — a refusal on
             // the `tx-refused` channel, not a `tx-err`, because nothing went
-            // wrong with the radio. A MeshCore send is unaffected: a group text
-            // carries no sender identity at all (fact 23).
+            // wrong with the radio.
             if req.protocol == "meshtastic" && run.my_id.is_none() {
                 let line = format!(
                     "  tx refused: {} has no node number to send as — set [device] node_id or \
                      enable [nodeinfo] ({} {:?} not sent)",
+                    cfg.radio.name, req.protocol, req.text
+                );
+                eprintln!("{line}");
+                if let Some(s) = shared {
+                    s.push_tx("tx-refused", &line);
+                }
+                continue;
+            }
+            // The MeshCore half of gap 20 — and a correction to what this
+            // comment used to claim: a group text's *frame* carries no sender
+            // address (fact 23), but its plaintext embeds the sender's name
+            // (`"<sender>: <text>"`, firmware's `sendGroupMessage`), and every
+            // client holding the channel key displays it. A run with no armed
+            // MeshCore identity has no honest name to embed, so this refuses
+            // here rather than putting a fabricated one on the air.
+            if req.protocol == "meshcore" && run.mc_name.is_none() {
+                let line = format!(
+                    "  tx refused: {} has no MeshCore identity to send as — a group text \
+                     embeds the sender's name, so enable [mc_advertise] or add an \
+                     [[identities]] row ({} {:?} not sent)",
                     cfg.radio.name, req.protocol, req.text
                 );
                 eprintln!("{line}");
@@ -7245,33 +7277,18 @@ fn tx_from_socket(
         .unwrap_or(0);
     let (slot_idx, line, frame) = match req.protocol.as_str() {
         "meshcore" => {
-            // The named row, `mc_channels[0]`, or firmware's published `Public`
-            // secret when the file has no row of its own (see [`mc_egress`]).
-            // `dispatch` has already refused a name the armed table does not
-            // hold; this is the same rule applied by the loop, so a request
-            // parked before a config change cannot silently sign with a row the
-            // caller did not choose.
-            let (name, secret) = mc_egress(cfg, req.channel.as_deref())?;
+            let (line, frame) = mc_socket_frame(
+                cfg,
+                req.channel.as_deref(),
+                &req.text,
+                now,
+                run.mc_name.as_deref(),
+            )?;
             let slot = cfg
                 .scan_plan()
                 .iter()
                 .position(|s| s.protocol == "meshcore")
                 .context("no meshcore slot in the plan")?;
-            let payload = rustmesh_meshcore::channel::build_group_txt(
-                &secret,
-                "rustrepeater",
-                &req.text,
-                now,
-            );
-            let frame =
-                rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
-            // The hash rides the log line because it is the fact a peer reads:
-            // `0x11` says this left on the public channel, whatever the row was
-            // called here.
-            let line = format!(
-                "  tx mc GRP_TXT [{}] hash={:02X} {:?}",
-                name, payload[0], req.text
-            );
             (slot, line, frame)
         }
         "meshtastic" => {
@@ -7281,6 +7298,56 @@ fn tx_from_socket(
         other => anyhow::bail!("tx_from_socket: unknown protocol {other:?}"),
     };
     emit_frame(cfg, radio, rxen, run, slot_idx, &frame, &line)
+}
+
+/// The MeshCore half of [`tx_from_socket`]: the frame and the line that
+/// reports it, built with no radio in sight — the same split as
+/// [`mt_socket_frame`], so a refusal is gradeable without a device.
+///
+/// The sender name is the run's **identity name**, never a software label: a
+/// group text's plaintext is `"<sender>: <text>"` (firmware's
+/// `sendGroupMessage`, `BaseChatMesh.cpp:523`), and every client holding the
+/// channel key — the official app, meshmonitor, every repeater — displays that
+/// name as the message's sender. A run with no armed MeshCore identity has no
+/// honest name to embed, so it is refused the way a Meshtastic send without a
+/// node number is (gap 20's rule). The code here used to embed a hardcoded
+/// `"rustrepeater"`, which put every text this daemon sent on the air as if a
+/// node called "rustrepeater" had sent it — a name that, on more than one
+/// bench, belongs to a different machine.
+pub(crate) fn mc_socket_frame(
+    cfg: &Config,
+    channel: Option<&str>,
+    text: &str,
+    now: u32,
+    mc_name: Option<&str>,
+) -> Result<(String, Vec<u8>)> {
+    // The named row, `mc_channels[0]`, or firmware's published `Public`
+    // secret when the file has no row of its own (see [`mc_egress`]).
+    // `dispatch` has already refused a name the armed table does not
+    // hold; this is the same rule applied by the loop, so a request
+    // parked before a config change cannot silently sign with a row the
+    // caller did not choose.
+    let (name, secret) = mc_egress(cfg, channel)?;
+    // Gap 20's MeshCore half: no identity, no transmit. The frame carries no
+    // sender address (fact 23), but the name rides in the plaintext, and the
+    // receipt the caller reads is the name peers will see attached to it.
+    let sender = mc_name.context(
+        "no MeshCore identity to send as: a group text embeds the sender's name \
+         in the message itself (firmware writes \"<sender>: <text>\"), so enable \
+         [mc_advertise] or add an [[identities]] row and this run sends as that \
+         name",
+    )?;
+    let payload = rustmesh_meshcore::channel::build_group_txt(&secret, sender, text, now);
+    let frame = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
+    // The hash rides the log line because it is the fact a peer reads:
+    // `0x11` says this left on the public channel, whatever the row was
+    // called here. The sender name rides beside it for the same reason —
+    // what goes out on air is what peers attribute the message to.
+    let line = format!(
+        "  tx mc GRP_TXT [{}] hash={:02X} as {sender:?} {text:?}",
+        name, payload[0]
+    );
+    Ok((line, frame))
 }
 
 /// The Meshtastic half of [`tx_from_socket`]: the frame and the line that
@@ -9335,7 +9402,7 @@ cr = 5
         // this resolver feeds `build_group_txt` carries hash `0x11`.
         let payload = rustmesh_meshcore::channel::build_group_txt(
             &PUBLIC_SECRET,
-            "rustrepeater",
+            "bench",
             "hello",
             1_700_000_000,
         );
@@ -9386,6 +9453,79 @@ cr = 5
         assert_eq!(h.from, 0xDE_AD_BE_EF, "sent as the configured node");
         assert_eq!(h.relay_node, 0xEF, "and stamped as it (gap 19)");
         assert!(line.contains("ch=\"dmb\""), "{line}");
+    }
+
+    /// Gap 20's MeshCore twin — and the ghost that motivated it. A group
+    /// text's *frame* carries no sender address (fact 23), but its plaintext
+    /// embeds the sender's **name** (`"<sender>: <text>"`, firmware's
+    /// `sendGroupMessage`) and every client holding the channel key displays
+    /// it — the official app, meshmonitor, every repeater. So the embedded
+    /// name must be this run's identity name: decrypt the frame with the
+    /// published key and assert it is. And a run with no armed identity is
+    /// refused by name rather than putting a fabricated label on the air —
+    /// the old hardcoded `"rustrepeater"` made every test message appear as
+    /// if a node by that name had sent it, and on more than one bench that
+    /// name belongs to a different machine.
+    #[test]
+    fn a_group_text_embeds_the_identity_name_and_refuses_without_one() {
+        use rustmesh_meshcore::channel::{decrypt_group_txt, PUBLIC_SECRET};
+
+        let cfg: Config = toml::from_str(
+            r#"[radio]
+backend = "ch341"
+[slot]
+name = "mc-a"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+"#,
+        )
+        .expect("parses");
+        cfg.validate().expect("validates");
+
+        // With an identity: the plaintext carries that identity's name —
+        // exactly what a MeshCore client opening the frame with the published
+        // key sees as the sender.
+        let (line, frame) = mc_socket_frame(
+            &cfg,
+            None,
+            "test",
+            1_700_000_000,
+            Some("corruptedstack rr Directional"),
+        )
+        .expect("an armed identity sends");
+        assert!(
+            line.contains("as \"corruptedstack rr Directional\""),
+            "the receipt names what went on air: {line}"
+        );
+        // The frame is `header(2) + payload`; the payload is what
+        // `decrypt_group_txt` reads, the way a peer does.
+        let msg =
+            decrypt_group_txt(&PUBLIC_SECRET, &frame[2..]).expect("the published key opens it");
+        assert!(msg.mac_ok, "the MAC is intact");
+        assert_eq!(
+            msg.text, "corruptedstack rr Directional: test",
+            "peers see the identity's name, not a software label"
+        );
+
+        // Without an identity: refused, naming the remedy — never a label.
+        let err = mc_socket_frame(&cfg, None, "test", 1_700_000_000, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no MeshCore identity to send as"),
+            "the refusal names the missing thing: {err}"
+        );
+        assert!(
+            err.contains("[mc_advertise]"),
+            "and the table to fix: {err}"
+        );
+        assert!(
+            !err.contains("rustrepeater"),
+            "and it does not fall back to the old invented label: {err}"
+        );
     }
 
     #[test]

@@ -207,6 +207,14 @@ impl Advertiser {
         self.keys.pubkey()
     }
 
+    /// The name peers show in their contact list for this identity — and the
+    /// name a group text we originate embeds as its sender, because that is
+    /// the only name this node presents on MeshCore air (firmware's
+    /// `sendGroupMessage` embeds the node's own name, `BaseChatMesh.cpp:523`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Unix second the last advert went out, or `None` before the first.
     pub fn last_epoch(&self) -> Option<u64> {
         self.last_epoch
