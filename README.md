@@ -1,13 +1,15 @@
 # rustrepeater
 
-A Linux LoRa repeater for Meshtastic and MeshCore. It drives an SX1262 radio on
-a CH341 USB bridge, scans a plan of slots, and repeats traffic under the same
-rules the stock firmware uses. One binary carries the daemon, a web dashboard,
-and a REST/websocket API.
+A Linux LoRa repeater for Meshtastic and MeshCore — including both protocols on
+one radio. It drives an SX1262 radio on a CH341 USB bridge or a Linux SPI hat,
+scans a plan of slots, and repeats traffic under the same rules the stock
+firmware uses. One binary carries the daemon, a web dashboard, and a
+REST/websocket API.
 
-It repeats the traffic it is configured for — and only that: `monitor` and
-`survey` never key the transmitter, MeshCore forwarding is opt-in, and the
-identity broadcasts are off until you arm them.
+One radio can scan Meshtastic and MeshCore slots together, with each protocol's
+channel keys, identity broadcasts and relay policy handled independently.
+`monitor` and `survey` never key the transmitter; MeshCore forwarding is opt-in,
+and the identity broadcasts are off until you arm them.
 
 <p>
   <img src="assets/readme/overview-dark.png#gh-dark-mode-only" alt="The dashboard, dark theme" width="420" />
@@ -18,23 +20,23 @@ identity broadcasts are off until you arm them.
 
 ## The radio and supported hosts
 
-This project is developed and tested on the **MeshToad V3**, a CH341 USB bridge
-with an SX1262 module on it, USB id `1a86:5512`. The
+The radio backends support **CH341 USB LoRa radios with SX1262-class modules**
+and **SX1262 SPI hats**, including Raspberry Pi LoRa HATs through Linux `spidev`
+and GPIO. A **Raspberry Pi or other SBC** can use either path; a **Linux desktop
+or laptop** can use a CH341 USB adapter. The USB and SPI radio backends target
+Linux.
+
+The **MeshToad V3** is the only board hardware-tested here: a CH341 USB bridge
+with an SX1262 module, USB id `1a86:5512`. The
 [MtnMesh MeshToad product page](https://mtnme.sh/devices/MeshToad/) is the
 official maker’s page; in the US the board is sold by
 [Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3).
 
-Every "tested" claim in this README means that board. Other **CH341 USB +
-SX1262** boards and compatible **SX1262 SPI hats** should work with the same
-drivers, but they have not all been tested here. If your board does not work,
-please open an issue in the project repository with the board and chip, USB
-VID:PID or SPI pin/control-line map, and the `rmesh` or `rspike` output. The
-`spidev` backend is implemented and selectable, but has not had a hardware
-bring-up on this bench.
-
-A **Raspberry Pi or other SBC** can use a CH341 USB adapter or a compatible SPI
-hat; a **Linux desktop or laptop** can use a CH341 USB adapter. The USB and SPI
-radio backends target Linux.
+Other **CH341 USB + SX1262** boards and compatible **SX1262 SPI hats** use the
+same drivers, but have not been tested here. The `spidev` backend is implemented
+and selectable, but has not had a hardware bring-up on this bench. If your board
+does not work, please open an issue in the project repository with the board and
+chip, USB VID:PID or SPI pin/control-line map, and the `rmesh` or `rspike` output.
 
 [`hardware.md`](docs/hardware.md) has permissions, the pin map, and what a
 failing probe means.
@@ -76,14 +78,24 @@ docker compose --profile radio run --rm --entrypoint rmesh rustrepeater probe
 
 It resets the chip and reads its mode. It transmits nothing.
 
-Then open <http://127.0.0.1:8081> and sign in as `admin` with the password from
-`.env`.
+Then open <http://127.0.0.1:8081> on the Docker host and sign in as `admin`
+with the password from `.env`.
+
+From another machine, use the host's LAN address instead: `http://<pi-ip>:8081`,
+replacing `<pi-ip>` with your Raspberry Pi's IP. Compose publishes host loopback
+by default; to listen on the LAN, set `RR_WEB_BIND=0.0.0.0` in `.env` and
+recreate the container. The container's own `[web] listen` must be
+`0.0.0.0:8080` for the published port to work. Use a strong admin password:
+HTTP on a LAN does not encrypt the credential.
 
 ### What you are looking at
 
+These images are from a simulated two-slot run; the same pages are served by a
+real radio.
+
 <p>
-  <img src="assets/readme/live-dark.png#gh-dark-mode-only" alt="The live packet feed, dark theme" width="420" />
-  <img src="assets/readme/live.png#gh-light-mode-only" alt="The live packet feed, light theme" width="420" />&nbsp;&nbsp;
+  <img src="assets/readme/live-dark.png#gh-dark-mode-only" alt="The live event log, dark theme" width="420" />
+  <img src="assets/readme/live.png#gh-light-mode-only" alt="The live event log, light theme" width="420" />&nbsp;&nbsp;
   <img src="assets/readme/config-dark.png#gh-dark-mode-only" alt="The config page, dark theme" width="420" />
   <img src="assets/readme/config.png#gh-light-mode-only" alt="The config page, light theme" width="420" />
 </p>
@@ -142,9 +154,13 @@ enabled = false              # MeshCore forwarding: opt-in
 path_hash = "auto"           # required once enabled — your identity's own bytes
 
 [web]
-listen = "127.0.0.1:8080"
+listen = "0.0.0.0:8080"       # LAN dashboard; use 127.0.0.1:8080 for local-only
 admin_password_env = "RR_ADMIN_PASSWORD"
 ```
+
+The example listens on all interfaces so a Raspberry Pi dashboard is reachable
+from the LAN. For a local-only source install, use `127.0.0.1:8080` instead.
+Keep the admin credential and use a trusted network or HTTPS for a LAN bind.
 
 `rustrepeater devices config/my.toml` checks a file without touching the radio,
 and [`crates/rr-daemon/examples/`](crates/rr-daemon/examples/) has a working file
@@ -200,10 +216,23 @@ bus/address pair moves on every replug and every reboot.
 [`hardware.md`](docs/hardware.md#choosing-which-radio) has the table of what each
 failing read means.
 
-## `rmesh` — one job per run
+## CLI tools — for scripts and one-shot radio work
 
-No daemon, no config file: initialises the radio, does one thing, exits. The
-defaults are the two nets this project has received on air, and every one of
+The [`rustmesh`](https://gitlab.com/dblaber/rustmesh) repository — primary on
+GitLab, with a [GitHub mirror](https://github.com/dblaber/rustmesh) — is the
+permissive library and tool repository: it contains the `rustmesh-*` radio and
+protocol crates, `rmesh` (`rustmesh-cli`) and `rspike` (`rustmesh-spike`). This
+repository is the GPL daemon and dashboard; the tools are independent and can be
+used in scripts.
+
+```sh
+cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.0 rustmesh-cli
+cargo install --git https://gitlab.com/dblaber/rustmesh --tag v0.1.0 rustmesh-spike
+```
+
+`rmesh` initialises the radio, does one thing, and exits — no daemon or config
+file. `rspike` runs the hardware bring-up probe and prints `[PASS]`/`[FAIL]`.
+The defaults are the two nets this project has received on air, and every one of
 those parameters is also a flag.
 
 ```sh
@@ -215,18 +244,23 @@ rmesh mt-send --channel mychan --psk '<b64-psk>' "hello"
 rmesh mt-listen --seconds 300
 rmesh mc-listen --mc-secret 'mychan=<b64-secret>' --seconds 300
 
-# MeshCore has no identity in a text message, so an advert is how anyone learns
-# this radio exists. Publishing, on a timer you set, never by itself
+# MeshCore texts carry no identity; an advert is how peers learn this node.
 rmesh mc-send --mc-secret 'mychan=<secret>' "hello"
 rmesh mc-advert --name "bench" --verify-only
 
-# talk to a running daemon
+# Find and prove the radio
+rmesh devices
+rmesh probe
+rspike
+
+# Talk to a running daemon
 rmesh ctl status
 rmesh ctl send --protocol meshcore --channel mychannel "hi"
 rmesh ctl shutdown
 ```
 
-[`cli.md`](docs/cli.md) has every command and both presets.
+[`cli.md`](docs/cli.md) has every `rmesh` command and both presets;
+[`testing.md`](docs/testing.md) covers `rspike` and the other live graders.
 
 ## The daemon
 
@@ -352,6 +386,7 @@ the commit it was read at — is
 
 | Project | What |
 |---|---|
+| [`rustmesh`](https://gitlab.com/dblaber/rustmesh) | the permissive library and CLI repository: the `rustmesh-*` crates, `rmesh` and `rspike` |
 | [Meshtastic firmware](https://github.com/meshtastic/firmware) | the protocol this repeats: every relay decision, rebroadcast window and packet field is cited to its source, gap by gap, in [`protocol-adherence.md`](docs/protocol-adherence.md) |
 | [MeshCore](https://github.com/meshcore-dev/meshcore) | the second protocol: frame layout, the group-channel rule and the advert timestamp rule |
 | [openhop_repeater](https://github.com/openhop-dev/openhop_repeater) | a Python repeater for the same hardware and an independent implementation of both protocols; its driver is this project's byte-level ground truth (`tools/openhop-lab/`), and its checked-in 868 MHz radio settings are stale for a US bench |
@@ -416,7 +451,8 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 ```
 
-The **`rustmesh-*` libraries are separate crates** under a permissive
+The **`rustmesh-*` libraries are separate crates** in the
+[`rustmesh`](https://gitlab.com/dblaber/rustmesh) repository, under a permissive
 **MIT OR Apache-2.0** licence, so another project may take them without the
 copyleft reaching it. This application links those crates and is therefore GPL:
 a binary built from GPL-licensed policy code and permissive libraries is GPL,

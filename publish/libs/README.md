@@ -140,25 +140,29 @@ adapter.
 
 ## Hardware and compatibility
 
-The verified reference is a **MeshToad V3** — an SX1262 radio on a CH341 USB
-bridge — in the **US**, so LongFast is 906.875 MHz and the MeshCore US preset
-910.525 MHz. The driver includes the board-specific behaviour measured here:
-CS must toggle around every command, unaddressed register reads work only with
-exact-length clocking, the sync word lives at register `0x0740` and its writes
-are honoured, the RX gain register resets to a power-saving value on every
-standby, and a transmit issued from RX mode is silently ignored because the chip
-accepts `SetTx` only from standby.
+The drivers support **CH341 USB LoRa radios with SX1262-class modules** and
+**SX1262 SPI hats**, including Raspberry Pi LoRa HATs through Linux `spidev` and
+GPIO. A Raspberry Pi or other SBC can use either path; a Linux desktop or laptop
+can use a CH341 USB adapter.
+
+The **MeshToad V3** is the only board hardware-tested here — an SX1262 radio on
+a CH341 USB bridge, USB id `1a86:5512`. In the **US**, LongFast is 906.875 MHz
+and the MeshCore US preset is 910.525 MHz. The driver includes the board-specific
+behaviour measured here: CS must toggle around every command, unaddressed register
+reads work only with exact-length clocking, the sync word lives at register
+`0x0740` and its writes are honoured, the RX gain register resets to a
+power-saving value on every standby, and a transmit issued from RX mode is
+silently ignored because the chip accepts `SetTx` only from standby.
 
 The [MtnMesh MeshToad product page](https://mtnme.sh/devices/MeshToad/) is the
 official maker’s page. In the **US**, the board is sold by
 [Muzi Works](https://muzi.works/products/nullhop-meshtoad-v3).
 
-Other **CH341 USB + SX1262** boards and compatible **SX1262 SPI hats** should
-work with the same drivers, but they have not all been tested here. The CH341
-path is the tested reference; `rustmesh-spidev` is implemented and selectable,
-but has not had a hardware bring-up on this bench. If your board does not work,
-please [open an issue]({{LIBS_URL}}/-/issues/new) with the board and chip, USB
-VID:PID or SPI pin/control-line map, and the `rspike` or `rmesh` output.
+Other **CH341 USB + SX1262** boards and compatible **SX1262 SPI hats** use the
+same drivers, but have not been tested here. `rustmesh-spidev` is implemented and
+selectable, but has not had a hardware bring-up on this bench. If your board does
+not work, please [open an issue]({{LIBS_URL}}/-/issues/new) with the board and
+chip, USB VID:PID or SPI pin/control-line map, and the `rspike` or `rmesh` output.
 
 ## Legal and regulatory responsibility
 

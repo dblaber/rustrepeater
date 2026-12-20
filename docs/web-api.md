@@ -40,6 +40,12 @@ live_capacity = 512              # how far a slow websocket may fall behind
 key_edits = "loopback"           # who may write a channel key: loopback | any
 ```
 
+A loopback `listen` is for local use. For a dashboard on another machine, bind
+`0.0.0.0` and browse the host's LAN address, such as `http://<pi-ip>:8080`.
+Docker's host publishing is separate (`RR_WEB_BIND`); use a credential and a
+trusted network or HTTPS for a non-loopback bind. The daemon warns when a
+non-loopback listener has no credential.
+
 There is one credential and three ways to spell it. `[web] token` and
 `[web] token_env` — the bearer token this table also carried — are **removed**:
 `Web` is `#[serde(deny_unknown_fields)]`, so a file that still says

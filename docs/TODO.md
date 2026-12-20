@@ -1837,3 +1837,17 @@ fixture: populated CRC/header rows, known neighbour and broadcast addressing,
 short and empty captures, malformed MeshCore bytes, raw hex disclosure, metrics
 trend, and no horizontal overflow. The phone geometry check also caught and
 fixed flex shrinkage of the failure rows.
+
+## Initial preview release — README and screenshots — 2026-12-20
+
+The operator asked to prepare an initial preview release. The README now leads
+with Meshtastic and MeshCore sharing one radio, describes CH341 USB/SX1262 and
+SPI-hat support while naming the MeshToad V3 as the only hardware-tested board
+(with the MtnMesh and Muzi Works links), and explains loopback versus LAN access
+with `0.0.0.0` and `RR_WEB_BIND`. A separate CLI-tools section links the
+[`rustmesh`](https://gitlab.com/dblaber/rustmesh) library/tool repository and
+its `rmesh` and `rspike` packages. The library README template and the network
+references were updated to match. All eight README images were recaptured from
+the current dashboard in dark and light themes on a clean simulated two-slot
+run; the Live images use the Raw log so both protocols' transmit receipts are
+visible without implying real RF.
