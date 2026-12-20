@@ -1838,6 +1838,51 @@ short and empty captures, malformed MeshCore bytes, raw hex disclosure, metrics
 trend, and no horizontal overflow. The phone geometry check also caught and
 fixed flex shrinkage of the failure rows.
 
+## The wizard walks identity → slot → association, and a slot always carries an identity — 2026-12-20 (operator ask: "there should be always a identity assigned to a slot, and getting started wizard after creating identity should have a section for creating slots and associating that identity")
+
+The first-run checklist created the two halves of a working radio but never
+joined them: the identity step was done as soon as both protocols *had* an
+enabled entity, and the plan step as soon as slots *existed* — so an operator
+who generated an identity and stopped there was told nothing about the step
+that actually puts it on air. An identity that no slot carries is dormant (the
+Overview's "Not assigned to a slot" card is the only surface that said so), and
+the validator only accepts an identity on a slot of **its own protocol** with a
+slot carrying **one** entity — so the association is the missing fact, not
+another identity to create.
+
+Three changes, all in `FirstRun.tsx`, all read off `/api/config/effective`
+alone (no daemon change — each entity already carries the daemon-resolved
+`slot`, legacy table-owned assignments included):
+
+1. **Identity now precedes the plan**, the order the operator works in: create
+   the identity, then create the slot and associate it.
+2. **The plan step is the association section.** Its title and body follow the
+   missing piece: no slots → "Set the receive plan"; slots that no identity
+   carries → "Assign identities to slots" naming them; every slot carried →
+   done, "... each carrying its identity." The done test is slot-centric
+   (every slot carries an identity), per the ask — a dormant *extra* identity
+   does not block it, and the Overview's unassigned card keeps showing that one.
+3. **What counts as carrying**: an enabled `nodeinfo`/`mc_advertise` entity
+   whose resolved `slot` is this slot **and** whose protocol matches the slot's
+   — the same rule the slot writer enforces, so the checklist can never be
+   finished by an assignment `/slots` would refuse. `position` is excluded: it
+   is a broadcast schedule, not an attribution identity, and a slot carrying
+   only a position still has nothing for peers to attribute its relays to.
+
+No enforcement was added to `Config::validate`, deliberately: a monitor-only
+run transmits nothing and needs no identity, and a checklist that can never be
+finished is noise — the rule lives in the surface that guides, where finishing
+it is the operator's choice.
+
+Graded over CDP on a `backend = "sim"` run across three file states (17/17
+checks): identities absent → identity step first and "next: Add an identity",
+plan titled "Assign identities to slots" naming both slots; identities present
+with explicit empty slot lists → identity done, plan still incomplete, "next:
+Assign identities to slots"; each slot assigned its protocol's identity → plan
+done with the frequency summary and "each carrying its identity", next moves to
+the mode step. `check:tokens`, `tsc`/`vite` and the copy lint (footers 0, long
+7 — unchanged baseline) clean; no Rust touched.
+
 ## The MQTT screen: per-protocol fields, an inline password, and no peer gate — 2026-12-20 (operator round: "mqtt is not showing pre existing set mqtt info" → "get rid of the shared broker concept … each should just be configured separately" → "password can just be input as a password field" → "the existing password flow doesn't even work … should not run into this")
 
 Four asks, one screen, and the through-line is the operator reading the real
