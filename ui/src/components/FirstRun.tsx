@@ -1,9 +1,8 @@
 import { ArrowRight } from "lucide-react";
 import { useRoute } from "../router";
 import { useAuth } from "../context/AuthContext";
-import { get, type Effective } from "../api";
+import { get, type Effective, type EffectiveSlot } from "../api";
 import { usePoll } from "../hooks/usePoll";
-import "../styles/checklist.css";
 import "../styles/checklist.css";
 
 /**
@@ -13,9 +12,11 @@ import "../styles/checklist.css";
  * zero and two halves reading "off" — every one of them true, none of them an
  * answer to "why is nothing happening". The facts that make a radio start working
  * are a credential in front of the API when other machines can reach it, a
- * channel key, a slot the file agrees with, an identity that lets peers attribute
- * its relays, and a run mode that transmits; this card names them in the order the
- * file needs them, links to the page that owns each, and disappears once all of
+ * channel key, an identity that lets peers attribute its relays, and a slot the
+ * file agrees with — the slot step is where the identity is *associated*: a slot
+ * always carries the identity it transmits as, so the plan is only set when every
+ * slot carries one. The run mode that transmits comes last; this card names them
+ * in that order, links to the page that owns each, and disappears once all of
  * them are true.
  *
  * Everything shown here is read from `/api/config/effective` (what the file on
@@ -58,6 +59,23 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
   const missingIdentity = [!hasMtIdentity ? "Meshtastic" : null, !hasMcIdentity ? "MeshCore" : null]
     .filter((x): x is string => x !== null)
     .join(" and ");
+
+  // A slot always carries an identity — the one it transmits as. The daemon
+  // resolves the assignment onto each entity's `slot`, and the validator only
+  // accepts an identity on a slot of its own protocol, so both directions read
+  // off the same list: a slot is carried when an enabled attributing entity
+  // resolves to it. `position` is a broadcast schedule, not an attribution
+  // identity — a slot carrying only a position still has nothing for peers to
+  // attribute its relays to.
+  const protocolOf = (kind: string) => (kind === "mc_advertise" ? "meshcore" : "meshtastic");
+  const attributing = identities.filter(
+    (e) => e.enabled && e.kind !== "position" && typeof e.slot === "string" && e.slot !== "",
+  );
+  const uncarried = eff.slots.filter(
+    (s: EffectiveSlot) =>
+      !attributing.some((e) => e.slot === s.name && protocolOf(e.kind) === s.protocol),
+  );
+
   const steps: Step[] = [];
   if (eff.authenticated || offLoopback(eff.web_listen)) {
     steps.push({
@@ -84,19 +102,9 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
     to: "/channels",
     cta: armed.length > 0 ? "Review channels" : "Add a channel",
   });
-  steps.push({
-    key: "plan",
-    title: "Set the receive plan",
-    body:
-      eff.slots.length > 0
-        ? `${eff.slots.length} slot${eff.slots.length === 1 ? "" : "s"} configured: ${eff.slots
-            .map((s) => `${s.name} ${(s.freq_hz / 1e6).toFixed(3)} MHz SF${s.sf}/${s.bw_khz}k`)
-            .join(" · ")}.`
-        : "The receive plan sets frequency, spreading factor and bandwidth.",
-    done: eff.slots.length > 0,
-    to: "/slots",
-    cta: eff.slots.length > 0 ? "Review plan" : "Build a plan",
-  });
+  // Identity before the plan: the operator creates the identity first, and the
+  // plan step is then where the slot is created and that identity associated
+  // with it (operator ask, 2026-12-20).
   steps.push({
     key: "identity",
     title: "Add an identity",
@@ -107,6 +115,33 @@ function stepsOf(eff: Effective, monitor: boolean): Step[] {
     done: hasMtIdentity && hasMcIdentity,
     to: "/identities",
     cta: hasMtIdentity && hasMcIdentity ? "Review identities" : "Add missing identities",
+  });
+  steps.push({
+    key: "plan",
+    title:
+      eff.slots.length === 0
+        ? "Set the receive plan"
+        : uncarried.length > 0
+          ? "Assign identities to slots"
+          : "Set the receive plan",
+    body:
+      eff.slots.length === 0
+        ? "The receive plan sets frequency, spreading factor and bandwidth — each slot carries the identity the radio transmits as."
+        : uncarried.length > 0
+          ? `${eff.slots.length} slot${eff.slots.length === 1 ? "" : "s"} configured; ${uncarried
+              .map((s) => s.name)
+              .join(", ")} ${uncarried.length === 1 ? "carries" : "carry"} no identity — assign each slot the identity it transmits as.`
+          : `${eff.slots.length} slot${eff.slots.length === 1 ? "" : "s"} configured: ${eff.slots
+              .map((s) => `${s.name} ${(s.freq_hz / 1e6).toFixed(3)} MHz SF${s.sf}/${s.bw_khz}k`)
+              .join(" · ")}, each carrying its identity.`,
+    done: eff.slots.length > 0 && uncarried.length === 0,
+    to: "/slots",
+    cta:
+      eff.slots.length === 0
+        ? "Build a plan"
+        : uncarried.length > 0
+          ? "Assign identities"
+          : "Review plan",
   });
   steps.push({
     key: "mode",

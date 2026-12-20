@@ -14,7 +14,6 @@ import {
   type MqttWriteResult,
   type Status,
 } from "../api";
-import { MqttPasswordCard } from "./MqttPasswordCard";
 import { useAuth } from "../context/AuthContext";
 import { usePoll } from "../hooks/usePoll";
 import { WriteOutcome, type WriteOutcomeProps, writeOutcome } from "./WriteOutcome";
@@ -24,27 +23,32 @@ import "../styles/mqtt.css";
  * The `[mqtt]` card: two self-contained protocol sections on `/config`, one per
  * broker, over the two switches that really are one decision for both sessions.
  *
- * **A broker is per protocol.** Each section owns its broker URL, credential,
- * tree and connection tunables, its live row, and its own Save — which posts
- * only that protocol's slice, plus the two header switches when they moved. The
- * top-level `[mqtt]` keys are the shared defaults an existing file holds: they
- * are read-only here (the route no longer writes them) and collapse into one
- * closed `Defaults both inherit` disclosure of chips.
+ * **Each protocol is configured separately** (operator decision 2026-12-20: the
+ * shared-broker presentation was confusing and not useful). A section owns its
+ * broker URL, credential, tree, tunables, live row and its own Save; the fields
+ * seed from what that protocol's session will actually run at — the slice's own
+ * key when the file names one, the table's resolved value otherwise — so a
+ * section reads as one complete configuration even over a file that still holds
+ * a top-level `[mqtt]` url, and only what moved goes in the body, because an
+ * absent field keeps the file's text.
  *
  * Two subjects stay visibly apart inside each section: the live strip reads
  * `GET /api/status`'s `mqtt` row for that airframe (the **run**, pushed by the
  * publisher thread), and the form reads `mqtt_file` / `mqtt_effective` from
  * `GET /api/config/effective` (the **file**, which is what a Save rewrites).
- * Neither is inferred from the other. The form seeds what it can from
- * `mqtt_effective` — the file resolved for that protocol — so a field never
- * sits empty while the connection will run at a value; only what moved goes in
- * the body, because an absent field keeps the file's text.
+ * Neither is inferred from the other.
  *
- * **This form holds no password field.** Each section's credential is the card
- * beneath it (`MqttPasswordCard`), because a secret written on its own needs a
- * button of its own. `new_toml` and `diff` come back from the route and are
- * deliberately **not** rendered, as on `/channels`: a page must not paint server
- * text on the assumption the server masked the secret line.
+ * **The password is a field, not a card** (operator decision 2026-12-20), and
+ * it keeps the rules the card existed for: the value never comes back (no echo,
+ * no length, cleared on submit and unmount), `autoComplete="new-password"`
+ * keeps the browser from offering the credential this write replaces, and — the
+ * failure the card was built to avoid — **a typed password alone enables the
+ * section's Save**, so a filled field can never sit beside a dead button.
+ * Removal is its own one-key write behind a two-step confirm, because a stored
+ * password is removed by writing `""`, never by clearing the field.
+ * `new_toml` and `diff` come back from the route and are deliberately **not**
+ * rendered, as on `/channels`: a page must not paint server text on the
+ * assumption the server masked the secret line.
  */
 
 /** One airframe's row from `effective.mqtt_effective`: the file's table
@@ -118,11 +122,32 @@ function tun(eff: number | undefined, slice: number | undefined, file: number | 
 
 function seedAir(file: MqttFile | null | undefined, eff: AirEffective | undefined, air: BusAirName): AirDraft {
   const slice: MqttAirSlice | undefined = file?.[air];
+  // A slice that names no broker of its own inherits `[mqtt] url`, and the
+  // field shows the value the session will actually dial rather than sitting
+  // blank over a configured connection — the note under it says where the
+  // value comes from, and only a field the operator moves is ever posted. A
+  // slice whose own url is present but unparseable stays blank on purpose:
+  // showing the shared one there would describe a connection the session does
+  // not make. Same chain for the username.
+  const sliceUrl = slice?.url;
+  const sliceUser = slice?.username;
   return {
-    // A slice url is answered only when the slice names its own broker; an
-    // unparseable one seeds blank and the field's note says why.
-    url: typeof slice?.url === "string" ? slice.url : "",
-    username: slice?.username ?? "",
+    url:
+      typeof sliceUrl === "string"
+        ? sliceUrl
+        : sliceUrl !== undefined
+          ? ""
+          : typeof file?.url === "string"
+            ? file.url
+            : eff?.broker ?? "",
+    username:
+      typeof sliceUser === "string"
+        ? sliceUser
+        : sliceUser !== undefined
+          ? ""
+          : typeof file?.username === "string"
+            ? file.username
+            : "",
     topic_root: slice?.topic_root ?? "",
     client_id: slice?.client_id ?? "",
     // `encryption` falls back to firmware's default because the switch has to
@@ -198,8 +223,8 @@ export function MqttPanel({
   const set = (patch: Partial<typeof sw>) => setSw((s) => ({ ...s, ...patch }));
 
   /** A write landed: re-read this card's half now, not on the next poll tick,
-   * and let the page behind re-read whatever it shows. Shared with the password
-   * cards, which write the same file. */
+   * and let the page behind re-read whatever it shows. The sections' removal
+   * path shares it — a removal writes the same file. */
   const afterWrite = () => {
     reloadFile();
     onWritten?.();
@@ -264,8 +289,6 @@ export function MqttPanel({
             <span className="badge amber mqtt-pending">restart to apply</span>
           ) : null}
 
-          <DefaultsDetails file={file} />
-
           <AirSection
             air="meshtastic"
             file={file}
@@ -290,37 +313,8 @@ export function MqttPanel({
   );
 }
 
-/** The shared defaults an existing file holds, as chips and never as fields:
- * the route no longer writes the top level, so there is nothing here to edit —
- * only what both sessions inherit when their slice says nothing. */
-function DefaultsDetails({ file }: { file: MqttFile }) {
-  const chips: string[] = [];
-  if (typeof file.url === "string") chips.push(`broker URL ${file.url.replace(/^mqtt:\/\//, "")}`);
-  else if (file.url !== undefined) chips.push("broker URL unreadable");
-  if (file.username) chips.push(`username ${file.username}`);
-  if (file.password?.set) chips.push("password in file");
-  if (file.password_env) chips.push(`password from environment variable ${file.password_env}`);
-  if (file.qos !== undefined) chips.push(`qos ${file.qos}`);
-  if (file.keepalive_s !== undefined) chips.push(`keepalive ${file.keepalive_s} s`);
-  if (file.status_interval_s !== undefined) chips.push(`status interval ${file.status_interval_s} s`);
-  if (file.metrics_interval_s !== undefined) chips.push(`metrics interval ${file.metrics_interval_s} s`);
-  if (chips.length === 0) chips.push("no shared defaults set — using built-in defaults");
-  return (
-    <details className="inline-help mqtt-defaults">
-      <summary>Shared defaults used by both protocols</summary>
-      <div className="chips mqtt-defaults-body">
-        {chips.map((c) => (
-          <span key={c} className="chip mono">
-            {c}
-          </span>
-        ))}
-      </div>
-    </details>
-  );
-}
-
 /** One protocol's whole story: its live row, its fields, its Advanced tunables,
- * its password card, and the Save that posts only its slice. */
+ * its password field, and the Save that posts only its slice. */
 function AirSection({
   air,
   file,
@@ -337,7 +331,7 @@ function AirSection({
   /** A header switch moved, so this Save would post it even over a clean slice. */
   sharedDirty: boolean;
   submit: (air: BusAirName, slice: MqttAirWrite) => Promise<WriteOutcomeProps>;
-  /** Re-reads after a write — the password card writes the same file. */
+  /** Re-reads after a write — the removal below writes the same file. */
   afterWrite: () => void;
 }) {
   const name = air === "meshtastic" ? "Meshtastic" : "MeshCore";
@@ -356,6 +350,18 @@ function AirSection({
   const set = <K extends keyof AirDraft>(key: K, value: AirDraft[K]) =>
     setD((prev) => ({ ...prev, [key]: value }));
 
+  // The typed password lives inside this mounted section and nowhere else: not
+  // in the draft (which is serialised for the dirty check), not in storage, and
+  // cleared on submit and on unmount like the card's fields were.
+  const [pw, setPw] = useState("");
+  const [askRemove, setAskRemove] = useState(false);
+  useEffect(
+    () => () => {
+      setPw("");
+    },
+    [],
+  );
+
   // The file's own text for this slice, which is what the field edits.
   const slice = file[air];
   const ownUrl = typeof slice?.url === "string";
@@ -364,14 +370,21 @@ function AirSection({
   const sharedUnparseable = file.url !== undefined && !sharedUrl;
   // No broker anywhere for this protocol: the field is blank and nothing resolves.
   const noBroker = !ownUrl && !urlUnparseable && !sharedUrl && !sharedUnparseable && !eff?.broker;
+  // The credential's state is this protocol's slice's own. The placeholder
+  // follows the file's own `password` line, never a guess about another chain.
+  const pwStated = slice?.password?.set === true;
+  const pwEnvRaw = slice?.password_env;
+  const pwEnv = typeof pwEnvRaw === "string" && pwEnvRaw.length > 0 ? pwEnvRaw : null;
 
   /** Only what moved, in the object form the route accepts. A slice url that
    * moved to blank is a real edit: `""` removes the key and the protocol falls
-   * back to the shared default. */
+   * back to the shared default. A typed password rides this Save — an empty
+   * field means "did not move", never "remove"; removal is `removePassword`. */
   function sliceBody(): MqttAirWrite {
     const out: MqttAirWrite = {};
     if (d.url.trim() !== base.url.trim()) out.url = d.url.trim();
     if (d.username.trim() !== base.username.trim()) out.username = d.username.trim();
+    if (pw !== "") out.password = pw;
     if (d.topic_root.trim() !== base.topic_root.trim()) out.topic_root = d.topic_root.trim();
     if (d.client_id.trim() !== base.client_id.trim()) out.client_id = d.client_id.trim();
     if (air === "meshtastic") {
@@ -398,8 +411,12 @@ function AirSection({
       const written = d;
       setOutcome(await submit(air, sliceBody()));
       // The file now holds these values; adopting them as the baseline keeps
-      // the drafts from flashing the old seed while the re-read lands.
+      // the drafts from flashing the old seed while the re-read lands. The
+      // password rode the write and is spent: the field clears, and the
+      // placeholder's state comes from the re-read.
       setBase(written);
+      setPw("");
+      setAskRemove(false);
     } catch (e) {
       const err = e as ApiError;
       setOutcome({
@@ -415,9 +432,37 @@ function AirSection({
     }
   };
 
+  /** Removal is its own one-key write (`""` is the route's removal), behind the
+   * two-step — a stored password is never removed by clearing the field, and a
+   * half-edited field never rides a removal. */
+  const removePassword = async () => {
+    setBusy(true);
+    setOutcome(null);
+    try {
+      const body: MqttWrite =
+        air === "meshtastic" ? { meshtastic: { password: "" } } : { meshcore: { password: "" } };
+      const res = await postMqtt(body);
+      setAskRemove(false);
+      setPw("");
+      setOutcome(describe(res, afterWrite));
+    } catch (e) {
+      const err = e as ApiError;
+      setOutcome({
+        kind: "err",
+        title: err.code ? `Refused · ${err.code}` : "Refused",
+        line: err.message ?? "the write failed",
+        details: ["Nothing was written."],
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const discard = () => {
     setD(seed);
     setBase(seed);
+    setPw("");
+    setAskRemove(false);
     setOutcome(null);
   };
 
@@ -451,10 +496,8 @@ function AirSection({
             <span className="mqtt-key-note warn">not shown — invalid URL</span>
           ) : noBroker ? (
             <span className="mqtt-key-note warn">no broker URL set</span>
-          ) : !ownUrl && sharedUrl ? (
-            <span className="mqtt-key-note">uses the shared default</span>
           ) : !ownUrl && sharedUnparseable ? (
-            <span className="mqtt-key-note warn">shared broker URL unreadable</span>
+            <span className="mqtt-key-note warn">the file's broker URL could not be read</span>
           ) : null}
         </label>
 
@@ -466,11 +509,62 @@ function AirSection({
             autoComplete="off"
             spellCheck={false}
             value={d.username}
-            placeholder="shared default"
+            placeholder="not set"
             onChange={(e) => set("username", e.target.value)}
           />
-          {!d.username.trim() && file.username ? (
-            <span className="mqtt-key-note">uses the shared default</span>
+        </label>
+
+        <label className="field">
+          <span>Broker password</span>
+          <input
+            className="input"
+            type="password"
+            autoComplete="new-password"
+            value={pw}
+            placeholder={pwStated ? "set — enter to replace" : "enter a broker password"}
+            onChange={(e) => setPw(e.target.value)}
+          />
+          {pwEnv || pwStated ? (
+            <span className="mqtt-key-note">
+              {pwEnv ? (
+                <>
+                  from environment variable <code>{pwEnv}</code>
+                  {pwStated ? "; " : ""}
+                </>
+              ) : null}
+              {pwStated ? (
+                askRemove ? (
+                  <>
+                    remove <code>[mqtt.{air}] password</code>?{" "}
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      disabled={busy}
+                      onClick={() => void removePassword()}
+                    >
+                      Remove it
+                    </button>{" "}
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      disabled={busy}
+                      onClick={() => setAskRemove(false)}
+                    >
+                      Keep it
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    disabled={busy}
+                    onClick={() => setAskRemove(true)}
+                  >
+                    Remove password
+                  </button>
+                )
+              ) : null}
+            </span>
           ) : null}
         </label>
 
@@ -580,10 +674,8 @@ function AirSection({
         </div>
       </details>
 
-      <MqttPasswordCard air={air} file={file} onWritten={afterWrite} />
-
       <div className="mqtt-foot">
-        {dirty ? (
+        {dirty || pw !== "" ? (
           <button type="button" className="btn ghost" disabled={busy} onClick={discard}>
             Discard
           </button>

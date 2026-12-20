@@ -1838,6 +1838,125 @@ short and empty captures, malformed MeshCore bytes, raw hex disclosure, metrics
 trend, and no horizontal overflow. The phone geometry check also caught and
 fixed flex shrinkage of the failure rows.
 
+## The wizard walks identity → slot → association, and a slot always carries an identity — 2026-12-20 (operator ask: "there should be always a identity assigned to a slot, and getting started wizard after creating identity should have a section for creating slots and associating that identity")
+
+The first-run checklist created the two halves of a working radio but never
+joined them: the identity step was done as soon as both protocols *had* an
+enabled entity, and the plan step as soon as slots *existed* — so an operator
+who generated an identity and stopped there was told nothing about the step
+that actually puts it on air. An identity that no slot carries is dormant (the
+Overview's "Not assigned to a slot" card is the only surface that said so), and
+the validator only accepts an identity on a slot of **its own protocol** with a
+slot carrying **one** entity — so the association is the missing fact, not
+another identity to create.
+
+Three changes, all in `FirstRun.tsx`, all read off `/api/config/effective`
+alone (no daemon change — each entity already carries the daemon-resolved
+`slot`, legacy table-owned assignments included):
+
+1. **Identity now precedes the plan**, the order the operator works in: create
+   the identity, then create the slot and associate it.
+2. **The plan step is the association section.** Its title and body follow the
+   missing piece: no slots → "Set the receive plan"; slots that no identity
+   carries → "Assign identities to slots" naming them; every slot carried →
+   done, "... each carrying its identity." The done test is slot-centric
+   (every slot carries an identity), per the ask — a dormant *extra* identity
+   does not block it, and the Overview's unassigned card keeps showing that one.
+3. **What counts as carrying**: an enabled `nodeinfo`/`mc_advertise` entity
+   whose resolved `slot` is this slot **and** whose protocol matches the slot's
+   — the same rule the slot writer enforces, so the checklist can never be
+   finished by an assignment `/slots` would refuse. `position` is excluded: it
+   is a broadcast schedule, not an attribution identity, and a slot carrying
+   only a position still has nothing for peers to attribute its relays to.
+
+No enforcement was added to `Config::validate`, deliberately: a monitor-only
+run transmits nothing and needs no identity, and a checklist that can never be
+finished is noise — the rule lives in the surface that guides, where finishing
+it is the operator's choice.
+
+Graded over CDP on a `backend = "sim"` run across three file states (17/17
+checks): identities absent → identity step first and "next: Add an identity",
+plan titled "Assign identities to slots" naming both slots; identities present
+with explicit empty slot lists → identity done, plan still incomplete, "next:
+Assign identities to slots"; each slot assigned its protocol's identity → plan
+done with the frequency summary and "each carrying its identity", next moves to
+the mode step. `check:tokens`, `tsc`/`vite` and the copy lint (footers 0, long
+7 — unchanged baseline) clean; no Rust touched.
+
+## The MQTT screen: per-protocol fields, an inline password, and no peer gate — 2026-12-20 (operator round: "mqtt is not showing pre existing set mqtt info" → "get rid of the shared broker concept … each should just be configured separately" → "password can just be input as a password field" → "the existing password flow doesn't even work … should not run into this")
+
+Four asks, one screen, and the through-line is the operator reading the real
+page. **(1) The fields did not show what the file held.** The deployed file
+states its broker at the top level (`[mqtt] url`/`username`) with only
+`[mqtt.<air>.air]` sub-tables below, and `seedAir` seeded the Broker URL and
+Username fields *only* from a slice's own keys — so both fields rendered blank
+over a fully configured bus, the values living only as chips inside the closed
+"Shared defaults" disclosure, against the component's own promise that "a field
+never sits empty while the connection will run at a value". The fields now seed
+the value each session actually runs at: the slice's own key when the file
+names one, the table's resolved value otherwise (`mqtt_file`'s sanitized
+`url`/`username`, `mqtt_effective`'s `broker` as the last resort). A slice whose
+own url is present but unparseable still seeds blank — showing the shared one
+there would describe a connection the session does not make. **(2) The shared
+concept is gone** (operator: "confusing and not useful"): the
+`Defaults both inherit` disclosure, the `uses the shared default` notes and the
+card's shared-vocabulary strings are deleted; each section reads as one complete
+configuration. The daemon's runtime fallback is untouched — a file that still
+holds a top-level url keeps working, and only a field the operator moves is
+ever posted, so the fallback promotes to a slice key exactly when edited.
+**(3) The password is a field, not a card** (operator: "simple and easy for
+the user"): `MqttPasswordCard` is deleted and its write lives in the section
+grid as a `type="password"` input — the value never comes back, cleared on
+submit and unmount, `autoComplete="new-password"`, and the failure the card was
+built to avoid is pinned instead of assumed: **a typed password alone enables
+the section's Save** (`sliceBody` carries it), so a filled field can never sit
+beside a dead button. Removal stays a one-key write (`""`) behind the two-step,
+because a stored password is removed by writing, never by clearing the field.
+**(4) The `not_loopback` refusal is gone for broker passwords** (operator hit
+it from the LAN dashboard): `[web] key_edits` no longer gates
+`POST /api/config/mqtt` — on a credentialed run the API's credential already
+guards every write, and refusing the operator's own broker password behind
+`ssh -L` or `key_edits = "any"` is a dead end. The gate keeps guarding the
+channel key writer, the one secret that decrypts air traffic; this route's
+secret rule is the write-only one (no answer ever carries the value, pinned by
+`a_network_peer_may_write_a_broker_password_and_never_sees_it_back`, which
+replaces the two tests that graded the refusal).
+
+Graded: `cargo test -p rr-daemon` mqtt suite green (14) plus the full workspace
+run, clippy `-D warnings` clean, `check:tokens` + `tsc`/`vite` clean, copy lint
+at footers 0 / long 7. CDP over a `backend = "sim"` run whose file states the
+broker top-level: both sections seeded (`mqtt://…` + username), no shared
+disclosure, Save disabled until the password is typed, the write landing in
+`[mqtt.meshtastic]`, the field clearing to `set — enter to replace` with Remove
+offered, the removal leaving the file clean, and no horizontal overflow at
+360 px — 11/11 checks.
+
+## The create-identity dialog's field lost focus every poll — 2026-12-20 (operator report: "the text box keeps losing focus when trying to type identity info in")
+
+The dialog's modal effect was keyed on the `onClose` prop and ended in
+`closeRef.current?.focus()` (focus lands on the close button when the dialog
+opens). Both call sites pass an inline arrow (`/identities`:
+`() => setCreating(false)`, `/slots`: `() => setCreateFor(null)`), so every
+parent re-render handed the effect a new identity — and `/identities`
+re-renders on its 5 s `usePoll(getEffective)` tick. Each tick re-ran the
+effect, and the close button stole focus from whatever field the operator was
+typing in. The text survived; the caret did not, which reads exactly as "the
+box keeps losing focus".
+
+Fix: the latest `onClose` rides a ref (updated by an effect with no deps), and
+the mount effect runs once — `[]` — so the initial focus happens on open and
+never again. The dialog no longer depends on caller discipline; any parent
+re-render is now invisible to it. The same `[onClose]`-keyed effect-plus-focus
+shape exists in `MoreSheet`, `PacketViewerDialog` and `PhyFailureDialog`; none
+of them holds a text field, so nothing typed is lost there, but they carry the
+same latent focus-jump and were left alone in this round.
+
+Graded both directions over CDP on a `backend = "sim"` daemon: on the old
+build one `/api/config/effective` poll moved `document.activeElement` from
+`INPUT.input` to `BUTTON.btn` (`aria-label="Close"`) — reproduced; on the fixed
+build focus and the typed text survive the same poll, and Escape still closes
+the dialog. `npm run check:tokens` and `npm run build` clean.
+
 ## Initial preview release — README and screenshots — 2026-12-20
 
 The operator asked to prepare an initial preview release. The README now leads

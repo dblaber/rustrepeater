@@ -657,11 +657,12 @@ curl -s -X POST localhost:8080/api/config/mqtt -H 'content-type: application/jso
      -d '{"enabled":true,"meshcore":{"url":"mqtt://broker.lan:1883"},"meshtastic":{"topic_root":"msh/US/NY"}}' \
      | jq '.data | {changed, restart_required, effective}'
 
-# The broker credential on its own — the card's whole body. `""` removes the stored
-# password. A body that carries a secret is gated by `[web] key_edits`; a variable
-# *name* is not a secret, and `new_toml`/`diff` answer `password = "[redacted]"`.
+# The broker credential on its own — the field's whole body, inside the protocol's
+# object. `""` removes the stored password. The route carries no peer gate for it
+# (operator decision 2026-12-20 — the API's credential is the door); a variable
+# *name* is not a secret either, and `new_toml`/`diff` answer `password = "[redacted]"`.
 curl -s -u admin:pass -X POST localhost:8080/api/config/mqtt \
-     -H 'content-type: application/json' -d '{"password":"hunter2"}' \
+     -H 'content-type: application/json' -d '{"meshcore":{"password":"hunter2"}}' \
      | jq '.data | {changed, restart_required, warnings, new_toml}'
 
 # MeshCore relay on/off — the one bit that decides whether a heard MeshCore
@@ -1539,14 +1540,15 @@ because a mistake here costs an operator the bus with no explanation:
 | a `gateway_id` that is not a node number | it is the last level of every uplink topic; a typo silently drops every frame into a topic nobody subscribes to |
 | a `password_env` — the table's or a protocol's — naming a variable that is not in this daemon's environment, with no password stored in that chain | the publisher refuses at startup rather than connecting anonymously; the `400` names both fixes and the chain's keys — export the variable, or set the broker password on the config screen |
 
-**`[web] key_edits` gates a body that carries a broker password**, unlike the two
-identity routes: a non-loopback peer posting `password` gets `403 not_loopback`
-and the remedy (`ssh -L`, or `key_edits = "any"` knowing what that means), and the
-file is untouched. A body that carries no secret is not gated — the reading
-`POST /api/config/mc_relay` is built on, because the gate exists to keep a
-credential off a cleartext link and a topic root has none. A file that no longer
-parses is a `409` **before** any value rule, so a stale browser tab reads as a
-parse refusal instead of overwriting a hand edit.
+**`[web] key_edits` does not gate this route** (operator decision 2026-12-20): a
+broker password is written by whoever the API's credential admits, from loopback
+or the LAN alike — a LAN dashboard refused `ssh -L` or `key_edits = "any"` as the
+price of setting its own broker's password is a dead end, and on a credentialed
+run the credential already guards every write. The gate keeps guarding the
+channel key writer, the one secret that decrypts air traffic; this route's secret
+rule is the write-only one instead — no answer ever carries the value. A file
+that no longer parses is a `409` **before** any value rule, so a stale browser
+tab reads as a parse refusal instead of overwriting a hand edit.
 
 **`GET /api/config/effective` answers `mqtt_file`**, the file's table read from disk
 for the same reason `channels_file` exists: the route writes and answers

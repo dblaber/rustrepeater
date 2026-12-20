@@ -67,15 +67,25 @@ export function CreateIdentityDialog({
   // and its first four bytes, so an empty field is the default, not a problem.
   const nameProblem = isMc ? advertNameProblem(name) : mtGenerateNameProblem(longName, shortName);
 
+  // The latest `onClose` rides a ref, because both call sites pass an inline
+  // arrow and /identities re-renders on every 5 s poll: keyed on the prop,
+  // this effect would re-run on each parent re-render, and its `focus()` would
+  // steal the field the operator is typing in every few seconds.
+  const closeCb = useRef(onClose);
+  useEffect(() => {
+    closeCb.current = onClose;
+  });
+
   // Escape closes, Tab is trapped inside the dialog, and the document behind a
   // modal stops scrolling. Focus first lands on the close button, the one
   // control a reader of a dialog modal can reach without having seen it.
+  // This runs once, on mount — never again while the dialog is open.
   useEffect(() => {
     const FOCUSABLE =
       'button:not([disabled]), summary, a[href], [tabindex]:not([tabindex="-1"])';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onClose();
+        closeCb.current();
         return;
       }
       if (e.key !== "Tab") return;
@@ -104,7 +114,7 @@ export function CreateIdentityDialog({
       document.body.style.overflow = prev;
       window.removeEventListener("keydown", onKey);
     };
-  }, [onClose]);
+  }, []);
 
   const generate = () => {
     setErr(null);
