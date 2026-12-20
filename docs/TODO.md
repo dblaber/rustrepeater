@@ -1838,6 +1838,54 @@ short and empty captures, malformed MeshCore bytes, raw hex disclosure, metrics
 trend, and no horizontal overflow. The phone geometry check also caught and
 fixed flex shrinkage of the failure rows.
 
+## The MQTT screen: per-protocol fields, an inline password, and no peer gate — 2026-12-20 (operator round: "mqtt is not showing pre existing set mqtt info" → "get rid of the shared broker concept … each should just be configured separately" → "password can just be input as a password field" → "the existing password flow doesn't even work … should not run into this")
+
+Four asks, one screen, and the through-line is the operator reading the real
+page. **(1) The fields did not show what the file held.** The deployed file
+states its broker at the top level (`[mqtt] url`/`username`) with only
+`[mqtt.<air>.air]` sub-tables below, and `seedAir` seeded the Broker URL and
+Username fields *only* from a slice's own keys — so both fields rendered blank
+over a fully configured bus, the values living only as chips inside the closed
+"Shared defaults" disclosure, against the component's own promise that "a field
+never sits empty while the connection will run at a value". The fields now seed
+the value each session actually runs at: the slice's own key when the file
+names one, the table's resolved value otherwise (`mqtt_file`'s sanitized
+`url`/`username`, `mqtt_effective`'s `broker` as the last resort). A slice whose
+own url is present but unparseable still seeds blank — showing the shared one
+there would describe a connection the session does not make. **(2) The shared
+concept is gone** (operator: "confusing and not useful"): the
+`Defaults both inherit` disclosure, the `uses the shared default` notes and the
+card's shared-vocabulary strings are deleted; each section reads as one complete
+configuration. The daemon's runtime fallback is untouched — a file that still
+holds a top-level url keeps working, and only a field the operator moves is
+ever posted, so the fallback promotes to a slice key exactly when edited.
+**(3) The password is a field, not a card** (operator: "simple and easy for
+the user"): `MqttPasswordCard` is deleted and its write lives in the section
+grid as a `type="password"` input — the value never comes back, cleared on
+submit and unmount, `autoComplete="new-password"`, and the failure the card was
+built to avoid is pinned instead of assumed: **a typed password alone enables
+the section's Save** (`sliceBody` carries it), so a filled field can never sit
+beside a dead button. Removal stays a one-key write (`""`) behind the two-step,
+because a stored password is removed by writing, never by clearing the field.
+**(4) The `not_loopback` refusal is gone for broker passwords** (operator hit
+it from the LAN dashboard): `[web] key_edits` no longer gates
+`POST /api/config/mqtt` — on a credentialed run the API's credential already
+guards every write, and refusing the operator's own broker password behind
+`ssh -L` or `key_edits = "any"` is a dead end. The gate keeps guarding the
+channel key writer, the one secret that decrypts air traffic; this route's
+secret rule is the write-only one (no answer ever carries the value, pinned by
+`a_network_peer_may_write_a_broker_password_and_never_sees_it_back`, which
+replaces the two tests that graded the refusal).
+
+Graded: `cargo test -p rr-daemon` mqtt suite green (14) plus the full workspace
+run, clippy `-D warnings` clean, `check:tokens` + `tsc`/`vite` clean, copy lint
+at footers 0 / long 7. CDP over a `backend = "sim"` run whose file states the
+broker top-level: both sections seeded (`mqtt://…` + username), no shared
+disclosure, Save disabled until the password is typed, the write landing in
+`[mqtt.meshtastic]`, the field clearing to `set — enter to replace` with Remove
+offered, the removal leaving the file clean, and no horizontal overflow at
+360 px — 11/11 checks.
+
 ## The create-identity dialog's field lost focus every poll — 2026-12-20 (operator report: "the text box keeps losing focus when trying to type identity info in")
 
 The dialog's modal effect was keyed on the `onClose` prop and ended in

@@ -49,16 +49,15 @@
 //! edit cannot change. `matches_running: false` is the flag that says the two
 //! disagree.
 //!
-//! ## The password is why this route is gated like a key writer
+//! ## The password is write-only, and this route carries no peer gate
 //!
 //! `[mqtt] password` is a broker credential and this route accepts it in a JSON
-//! body, so `[web] key_edits` gates a body that **carries one** exactly as it
-//! gates a channel key `set`: loopback by default, `"any"` only with a credential
-//! and a startup warning. A credential typed into a browser over a cleartext link
-//! is readable by anyone on the path — the same trade the `/channels` page
-//! documents, and the same remedy is offered. A body that carries no secret stays
-//! ungated, the reading [`super::mc_relay_api`] is built on: the gate exists to
-//! keep a credential off a cleartext link, and a topic root has none.
+//! body, but it is **not** peer-gated the way a channel `set` is (operator
+//! decision 2026-12-20): a LAN dashboard refused `ssh -L` or `key_edits = "any"`
+//! as the price of setting its own broker's password is a dead end, and on a
+//! credentialed run the API's credential already guards every write — the
+//! broker password is not the channel PSK. `[web] key_edits` keeps gating the
+//! channel key writer, the one secret that decrypts air traffic.
 //!
 //! `password` is **write-only**, like every secret in this API: no endpoint serves
 //! one, and this one puts it in nothing it answers. `new_toml` and `diff` go
@@ -83,11 +82,10 @@
 //! combination; the route does not write one.
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, Extension, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -227,11 +225,7 @@ type Planned = (Vec<Edit>, Vec<AirEdit>, BTreeSet<&'static str>, Vec<String>);
 /// need to be told which of `set`/`rename`/`remove` is meant. A table of scalars
 /// needs only "these fields, to these values", and a field the body omits is a
 /// field the file keeps.
-pub async fn post_mqtt(
-    State(api): State<Arc<Api>>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    body: axum::body::Bytes,
-) -> Response {
+pub async fn post_mqtt(State(api): State<Arc<Api>>, body: axum::body::Bytes) -> Response {
     let req: Body = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -248,31 +242,9 @@ pub async fn post_mqtt(
         }
     };
 
-    // Only a body that carries the credential is gated, and the gate is the
-    // channel key's: a secret typed into a browser over a cleartext link is
-    // readable by anyone on the path, and it runs before anything reads or
-    // writes the file. A body with no secret stays ungated — `key_edits` exists
-    // to keep a credential off a cleartext link, and a topic root has none.
-    // An airframe's own `password` is the same secret as the table's, just
-    // aimed at a broker of its own, so it is gated the same way.
-    let carries_password = req.password.as_deref().is_some_and(|pw| !pw.is_empty())
-        || req
-            .meshtastic
-            .as_ref()
-            .and_then(|a| a.password.as_deref())
-            .is_some_and(|pw| !pw.is_empty())
-        || req
-            .meshcore
-            .as_ref()
-            .and_then(|a| a.password.as_deref())
-            .is_some_and(|pw| !pw.is_empty());
-    if carries_password {
-        if let Some(refused) =
-            channels_api::peer_gate(&api, peer.map(|Extension(ci)| ci), "broker password")
-        {
-            return refused;
-        }
-    }
+    // No peer gate here: the broker password is written by whoever the API's
+    // credential admits (operator decision 2026-12-20 — see the module header).
+    // `[web] key_edits` keeps guarding the channel key writer instead.
 
     let Some(path) = api.running.source.clone() else {
         return error(
@@ -1424,8 +1396,10 @@ mod tests {
 
     use super::*;
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::{Method, Request};
     use http_body_util::BodyExt;
+    use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
@@ -1499,8 +1473,10 @@ password = "already-stored"
 listen = "127.0.0.1:0"
 "#;
 
-    /// A listener that leaves the host, with the default `key_edits` and a
-    /// credential, so the peer gate is exercised for real.
+    /// A listener that leaves the host, with a credential: the fixture the
+    /// network-peer writes are graded on. The route carries no peer gate of its
+    /// own any more (operator decision 2026-12-20), so what a network peer hits
+    /// here is exactly what loopback hits.
     const WIDE: &str = r#"
 [radio]
 backend = "sim"
@@ -1772,69 +1748,39 @@ admin_password = "fixture-password"
     }
 
     // ---------------------------------------------------------------------
-    // The gate: the credential is what is refused off-host, not the route.
+    // The credential is the door: a network peer's write lands like any other.
     // ---------------------------------------------------------------------
 
-    /// A password crossing this network in cleartext is the trade `[web]
-    /// key_edits` exists to refuse: `403 not_loopback`, the SSH remedy, and the
-    /// file byte-identical afterwards — for a protocol's slice exactly as for the
-    /// table it used to live in.
+    /// The peer gate does not apply to this route (operator decision 2026-12-20:
+    /// a LAN dashboard refused `ssh -L` or `key_edits = "any"` as the price of
+    /// setting its own broker's password is a dead end, and the API's credential
+    /// already guards every write on a credentialed run). A network peer's
+    /// password write lands, and the answer still carries no value — the
+    /// write-only rule is the one that never moved.
     #[tokio::test]
-    async fn a_network_peer_may_not_write_a_broker_password_to_a_loopback_run() {
+    async fn a_network_peer_may_write_a_broker_password_and_never_sees_it_back() {
         let run = Run::new(WIDE);
-        let before = run.bytes();
-        let (status, v, _) = post(
+        let (status, v, raw) = post(
             run.api(),
             &serde_json::json!({ "meshcore": { "password": "over-the-wire" } }).to_string(),
             remote(),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
-        assert_eq!(v["code"], "not_loopback");
-        let err = v["error"].as_str().expect("a reason");
-        assert!(err.contains("ssh -L"), "and the way to do it anyway: {err}");
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["data"]["changed"], true);
         assert!(
-            err.contains("key_edits"),
-            "and the flag that would allow it: {err}"
+            run.text().contains("password = \"over-the-wire\""),
+            "the write landed: {}",
+            run.text()
         );
-        assert_eq!(run.bytes(), before, "a refused peer writes nothing");
-    }
-
-    /// The same body from loopback is a write, and a body that carries **no
-    /// secret** is not gated at all: the gate exists to keep a credential off a
-    /// cleartext link, and a QoS change has none.
-    #[tokio::test]
-    async fn a_secret_free_write_is_not_gated_and_a_password_write_still_is() {
-        let run = Run::new(WIDE);
-        let (status, v, _) = post(
-            run.api(),
-            &serde_json::json!({ "meshtastic": { "qos": 0 } }).to_string(),
-            remote(),
-        )
-        .await;
+        assert!(
+            !raw.contains("over-the-wire"),
+            "the answer carries the submitted value: {raw}"
+        );
         assert_eq!(
-            status,
-            StatusCode::OK,
-            "a secret-free write is ungated: {v}"
+            v["data"]["mqtt_file"]["meshcore"]["password"]["set"], true,
+            "and the file's half answers the presence, never the value"
         );
-        assert_eq!(v["data"]["changed"], true);
-
-        let run = Run::new(WIDE);
-        let before = run.bytes();
-        let (status, v, _) = post(
-            run.api(),
-            &serde_json::json!({ "meshtastic": { "password": "over-the-wire" } }).to_string(),
-            local(),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "loopback carries the credential: {v}"
-        );
-        assert_eq!(v["data"]["changed"], true);
-        assert!(run.text().contains("password"));
-        assert_ne!(run.bytes(), before, "the loopback write landed");
     }
 
     // ---------------------------------------------------------------------
@@ -2142,25 +2088,11 @@ listen = "127.0.0.1:0"
         );
     }
 
-    /// A slice's credential is gated like the table's, written where the slice
-    /// reads it, never answered — and a slice `password_env` nobody exported
-    /// goes with the password that outranks it, in the same write.
+    /// A slice's credential is written where the slice reads it, never answered
+    /// — and a slice `password_env` nobody exported goes with the password that
+    /// outranks it, in the same write.
     #[tokio::test]
-    async fn a_slice_password_is_gated_write_only_and_drops_its_dead_env() {
-        // The gate first: a network peer may not write a broker password for
-        // any airframe, and a refused write leaves the file alone.
-        let run = Run::new(BASE);
-        let before = run.bytes();
-        let (status, v, _) = post(
-            run.api(),
-            &serde_json::json!({ "meshcore": { "password": "over-the-wire" } }).to_string(),
-            remote(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
-        assert_eq!(v["code"], "not_loopback");
-        assert_eq!(run.bytes(), before, "a refused peer writes nothing");
-
+    async fn a_slice_password_is_write_only_and_drops_its_dead_env() {
         // The write, on a file whose slice names a variable nobody exported.
         const DEAD_ENV: &str = r#"
 [radio]

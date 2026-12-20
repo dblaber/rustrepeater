@@ -79,15 +79,6 @@
   flex: none;
 }
 
-/* ── the shared defaults ────────────────────────────────────────────────── */
-
-/* Chips only — the route no longer writes the top level, so there is nothing
-   here to edit. `.chips` puts a `display` on this body, which the UA sheet's
-   closed state would otherwise not survive: hence the pairing rule. */
-.mqtt-defaults:not([open]) > .mqtt-defaults-body {
-  display: none;
-}
-
 /* ── the file: one protocol's fields ────────────────────────────────────── */
 
 /* One column per box: label (uppercase, via `label.field`), input, hint. The
@@ -115,9 +106,10 @@
 
 /* ── the per-airframe sections ───────────────────────────────────────────── */
 
-/* Each section is self-contained: its live row, its fields, its Advanced
-   tunables, its password card and its own Save. The flex column's gap is the
-   section's whole vertical rhythm — no child carries a margin of its own. */
+/* Each section is self-contained: its live row, its fields (the broker
+   password among them — a field, not a card), its Advanced tunables and its
+   own Save. The flex column's gap is the section's whole vertical rhythm — no
+   child carries a margin of its own. */
 .mqtt-air {
   display: flex;
   flex-direction: column;
