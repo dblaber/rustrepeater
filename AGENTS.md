@@ -3522,8 +3522,40 @@ is genuinely absent there).
   `config/` directory and `[state]`/identity keys in a named volume.
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
-  `ssh root@<bench-host>` work. **Today's build is what the bench runs** — 2026-12-20,
-   the spidev + dashboard-fixes round, `8486621`:
+  `ssh root@<bench-host>` work. **Today's build is what the bench runs** — 2026-12-20
+   (evening), the MeshCore unicast-responder round, `072a6e7`:
+   `rustrepeater:local` =
+   `arm64-20261220i` (dev-host image `ff030fb9f0ad`, fadeface `7a160d9fe8d4` — the
+   ids differ per host, see below), built with `--build-arg RR_BUILD_COMMIT=072a6e7`
+   and no tag arg (the commit is untagged); the deploy's proof is the running
+   daemon's own answer over the companion socket (`commit: 072a6e7`), the
+   container `healthy` after `--force-recreate`, the API `401`-gated, and live
+   Meshtastic traffic heard/decoded/deduped within a minute of start. No UI
+   change this round, so no bundle-hash check. `rustrepeater:prev` =
+   `arm64-20261220h` (`8486621`), so a rollback is one retag.
+   **The operator reconfigured the deployed bench at 19:33:30Z — eight seconds
+   before that recreate**: the legacy `[mc_advertise]` is off (its comment says
+   "interim fadeface bring-up"), the armed MeshCore identity is the
+   `[[identities]]` row `mc_advertise-2` = node `788344` "corruptedstack rr
+   fadeface" on slot `meshcore-2`, `nodeinfo-1` is enabled but dormant (no slot
+   carries it), and **`[mc_relay] enabled = false`**. Two consequences: the
+   unicast responder — which rides the `monitor || !mc_relay.enabled` gate and
+   `the_relay_gate_silences_the_responder` pins — and all MeshCore forwarding
+   are **silent until the operator flips the relay toggle on `/config`** (one
+   click, self-applying); and the identity trio the banner check below quotes
+   (`0225c4` / `!9d211c4e` / relay ENABLED) is **stale by operator choice** —
+   future deploys verify against the trio *now* deployed
+   (`[mc_advertise] node 788344 … slot "meshcore-2"` / nodeinfo dormant / relay
+   disabled), the rule's point being unchanged: an image must not move the
+   identity the run originates as.
+   **The dev host's CH341 is absent** (2026-12-20 ~19:45Z: `lsusb` shows no
+   `1a86:5512` anywhere, and the local bench daemon will not start —
+   `Error: opening CH341` is fatal at startup, and fact 48's reconnect loop is
+   for a run that already opened). Per fact 26 that is the cable/power/wiring,
+   not software; the last local run's log (`/tmp/ui/hw.log`) was written 11:48.
+   Until the adapter is back, the fadeface container is the only bench.
+   The deploy before that (the spidev + dashboard-fixes round, `8486621`, same
+   day) was:
    `rustrepeater:local` =
    `arm64-20261220h`, built with `--build-arg RR_BUILD_COMMIT/RR_BUILD_TAG` —
    the deploy's proof is the running daemon's own answer (`commit: 8486621`,
