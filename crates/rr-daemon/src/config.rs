@@ -956,38 +956,27 @@ fn parse_broker_url(raw: &str, key: &str) -> anyhow::Result<MqttAddr> {
 }
 
 /// The credential chain, for one table or one airframe's slice: `password_env`
-/// wins when its variable is set, a stored `password` is the fallback when the
-/// variable is not, and with neither the refusal names both fixes rather than
-/// connecting anonymously — that failure would look like a wrong password.
-/// `label` is what the refusals name (`"[mqtt]"` or `"[mqtt.meshcore]"`).
-fn resolve_chain(
-    password: Option<&String>,
-    password_env: Option<&String>,
-    label: &str,
-) -> anyhow::Result<Option<String>> {
+/// wins when its variable is set and non-empty, a stored `password` is used
+/// otherwise, and with neither the session simply carries no password.
+///
+/// It never refuses (operator instruction, 2026-12-20: "get rid of this env
+/// requirement for the MQTT password … let it be in the main config file"). The
+/// password is a config field first and `password_env` an optional override, not
+/// a requirement: a named variable that is unset — or set to the empty string —
+/// falls through to the stored password, and with no stored password the run
+/// starts and connects without one. That is a deliberate choice: the operator's
+/// broker password is not a secret worth refusing to start over, and a missing
+/// credential surfaces as the broker's own refusal on the bus row, not as a dead
+/// daemon.
+fn resolve_chain(password: Option<&String>, password_env: Option<&String>) -> Option<String> {
     if let Some(name) = password_env {
-        match std::env::var(name) {
-            Ok(v) if !v.is_empty() => return Ok(Some(v)),
-            // Named and set to the empty string: its own mistake, not a
-            // licence to fall back — the variable exists and says nothing.
-            Ok(_) => {
-                anyhow::bail!("{label} password_env = {name:?} resolved to an empty password")
-            }
-            Err(_) => {
-                // The variable is not here. A stored password is the fallback;
-                // without one, the refusal names both fixes.
-                return match password.cloned().filter(|p| !p.is_empty()) {
-                    Some(pw) => Ok(Some(pw)),
-                    None => anyhow::bail!(
-                        "{label} password_env = {name:?} is set but {name} is not in the \
-                         environment, and the file has no {label} password to fall back to: \
-                         export {name}, or set the broker password on the config screen"
-                    ),
-                };
+        if let Ok(v) = std::env::var(name) {
+            if !v.is_empty() {
+                return Some(v);
             }
         }
     }
-    Ok(password.cloned().filter(|p| !p.is_empty()))
+    password.cloned().filter(|p| !p.is_empty())
 }
 
 impl Mqtt {
@@ -1190,29 +1179,31 @@ impl Mqtt {
 
     /// The password to connect with, or `None` for an anonymous connect.
     ///
-    /// `password_env` wins when its variable is set. A named variable that is
-    /// **not** set falls back to a stored `[mqtt] password` — that is the
-    /// operator who set the broker password on the config screen next to a
-    /// variable their service manager never exported, and refusing it there is
-    /// a dead button with a green checkmark; [`crate::mqtt::start`] says which
-    /// credential the run actually carries, once, plainly. With neither, the
-    /// refusal names both fixes: the variable stays a startup error rather than
-    /// an anonymous connect, because that failure would look like a wrong
-    /// password.
+    /// `password_env` wins when its variable is set and non-empty. A named
+    /// variable that is **not** set (or is set to the empty string) falls through
+    /// to a stored `[mqtt] password`, and with neither the run simply carries no
+    /// password — it never refuses to start. The password is a config field
+    /// first (operator instruction, 2026-12-20); `password_env` is an optional
+    /// override. A missing credential surfaces as the broker's own refusal on the
+    /// bus row, where the operator can see it, not as a daemon that will not boot.
     pub fn resolve_password(&self) -> anyhow::Result<Option<String>> {
-        resolve_chain(self.password.as_ref(), self.password_env.as_ref(), "[mqtt]")
+        Ok(resolve_chain(
+            self.password.as_ref(),
+            self.password_env.as_ref(),
+        ))
     }
 
     /// The password **one airframe's session** connects with. The slice's own
     /// chain when the file gives that airframe a `password` or a
     /// `password_env` — shadowing, so the table's pair does not leak into a
     /// broker the operator gave it a credential for — and the table's chain
-    /// otherwise, which is exactly [`Mqtt::resolve_password`]. The refusal
-    /// names the keys that were read.
+    /// otherwise, which is exactly [`Mqtt::resolve_password`]. Like the table's,
+    /// it never refuses: an unset variable falls through to the stored password,
+    /// and with neither the session carries none.
     pub fn resolve_password_for(&self, air: Air) -> anyhow::Result<Option<String>> {
         let (pw, env, own) = self.credentials_for(air);
         if own {
-            resolve_chain(pw, env, &format!("[mqtt.{}]", air.as_str()))
+            Ok(resolve_chain(pw, env))
         } else {
             self.resolve_password()
         }
@@ -2549,6 +2540,17 @@ pub struct Slot {
     /// (`identities`) and then to the table-owned `slot` keys.
     #[serde(default)]
     pub identity: Option<String>,
+    /// Whether frames heard on **this slot's air** are forwarded, overriding
+    /// `[mc_relay] enabled` for this slot alone — the relay switch belongs to
+    /// the air it repeats on, so a two-MeshCore-air bench can forward one and
+    /// only listen on the other (operator ask, 2026-12-20). **A Meshtastic
+    /// slot ignores it**: Meshtastic forwarding is governed by `[relay] role`
+    /// (including `client_mute`), so the key stays in the file and warns at
+    /// startup rather than being silently erased — the same rule `role` follows
+    /// on a MeshCore slot. Unset means `[mc_relay] enabled`, so single-air
+    /// configs are unchanged.
+    #[serde(default)]
+    pub relay: Option<bool>,
 }
 
 /// The identity kinds a slot may carry, with the label a picker shows and the
@@ -2861,6 +2863,23 @@ impl Slot {
         }
         let name = self.role(fallback).name().to_string();
         Some((name, self.role.is_some()))
+    }
+
+    /// Whether this slot forwards MeshCore frames: its own `relay` when it
+    /// names one, else the plan-wide `[mc_relay] enabled` default.
+    pub fn mc_relays(&self, cfg: &Config) -> bool {
+        self.relay.unwrap_or(cfg.mc_relay.enabled)
+    }
+
+    /// The resolved MeshCore-forward state a view should print, and whether it
+    /// came from the slot or from `[mc_relay]`. Meshtastic slots answer `None`:
+    /// their forwarding is `[relay] role`'s business, and printing a MeshCore
+    /// switch against Meshtastic air would be a claim the daemon cannot support.
+    pub fn relay_view(&self, cfg: &Config) -> Option<(bool, bool)> {
+        if self.protocol != "meshcore" {
+            return None;
+        }
+        Some((self.mc_relays(cfg), self.relay.is_some()))
     }
     /// Effective preamble: as configured, else the airframe's own rule.
     pub fn preamble(&self) -> u16 {
@@ -3497,6 +3516,20 @@ impl Config {
         self.identity_entities()
             .iter()
             .any(|e| e.kind == "mc_advertise" && e.enabled)
+    }
+
+    /// Whether **any** MeshCore slot in the plan forwards frames: each MeshCore
+    /// slot resolves its own `relay` key, and one that names none inherits the
+    /// plan-wide `[mc_relay] enabled` default. This is the question the flood
+    /// gate, the unicast responder's gate, the path-hash validation and the
+    /// banner all ask — one resolver, so a slot that opts in cannot be told
+    /// "relay is off" by the table it overrides, and a table that says on cannot
+    /// forward through a slot that said no.
+    pub fn any_mc_slot_relaying(&self) -> bool {
+        self.scan_plan()
+            .iter()
+            .filter(|s| s.protocol == "meshcore")
+            .any(|s| s.mc_relays(self))
     }
 
     /// The first entity of a kind, or `None` when the file declares no such
@@ -4606,7 +4639,7 @@ impl Config {
                 let _ = proto;
             }
         }
-        if self.mc_relay.enabled && self.mc_relay.parsed_path_hash().is_none() {
+        if self.any_mc_slot_relaying() && self.mc_relay.parsed_path_hash().is_none() {
             if self.mc_relay.path_hash_is_auto() {
                 anyhow::ensure!(
                     self.mc_advert_armed(),
@@ -4618,11 +4651,11 @@ impl Config {
                 );
             } else {
                 anyhow::bail!(
-                    "[mc_relay] enabled but path_hash is unset or malformed (want \
-                     \"auto\", or hex like \"0x7D1B09\"): a forwarded MeshCore copy must \
-                     carry our flood-path hash — a copy without it reads as a fresh \
-                     zero-hop flood to every other repeater, which is exactly the storm \
-                     this section exists to avoid"
+                    "MeshCore relaying is armed (by [mc_relay] or by a slot's relay key) \
+                     but path_hash is unset or malformed (want \"auto\", or hex like \
+                     \"0x7D1B09\"): a forwarded MeshCore copy must carry our flood-path \
+                     hash — a copy without it reads as a fresh zero-hop flood to every \
+                     other repeater, which is exactly the storm this section exists to avoid"
                 );
             }
         }
@@ -5302,6 +5335,63 @@ path_hash = "0xa7c3f1"
         assert_eq!(cfg.mc_relay.parsed_path_hash(), Some([0xA7, 0xC3, 0xF1]));
         // Still off by default.
         assert!(!parse("").mc_relay.enabled);
+    }
+
+    /// The relay switch belongs to the slot (operator ask, 2026-12-20): a
+    /// MeshCore slot's `relay` overrides `[mc_relay] enabled` in both
+    /// directions, and the path-hash requirement follows what actually
+    /// relays — a file where nothing relays needs no hash even with the table
+    /// on, and a file where a slot opts in needs one even with the table off.
+    #[test]
+    fn a_slots_relay_key_decides_what_relays_and_what_needs_a_hash() {
+        // `parse` prefixes a radio and a Meshtastic primary slot, so the MeshCore
+        // slot under test is the second one in the plan.
+        let mc = "[[slots]]\nname = \"mc-a\"\nprotocol = \"meshcore\"\nfreq_hz = 910525000\nbw_khz = 62\nsf = 7\ncr = 5\n";
+        // The slot opts in while the table is off: relaying, and the hash is required.
+        // (`parse` validates, so the refused shape goes through `from_str` on the
+        // same base.)
+        let opted_in: Config = toml::from_str(&format!(
+            "{BASE}{mc}relay = true\n[mc_relay]\nenabled = false\n"
+        ))
+        .expect("parses");
+        assert!(opted_in.any_mc_slot_relaying());
+        assert!(opted_in.scan_plan()[1].mc_relays(&opted_in));
+        let err = opted_in.validate().unwrap_err();
+        assert!(err.to_string().contains("path_hash"), "{err}");
+        let with_hash = parse(&format!(
+            "{mc}relay = true\n[mc_relay]\nenabled = false\npath_hash = \"0x7D1B09\"\n"
+        ));
+        with_hash.validate().expect("a named hash validates");
+
+        // The table on, the slot opts out: nothing relays, so no hash is needed.
+        let opted_out = parse(&format!("{mc}relay = false\n[mc_relay]\nenabled = true\n"));
+        assert!(!opted_out.any_mc_slot_relaying());
+        opted_out
+            .validate()
+            .expect("nothing relays, so no hash is needed");
+
+        // Neither key: the table stays the only answer (the legacy shape).
+        let legacy = parse(&format!("{mc}\n[mc_relay]\nenabled = false\n"));
+        assert!(!legacy.any_mc_slot_relaying());
+        legacy.validate().expect("off by default");
+        let legacy_on = parse(&format!(
+            "{mc}\n[mc_relay]\nenabled = true\npath_hash = \"0x7D1B09\"\n"
+        ));
+        assert!(legacy_on.any_mc_slot_relaying());
+
+        // The view answers the resolved value and where it came from; the
+        // Meshtastic primary answers none — its forwarding is `[relay] role`'s.
+        assert_eq!(
+            legacy_on.scan_plan()[1].relay_view(&legacy_on),
+            Some((true, false)),
+            "resolved from the table"
+        );
+        assert_eq!(
+            with_hash.scan_plan()[1].relay_view(&with_hash),
+            Some((true, true)),
+            "resolved from the slot"
+        );
+        assert!(legacy_on.scan_plan()[0].relay_view(&legacy_on).is_none());
     }
 
     /// `[retry]` defaults to off, and off means off: the resolved config has
@@ -6063,16 +6153,19 @@ url = "mqtt://127.0.0.1:1883"
         assert!(cfg.mqtt.own_broker(Air::Meshtastic).is_err());
         // … but the credential shadows the whole chain: the slice named a
         // variable that is not set here and stores no password of its own, so
-        // MeshCore's resolution is the refusal — not the table's password,
-        // which belongs to the broker the table names.
-        let err = cfg
-            .mqtt
-            .resolve_password_for(Air::Meshcore)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("[mqtt.meshcore]") && err.contains("RR_MC_PW"),
-            "the refusal names the slice's keys: {err}"
+        // MeshCore's resolution is **no password** — not the table's password,
+        // which belongs to the broker the table names. The slice's chain shadowing
+        // the table's is the rule; what it resolves to when the variable is unset
+        // and no password is stored is now `None`, not a refusal (operator
+        // instruction, 2026-12-20: the password is a config field, not an env
+        // requirement).
+        assert_eq!(
+            cfg.mqtt
+                .resolve_password_for(Air::Meshcore)
+                .unwrap()
+                .as_deref(),
+            None,
+            "the slice's own chain shadows the table's, and it carries no credential"
         );
         assert_eq!(
             cfg.mqtt
@@ -6625,6 +6718,7 @@ cr = 5
             radio: None,
             duty_pct: None,
             role: None,
+            relay: None,
             identities: None,
             identity: None,
         };
@@ -6658,6 +6752,7 @@ cr = 5
             radio: None,
             duty_pct: None,
             role: None,
+            relay: None,
             identities: None,
             identity: None,
         };

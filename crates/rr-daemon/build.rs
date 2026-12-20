@@ -1,4 +1,4 @@
-//! Two jobs, both about what the binary *is*:
+//! Three jobs, all about what the binary *is*:
 //!
 //! 1. Copy the built dashboard (`ui/dist`) into `OUT_DIR/dist` so the binary can
 //!    embed it. A build with no `ui/dist` — a fresh clone, or a CI job set up for
@@ -11,6 +11,10 @@
 //!    Dockerfile passes `RR_BUILD_COMMIT`/`RR_BUILD_TAG` as build args; a
 //!    dev-host build reads them from the checkout itself. Unknown is a `null`
 //!    on the wire and a `cargo:warning` in the build log — never a guess.
+//! 3. Stamp the library identity the same way: the rustmesh family's tag and
+//!    commit, read from the workspace `Cargo.lock`'s git source line (a dev
+//!    workspace has path dependencies and stamps nothing — see
+//!    `stamp_lib_identity`).
 
 use std::env;
 use std::fs;
@@ -40,6 +44,7 @@ fn main() {
     );
 
     stamp_build_identity(&manifest);
+    stamp_lib_identity(&manifest);
 }
 
 /// Bake the commit and release tag into the binary. The env vars win so a
@@ -92,6 +97,71 @@ fn env_stamp(key: &str) -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Stamp the *library* identity (operator ask, 2026-12-20: "the version/hash
+/// of the rustmesh crate next to the rustrepeater version/hash"). The daemon
+/// consumes the rustmesh family as one git dependency of one tag, and the
+/// workspace `Cargo.lock` is the only place that pins it: a
+/// `source = "git+<url>?tag=<tag>#<sha>"` line on a `rustmesh-*` package. The
+/// published app tree carries that line (its lock resolves against the pushed
+/// tag); a dev workspace uses path dependencies, has no source line, and
+/// therefore stamps nothing — `buildinfo::libs()` answers `None` and the pages
+/// drop the clause, which is honest: those crates were built *from this tree*,
+/// not from a published commit.
+///
+/// The short hash is 7 characters, the same width as the daemon's own commit
+/// stamp, so the two read as the same kind of fact.
+fn stamp_lib_identity(manifest: &Path) {
+    let lock = manifest.join("..").join("..").join("Cargo.lock");
+    let (tag, sha) = match fs::read_to_string(&lock) {
+        Ok(text) => parse_lock_stamp(&text),
+        Err(_) => (None, None),
+    };
+    if let Some(t) = tag {
+        println!("cargo:rustc-env=RR_LIBS_TAG={t}");
+    }
+    if let Some(s) = sha {
+        println!("cargo:rustc-env=RR_LIBS_COMMIT={s}");
+    }
+    // The lock moves when the pinned library tag moves — the exact event this
+    // stamp exists to record — so it is a watched input.
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+}
+
+/// The first `rustmesh-*` package's git stamp in a `Cargo.lock`:
+/// `(tag, short sha)`. All eight library entries share one source, so the
+/// first is the family's.
+fn parse_lock_stamp(text: &str) -> (Option<String>, Option<String>) {
+    for block in text.split("\n[[package]]") {
+        let name = block
+            .lines()
+            .find(|l| l.starts_with("name = "))
+            .and_then(|l| l.split('"').nth(1).map(str::to_string));
+        let rustmesh = name
+            .as_deref()
+            .is_some_and(|n| n == "rustmesh" || n.starts_with("rustmesh-"));
+        if !rustmesh {
+            continue;
+        }
+        let source = block
+            .lines()
+            .find(|l| l.starts_with("source = "))
+            .and_then(|l| l.split('"').nth(1).map(str::to_string));
+        if let Some(src) = source {
+            // `git+<url>?tag=<tag>#<sha>` — both halves optional in principle,
+            // both present for the dependency this project publishes.
+            let sha = src
+                .rsplit_once('#')
+                .map(|(_, s)| s.chars().take(7).collect::<String>());
+            let tag = src
+                .split_once("tag=")
+                .and_then(|(_, rest)| rest.split(['#', '&', '/']).next())
+                .map(str::to_string);
+            return (tag, sha);
+        }
+    }
+    (None, None)
 }
 
 /// One `git` query against `dir`, or nothing: a missing git, a missing repo and

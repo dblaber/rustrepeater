@@ -3200,6 +3200,58 @@ arriving inside one poll cycle overwrite each other (the test helper
 `mac_then_decrypt` returns firmware's **zero-padded** tail, so a test asserting
 an exact decrypted length asserts the padding too.
 
+**MeshCore relay is a slot property, the MQTT credential chain never refuses, and
+the library's identity rides the build line (2026-12-20, operator round: "turning
+on meshcore relay should be at slot level, not config level" / "get rid of this env
+requirement for mqtt password! It should come from defined config").** Three facts,
+each amending or extending one above.
+- **`Slot.relay` is the thirteenth-plus-one slot key** (`Option<bool>`; unset
+  inherits `[mc_relay] enabled`, `Some` overrides it for that slot). 
+  `Config::any_mc_slot_relaying()` is the **one resolver**, and the engine gate,
+  the `path_hash` requirement in `validate`, and the startup banner all ask it —
+  the same shape as `Slot::role`: a `relay` on a Meshtastic slot stays in the file
+  with a startup WARN rather than being silently erased. `/api/config/slots`
+  carries it in the draft and the write (`None` omits the key = inheritance) and
+  the views answer the **resolved** value plus `relay_source` (`"slot"` /
+  `"mc_relay"`), so a page cannot present the table's value as the slot's.
+  `POST /api/config/mc_relay` is kept for API compatibility but the dashboard's
+  `McRelayToggle` is deleted: /config's relay row is a read-only resolved view
+  pointing at /slots, and /slots carries a per-MeshCore-slot select whose default
+  option names the table's value. The outage this fixed was configuration (the
+  deployed file's `[mc_relay] enabled = false`), but the operator's ask stands:
+  the switch belongs where the slot is edited.
+- **The MQTT credential chain never refuses** (operator instruction): 
+  `resolve_chain` is env-if-set-and-non-empty → stored `password` → `None`, and 
+  both startup bails (unset variable with nothing stored; empty-string variable) 
+  and the write-path `400` in `mqtt_api::plan_air` are gone. `password_env` stays 
+  as an optional override, the dead-name removal behind a fresh password stays, 
+  and a session with no credential simply connects anonymously — a broker that 
+  requires one says so on that airframe's bus row, which is where the operator 
+  looks. This amends fact 42's "a `password_env` naming an unset variable 
+  disables the publisher": it now resolves to no password, never to a refusal. 
+  The seed's interlock line is commented out. `tools/mqtt-smoke/run.sh`'s 
+  refused-start phase now grades the anonymous connect, and two harness bugs 
+  surfaced on the way: the long-running `mosquitto_sub` needed `stdbuf -oL` (a 
+  redirected stdout is fully buffered, and a subscriber killed at script exit 
+  loses its tail), and the check needed **its own subscriber** — the main 
+  `$root/#` one is killed after its own phase, long before this phase runs.
+- **The library identity rides the build line.** `build.rs` parses the workspace 
+  `Cargo.lock`'s git-source line (`?tag=…#sha`) of the first `rustmesh-*` package 
+  and stamps it next to the daemon's own commit; a dev workspace (path deps) has 
+  no such line and answers `libs: null`. It is served on `/api/status`, the JSON 
+  index and both WS `hello` frames, and `format.ts::buildLine` appends it — the 
+  sidebar's version line now names both trees the binary is built from.
+- **The packet viewer's Interpretation block stacks.** A field whose value is a 
+  nested list sat in the two-column grid's 66% value column, so a short key 
+  (`address`, `structure`) left a wide gap and double-indented the contents — 
+  the operator's "pushed to the right". Block fields now stack full-width with a 
+  left rule keeping the parent→child order. The phone-width widening was 
+  `.sfrom`'s `nowrap` (a 370 px origin string at a 390 px viewport widened the 
+  layout viewport, so the *fixed* gate and tab bar grew to 420 px and the 
+  focused close button scrolled the card off-screen); both it and `.srow-signal` 
+  wrap now. Graded by CDP measurement at 320/390/1440: `scrollW == vw`, no 
+  offenders, dialog and feed-only.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is

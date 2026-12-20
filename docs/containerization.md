@@ -773,11 +773,12 @@ deliberately not what you might expect:
   topic roots and default client ids are shared by every deployment that ships
   them — two deployments connecting under one identifier disconnect each other
   in a loop (MQTT-3.1.4-2). The bus goes on when the broker, the credential and
-  the per-host names are yours to choose. The password interlock is still there
-  for when it does: `password_env` names a variable, and a run with neither that
-  variable nor a stored `[mqtt] password` refuses to publish and prints why
-  rather than connecting anonymously — see [Secrets](#secrets-honestly) and
-  `docs/mqtt.md`.
+  the per-host names are yours to choose. The password is a config field: set it
+  on the config screen (it lands in the protocol's own table at `0600`), or name
+  a variable with `password_env` as an optional override. The chain never
+  refuses — with neither, the session connects anonymously and a broker that
+  needs a credential says so on the `mqtt` status block; see
+  [Secrets](#secrets-honestly) and `docs/mqtt.md`.
 
 ### 4. Resolve the node, and start
 

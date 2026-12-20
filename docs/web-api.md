@@ -530,10 +530,13 @@ port.
 
 A run that never started a publisher gets a sentence, not a blank: `mqtt::start`
 answers `configured: false` with the reason it is off, and `configured: true` with
-`last_error` when the file asked for a bus and was refused before a socket opened (a
-URL this build will not open, or a credential missing from both the environment and
-the file — a named `password_env` falls back to a stored `[mqtt] password`, so it is
-only a refusal when neither is there).
+`last_error` when the file asked for a bus and the session was refused before a
+socket opened (a URL this build will not open). The credential is **not** one of
+those refusals any more (operator instruction, 2026-12-20): a named `password_env`
+falls through to a stored `[mqtt] password` when the variable is unset, and with
+neither the session carries no password and connects anonymously — a broker that
+requires a credential says so on that row's `last_error` like any other connect
+failure.
 `{connected: false}` with no `note` would be readable as "connected, zero rows",
 which is the opposite of the truth. A refused start still names the **broker, client
 id and topic root the file asked for**, derived through the same three calls
@@ -570,8 +573,10 @@ to explain), broker down (`configured: true`, `connected: false`, `last_error`
 naming the refusal, `note: "disconnected — retrying in 8 s"` with the countdown
 moving), the broker up again (`connected: true` **and** the earlier `last_error`
 still there), no `[mqtt]` table at all (`configured: false` with the sentence
-naming the key), and a start refused before a socket opened (`configured: true`,
-the unset variable named, the file's broker named, no uptime). A plan with no slot
+naming the key), and an unset `password_env` with no stored password
+(`configured: true`, `connected: true` — the session carries no credential and
+connects anonymously to the auth-free smoke broker, and its rows land on the
+bus). A plan with no slot
 of one airframe gets that session's row as `configured: false` with the sentence
 *the plan has no \<airframe\> slot, so this airframe publishes nothing* — a session
 is only spawned for an air the plan actually scans. `tools/mqtt-smoke/run.sh`
@@ -1525,13 +1530,15 @@ name in the same write, through the one write path, and says nothing: the card's
 own state line and the file are the receipt. A body that sets or removes the name
 itself is left to the operator: naming an unset variable behind a stored password
 proceeds (the run falls back to the stored password and says so at startup), and
-with nothing stored it is a `400` that names both fixes. When the variable **is**
-set, the name stays. The same two rules apply **per slice**: a
+with nothing stored the name is **written, not refused** (operator instruction,
+2026-12-20: the password is a config field, not an env requirement) — the session
+simply carries no credential until one is stored or the variable appears. When the
+variable **is** set, the name stays. The same two rules apply **per slice**: a
 `{"meshcore":{"password": …}}` write removes a dead `[mqtt.meshcore]
 password_env` in the same write, and a slice `password_env` naming an unset
-variable with no slice password stored is a `400` naming `[mqtt.meshcore]`'s keys
-— because a dead name behind a new password is the same dead button whichever
-broker it pointed at.
+variable with no slice password stored writes the name and resolves to no
+credential — because a dead name behind a new password is the same dead button
+whichever broker it pointed at.
 
 **Everything the file does not state stays unstated.** The rewrite touches only
 keys the request carries, so posting back what `GET /api/config/effective` answered
@@ -1552,7 +1559,11 @@ because a mistake here costs an operator the bus with no explanation:
 | `encryption` or `gateway_id` inside `"meshcore"` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | empty / `+` / `#` / `$`-prefixed `topic_root` | those are not topic levels — one of them is a wildcard, one is reserved for the broker |
 | a `gateway_id` that is not a node number | it is the last level of every uplink topic; a typo silently drops every frame into a topic nobody subscribes to |
-| a `password_env` — the table's or a protocol's — naming a variable that is not in this daemon's environment, with no password stored in that chain | the publisher refuses at startup rather than connecting anonymously; the `400` names both fixes and the chain's keys — export the variable, or set the broker password on the config screen |
+
+An unset `password_env` is deliberately **not** on that list: the credential chain
+never refuses (operator instruction, 2026-12-20) — it falls through to the stored
+password and then to no credential, and a broker that requires one says so on the
+bus row.
 
 **`[web] key_edits` does not gate this route** (operator decision 2026-12-20): a
 broker password is written by whoever the API's credential admits, from loopback

@@ -11,6 +11,9 @@
 //!   (`git describe --tags --exact-match`): a build of an untagged commit
 //!   answers `None` here whatever [`VERSION`] says, because a package version
 //!   is a declaration and a tag is a release someone cut.
+//! - [`libs()`] is the *library* stamp: the published rustmesh tree the binary
+//!   links, from the `Cargo.lock`'s git source line. `None` in a dev workspace,
+//!   whose path dependencies were built from this tree.
 //!
 //! The precedence (env, then git, then unknown) lives in `build.rs`; this
 //! module is only where the baked values are read, and the one place every
@@ -41,6 +44,37 @@ pub fn tag() -> Option<&'static str> {
     stamped(option_env!("RR_BUILD_TAG"))
 }
 
+/// Which published rustmesh tree this binary links: the tag of the git
+/// dependency `Cargo.lock` pinned, and that tag's commit. `None` when neither
+/// was stamped — a dev workspace builds the family from path dependencies, so
+/// there is no published commit to name and the pages drop the clause rather
+/// than inventing one.
+pub fn libs() -> Option<Libs> {
+    let tag = stamped(option_env!("RR_LIBS_TAG"));
+    let commit = stamped(option_env!("RR_LIBS_COMMIT"));
+    (tag.is_some() || commit.is_some()).then_some(Libs { tag, commit })
+}
+
+/// The library stamp's shape, as every surface serves it.
+pub struct Libs {
+    /// The dependency's tag, e.g. `v0.1.0`; `None` when the lock pinned a
+    /// branch or a bare commit.
+    pub tag: Option<&'static str>,
+    /// The pinned commit, 7 characters like the daemon's own stamp.
+    pub commit: Option<&'static str>,
+}
+
+/// The `libs` value every build-fact surface serves: an object naming the
+/// rustmesh family and its stamp, or `null` when this binary links no published
+/// tree (a dev workspace). Same contract as `commit`/`tag` above — `null` is
+/// unknown, never "no library".
+pub fn libs_view() -> serde_json::Value {
+    match libs() {
+        Some(l) => serde_json::json!({"name": "rustmesh", "tag": l.tag, "commit": l.commit}),
+        None => serde_json::Value::Null,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,7 +94,12 @@ mod tests {
     /// saw); this pins the read side of that contract.
     #[test]
     fn the_build_facts_are_a_string_or_null_and_never_empty() {
-        for v in [commit(), tag()] {
+        let mut facts: Vec<Option<&str>> = vec![commit(), tag()];
+        if let Some(l) = libs() {
+            facts.push(l.tag);
+            facts.push(l.commit);
+        }
+        for v in facts {
             assert!(v.is_none_or(|s| !s.trim().is_empty()), "{v:?}");
         }
     }

@@ -1668,7 +1668,7 @@ pub fn relay_run_view(
             .enumerate()
             .map(|(i, s)| {
                 format!(
-                    "{}@{} SF{}/{}k sw={:#05X} {}/{}ms duty{}%{}",
+                    "{}@{} SF{}/{}k sw={:#05X} {}/{}ms duty{}%{}{}",
                     s.name,
                     s.freq_hz,
                     s.sf,
@@ -1684,6 +1684,22 @@ pub fn relay_run_view(
                         Some((r, true)) => format!(" role={r} (slot)"),
                         Some((_, false)) => String::new(),
                         None => String::new(),
+                    },
+                    // A MeshCore slot with its own relay switch says so here:
+                    // the scan line is where the plan is read, and a slot that
+                    // overrides `[mc_relay]` is the one place the override is
+                    // visible without opening the file.
+                    if s.protocol == "meshcore" && s.relay.is_some() {
+                        format!(
+                            " mc-relay={}",
+                            if s.relay.unwrap_or(false) {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        )
+                    } else {
+                        String::new()
                     }
                 )
             })
@@ -1721,7 +1737,21 @@ pub fn relay_run_view(
             mc.name, mc.role
         );
     }
-    if cfg.mc_relay.enabled {
+    // The mirror of the warning above: a `relay` on a Meshtastic slot does
+    // nothing either — Meshtastic forwarding is `[relay] role`'s business
+    // (`client_mute` is how a Meshtastic slot is muted). The key stays in the
+    // file and the log says so, because the operator wrote it expecting an effect.
+    if let Some(mt) = plan
+        .iter()
+        .find(|s| s.protocol != "meshcore" && s.relay.is_some())
+    {
+        eprintln!(
+            "WARN: slot {} is Meshtastic and carries relay = {:?}: Meshtastic forwarding is \
+             governed by [relay] role (client_mute mutes a slot), so the key does nothing here",
+            mt.name, mt.relay
+        );
+    }
+    if cfg.any_mc_slot_relaying() {
         let targets: usize = (0..plan.len()).map(|i| cfg.mc_egress_slots(i).len()).sum();
         let hash = match run.own_path_hash {
             Some(h) if cfg.mc_relay.path_hash_is_auto() => {
@@ -1745,14 +1775,22 @@ pub fn relay_run_view(
                 ""
             }
         );
-    } else {
+    } else if plan.iter().any(|s| s.protocol == "meshcore") {
         // The disabled case has to say as much, in the same words at the same
         // place: a bench whose MeshCore traffic is decoded but never repeated is
         // indistinguishable from a dead radio unless the log states which of the
         // two it is. Silence here is what made "MeshCore stopped working"
-        // unanswerable from the log alone.
+        // unanswerable from the log alone. With per-slot switches "off" has two
+        // answers, and the line says which one this run is in.
+        let why = if cfg.mc_relay.enabled {
+            "every MeshCore slot sets relay = false"
+        } else {
+            "[mc_relay] enabled = false and no MeshCore slot sets relay = true"
+        };
+        println!("mc relay off ({why}): MeshCore frames are heard and decoded, never repeated");
+    } else {
         println!(
-            "mc relay disabled ([mc_relay] enabled = false): MeshCore frames are heard and \
+            "mc relay off ([mc_relay] enabled = false): MeshCore frames are heard and \
              decoded, never repeated"
         );
     }
@@ -6713,7 +6751,11 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
             note_frame_cursor(run, &mc_id(key), seq, None, mc_pos);
         }
     }
-    if monitor || !cfg.mc_relay.enabled {
+    // The gate is the slot that heard the frame, not the table: a MeshCore slot
+    // may carry its own `relay` key and override `[mc_relay] enabled` either
+    // way, so "will this frame be repeated" is asked of the air it arrived on
+    // (operator ask, 2026-12-20 — the relay switch belongs to the slot).
+    if monitor || !cfg.scan_plan()[slot].mc_relays(cfg) {
         return;
     }
     // A unicast request addressed to us is answered on either route, and the
@@ -8967,6 +9009,119 @@ path = "{state_s}"
             .expect("the scan loop ran cleanly to the stop request");
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&state);
+    }
+
+    /// The relay switch belongs to the slot, not the table (operator ask,
+    /// 2026-12-20): a MeshCore slot's `relay` key overrides `[mc_relay]
+    /// enabled` in **both** directions. Run A opts in while the table is off
+    /// and the copy leaves stamped; run B opts out while the table is on and
+    /// the frame is heard (the board proves it was not deaf) and never
+    /// repeated. Both runs name an explicit `path_hash`, so neither waits on
+    /// an identity the other half of the pair does not arm.
+    #[test]
+    fn a_slots_relay_key_overrides_the_table_in_both_directions() {
+        for (tag, table_enabled, slot_relay, expect_copy) in [
+            ("rr-slot-relay-on", false, true, true),
+            ("rr-slot-relay-off", true, false, false),
+        ] {
+            let state = std::env::temp_dir().join(format!("{tag}.json"));
+            let state_s = state.to_string_lossy().into_owned();
+            let _ = std::fs::remove_file(&state);
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+[device]
+name = "sim-slot-relay"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+relay = {slot_relay}
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = {table_enabled}
+same_slot = true
+path_hash = "0x7D1B09"
+
+[state]
+path = "{state_s}"
+"#
+            ))
+            .expect("parses");
+            cfg.validate()
+                .expect("a named path_hash validates either way");
+            assert_eq!(
+                cfg.any_mc_slot_relaying(),
+                slot_relay,
+                "the resolver follows the slot's key, not the table"
+            );
+
+            let air = rustmesh_sim::medium(tag);
+            let stop = Stop::default();
+            let run = {
+                let stop = stop.clone();
+                thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+            };
+            assert!(
+                until(&mut || air.is_rx(0)),
+                "the simulated board never settled into RX"
+            );
+            let secret: Vec<u8> = (0..16u8).collect();
+            let payload =
+                rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "slot relay", 0);
+            let frame =
+                rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
+            assert!(air.inject_as(0, &frame, MC_AIRFRAME), "node 0 is not open");
+
+            if expect_copy {
+                assert!(
+                    until(|| !grp_copies(&air, 0).is_empty()),
+                    "the slot opted in but no copy went out (aired {})",
+                    air.aired(0).len()
+                );
+                let got = grp_copies(&air, 0);
+                assert_eq!(got.len(), 1, "exactly one copy, not a burst");
+                let out = rustmesh_meshcore::Frame::parse(&got[0]).expect("the copy parses");
+                // The configured hash is three bytes, but the air's mesh uses
+                // one-byte stamps (fact 20): the copy carries the leading byte.
+                assert_eq!(
+                    out.path,
+                    &[0x7d],
+                    "the stamp is the named path hash's leading byte"
+                );
+            } else {
+                // Heard, then nothing: the hear proves the gate and not the air.
+                assert!(
+                    until(&mut || air.rx_count(0) >= 1),
+                    "the board never heard the injected frame"
+                );
+                thread::sleep(Duration::from_millis(300));
+                assert!(
+                    grp_copies(&air, 0).is_empty(),
+                    "the slot opted out but a copy went out anyway"
+                );
+            }
+
+            stop.request();
+            run.join()
+                .expect("the scan loop")
+                .expect("the scan loop ran cleanly to the stop request");
+            let _ = std::fs::remove_file(&state);
+        }
     }
 
     /// A scheduled broadcast has to move the identity the API answers, not just

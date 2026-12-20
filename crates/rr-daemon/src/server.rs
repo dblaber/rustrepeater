@@ -3504,6 +3504,7 @@ pub fn dispatch(shared: &Shared, req: Value) -> Value {
                     // so here instead of guessing (see `buildinfo`).
                     "commit": crate::buildinfo::commit(),
                     "tag": crate::buildinfo::tag(),
+                    "libs": crate::buildinfo::libs_view(),
                     // The clock every countdown on a page is measured against. The
                     // daemon's `next_epoch` values are Unix seconds and a browser's
                     // clock is not guaranteed to agree with this host's, so a

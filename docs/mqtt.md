@@ -118,23 +118,27 @@ still leaves `/api/status`'s `mqtt` rows (both of them) naming the broker, clien
 id and topic root the file asked for, because a row that says "this run wants a
 bus" next to an empty broker reads as "no broker was configured" to anyone
 looking for the key to fix (`docs/web-api.md`). A malformed `url` — the table's
-or an airframe's — stops the run at config load, in `Config::validate`; the
+or an airframe's — stops the run at config load, in `Config::validate`. The
 password is resolved by `mqtt::start`, on the calling thread and before the
-thread exists, **per airframe**. A `password_env` whose variable is **not set**
-falls back to the chain's stored `password` and prints
+thread exists, **per airframe**, and the credential chain **never refuses**
+(operator instruction, 2026-12-20: the password is a config field, not an env
+requirement). A `password_env` whose variable is **not set** (or is set to the
+empty string) falls through to the chain's stored `password`, and that says so
+once on stderr:
 
 ```
 mqtt[meshtastic]: password_env "RR_MQTT_PASSWORD" is not in the environment — using the file's stored [mqtt] password; export RR_MQTT_PASSWORD to switch back
 ```
 
-— and with neither, `mqtt::start` refuses **that airframe's** session, naming
-both fixes on that airframe's bus row and on stderr, while the other session
-still starts: one protocol's credential is not the other's silence. Either way
-it is a message the operator sees, not a publisher that silently never
-connects. A run with `[mqtt] enabled = false` prints nothing at all.
+— and with neither, the session simply **carries no password**: the run starts
+and connects anonymously, and a broker that requires a credential says so on
+that airframe's bus row (`last_error`) while the other session is unaffected. A
+missing credential is therefore the broker's refusal, not the daemon's — it
+surfaces where the operator looks for it. A run with `[mqtt] enabled = false`
+prints nothing at all.
 
-`Config::validate` refuses, rather than repairing (the one row below that is
-`mqtt::start`'s says so):
+`Config::validate` refuses, rather than repairing (the two rows below that are
+`mqtt::start`'s say so):
 
 | config | refusal, and why |
 | --- | --- |
@@ -145,7 +149,7 @@ connects. A run with `[mqtt] enabled = false` prints nothing at all.
 | `qos = 2` | the codec *decodes* QoS 2 and nothing here implements the four-way handshake. Publishing at 1 while reporting 2 would put a weaker guarantee on the bus than the one configured. Same refusal for a protocol's own `qos` |
 | `topic_root` empty, containing `+`/`#`, starting with `$`, or containing whitespace | a *published* topic may not contain a wildcard (those are subscription filters — the broker drops the message rather than the config), and `$SYS/…` is the broker's own namespace |
 | `status_interval_s = 0` | that topic is retained, so it has to be refreshed on a timer. `metrics_interval_s = 0` is fine: that one is not retained |
-| `password_env` naming an unset variable | the run **falls back to a stored `password`** and says so once (the line above); with none stored, `mqtt::start` refuses at startup naming both fixes — export the variable, or set the broker password on the config screen. A variable set to the **empty** string is refused outright: it exists and says nothing, which is its own mistake, not a licence to fall back. Never a silent downgrade to an anonymous connect — that failure would look like a wrong password, the last thing to suspect. All of it `mqtt::start`'s business, not `validate`'s: `validate` runs on every candidate the API is handed, and a posted candidate is not this process's environment, so judging a variable name against it would refuse a file that is fine on the machine that boots it. `POST /api/config/mqtt` does not leave the two keys in the fallback combination either: a password written behind a variable that is not in the environment removes the name in the same write (`docs/web-api.md`) |
+| `password_env` naming an unset variable | the run **falls through to a stored `password`** and says so once (the line above); with none stored, the session simply carries no credential — it starts and connects anonymously, and a broker that requires one says so on that airframe's bus row. The env name is an optional override, not a requirement (operator instruction, 2026-12-20): a variable set to the **empty** string falls through the same way. The chain never refuses. `POST /api/config/mqtt` still removes a dead name in the same write as a new password — a name pointing at nothing beside a fresh credential is a stale chain whichever broker it pointed at (`docs/web-api.md`) |
 | a top-level `topic_root`, `client_id`, `encryption`, `gateway_id` or `format` | the bus is per airframe: those keys live in `[mqtt.meshtastic]` / `[mqtt.meshcore]` now. `deny_unknown_fields` refuses them at load rather than silently ignoring a key an operator just moved |
 | `encryption` or `gateway_id` under `[mqtt.meshcore]` | the JSON rows have no firmware contract: no encryption switch, and no `2/e/` topic for a gateway id to hang on |
 | `gateway_id` that is not a node number | it is the last level of every `2/e/` topic and the `gateway_id` a client reads as a node, so it has to be a node number: `!aabbccdd`, `0xaabbccdd`, `aabbccdd` or `42`. `!notanode` would list a node no client can resolve |
@@ -209,10 +213,12 @@ mqtt[meshcore]: password_env "RR_MQTT_MC_PASSWORD" is not in the environment —
 
 `POST /api/config/mqtt` writes the per-protocol keys
 (`"meshcore": {"url": …, "password": …, "qos": 1, "metrics_interval_s": 0}`),
-gates a slice `password` by `[web] key_edits` exactly like the table's, removes a
-dead slice `password_env` in the same write as the password that outranks it, and
-refuses a slice `password_env` naming an unset variable when the slice stores no
-password. **The top level of the body keeps `enabled` and `plaintext`** and
+gates a slice `password` by `[web] key_edits` exactly like the table's, and
+removes a dead slice `password_env` in the same write as the password that
+outranks it. A slice `password_env` naming an unset variable is **written, not
+refused** (operator instruction, 2026-12-20): the slice simply carries no
+credential until a password is stored or the variable is exported. **The top
+level of the body keeps `enabled` and `plaintext`** and
 refuses the eight moved keys by name, naming the object each one lives in — the
 file still honours them as inherited defaults, so the route is the only place
 that rule can be taught. The dashboard follows the same shape: one card per
@@ -746,7 +752,7 @@ from a broker:
 | `the_offline_status_says_only_what_is_true_about_a_dead_process` | the will and the clean goodbye differ only in `reason` and `note`, and carry no frozen counter |
 | `an_identity_side_on_the_bus_never_names_a_file` / `a_disabled_side_is_null_not_a_blank_row` | no key path on the bus, and an unconfigured side is `null` |
 | `a_shared_bus_names_everything_per_radio` | `<root>/<radio>` and a distinct client id per radio |
-| `tls_is_refused_rather_than_downgraded`, `the_url_forms_the_publisher_accepts`, `credentials_in_the_url_are_refused_not_stripped`, `a_named_password_env_that_is_unset_is_an_error`, `an_off_publisher_has_no_business_connecting` | the `[mqtt]` refusals, including that a disabled publisher never spawns |
+| `tls_is_refused_rather_than_downgraded`, `the_url_forms_the_publisher_accepts`, `credentials_in_the_url_are_refused_not_stripped`, `a_named_password_env_that_is_unset_resolves_to_no_password`, `an_off_publisher_has_no_business_connecting` | the `[mqtt]` behaviour, including that a disabled publisher never spawns and that an unset `password_env` carries no credential rather than refusing |
 | `the_environment_outranks_the_stored_password`, `a_stored_password_is_the_fallback_when_the_named_variable_is_unset`, `a_stored_password_resolves_without_an_env_name` | the credential precedence: the variable wins when set, a stored password is the fallback when it is not, and with neither the refusal names both fixes |
 | `mqtt_proto`'s suite | every byte the codec writes, the remaining-length varint both ways, and the reserved-bit and length checks on the way in |
 

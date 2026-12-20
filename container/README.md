@@ -152,18 +152,20 @@ echo "RR_RADIO_NODE=$(container/radio-node.sh --show | awk '/^node/{print $2}')"
 
 ## 4. The MQTT password, if this run should publish
 
-The seed carries no credential but names one place to look: `[mqtt] password_env =
-"RR_MQTT_PASSWORD"`. Export it and the publisher connects — the variable wins while
-it is set. Set the broker password on the config screen instead and it writes
-`[mqtt] password` into `config/config.toml` at `0600`, never served back, and that
-write removes a variable name this host never exported (a dead name would outrank
-it). With neither, the publisher refuses rather than connecting anonymously, the run
-keeps scanning, and `GET /api/status`'s `mqtt` block says `configured: true,
-connected: false` with the reason. Unset is not the same thing as an empty string
-(that is an empty password, and the broker refuses it):
+The broker password lives in the config file: set it on the config screen and it
+writes `[mqtt] password` into `config/config.toml` at `0600`, never served back,
+and that write removes a `password_env` name this host never exported (a dead
+name would otherwise sit in the chain beside the fresh credential). `password_env`
+remains as an optional override — uncomment it in the seed, export the variable,
+and it wins while it is set and non-empty. The chain **never refuses** (operator
+instruction, 2026-12-20): with no stored password and no variable, the session
+simply connects anonymously, the run keeps scanning, and a broker that requires a
+credential says so on `GET /api/status`'s `mqtt` block (`connected: false` with
+the broker's own refusal as `last_error`) — the credential's absence surfaces
+where you look for it, not as a daemon that will not boot.
 
 ```sh
-printf 'RR_MQTT_PASSWORD=%s\n' "$BROKER_PASSWORD" >> .env    # to publish
+printf 'RR_MQTT_PASSWORD=%s\n' "$BROKER_PASSWORD" >> .env    # optional override
 docker compose --profile radio exec rustrepeater \
   sh -c 'test -n "${RR_MQTT_PASSWORD+set}" && echo "set" || echo "unset"'
 ```
