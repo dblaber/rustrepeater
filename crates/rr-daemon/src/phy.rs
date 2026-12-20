@@ -250,10 +250,191 @@ impl PhyFailureView {
     }
 }
 
+/// One header source's tally across the retained ring — the "which node
+/// fails most" answer, served from the same honest bytes as the rows.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PhySourceTally {
+    /// The header's `from`, uppercase hex — an unverified read of
+    /// possibly damaged bytes, never a verified identity.
+    pub from: String,
+    pub count: usize,
+    pub crc: usize,
+    pub header: usize,
+    /// The newest ring seq carrying this source: the ordering tie-break,
+    /// and the answer to "when was it last seen".
+    pub last_seq: u64,
+    /// Whether the address matches a row in the current neighbour table.
+    pub known: bool,
+    /// An announced name is a claim, not a verified identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Tally the retained failures by header `from`, most-failed first with
+/// recency breaking ties. Rows with no readable sender — MeshCore frames
+/// carry no sender at all, and a short damaged header or a failed FIFO
+/// read leaves nothing to read — are never attributed to a source; the
+/// returned count says how many were skipped, so a tally can never
+/// silently pass itself off for the whole picture.
+pub fn top_sources(
+    rows: &[PhyFailure],
+    neighbours: &[NodeRow],
+    limit: usize,
+) -> (Vec<PhySourceTally>, usize) {
+    let mut tally: Vec<PhySourceTally> = Vec::new();
+    let mut unsourced = 0usize;
+    for e in rows {
+        let Some(from) = e.from.as_deref() else {
+            unsourced += 1;
+            continue;
+        };
+        let idx = match tally.iter().position(|t| t.from.eq_ignore_ascii_case(from)) {
+            Some(i) => i,
+            None => {
+                tally.push(PhySourceTally {
+                    from: from.to_uppercase(),
+                    ..Default::default()
+                });
+                tally.len() - 1
+            }
+        };
+        let t = &mut tally[idx];
+        t.count += 1;
+        if e.kind == "header" {
+            t.header += 1;
+        } else {
+            t.crc += 1;
+        }
+        t.last_seq = t.last_seq.max(e.seq);
+    }
+    // Resolve names once per tally row, not once per failure row.
+    for t in &mut tally {
+        if let Some(row) = neighbours.iter().find(|row| {
+            row.base.proto == "meshtastic" && row.base.node().eq_ignore_ascii_case(&t.from)
+        }) {
+            t.known = true;
+            t.name = row
+                .base
+                .name
+                .clone()
+                .or_else(|| row.extra.short_name.clone());
+        }
+    }
+    tally.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_seq.cmp(&a.last_seq)));
+    tally.truncate(limit);
+    (tally, unsourced)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::neighbours::{Neighbour, NodeExtra};
+
+    fn mt_from(from: u32, kind: &str, seq: u64) -> PhyFailure {
+        let h = rustmesh_meshtastic::RadioHeader {
+            to: rustmesh_meshtastic::BROADCAST,
+            from,
+            id: 0x1234_5678,
+            hop_limit: 5,
+            hop_start: 7,
+            channel_hash: 0x08,
+            want_ack: false,
+            via_mqtt: false,
+            next_hop: 0,
+            relay_node: 0,
+        };
+        let mut raw = h.encode().to_vec();
+        raw.extend_from_slice(&[0xaa]);
+        let mut e = PhyFailure::new(
+            "meshtastic",
+            "longfast",
+            kind,
+            if kind == "header" { 0x22 } else { 0x42 },
+            raw.len(),
+            0,
+            raw,
+            None,
+            None,
+            None,
+        );
+        e.seq = seq;
+        e
+    }
+
+    #[test]
+    fn the_tally_groups_by_sender_and_never_invents_one_for_a_senderless_failure() {
+        let raw = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_TXT_MSG, &[1, 2, 3]);
+        let mut mc = PhyFailure::new(
+            "meshcore",
+            "meshcore-us",
+            "crc",
+            0x42,
+            raw.len(),
+            0,
+            raw,
+            None,
+            None,
+            None,
+        );
+        mc.seq = 5;
+        let mut short = PhyFailure::new(
+            "meshtastic",
+            "longfast",
+            "crc",
+            0x42,
+            3,
+            0,
+            vec![1, 2, 3],
+            None,
+            None,
+            None,
+        );
+        short.seq = 6;
+        let rows = vec![
+            mt_from(0xDEAD_BEEF, "crc", 1),
+            mt_from(0xDEAD_BEEF, "crc", 2),
+            mt_from(0xDEAD_BEEF, "header", 3),
+            mt_from(0xBEEF_DEAD, "crc", 4),
+            mc,
+            short,
+        ];
+        let (tally, unsourced) = top_sources(&rows, &[], 8);
+        assert_eq!(unsourced, 2);
+        assert_eq!(tally.len(), 2);
+        assert_eq!(tally[0].from, "DEADBEEF");
+        assert_eq!(tally[0].count, 3);
+        assert_eq!(tally[0].crc, 2);
+        assert_eq!(tally[0].header, 1);
+        assert_eq!(tally[0].last_seq, 3);
+        assert_eq!(tally[1].from, "BEEFDEAD");
+        assert_eq!(tally[1].count, 1);
+    }
+
+    #[test]
+    fn the_tally_breaks_ties_by_recency_and_names_known_sources_as_claims() {
+        let rows = vec![
+            mt_from(0x1111_1111, "crc", 10),
+            mt_from(0x2222_2222, "crc", 20),
+        ];
+        let (tally, _) = top_sources(&rows, &[], 8);
+        assert_eq!(tally[0].from, "22222222");
+        assert_eq!(tally[1].from, "11111111");
+
+        let row = NodeRow::new(
+            Neighbour {
+                id: "mt:11111111".into(),
+                proto: "meshtastic".into(),
+                name: Some("announced".into()),
+                ..Neighbour::default()
+            },
+            NodeExtra::default(),
+        );
+        let (tally, _) = top_sources(&rows, &[row], 8);
+        let known = tally.iter().find(|t| t.from == "11111111").unwrap();
+        assert!(known.known);
+        assert_eq!(known.name.as_deref(), Some("announced"));
+        assert!(!tally.iter().find(|t| t.from == "22222222").unwrap().known);
+    }
 
     fn mt_frame() -> Vec<u8> {
         let h = rustmesh_meshtastic::RadioHeader {

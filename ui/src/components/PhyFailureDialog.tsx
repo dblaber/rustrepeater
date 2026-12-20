@@ -147,6 +147,10 @@ export function PhyFailureDialog({ open, onClose }: Props) {
           </button>
         </div>
 
+        {data && ((data.sources?.length ?? 0) > 0 || (data.unsourced ?? 0) > 0) ? (
+          <SourceTally data={data} kind={kind} />
+        ) : null}
+
         {problem ? (
           <div className="notice warn">
             <AlertTriangle size={15} />
@@ -200,6 +204,48 @@ export function PhyFailureDialog({ open, onClose }: Props) {
 
       </div>
     </div>
+  );
+}
+
+/** The ring-wide tally the daemon answers in `sources`: which header
+ * addresses fail most, under the same claim rules as the rows. The kind
+ * filter scopes it server-side, so the breakdown shows only for "All". */
+function SourceTally({ data, kind }: { data: PhyFailuresData; kind: Kind }) {
+  const sources = data.sources ?? [];
+  const unsourced = data.unsourced ?? 0;
+  return (
+    <section className="phy-sources" aria-label="Most failed sources">
+      <div className="phy-sources-head">
+        <b>Most failed sources</b>
+        <span className="n">retained ring · unverified header reads</span>
+      </div>
+      {sources.length > 0 ? (
+        <ul className="phy-sources-list">
+          {sources.slice(0, 5).map((s) => (
+            <li key={s.from}>
+              <span className="phy-src-who">
+                <span className="mono">{s.from}</span>
+                {s.name ? <span> · {s.name}</span> : null}
+                {s.known ? <span className="n"> · known neighbour</span> : null}
+              </span>
+              <span className="phy-src-count mono">
+                {s.count}
+                {kind === "all" ? (
+                  <span className="n">
+                    {" "}
+                    ({s.crc} CRC · {s.header} header)
+                  </span>
+                ) : null}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {unsourced > 0 ? (
+        <p className="n">{unsourced} of the retained failures carry no readable sender.</p>
+      ) : null}
+      {data.sources_note ? <p className="n phy-sources-note">{data.sources_note}</p> : null}
+    </section>
   );
 }
 

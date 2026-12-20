@@ -13,6 +13,60 @@
   flex-wrap: wrap;
 }
 
+/* The ring-wide source tally. A quiet well block above the list: it is a
+   summary of the rows below, not a control, and the daemon's caveat line
+   travels with it so the panel never states a tally without its rule. */
+.phy-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--well);
+}
+
+.phy-sources-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.phy-sources-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.phy-sources-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.phy-src-who {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.phy-src-count {
+  flex: none;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.phy-sources .n,
+.phy-sources p {
+  margin: 0;
+}
+
 .phy-layout {
   display: grid;
   grid-template-columns: minmax(240px, 0.85fr) minmax(0, 1.15fr);

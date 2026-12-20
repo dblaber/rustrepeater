@@ -2176,6 +2176,18 @@ export interface PhyFailureRow {
   caveats: string[];
 }
 
+/** One header source's tally across the retained ring, as answered in
+ * `sources`. `name` is a neighbour-table claim, never a verified identity. */
+export interface PhySourceRow {
+  from: string;
+  count: number;
+  crc: number;
+  header: number;
+  last_seq: number;
+  known: boolean;
+  name?: string;
+}
+
 export interface PhyFailuresData {
   events: PhyFailureRow[];
   cursor: number;
@@ -2183,6 +2195,11 @@ export interface PhyFailuresData {
   retained: number;
   capacity: number;
   heard: number;
+  /** Optional so an older daemon's answer degrades to no tally, never a
+   * crash: the panel and the card line simply do not render. */
+  sources?: PhySourceRow[];
+  unsourced?: number;
+  sources_note?: string;
   note: string;
 }
 
