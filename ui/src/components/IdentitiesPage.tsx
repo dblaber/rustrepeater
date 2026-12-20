@@ -128,11 +128,15 @@ function useCardWrite(reload: () => void) {
   return { busy, outcome, run };
 }
 
-/** "Send now" is not a file write: `POST /api/advert` parks one frame that the
- * scan loop transmits between dwells, so the answer is `queued` — a browser
- * thread cannot send, and claiming otherwise would describe a transmit it never
- * watched. Shown only while the file enables the table; disabled when the run
- * cannot put it on air (a monitor run) or has not armed it. */
+/** The broadcast button reads *Send Broadcast Now* (the operator's words), but
+ * it is not a file write and the receipt stays honest about it: `POST
+ * /api/advert` parks one frame that the scan loop transmits between dwells, so
+ * the answer is `queued` and the message says *queued for transmission* — a
+ * browser thread cannot send, and claiming a transmit it never watched would
+ * describe something the daemon did not do. Shown on both airframes' cards
+ * (MeshCore advert, Meshtastic nodeinfo) only while the file enables the
+ * table; disabled when the run cannot put it on air (a monitor run) or has not
+ * armed it. */
 function SendNow({
   protocol,
   disabled,
@@ -171,7 +175,7 @@ function SendNow({
         disabled={disabled || busy}
         title={disabled ? why : `Queue the ${label} for the next scan cycle`}
       >
-        <Send size={13} /> {busy ? "Queueing…" : "Queue broadcast"}
+        <Send size={13} /> {busy ? "Sending…" : "Send Broadcast Now"}
       </button>
       {msg ? (
         <span className={msg.kind === "ok" ? "idp-send-msg ok" : "idp-send-msg err"}>
