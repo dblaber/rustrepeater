@@ -239,6 +239,12 @@ listen = "127.0.0.1:8080"
 # key_edits = "loopback"      # "any" lets channel keys be written from a non-loopback peer
 ```
 
+`listen` is the bind address, not the address you browse. Use `127.0.0.1:8080`
+for a local-only dashboard. On a Raspberry Pi or another LAN host, use
+`0.0.0.0:8080` and browse `http://<pi-ip>:8080`; keep the admin credential and
+use HTTPS or a trusted network. With Docker, the container bind and the host's
+published port are separate: `RR_WEB_BIND=0.0.0.0` exposes the host port.
+
 `[web]`, the API and the dashboard are [`web-api.md`](web-api.md); `[mqtt]` is
 [`mqtt.md`](mqtt.md); `[bridge]` and `[[radios]]` are [`fabric.md`](fabric.md);
 the `survey` mode that walks `[survey]` is [`daemon.md`](daemon.md) and its grid
