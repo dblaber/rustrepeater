@@ -316,7 +316,7 @@ export function Dashboard() {
         />
       </div>
 
-      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} build={data} />
+      <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} build={data} identity={data.identity} />
       <PhyFailureDialog open={phyOpen} onClose={closePhy} />
     </>
   );
@@ -338,6 +338,7 @@ function Policy({
   link,
   now,
   build,
+  identity,
 }: {
   effective: Effective | null;
   bus: { meshtastic: BusView; meshcore: BusView } | undefined;
@@ -346,11 +347,44 @@ function Policy({
   /** What the binary itself is — version, build commit, release tag — read
    * from the same `/api/status` poll the rest of this page uses. */
   build: Pick<Status, "version" | "commit" | "tag">;
+  /** The run's armed identity view, for the adverts row: a row-based advert
+   * lives in no legacy table, so `effective.mc_advertise` alone reported "off"
+   * over a run that was advertising (operator report, 2026-12-20). */
+  identity?: IdentityView | null;
 }) {
   if (!effective) return null;
   const relay = effective.mc_relay;
   const advert = effective.mc_advertise;
   const roles = roleSummary(effective);
+  // The adverts fact, in the order the truths arrive: the run's own armed
+  // advert first, then an enabled identity no slot carries (dormant — the
+  // engine arms no scheduler for it, so it is in neither view above), then
+  // the legacy table for a daemon older than the field.
+  const mcSide = identity?.meshcore ?? null;
+  const mcEntity = (effective.identities ?? []).find(
+    (e) => e.kind === "mc_advertise" && e.enabled,
+  );
+  let advertV: string;
+  let advertNote: string;
+  if (mcSide?.armed) {
+    advertV = `every ${period(mcSide.interval_s)} as “${mcSide.name ?? "?"}”`;
+    advertNote = mcSide.slot ? `from slot ${mcSide.slot}` : "no slot resolved";
+  } else if (mcSide?.enabled && !mcSide.slot) {
+    advertV = "on · not assigned";
+    advertNote = "enabled, but no slot carries it — assign it on Slots";
+  } else if (mcSide?.enabled) {
+    advertV = "on · not broadcasting";
+    advertNote = "enabled, but this run does not transmit it";
+  } else if (mcEntity) {
+    advertV = "on · not assigned";
+    advertNote = `“${mcEntity.name ?? "?"}” is enabled, but no slot carries it — assign it on Slots`;
+  } else if (advert?.enabled) {
+    advertV = `every ${period(advert.interval_s)} as “${advert.name ?? "?"}”`;
+    advertNote = advert.slot ? `from slot ${advert.slot}` : "first MeshCore slot in the plan";
+  } else {
+    advertV = "off";
+    advertNote = "no advert — peers cannot learn this node's name";
+  }
   return (
     <>
       <Row label="Runtime info" hint="what this run is using" />
@@ -409,21 +443,7 @@ function Policy({
                   : "packets are counted, never relayed"
               }
             />
-            <Fact
-              k="MeshCore adverts"
-              v={
-                advert?.enabled
-                  ? `every ${period(advert.interval_s)} as “${advert.name ?? "?"}”`
-                  : "off"
-              }
-              note={
-                advert?.enabled
-                  ? advert.slot
-                    ? `from slot ${advert.slot}`
-                    : "first MeshCore slot in the plan"
-                  : "no advert — peers cannot learn this node's name"
-              }
-            />
+            <Fact k="MeshCore adverts" v={advertV} note={advertNote} />
             <Fact
               k="Channels in use"
               v={
