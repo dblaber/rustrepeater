@@ -55,7 +55,10 @@ pub struct Stats {
     pub relay_cancelled: u64,
     pub budget_drops: u64,
     pub tx_err: u64,
+    /// Total PHY failures, including header errors (the historical counter name).
     pub crc_err: u64,
+    /// Header-only failures, a subset of `crc_err`.
+    pub hdr_err: u64,
     pub mc_raw: u64,
     pub mc_dup: u64,
     pub mc_fwd: u64,
@@ -3600,13 +3603,20 @@ pub fn relay_run_view(
 
         if irq & (IRQ_CRC_ERROR | IRQ_HEADER_ERROR) != 0 {
             run.stats.crc_err += 1;
+            // Keep the historical combined counter for the frame identity, and
+            // count header-only failures separately for the trend chart. If both
+            // bits are latched, the CRC bit wins: the payload length is the more
+            // useful evidence and the failure is not double-counted.
+            if crate::phy::is_header_only(irq) {
+                run.stats.hdr_err += 1;
+            }
             run.counts[idx].rx += 1;
             let (rssi, snr4) = packet_status_opt(&mut radio);
-            // A CRC failure is still a signal measurement, and the noise floor
+            // A PHY failure is still a signal measurement, and the noise floor
             // of a slot is mostly made of these.
             run.counts[idx].signal.note(rssi, snr4);
             let (blen, bptr) = radio.rx_buffer_status().unwrap_or((0, 0));
-            // Channel condition: a CRC failure is a *heard frame* for the cadence
+            // Channel condition: a PHY failure is a *heard frame* for the cadence
             // and the usage figures — it occupied the air, and it is exactly the
             // kind of frame a noise floor is made of. Its airtime is credited only
             // when the buffer read said how long it was; an unknown length credits
@@ -3619,14 +3629,32 @@ pub fn relay_run_view(
                 };
                 s.note_frame(idx, server::Stamp::now(), rssi, airtime);
             }
-            let dump = if blen > 0 {
-                radio
-                    .read_buffer(bptr, blen as usize)
-                    .map(|v| hex::encode(&v))
-                    .unwrap_or_default()
+            // Use the same buffer-status gate as the existing diagnostic dump.
+            // In particular, do not read a header-error FIFO unconditionally:
+            // the SX1262 can still hold the previous frame there (fact 18).
+            let (raw, read_error) = if blen > 0 {
+                match radio.read_buffer(bptr, blen as usize) {
+                    Ok(v) => (v, None),
+                    Err(e) => (Vec::new(), Some(e.to_string())),
+                }
             } else {
-                String::new()
+                (Vec::new(), None)
             };
+            let dump = hex::encode(&raw);
+            if let Some(s) = shared {
+                s.push_phy_failure(crate::phy::PhyFailure::new(
+                    &plan[idx].protocol,
+                    &plan[idx].name,
+                    crate::phy::failure_kind(irq),
+                    irq,
+                    blen as usize,
+                    bptr,
+                    raw,
+                    rssi,
+                    snr4,
+                    read_error,
+                ));
+            }
             let snr = snr_s(snr4);
             emit(
                 shared,
@@ -3885,6 +3913,7 @@ fn push_views(shared: Option<&server::Shared>, plan: &[&Slot], run: &mut Run, ac
         relayed: st.relayed,
         tx_err: st.tx_err,
         crc_err: st.crc_err,
+        hdr_err: st.hdr_err,
         budget_drops: st.budget_drops,
         slot_switches: st.slot_switches,
         neighbours: run.neighbours.len() as u64,

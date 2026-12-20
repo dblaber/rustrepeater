@@ -281,7 +281,12 @@ pub struct StatsView {
     pub relay_cancelled: u64,
     pub relayed: u64,
     pub tx_err: u64,
+    /// Total LoRa PHY failures (CRC or header), retained under the historical
+    /// `crc_err` name for API compatibility.
     pub crc_err: u64,
+    /// Of those PHY failures, the header-only cases (`HEADER_ERROR` without
+    /// `CRC_ERROR`). `crc_err - hdr_err` is the CRC-only/combined population.
+    pub hdr_err: u64,
     pub budget_drops: u64,
     pub slot_switches: u64,
     pub neighbours: u64,
@@ -619,8 +624,8 @@ pub struct SlotMinute {
 pub struct MetricBucket {
     /// Unix minutes (`unix seconds / 60`).
     pub minute: u64,
-    /// Frames heard in the minute, including repeats and frames that failed
-    /// their CRC. Every hearing the PHY reported, per slot.
+    /// Frames heard in the minute, including repeats and LoRa PHY failures
+    /// (CRC or header). Every hearing the PHY reported, per slot.
     pub frames: u64,
     /// The Meshtastic share of `frames` that parsed (`rx − mc_raw`, the same
     /// split the status view prints). Not the total RX: `rx` counts every frame
@@ -638,8 +643,11 @@ pub struct MetricBucket {
     pub dup: u64,
     pub drop: u64,
     pub errors: u64,
-    /// Frames that arrived with a CRC error: counted by the PHY, never decoded.
+    /// Total LoRa PHY failures (CRC or header): counted by the PHY, never decoded.
+    /// The historical field name is retained; `hdr` below is the header-only subset.
     pub crc: u64,
+    /// Header-only LoRa failures (`HEADER_ERROR` without `CRC_ERROR`).
+    pub hdr: u64,
     /// Transmit duty charged during the minute.
     pub duty_ms: u64,
     /// Gauge: neighbours known at the end of the minute.
@@ -655,6 +663,7 @@ struct Counters {
     rx: u64,
     mc_raw: u64,
     crc_err: u64,
+    hdr_err: u64,
     relayed: u64,
     dup: u64,
     drop: u64,
@@ -725,6 +734,7 @@ impl MetricsState {
             rx: stats.rx,
             mc_raw: stats.mc_raw,
             crc_err: stats.crc_err,
+            hdr_err: stats.hdr_err,
             relayed: stats.relayed,
             dup: stats.dup.saturating_add(stats.mc_dup),
             drop: stats.budget_drops.saturating_add(stats.bridge_drop),
@@ -735,12 +745,13 @@ impl MetricsState {
         let neighbours = stats.neighbours;
         if let Some(prev) = self.prev.take() {
             let b = self.bucket(now);
-            // Every frame the PHY delivered, CRC failures included: the slot
-            // counters are what the scan loop increments per hearing.
+            // Every frame the PHY delivered, CRC/header failures included: the
+            // slot counters are what the scan loop increments per hearing.
             b.frames += cur.rx_total().saturating_sub(prev.rx_total());
             b.mt += cur.mt_only().saturating_sub(prev.mt_only());
             b.mc += cur.mc_raw.saturating_sub(prev.mc_raw);
             b.crc += cur.crc_err.saturating_sub(prev.crc_err);
+            b.hdr += cur.hdr_err.saturating_sub(prev.hdr_err);
             b.tx += cur.tx_total().saturating_sub(prev.tx_total());
             b.relayed += cur.relayed.saturating_sub(prev.relayed);
             b.dup += cur.dup.saturating_sub(prev.dup);
@@ -2352,6 +2363,10 @@ pub struct Shared {
     snoop_events: AtomicU64,
     /// Live fan-out for `/api/snoop/events`, attached only when the API runs.
     snoop_live: OnceLock<tokio::sync::broadcast::Sender<SnoopEntry>>,
+    /// LoRa CRC/header failures, kept separately from decoded snoop rows so a
+    /// damaged frame can never be mistaken for a decrypted packet or uplinked.
+    phy: Mutex<VecDeque<crate::phy::PhyFailure>>,
+    phy_events: AtomicU64,
     /// One-minute aggregates for `/api/metrics`.
     metrics: Mutex<MetricsState>,
     /// Per-slot channel condition — the floor, the cadence and the usage rings.
@@ -2594,6 +2609,45 @@ impl Shared {
 
     pub fn subscribe_snoop(&self) -> Option<tokio::sync::broadcast::Receiver<SnoopEntry>> {
         self.snoop_live.get().map(|tx| tx.subscribe())
+    }
+
+    /// Record one LoRa PHY failure. The cursor is independent of the snoop
+    /// cursor: a damaged frame is not a decoded packet and must not advance the
+    /// packet feed's clients' expectations.
+    pub fn push_phy_failure(&self, mut e: crate::phy::PhyFailure) -> u64 {
+        if e.ts == 0 {
+            e.ts = unix_now();
+        }
+        e.seq = self.phy_events.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = e.seq;
+        let mut ring = self.phy.lock().unwrap_or_else(|p| p.into_inner());
+        if ring.len() >= crate::phy::PHY_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(e);
+        seq
+    }
+
+    /// The newest `n` PHY failures, oldest first, with the ring's cursor and
+    /// retention facts. `kind` is `crc` or `header`; `None` keeps both.
+    pub fn phy_rows(
+        &self,
+        n: usize,
+        kind: Option<&str>,
+    ) -> (Vec<crate::phy::PhyFailure>, u64, usize, u64) {
+        let n = n.clamp(1, crate::phy::PHY_CAP);
+        let ring = self.phy.lock().unwrap_or_else(|p| p.into_inner());
+        let cursor = ring.back().map(|e| e.seq).unwrap_or(0);
+        let retained = ring.len();
+        let heard = self.phy_events.load(Ordering::Relaxed);
+        let mut rows: Vec<_> = ring
+            .iter()
+            .filter(|e| kind.is_none_or(|k| e.kind == k))
+            .cloned()
+            .collect();
+        let skip = rows.len().saturating_sub(n);
+        rows.drain(..skip);
+        (rows, cursor, retained, heard)
     }
 
     /// The last `minutes` one-minute buckets, zeros included for quiet minutes,
@@ -3939,9 +3993,9 @@ mod tests {
 
     /// The engine's numbers, twice, one minute apart in shape but not in time.
     ///
-    /// `crc_err` moves the way the scan loop moves it: a frame that failed its
-    /// CRC is still a hearing, so the slot's own counter counts it and `rx` does
-    /// not. That is the whole reason `frames` is a slot sum and not `rx`.
+    /// `crc_err` moves the way the scan loop moves it: a PHY failure is still a
+    /// hearing, so the slot's own counter counts it and `rx` does not. That is
+    /// the whole reason `frames` is a slot sum and not `rx`.
     fn counted(s: &Shared, rx: u64, mc_raw: u64, crc_err: u64) {
         s.set_slots(vec![SlotRow {
             rx: rx + crc_err,

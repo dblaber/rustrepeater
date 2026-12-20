@@ -1087,6 +1087,7 @@ impl Session {
             "relayed": stats.relayed,
             "tx_err": stats.tx_err,
             "crc_err": stats.crc_err,
+            "hdr_err": stats.hdr_err,
             "budget_drops": stats.budget_drops,
             "slot_switches": stats.slot_switches,
             // A gauge: the count at the instant this was written. Not a rate —
@@ -1117,7 +1118,7 @@ impl Session {
 
     /// The periodic counter snapshot: the engine's since-start counters, plus the
     /// gauges, per slot and in total. The identity `/api/metrics` publishes holds
-    /// here too — `rx` counts every hearing the PHY reported, so a CRC failure is
+    /// here too — `rx` counts every hearing the PHY reported, so a PHY failure is
     /// a term of its own and MeshCore frames also appear in `mc_raw`.
     fn metrics_json(&self) -> String {
         let shared = &*self.shared;
@@ -1138,6 +1139,7 @@ impl Session {
                 "relayed": stats.relayed,
                 "tx_err": stats.tx_err,
                 "crc_err": stats.crc_err,
+                "hdr_err": stats.hdr_err,
                 "budget_drops": stats.budget_drops,
                 "slot_switches": stats.slot_switches,
                 "bridge_offer": stats.bridge_offer,

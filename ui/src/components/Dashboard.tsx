@@ -1,7 +1,9 @@
+import { useCallback, useState } from "react";
 import { Radio, ArrowDownUp, Antenna, Timer, Network, HeartPulse, GitBranch } from "lucide-react";
 import { StatCard } from "./StatCard";
 import { SlotCard, SlotIdentityRow, type SlotIdentity } from "./SlotCard";
 import { AirActivity } from "./AirActivity";
+import { PhyFailureDialog } from "./PhyFailureDialog";
 import { FirstRun } from "./FirstRun";
 import { RunControls } from "./RunControls";
 import { PageTitle } from "./PageTitle";
@@ -160,6 +162,8 @@ export function Dashboard() {
     [credential],
   );
   const now = useNow();
+  const [phyOpen, setPhyOpen] = useState(false);
+  const closePhy = useCallback(() => setPhyOpen(false), []);
 
   if (error && !data) {
     return (
@@ -264,9 +268,11 @@ export function Dashboard() {
         <StatCard
           k="CRC/header failures"
           v={formatNumber(stats.crc_err)}
-          n="bad LoRa CRC or header"
+          n="bad LoRa CRC or header · view"
           tone={stats.crc_err > 0 ? "red" : "blue"}
           icon={<HeartPulse size={13} />}
+          onClick={() => setPhyOpen(true)}
+          ariaLabel="View recent LoRa CRC and header failures"
         />
       </div>
 
@@ -301,6 +307,7 @@ export function Dashboard() {
       </div>
 
       <Policy effective={effective} bus={data.mqtt} link={data.radio_link} now={clock} />
+      <PhyFailureDialog open={phyOpen} onClose={closePhy} />
     </>
   );
 }

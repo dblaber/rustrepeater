@@ -173,6 +173,7 @@ curl -s -D - -o /dev/null localhost:8080/api/status | grep -iE '^HTTP|auth'
 | `GET /api/config/presets` | the curated radio presets a slot can start from, both airframes |
 | `GET /api/snoop?n=&since=&protocol=&kind=&packet=&decoded=` | every frame the receiver heard, as fields: source, channel, packet label, a non-binary preview, and plaintext where a key opened it |
 | `GET /api/snoop/packet/<seq>` (or `…/packet/latest`) | one heard frame unpacked as far as its bytes allow — the packet viewer's data; never decrypts, never touches the radio |
+| `GET /api/phy/failures?n=&kind=` | recent LoRa CRC/header failures, newest first, with captured FIFO bytes and best-effort framing — a separate diagnostic ring, never the decoded snoop feed |
 | `GET /api/metrics?minutes=` | the engine's counters in one-minute buckets, plus the per-slot signal view and the `condition` block |
 | `GET /api/noise[?window_s=]` | the receiver's *own* background floor per slot (`GetRssiInst`), the gaps between frames it watched, and channel-occupancy estimates |
 | `GET /api/scan` | the receive-only survey run's table: one row per frequency/SF/bandwidth/protocol combination visited, with visit, hit and decode-outcome counts — zero CAD detections means only that this run found none, never proof the frequency is empty |
@@ -236,7 +237,8 @@ so a reader who knows `rx` and `dup` still cannot predict `relayed`.
 | field | what it counted |
 | --- | --- |
 | `rx` | every frame the PHY delivered that parsed — including copies this node must not repeat, and copies of frames it already repeated |
-| `crc_err` | a frame that failed its CRC: heard, occupied the air, never parsed. `frames == rx + crc_err` |
+| `crc_err` | total LoRa PHY failures (CRC or header): heard, occupied the air, never parsed. The historical name is retained; `frames == rx + crc_err` |
+| `hdr_err` | the header-only subset of `crc_err` (`HEADER_ERROR` without `CRC_ERROR`); `crc_err - hdr_err` is the CRC/combined population |
 | `skip` | parsed, and firmware's rules said not ours to repeat: `hop_limit == 0`, `id == 0`, our own frame, a directed relay request naming a different next hop |
 | `dup` | parsed and relay-worthy, but this packet id was already seen |
 | `relay_cancelled` | a duplicate that found our copy **waiting in the TX queue** and took it back out. The term `relayed` alone cannot explain |
@@ -1820,6 +1822,48 @@ identity, show `structure` *instead of* `content` (the operator asked for the
 interpretation, and the tree is the fallback), or read an absent `content` as an
 empty one — `reason` is the answer, and it is a sentence.
 
+## LoRa PHY failures — `GET /api/phy/failures`
+
+The overview's **CRC/header failures** card opens this bounded diagnostic ring.
+It is deliberately separate from `/api/snoop`: a CRC/header error is a hearing,
+not a decoded packet, and its bytes must not enter the decrypted feed or the
+MQTT uplink. The ring holds 500 records per process and is not persisted.
+
+```sh
+curl -s 'localhost:8080/api/phy/failures?n=20' | jq '.data.events[0]'
+curl -s 'localhost:8080/api/phy/failures?kind=header' | jq '.data.events[] | {slot,kind,raw_hex}'
+```
+
+Rows are newest first. `n` is clamped to the ring; `kind` is `crc` or `header`
+(an unknown kind is a 400, not a silent empty history). The envelope also
+carries `cursor`, `count`, `retained`, `capacity` and `heard`, so an empty ring
+is distinguishable from one whose older records have been evicted.
+
+Each row carries the slot, protocol, IRQ word, buffer-status `len`/`offset`, and
+RSSI/SNR when `GetPacketStatus` supplied them. `raw_hex` is every byte actually
+read from the FIFO. `header_hex` and `payload_hex` are present only when the
+protocol framer accepted the damaged bytes; they are **not plaintext**. For
+Meshtastic, a complete 16-byte radio header yields best-effort `from`/`to`/`id`,
+hop and channel fields. For MeshCore, a parseable frame can yield its type,
+flood path and unicast hashes; those hashes are not node ids. A short frame,
+a failed FIFO read, an unknown protocol, or a frame the framer rejects remains
+a valid row with `raw_hex` and explicit `caveats` rather than a browser-side
+parse or a blank dialog. `from_known`/`to_known` and `from_name`/`to_name` only
+say that an address matched a current neighbour row; an announced name remains
+a claim, not a verified identity.
+
+The scan loop uses the same buffer-status gate as its existing diagnostic dump.
+It does **not** read a header-error FIFO unconditionally: the SX1262 can still
+hold the previous frame there (fact 18). When the chip reports no bytes, the
+row says `No FIFO bytes were captured` and there is nothing to decode.
+
+`stats.crc_err` remains the total PHY-failure counter for compatibility with
+the existing frame identity. `stats.hdr_err` is the header-only subset, and
+`/api/metrics` adds `series[].hdr` and `summary.hdr`; the existing `crc` field
+is the total, so `crc - hdr` is the CRC/combined trend. The dashboard's
+**LoRa CRC/header failures** chart shows that split when the daemon supplies
+it and falls back to the total when it does not.
+
 ## Noise floor and air condition — `GET /api/noise[?window_s=300]`
 
 Three questions the operator asked that are *not* packet RSSI: what does this
@@ -2095,7 +2139,7 @@ appeared twice in the same column.
 | Field | Meaning |
 | --- | --- |
 | `window` | `minutes` (buckets returned), `from`/`to`, `retained_minutes` (what the ring holds) and `capacity_minutes` — a young run and a quiet hour look different here |
-| `series[]` | the buckets: `minute` (unix minutes), `frames`, `mt`, `mc`, `crc`, `decoded`, `tx`, `relayed`, `dup`, `drop`, `errors`, `duty_ms`, `neighbours`, and `slots[]` (`{name, rx, tx}`) |
+| `series[]` | the buckets: `minute` (unix minutes), `frames`, `mt`, `mc`, `crc` (total PHY failures), `hdr` (header-only subset), `decoded`, `tx`, `relayed`, `dup`, `drop`, `errors`, `duty_ms`, `neighbours`, and `slots[]` (`{name, rx, tx}`) |
 | `summary` | the same fields summed over the window, plus `peak_frames_per_minute` and `active_minutes` |
 | `slots` | the per-slot rows `/api/status` serves, each with its passive RSSI/SNR histogram |
 | `totals` | the since-start counters, so an hour of chart sits next to the whole run |

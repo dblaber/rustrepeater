@@ -315,6 +315,28 @@ pub fn doc(claims: &[Credential]) -> Value {
             }}}),
         ),
         (
+            "/api/phy/failures",
+            json!({"get": {
+            "summary": "Recent LoRa CRC and header failures, including captured FIFO bytes",
+            "description": "A bounded, per-process diagnostic ring. These are PHY failures, not decoded packets: raw bytes and any header fields are unverified reads, and no decryption or radio access happens in this endpoint.",
+            "parameters": [
+                {"name": "n", "in": "query", "schema": {"type": "integer", "default": 100, "maximum": 500}},
+                {"name": "kind", "in": "query", "schema": {"type": "string", "enum": ["crc", "header"]}}
+            ],
+            "responses": ok(json!({
+                "type": "object",
+                "properties": {
+                    "events": {"type": "array", "items": {"$ref": "#/components/schemas/PhyFailureView"}},
+                    "cursor": {"type": "integer"},
+                    "count": {"type": "integer"},
+                    "retained": {"type": "integer"},
+                    "capacity": {"type": "integer"},
+                    "heard": {"type": "integer"},
+                    "note": {"type": "string"}
+                }
+            }))}}),
+        ),
+        (
             "/api/metrics",
             json!({"get": {
             "summary": "Engine counters aggregated into one-minute buckets",
@@ -1041,6 +1063,44 @@ pub fn doc(claims: &[Credential]) -> Value {
                 },
                 "required": ["seq", "ts", "protocol", "slot", "kind", "decoded", "dup", "tried_default", "len"]
             },
+            "PhyFailureView": {
+                "type": "object",
+                "description": "One LoRa PHY failure. Raw/header/payload hex is captured bytes, never plaintext; optional addresses are unverified header reads. `from_known`/`to_known` only say that the address matched a current neighbour row.",
+                "properties": {
+                    "seq": {"type": "integer"},
+                    "ts": {"type": "integer"},
+                    "protocol": {"type": "string", "description": "The slot's protocol label; unknown labels are retained rather than discarded"},
+                    "slot": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["crc", "header"]},
+                    "irq": {"type": "integer"},
+                    "len": {"type": "integer", "description": "Buffer-status payload length; may differ from the bytes actually read"},
+                    "offset": {"type": "integer"},
+                    "rssi": {"type": ["integer", "null"]},
+                    "snr": {"type": ["number", "null"]},
+                    "from": {"type": ["string", "null"]},
+                    "to": {"type": ["string", "null"]},
+                    "id": {"type": ["string", "null"]},
+                    "hop_limit": {"type": ["integer", "null"]},
+                    "hop_start": {"type": ["integer", "null"]},
+                    "channel_hash": {"type": ["integer", "null"]},
+                    "packet": {"type": ["string", "null"]},
+                    "path": {"type": ["string", "null"]},
+                    "hops": {"type": ["integer", "null"]},
+                    "mc_dest_hash": {"type": ["integer", "null"]},
+                    "mc_src_hash": {"type": ["integer", "null"]},
+                    "read_error": {"type": ["string", "null"]},
+                    "raw_hex": {"type": ["string", "null"], "description": "All bytes actually read from the FIFO"},
+                    "header_hex": {"type": ["string", "null"], "description": "Present only when protocol framing parsed"},
+                    "payload_hex": {"type": ["string", "null"], "description": "Bytes after that framing; not decrypted"},
+                    "from_known": {"type": "boolean"},
+                    "to_known": {"type": "boolean"},
+                    "from_name": {"type": ["string", "null"]},
+                    "to_name": {"type": ["string", "null"]},
+                    "summary": {"type": "string"},
+                    "caveats": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["seq", "ts", "protocol", "slot", "kind", "irq", "len", "offset", "from_known", "to_known", "summary", "caveats"]
+            },
             "MetricBucket": {
                 "type": "object",
                 "description": "One minute. Everything except `decoded` and `neighbours` is a delta of a since-start counter; quiet minutes are zeros, which are meaningful.",
@@ -1055,7 +1115,8 @@ pub fn doc(claims: &[Credential]) -> Value {
                     "dup": {"type": "integer"},
                     "drop": {"type": "integer", "description": "Dropped for duty budget or by the bridge"},
                     "errors": {"type": "integer", "description": "Transmit errors"},
-                    "crc": {"type": "integer", "description": "Counted by the PHY, never decoded"},
+                    "crc": {"type": "integer", "description": "Total LoRa PHY failures (CRC or header), counted by the PHY, never decoded"},
+                    "hdr": {"type": "integer", "description": "Header-only subset of `crc`; CRC-only/combined is `crc - hdr`"},
                     "duty_ms": {"type": "integer", "description": "Transmit duty charged"},
                     "neighbours": {"type": "integer", "description": "Gauge: nodes known at the end of the minute"},
                     "slots": {"type": "array", "items": {"$ref": "#/components/schemas/SlotMinute"},

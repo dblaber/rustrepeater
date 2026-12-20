@@ -30,6 +30,7 @@ mod neighbours;
 mod nodeinfo;
 mod overhear;
 mod passwd;
+mod phy;
 mod position;
 mod queue;
 mod replay;

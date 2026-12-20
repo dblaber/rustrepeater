@@ -33,6 +33,7 @@ mod noise_api;
 mod openapi;
 mod packet_api;
 mod password_api;
+mod phy_api;
 mod presets_api;
 mod scan_api;
 pub(crate) mod slots_api;
@@ -86,6 +87,9 @@ pub const ROUTES: &[(&str, Method)] = &[
     // (the port name, the text, the addressing) from `crate::viewer`. The
     // parameter is a snoop cursor or `latest` — see `web/packet_api.rs`.
     ("/api/snoop/packet/{seq}", Method::GET),
+    // LoRa CRC/header failures: a separate bounded ring, never the decoded
+    // snoop feed. The viewer reads captured bytes without touching the radio.
+    ("/api/phy/failures", Method::GET),
     ("/api/metrics", Method::GET),
     // The channel-condition read: the background floor, the packet cadence and
     // the channel usage per slot. A reader of the rings the scan loop fills —
@@ -382,6 +386,7 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/snoop", get(snoop_api::snoop))
         .route("/snoop/events", get(snoop_api::stream))
         .route("/snoop/packet/{seq}", get(packet_api::packet))
+        .route("/phy/failures", get(phy_api::failures))
         .route("/metrics", get(metrics_api::metrics))
         .route("/noise", get(noise_api::noise))
         .route("/scan", get(scan_api::scan))

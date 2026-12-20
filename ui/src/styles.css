@@ -426,6 +426,16 @@ input:focus-visible {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0;
 }
+.stat-button {
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.12s ease, filter 0.12s ease;
+}
+.stat-button:hover { filter: brightness(1.08); }
+.stat-button:active { transform: scale(0.96); }
 /* The icon is inline by default, so its baseline overlapped the uppercase label
    in every tile. One flex line, one gap, and the glyph cannot sit on the word. */
 .stat .k {

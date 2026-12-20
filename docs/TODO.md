@@ -1808,3 +1808,32 @@ run's verify step is the check), and that `docker pull` resolves per architectur
 outside the repository. A run on **real riscv64 hardware** is not claimed at all: no
 such board is on this bench, and CI's smoke run executes the binaries under qemu,
 which is not the same as a board.
+
+## LoRa PHY failure viewer and trends — 2026-12-20
+
+The overview's **CRC/header failures** card is now a button that opens a recent
+failure dialog. `GET /api/phy/failures` reads a separate 500-row, per-process
+ring populated by the scan loop's existing CRC/header IRQ branch. It carries the
+slot, protocol, IRQ, buffer-status length/offset, RSSI/SNR, raw FIFO hex, and
+best-effort protocol framing. Meshtastic header fields are labelled unverified;
+known-neighbour names are claims, and MeshCore unicast values remain hashes,
+not node ids. Short frames, empty FIFOs, failed reads and malformed framing all
+remain renderable with explicit caveats. The scan loop does not probe a
+header-error FIFO unconditionally, because a stale previous frame could be read
+(fact 18).
+
+The daemon keeps the historical combined `crc_err` counter for the existing
+`frames == mt + mc + crc` identity and adds `hdr_err` as the header-only subset.
+`/api/metrics` carries `hdr` per bucket and in the summary. The Metrics page has
+a dedicated **LoRa CRC/header failures** chart: CRC/combined and header-only
+when the split is available, otherwise the total with an explicit unavailable
+note. The dialog follows the packet viewer's modal contract (Escape, focus
+trap, scrim close, body scroll lock), and its list keeps intrinsic row height
+on narrow screens so the max-height scrolls instead of clipping rows.
+
+Graded with `cargo test -p rr-daemon` (732 tests), `sh tools/ui-verify.sh`,
+copy lint, and CDP checks at 1440×900 and 390×844 on a sim daemon plus a local
+fixture: populated CRC/header rows, known neighbour and broadcast addressing,
+short and empty captures, malformed MeshCore bytes, raw hex disclosure, metrics
+trend, and no horizontal overflow. The phone geometry check also caught and
+fixed flex shrinkage of the failure rows.

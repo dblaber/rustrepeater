@@ -1,0 +1,181 @@
+/* LoRa PHY failure viewer. The packet dialog supplies the modal and fact
+   rhythm; these rules only add the list/detail layout and byte disclosures. */
+
+.phy-card {
+  width: min(980px, 100%);
+}
+
+.phy-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.phy-layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 0.85fr) minmax(0, 1.15fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.phy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 520px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.phy-row {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.12s ease, filter 0.12s ease;
+}
+
+.phy-row:hover {
+  filter: brightness(1.12);
+}
+
+.phy-row:active {
+  transform: scale(0.96);
+}
+
+.phy-row.on {
+  border-color: var(--teal);
+  background: var(--accent-tint-row);
+}
+
+.phy-row-head,
+.phy-row-address,
+.phy-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.phy-row-address,
+.phy-row-meta {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.phy-row-head .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phy-kind {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.phy-kind.crc {
+  color: var(--err-ink);
+  border-color: var(--danger-rule);
+}
+
+.phy-kind.header {
+  color: var(--warn-ink);
+  border-color: var(--warn-line);
+}
+
+.phy-viewing {
+  margin-left: auto;
+  color: var(--teal);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.phy-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.phy-detail .pv-facts {
+  margin: 0;
+}
+
+.phy-empty {
+  padding: 18px 4px;
+}
+
+.phy-empty b {
+  display: block;
+  margin-bottom: 5px;
+}
+
+.phy-empty .n {
+  margin: 0;
+}
+
+.phy-bytes-details {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.phy-bytes-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.phy-bytes-details:not([open]) > .phy-bytes-body {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .phy-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .phy-list {
+    max-height: 240px;
+  }
+}
+
+@media (max-width: 480px) {
+  .phy-toolbar {
+    align-items: stretch;
+  }
+
+  .phy-toolbar .window-pick {
+    width: 100%;
+  }
+
+  .phy-toolbar .window-pick .btn {
+    flex: 1;
+  }
+
+  .phy-row-head {
+    flex-wrap: wrap;
+  }
+
+  .phy-viewing {
+    margin-left: 0;
+  }
+}
