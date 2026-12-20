@@ -3395,7 +3395,19 @@ is genuinely absent there).
   The dev host's docker socket now grants this user access by **ACL** (`id -nG` still
   omits `docker`); the bench host's is still root-only, so load and recreate there are
   `ssh root@<bench-host>` work. **Today's build is what the bench runs** (2026-12-20,
-   the most-failed-sources round, `a181fee`:
+   the build-identity round, `67c9d07`:
+   `rustrepeater:local` =
+   `arm64-20261220e`, built with `--build-arg RR_BUILD_COMMIT/RR_BUILD_TAG` —
+   the deploy's proof is the running daemon's own answer over the companion
+   socket (`docker exec … rmesh ctl --port 7790 status` →
+   `commit: 67c9d07, tag: null`), not the bundle hash; `rustrepeater:prev` =
+   `arm64-20261220c` (`8746b0d`, the same round before the read-side fix that
+   turned an untagged build's `tag: ""` into `null`). **The served-vs-local
+   bundle hash check is only valid against the tree the image was built
+   from**: the served `index-cNAdak2s.js` was byte-identical to the local
+   `ui/dist` at image time, and parallel ui commits landed on main afterwards
+   and moved the local hash — a mismatch after that is the tree moving, not a
+   bad deploy. The round before (the most-failed-sources round, `a181fee`) had
    `rustrepeater:local` =
    `arm64-20261220b` = image `edd9780857ff` on the dev host; the served bundle is
    `index-DyLrBxTd.js` + `index-Bs5dm2HD.css`, sha256-identical to the local
