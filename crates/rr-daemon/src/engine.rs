@@ -817,6 +817,29 @@ pub(crate) struct Run {
     /// A shared channel is why: several repeaters answer one request, so a
     /// repeater that answers every one of them doubles the air it needs.
     pub(crate) discover: DiscoverLimit,
+    /// The **primary** MeshCore identity's private key, when this run
+    /// advertises: unicast answers ([`crate::mc_requests`]) are ECDH replies,
+    /// and the requester derived its secret from the public half — the private
+    /// half has to be the identity's own or the MAC never verifies. Set from
+    /// the same advertiser as `adv_pubkey`, so the two can never disagree
+    /// about which identity answers. Never written to disk, never served.
+    pub(crate) mc_keys: Option<rustmesh_meshcore::identity::Keys>,
+    /// Per-sender REQ replay watermarks (`crate::mc_requests::ReplayGuard`):
+    /// firmware's `timestamp > client->last_timestamp` gate, run-local.
+    pub(crate) mc_replay: crate::mc_requests::ReplayGuard,
+    /// The ANON family's rate limit — firmware's `anon_limiter(4, 180)`
+    /// (`MyMesh.cpp:869`), a separate window from `discover`'s.
+    pub(crate) mc_anon: DiscoverLimit,
+    /// When this run started: the status reply's `total_up_time_secs` counts
+    /// from here, the way firmware's `uptime_millis` counts from boot.
+    pub(crate) started: Instant,
+    /// The radio's last RSSI/SNR measurement, whatever the frame turned out
+    /// to be — the status reply's `last_rssi`/`last_snr` are "the last packet
+    /// the radio heard" (firmware's `radio_driver.getLastRSSI()`), not "the
+    /// last frame we parsed". A failed `GetPacketStatus` leaves the previous
+    /// value alone: it is the last *measurement*, not the last attempt.
+    pub(crate) last_rssi: Option<i8>,
+    pub(crate) last_snr4: Option<i8>,
     /// The adaptive CAD detection peak (yayrf port), armed only by a CAD scan
     /// plan: `None` for a dwell run, a single-slot plan and offline replay,
     /// which never probe with CAD and so have no adaptation to report.
@@ -860,6 +883,18 @@ impl Default for DiscoverLimit {
 }
 
 impl DiscoverLimit {
+    /// Firmware names one limiter per family — `discover_limiter(4, 120)` and
+    /// `anon_limiter(4, 180)` (`MyMesh.cpp:868-869`) — so the window is a
+    /// parameter, not a constant.
+    pub(crate) fn new(max: u16, window_s: u64) -> Self {
+        Self {
+            max,
+            window_s,
+            start: 0,
+            count: 0,
+        }
+    }
+
     /// `allow()` in `RateLimiter.h:13-21`: a request inside the current window
     /// increments and is refused past the maximum; one outside restarts it.
     pub(crate) fn allow(&mut self, now_s: u64) -> bool {
@@ -907,6 +942,15 @@ impl Run {
             ni_suppress: crate::responder::Suppression::new(),
             last_reply_id: 0,
             discover: DiscoverLimit::default(),
+            mc_keys: None,
+            mc_replay: crate::mc_requests::ReplayGuard::new(),
+            mc_anon: DiscoverLimit::new(
+                crate::mc_requests::ANON_LIMIT_MAX,
+                crate::mc_requests::ANON_LIMIT_WINDOW_S,
+            ),
+            started: Instant::now(),
+            last_rssi: None,
+            last_snr4: None,
             cad_adapt: None,
             retry_cfg: cfg.retry.config(),
             retries: crate::retry::Retries::default(),
@@ -1320,6 +1364,11 @@ pub fn relay_run_view(
         // The name this run presents on MeshCore air, and the only honest name
         // a group text it originates may embed as its sender (see `mc_name`).
         run.mc_name = Some(adv.name().to_string());
+        // The private half of the same identity: unicast answers are ECDH
+        // replies to a secret the requester derived from `adv_pubkey`, so the
+        // key and the public bytes above must be one identity's — set together,
+        // here, and nowhere else.
+        run.mc_keys = Some(adv.keys().clone());
     }
     // One book per armed advert entity, keyed by its `id`, so `flush_state`
     // persists each one's timestamp and `sent` counter across a restart.
@@ -4645,6 +4694,16 @@ pub(crate) fn handle_rx(mut ev: RxEv, run: &mut Run) {
         rssi,
         snr4,
     } = ev;
+    // The radio's last measurement, whatever the frame turned out to be: the
+    // MeshCore status reply's `last_rssi`/`last_snr` are "the last packet the
+    // radio heard" (firmware's `radio_driver.getLastRSSI()`), so a failed
+    // `GetPacketStatus` (a `None`) must not erase the last reading that worked.
+    if rssi.is_some() {
+        run.last_rssi = rssi;
+    }
+    if snr4.is_some() {
+        run.last_snr4 = snr4;
+    }
     let slot_def = &cfg.scan_plan()[slot];
     if slot_def.protocol == "meshcore" {
         handle_mc(ev, run);
@@ -6657,12 +6716,42 @@ fn handle_mc(ev: RxEv, run: &mut Run) {
     if monitor || !cfg.mc_relay.enabled {
         return;
     }
+    // A unicast request addressed to us is answered on either route, and the
+    // same rule covers both: opened means ours, and ours means never relayed
+    // (a flood REQ's answer is a PATH return carrying the response —
+    // firmware's `createPathReturn` shape, `crate::mc_requests`). Everything
+    // else — another node's request, or one no candidate key opens —
+    // continues into the branches below, which is also firmware's shape: its
+    // `markDoNotRetransmit` is set by a successful decrypt, not by the frame
+    // type or the answer.
+    match crate::mc_requests::unicast_request(cfg, run, slot, &f) {
+        crate::mc_requests::Outcome::NotOurs => {}
+        crate::mc_requests::Outcome::Replied(label) => {
+            emit(
+                sink,
+                "tx-mc",
+                format!(
+                    "    mc {label} reply -> slot {on} (queued, {} ms delay)",
+                    crate::mc_requests::SERVER_RESPONSE_DELAY_MS
+                ),
+            );
+            return;
+        }
+        crate::mc_requests::Outcome::Skipped(why) => {
+            emit(sink, "tx-mc", format!("    mc request skipped: {why}"));
+            return;
+        }
+    }
     // A **direct**-routed TRACE is the one direct frame MeshCore forwards
     // (`mc:src/Mesh.cpp:42-68`): our hash in its collected path means the trace
     // runs through us, and a repeater appends the level it heard. Every other
     // direct frame still stops here — the flood gate below is the only forward
     // path they have (gap 28).
     if !f.is_flood() {
+        // (Unicast REQ/ANON_REQ addressed to us were answered — or refused —
+        // by the single `mc_requests` hook above the gate: opened means ours,
+        // and ours returns there before any of this. What is left in this
+        // branch is the frames that are not.)
         // Gap 29: a zero-hop CONTROL `DISCOVER_REQ` is answered in kind. It is
         // the one direct frame this daemon *originates* rather than forwards,
         // and it is what makes us findable by a MeshCore app's search.
@@ -12909,6 +12998,565 @@ path = "{state_s}"
             .expect("the scan loop stopped cleanly");
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_file(&state);
+    }
+
+    // ------------------------------------------------ MeshCore unicast answers
+
+    /// The simulated client peer of the unicast tests: a fixed seed, so the
+    /// test derives the same ECDH secret the daemon does from the advertising
+    /// identity and the MAC opens on both sides of the exchange.
+    fn mc_test_peer() -> rustmesh_meshcore::identity::Keys {
+        rustmesh_meshcore::identity::Keys::from_seed([0x2b; 32])
+    }
+
+    /// The identity file the unicast tests arm: seed `2a`, the same seed the
+    /// discover test uses — the two benches are the same bench. Returns the
+    /// path strings the config wants.
+    fn mc_unicast_identity(tag: &str) -> (String, String) {
+        let dir = std::env::temp_dir();
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        std::fs::write(
+            &key,
+            rustmesh_meshcore::identity::format_seed_file(&[0x2Au8; 32], "sim"),
+        )
+        .expect("write the identity");
+        (
+            key.to_string_lossy().into_owned(),
+            state.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// The unicast tests' config: one MeshCore slot, `[mc_relay]` armed (the
+    /// gate every answer sits behind) unless the test is grading the gate
+    /// itself, and the peer identity at seed `2a`.
+    fn mc_unicast_config(tag: &str, key_s: &str, state_s: &str, relay_enabled: bool) -> Config {
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-unicast"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = {relay_enabled}
+same_slot = true
+path_hash = "auto"
+adverts = false
+
+[mc_advertise]
+enabled = true
+name = "sim unicast"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        cfg
+    }
+
+    /// A REQ from the peer — `ts || req_type || body`, sealed with the ECDH
+    /// secret and addressed to our hash: the `createDatagram` shape
+    /// (`mc:src/Mesh.cpp:487`), flooded or direct as the test needs.
+    fn mc_unicast_req(
+        peer: &rustmesh_meshcore::identity::Keys,
+        our: [u8; 32],
+        secret: &[u8; 32],
+        ts: u32,
+        req_type: u8,
+        body: &[u8],
+        flood: bool,
+    ) -> Vec<u8> {
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&ts.to_le_bytes());
+        plain.push(req_type);
+        plain.extend_from_slice(body);
+        let route = if flood {
+            rustmesh_meshcore::unicast::ReplyRoute::Flood { hash_size: 1 }
+        } else {
+            rustmesh_meshcore::unicast::ReplyRoute::Direct {
+                path_len: 0x00,
+                path: &[],
+            }
+        };
+        rustmesh_meshcore::unicast::build_unicast_frame(
+            rustmesh_meshcore::PT_REQ,
+            our[0],
+            peer.pubkey()[0],
+            secret,
+            &plain,
+            route,
+        )
+        .expect("the request frames")
+    }
+
+    /// An ANON_REQ from the peer — `dest || sender pubkey || sealed body`, the
+    /// one MeshCore payload that carries a full identity in the clear
+    /// (`mc:src/Mesh.cpp:199-201`). Routed direct (the family's only
+    /// answerable shape); the reply route keys on the body's reply-path byte,
+    /// not on the request's own path.
+    fn mc_unicast_anon(
+        peer: &rustmesh_meshcore::identity::Keys,
+        our: [u8; 32],
+        secret: &[u8; 32],
+        ts: u32,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&ts.to_le_bytes());
+        plain.push(rustmesh_meshcore::unicast::ANON_REQ_BASIC);
+        plain.extend_from_slice(body);
+        let sealed = rustmesh_meshcore::unicast::encrypt_then_mac(secret, &plain).expect("seals");
+        let mut payload = vec![our[0]];
+        payload.extend_from_slice(&peer.pubkey());
+        payload.extend_from_slice(&sealed);
+        let mut frame = vec![
+            (rustmesh_meshcore::PT_ANON_REQ << 2) | rustmesh_meshcore::ROUTE_DIRECT,
+            0x00,
+        ];
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    /// The frames of one payload type the run has aired so far, oldest first.
+    fn mc_aired_type(air: &rustmesh_sim::Medium, pt: u8) -> Vec<Vec<u8>> {
+        air.aired(0)
+            .into_iter()
+            .filter(|f| rustmesh_meshcore::Frame::parse(f).is_some_and(|p| p.payload_type() == pt))
+            .collect()
+    }
+
+    /// Inject one frame and wait until the board has genuinely heard it — and
+    /// had a poll cycle to read it — before the next injection lands. The sim's
+    /// RX buffer holds one frame, so two frames arriving inside one poll cycle
+    /// overwrite each other there (and in real silicon, back-to-back arrivals
+    /// outrunning the reader are lost the same way); injecting a second frame
+    /// before the first was read would make the test race the radio rather
+    /// than grade the daemon.
+    fn mc_inject_heard(air: &rustmesh_sim::Medium, frame: &[u8]) {
+        let want = air.received(0).len() + 1;
+        assert!(air.inject_as(0, frame, MC_AIRFRAME), "node 0 is not open");
+        assert!(
+            until_ms(|| air.received(0).len() >= want, 8_000),
+            "the board never heard the injected frame"
+        );
+        // The scan loop polls every ~20 ms; a few cycles of slack keep a slow
+        // machine from injecting into a buffer the loop has not drained yet.
+        thread::sleep(Duration::from_millis(60));
+    }
+
+    /// An ANON clock+status request is answered — direct along a supplied
+    /// reply path, flooded when the request says `0xFF` — and firmware's
+    /// `anon_limiter(4, 180)` stops the fifth answer in the window.
+    #[test]
+    fn an_anon_clock_request_is_answered_and_rate_limited() {
+        let (key_s, state_s) = mc_unicast_identity("rr-mc-anon");
+        let cfg = mc_unicast_config("rr-mc-anon", &key_s, &state_s, true);
+        let air = rustmesh_sim::medium("rr-mc-anon");
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(
+            until(|| air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let peer = mc_test_peer();
+        let our_keys = rustmesh_meshcore::identity::Keys::from_seed([0x2a; 32]);
+        let our = our_keys.pubkey();
+        let secret = our_keys.shared_secret(&peer.pubkey()).expect("valid point");
+
+        // A supplied reply path: the answer goes DIRECT along it, the way
+        // `chooseReplyRoute`'s supplied-path leg does.
+        let ts = 1_800_000_101;
+        let req = mc_unicast_anon(&peer, our, &secret, ts, &[0x01, 0x02]);
+        mc_inject_heard(&air, &req);
+        assert!(
+            until(|| !mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).is_empty()),
+            "the supplied-path clock request drew no reply"
+        );
+        let aired = mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE);
+        let resp = rustmesh_meshcore::Frame::parse(&aired[0]).expect("the reply parses");
+        assert!(
+            resp.is_direct() && resp.path == [0x02],
+            "the reply goes direct along the path the request supplied"
+        );
+        assert_eq!(resp.payload[0], peer.pubkey()[0], "dest is the requester");
+        assert_eq!(resp.payload[1], our[0], "src is us");
+        let body = rustmesh_meshcore::unicast::mac_then_decrypt(&secret, &resp.payload[2..])
+            .expect("the reply opens");
+        assert_eq!(
+            &body[..4],
+            &ts.to_le_bytes(),
+            "the request's stamp echoes back as a tag"
+        );
+        let now = u32::from_le_bytes(body[4..8].try_into().unwrap());
+        assert!(
+            now > 1_700_000_000,
+            "the clock field is a plausible unix stamp"
+        );
+        assert_eq!(body[8], 0, "features: no bridge, forwarding not disabled");
+
+        // `0xFF` means "flood instead": three more clocks, all answered.
+        for i in 0..3u32 {
+            let req = mc_unicast_anon(&peer, our, &secret, 1_800_000_200 + i, &[0xFF]);
+            mc_inject_heard(&air, &req);
+        }
+        assert!(
+            until(|| mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).len() >= 4),
+            "the 0xFF clocks drew fewer replies than the window allows"
+        );
+        // The three 0xFF clocks' replies flood back. The first aired reply is
+        // phase A's direct one, graded above — oldest first is the ring's own
+        // order, and phase A aired before any of these were even injected.
+        for f in mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE)
+            .into_iter()
+            .skip(1)
+        {
+            let p = rustmesh_meshcore::Frame::parse(&f).expect("parses");
+            assert!(p.is_flood(), "a 0xFF request's reply floods back");
+        }
+
+        // The fifth request inside the window is refused: `anon_limiter` is
+        // firmware's, and a skipped reply is its design.
+        let req = mc_unicast_anon(&peer, our, &secret, 1_800_000_300, &[0xFF]);
+        mc_inject_heard(&air, &req);
+        assert!(
+            !until_ms(
+                || mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).len() >= 5,
+                1_500
+            ),
+            "the rate limit let a fifth answer out"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop stopped cleanly");
+        let _ = std::fs::remove_file(&key_s);
+        let _ = std::fs::remove_file(&state_s);
+    }
+
+    /// A flooded GET_STATUS is answered with firmware's PATH return — the
+    /// request's path bundled with the response — and the answered request is
+    /// never relayed. A direct REQ draws a flooded datagram, a replayed
+    /// timestamp draws nothing, and GET_NEIGHBOURS lists the direct neighbour.
+    #[test]
+    fn a_flood_status_request_draws_a_path_return_and_a_replay_is_refused() {
+        let (key_s, state_s) = mc_unicast_identity("rr-mc-req");
+        let cfg = mc_unicast_config("rr-mc-req", &key_s, &state_s, true);
+        let air = rustmesh_sim::medium("rr-mc-req");
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(
+            until(|| air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let peer = mc_test_peer();
+        let our_keys = rustmesh_meshcore::identity::Keys::from_seed([0x2a; 32]);
+        let our = our_keys.pubkey();
+        let secret = our_keys.shared_secret(&peer.pubkey()).expect("valid point");
+
+        // The peer introduces itself: a zero-hop signed advert, which is what
+        // puts its full key in the neighbour store — the table a REQ's 1-byte
+        // src_hash resolves through. The medium delivers in injection order
+        // and the scan loop processes what it hears in order, so nothing below
+        // can overtake it.
+        let advert = rustmesh_meshcore::identity::advert_frame(&peer, 1_800_000_050, "peer node")
+            .expect("a signed advert");
+        mc_inject_heard(&air, &advert);
+
+        // A flooded GET_STATUS: the answer bundles into a PATH return.
+        let ts = 1_800_000_060;
+        let req = mc_unicast_req(
+            &peer,
+            our,
+            &secret,
+            ts,
+            rustmesh_meshcore::unicast::REQ_GET_STATUS,
+            &[],
+            true,
+        );
+        mc_inject_heard(&air, &req);
+        assert!(
+            until(|| !mc_aired_type(&air, rustmesh_meshcore::PT_PATH).is_empty()),
+            "the flood status request drew no PATH return"
+        );
+        let aired = mc_aired_type(&air, rustmesh_meshcore::PT_PATH);
+        let pf = rustmesh_meshcore::Frame::parse(&aired[0]).expect("the PATH return parses");
+        assert!(
+            pf.is_flood() && pf.path.is_empty(),
+            "the PATH return floods with no path of its own — the return path rides inside"
+        );
+        assert_eq!(pf.payload[0], peer.pubkey()[0], "dest is the requester");
+        assert_eq!(pf.payload[1], our[0], "src is us");
+        let inner = rustmesh_meshcore::unicast::mac_then_decrypt(&secret, &pf.payload[2..])
+            .expect("the PATH return opens");
+        assert_eq!(
+            inner[0], 0x00,
+            "the bundled path_len byte is the zero-hop request's own"
+        );
+        assert_eq!(
+            inner[1],
+            rustmesh_meshcore::PT_RESPONSE,
+            "the extra type is the response, the way the client's onContactPathRecv reads it"
+        );
+        let body = &inner[2..];
+        assert_eq!(
+            &body[..4],
+            &ts.to_le_bytes(),
+            "the request's stamp is the reply's tag"
+        );
+        // The sealed tail keeps firmware's zero padding to the block boundary
+        // (`MACThenDecrypt` returns it), so the assertion is the content at
+        // its offsets and a zero tail — not an exact length.
+        assert!(
+            body.len() >= 4 + rustmesh_meshcore::unicast::STATUS_STATS_LEN,
+            "RepeaterStats fits at firmware's offsets"
+        );
+        assert!(
+            body[4 + rustmesh_meshcore::unicast::STATUS_STATS_LEN..]
+                .iter()
+                .all(|&z| z == 0),
+            "the tail past the stats is zero padding"
+        );
+        let n_recv = u32::from_le_bytes(body[8..12].try_into().unwrap());
+        assert!(
+            n_recv >= 1,
+            "the radio had heard at least the peer's advert"
+        );
+        assert!(
+            mc_aired_type(&air, rustmesh_meshcore::PT_REQ).is_empty(),
+            "an answered request was relayed anyway — opened means do-not-retransmit"
+        );
+
+        // A DIRECT REQ draws a flooded datagram; the same timestamp from the
+        // same sender is a replay and draws exactly one answer.
+        let ts2 = 1_800_000_070;
+        let req1 = mc_unicast_req(
+            &peer,
+            our,
+            &secret,
+            ts2,
+            rustmesh_meshcore::unicast::REQ_GET_STATUS,
+            &[1, 2, 3, 4],
+            false,
+        );
+        mc_inject_heard(&air, &req1);
+        assert!(
+            until(|| !mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).is_empty()),
+            "the direct status request drew no reply"
+        );
+        let req2 = mc_unicast_req(
+            &peer,
+            our,
+            &secret,
+            ts2,
+            rustmesh_meshcore::unicast::REQ_GET_STATUS,
+            &[5, 6, 7, 8],
+            false,
+        );
+        mc_inject_heard(&air, &req2);
+        assert!(
+            !until_ms(
+                || mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).len() >= 2,
+                1_500
+            ),
+            "a replayed timestamp drew a second answer"
+        );
+
+        // GET_NEIGHBOURS v0: the peer is the one node heard directly, and the
+        // entry carries the key prefix the query asked for.
+        let ts3 = 1_800_000_080;
+        let mut qbody = vec![0u8, 10, 0, 0, 0, 3]; // version, count, offset, order_by, prefix_len
+        qbody.extend_from_slice(&[9, 9, 9, 9]); // the random uniqueness blob
+        let req3 = mc_unicast_req(
+            &peer,
+            our,
+            &secret,
+            ts3,
+            rustmesh_meshcore::unicast::REQ_GET_NEIGHBOURS,
+            &qbody,
+            false,
+        );
+        mc_inject_heard(&air, &req3);
+        assert!(
+            until(|| mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).len() >= 2),
+            "the neighbours request drew no reply"
+        );
+        let aired = mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE);
+        let resp = rustmesh_meshcore::Frame::parse(&aired[1]).expect("the neighbours reply parses");
+        let body = rustmesh_meshcore::unicast::mac_then_decrypt(&secret, &resp.payload[2..])
+            .expect("the neighbours reply opens");
+        assert_eq!(&body[..4], &ts3.to_le_bytes());
+        let total = u16::from_le_bytes(body[4..6].try_into().unwrap());
+        let results = u16::from_le_bytes(body[6..8].try_into().unwrap());
+        assert_eq!(
+            (total, results),
+            (1, 1),
+            "the only direct neighbour is the peer — we never hear ourselves"
+        );
+        assert_eq!(
+            &body[8..11],
+            &peer.pubkey()[..3],
+            "the entry carries the requested 3-byte key prefix"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop stopped cleanly");
+        let _ = std::fs::remove_file(&key_s);
+        let _ = std::fs::remove_file(&state_s);
+    }
+
+    /// A sender the neighbour table holds no key for draws silence — not an
+    /// answer, because the MAC cannot be tried against a key we do not have.
+    /// The frame itself still takes the relay path it would have taken.
+    #[test]
+    fn a_request_from_a_stranger_draws_silence() {
+        let (key_s, state_s) = mc_unicast_identity("rr-mc-stranger");
+        let cfg = mc_unicast_config("rr-mc-stranger", &key_s, &state_s, true);
+        let air = rustmesh_sim::medium("rr-mc-stranger");
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(
+            until(|| air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        // A stranger: a key no advert ever introduced, so no candidate exists
+        // for its src_hash — the ECDH has nothing to derive from.
+        let stranger = rustmesh_meshcore::identity::Keys::from_seed([0x3c; 32]);
+        let our_keys = rustmesh_meshcore::identity::Keys::from_seed([0x2a; 32]);
+        let secret = our_keys
+            .shared_secret(&stranger.pubkey())
+            .expect("valid point");
+        let req = mc_unicast_req(
+            &stranger,
+            our_keys.pubkey(),
+            &secret,
+            1_800_000_090,
+            rustmesh_meshcore::unicast::REQ_GET_STATUS,
+            &[],
+            true,
+        );
+        mc_inject_heard(&air, &req);
+        assert!(
+            !until_ms(
+                || !mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).is_empty()
+                    || !mc_aired_type(&air, rustmesh_meshcore::PT_PATH).is_empty(),
+                2_000
+            ),
+            "a sender the table holds no key for drew an answer"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop stopped cleanly");
+        let _ = std::fs::remove_file(&key_s);
+        let _ = std::fs::remove_file(&state_s);
+    }
+
+    /// `[mc_relay] enabled = false` silences the responder along with the
+    /// forwarder: the answer hook sits behind the same gate, and a run that
+    /// has said it will not act on MeshCore air does not answer on it either.
+    #[test]
+    fn the_relay_gate_silences_the_responder() {
+        let (key_s, state_s) = mc_unicast_identity("rr-mc-gate");
+        let cfg = mc_unicast_config("rr-mc-gate", &key_s, &state_s, false);
+        let air = rustmesh_sim::medium("rr-mc-gate");
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+        assert!(
+            until(|| air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })),
+            "the run put no advert on the air"
+        );
+        assert!(until(|| air.is_rx(0)), "the board never settled into RX");
+
+        let peer = mc_test_peer();
+        let our_keys = rustmesh_meshcore::identity::Keys::from_seed([0x2a; 32]);
+        let secret = our_keys.shared_secret(&peer.pubkey()).expect("valid point");
+        let advert = rustmesh_meshcore::identity::advert_frame(&peer, 1_800_000_050, "peer node")
+            .expect("a signed advert");
+        mc_inject_heard(&air, &advert);
+        let req = mc_unicast_req(
+            &peer,
+            our_keys.pubkey(),
+            &secret,
+            1_800_000_095,
+            rustmesh_meshcore::unicast::REQ_GET_STATUS,
+            &[],
+            true,
+        );
+        mc_inject_heard(&air, &req);
+        assert!(
+            !until_ms(
+                || !mc_aired_type(&air, rustmesh_meshcore::PT_RESPONSE).is_empty()
+                    || !mc_aired_type(&air, rustmesh_meshcore::PT_PATH).is_empty(),
+                2_000
+            ),
+            "the responder answered with [mc_relay] disabled"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop stopped cleanly");
+        let _ = std::fs::remove_file(&key_s);
+        let _ = std::fs::remove_file(&state_s);
     }
 
     /// Gap 26 end to end on a simulated board: a `want_response` nodeinfo

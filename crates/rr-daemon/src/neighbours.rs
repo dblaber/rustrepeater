@@ -274,6 +274,18 @@ pub struct NodeExtra {
     /// can say "it has re-advertised" rather than "we heard it twice".
     #[serde(default)]
     pub advert_ts: Option<u32>,
+    /// The MeshCore row's **full** 32-byte public key, from the last advert its
+    /// sender announced. The store's id carries only the 3-byte prefix, and a
+    /// unicast reply needs more than that in two places: the GET_NEIGHBOURS
+    /// answer sends a prefix of the full key, and a REQ's 1-byte `src_hash`
+    /// resolves back to full keys here so the shared secret can be derived and
+    /// the MAC tried (the MAC is the authentication — a wrong candidate simply
+    /// fails to open). Set from every advert, replayed ones included: the key
+    /// is a fact about the sender, not a claim its timestamp gates. Absent on a
+    /// row we have only ever heard a group text or header from, and on any row
+    /// restored from a state file written before this field existed.
+    #[serde(default)]
+    pub mc_pubkey: Option<[u8; 32]>,
     /// --- how the position on this row was obtained ------------------------
     ///
     /// Both airframes carry coordinates — Meshtastic in a `POSITION_APP` packet's
@@ -745,6 +757,21 @@ pub fn mt_id(from: u32) -> String {
 pub fn mc_id(node: &str) -> String {
     format!("mc:{node}")
 }
+
+/// One MeshCore row in the shape a GET_NEIGHBOURS reply needs: the full
+/// public key (the reply sends a prefix of it), when this radio last heard the
+/// node, and its SNR. Built by [`Store::mc_direct_rows`]; the sort, offset and
+/// count the request asked for are the caller's, because the ordering is this
+/// table's fact and the reply's budget is firmware's.
+#[derive(Debug, Clone)]
+pub struct McNeighbourRow {
+    pub pubkey: [u8; 32],
+    /// Unix second of the last hearing.
+    pub last_seen: u64,
+    /// Last heard SNR (falling back to best ever), dB × 4; `None` when no
+    /// frame from this node carried a level we could read.
+    pub snr4: Option<i8>,
+}
 impl Store {
     /// `ttl_s` drops entries not heard from recently; `cap` bounds the file
     /// and the socket reply.
@@ -956,6 +983,11 @@ impl Store {
         let id = mc_id(key);
         let fresh = self.get(&id).is_none();
         let r = self.touch(&id, PROTO_MC, now);
+        // The full key is a fact about the sender, not a claim its timestamp
+        // gates, so it is written even for a replayed (non-`current`) advert:
+        // the row's id is derived from this very key, so it can never name a
+        // different node.
+        r.extra.mc_pubkey = Some(a.pubkey);
         // Gap 22 — an advert's *claims* are gated together on its timestamp, the
         // way upstream gates them (`mc:src/helpers/BaseChatMesh.cpp:133-136`:
         // `timestamp <= last_advert_timestamp` returns before the name, type and
@@ -986,6 +1018,51 @@ impl Store {
         note_signal(r, rssi, snr4);
         note_hops(r, hops, now);
         fresh
+    }
+
+    /// Full public keys of MeshCore rows whose key starts with `prefix`, up to
+    /// `cap` — the candidate scan a REQ's 1-byte `src_hash` resolves through
+    /// (`crate::mc_requests`). The order is the store's (most recently heard
+    /// first is **not** it: `rows` is; this walks `rows` as held), and the cap
+    /// is firmware's own "max 4 matches supported ATM"
+    /// (`mc:src/Mesh.cpp:141`). A row whose key's first byte does not match is
+    /// not a candidate even when its id looks close — the match is on the key,
+    /// which is what `Identity::isHashMatch` compares.
+    pub fn mc_pubkey_candidates(&self, prefix: u8, cap: usize) -> Vec<[u8; 32]> {
+        self.rows
+            .iter()
+            .filter(|r| r.base.proto == PROTO_MC)
+            .filter_map(|r| r.extra.mc_pubkey)
+            .filter(|pk| pk[0] == prefix)
+            .take(cap)
+            .collect()
+    }
+
+    /// The MeshCore rows a GET_NEIGHBOURS answer may list: every row this radio
+    /// has heard **directly** (zero relays at least once) whose full key the
+    /// table holds. Firmware's own list is narrower still — it keeps only
+    /// zero-hop *repeater* adverts (`MyMesh::onAdvertRecv`) — but "nodes this
+    /// antenna has heard itself" is the honest answer from a store that counts
+    /// hearings, not advert types, and the deviation is written down in
+    /// `crate::mc_requests`. Rows without a full key (heard only as group
+    /// texts) are not listed: the answer sends key prefixes, and a row with no
+    /// key has none to send.
+    pub fn mc_direct_rows(&self) -> Vec<McNeighbourRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.base.proto == PROTO_MC && r.base.ever_direct())
+            .filter_map(|r| {
+                r.extra.mc_pubkey.map(|pubkey| McNeighbourRow {
+                    pubkey,
+                    last_seen: r.base.last_seen,
+                    // The last frame's level when there is one, the best ever
+                    // otherwise — the same pairing `/api/nodes` serves, and
+                    // `None` stays `None` for the caller to render as it sees
+                    // fit (the reply's byte has no "unknown", so it answers 0).
+                    snr4: r.extra.snr_last4.or(r.base.snr4),
+                })
+            })
+            .collect()
     }
 
     /// The flood-path entries of a MeshCore frame, each recorded at its position.

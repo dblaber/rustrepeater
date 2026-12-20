@@ -729,6 +729,7 @@ cargo run -p rustmesh-cli -- mt-send "hello mesh"                       # Meshta
 cargo run -p rustmesh-cli -- mc-send --mc-secret 'name=<b64>' "hello"   # MeshCore TX
 cargo run -p rustmesh-cli -- mc-advert --name "bench" --verify-only          # build+verify, no TX
 ./tools/mc-advert-oracle/check.sh                       # would a MeshCore build accept us?
+./tools/mc-ecdh-oracle/check.sh                         # does our ECDH match firmware's C?
 cargo run -p rustmesh-cli -- mt-listen --channel <n> --psk '<b64>' --seconds 30
 cargo run -p rustmesh-cli -- mc-listen --mc-secret 'name=<b64>' --seconds 30
 cargo run -p rustmesh-cli -- ctl status | packets | nodes | send | shutdown   # daemon socket
@@ -3153,6 +3154,58 @@ are painful, and CI publishes within minutes of a `main` push. Graded:
 `cargo fmt` + `clippy --all-targets -D warnings` clean; `rr-daemon` 737 tests,
 `rustmesh-spidev` 8, `rustmesh-cli` 8 green.
 
+**The repeater now answers MeshCore unicast requests (2026-12-20, operator
+ask: behave like a stock MeshCore repeater for the non-admin request family;
+"no admin for now").** A client that knows our key can ping us, and the daemon
+answers: **ANON_REQ 0x03** clock+status (direct-routed only — firmware gates
+all three data sub-types on `isRouteDirect`; reply = the sender's stamp echoed
++ our clock + one features byte, under firmware's `anon_limiter(4, 180)`; a
+supplied reply path in the body sends the answer **direct** along it, `0xFF`
+floods), **REQ 0x01** status (the 56-byte `RepeaterStats` at firmware's
+offsets — real values for queue/heard/sent/airtime/uptime/flood-sends/recv
+errors/last RSSI+SNR, documented zeros for battery/noise-floor/dup counters,
+`n_sent_flood := stats.mc_fwd` as a named approximation), **REQ 0x03**
+telemetry (stamp + an **empty** LPP buffer — no sensors here, and an unsourced
+entry is no entry), **REQ 0x06** neighbours v0 (rows heard **directly** at
+least once, `order_by`/`count`/`offset` honoured, firmware's 130-byte results
+cap; the deviation from firmware's repeater-only neighbour list is written
+down). The admin family — login, ACL 0x05, owner 0x07, regions, CLI commands —
+is deliberately unanswered. Three layers, each cited to `mc:src/Mesh.cpp` /
+`simple_repeater/MyMesh.cpp` in its module header: `rustmesh_meshcore::unicast`
+(the `encryptThenMAC`/`MACThenDecrypt` envelope — the group channel's primitives
+widened to a 32-byte secret — plus the request/reply codecs and the frame
+builders), `Keys::shared_secret` (the ECDH: scalar `clamp(SHA-512(seed)[..32])`,
+peer Edwards→Montgomery with bit 255 masked — **graded against firmware's own C
+by `tools/mc-ecdh-oracle`**: four pinned vectors incl. a sign-bit peer and
+firmware's test-client key, plus the symmetry firmware's `validatePrivateKey`
+test requires), and `rr-daemon::mc_requests` (the orchestration: `ReplayGuard`
+— firmware's `timestamp > last_timestamp` per sender, capped, **run-local**,
+the benign direction of forgetting documented; `Priority::Direct` queue at
+`SERVER_RESPONSE_DELAY` 300 ms through the duty budget; replies marked seen at
+push, the way `sendFlood` does "in case it is rebroadcast back to us"). The
+rules that make it safe are the module header's five, and the load-bearing one
+is: **the MAC is the authentication** — a REQ's 1-byte `src_hash` resolves
+through `NodeExtra::mc_pubkey` (new; set from every advert, replayed ones
+included, since the key is a fact about the sender) to up to four candidate
+keys (firmware's "max 4 matches supported ATM"), each one's ECDH secret tried
+until the truncated HMAC verifies; no candidate means no answer *and no
+suppression* (the frame still takes the relay path, firmware's `found` shape),
+while an **opened** request is never reforwarded (`markDoNotRetransmit`). One
+hook in `handle_mc`, after the `monitor || !cfg.mc_relay.enabled` gate, covers
+both routes; `run.mc_keys` is the primary advertiser's private key, set beside
+`adv_pubkey` so the two can never disagree about which identity answers.
+Graded: `cargo test --workspace` green incl. four new sim tests (anon
+direct+flood+rate-limit, flood status → PATH return + replay refused +
+neighbours listing, stranger → silence, `[mc_relay]` off → silence), clippy/doc
+clean, oracle green. **The on-air witness needs the operator's app to originate
+a request** — a node never repeats its own frames and we cannot originate one
+ourselves (facts 21, 29). Two sim lessons worth keeping, both found by the
+first failing run: the sim's RX buffer holds **one** frame, so two injections
+arriving inside one poll cycle overwrite each other (the test helper
+`mc_inject_heard` waits for each frame to be heard before the next lands), and
+`mac_then_decrypt` returns firmware's **zero-padded** tail, so a test asserting
+an exact decrypted length asserts the padding too.
+
 ## The operator round of 2026-11-29 (five features)
 
 All five asks in `docs/TODO.md` are landed and graded on air. What each one is
@@ -3278,7 +3331,12 @@ is genuinely absent there).
   unweighted path (no SNR → utilization 0 → CW_MIN → `random(0, 2^CW_MIN) * slot`). `rustmesh-meshcore` = MeshCore air frames: `Frame::parse`,
   `packet_hash`, `channel::{channel_hash_variants, calc_mac,
   decrypt_group_txt}` (AES-128-ECB + 2-byte HMAC-SHA256 MAC), `relay`
-  (SeenRing packet-hash dedup, flood_would_loop guard, parse_advert). Its two
+  (SeenRing packet-hash dedup, flood_would_loop guard, parse_advert), `unicast`
+  (the REQ/ANON_REQ request+reply codecs at firmware's offsets, the
+  `encryptThenMAC`/`MACThenDecrypt` envelope the group channel's primitives
+  serve at 32 bytes, and the flood/direct/path-return frame builders) plus
+  `identity::Keys::shared_secret` (the ECDH a unicast answer derives, graded by
+  `tools/mc-ecdh-oracle`). Its two
   YayRF-derived modules (`links.rs`, `routes.rs`) are now the daemon's
   `mc_links.rs` / `mc_routes.rs` — see `docs/third-party-licenses.md`.
 - `crates/rustmesh-radio/src/probe.rs` — `devices`/`probe` backing: `discover(DeviceQuery)`
@@ -3307,6 +3365,9 @@ is genuinely absent there).
   `RegionInfo` is the wire shape `GET /api/config/presets` serves);
   `mc_links.rs`/`mc_routes.rs` (the MeshCore overhear link model and detour router,
   ported from YayRF and moved out of `rustmesh-meshcore` for the same reason),
+  `mc_requests.rs` (the MeshCore unicast responder's orchestration: `ReplayGuard`,
+  the anon rate limit, the answer builders and the queued 300 ms reply — what to
+  answer, what to skip and why is its module header),
   `build.rs` (`ui/dist` → `OUT_DIR/dist`, placeholder when
   absent; also stamps the build identity — the commit and the release tag when
   that commit is tagged — env `RR_BUILD_COMMIT`/`RR_BUILD_TAG` first, then git,
@@ -3577,7 +3638,7 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
 - `docs/protocol-adherence.md` (committed, 2026-12-06, statuses updated
   2026-12-09): the audit of our Meshtastic and MeshCore codecs against
   `references/firmware` and `references/meshcore`, cited line-by-line to those
-  checkouts. Every one of its 31 gaps carries a **Status** column: **28 landed,
+  checkouts. Every one of its 32 gaps carries a **Status** column: **29 landed,
   1 kept deliberate (21), 2 open (23, 24)**, with the commit named for each
   landed one. P0, P1 and the whole relay-policy block are closed. Read it before
   changing a codec constant, a relay gate, or a TX frame size — and note its
@@ -3604,6 +3665,14 @@ are the `radio-settings.json` in an `openhop_repeater` checkout.
   question our Rust tests cannot — does *MeshCore's* verifier accept the advert
   *our* signer produces? `./tools/mc-advert-oracle/check.sh` grades three vectors
   (ours, a live capture, a tampered copy). Same pattern as `tools/openhop-lab/`.
+- `tools/mc-ecdh-oracle/` (committed, our own C): the same pattern for the
+  unicast shared secret — compiles `lib/ed25519`'s `keypair.c` +
+  `key_exchange.c` (the arithmetic `Identity::calcSharedSecret` runs) and prints
+  the pub/secret pair for a seed + peer. `./tools/mc-ecdh-oracle/check.sh` grades
+  the four vectors `rustmesh-meshcore`'s `shared_secret_matches_the_firmware_
+  vectors` test pins (two nodes, a self-pair, firmware's test-client key, a
+  sign-bit peer) plus the symmetry, so `Keys::shared_secret` is checked against
+  the C it claims to reproduce — not against itself.
 - `docs/meshtoad/` (committed): MeshToad schematic PDF/txt + bbox.
 
 ## Workflow rules

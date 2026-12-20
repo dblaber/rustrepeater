@@ -207,6 +207,14 @@ impl Advertiser {
         self.keys.pubkey()
     }
 
+    /// The identity's keys themselves — the private half a unicast reply needs
+    /// (`Keys::shared_secret`), which is why the responder holds the primary
+    /// advertiser's `Keys` and not just its public bytes. Never leaves the
+    /// daemon: no view, no state field, no log line carries it.
+    pub fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
     /// The name peers show in their contact list for this identity — and the
     /// name a group text we originate embeds as its sender, because that is
     /// the only name this node presents on MeshCore air (firmware's
