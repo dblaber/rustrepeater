@@ -58,8 +58,19 @@ impl Session {
         let mut cfg = cfg;
         let mut notes = Vec::new();
         let bridged = cfg.is_fabric() && cfg.bridge.enabled;
-        if bridged && cfg.mc_relay.enabled {
+        if bridged && (cfg.mc_relay.enabled || cfg.any_mc_slot_relaying()) {
             cfg.mc_relay.enabled = false;
+            // A slot that opted in with `relay = true` overrides the table, so
+            // silencing the table alone would leave the single-radio forwarder
+            // deciding the bridge's air; the opt-in leaves too.
+            if cfg.slot.protocol == "meshcore" {
+                cfg.slot.relay = None;
+            }
+            for s in &mut cfg.slots {
+                if s.protocol == "meshcore" {
+                    s.relay = None;
+                }
+            }
             notes.push(format!(
                 "note: [[radios]] config — MeshCore crossing is decided by \
                  [bridge] mc_shift = {}; [mc_relay] (single-radio) was switched \
@@ -95,7 +106,7 @@ impl Session {
         // radio and must not *create* a key (a live-run side effect), so only an
         // existing identity file can supply the hash — no file leaves the
         // forwarder refusing exactly as it would on air.
-        if cfg.mc_relay.enabled && cfg.mc_relay.path_hash_is_auto() {
+        if cfg.any_mc_slot_relaying() && cfg.mc_relay.path_hash_is_auto() {
             if let Some(h) = identity_path_hash(&cfg) {
                 run.set_own_path_hash(h);
             }
@@ -447,7 +458,7 @@ pub fn gen(cfg: &Config, out: &Path) -> Result<()> {
     // Same rule the scan loop applies (`Config::mc_egress_slots`): other MC
     // slots, plus the ingress one itself when `[mc_relay] same_slot` is on —
     // which is the only shape a one-radio MeshCore repeater has.
-    let forwards = cfg.mc_relay.enabled
+    let forwards = cfg.any_mc_slot_relaying()
         && (!mc_names.is_empty() && (mc_names.len() > 1 || cfg.mc_relay.same_slot));
     let fwd = if forwards {
         // hops=1 is the stamp: a repeater's copy carries our path hash, so the

@@ -53,6 +53,11 @@ impl Restored {
 /// is the default and also the answer for a monitor run.
 pub(crate) struct Advertiser {
     keys: Keys,
+    /// The key file this advertiser actually loaded — the entity's own, which
+    /// for a declared `[[identities]]` row is the row's `key`, not the legacy
+    /// table's default. The banner prints this, because a line naming a key
+    /// path the run never opened sends the operator to the wrong file.
+    key_path: std::path::PathBuf,
     /// `app_data` (flags + name), fixed for the identity: only the timestamp
     /// changes between adverts, which is what makes the signature check testable
     /// against a captured frame.
@@ -161,6 +166,7 @@ impl Advertiser {
         };
         Ok(Some(Self {
             keys,
+            key_path: path,
             data,
             name,
             repeater,
@@ -239,17 +245,15 @@ impl Advertiser {
         })
     }
 
-    pub fn banner(&self, cfg: &Config) -> String {
+    pub fn banner(&self) -> String {
         format!(
             "[mc_advertise] node {} as {:?} ({}), slot {:?} every {} s, key {}",
             self.keys.node_id(),
             self.name,
             if self.repeater { "repeater" } else { "chat" },
             self.slot_name,
-            cfg.mc_advertise.interval_s,
-            cfg.mc_advertise
-                .key_path(cfg.state.path.as_deref())
-                .display(),
+            self.interval.as_secs(),
+            self.key_path.display(),
         )
     }
 

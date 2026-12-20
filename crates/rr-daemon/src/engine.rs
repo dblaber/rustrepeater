@@ -1357,7 +1357,7 @@ pub fn relay_run_view(
         );
     }
     for (_, adv) in &advertisers {
-        println!("{}", adv.banner(cfg));
+        println!("{}", adv.banner());
     }
     if let Some((_, adv)) = advertisers.first() {
         run.adv_pubkey = Some(adv.pubkey());
@@ -1392,7 +1392,13 @@ pub fn relay_run_view(
     // to `pub_key` (`Identity::isHashMatch`), so bytes picked out of the air are
     // forwarded and counted but can never be attributed to us. The **primary**
     // advert is the one that stamps our repeats.
-    if cfg.mc_relay.enabled {
+    //
+    // The gate is the same resolver the relay itself asks — `any_mc_slot_relaying`
+    // — not the table's bit: a file whose MeshCore slot opts in with `relay =
+    // true` while `[mc_relay] enabled = false` relays, and a stamp that stayed
+    // unresolved there would leave forwarding silently off (the banner says so,
+    // but the feature would not work).
+    if cfg.any_mc_slot_relaying() {
         let primary_adv = advertisers.first().map(|(_, a)| a);
         if let Some(h) = resolve_path_hash(cfg, primary_adv) {
             run.own_path_hash = Some(h);
@@ -9122,6 +9128,133 @@ path = "{state_s}"
                 .expect("the scan loop ran cleanly to the stop request");
             let _ = std::fs::remove_file(&state);
         }
+    }
+
+    /// The slot opt-in with `path_hash = "auto"` — the exact shape the repair
+    /// writes (a file with no stamp whose MeshCore slot turns relaying on):
+    /// `[mc_relay] enabled = false`, the slot's `relay = true`, and `auto`
+    /// taking the stamp from the armed advert identity.
+    ///
+    /// This is the combination the both-directions test above deliberately
+    /// avoids (both of its runs name an explicit hash, which resolves at
+    /// `Run::new`), and the gap a real bug lived in: the startup stamp
+    /// resolution was gated on the **table's** bit, so an opt-in run resolved
+    /// nothing and forwarding stayed off — heard, decoded, never repeated, with
+    /// the banner the only witness. The copy must leave stamped with the
+    /// identity's own prefix.
+    #[test]
+    fn a_slot_opt_in_with_an_auto_path_hash_stamps_its_forward() {
+        let dir = std::env::temp_dir();
+        let tag = "rr-slot-relay-auto";
+        let key = dir.join(format!("{tag}.key"));
+        let state = dir.join(format!("{tag}.json"));
+        let state_s = state.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
+        // A seed we know, so the expected stamp is known before the run starts.
+        std::fs::write(
+            &key,
+            rustmesh_meshcore::identity::format_seed_file(&[11u8; 32], "sim"),
+        )
+        .expect("write the identity");
+        let key_s = key.to_string_lossy().into_owned();
+        let (keys, _created) = advertise::load_or_create_keys(&key).expect("load the identity");
+
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+[device]
+name = "sim-slot-relay-auto"
+
+[radio]
+backend = "sim"
+[radio.sim]
+medium = "{tag}"
+node = 0
+speed = 50
+
+[slot]
+name = "meshcore-us"
+protocol = "meshcore"
+freq_hz = 910525000
+bw_khz = 62
+sf = 7
+cr = 5
+dwell_ms = 5000
+relay = true
+
+[relay]
+backoff_ms = 0
+
+[mc_relay]
+enabled = false
+same_slot = true
+path_hash = "auto"
+adverts = false
+
+[mc_advertise]
+enabled = true
+name = "slot relay bench"
+type = "repeater"
+interval_s = 7200
+key = "{key_s}"
+
+[state]
+path = "{state_s}"
+"#
+        ))
+        .expect("parses");
+        cfg.validate().expect("validates");
+        assert!(
+            cfg.any_mc_slot_relaying(),
+            "the slot's opt-in arms the resolver with the table off"
+        );
+
+        let air = rustmesh_sim::medium(tag);
+        let stop = Stop::default();
+        let run = {
+            let stop = stop.clone();
+            thread::spawn(move || relay_run_stop(&cfg, false, None, stop))
+        };
+
+        // The advert first: it proves the identity loaded, and waiting it out
+        // keeps the injected frame from landing while the board is deaf in TX.
+        let advert = until(&mut || {
+            air.aired(0).iter().any(|f| {
+                rustmesh_meshcore::Frame::parse(f)
+                    .is_some_and(|p| p.payload_type() == rustmesh_meshcore::PT_ADVERT)
+            })
+        });
+        assert!(advert, "the run put no advert on the air");
+        assert!(
+            until(&mut || air.is_rx(0)),
+            "the simulated board never settled into RX"
+        );
+
+        let secret: Vec<u8> = (0..16u8).collect();
+        let payload = rustmesh_meshcore::channel::build_group_txt(&secret, "peer", "auto stamp", 0);
+        let frame = rustmesh_meshcore::build_flood_frame(rustmesh_meshcore::PT_GRP_TXT, &payload);
+        assert!(air.inject_as(0, &frame, MC_AIRFRAME), "node 0 is not open");
+
+        assert!(
+            until(|| !grp_copies(&air, 0).is_empty()),
+            "the slot opted in with an auto stamp but no copy went out (aired {})",
+            air.aired(0).len()
+        );
+        let got = grp_copies(&air, 0);
+        assert_eq!(got.len(), 1, "exactly one copy, not a burst");
+        let want = rustmesh_meshcore::relay::forward_for_relay(&frame, &keys.path_hash())
+            .expect("the fixture is forwardable");
+        assert_eq!(
+            got[0], want,
+            "the opt-in run's copy is the frame a repeater builds, byte for byte"
+        );
+
+        stop.request();
+        run.join()
+            .expect("the scan loop")
+            .expect("the scan loop ran cleanly to the stop request");
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_file(&state);
     }
 
     /// A scheduled broadcast has to move the identity the API answers, not just
